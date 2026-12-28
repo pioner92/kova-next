@@ -1,0 +1,283 @@
+//! Verified zero-allocation bump-allocator arena for 120 FPS Apple Silicon UI frames.
+//!
+//! Provides exact power-of-two alignment up to Metal's 256-byte constant-buffer alignment,
+//! overflow-safe range allocation, checkpoint/rewind, O(1) frame reset preserving high-water
+//! marks, and bounds-checked byte-buffer copy/zero helpers with full Z3+cvc5 proofs and
+//! zero caller preconditions (`audit=0`).
+
+import std
+
+/// Default 8-byte alignment for 64-bit scalars and pointers.
+pub const ALIGN_DEFAULT: usize = 8
+
+/// 16-byte alignment for 128-bit NEON / SIMD vectors.
+pub const ALIGN_SIMD: usize = 16
+
+/// 64-byte alignment for x86-64 / standard cache lines.
+pub const ALIGN_CACHE_64: usize = 64
+
+/// 128-byte alignment for Apple Silicon L1/L2 cache lines.
+pub const ALIGN_APPLE_L128: usize = 128
+
+/// 256-byte alignment for Apple Metal constant buffers.
+pub const ALIGN_METAL_256: usize = 256
+
+/// Non-owning `[start, start + len)` byte span allocated inside a frame arena buffer.
+pub struct ArenaSpan implements std::Equality {
+    pub start: usize,
+    pub len: usize,
+}
+
+/// Verified bump-allocator metadata for a single-frame linear arena.
+///
+/// Methods enforce all bounds defensively on every call so external callers have zero
+/// precondition obligations (`audit=0`), even on arbitrarily constructed values.
+pub struct FrameArena implements std::Equality {
+    pub cap: usize,
+    pub offset: usize,
+    pub high_water: usize,
+    pub alloc_count: usize,
+    pub frame_id: u64,
+}
+
+/// Returns `true` iff `align` is an exact power of two in `{1, 2, 4, 8, 16, 32, 64, 128, 256}`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (align == 1 || align == 2 || align == 4 || align == 8 || align == 16 || align == 32 || align == 64 || align == 128 || align == 256)
+pub fn is_valid_align(align: usize) bool {
+    return (
+        align == 1
+        || align == 2
+        || align == 4
+        || align == 8
+        || align == 16
+        || align == 32
+        || align == 64
+        || align == 128
+        || align == 256
+    )
+}
+
+/// Rounds `offset` up to the nearest multiple of `align`.
+///
+/// Returns `null` if `!is_valid_align(align)` or if rounding up would overflow `usize.MAX`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !is_valid_align(align) ==> result == null
+//@ ensures result != null ==> (is_valid_align(align) && result >= offset && result % align == 0 && result - offset < align)
+//@ ensures (is_valid_align(align) && offset % align == 0) ==> (result != null && result == offset)
+//@ ensures (is_valid_align(align) && offset % align != 0 && align - (offset % align) <= usize.MAX - offset) ==> (result != null && result == offset + (align - (offset % align)))
+//@ ensures (is_valid_align(align) && offset % align != 0 && align - (offset % align) > usize.MAX - offset) ==> result == null
+pub fn align_up_checked(offset: usize, align: usize) ?usize {
+    if !is_valid_align(align) {
+        return null
+    }
+    let rem: usize = offset % align
+    if rem == 0 {
+        return offset
+    }
+    let pad: usize = align - rem
+    if pad > usize.MAX - offset {
+        return null
+    }
+    return offset + pad
+}
+
+/// Constructs an empty `FrameArena` with capacity `cap` bytes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.cap == cap
+//@ ensures result.offset == 0
+//@ ensures result.high_water == 0
+//@ ensures result.alloc_count == 0
+//@ ensures result.frame_id == 0
+pub fn FrameArena.new(cap: usize) FrameArena {
+    return FrameArena{ cap: cap, offset: 0, high_water: 0, alloc_count: 0, frame_id: 0 }
+}
+
+/// Returns remaining free bytes (`0` if `a.offset >= a.cap`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.offset >= a.cap ==> result == 0
+//@ ensures a.offset < a.cap ==> result == a.cap - a.offset
+//@ ensures result <= a.cap
+pub fn (a: FrameArena).remaining() usize {
+    if a.offset >= a.cap {
+        return 0
+    }
+    return a.cap - a.offset
+}
+
+/// Returns bytes currently used in the active frame, clamped to `a.cap`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.offset <= a.cap ==> result == a.offset
+//@ ensures a.offset > a.cap ==> result == a.cap
+//@ ensures result <= a.cap
+pub fn (a: FrameArena).used() usize {
+    if a.offset > a.cap {
+        return a.cap
+    }
+    return a.offset
+}
+
+/// Returns the peak byte high-water mark observed across frames.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == a.high_water
+pub fn (a: FrameArena).high_water_mark() usize {
+    return a.high_water
+}
+
+/// Captures a safe rewind checkpoint for the current frame offset (clamped to `a.cap`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.offset <= a.cap ==> result == a.offset
+//@ ensures a.offset > a.cap ==> result == a.cap
+//@ ensures result <= a.cap && result <= a.offset
+pub fn (a: FrameArena).checkpoint() usize {
+    if a.offset > a.cap {
+        return a.cap
+    }
+    return a.offset
+}
+
+/// Allocates an aligned `[start, start + size)` span from `a`, or returns `null` without
+/// mutating `a` if `align` is invalid, alignment overflows, or capacity is insufficient.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.cap == old(a.cap) && a.frame_id == old(a.frame_id)
+//@ ensures !is_valid_align(align) ==> result == null
+//@ ensures result == null ==> (a.offset == old(a.offset) && a.high_water == old(a.high_water) && a.alloc_count == old(a.alloc_count))
+//@ ensures result != null ==> (is_valid_align(align) && result.start >= old(a.offset) && result.start <= a.cap && result.len == size && result.len <= a.cap - result.start && result.start % align == 0 && a.offset == result.start + result.len && a.offset <= a.cap && a.high_water >= a.offset && a.high_water >= old(a.high_water))
+//@ ensures (result != null && old(a.alloc_count) < usize.MAX) ==> a.alloc_count == old(a.alloc_count) + 1
+//@ ensures (result != null && old(a.alloc_count) == usize.MAX) ==> a.alloc_count == usize.MAX
+pub fn (a: mut FrameArena)->alloc_range(size: usize, align: usize) ?ArenaSpan {
+    if !is_valid_align(align) || a.offset > a.cap {
+        return null
+    }
+    let aligned_opt: ?usize = align_up_checked(a.offset, align)
+    if aligned_opt == null {
+        return null
+    }
+    let aligned: usize = aligned_opt
+    if aligned > a.cap || size > a.cap - aligned {
+        return null
+    }
+    let next_offset: usize = aligned + size
+    a.offset = next_offset
+    if next_offset > a.high_water {
+        a.high_water = next_offset
+    }
+    if a.alloc_count < usize.MAX {
+        a.alloc_count += 1
+    }
+    return ArenaSpan{ start: aligned, len: size }
+}
+
+/// Rewinds `a.offset` back to `mark` iff `mark <= a.offset && mark <= a.cap`.
+///
+/// Returns `true` on rewind and `false` (leaving `a` unchanged) on any invalid mark.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (mark <= old(a.offset) && mark <= old(a.cap))
+//@ ensures result ==> (a.offset == mark && a.offset <= a.cap)
+//@ ensures !result ==> a.offset == old(a.offset)
+//@ ensures a.cap == old(a.cap) && a.high_water == old(a.high_water) && a.alloc_count == old(a.alloc_count) && a.frame_id == old(a.frame_id)
+pub fn (a: mut FrameArena)->rewind(mark: usize) bool {
+    if mark > a.offset || mark > a.cap {
+        return false
+    }
+    a.offset = mark
+    return true
+}
+
+/// O(1) frame reset: clears `offset` and `alloc_count`, saturating-increments `frame_id`,
+/// and preserves `cap` and `high_water`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.cap == old(a.cap)
+//@ ensures a.offset == 0
+//@ ensures a.high_water == old(a.high_water)
+//@ ensures a.alloc_count == 0
+//@ ensures old(a.frame_id) < u64.MAX ==> a.frame_id == old(a.frame_id) + 1
+//@ ensures old(a.frame_id) == u64.MAX ==> a.frame_id == u64.MAX
+pub fn (a: mut FrameArena)->reset() {
+    a.offset = 0
+    a.alloc_count = 0
+    if a.frame_id < u64.MAX {
+        a.frame_id += 1
+    }
+}
+
+/// Copies `src` into `buf[span.start ..< span.start + src.len()]` iff `span` fits inside `buf`
+/// and `src.len() <= span.len`. Returns `false` leaving `buf` unchanged on any out-of-bounds span.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures buf.len() == old(buf.len())
+//@ ensures result <==> (src.len() <= span.len && span.start <= old(buf.len()) && span.len <= old(buf.len()) - span.start)
+//@ ensures !result ==> (forall k in 0..<buf.len(): buf[k] == old(buf[k]))
+//@ ensures result ==> (forall k in 0..<src.len(): buf[span.start + k] == src[k])
+//@ ensures result ==> (forall k in 0..<span.start: buf[k] == old(buf[k]))
+//@ ensures result ==> (forall k in span.start + src.len()..<buf.len(): buf[k] == old(buf[k]))
+pub fn copy_into_arena_buf(buf: mut []u8, span: ArenaSpan, src: []u8) bool {
+    let blen: usize = buf.len()
+    let slen: usize = src.len()
+    if slen > span.len || span.start > blen || span.len > blen - span.start {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= slen
+    //@ invariant buf.len() == old(buf.len())
+    //@ invariant forall k in 0..<i: buf[span.start + k] == src[k]
+    //@ invariant forall k in 0..<span.start: buf[k] == old(buf[k])
+    //@ invariant forall k in span.start + i..<buf.len(): buf[k] == old(buf[k])
+    //@ decreases slen - i
+    for i < slen {
+        buf[span.start + i] = src[i]
+        i += 1
+    }
+    return true
+}
+
+/// Zero-fills `buf[span.start ..< span.start + span.len]` iff `span` fits inside `buf`.
+/// Returns `false` leaving `buf` unchanged on any out-of-bounds span.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures buf.len() == old(buf.len())
+//@ ensures result <==> (span.start <= old(buf.len()) && span.len <= old(buf.len()) - span.start)
+//@ ensures !result ==> (forall k in 0..<buf.len(): buf[k] == old(buf[k]))
+//@ ensures result ==> (forall k in span.start..<span.start + span.len: buf[k] == 0)
+//@ ensures result ==> (forall k in 0..<span.start: buf[k] == old(buf[k]))
+//@ ensures result ==> (forall k in span.start + span.len..<buf.len(): buf[k] == old(buf[k]))
+pub fn zero_arena_span(buf: mut []u8, span: ArenaSpan) bool {
+    let blen: usize = buf.len()
+    if span.start > blen || span.len > blen - span.start {
+        return false
+    }
+    let end: usize = span.start + span.len
+    var p: usize = span.start
+    //@ invariant span.start <= p && p <= end
+    //@ invariant buf.len() == old(buf.len())
+    //@ invariant forall k in span.start..<p: buf[k] == 0
+    //@ invariant forall k in 0..<span.start: buf[k] == old(buf[k])
+    //@ invariant forall k in p..<buf.len(): buf[k] == old(buf[k])
+    //@ decreases end - p
+    for p < end {
+        buf[p] = 0
+        p += 1
+    }
+    return true
+}

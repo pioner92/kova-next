@@ -1,0 +1,216 @@
+//! Formally verified Apple Silicon triple-buffering frame-ring state machine
+//! and Metal constant-buffer alignment/bounds arithmetic.
+//!
+//! All public functions are total (zero `//@ requires`, `audit=0`), zero-allocation,
+//! panic-free, and dual-solver proved by Z3 + cvc5 via `kprove`.
+
+/// Apple Silicon triple-buffering concurrency limit (120 Hz ProMotion).
+pub const MAX_IN_FLIGHT: usize = 3
+
+/// Metal constant-buffer offset/stride alignment in bytes on Apple Silicon.
+pub const METAL_BUFFER_ALIGN: usize = 256
+
+/// Pure triple-buffered frame-ring occupancy state.
+///
+/// Note: `slot0_busy`, `slot1_busy`, and `slot2_busy` encode the 3 in-flight frame slots
+/// as scalar booleans so the entire state machine stays inside `kprove`'s SMT struct subset
+/// (fixed-size array struct fields `[3]bool` are currently outside `kprove` SMT lowering).
+pub struct FrameRingState {
+    pub slot0_busy: bool,
+    pub slot1_busy: bool,
+    pub slot2_busy: bool,
+    pub next_slot: usize,
+    pub frame_seq: u64,
+}
+
+/// Constructs an idle triple-buffered frame ring with all three slots free.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !result.slot0_busy && !result.slot1_busy && !result.slot2_busy
+//@ ensures result.next_slot == 0 && result.frame_seq == 0
+pub fn FrameRingState.new() FrameRingState {
+    return FrameRingState{
+        slot0_busy: false,
+        slot1_busy: false,
+        slot2_busy: false,
+        next_slot: 0,
+        frame_seq: 0,
+    }
+}
+
+/// Returns `true` iff `slot` is in range `0..<3` and currently occupied by an in-flight frame.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures slot >= MAX_IN_FLIGHT ==> !result
+//@ ensures slot == 0 ==> (result <==> r.slot0_busy)
+//@ ensures slot == 1 ==> (result <==> r.slot1_busy)
+//@ ensures slot == 2 ==> (result <==> r.slot2_busy)
+pub fn (r: FrameRingState).is_slot_busy(slot: usize) bool {
+    if slot == 0 {
+        return r.slot0_busy
+    }
+    if slot == 1 {
+        return r.slot1_busy
+    }
+    if slot == 2 {
+        return r.slot2_busy
+    }
+    return false
+}
+
+/// Returns the number of currently in-flight frame slots (always in `0..=3`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= MAX_IN_FLIGHT
+//@ ensures (!r.slot0_busy && !r.slot1_busy && !r.slot2_busy) ==> result == 0
+//@ ensures (r.slot0_busy && r.slot1_busy && r.slot2_busy) ==> result == MAX_IN_FLIGHT
+pub fn (r: FrameRingState).in_flight_count() usize {
+    var count: usize = 0
+    if r.slot0_busy {
+        count += 1
+    }
+    if r.slot1_busy {
+        count += 1
+    }
+    if r.slot2_busy {
+        count += 1
+    }
+    return count
+}
+
+/// Returns `true` iff `slot` is a valid ring index (`< 3`) and free for CPU writes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> slot < MAX_IN_FLIGHT
+//@ ensures slot >= MAX_IN_FLIGHT ==> !result
+//@ ensures slot == 0 ==> (result <==> !r.slot0_busy)
+//@ ensures slot == 1 ==> (result <==> !r.slot1_busy)
+//@ ensures slot == 2 ==> (result <==> !r.slot2_busy)
+pub fn (r: FrameRingState).can_write_slot(slot: usize) bool {
+    if slot == 0 {
+        return !r.slot0_busy
+    }
+    if slot == 1 {
+        return !r.slot1_busy
+    }
+    if slot == 2 {
+        return !r.slot2_busy
+    }
+    return false
+}
+
+/// Acquires the next triple-buffer slot iff it is currently free.
+///
+/// Marks the slot busy, advances `next_slot = (slot + 1) % 3`, saturating increments
+/// `frame_seq`, and returns the acquired slot index (`< 3`). Returns `null` without
+/// mutating state if the next slot is still busy in flight.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result != null ==> result < MAX_IN_FLIGHT
+//@ ensures result != null ==> r.next_slot < MAX_IN_FLIGHT
+//@ ensures result != null ==> r.frame_seq >= old(r.frame_seq)
+//@ ensures (result != null && result == 0) ==> (!old(r.slot0_busy) && r.slot0_busy && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy))
+//@ ensures (result != null && result == 1) ==> (!old(r.slot1_busy) && r.slot1_busy && r.slot0_busy == old(r.slot0_busy) && r.slot2_busy == old(r.slot2_busy))
+//@ ensures (result != null && result == 2) ==> (!old(r.slot2_busy) && r.slot2_busy && r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy))
+//@ ensures result == null ==> (r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq))
+pub fn (r: mut FrameRingState)->acquire_frame_slot() ?usize {
+    let slot: usize = r.next_slot % MAX_IN_FLIGHT
+    if slot == 0 {
+        if r.slot0_busy {
+            return null
+        }
+        r.slot0_busy = true
+    } else if slot == 1 {
+        if r.slot1_busy {
+            return null
+        }
+        r.slot1_busy = true
+    } else {
+        if r.slot2_busy {
+            return null
+        }
+        r.slot2_busy = true
+    }
+    r.next_slot = (slot + 1) % MAX_IN_FLIGHT
+    if r.frame_seq < u64.MAX {
+        r.frame_seq += 1
+    }
+    return slot
+}
+
+/// Releases an in-flight frame slot iff `slot < 3` and that slot is currently busy.
+///
+/// Returns `false` on out-of-range indices or double-complete attempts.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> slot < MAX_IN_FLIGHT
+//@ ensures slot >= MAX_IN_FLIGHT ==> (!result && r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy))
+//@ ensures slot == 0 ==> ((result <==> old(r.slot0_busy)) && !r.slot0_busy && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy))
+//@ ensures slot == 1 ==> ((result <==> old(r.slot1_busy)) && !r.slot1_busy && r.slot0_busy == old(r.slot0_busy) && r.slot2_busy == old(r.slot2_busy))
+//@ ensures slot == 2 ==> ((result <==> old(r.slot2_busy)) && !r.slot2_busy && r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy))
+//@ ensures r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq)
+pub fn (r: mut FrameRingState)->complete_frame_slot(slot: usize) bool {
+    if slot == 0 {
+        if !r.slot0_busy {
+            return false
+        }
+        r.slot0_busy = false
+        return true
+    }
+    if slot == 1 {
+        if !r.slot1_busy {
+            return false
+        }
+        r.slot1_busy = false
+        return true
+    }
+    if slot == 2 {
+        if !r.slot2_busy {
+            return false
+        }
+        r.slot2_busy = false
+        return true
+    }
+    return false
+}
+
+/// Overflow-free Metal constant-buffer alignment and bounds check.
+///
+/// Proves that whenever `true` is returned, `offset` is 256-byte aligned and
+/// `offset + size <= buf_len` holds without unsigned wrap-around.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (offset % METAL_BUFFER_ALIGN == 0 && offset <= buf_len && size <= buf_len - offset)
+//@ ensures result ==> offset + size <= buf_len
+pub fn is_metal_aligned_range(offset: usize, size: usize, buf_len: usize) bool {
+    return offset % METAL_BUFFER_ALIGN == 0 && offset <= buf_len && size <= buf_len - offset
+}
+
+/// Rounds `elem_size` up to the next multiple of `METAL_BUFFER_ALIGN` (256 bytes)
+/// with unsigned overflow protection.
+///
+/// Returns `null` iff rounding up would exceed `usize.MAX`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result != null ==> (result >= elem_size && result % METAL_BUFFER_ALIGN == 0 && result - elem_size < METAL_BUFFER_ALIGN)
+//@ ensures elem_size % METAL_BUFFER_ALIGN == 0 ==> result == elem_size
+//@ ensures (elem_size % METAL_BUFFER_ALIGN != 0 && elem_size > usize.MAX - (METAL_BUFFER_ALIGN - (elem_size % METAL_BUFFER_ALIGN))) ==> result == null
+pub fn aligned_metal_stride(elem_size: usize) ?usize {
+    let rem: usize = elem_size % METAL_BUFFER_ALIGN
+    if rem == 0 {
+        return elem_size
+    }
+    let pad: usize = METAL_BUFFER_ALIGN - rem
+    if elem_size > usize.MAX - pad {
+        return null
+    }
+    return elem_size + pad
+}

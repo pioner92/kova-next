@@ -46,6 +46,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 KBIND = ROOT / "kbind.py"
 KPROVE = Path("/Users/alex/Documents/lang/kprove/kova-out/release/kprove")
+KOVA_PROVED = Path("/Users/alex/Documents/lang/kova_fork/src_work/kova-out/release/kova_proved")
 
 
 def run_cmd(
@@ -3101,6 +3102,194 @@ int32_t c_bad_var(int32_t x, ...);
         assert [item["kova_name"] for item in report_bad["mapped"]] == ["c_good"], report_bad
 
 
+def test_objc_src_and_frameworks() -> None:
+    if sys.platform != "darwin":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="kbind_objc_fw_") as td:
+        base = Path(td)
+        src_dir = base / "src"
+        inc_dir = base / "inc"
+        pkg_dir = base / "pkg"
+        src_dir.mkdir()
+        inc_dir.mkdir()
+
+        objc_cfg = inc_dir / "objc_cfg.h"
+        objc_cfg.write_text("#pragma once\n#define OBJC_FACTOR 10\n", encoding="utf-8")
+
+        (src_dir / "objc_api.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+#include <string>
+
+namespace objc_bridge {
+std::string format_ns_greeting(const std::string &who);
+int64_t objc_scaled(int64_t x);
+} // namespace objc_bridge
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "objc_api.cpp").write_text(
+            """#include "objc_api.hpp"
+#include <cstdlib>
+
+extern "C" {
+char *kbind_objc_format_greeting(const char *who, size_t len);
+int64_t kbind_objc_scale(int64_t x);
+}
+
+namespace objc_bridge {
+std::string format_ns_greeting(const std::string &who) {
+    char *raw = kbind_objc_format_greeting(who.data(), who.size());
+    std::string out(raw ? raw : "");
+    std::free(raw);
+    return out;
+}
+int64_t objc_scaled(int64_t x) {
+    return kbind_objc_scale(x);
+}
+} // namespace objc_bridge
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "objc_helper.m").write_text(
+            """#import <Foundation/Foundation.h>
+#import <objc_cfg.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !__has_feature(objc_arc)
+#error "kbind must compile --objc-src with -fobjc-arc"
+#endif
+
+char *kbind_objc_format_greeting(const char *who, size_t len) {
+    @autoreleasepool {
+        NSString *name = [[NSString alloc] initWithBytes:who length:len encoding:NSUTF8StringEncoding];
+        NSString *msg = [NSString stringWithFormat:@"Hello from Foundation ARC, %@!", name ?: @""];
+        const char *utf8 = [msg UTF8String];
+        return strdup(utf8 ? utf8 : "");
+    }
+}
+
+int64_t kbind_objc_scale(int64_t x) {
+    @autoreleasepool {
+        NSNumber *num = @(x * (int64_t)OBJC_FACTOR);
+        return [num longLongValue];
+    }
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 1. Cold build with --objc-src and deduplicated --framework Foundation
+        kbind_args = [
+            "--header", str(src_dir / "objc_api.hpp"),
+            "--name", "objc_api",
+            "--out-dir", str(pkg_dir),
+            "--include-dir", str(inc_dir),
+            "--cpp-src", str(src_dir / "objc_api.cpp"),
+            "--objc-src", str(src_dir / "objc_helper.m"),
+            "--framework", "Foundation",
+            "--framework", "Foundation",
+            "--strict",
+            "--build",
+        ]
+        r1 = run_kbind(kbind_args)
+        assert "built " in r1.stdout, r1.stdout
+
+        toml_text = (pkg_dir / "kova.toml").read_text(encoding="utf-8")
+        assert 'frameworks = ["Foundation"]' in toml_text, f"Unexpected kova.toml:\n{toml_text}"
+
+        # Verify ObjC symbols and .o/.d/.sha256 artifacts exist in static archive
+        archive = pkg_dir / "lib" / "libobjc_api_cpp_bridge.a"
+        nm_out = run_cmd(["nm", "-gU", str(archive)]).stdout
+        assert "kbind_objc_format_greeting" in nm_out, nm_out
+        assert "kbind_objc_scale" in nm_out, nm_out
+        objc_objs = list((pkg_dir / "lib" / "obj").glob("objc_helper_*.o"))
+        objc_deps = list((pkg_dir / "lib" / "obj").glob("objc_helper_*.d"))
+        assert len(objc_objs) == 1 and len(objc_deps) == 1, (objc_objs, objc_deps)
+
+        # 2. Warm rebuild (no edits) MUST hit both binding and static-lib SHA-256 caches
+        r2 = run_kbind(kbind_args)
+        assert "cached bindings" in r2.stdout, r2.stdout
+        assert "cached " in r2.stdout and "libobjc_api_cpp_bridge.a" in r2.stdout, r2.stdout
+
+        # 3. Editing #import <objc_cfg.h> MUST invalidate the .m object cache and rebuild
+        objc_cfg.write_text("#pragma once\n#define OBJC_FACTOR 25\n", encoding="utf-8")
+        r3 = run_kbind(kbind_args)
+        assert "built " in r3.stdout, f"Expected rebuild after #import header change:\n{r3.stdout}"
+
+        # 4. Also build sanitized archive for kova_proved test --sanitize
+        run_kbind(kbind_args + ["--sanitize"])
+
+        # 5. Adding --framework Metal MUST invalidate binding cache and update kova.toml
+        r_fw = run_kbind(kbind_args + ["--framework", "Metal"])
+        toml_fw = (pkg_dir / "kova.toml").read_text(encoding="utf-8")
+        assert 'frameworks = ["Foundation", "Metal"]' in toml_fw, toml_fw
+        assert "parsed " in r_fw.stdout, r_fw.stdout
+
+        # Restore to Foundation-only and verify end-to-end execution with kova_proved
+        run_kbind(kbind_args)
+        if KOVA_PROVED.is_file():
+            (pkg_dir / "src" / "objc_api.test.kova").write_text(
+                """import std::testing
+
+test "kbind --objc-src + --framework Foundation executes ARC code cleanly" {
+    let msg: String = try format_ns_greeting("M3 Max")
+    testing::expect(msg == "Hello from Foundation ARC, M3 Max!")
+    testing::expect(try objc_scaled(4) == 100)
+}
+""",
+                encoding="utf-8",
+            )
+            run_cmd([str(KOVA_PROVED), "check"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
+            run_cmd([str(KOVA_PROVED), "test"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
+            run_cmd([str(KOVA_PROVED), "test", "--sanitize"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=True))
+            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
+
+        # 6. Unsafe framework names MUST be rejected with exit 2
+        for bad_fw in ("-Wl,--evil", "../foo", "Metal.framework", "Foundation Core", "", "Core-Graphics"):
+            bad_pkg = base / "bad_fw_pkg"
+            res = run_kbind(
+                [
+                    "--header", str(src_dir / "objc_api.hpp"),
+                    "--name", "objc_bad",
+                    "--out-dir", str(bad_pkg),
+                    f"--framework={bad_fw}",
+                ],
+                check=False,
+            )
+            assert res.returncode == 2, f"Expected exit 2 for unsafe framework {bad_fw!r}, got {res.returncode}"
+            assert "invalid Apple framework name" in res.stderr, res.stderr
+            assert not bad_pkg.exists(), f"Output dir should not be created on rejected framework {bad_fw!r}"
+        # Separate-token leading-dash argument is also rejected before creating output
+        res_sep = run_kbind(
+            [
+                "--header", str(src_dir / "objc_api.hpp"),
+                "--name", "objc_bad",
+                "--out-dir", str(base / "bad_fw_sep"),
+                "--framework", "-Wl,--evil",
+            ],
+            check=False,
+        )
+        assert res_sep.returncode == 2 and not (base / "bad_fw_sep").exists(), res_sep.stderr
+
+        # 7. Non-.m file passed to --objc-src MUST be rejected with exit 2
+        bad_objc = run_kbind(
+            [
+                "--header", str(src_dir / "objc_api.hpp"),
+                "--name", "objc_bad_ext",
+                "--out-dir", str(base / "bad_objc_ext"),
+                "--objc-src", str(src_dir / "objc_api.cpp"),
+                "--build",
+            ],
+            check=False,
+        )
+        assert bad_objc.returncode == 2, f"Expected exit 2 for non-.m --objc-src: {bad_objc.stderr}"
+        assert ".m" in bad_objc.stderr, bad_objc.stderr
+
+
 TESTS = [
     ("F1", test_f1_std_string_embedded_nul_empty_unicode),
     ("R2-014", test_r2_014_non_const_ref_mutations_and_rejection),
@@ -3130,6 +3319,7 @@ TESTS = [
     ("R5-010", test_r5_010_synthetic_name_collision_reservation),
     ("R5-011", test_r5_011_deleted_declarations_and_abstract_classes),
     ("A2-extern-C", test_a2_linkage_spec_extern_c),
+    ("OBJC-FW", test_objc_src_and_frameworks),
 ]
 
 

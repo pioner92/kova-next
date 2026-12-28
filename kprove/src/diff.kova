@@ -333,13 +333,29 @@ fn (ctx: mut VerifierCtx)->make_diff_param_sval(
         Ktype.Result => {
             return ctx->make_fresh_result(unit, bound, pty.ok, pty.err, sym_prefix, disp_name, null)
         }
+        Ktype.Float => {
+            let sym: String = sym_prefix.clone()
+            let fin: String = "${sym_prefix}__fin"
+            ctx.decls->push("(declare-const ${sym} Real)")
+            ctx.decls->push("(declare-const ${fin} Bool)")
+            ctx.facts->push("(=> ${fin} ${pty.kind.smt_in_range(sym)})")
+            ctx.model_vars->push(ModelVar{ display: disp_name.clone(), smt_expr: sym.clone() })
+            return Sval.Float{ smt: own sym, finite: own fin, kind: pty.kind }
+        }
+        Ktype.TypeParam => {
+            let sym: String = sym_prefix.clone()
+            ctx.decls->push("(declare-const ${sym} KovaOpaque)")
+            return Sval.Opaque{ smt: own sym, type_raw: pty.type_raw }
+        }
         Ktype.Slice => {
             let arr: String = "${sym_prefix}__arr"
             let len: String = "${sym_prefix}__len"
             let elem_sort: String
             match pty.elem {
                 ElemType.Int => elem_sort = "Int"
+                ElemType.Float => elem_sort = "Real"
                 ElemType.Bool => elem_sort = "Bool"
+                ElemType.Opaque => elem_sort = "KovaOpaque"
             }
             ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
             ctx.decls->push("(declare-const ${len} Int)")

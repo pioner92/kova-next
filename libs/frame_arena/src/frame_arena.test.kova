@@ -1,0 +1,266 @@
+import std::testing
+
+test "frame_arena alignment constants, validation, and overflow-checked align_up" {
+    testing::expect(ALIGN_DEFAULT == 8)
+    testing::expect(ALIGN_SIMD == 16)
+    testing::expect(ALIGN_CACHE_64 == 64)
+    testing::expect(ALIGN_APPLE_L128 == 128)
+    testing::expect(ALIGN_METAL_256 == 256)
+
+    // Valid alignments: 1..=256 powers of two
+    testing::expect(is_valid_align(1))
+    testing::expect(is_valid_align(2))
+    testing::expect(is_valid_align(4))
+    testing::expect(is_valid_align(8))
+    testing::expect(is_valid_align(16))
+    testing::expect(is_valid_align(32))
+    testing::expect(is_valid_align(64))
+    testing::expect(is_valid_align(128))
+    testing::expect(is_valid_align(256))
+
+    // Invalid alignments
+    testing::expect(!is_valid_align(0))
+    testing::expect(!is_valid_align(3))
+    testing::expect(!is_valid_align(5))
+    testing::expect(!is_valid_align(6))
+    testing::expect(!is_valid_align(7))
+    testing::expect(!is_valid_align(12))
+    testing::expect(!is_valid_align(127))
+    testing::expect(!is_valid_align(255))
+    testing::expect(!is_valid_align(512))
+    testing::expect(!is_valid_align(usize.MAX))
+
+    // align_up_checked normal & boundary cases
+    testing::expect(align_up_checked(0, 1) == 0)
+    testing::expect(align_up_checked(0, 256) == 0)
+    testing::expect(align_up_checked(1, 1) == 1)
+    testing::expect(align_up_checked(1, 8) == 8)
+    testing::expect(align_up_checked(8, 8) == 8)
+    testing::expect(align_up_checked(9, 16) == 16)
+    testing::expect(align_up_checked(65, 128) == 128)
+    testing::expect(align_up_checked(129, 256) == 256)
+    testing::expect(align_up_checked(256, 256) == 256)
+
+    // Invalid alignments return null
+    testing::expect(align_up_checked(0, 0) == null)
+    testing::expect(align_up_checked(16, 3) == null)
+    testing::expect(align_up_checked(16, 512) == null)
+
+    // Overflow boundaries near usize.MAX
+    testing::expect(align_up_checked(usize.MAX, 1) == usize.MAX)
+    testing::expect(align_up_checked(usize.MAX, 2) == null)
+    testing::expect(align_up_checked(usize.MAX, 8) == null)
+    testing::expect(align_up_checked(usize.MAX, 256) == null)
+    testing::expect(align_up_checked(usize.MAX - 255, 256) == usize.MAX - 255)
+    testing::expect(align_up_checked(usize.MAX - 254, 256) == null)
+}
+
+test "frame_arena allocation, checkpoint/rewind, reset, saturation, and defensive bounds" {
+    var arena: FrameArena = FrameArena.new(512)
+    testing::expect(arena.cap == 512)
+    testing::expect(arena.used() == 0)
+    testing::expect(arena.remaining() == 512)
+    testing::expect(arena.high_water_mark() == 0)
+    testing::expect(arena.checkpoint() == 0)
+    testing::expect(arena.alloc_count == 0)
+    testing::expect(arena.frame_id == 0)
+
+    // Allocate 3 bytes at align 1 -> [0, 3)
+    let s1: ?ArenaSpan = arena->alloc_range(3, 1)
+    testing::expect(s1 != null)
+    testing::expect(s1 == ArenaSpan{ start: 0, len: 3 })
+    testing::expect(arena.used() == 3)
+    testing::expect(arena.remaining() == 509)
+    testing::expect(arena.high_water_mark() == 3)
+    testing::expect(arena.alloc_count == 1)
+
+    // Allocate 16 bytes at ALIGN_SIMD (16) -> rounds 3 up to 16 -> [16, 32)
+    let mark_before_s2: usize = arena.checkpoint()
+    testing::expect(mark_before_s2 == 3)
+    let s2: ?ArenaSpan = arena->alloc_range(16, ALIGN_SIMD)
+    testing::expect(s2 == ArenaSpan{ start: 16, len: 16 })
+    testing::expect(arena.used() == 32)
+    testing::expect(arena.high_water_mark() == 32)
+    testing::expect(arena.alloc_count == 2)
+
+    // Allocate 64 bytes at ALIGN_APPLE_L128 -> rounds 32 up to 128 -> [128, 192)
+    let s3: ?ArenaSpan = arena->alloc_range(64, ALIGN_APPLE_L128)
+    testing::expect(s3 == ArenaSpan{ start: 128, len: 64 })
+    testing::expect(arena.used() == 192)
+    testing::expect(arena.high_water_mark() == 192)
+
+    // Allocate 256 bytes at ALIGN_METAL_256 -> rounds 192 up to 256 -> [256, 512) (exact fill!)
+    let s4: ?ArenaSpan = arena->alloc_range(256, ALIGN_METAL_256)
+    testing::expect(s4 == ArenaSpan{ start: 256, len: 256 })
+    testing::expect(arena.used() == 512)
+    testing::expect(arena.remaining() == 0)
+    testing::expect(arena.high_water_mark() == 512)
+    testing::expect(arena.alloc_count == 4)
+
+    // Zero-size allocation at exact capacity succeeds cleanly
+    let s_zero: ?ArenaSpan = arena->alloc_range(0, ALIGN_METAL_256)
+    testing::expect(s_zero == ArenaSpan{ start: 512, len: 0 })
+    testing::expect(arena.alloc_count == 5)
+
+    // OOM leaves arena completely unchanged
+    let s_oom: ?ArenaSpan = arena->alloc_range(1, 1)
+    testing::expect(s_oom == null)
+    testing::expect(arena.used() == 512)
+    testing::expect(arena.alloc_count == 5)
+
+    // Invalid alignment leaves arena completely unchanged
+    testing::expect(arena->alloc_range(0, 3) == null)
+    testing::expect(arena->alloc_range(0, 512) == null)
+    testing::expect(arena.alloc_count == 5)
+
+    // Rewind rejects invalid marks (> offset or > cap)
+    testing::expect(!arena->rewind(513))
+    testing::expect(arena.used() == 512)
+
+    // Rewind to valid checkpoint restores offset while keeping high_water and alloc_count
+    testing::expect(arena->rewind(mark_before_s2))
+    testing::expect(arena.used() == 3)
+    testing::expect(arena.remaining() == 509)
+    testing::expect(arena.high_water_mark() == 512)
+    testing::expect(arena.alloc_count == 5)
+    testing::expect(!arena->rewind(4))
+
+    // Reset clears offset + alloc_count, preserves high_water, bumps frame_id
+    arena->reset()
+    testing::expect(arena.used() == 0)
+    testing::expect(arena.remaining() == 512)
+    testing::expect(arena.high_water_mark() == 512)
+    testing::expect(arena.alloc_count == 0)
+    testing::expect(arena.frame_id == 1)
+
+    // Saturation checks at u64.MAX frame_id and usize.MAX alloc_count
+    var sat = FrameArena{
+        cap: 64,
+        offset: 0,
+        high_water: 0,
+        alloc_count: usize.MAX,
+        frame_id: u64.MAX,
+    }
+    let s_sat: ?ArenaSpan = sat->alloc_range(8, ALIGN_DEFAULT)
+    testing::expect(s_sat == ArenaSpan{ start: 0, len: 8 })
+    testing::expect(sat.alloc_count == usize.MAX)
+    sat->reset()
+    testing::expect(sat.frame_id == u64.MAX)
+    testing::expect(sat.high_water == 8)
+
+    // Defensive behavior on corrupted manual struct (offset > cap)
+    var bad = FrameArena{ cap: 16, offset: 99, high_water: 99, alloc_count: 1, frame_id: 0 }
+    testing::expect(bad.remaining() == 0)
+    testing::expect(bad.used() == 16)
+    testing::expect(bad.checkpoint() == 16)
+    testing::expect(bad->alloc_range(1, 1) == null)
+    testing::expect(!bad->rewind(20))
+    testing::expect(bad->rewind(16))
+    testing::expect(bad.offset == 16)
+}
+
+test "frame_arena copy_into_arena_buf and zero_arena_span safety and frame preservation" {
+    var buf: [16]u8 = [16]u8.filled(0xAA)
+    let src: []u8 = "hello".bytes()
+
+    // Valid copy into middle span [4, 12) (src.len=5 <= span.len=8)
+    let span = ArenaSpan{ start: 4, len: 8 }
+    testing::expect(copy_into_arena_buf(mut buf[0..], span, src))
+    testing::expect(buf[0] == 0xAA && buf[3] == 0xAA)
+    testing::expect(
+        buf[4] == 104 && buf[5] == 101 && buf[6] == 108 && buf[7] == 108 && buf[8] == 111,
+    )
+    testing::expect(buf[9] == 0xAA && buf[15] == 0xAA)
+
+    // Rejected copies leave buffer unchanged
+    testing::expect(!copy_into_arena_buf(mut buf[0..], ArenaSpan{ start: 4, len: 4 }, src))
+    testing::expect(!copy_into_arena_buf(mut buf[0..], ArenaSpan{ start: 14, len: 8 }, src))
+    testing::expect(!copy_into_arena_buf(mut buf[0..], ArenaSpan{ start: usize.MAX, len: 8 }, src))
+    testing::expect(buf[4] == 104 && buf[9] == 0xAA)
+
+    // Zeroing valid span [4, 12) zeroes only [4, 12) and preserves neighbors
+    testing::expect(zero_arena_span(mut buf[0..], span))
+    testing::expect(buf[3] == 0xAA && buf[12] == 0xAA)
+    testing::expect(buf[4] == 0 && buf[8] == 0 && buf[11] == 0)
+
+    // Rejected zero leaves buffer unchanged
+    testing::expect(!zero_arena_span(mut buf[0..], ArenaSpan{ start: 12, len: 5 }))
+    testing::expect(!zero_arena_span(mut buf[0..], ArenaSpan{ start: 17, len: 0 }))
+    testing::expect(!zero_arena_span(mut buf[0..], ArenaSpan{ start: usize.MAX, len: 1 }))
+    testing::expect(buf[12] == 0xAA && buf[15] == 0xAA)
+
+    // Zero-length span at end of buffer succeeds cleanly
+    testing::expect(zero_arena_span(mut buf[0..], ArenaSpan{ start: 16, len: 0 }))
+    testing::expect(copy_into_arena_buf(mut buf[0..], ArenaSpan{ start: 16, len: 0 }, "".bytes()))
+}
+
+test "subpx_geom RectI32 and clamp_i32 exactness and i32 overflow freedom" {
+    testing::expect(SUBPX_SCALE == 64)
+
+    // Basic rect and empty checks
+    let r = RectI32{ x: 64, y: 128, w: 640, h: 320 }
+    testing::expect(!r.is_empty())
+    testing::expect(r.right_i64() == 704)
+    testing::expect(r.bottom_i64() == 448)
+    testing::expect((RectI32{ x: 0, y: 0, w: 0, h: 10 }).is_empty())
+    testing::expect((RectI32{ x: 0, y: 0, w: 10, h: 0 }).is_empty())
+    testing::expect((RectI32{ x: 0, y: 0, w: -5, h: 10 }).is_empty())
+
+    // Extreme i32 edges never overflow right_i64 / bottom_i64
+    let huge = RectI32{ x: i32.MAX, y: i32.MAX, w: i32.MAX, h: i32.MAX }
+    testing::expect(huge.right_i64() == i64(i32.MAX) + i64(i32.MAX))
+    testing::expect(huge.bottom_i64() == i64(i32.MAX) + i64(i32.MAX))
+    testing::expect(huge.contains_point(i32.MAX, i32.MAX))
+    testing::expect(!huge.contains_point(i32.MAX - 1, i32.MAX))
+
+    let low = RectI32{ x: i32.MIN, y: i32.MIN, w: 100, h: 100 }
+    testing::expect(low.contains_point(i32.MIN, i32.MIN))
+    testing::expect(low.contains_point(i32.MIN + 99, i32.MIN + 99))
+    testing::expect(!low.contains_point(i32.MIN + 100, i32.MIN))
+
+    // Half-open contains_point boundary checks
+    testing::expect(r.contains_point(64, 128))
+    testing::expect(r.contains_point(703, 447))
+    testing::expect(!r.contains_point(63, 128))
+    testing::expect(!r.contains_point(704, 128))
+    testing::expect(!r.contains_point(64, 448))
+    testing::expect(!(RectI32{ x: 0, y: 0, w: 0, h: 10 }).contains_point(0, 0))
+
+    // Intersections: overlap, containment, touching edges (disjoint), empty, extreme overflow-free
+    let b = RectI32{ x: 200, y: 200, w: 1000, h: 100 }
+    testing::expect(r.intersect(b) == RectI32{ x: 200, y: 200, w: 504, h: 100 })
+    testing::expect(b.intersect(r) == RectI32{ x: 200, y: 200, w: 504, h: 100 })
+
+    // Touching edges have empty intersection
+    let touch = RectI32{ x: 704, y: 128, w: 100, h: 100 }
+    testing::expect(r.intersect(touch).is_empty())
+    testing::expect(r.intersect(touch) == RectI32{ x: 0, y: 0, w: 0, h: 0 })
+
+    // Extreme i32.MAX intersection never overflows
+    let big_a = RectI32{ x: i32.MAX - 10, y: i32.MAX - 10, w: i32.MAX, h: i32.MAX }
+    let big_b = RectI32{ x: i32.MAX - 5, y: i32.MAX - 2, w: i32.MAX, h: i32.MAX }
+    let big_i: RectI32 = big_a.intersect(big_b)
+    testing::expect(
+        big_i == RectI32{ x: i32.MAX - 5, y: i32.MAX - 2, w: i32.MAX - 5, h: i32.MAX - 8 },
+    )
+
+    // inset_clamped: normal, negative pad, collapse, extreme i32 overflow safety
+    testing::expect(r.inset_clamped(16, 32) == RectI32{ x: 80, y: 160, w: 608, h: 256 })
+    testing::expect(r.inset_clamped(-10, -20) == r)
+    testing::expect(r.inset_clamped(320, 160) == RectI32{ x: 384, y: 288, w: 0, h: 0 })
+    testing::expect(r.inset_clamped(i32.MAX, i32.MAX).is_empty())
+    testing::expect(huge.inset_clamped(10, 10) == RectI32{ x: i32.MAX, y: i32.MAX, w: 0, h: 0 })
+    testing::expect(
+        (RectI32{ x: 10, y: 20, w: -5, h: 0 }).inset_clamped(4, 4)
+        == RectI32{ x: 10, y: 20, w: 0, h: 0 },
+    )
+
+    // clamp_i32
+    testing::expect(clamp_i32(5, 0, 10) == 5)
+    testing::expect(clamp_i32(-3, 0, 10) == 0)
+    testing::expect(clamp_i32(42, 0, 10) == 10)
+    testing::expect(clamp_i32(7, 7, 7) == 7)
+    testing::expect(clamp_i32(5, 20, 10) == 20)
+    testing::expect(clamp_i32(i32.MIN, i32.MIN, i32.MAX) == i32.MIN)
+    testing::expect(clamp_i32(i32.MAX, i32.MIN, i32.MAX) == i32.MAX)
+}

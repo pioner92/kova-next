@@ -51,6 +51,9 @@ pub enum Cexpr {
     IntLit {
         text: String,
     },
+    FloatLit {
+        text: String,
+    },
     BoolLit {
         value: bool,
     },
@@ -252,6 +255,7 @@ pub struct BoundContracts {
 enum TokKind implements std::Equality {
     Ident,
     Int,
+    Float,
     Str,
     Lparen,
     Rparen,
@@ -328,13 +332,29 @@ fn lex_contract(src: String) LexResult {
                 }
                 i += 1
             }
+            var is_float: bool = false
+            if i + 1 < bs.len() && bs[i] == '.' && bs[i + 1] >= '0' && bs[i + 1] <= '9' {
+                is_float = true
+                digits->append(".")
+                i += 1
+                for i < bs.len() && ((bs[i] >= '0' && bs[i] <= '9') || bs[i] == '_') {
+                    if bs[i] != '_' {
+                        digits->append(src[i..<(i + 1)])
+                    }
+                    i += 1
+                }
+            }
             if i < bs.len() && is_ident_start(bs[i]) {
                 return LexResult{
                     tokens: own out,
-                    err: "unexpected suffix after integer literal near `${src[start..<(i + 1)]}`",
+                    err: "unexpected suffix after numeric literal near `${src[start..<(i + 1)]}`",
                 }
             }
-            out->push(Tok{ kind: TokKind.Int, text: own digits, pos: start })
+            if is_float {
+                out->push(Tok{ kind: TokKind.Float, text: own digits, pos: start })
+            } else {
+                out->push(Tok{ kind: TokKind.Int, text: own digits, pos: start })
+            }
             continue
         }
         if (
@@ -757,6 +777,9 @@ fn (p: mut Cparser)->parse_primary(arena: mut Carena) usize {
     let t: Tok = p->advance()
     if t.kind == TokKind.Int {
         return arena->add(Cexpr.IntLit{ text: t.text.clone() })
+    }
+    if t.kind == TokKind.Float {
+        return arena->add(Cexpr.FloatLit{ text: t.text.clone() })
     }
     if t.kind == TokKind.Str {
         return arena->add(Cexpr.StrLit{ value: t.text.clone() })
@@ -1363,14 +1386,13 @@ fn (unit: LoadedUnit).bind_file_contracts(
             ClauseKind.Lemma,
             ClauseKind.Consumes,
             ClauseKind.Modifies => {
-                var target_idx: ?usize = null
+                var target_indices = List<usize>.new()
                 for fi in 0..<fn_rows.len() {
                     if is_contiguous_comment_block(src_lines, c.line, fn_starts[fi]) {
-                        target_idx = fi
-                        break
+                        target_indices->push(fi)
                     }
                 }
-                if target_idx == null {
+                if target_indices.len() == 0 {
                     if report_errors {
                         errors->push(
                             "${display_path}:${c.line}:${c.col}: unattached `//@ ${clause.raw}` (must directly precede a `fn` declaration without blank lines)",
@@ -1396,7 +1418,7 @@ fn (unit: LoadedUnit).bind_file_contracts(
                 }
                 if (
                     clause.kind == ClauseKind.Ensures
-                    && !fn_has_ret[target_idx]
+                    && !fn_has_ret[target_indices[0]]
                     && arena.expr_uses_result(clause.expr)
                 ) {
                     if report_errors {
@@ -1406,71 +1428,85 @@ fn (unit: LoadedUnit).bind_file_contracts(
                     }
                     continue
                 }
-                let row: usize = fn_rows[target_idx]
-                let entry: ?mut FnContracts = mut by_fn->get(row)
-                if entry != null {
-                    // R4-002: reject duplicate singleton annotations instead of silently overwriting.
-                    match clause.kind {
-                        ClauseKind.Requires => entry.requires->push(own clause)
-                        ClauseKind.Ensures => entry.ensures->push(own clause)
-                        ClauseKind.NoAlloc => {
-                            if entry.no_alloc != null {
-                                if report_errors {
-                                    errors->push(
-                                        "${display_path}:${c.line}:${c.col}: duplicate `//@ no_alloc` annotation on function",
-                                    )
-                                }
-                            } else {
-                                entry.no_alloc = own clause
-                            }
+                for ti_k, target_idx in target_indices {
+                    let row: usize = fn_rows[target_idx]
+                    let entry: ?mut FnContracts = mut by_fn->get(row)
+                    if entry != null {
+                        let cl_copy = ContractClause{
+                            kind: clause.kind,
+                            line: clause.line,
+                            col: clause.col,
+                            raw: clause.raw.clone(),
+                            expr: clause.expr,
+                            int_arg: clause.int_arg,
+                            text_arg: clause.text_arg.clone(),
+                            list_arg: clause.list_arg.clone(),
+                            brace_depth: clause.brace_depth,
                         }
-                        ClauseKind.NoPanic => {
-                            if entry.no_panic != null {
-                                if report_errors {
-                                    errors->push(
-                                        "${display_path}:${c.line}:${c.col}: duplicate `//@ no_panic` annotation on function",
-                                    )
+                        let report_dup: bool = report_errors && ti_k == 0
+                        // R4-002: reject duplicate singleton annotations instead of silently overwriting.
+                        match clause.kind {
+                            ClauseKind.Requires => entry.requires->push(own cl_copy)
+                            ClauseKind.Ensures => entry.ensures->push(own cl_copy)
+                            ClauseKind.NoAlloc => {
+                                if entry.no_alloc != null {
+                                    if report_dup {
+                                        errors->push(
+                                            "${display_path}:${c.line}:${c.col}: duplicate `//@ no_alloc` annotation on function",
+                                        )
+                                    }
+                                } else {
+                                    entry.no_alloc = own cl_copy
                                 }
-                            } else {
-                                entry.no_panic = own clause
                             }
-                        }
-                        ClauseKind.Effects => {
-                            if entry.effects != null {
-                                if report_errors {
-                                    errors->push(
-                                        "${display_path}:${c.line}:${c.col}: duplicate `//@ effects` annotation on function",
-                                    )
+                            ClauseKind.NoPanic => {
+                                if entry.no_panic != null {
+                                    if report_dup {
+                                        errors->push(
+                                            "${display_path}:${c.line}:${c.col}: duplicate `//@ no_panic` annotation on function",
+                                        )
+                                    }
+                                } else {
+                                    entry.no_panic = own cl_copy
                                 }
-                            } else {
-                                entry.effects = own clause
                             }
-                        }
-                        ClauseKind.Equivalent => {
-                            if entry.equivalent != null {
-                                if report_errors {
-                                    errors->push(
-                                        "${display_path}:${c.line}:${c.col}: duplicate `//@ equivalent` annotation on function",
-                                    )
+                            ClauseKind.Effects => {
+                                if entry.effects != null {
+                                    if report_dup {
+                                        errors->push(
+                                            "${display_path}:${c.line}:${c.col}: duplicate `//@ effects` annotation on function",
+                                        )
+                                    }
+                                } else {
+                                    entry.effects = own cl_copy
                                 }
-                            } else {
-                                entry.equivalent = own clause
                             }
-                        }
-                        ClauseKind.Lemma => {
-                            if entry.is_lemma != null {
-                                if report_errors {
-                                    errors->push(
-                                        "${display_path}:${c.line}:${c.col}: duplicate `//@ lemma` annotation on function",
-                                    )
+                            ClauseKind.Equivalent => {
+                                if entry.equivalent != null {
+                                    if report_dup {
+                                        errors->push(
+                                            "${display_path}:${c.line}:${c.col}: duplicate `//@ equivalent` annotation on function",
+                                        )
+                                    }
+                                } else {
+                                    entry.equivalent = own cl_copy
                                 }
-                            } else {
-                                entry.is_lemma = own clause
                             }
+                            ClauseKind.Lemma => {
+                                if entry.is_lemma != null {
+                                    if report_dup {
+                                        errors->push(
+                                            "${display_path}:${c.line}:${c.col}: duplicate `//@ lemma` annotation on function",
+                                        )
+                                    }
+                                } else {
+                                    entry.is_lemma = own cl_copy
+                                }
+                            }
+                            ClauseKind.Consumes => entry.consumes->push(own cl_copy)
+                            ClauseKind.Modifies => entry.modifies->push(own cl_copy)
+                            _ => {}
                         }
-                        ClauseKind.Consumes => entry.consumes->push(own clause)
-                        ClauseKind.Modifies => entry.modifies->push(own clause)
-                        _ => {}
                     }
                 }
             }
@@ -1555,14 +1591,13 @@ fn (unit: LoadedUnit).bind_file_contracts(
                     }
                     continue
                 }
-                var owner_idx: ?usize = null
+                var owners = List<usize>.new()
                 for fi in 0..<fn_rows.len() {
                     if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
-                        owner_idx = fi
-                        break
+                        owners->push(fi)
                     }
                 }
-                if owner_idx == null {
+                if owners.len() == 0 {
                     if report_errors {
                         errors->push(
                             "${display_path}:${c.line}:${c.col}: `//@ invariant` must directly precede a `struct` or appear before a `for` loop inside a function",
@@ -1570,10 +1605,24 @@ fn (unit: LoadedUnit).bind_file_contracts(
                     }
                     continue
                 }
-                let row: usize = fn_rows[owner_idx]
-                let entry: ?mut FnContracts = mut by_fn->get(row)
-                if entry != null {
-                    entry.invariants->push(own clause)
+                for owner_idx in owners {
+                    let row: usize = fn_rows[owner_idx]
+                    let entry: ?mut FnContracts = mut by_fn->get(row)
+                    if entry != null {
+                        entry.invariants->push(
+                            ContractClause{
+                                kind: clause.kind,
+                                line: clause.line,
+                                col: clause.col,
+                                raw: clause.raw.clone(),
+                                expr: clause.expr,
+                                int_arg: clause.int_arg,
+                                text_arg: clause.text_arg.clone(),
+                                list_arg: clause.list_arg.clone(),
+                                brace_depth: clause.brace_depth,
+                            },
+                        )
+                    }
                 }
             }
             ClauseKind.Decreases => {
@@ -1585,14 +1634,13 @@ fn (unit: LoadedUnit).bind_file_contracts(
                     }
                     continue
                 }
-                var owner_idx: ?usize = null
+                var owners = List<usize>.new()
                 for fi in 0..<fn_rows.len() {
                     if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
-                        owner_idx = fi
-                        break
+                        owners->push(fi)
                     }
                 }
-                if owner_idx == null {
+                if owners.len() == 0 {
                     if report_errors {
                         errors->push(
                             "${display_path}:${c.line}:${c.col}: `//@ decreases` must appear before a `for` loop inside a function",
@@ -1600,10 +1648,24 @@ fn (unit: LoadedUnit).bind_file_contracts(
                     }
                     continue
                 }
-                let row: usize = fn_rows[owner_idx]
-                let entry: ?mut FnContracts = mut by_fn->get(row)
-                if entry != null {
-                    entry.decreases->push(own clause)
+                for owner_idx in owners {
+                    let row: usize = fn_rows[owner_idx]
+                    let entry: ?mut FnContracts = mut by_fn->get(row)
+                    if entry != null {
+                        entry.decreases->push(
+                            ContractClause{
+                                kind: clause.kind,
+                                line: clause.line,
+                                col: clause.col,
+                                raw: clause.raw.clone(),
+                                expr: clause.expr,
+                                int_arg: clause.int_arg,
+                                text_arg: clause.text_arg.clone(),
+                                list_arg: clause.list_arg.clone(),
+                                brace_depth: clause.brace_depth,
+                            },
+                        )
+                    }
                 }
             }
             ClauseKind.GhostLet, ClauseKind.GhostSet => {

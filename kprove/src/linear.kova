@@ -116,11 +116,17 @@ fn (unit: LoadedUnit).must_consume_name_depth(
     return null
 }
 
+struct LinLoopFrame {
+    before: LinState,
+    breaks: List<LinState>,
+}
+
 struct LinCtx {
     tracked: Map<u32, String> = Map<u32, String>.new(),
     names: Map<u32, String> = Map<u32, String>.new(),
     is_fallible: Set<u32> = Set<u32>.new(),
     is_optional: Set<u32> = Set<u32>.new(),
+    loop_frames: List<LinLoopFrame> = List<LinLoopFrame>.new(),
     issue: ?StaticIssue = null,
 }
 
@@ -573,7 +579,65 @@ fn (unit: LoadedUnit).lin_stmts(
                 ctx->check_none_live(st, s.loc.line, s.loc.col, "`panic`")
                 st.terminated = true
             }
-            checked::Stmt.Break, checked::Stmt.Continue => st.terminated = true
+            checked::Stmt.Break => {
+                if ctx.loop_frames.len() > 0 {
+                    let top_idx: usize = ctx.loop_frames.len() - 1
+                    let before: LinState = ctx.loop_frames[top_idx].before.clone_lin()
+                    for kv in st.states.entries() {
+                        if kv.value != LIN_DEAD && before.get_state(kv.key) == LIN_DEAD {
+                            let lname: String = ctx.local_name(kv.key)
+                            let tname: String = ctx.type_label(kv.key)
+                            ctx->fail(
+                                fallback_line,
+                                1,
+                                "`${lname}: ${tname}` must be consumed before `break`",
+                                "`break` drops unconsumed loop-local `//@ must_consume` resource `${lname}` of type `${tname}`",
+                            )
+                            st.terminated = true
+                            return
+                        }
+                    }
+                    var bcopy: LinState = st.clone_lin()
+                    bcopy.terminated = false
+                    ctx.loop_frames[top_idx].breaks->push(own bcopy)
+                }
+                st.terminated = true
+            }
+            checked::Stmt.Continue => {
+                if ctx.loop_frames.len() > 0 {
+                    let top_idx: usize = ctx.loop_frames.len() - 1
+                    let before: LinState = ctx.loop_frames[top_idx].before.clone_lin()
+                    for kv in st.states.entries() {
+                        if kv.value != LIN_DEAD && before.get_state(kv.key) == LIN_DEAD {
+                            let lname: String = ctx.local_name(kv.key)
+                            let tname: String = ctx.type_label(kv.key)
+                            ctx->fail(
+                                fallback_line,
+                                1,
+                                "`${lname}: ${tname}` must be consumed before `continue`",
+                                "`continue` drops unconsumed loop-local `//@ must_consume` resource `${lname}` of type `${tname}`",
+                            )
+                            st.terminated = true
+                            return
+                        }
+                    }
+                    for kv in before.states.entries() {
+                        if kv.value != LIN_DEAD && st.get_state(kv.key) != kv.value {
+                            let lname: String = ctx.local_name(kv.key)
+                            let tname: String = ctx.type_label(kv.key)
+                            ctx->fail(
+                                fallback_line,
+                                1,
+                                "`${lname}: ${tname}` cannot be consumed before `continue`",
+                                "`continue` consumes outer `//@ must_consume` resource `${lname}` without exiting loop",
+                            )
+                            st.terminated = true
+                            return
+                        }
+                    }
+                }
+                st.terminated = true
+            }
             checked::Stmt.Block => unit.lin_stmts(bound, mut ctx, s.stmts, mut st, fallback_line)
             checked::Stmt.If => {
                 let conds: []checked::ExprId = unit.module.bodies.item_run(s.conds)
@@ -625,9 +689,31 @@ fn (unit: LoadedUnit).lin_stmts(
             }
             checked::Stmt.Match => {
                 unit.lin_expr(bound, mut ctx, s.match_.subject, mut st, fallback_line)
+                // Narrow fallible `match r.error { null => ..., Err => ... }` and optional
+                // `match opt { null => ..., _ => ... }` so error / null arms know `r` is dead.
+                var subj_err_local: ?u32 = null
+                var subj_opt_local: ?u32 = null
+                let se: checked::Expr = unit.module.bodies.expr(s.match_.subject)
+                match se.kind {
+                    checked::ExprKind.ErrorOf => {
+                        let inner: ?u32 = unit.extract_direct_local(se.kind.operand)
+                        if inner != null && ctx.is_fallible.contains(inner) {
+                            subj_err_local = inner
+                        }
+                    }
+                    checked::ExprKind.Local => {
+                        if ctx.is_optional.contains(se.kind.local) {
+                            subj_opt_local = se.kind.local
+                        }
+                    }
+                    _ => {}
+                }
                 var joined: ?LinState = null
                 for b in unit.module.bodies.block_run(s.match_.blocks) {
                     var bst: LinState = st.clone_lin()
+                    if subj_err_local != null {
+                        bst.states->put(subj_err_local, LIN_DEAD)
+                    }
                     unit.lin_stmts(bound, mut ctx, b.stmts, mut bst, fallback_line)
                     if joined == null {
                         joined = own bst
@@ -637,6 +723,9 @@ fn (unit: LoadedUnit).lin_stmts(
                 }
                 if s.match_.null_block != null {
                     var nst: LinState = st.clone_lin()
+                    if subj_opt_local != null {
+                        nst.states->put(subj_opt_local, LIN_DEAD)
+                    }
                     let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
                     unit.lin_stmts(bound, mut ctx, nb.stmts, mut nst, fallback_line)
                     if joined == null {
@@ -677,8 +766,10 @@ fn (unit: LoadedUnit).lin_loop_body(
     fallback_line: u32,
 ) {
     let before: LinState = st.clone_lin()
+    ctx.loop_frames->push(LinLoopFrame{ before: before.clone_lin(), breaks: List<LinState>.new() })
     var iter_st: LinState = st.clone_lin()
     unit.lin_stmts(bound, mut ctx, body_stmts, mut iter_st, fallback_line)
+    let popped: ?LinLoopFrame = ctx.loop_frames->pop()
     if ctx.issue != null {
         return
     }
@@ -712,7 +803,13 @@ fn (unit: LoadedUnit).lin_loop_body(
             }
         }
     }
-    st.* = before.join_lin_states(iter_st)
+    var joined: LinState = before.join_lin_states(iter_st)
+    if popped != null {
+        for br in popped.breaks {
+            joined = joined.join_lin_states(br)
+        }
+    }
+    st.* = own joined
 }
 
 pub fn (unit: LoadedUnit).check_fn_must_consume(bound: BoundContracts, fn_row: usize) ?StaticIssue {

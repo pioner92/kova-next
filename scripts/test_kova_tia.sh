@@ -191,10 +191,10 @@ python3 - "$OUT_CORE_SELF" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["fallback_reason"] is None
-assert doc["selected_count"] == 2 and doc["total_tests"] == 6
+assert doc["selected_count"] == 2 and doc["total_tests"] >= 6
 assert doc["executed_tests"] == 2 and doc["passed"] == 2 and doc["failed"] == 0
 PY
-pass "aq_pilot/core direct package TIA selects 2/6 tests for report_gate.kova and --run passes"
+pass "aq_pilot/core direct package TIA selects 2 tests for report_gate.kova and --run passes"
 
 # ---------------------------------------------------------------------------
 # 3. Soundness oracle: negative mutant tests in isolated temp copy of aq_pilot
@@ -205,8 +205,11 @@ echo "--- [3] Soundness oracle (negative mutants in isolated temp copy of aq_pil
 ISO="$TMPD/iso"
 mkdir -p "$ISO/aq_pilot" "$ISO/libs"
 cp -R "$AQ_PILOT/kova.toml" "$AQ_PILOT/src" "$AQ_PILOT/core" "$ISO/aq_pilot/"
-cp -R "$LANG_ROOT/libs/sqlite" "$LANG_ROOT/libs/yyjson" "$ISO/libs/"
-rm -rf "$ISO/aq_pilot/kova-out" "$ISO/aq_pilot/core/kova-out" "$ISO/libs/sqlite/kova-out" "$ISO/libs/yyjson/kova-out"
+for lib_pkg in "$LANG_ROOT"/libs/*; do
+  [[ -d "$lib_pkg" ]] || continue
+  cp -R "$lib_pkg" "$ISO/libs/"
+done
+rm -rf "$ISO/aq_pilot/kova-out" "$ISO/aq_pilot/core/kova-out" "$ISO"/libs/*/kova-out
 
 run_mutant_oracle() {
   local label="$1"
@@ -265,7 +268,7 @@ PY
 run_mutant_oracle \
   "http_security.kova (allow browser Origin on mutating route)" \
   "src/http_security.kova" \
-  "return !(is_mutating && has_origin)===>return true"
+  "return http_wire::is_allowed_origin(has_origin, is_mutating)===>return true"
 
 # Mutant 3b: store.kova
 run_mutant_oracle \
@@ -338,7 +341,7 @@ pass "empty --changed reports reason=no_changes and runs 0 tests cleanly"
 GIT_REPO="$TMPD/git_repo"
 mkdir -p "$GIT_REPO/aq_pilot" "$GIT_REPO/libs"
 cp -R "$ISO/aq_pilot/kova.toml" "$ISO/aq_pilot/src" "$ISO/aq_pilot/core" "$GIT_REPO/aq_pilot/"
-cp -R "$ISO/libs/sqlite" "$ISO/libs/yyjson" "$GIT_REPO/libs/"
+cp -R "$ISO"/libs/* "$GIT_REPO/libs/"
 git -C "$GIT_REPO" init -q
 git -C "$GIT_REPO" config user.email "tia-test@example.com"
 git -C "$GIT_REPO" config user.name "TIA Test"

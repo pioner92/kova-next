@@ -90,7 +90,8 @@ KOVA_KEYWORDS: set[str] = {
 KBIND_KOVA_HEADER_PREFIX = "//! Auto-generated Kova bindings for `"
 KBIND_KOVA_HEADER_SUFFIX = "` via `kbind`."
 
-INCLUDE_DIRECTIVE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
+INCLUDE_DIRECTIVE_RE = re.compile(r'^\s*#\s*(?:include|import)\s*([<"])([^>"]+)[>"]')
+FRAMEWORK_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 SYSTEM_INCLUDE_PREFIXES = (
     "/Applications/",
     "/Library/Developer/",
@@ -2666,6 +2667,34 @@ def sync_owned_kova_sources(gen_dir: Path, src_dir: Path, current_kova_path: Pat
     write_if_changed(manifest_path, manifest_text)
 
 
+def validate_frameworks(frameworks: list[str]) -> list[str]:
+    """Validates Apple framework names against `[A-Za-z0-9_]+` and deduplicates preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in frameworks:
+        if not FRAMEWORK_NAME_RE.fullmatch(raw):
+            raise ValueError(
+                f"invalid Apple framework name `{raw}`: must match [A-Za-z0-9_]+ "
+                "(no leading `-`, slashes, spaces, or linker flags)"
+            )
+        if raw not in seen:
+            seen.add(raw)
+            out.append(raw)
+    return out
+
+
+def validate_objc_sources(objc_paths: list[Path]) -> list[Path]:
+    """Validates Objective-C `.m` source paths exist and have `.m` extension."""
+    validated: list[Path] = []
+    for p in objc_paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"Objective-C source not found: {p}")
+        if p.suffix != ".m":
+            raise ValueError(f"Objective-C source `{p}` must have `.m` extension")
+        validated.append(p)
+    return validated
+
+
 def validate_prebuilt_libs(prebuilt_paths: list[Path], prefix: str) -> list[str]:
     """Validates prebuilt library existence and rejects collisions with the bridge archive (R4-022)."""
     bridge_lib_name = f"{prefix}_bridge"
@@ -2801,23 +2830,31 @@ def build_static_lib(
     std: str = "c++20",
     sanitize: bool = False,
     force: bool = False,
+    objc_sources: Optional[list[Path]] = None,
+    objc_compiler_ver: str = "",
+    objc_compiler_tgt: str = "",
 ) -> bool:
     obj_dir = out_lib.parent / ("obj_san" if sanitize else "obj")
     obj_dir.mkdir(parents=True, exist_ok=True)
 
-    # Deduplicate resolved sources while keeping deterministic order by relative key
-    unique_sources: list[tuple[str, Path]] = []
+    # Deduplicate resolved C++ and Objective-C sources while keeping deterministic order by relative key
+    unique_sources: list[tuple[str, str, Path]] = []  # (rel_key, lang, path)
     seen_src: set[Path] = set()
     for s in cpp_sources:
         sr = s.resolve()
         if sr in seen_src:
             continue
         seen_src.add(sr)
-        unique_sources.append((compute_source_key(sr, out_dir, src_root), sr))
-    unique_sources.sort(key=lambda item: item[0])
+        unique_sources.append((compute_source_key(sr, out_dir, src_root), "cpp", sr))
+    for s in (objc_sources or []):
+        sr = s.resolve()
+        if sr in seen_src:
+            continue
+        seen_src.add(sr)
+        unique_sources.append((compute_source_key(sr, out_dir, src_root), "objc", sr))
+    unique_sources.sort(key=lambda item: (item[0], item[1]))
 
-    base_flags = [
-        f"-std={std}",
+    common_flags = [
         "-O2",
         "-fPIC",
         f"-ffile-prefix-map={src_root.resolve()}=/kbind_src",
@@ -2825,19 +2862,30 @@ def build_static_lib(
         "-fdebug-compilation-dir=/kbind_build",
     ]
     if sanitize:
-        base_flags.extend(["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+        common_flags.extend(["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+
+    cpp_base_flags = [f"-std={std}"] + common_flags
+    objc_base_flags = ["-fobjc-arc"] + common_flags
 
     resolved_incs = [inc.resolve() for inc in include_dirs]
     inc_flags: list[str] = []
     for inc in resolved_incs:
         inc_flags.extend(["-I", str(inc)])
 
-    fp_flag_meta = [
+    cpp_fp_flag_meta = [
         compiler_ver,
         compiler_tgt,
         std,
         "san" if sanitize else "norm",
-        *[f for f in base_flags if not f.startswith("-ffile-prefix-map=")],
+        *[f for f in cpp_base_flags if not f.startswith("-ffile-prefix-map=")],
+        *inc_flags,
+    ]
+    objc_fp_flag_meta = [
+        objc_compiler_ver or compiler_ver,
+        objc_compiler_tgt or compiler_tgt,
+        "objc-arc",
+        "san" if sanitize else "norm",
+        *[f for f in objc_base_flags if not f.startswith("-ffile-prefix-map=")],
         *inc_flags,
     ]
 
@@ -2845,8 +2893,12 @@ def build_static_lib(
     all_deps: set[Path] = set()
     obj_entries: list[str] = []
     any_recompiled = False
+    has_objc = False
 
-    for rel_key, src in unique_sources:
+    for rel_key, lang, src in unique_sources:
+        is_objc = lang == "objc"
+        if is_objc:
+            has_objc = True
         stem = make_object_stem(src, rel_key)
         obj = obj_dir / f"{stem}.o"
         dep_path = obj_dir / f"{stem}.d"
@@ -2865,34 +2917,37 @@ def build_static_lib(
             compile_cwd = src.parent
             compile_src_arg = src.name
 
-        obj_meta = fp_flag_meta + [rel_key]
+        fp_tag = "kbind-objc-obj-v1" if is_objc else "kbind-obj-v3"
+        obj_meta = (objc_fp_flag_meta if is_objc else cpp_fp_flag_meta) + [lang, rel_key]
         cache_hit = False
         cached_deps: list[Path] = []
         if not force and obj.exists() and dep_path.exists() and obj_fp_path.exists():
             cached_deps = parse_depfile(dep_path, base_dir=compile_cwd)
             if cached_deps and all(d.is_file() for d in cached_deps):
                 res_snapshot = compute_include_resolution_snapshot(cached_deps, resolved_incs)
-                expected_fp = compute_fingerprint("kbind-obj-v3", obj_meta + res_snapshot, cached_deps)
+                expected_fp = compute_fingerprint(fp_tag, obj_meta + res_snapshot, cached_deps)
                 if obj_fp_path.read_text(encoding="utf-8").strip() == expected_fp:
                     cache_hit = True
                     all_deps.update(cached_deps)
                     obj_entries.append(f"{obj.name}:{expected_fp}")
 
         if not cache_hit:
+            compiler_bin = "clang" if is_objc else "clang++"
+            lang_flags = objc_base_flags if is_objc else cpp_base_flags
             cmd = (
-                ["clang++"]
-                + base_flags
+                [compiler_bin]
+                + lang_flags
                 + inc_flags
                 + ["-MMD", "-MF", str(dep_path), "-c", compile_src_arg, "-o", str(obj)]
             )
             proc = subprocess.run(cmd, cwd=compile_cwd, capture_output=True, text=True)
             if proc.returncode != 0:
-                raise RuntimeError(f"clang++ compile failed for {src}:\n{proc.stderr}")
+                raise RuntimeError(f"{compiler_bin} compile failed for {src}:\n{proc.stderr}")
             new_deps = parse_depfile(dep_path, base_dir=compile_cwd) if dep_path.exists() else [src]
             if src not in new_deps:
                 new_deps.append(src)
             res_snapshot = compute_include_resolution_snapshot(new_deps, resolved_incs)
-            obj_fp = compute_fingerprint("kbind-obj-v3", obj_meta + res_snapshot, new_deps)
+            obj_fp = compute_fingerprint(fp_tag, obj_meta + res_snapshot, new_deps)
             obj_fp_path.write_text(obj_fp + "\n", encoding="utf-8")
             all_deps.update(new_deps)
             obj_entries.append(f"{obj.name}:{obj_fp}")
@@ -2900,9 +2955,12 @@ def build_static_lib(
 
         objs.append(obj)
 
+    lib_meta = list(cpp_fp_flag_meta)
+    if has_objc:
+        lib_meta.extend(["objc-enabled"] + objc_fp_flag_meta)
     lib_fp = compute_fingerprint(
         "kbind-lib-v3",
-        fp_flag_meta + [out_lib.name] + sorted(obj_entries),
+        lib_meta + [out_lib.name] + sorted(obj_entries),
         sorted(all_deps),
     )
     fp_path = out_lib.parent / f"{out_lib.name}.sha256"
@@ -2996,6 +3054,18 @@ def main(argv: list[str]) -> int:
         help="C++ implementation .cpp files to compile into bridge static lib",
     )
     parser.add_argument(
+        "--objc-src",
+        action="append",
+        default=[],
+        help="Objective-C .m source files to compile with clang -fobjc-arc into bridge static lib",
+    )
+    parser.add_argument(
+        "--framework",
+        action="append",
+        default=[],
+        help="Apple framework name ([A-Za-z0-9_]+) emitted into kova.toml [c] frameworks",
+    )
+    parser.add_argument(
         "--prebuilt-lib",
         action="append",
         default=[],
@@ -3046,8 +3116,18 @@ def main(argv: list[str]) -> int:
     prefix = args.prefix or f"{pkg_name}_cpp"
     include_dirs = [header.parent.resolve()] + [Path(d).resolve() for d in args.include_dir]
     user_cpp_sources = [Path(s).resolve() for s in args.cpp_src]
+    try:
+        user_objc_sources = validate_objc_sources([Path(s).resolve() for s in args.objc_src])
+        frameworks = validate_frameworks(args.framework)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"kbind: {exc}", file=sys.stderr)
+        return 2
 
-    src_roots = [str(header.parent)] + [str(s.parent) for s in user_cpp_sources]
+    src_roots = (
+        [str(header.parent)]
+        + [str(s.parent) for s in user_cpp_sources]
+        + [str(s.parent) for s in user_objc_sources]
+    )
     src_root = Path(os.path.commonpath(src_roots)).resolve()
 
     prebuilt_paths = [Path(p).resolve() for p in args.prebuilt_lib]
@@ -3102,6 +3182,7 @@ def main(argv: list[str]) -> int:
         f"allow_borrowed_ctor_args={args.allow_borrowed_ctor_args}",
         *[f"inc={d}" for d in include_dirs],
         *link_libs,
+        *[f"framework={fw}" for fw in frameworks],
     ]
 
     gen_cached = False
@@ -3152,7 +3233,17 @@ def main(argv: list[str]) -> int:
         write_if_changed(ch_path, h_text)
 
         libs_toml = ", ".join(f'"{l}"' for l in link_libs)
-        toml_text = f'name = "{pkg_name}"\nversion = "0.1.0"\n\n[c]\nlibs = [{libs_toml}]\n'
+        toml_lines = [
+            f'name = "{pkg_name}"',
+            'version = "0.1.0"',
+            "",
+            "[c]",
+            f"libs = [{libs_toml}]",
+        ]
+        if frameworks:
+            fws_toml = ", ".join(f'"{fw}"' for fw in frameworks)
+            toml_lines.append(f"frameworks = [{fws_toml}]")
+        toml_text = "\n".join(toml_lines) + "\n"
         write_if_changed(toml_path, toml_text)
 
         sync_owned_kova_sources(gen_dir, src_dir, kova_path)
@@ -3200,7 +3291,13 @@ def main(argv: list[str]) -> int:
             return 2
 
     if args.build:
+        if user_objc_sources and sys.platform != "darwin":
+            print("kbind: --objc-src is supported only on macOS (darwin)", file=sys.stderr)
+            return 2
         cpp_sources = [cpp_path] + user_cpp_sources
+        objc_compiler_ver, objc_compiler_tgt = (
+            get_compiler_identity("clang") if user_objc_sources else ("", "")
+        )
         lib_dir = out_dir / ("lib_san" if args.sanitize else "lib")
         lib_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -3220,6 +3317,9 @@ def main(argv: list[str]) -> int:
             std=args.std,
             sanitize=args.sanitize,
             force=args.force,
+            objc_sources=user_objc_sources,
+            objc_compiler_ver=objc_compiler_ver,
+            objc_compiler_tgt=objc_compiler_tgt,
         )
         if rebuilt:
             print(f"  built {out_lib}")

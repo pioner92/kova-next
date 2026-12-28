@@ -81,10 +81,116 @@ pub fn (kind: IntKind).smt_wrap(expr: String) String {
     return "(kova_wrap_u ${expr} ${m})"
 }
 
+pub fn (kind: FloatKind).name() String {
+    match kind {
+        FloatKind.F32 => return "f32"
+        FloatKind.F64 => return "f64"
+    }
+}
+
+pub fn (kind: FloatKind).smt_in_range(expr: String) String {
+    match kind {
+        FloatKind.F32 => return "(kova_f32_in_range ${expr})"
+        FloatKind.F64 => return "(kova_f64_in_range ${expr})"
+    }
+}
+
+pub struct FloatLitSmt {
+    pub real_smt: String,
+    pub is_finite: bool,
+}
+
+fn pow2_factor_smt(exp: u32) String {
+    var rem: u32 = exp
+    var parts = List<String>.new()
+    for rem > 0 {
+        let step: u32
+        if rem > 30 {
+            step = 30
+        } else {
+            step = rem
+        }
+        let v: u64 = u64(1) << u64(step)
+        parts->push("${v}.0")
+        rem -= step
+    }
+    if parts.len() == 0 {
+        return "1.0"
+    }
+    if parts.len() == 1 {
+        return parts[0].clone()
+    }
+    var out = "(*"
+    for p in parts {
+        out->append(" ")
+        out->append(p)
+    }
+    out->append(")")
+    return out
+}
+
+/// Decodes exact IEEE-754 binary64 bits into an SMT-LIB2 `Real` rational plus finite flag.
+pub fn ieee754_f64_bits_to_smt(bits: u64) FloatLitSmt {
+    let neg: bool = (bits >> 63) != 0
+    let exp_raw: u64 = (bits >> 52) & 2047
+    let frac: u64 = bits & 4503599627370495
+    if exp_raw == 2047 {
+        return FloatLitSmt{ real_smt: "0.0", is_finite: false }
+    }
+    if exp_raw == 0 && frac == 0 {
+        return FloatLitSmt{ real_smt: "0.0", is_finite: true }
+    }
+    var mant: u64 = 0
+    var exp2: i32 = 0
+    if exp_raw == 0 {
+        mant = frac
+        exp2 = -1074
+    } else {
+        mant = 4503599627370496 | frac
+        exp2 = i32(exp_raw) - 1075
+    }
+    for exp2 < 0 && (mant & 1) == 0 {
+        mant = mant >> 1
+        exp2 += 1
+    }
+    let abs_smt: String
+    if exp2 == 0 {
+        abs_smt = "${mant}.0"
+    } else if exp2 > 0 {
+        let f: String = pow2_factor_smt(u32(exp2))
+        abs_smt = "(* ${mant}.0 ${f})"
+    } else {
+        let f: String = pow2_factor_smt(u32(-exp2))
+        abs_smt = "(/ ${mant}.0 ${f})"
+    }
+    if neg {
+        return FloatLitSmt{ real_smt: "(- ${abs_smt})", is_finite: true }
+    }
+    return FloatLitSmt{ real_smt: own abs_smt, is_finite: true }
+}
+
 pub fn smt_preamble() String {
     var s = ""
     s->append("(set-option :produce-models true)\n")
     s->append("(set-logic ALL)\n")
+    // Opaque uninterpreted sort for parametric generic type parameters (`fn foo<T>(...)`)
+    s->append("(declare-sort KovaOpaque 0)\n")
+    // Finite bounds for pragmatic f32/f64 Real + finite verification
+    s->append(
+        "(define-fun kova_f32_in_range ((x Real)) Bool (and (<= (- 340282346638528859811704183484516925440.0) x) (<= x 340282346638528859811704183484516925440.0)))\n",
+    )
+    s->append("(define-fun kova_p10_20 () Real 100000000000000000000.0)\n")
+    s->append("(define-fun kova_p10_60 () Real (* kova_p10_20 kova_p10_20 kova_p10_20))\n")
+    s->append("(define-fun kova_p10_180 () Real (* kova_p10_60 kova_p10_60 kova_p10_60))\n")
+    s->append(
+        "(define-fun kova_f64_max () Real (* 179769313.48623157 kova_p10_180 kova_p10_60 kova_p10_60))\n",
+    )
+    s->append(
+        "(define-fun kova_f64_in_range ((x Real)) Bool (and (<= (- kova_f64_max) x) (<= x kova_f64_max)))\n",
+    )
+    s->append(
+        "(define-fun kova_real_trunc ((x Real)) Int (ite (>= x 0.0) (to_int x) (- (to_int (- x)))))\n",
+    )
     // Truncating division toward zero (matches Kova `/` and `%`, NOT SMT Euclidean div/mod)
     s->append("(define-fun kova_tdiv ((a Int) (b Int)) Int\n")
     s->append("  (ite (>= a 0)\n")

@@ -47,6 +47,27 @@ fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
             }
             return ScalarVal.Int{ smt: sym.clone(), kind: ty.kind }
         }
+        Ktype.Float => {
+            let fin_sym: String = "${sym}__fin"
+            ctx.decls->push("(declare-const ${sym} Real)")
+            ctx.decls->push("(declare-const ${fin_sym} Bool)")
+            let rng: String = "(=> ${fin_sym} ${ty.kind.smt_in_range(sym)})"
+            if guard_cond != null && guard_cond != "true" {
+                ctx.facts->push("(=> ${guard_cond} ${rng})")
+            } else {
+                ctx.facts->push(own rng)
+            }
+            if display_name != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_name.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ScalarVal.Float{ smt: sym.clone(), finite: own fin_sym, kind: ty.kind }
+        }
+        Ktype.TypeParam => {
+            ctx.decls->push("(declare-const ${sym} KovaOpaque)")
+            return ScalarVal.Opaque{ smt: sym.clone(), type_raw: ty.type_raw }
+        }
         Ktype.Bool => {
             ctx.decls->push("(declare-const ${sym} Bool)")
             if display_name != null {
@@ -115,6 +136,28 @@ fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
                         kind: ty.inner.kind,
                     }
                 }
+                OptInner.Float => {
+                    let fin_sym: String = "${sym}__fin"
+                    ctx.decls->push("(declare-const ${val_sym} Real)")
+                    ctx.decls->push("(declare-const ${fin_sym} Bool)")
+                    ctx.facts->push(
+                        "(=> (and ${vguard} ${fin_sym}) ${ty.inner.kind.smt_in_range(val_sym)})",
+                    )
+                    return ScalarVal.OptFloat{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        finite: own fin_sym,
+                        kind: ty.inner.kind,
+                    }
+                }
+                OptInner.Opaque => {
+                    ctx.decls->push("(declare-const ${val_sym} KovaOpaque)")
+                    return ScalarVal.OptOpaque{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        type_raw: ty.inner.type_raw,
+                    }
+                }
                 OptInner.Bool => {
                     ctx.decls->push("(declare-const ${val_sym} Bool)")
                     if display_name != null {
@@ -167,6 +210,16 @@ fn (ctx: mut VerifierCtx)->make_dummy_scalar_field(ty: Ktype, prefix: String) ?S
             ctx.decls->push("(declare-const ${sym} Int)")
             return ScalarVal.Int{ smt: own sym, kind: ty.kind }
         }
+        Ktype.Float => {
+            let fin_sym: String = "${sym}__fin"
+            ctx.decls->push("(declare-const ${sym} Real)")
+            ctx.decls->push("(declare-const ${fin_sym} Bool)")
+            return ScalarVal.Float{ smt: own sym, finite: own fin_sym, kind: ty.kind }
+        }
+        Ktype.TypeParam => {
+            ctx.decls->push("(declare-const ${sym} KovaOpaque)")
+            return ScalarVal.Opaque{ smt: own sym, type_raw: ty.type_raw }
+        }
         Ktype.Bool => {
             ctx.decls->push("(declare-const ${sym} Bool)")
             return ScalarVal.Bool{ smt: own sym }
@@ -197,6 +250,25 @@ fn (ctx: mut VerifierCtx)->make_dummy_scalar_field(ty: Ktype, prefix: String) ?S
                         is_some: own some_sym,
                         smt: own val_sym,
                         kind: ty.inner.kind,
+                    }
+                }
+                OptInner.Float => {
+                    let fin_sym: String = "${sym}__fin"
+                    ctx.decls->push("(declare-const ${val_sym} Real)")
+                    ctx.decls->push("(declare-const ${fin_sym} Bool)")
+                    return ScalarVal.OptFloat{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        finite: own fin_sym,
+                        kind: ty.inner.kind,
+                    }
+                }
+                OptInner.Opaque => {
+                    ctx.decls->push("(declare-const ${val_sym} KovaOpaque)")
+                    return ScalarVal.OptOpaque{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        type_raw: ty.inner.type_raw,
                     }
                 }
                 OptInner.Bool => {

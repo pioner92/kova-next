@@ -1,0 +1,363 @@
+//! Linear `//@ must_consume` / `//@ consumes` protocol for Metal-style GPU command buffers
+//! and render-pass encoders, plus deterministic RAII `GpuBufferHandle` (`std::Cleanup`).
+//!
+//! Every `CommandBufferToken` must be terminated via `commit_command_buffer()` or
+//! `abort_command_buffer(mut ring)` on every control-flow path, and every `RenderPassToken`
+//! must be terminated via `end_render_pass()` before returning or aborting.
+
+import std
+
+/// Errors returned by GPU command encoding, frame-ring acquisition, and buffer writes.
+pub enum GpuError implements std::Error, std::Equality {
+    DeviceLost,
+    RingFull,
+    EncodingFailed,
+    BufferOverflow,
+}
+
+/// Linear token representing an active GPU command buffer bound to one triple-buffer slot.
+///
+/// Must be explicitly consumed via `commit_command_buffer()` or `abort_command_buffer(mut ring)`
+/// along every control-flow path.
+//@ must_consume
+pub struct CommandBufferToken {
+    pub id: u64,
+    pub slot: usize,
+    pub committed: bool,
+}
+
+/// Linear token representing an open Metal-style render-pass encoder.
+///
+/// Must be explicitly consumed via `end_render_pass()` along every control-flow path.
+//@ must_consume
+pub struct RenderPassToken {
+    pub cmd_id: u64,
+    pub draw_calls: u32,
+    pub ended: bool,
+}
+
+/// Acquires the next free triple-buffer slot and opens a linear `CommandBufferToken`.
+///
+/// Returns `GpuError.RingFull` if all slots at the ring head are still busy in flight.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.error == null ==> (result.slot < MAX_IN_FLIGHT && result.id == ring.frame_seq && !result.committed && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
+//@ ensures (result.error == null && result.slot == 0) ==> (!old(ring.slot0_busy) && ring.slot0_busy && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures (result.error == null && result.slot == 1) ==> (!old(ring.slot1_busy) && ring.slot1_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures (result.error == null && result.slot == 2) ==> (!old(ring.slot2_busy) && ring.slot2_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy))
+//@ ensures result.error != null ==> (result.error == GpuError.RingFull && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq))
+pub fn (ring: mut FrameRingState)->begin_command_buffer() CommandBufferToken!GpuError {
+    let slot: ?usize = ring->acquire_frame_slot()
+    if slot == null {
+        return GpuError.RingFull
+    }
+    return CommandBufferToken{ id: ring.frame_seq, slot: slot, committed: false }
+}
+
+/// Opens a linear `RenderPassToken` associated with `cmd` (borrowing `cmd` so the caller
+/// remains responsible for committing or aborting `cmd` after ending the pass).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.cmd_id == cmd.id && result.draw_calls == 0 && !result.ended
+pub fn (cmd: CommandBufferToken).begin_render_pass() RenderPassToken {
+    return RenderPassToken{ cmd_id: cmd.id, draw_calls: 0, ended: false }
+}
+
+/// Records one draw call with `vertices` vertices into an open render pass.
+///
+/// Uses saturating increment on `draw_calls` so overflow panics are impossible.
+/// Returns `false` if the pass is already ended or `vertices == 0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (old(pass.ended) || vertices == 0) ==> (!result && pass.draw_calls == old(pass.draw_calls))
+//@ ensures (!old(pass.ended) && vertices > 0 && old(pass.draw_calls) < u32.MAX) ==> (result && pass.draw_calls == old(pass.draw_calls) + 1)
+//@ ensures (!old(pass.ended) && vertices > 0 && old(pass.draw_calls) == u32.MAX) ==> (result && pass.draw_calls == u32.MAX)
+//@ ensures pass.cmd_id == old(pass.cmd_id) && pass.ended == old(pass.ended)
+pub fn (pass: mut RenderPassToken)->record_draw(vertices: u32) bool {
+    if pass.ended || vertices == 0 {
+        return false
+    }
+    if pass.draw_calls < u32.MAX {
+        pass.draw_calls += 1
+    }
+    return true
+}
+
+/// Explicitly consumes `RenderPassToken` and returns the total recorded draw-call count.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ consumes pass
+//@ ensures result == pass.draw_calls
+pub fn (pass: RenderPassToken).end_render_pass() u32 {
+    return pass.draw_calls
+}
+
+/// Explicitly consumes `CommandBufferToken` on submission and returns its frame sequence ID.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ consumes cmd
+//@ ensures result == cmd.id
+pub fn (cmd: CommandBufferToken).commit_command_buffer() u64 {
+    return cmd.id
+}
+
+/// Explicitly consumes `CommandBufferToken` on an error/abort path and releases its
+/// acquired frame slot back to `ring`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ consumes cmd
+//@ ensures result ==> cmd.slot < MAX_IN_FLIGHT
+//@ ensures cmd.slot == 0 ==> (!ring.slot0_busy && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures cmd.slot == 1 ==> (!ring.slot1_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures cmd.slot == 2 ==> (!ring.slot2_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy))
+//@ ensures cmd.slot >= MAX_IN_FLIGHT ==> (!result && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq)
+pub fn (cmd: CommandBufferToken).abort_command_buffer(ring: mut FrameRingState) bool {
+    return ring->complete_frame_slot(cmd.slot)
+}
+
+/// End-to-end verified frame encoding and submission protocol.
+///
+/// Demonstrates BOTH:
+/// - Happy path: `begin_command_buffer` -> `begin_render_pass` -> draw loop -> `end_render_pass` -> `commit_command_buffer`.
+/// - Error path (`fail_mid_frame`): `end_render_pass` -> `abort_command_buffer` before returning `GpuError.EncodingFailed`,
+///   guaranteeing zero leaked linear tokens and exact frame-ring slot conservation.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures fail_mid_frame ==> (result.error != null && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures result.error == null ==> (!fail_mid_frame && result == draw_count && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
+pub fn (ring: mut FrameRingState)->submit_verified_frame(
+    draw_count: u32,
+    fail_mid_frame: bool,
+) u32!GpuError {
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    var pass: RenderPassToken = cmd.begin_render_pass()
+    var i: u32 = 0
+    //@ invariant i <= draw_count && pass.draw_calls == i && !pass.ended && pass.cmd_id == cmd.id
+    //@ decreases draw_count - i
+    for i < draw_count {
+        pass->record_draw(3)
+        i += 1
+    }
+    if fail_mid_frame {
+        pass.end_render_pass()
+        cmd.abort_command_buffer(mut ring)
+        return GpuError.EncodingFailed
+    }
+    let submitted_draws: u32 = pass.end_render_pass()
+    cmd.commit_command_buffer()
+    return submitted_draws
+}
+
+/// Safe RAII wrapper for a 256-byte-aligned Metal-style GPU constant buffer.
+///
+/// Implements `std::Cleanup` so buffer state is deterministically released on scope exit,
+/// and validates every write against `is_metal_aligned_range` before mutating state or
+/// copying bytes into backing storage.
+pub struct GpuBufferHandle implements std::Cleanup {
+    pub id: u64,
+    pub byte_len: usize,
+    pub bytes_written: usize,
+    pub write_count: u32,
+    pub last_offset: usize,
+    pub last_size: usize,
+    pub checksum: u64,
+    pub active: bool,
+}
+
+/// Allocates a new RAII `GpuBufferHandle` whose capacity is rounded up to a 256-byte
+/// Metal alignment boundary. Returns `GpuError.BufferOverflow` if `requested_bytes == 0`
+/// or alignment rounding overflows `usize`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures requested_bytes == 0 ==> result.error == GpuError.BufferOverflow
+//@ ensures result.error == null ==> (result.id == id && result.active && result.byte_len >= requested_bytes && result.byte_len % METAL_BUFFER_ALIGN == 0 && result.bytes_written == 0 && result.write_count == 0)
+pub fn GpuBufferHandle.new(id: u64, requested_bytes: usize) GpuBufferHandle!GpuError {
+    if requested_bytes == 0 {
+        return GpuError.BufferOverflow
+    }
+    let aligned: ?usize = aligned_metal_stride(requested_bytes)
+    if aligned == null {
+        return GpuError.BufferOverflow
+    }
+    return GpuBufferHandle{
+        id: id,
+        byte_len: aligned,
+        bytes_written: 0,
+        write_count: 0,
+        last_offset: 0,
+        last_size: 0,
+        checksum: 0,
+        active: true,
+    }
+}
+
+/// Returns `true` iff this buffer handle has not been released or cleaned up.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> b.active
+pub fn (b: GpuBufferHandle).is_active() bool {
+    return b.active
+}
+
+/// Returns the aligned byte capacity of this GPU buffer handle.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == b.byte_len
+pub fn (b: GpuBufferHandle).capacity() usize {
+    return b.byte_len
+}
+
+/// Validates Metal 256-byte offset alignment and overflow-free bounds for `data` at `offset`,
+/// updates handle write metadata and saturating byte checksum, and returns the end offset.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !old(b.active) ==> result.error == GpuError.DeviceLost
+//@ ensures (old(b.active) && !is_metal_aligned_range(offset, data.len(), old(b.byte_len))) ==> result.error == GpuError.BufferOverflow
+//@ ensures result.error == null ==> (old(b.active) && offset % METAL_BUFFER_ALIGN == 0 && result == offset + data.len() && result <= b.byte_len && b.active && b.last_offset == offset && b.last_size == data.len())
+pub fn (b: mut GpuBufferHandle)->write_aligned(offset: usize, data: []u8) usize!GpuError {
+    if !b.active {
+        return GpuError.DeviceLost
+    }
+    let n: usize = data.len()
+    if !is_metal_aligned_range(offset, n, b.byte_len) {
+        return GpuError.BufferOverflow
+    }
+    let end_offset: usize = offset + n
+    var acc: u64 = b.checksum
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let byte_val: u64 = u64(data[i])
+        if acc <= u64.MAX - byte_val {
+            acc += byte_val
+        } else {
+            acc = u64.MAX
+        }
+        i += 1
+    }
+    b.checksum = acc
+    b.last_offset = offset
+    b.last_size = n
+    if end_offset > b.bytes_written {
+        b.bytes_written = end_offset
+    }
+    if b.write_count < u32.MAX {
+        b.write_count += 1
+    }
+    return end_offset
+}
+
+/// Validates alignment and bounds against both the handle capacity and caller-owned `backing`
+/// slice, copies `data` into `backing[offset ..< offset + data.len()]`, and updates metadata.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !old(b.active) ==> result.error == GpuError.DeviceLost
+//@ ensures result.error == null ==> (old(b.active) && offset % METAL_BUFFER_ALIGN == 0 && result == offset + data.len() && result <= b.byte_len && result <= backing.len() && b.active && (forall j in 0..<data.len(): backing[offset + j] == data[j]))
+pub fn (b: mut GpuBufferHandle)->write_aligned_into(
+    offset: usize,
+    data: []u8,
+    backing: mut []u8,
+) usize!GpuError {
+    if !b.active {
+        return GpuError.DeviceLost
+    }
+    let n: usize = data.len()
+    if !is_metal_aligned_range(offset, n, b.byte_len) {
+        return GpuError.BufferOverflow
+    }
+    if !is_metal_aligned_range(offset, n, backing.len()) {
+        return GpuError.BufferOverflow
+    }
+    let end_offset: usize = offset + n
+    var acc: u64 = b.checksum
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant forall j in 0..<i: backing[offset + j] == data[j]
+    //@ decreases n - i
+    for i < n {
+        let bv: u8 = data[i]
+        backing[offset + i] = bv
+        let byte_val: u64 = u64(bv)
+        if acc <= u64.MAX - byte_val {
+            acc += byte_val
+        } else {
+            acc = u64.MAX
+        }
+        i += 1
+    }
+    b.checksum = acc
+    b.last_offset = offset
+    b.last_size = n
+    if end_offset > b.bytes_written {
+        b.bytes_written = end_offset
+    }
+    if b.write_count < u32.MAX {
+        b.write_count += 1
+    }
+    return end_offset
+}
+
+/// Explicitly releases the GPU buffer handle before scope exit (idempotent).
+///
+/// Returns `true` on the first release and `false` if already released.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !b.active && b.byte_len == 0 && b.bytes_written == 0 && b.last_offset == 0 && b.last_size == 0 && b.checksum == 0
+//@ ensures result <==> old(b.active)
+pub fn (b: mut GpuBufferHandle)->release() bool {
+    let was_active: bool = b.active
+    b.active = false
+    b.byte_len = 0
+    b.bytes_written = 0
+    b.last_offset = 0
+    b.last_size = 0
+    b.checksum = 0
+    return was_active
+}
+
+/// Deterministic `std::Cleanup` destructor invoked automatically when `GpuBufferHandle` exits scope.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !b.active && b.byte_len == 0 && b.bytes_written == 0 && b.last_offset == 0 && b.last_size == 0 && b.checksum == 0
+fn (b: mut GpuBufferHandle)->cleanup() {
+    b.active = false
+    b.byte_len = 0
+    b.bytes_written = 0
+    b.last_offset = 0
+    b.last_size = 0
+    b.checksum = 0
+}
+
+/// Scoped helper demonstrating RAII `GpuBufferHandle` acquisition, aligned upload into `backing`,
+/// and automatic `std::Cleanup` execution on both success and error exit paths.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.error == null ==> (offset % METAL_BUFFER_ALIGN == 0 && result == offset + payload.len() && result <= backing.len() && (forall j in 0..<payload.len(): backing[offset + j] == payload[j]))
+pub fn upload_scoped_uniform_buffer(
+    buffer_id: u64,
+    requested_bytes: usize,
+    offset: usize,
+    payload: []u8,
+    backing: mut []u8,
+) usize!GpuError {
+    var handle: GpuBufferHandle = try GpuBufferHandle.new(buffer_id, requested_bytes)
+    let end_offset: usize = try handle->write_aligned_into(offset, payload, mut backing)
+    return end_offset
+}

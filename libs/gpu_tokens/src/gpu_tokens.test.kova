@@ -1,0 +1,215 @@
+import std::testing
+
+test "FrameRingState triple buffering lifecycle, wrap-around, and double-complete guard" {
+    var ring: FrameRingState = FrameRingState.new()
+    testing::expect(ring.in_flight_count() == 0)
+    testing::expect(ring.next_slot == 0)
+    testing::expect(ring.frame_seq == 0)
+    testing::expect(ring.can_write_slot(0))
+    testing::expect(ring.can_write_slot(1))
+    testing::expect(ring.can_write_slot(2))
+    testing::expect(!ring.can_write_slot(3))
+    testing::expect(!ring.is_slot_busy(0))
+    testing::expect(!ring.is_slot_busy(99))
+
+    // Acquire all 3 slots in order 0 -> 1 -> 2.
+    let s0: ?usize = ring->acquire_frame_slot()
+    testing::expect(s0 == 0 && ring.is_slot_busy(0) && !ring.can_write_slot(0))
+    testing::expect(ring.in_flight_count() == 1 && ring.next_slot == 1 && ring.frame_seq == 1)
+
+    let s1: ?usize = ring->acquire_frame_slot()
+    testing::expect(s1 == 1 && ring.is_slot_busy(1) && !ring.can_write_slot(1))
+    testing::expect(ring.in_flight_count() == 2 && ring.next_slot == 2 && ring.frame_seq == 2)
+
+    let s2: ?usize = ring->acquire_frame_slot()
+    testing::expect(s2 == 2 && ring.is_slot_busy(2) && !ring.can_write_slot(2))
+    testing::expect(ring.in_flight_count() == 3 && ring.next_slot == 0 && ring.frame_seq == 3)
+
+    // Ring is full: next acquire must fail without advancing next_slot or frame_seq.
+    let full: ?usize = ring->acquire_frame_slot()
+    testing::expect(full == null)
+    testing::expect(ring.in_flight_count() == 3 && ring.next_slot == 0 && ring.frame_seq == 3)
+
+    // Out-of-range completion fails cleanly.
+    testing::expect(!ring->complete_frame_slot(3))
+    testing::expect(!ring->complete_frame_slot(usize.MAX))
+    testing::expect(ring.in_flight_count() == 3)
+
+    // Complete slot 0 once; second complete on slot 0 must fail (double-complete guard).
+    testing::expect(ring->complete_frame_slot(0))
+    testing::expect(!ring->complete_frame_slot(0))
+    testing::expect(ring.can_write_slot(0) && ring.in_flight_count() == 2)
+
+    // Re-acquire wraps cleanly onto slot 0.
+    let s3: ?usize = ring->acquire_frame_slot()
+    testing::expect(s3 == 0 && ring.is_slot_busy(0) && ring.next_slot == 1 && ring.frame_seq == 4)
+
+    // Drain remaining slots.
+    testing::expect(ring->complete_frame_slot(1))
+    testing::expect(ring->complete_frame_slot(2))
+    testing::expect(ring->complete_frame_slot(0))
+    testing::expect(ring.in_flight_count() == 0)
+
+    // Saturating frame_seq near u64.MAX and out-of-range next_slot normalization.
+    var sat_ring = FrameRingState{
+        slot0_busy: false,
+        slot1_busy: false,
+        slot2_busy: false,
+        next_slot: 10,
+        frame_seq: u64.MAX,
+    }
+    let sat_slot: ?usize = sat_ring->acquire_frame_slot()
+    testing::expect(sat_slot == 1 && sat_ring.next_slot == 2 && sat_ring.frame_seq == u64.MAX)
+}
+
+test "Metal 256-byte alignment and overflow-free bounds math" {
+    testing::expect(MAX_IN_FLIGHT == 3)
+    testing::expect(METAL_BUFFER_ALIGN == 256)
+
+    // Valid aligned ranges.
+    testing::expect(is_metal_aligned_range(0, 0, 0))
+    testing::expect(is_metal_aligned_range(0, 256, 256))
+    testing::expect(is_metal_aligned_range(256, 128, 512))
+    testing::expect(is_metal_aligned_range(512, 0, 512))
+
+    // Unaligned offsets rejected.
+    testing::expect(!is_metal_aligned_range(1, 16, 512))
+    testing::expect(!is_metal_aligned_range(255, 1, 512))
+    testing::expect(!is_metal_aligned_range(257, 16, 1024))
+
+    // Out-of-bounds and usize overflow cases rejected without wrap-around.
+    testing::expect(!is_metal_aligned_range(256, 257, 512))
+    testing::expect(!is_metal_aligned_range(512, 1, 512))
+    testing::expect(!is_metal_aligned_range(768, 0, 512))
+    testing::expect(!is_metal_aligned_range(256, usize.MAX, 512))
+    testing::expect(!is_metal_aligned_range(256, usize.MAX - 255, usize.MAX))
+
+    // aligned_metal_stride rounding and overflow boundaries.
+    testing::expect(aligned_metal_stride(0) == 0)
+    testing::expect(aligned_metal_stride(1) == 256)
+    testing::expect(aligned_metal_stride(64) == 256)
+    testing::expect(aligned_metal_stride(255) == 256)
+    testing::expect(aligned_metal_stride(256) == 256)
+    testing::expect(aligned_metal_stride(257) == 512)
+    testing::expect(aligned_metal_stride(512) == 512)
+
+    let max_aligned: usize = usize.MAX - (usize.MAX % METAL_BUFFER_ALIGN)
+    testing::expect(aligned_metal_stride(max_aligned) == max_aligned)
+    testing::expect(aligned_metal_stride(max_aligned + 1) == null)
+    testing::expect(aligned_metal_stride(usize.MAX) == null)
+}
+
+test "Linear CommandBufferToken and RenderPassToken happy and error submission paths" {
+    var ring: FrameRingState = FrameRingState.new()
+
+    // Happy path through submit_verified_frame.
+    let d0: u32 = try ring->submit_verified_frame(5, false)
+    testing::expect(d0 == 5 && ring.in_flight_count() == 1 && ring.is_slot_busy(0))
+
+    // Error path aborts command buffer and restores the acquired slot.
+    let fail_res: u32!GpuError = ring->submit_verified_frame(4, true)
+    testing::expect(fail_res.error == GpuError.EncodingFailed)
+    testing::expect(ring.in_flight_count() == 1)
+    testing::expect(ring.is_slot_busy(0) && !ring.is_slot_busy(1) && !ring.is_slot_busy(2))
+
+    // Manual linear protocol: begin -> render pass -> draws -> end -> commit.
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    testing::expect(cmd.slot == 2 && cmd.id == 3 && !cmd.committed)
+    var pass: RenderPassToken = cmd.begin_render_pass()
+    testing::expect(pass.cmd_id == cmd.id && pass.draw_calls == 0 && !pass.ended)
+    testing::expect(!pass->record_draw(0))
+    testing::expect(pass.draw_calls == 0)
+    testing::expect(pass->record_draw(3))
+    testing::expect(pass->record_draw(6))
+    testing::expect(pass.draw_calls == 2)
+    let draws: u32 = pass.end_render_pass()
+    testing::expect(draws == 2)
+    let committed_id: u64 = cmd.commit_command_buffer()
+    testing::expect(committed_id == 3)
+    testing::expect(ring.in_flight_count() == 2)
+
+    // next_slot wrapped to 0 while slot 0 is still busy: head-of-ring is blocked until slot 0 completes.
+    let head_busy: u32!GpuError = ring->submit_verified_frame(1, false)
+    testing::expect(head_busy.error == GpuError.RingFull)
+
+    // Complete slot 0, then fill slots 0 and 1 so all 3 slots are simultaneously in flight.
+    testing::expect(ring->complete_frame_slot(0))
+    let d1: u32 = try ring->submit_verified_frame(1, false)
+    testing::expect(d1 == 1 && ring.in_flight_count() == 2)
+    let d2: u32 = try ring->submit_verified_frame(2, false)
+    testing::expect(d2 == 2 && ring.in_flight_count() == 3)
+    let full_res: u32!GpuError = ring->submit_verified_frame(2, false)
+    testing::expect(full_res.error == GpuError.RingFull)
+
+    // Saturating draw_calls check at u32.MAX.
+    var sat_pass = RenderPassToken{ cmd_id: 99, draw_calls: u32.MAX, ended: false }
+    testing::expect(sat_pass->record_draw(12))
+    testing::expect(sat_pass.draw_calls == u32.MAX)
+    testing::expect(sat_pass.end_render_pass() == u32.MAX)
+}
+
+test "GpuBufferHandle aligned writes, backing copy, explicit release, and std::Cleanup" {
+    // Zero-sized and overflowing buffer allocations fail cleanly.
+    let zero_buf: GpuBufferHandle!GpuError = GpuBufferHandle.new(1, 0)
+    testing::expect(zero_buf.error == GpuError.BufferOverflow)
+    let huge_buf: GpuBufferHandle!GpuError = GpuBufferHandle.new(2, usize.MAX)
+    testing::expect(huge_buf.error == GpuError.BufferOverflow)
+
+    // Allocation rounds 300 bytes up to 512 bytes (2 x 256-byte Metal alignment).
+    var buf: GpuBufferHandle = try GpuBufferHandle.new(42, 300)
+    testing::expect(buf.is_active() && buf.capacity() == 512 && buf.id == 42)
+
+    // Unaligned write and overflowing write are rejected.
+    let payload: []u8 = "MetalUniform".bytes()
+    let bad_align: usize!GpuError = buf->write_aligned(128, payload)
+    testing::expect(bad_align.error == GpuError.BufferOverflow)
+    let bad_oob: usize!GpuError = buf->write_aligned(512, payload)
+    testing::expect(bad_oob.error == GpuError.BufferOverflow)
+    testing::expect(buf.write_count == 0 && buf.bytes_written == 0)
+
+    // Aligned write at offset 256 succeeds and updates metadata + checksum.
+    let end1: usize = try buf->write_aligned(256, payload)
+    testing::expect(end1 == 256 + payload.len())
+    testing::expect(
+        buf.write_count == 1 && buf.last_offset == 256 && buf.last_size == payload.len(),
+    )
+    testing::expect(buf.bytes_written == end1 && buf.checksum > 0)
+
+    // Backing-buffer aligned copy verifies exact byte transfer.
+    var backing: [512]u8 = [512]u8.filled(0)
+    let end2: usize = try buf->write_aligned_into(0, "XYZ".bytes(), mut backing[0..])
+    testing::expect(end2 == 3)
+    testing::expect(backing[0] == 'X' && backing[1] == 'Y' && backing[2] == 'Z' && backing[3] == 0)
+
+    // Explicit release is idempotent and subsequent writes return DeviceLost.
+    testing::expect(buf->release())
+    testing::expect(!buf->release())
+    testing::expect(!buf.is_active() && buf.capacity() == 0)
+    let after_release: usize!GpuError = buf->write_aligned(0, payload)
+    testing::expect(after_release.error == GpuError.DeviceLost)
+
+    // Scoped helper exercises automatic std::Cleanup on both success and error exits.
+    var scoped_backing: [512]u8 = [512]u8.filled(0)
+    let ok_end: usize = try upload_scoped_uniform_buffer(
+        77,
+        300,
+        256,
+        "ABCD".bytes(),
+        mut scoped_backing[0..],
+    )
+    testing::expect(ok_end == 260)
+    testing::expect(
+        scoped_backing[256] == 'A'
+        && scoped_backing[257] == 'B'
+        && scoped_backing[258] == 'C'
+        && scoped_backing[259] == 'D',
+    )
+    let err_scoped: usize!GpuError = upload_scoped_uniform_buffer(
+        78,
+        300,
+        12,
+        "ABCD".bytes(),
+        mut scoped_backing[0..],
+    )
+    testing::expect(err_scoped.error == GpuError.BufferOverflow)
+}

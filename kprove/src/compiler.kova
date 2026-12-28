@@ -181,11 +181,22 @@ pub enum IntKind implements std::Equality {
     Isize,
 }
 
+pub enum FloatKind implements std::Equality {
+    F32,
+    F64,
+}
+
 pub enum ElemType implements std::Equality {
     Int {
         kind: IntKind,
     },
+    Float {
+        kind: FloatKind,
+    },
     Bool,
+    Opaque {
+        type_raw: u64,
+    },
 }
 
 pub struct EnumConstInfo {
@@ -209,8 +220,15 @@ pub enum OptInner implements std::Equality {
     Int {
         kind: IntKind,
     },
+    Float {
+        kind: FloatKind,
+    },
     Bool,
     Str,
+    Opaque {
+        type_raw: u64,
+        name: String,
+    },
     Enum {
         type_raw: u64,
         name: String,
@@ -228,8 +246,15 @@ pub enum ResPart implements std::Equality {
     Int {
         kind: IntKind,
     },
+    Float {
+        kind: FloatKind,
+    },
     Bool,
     Str,
+    Opaque {
+        type_raw: u64,
+        name: String,
+    },
     Enum {
         type_raw: u64,
         name: String,
@@ -246,8 +271,15 @@ pub enum Ktype implements std::Equality {
     Int {
         kind: IntKind,
     },
+    Float {
+        kind: FloatKind,
+    },
     Bool,
     Str,
+    TypeParam {
+        type_raw: u64,
+        name: String,
+    },
     Enum {
         type_raw: u64,
         name: String,
@@ -329,8 +361,10 @@ fn (k: Ktype).to_res_part() ?ResPart {
     match k {
         Ktype.Void => return ResPart.Void
         Ktype.Int => return ResPart.Int{ kind: k.kind }
+        Ktype.Float => return ResPart.Float{ kind: k.kind }
         Ktype.Bool => return ResPart.Bool
         Ktype.Str => return ResPart.Str
+        Ktype.TypeParam => return ResPart.Opaque{ type_raw: k.type_raw, name: k.name.clone() }
         Ktype.Enum => {
             return ResPart.Enum{
                 type_raw: k.type_raw,
@@ -362,8 +396,14 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         let inner: Ktype = u.classify_type(ty.item())
         match inner {
             Ktype.Int => return Ktype.Optional{ inner: OptInner.Int{ kind: inner.kind } }
+            Ktype.Float => return Ktype.Optional{ inner: OptInner.Float{ kind: inner.kind } }
             Ktype.Bool => return Ktype.Optional{ inner: OptInner.Bool }
             Ktype.Str => return Ktype.Optional{ inner: OptInner.Str }
+            Ktype.TypeParam => {
+                return Ktype.Optional{
+                    inner: OptInner.Opaque{ type_raw: inner.type_raw, name: inner.name.clone() },
+                }
+            }
             Ktype.Enum => {
                 return Ktype.Optional{
                     inner: OptInner.Enum{
@@ -412,6 +452,12 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
     if ty == checked::ISIZE {
         return Ktype.Int{ kind: IntKind.Isize }
     }
+    if ty == checked::TYPE_F32 {
+        return Ktype.Float{ kind: FloatKind.F32 }
+    }
+    if ty == checked::TYPE_F64 {
+        return Ktype.Float{ kind: FloatKind.F64 }
+    }
     if ty == checked::BOOL {
         return Ktype.Bool
     }
@@ -429,19 +475,34 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         let inner: Ktype = u.classify_type(elem_ty)
         match inner {
             Ktype.Int => return Ktype.Slice{ elem: ElemType.Int{ kind: inner.kind } }
+            Ktype.Float => return Ktype.Slice{ elem: ElemType.Float{ kind: inner.kind } }
             Ktype.Bool => return Ktype.Slice{ elem: ElemType.Bool }
+            Ktype.TypeParam => {
+                return Ktype.Slice{ elem: ElemType.Opaque{ type_raw: inner.type_raw } }
+            }
             _ => return Ktype.Unsupported{ name: "slice-of-unsupported" }
         }
     }
-    // Check user-defined unit & data-carrying enums and plain structs (Stage 2+ / P0-2)
+    // Check parametric generic type parameter `T` (`decl.generic`, zero fields/variants/containers)
     let decl: ?checked::TypeDecl = u.module.declaration(ty)
     if (
         decl != null
-        && decl.variants != null
-        && !decl.generic
+        && decl.generic
+        && decl.fields.count == 0
+        && decl.variants == null
+        && decl.slice == null
+        && decl.list == null
+        && decl.array == null
         && decl.interface_ == null
         && decl.c_record == null
+        && decl.func == null
+        && decl.pointee == null
     ) {
+        let tname: String = short_type_name(String.over(u.module.text(decl.name)).clone())
+        return Ktype.TypeParam{ type_raw: ty.word(), name: own tname }
+    }
+    // Check user-defined unit & data-carrying enums and plain/generic structs
+    if decl != null && decl.variants != null && decl.interface_ == null && decl.c_record == null {
         let vars: []checked::Variant = u.module.variant_run(decl.variants)
         if vars.len() > 0 {
             var has_payloads: bool = false
@@ -478,7 +539,6 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         && decl.variants == null
         && decl.list == null
         && decl.array == null
-        && !decl.generic
         && decl.interface_ == null
         && decl.c_record == null
         && decl.fields.count > 0
@@ -541,6 +601,12 @@ fn (u: LoadedUnit).canonical_type_sig_rec(ty: checked::Type, depth: usize) Strin
     if ty == checked::ISIZE {
         return "isize"
     }
+    if ty == checked::TYPE_F32 {
+        return "f32"
+    }
+    if ty == checked::TYPE_F64 {
+        return "f64"
+    }
     if ty == checked::BOOL {
         return "bool"
     }
@@ -564,8 +630,18 @@ fn (u: LoadedUnit).canonical_type_sig_rec(ty: checked::Type, depth: usize) Strin
         return "opt${ty.depth()}<${u.canonical_type_sig_rec(ty.item(), depth + 1)}>"
     }
     let decl: ?checked::TypeDecl = u.module.declaration(ty)
-    if decl != null && !decl.generic && decl.interface_ == null && decl.c_record == null {
+    if decl != null && decl.interface_ == null && decl.c_record == null {
         let dname: String = short_type_name(String.over(u.module.text(decl.name)).clone())
+        if (
+            decl.generic
+            && decl.variants == null
+            && decl.slice == null
+            && decl.list == null
+            && decl.array == null
+            && decl.fields.count == 0
+        ) {
+            return "tparam:${dname}"
+        }
         if decl.variants != null {
             var out = "enum:${dname}{"
             let vars: []checked::Variant = u.module.variant_run(decl.variants)
@@ -612,11 +688,13 @@ fn (u: LoadedUnit).canonical_type_sig_rec(ty: checked::Type, depth: usize) Strin
 fn (u: LoadedUnit).is_supported_field_type(ty: checked::Type) bool {
     let fty: Ktype = u.classify_type(ty)
     match fty {
-        Ktype.Int, Ktype.Bool, Ktype.Str => return true
+        Ktype.Int, Ktype.Float, Ktype.Bool, Ktype.Str, Ktype.TypeParam => return true
         Ktype.Enum => return !fty.has_payloads
         Ktype.Optional => {
             match fty.inner {
-                OptInner.Int, OptInner.Bool, OptInner.Str => return true
+                OptInner.Int, OptInner.Float, OptInner.Bool, OptInner.Str, OptInner.Opaque => {
+                    return true
+                }
                 OptInner.Enum => return !fty.inner.has_payloads
                 _ => return false
             }
@@ -1472,6 +1550,12 @@ pub fn (u: LoadedUnit).type_name(ty: checked::Type) String {
     }
     if ty == checked::ISIZE {
         return "isize"
+    }
+    if ty == checked::TYPE_F32 {
+        return "f32"
+    }
+    if ty == checked::TYPE_F64 {
+        return "f64"
     }
     if ty == checked::BOOL {
         return "bool"

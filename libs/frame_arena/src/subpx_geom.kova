@@ -1,0 +1,237 @@
+//! Deterministic 1/64-pixel fixed-point integer geometry for 120 FPS UI layout.
+//!
+//! Uses exact `i64` intermediate arithmetic so edge sums (`x + w`, `y + h`), intersections,
+//! and insets never overflow `i32`, never produce NaN, and never suffer floating-point drift.
+
+import std
+
+/// Fixed-point subpixel scale factor (`64` units per logical pixel = 1/64 px precision).
+pub const SUBPX_SCALE: i32 = 64
+
+/// Half-open integer rectangle `[x, x + w) x [y, y + h)` in 1/64-px subpixel units.
+pub struct RectI32 implements std::Equality {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Returns `true` iff the rectangle has non-positive width or height.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (r.w <= 0 || r.h <= 0)
+pub fn (r: RectI32).is_empty() bool {
+    return r.w <= 0 || r.h <= 0
+}
+
+/// Exact overflow-free right edge `x + w` in `i64`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == r.x + r.w
+pub fn (r: RectI32).right_i64() i64 {
+    return i64(r.x) + i64(r.w)
+}
+
+/// Exact overflow-free bottom edge `y + h` in `i64`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == r.y + r.h
+pub fn (r: RectI32).bottom_i64() i64 {
+    return i64(r.y) + i64(r.h)
+}
+
+/// Returns `true` iff `(px, py)` lies inside the half-open rectangle `[x, x + w) x [y, y + h)`.
+/// Always returns `false` when the rectangle is empty (`w <= 0 || h <= 0`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (r.w <= 0 || r.h <= 0) ==> !result
+//@ ensures result <==> (r.w > 0 && r.h > 0 && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h)
+pub fn (r: RectI32).contains_point(px: i32, py: i32) bool {
+    if r.w <= 0 || r.h <= 0 {
+        return false
+    }
+    let pxi: i64 = i64(px)
+    let pyi: i64 = i64(py)
+    let rx0: i64 = i64(r.x)
+    let ry0: i64 = i64(r.y)
+    let rx1: i64 = rx0 + i64(r.w)
+    let ry1: i64 = ry0 + i64(r.h)
+    return pxi >= rx0 && pxi < rx1 && pyi >= ry0 && pyi < ry1
+}
+
+/// Computes the exact intersection of two rectangles using overflow-free `i64` bounds.
+///
+/// Returns `{ 0, 0, 0, 0 }` whenever either rectangle is empty or the rectangles are disjoint.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.w >= 0 && result.h >= 0
+//@ ensures (result.w == 0) <==> (result.h == 0)
+//@ ensures (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0) ==> (result.w == 0 && result.h == 0)
+//@ ensures (a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y) ==> (result.w == 0 && result.h == 0)
+//@ ensures result.w > 0 ==> (result.x >= a.x && result.x >= b.x && result.x + result.w <= a.x + a.w && result.x + result.w <= b.x + b.w)
+//@ ensures result.h > 0 ==> (result.y >= a.y && result.y >= b.y && result.y + result.h <= a.y + a.h && result.y + result.h <= b.y + b.h)
+//@ ensures (a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0 && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) ==> (result.w > 0 && result.h > 0)
+pub fn (a: RectI32).intersect(b: RectI32) RectI32 {
+    if a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0 {
+        return RectI32{ x: 0, y: 0, w: 0, h: 0 }
+    }
+    let ax0: i64 = i64(a.x)
+    let ay0: i64 = i64(a.y)
+    let ax1: i64 = ax0 + i64(a.w)
+    let ay1: i64 = ay0 + i64(a.h)
+    let bx0: i64 = i64(b.x)
+    let by0: i64 = i64(b.y)
+    let bx1: i64 = bx0 + i64(b.w)
+    let by1: i64 = by0 + i64(b.h)
+
+    let x0: i64
+    if ax0 >= bx0 {
+        x0 = ax0
+    } else {
+        x0 = bx0
+    }
+    let y0: i64
+    if ay0 >= by0 {
+        y0 = ay0
+    } else {
+        y0 = by0
+    }
+    let x1: i64
+    if ax1 <= bx1 {
+        x1 = ax1
+    } else {
+        x1 = bx1
+    }
+    let y1: i64
+    if ay1 <= by1 {
+        y1 = ay1
+    } else {
+        y1 = by1
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return RectI32{ x: 0, y: 0, w: 0, h: 0 }
+    }
+    return RectI32{ x: i32(x0), y: i32(y0), w: i32(x1 - x0), h: i32(y1 - y0) }
+}
+
+/// Insets `r` horizontally by `max(pad_x, 0)` on each side and vertically by `max(pad_y, 0)`
+/// on each side without ever overflowing `i32`.
+///
+/// Negative padding values clamp to `0`. Collapses cleanly to `w = 0` / `h = 0` when
+/// `2 * pad >= dim` or when shifting the origin would exceed `i32.MAX`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.w >= 0 && result.h >= 0
+//@ ensures result.x >= r.x && result.y >= r.y
+//@ ensures r.w <= 0 ==> result.w == 0
+//@ ensures r.h <= 0 ==> result.h == 0
+//@ ensures (pad_x > 0 && r.w <= 2 * pad_x) ==> result.w == 0
+//@ ensures (pad_y > 0 && r.h <= 2 * pad_y) ==> result.h == 0
+//@ ensures (pad_x <= 0 && r.w > 0) ==> (result.x == r.x && result.w == r.w)
+//@ ensures (pad_y <= 0 && r.h > 0) ==> (result.y == r.y && result.h == r.h)
+//@ ensures (pad_x >= 0 && r.w > 2 * pad_x && r.x + pad_x <= i32.MAX) ==> (result.x == r.x + pad_x && result.w == r.w - 2 * pad_x)
+//@ ensures (pad_y >= 0 && r.h > 2 * pad_y && r.y + pad_y <= i32.MAX) ==> (result.y == r.y + pad_y && result.h == r.h - 2 * pad_y)
+//@ ensures (r.w > 0 && result.w > 0) ==> result.x + result.w <= r.x + r.w
+//@ ensures (r.h > 0 && result.h > 0) ==> result.y + result.h <= r.y + r.h
+pub fn (r: RectI32).inset_clamped(pad_x: i32, pad_y: i32) RectI32 {
+    let px: i64
+    if pad_x > 0 {
+        px = i64(pad_x)
+    } else {
+        px = 0
+    }
+    let py: i64
+    if pad_y > 0 {
+        py = i64(pad_y)
+    } else {
+        py = 0
+    }
+    let rx: i64 = i64(r.x)
+    let ry: i64 = i64(r.y)
+    let rw: i64
+    if r.w > 0 {
+        rw = i64(r.w)
+    } else {
+        rw = 0
+    }
+    let rh: i64
+    if r.h > 0 {
+        rh = i64(r.h)
+    } else {
+        rh = 0
+    }
+    let two_px: i64 = px + px
+    let two_py: i64 = py + py
+
+    var nx: i32 = r.x
+    var nw: i32 = 0
+    if rw > two_px {
+        let x0: i64 = rx + px
+        if x0 <= i64(i32.MAX) {
+            nx = i32(x0)
+            nw = i32(rw - two_px)
+        } else {
+            nx = i32.MAX
+            nw = 0
+        }
+    } else if rw > 0 {
+        let mid_x: i64 = rx + (rw / 2)
+        if mid_x <= i64(i32.MAX) {
+            nx = i32(mid_x)
+        } else {
+            nx = i32.MAX
+        }
+        nw = 0
+    }
+
+    var ny: i32 = r.y
+    var nh: i32 = 0
+    if rh > two_py {
+        let y0: i64 = ry + py
+        if y0 <= i64(i32.MAX) {
+            ny = i32(y0)
+            nh = i32(rh - two_py)
+        } else {
+            ny = i32.MAX
+            nh = 0
+        }
+    } else if rh > 0 {
+        let mid_y: i64 = ry + (rh / 2)
+        if mid_y <= i64(i32.MAX) {
+            ny = i32(mid_y)
+        } else {
+            ny = i32.MAX
+        }
+        nh = 0
+    }
+
+    return RectI32{ x: nx, y: ny, w: nw, h: nh }
+}
+
+/// Clamps `v` into `[lo, hi]`. When `lo > hi`, safely returns `lo`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures lo > hi ==> result == lo
+//@ ensures lo <= hi ==> (result >= lo && result <= hi)
+//@ ensures (lo <= hi && v < lo) ==> result == lo
+//@ ensures (lo <= hi && v > hi) ==> result == hi
+//@ ensures (lo <= hi && v >= lo && v <= hi) ==> result == v
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) i32 {
+    if lo > hi {
+        return lo
+    }
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
