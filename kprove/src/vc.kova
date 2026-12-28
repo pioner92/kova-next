@@ -35,6 +35,14 @@ enum Sval {
     Bool {
         smt: String,
     },
+    Str {
+        smt: String,
+    },
+    Enum {
+        type_name: String,
+        variant_count: u32,
+        tag_smt: String,
+    },
     Slice {
         arr: String,
         len: String,
@@ -45,6 +53,15 @@ enum Sval {
         type_raw: u64,
         fields: List<StructFieldVal>,
     },
+    Opt {
+        is_some: String,
+        payload: OptPayloadVal,
+    },
+    Result {
+        is_ok: String,
+        ok_val: ResVal,
+        err_val: ResVal,
+    },
     Void,
 }
 
@@ -52,12 +69,30 @@ fn (v: Sval).clone_val() Sval {
     match v {
         Sval.Int => return Sval.Int{ smt: v.smt.clone(), kind: v.kind }
         Sval.Bool => return Sval.Bool{ smt: v.smt.clone() }
+        Sval.Str => return Sval.Str{ smt: v.smt.clone() }
+        Sval.Enum => {
+            return Sval.Enum{
+                type_name: v.type_name.clone(),
+                variant_count: v.variant_count,
+                tag_smt: v.tag_smt.clone(),
+            }
+        }
         Sval.Slice => return Sval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
         Sval.Struct => {
             return Sval.Struct{
                 type_name: v.type_name.clone(),
                 type_raw: v.type_raw,
                 fields: clone_struct_fields(v.fields),
+            }
+        }
+        Sval.Opt => {
+            return Sval.Opt{ is_some: v.is_some.clone(), payload: v.payload.clone_payload() }
+        }
+        Sval.Result => {
+            return Sval.Result{
+                is_ok: v.is_ok.clone(),
+                ok_val: v.ok_val.clone_res_val(),
+                err_val: v.err_val.clone_res_val(),
             }
         }
         Sval.Void => return Sval.Void
@@ -68,11 +103,23 @@ fn (v: Sval).to_cval() Cval {
     match v {
         Sval.Int => return Cval.Int{ smt: v.smt.clone() }
         Sval.Bool => return Cval.Bool{ smt: v.smt.clone() }
+        Sval.Str => return Cval.Str{ smt: v.smt.clone() }
+        Sval.Enum => return Cval.Enum{ type_name: v.type_name.clone(), tag_smt: v.tag_smt.clone() }
         Sval.Slice => return Cval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
         Sval.Struct => {
             return Cval.Struct{
                 type_name: v.type_name.clone(),
                 fields: clone_struct_fields(v.fields),
+            }
+        }
+        Sval.Opt => {
+            return Cval.Opt{ is_some: v.is_some.clone(), payload: v.payload.clone_payload() }
+        }
+        Sval.Result => {
+            return Cval.Result{
+                is_ok: v.is_ok.clone(),
+                ok_val: v.ok_val.clone_res_val(),
+                err_val: v.err_val.clone_res_val(),
             }
         }
         Sval.Void => return Cval.Err
@@ -116,6 +163,10 @@ struct VerifierCtx {
     consumed_decreases: Set<usize> = Set<usize>.new(),
     loop_stack: List<LoopFrame> = List<LoopFrame>.new(),
     ret_paths: List<RetPath> = List<RetPath>.new(),
+    entry_scope: Map<String, Sval> = Map<String, Sval>.new(),
+    in_old: bool = false,
+    quant_depth: usize = 0,
+    slice_range_axioms: Set<String> = Set<String>.new(),
     in_equiv_ref: bool = false,
     fail_kind: ?VerdictKind = null,
     fail_line: u32 = 0,
@@ -210,6 +261,13 @@ enum Cval {
     Bool {
         smt: String,
     },
+    Str {
+        smt: String,
+    },
+    Enum {
+        type_name: String,
+        tag_smt: String,
+    },
     Slice {
         arr: String,
         len: String,
@@ -219,6 +277,16 @@ enum Cval {
         type_name: String,
         fields: List<StructFieldVal>,
     },
+    Opt {
+        is_some: String,
+        payload: OptPayloadVal,
+    },
+    Result {
+        is_ok: String,
+        ok_val: ResVal,
+        err_val: ResVal,
+    },
+    NullLit,
     Err,
 }
 
@@ -238,6 +306,98 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 return Cval.Bool{ smt: "true" }
             }
             return Cval.Bool{ smt: "false" }
+        }
+        Cexpr.StrLit => return Cval.Str{ smt: smt_string_lit(node.value) }
+        Cexpr.NullLit => return Cval.NullLit
+        Cexpr.Old => {
+            if ctx.in_old {
+                ctx->abort(VerdictKind.Error, line, col, "nested `old(...)` is not allowed")
+                return Cval.Err
+            }
+            if ctx.entry_scope.len() == 0 {
+                ctx->abort(VerdictKind.Error, line, col, "`old(...)` is not in scope here")
+                return Cval.Err
+            }
+            let old_s: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+            ctx.in_old = true
+            let res: Cval = ctx->eval_contract_expr(contracts, node.inner, old_s, null, line, col)
+            ctx.in_old = false
+            return res
+        }
+        Cexpr.Quant => {
+            let lo_v: Cval = (
+                ctx
+                ->eval_contract_expr(contracts, node.lo, scope, result_val, line, col)
+                .unwrap_opt()
+            )
+            let hi_v: Cval = (
+                ctx
+                ->eval_contract_expr(contracts, node.hi, scope, result_val, line, col)
+                .unwrap_opt()
+            )
+            if ctx.fail_kind != null {
+                return Cval.Err
+            }
+            let lo_smt: String
+            let hi_smt: String
+            match lo_v {
+                Cval.Int => lo_smt = lo_v.smt.clone()
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Error,
+                        line,
+                        col,
+                        "quantifier lower bound must be an integer",
+                    )
+                    return Cval.Err
+                }
+            }
+            match hi_v {
+                Cval.Int => hi_smt = hi_v.smt.clone()
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Error,
+                        line,
+                        col,
+                        "quantifier upper bound must be an integer",
+                    )
+                    return Cval.Err
+                }
+            }
+            let qvar: String = ctx->fresh("q_${node.var_name}")
+            var qscope: Map<String, Sval> = clone_sval_map(scope)
+            qscope->put(node.var_name.clone(), Sval.Int{ smt: qvar.clone(), kind: IntKind.Isize })
+            ctx.quant_depth += 1
+            let body_v: Cval = (
+                ctx
+                ->eval_contract_expr(contracts, node.body, qscope, result_val, line, col)
+                .unwrap_opt()
+            )
+            ctx.quant_depth -= 1
+            if ctx.fail_kind != null {
+                return Cval.Err
+            }
+            match body_v {
+                Cval.Bool => {
+                    if node.is_forall {
+                        return Cval.Bool{
+                            smt: "(forall ((${qvar} Int)) (=> (and (<= ${lo_smt} ${qvar}) (< ${qvar} ${hi_smt})) ${body_v.smt}))",
+                        }
+                    }
+                    return Cval.Bool{
+                        smt: "(exists ((${qvar} Int)) (and (<= ${lo_smt} ${qvar}) (< ${qvar} ${hi_smt}) ${body_v.smt}))",
+                    }
+                }
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Error,
+                        line,
+                        col,
+                        "quantifier body must evaluate to `bool`",
+                    )
+                    return Cval.Err
+                }
+            }
         }
         Cexpr.TypeBound => {
             let ik: ?IntKind = IntKind.from_name(node.type_name)
@@ -276,13 +436,10 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             return found.to_cval()
         }
         Cexpr.Unary => {
-            let inner: Cval = ctx->eval_contract_expr(
-                contracts,
-                node.operand,
-                scope,
-                result_val,
-                line,
-                col,
+            let inner: Cval = (
+                ctx
+                ->eval_contract_expr(contracts, node.operand, scope, result_val, line, col)
+                .unwrap_opt()
             )
             if ctx.fail_kind != null {
                 return Cval.Err
@@ -319,32 +476,46 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
         }
         Cexpr.Len => {
-            let target: Cval = ctx->eval_contract_expr(
-                contracts,
-                node.target,
-                scope,
-                result_val,
-                line,
-                col,
+            let target: Cval = (
+                ctx
+                ->eval_contract_expr(contracts, node.target, scope, result_val, line, col)
+                .unwrap_opt()
             )
             if ctx.fail_kind != null {
                 return Cval.Err
             }
             match target {
                 Cval.Slice => return Cval.Int{ smt: target.len.clone() }
+                Cval.Str => return Cval.Int{ smt: "(str.len ${target.smt})" }
                 _ => {
                     ctx->abort(
                         VerdictKind.Error,
                         line,
                         col,
-                        "`.len()` in contract requires a slice",
+                        "`.len()` in contract requires a slice or `String`",
                     )
                     return Cval.Err
                 }
             }
         }
         Cexpr.Field => {
-            let target: Cval = ctx->eval_contract_expr(
+            let tnode: Cexpr = contracts.arena.nodes[node.target]
+            match tnode {
+                Cexpr.Ident => {
+                    if !scope.contains(tnode.name) {
+                        let ekey: String = "${tnode.name}.${node.field}"
+                        let econst: ?EnumConstInfo = contracts.enum_consts.get(ekey)
+                        if econst != null {
+                            return Cval.Enum{
+                                type_name: econst.type_name.clone(),
+                                tag_smt: "${econst.tag}",
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let raw_target: Cval = ctx->eval_contract_expr(
                 contracts,
                 node.target,
                 scope,
@@ -355,6 +526,21 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             if ctx.fail_kind != null {
                 return Cval.Err
             }
+            match raw_target {
+                Cval.Result => {
+                    if node.field == "error" {
+                        let epl: ?OptPayloadVal = raw_target.err_val.to_opt_payload()
+                        if epl != null {
+                            return Cval.Opt{
+                                is_some: "(not ${raw_target.is_ok})",
+                                payload: own epl,
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let target: Cval = raw_target.unwrap_opt()
             match target {
                 Cval.Struct => {
                     for f in target.fields {
@@ -390,13 +576,10 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 line,
                 col,
             )
-            let idx: Cval = ctx->eval_contract_expr(
-                contracts,
-                node.index,
-                scope,
-                result_val,
-                line,
-                col,
+            let idx: Cval = (
+                ctx
+                ->eval_contract_expr(contracts, node.index, scope, result_val, line, col)
+                .unwrap_opt()
             )
             if ctx.fail_kind != null {
                 return Cval.Err
@@ -408,9 +591,17 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                             let sel: String = "(select ${target.arr} ${idx.smt})"
                             match target.elem {
                                 ElemType.Int => {
-                                    ctx.facts->push(
-                                        "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len})) ${target.elem.kind.smt_in_range(sel)})",
-                                    )
+                                    if ctx.quant_depth > 0 {
+                                        ctx->ensure_slice_range_axiom(
+                                            target.arr,
+                                            target.len,
+                                            target.elem,
+                                        )
+                                    } else {
+                                        ctx.facts->push(
+                                            "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len})) ${target.elem.kind.smt_in_range(sel)})",
+                                        )
+                                    }
                                     return Cval.Int{ smt: own sel }
                                 }
                                 ElemType.Bool => return Cval.Bool{ smt: own sel }
@@ -460,22 +651,24 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
             match node.op {
                 CbinOp.Iff, CbinOp.Imp, CbinOp.Or, CbinOp.And => {
-                    match lv {
+                    let lu: Cval = lv.unwrap_opt()
+                    let ru: Cval = rv.unwrap_opt()
+                    match lu {
                         Cval.Bool => {
-                            match rv {
+                            match ru {
                                 Cval.Bool => {
                                     match node.op {
                                         CbinOp.Iff => {
-                                            return Cval.Bool{ smt: "(= ${lv.smt} ${rv.smt})" }
+                                            return Cval.Bool{ smt: "(= ${lu.smt} ${ru.smt})" }
                                         }
                                         CbinOp.Imp => {
-                                            return Cval.Bool{ smt: "(=> ${lv.smt} ${rv.smt})" }
+                                            return Cval.Bool{ smt: "(=> ${lu.smt} ${ru.smt})" }
                                         }
                                         CbinOp.Or => {
-                                            return Cval.Bool{ smt: "(or ${lv.smt} ${rv.smt})" }
+                                            return Cval.Bool{ smt: "(or ${lu.smt} ${ru.smt})" }
                                         }
                                         CbinOp.And => {
-                                            return Cval.Bool{ smt: "(and ${lv.smt} ${rv.smt})" }
+                                            return Cval.Bool{ smt: "(and ${lu.smt} ${ru.smt})" }
                                         }
                                         _ => return Cval.Err
                                     }
@@ -505,15 +698,181 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 CbinOp.Eq, CbinOp.Ne => {
                     var same: ?String = null
                     match lv {
+                        Cval.NullLit => {
+                            match rv {
+                                Cval.NullLit => same = "true"
+                                Cval.Opt => same = "(not ${rv.is_some})"
+                                _ => {}
+                            }
+                        }
+                        Cval.Opt => {
+                            match rv {
+                                Cval.NullLit => same = "(not ${lv.is_some})"
+                                Cval.Opt => {
+                                    let peq: ?String = (
+                                        lv.payload
+                                        .to_sval()
+                                        .sval_eq_smt(rv.payload.to_sval())
+                                    )
+                                    if peq != null {
+                                        same = "(or (and (not ${lv.is_some}) (not ${rv.is_some})) (and ${lv.is_some} ${rv.is_some} ${peq}))"
+                                    }
+                                }
+                                Cval.Int => {
+                                    let p: Cval = lv.payload.to_cval()
+                                    match p {
+                                        Cval.Int => {
+                                            same = "(and ${lv.is_some} (= ${p.smt} ${rv.smt}))"
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Cval.Bool => {
+                                    let p: Cval = lv.payload.to_cval()
+                                    match p {
+                                        Cval.Bool => {
+                                            same = "(and ${lv.is_some} (= ${p.smt} ${rv.smt}))"
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Cval.Str => {
+                                    let p: Cval = lv.payload.to_cval()
+                                    match p {
+                                        Cval.Str => {
+                                            same = "(and ${lv.is_some} (= ${p.smt} ${rv.smt}))"
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Cval.Enum => {
+                                    let p: Cval = lv.payload.to_cval()
+                                    match p {
+                                        Cval.Enum => {
+                                            if p.type_name == rv.type_name {
+                                                same = "(and ${lv.is_some} (= ${p.tag_smt} ${rv.tag_smt}))"
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Cval.Struct => {
+                                    let peq: ?String = (
+                                        lv.payload
+                                        .to_sval()
+                                        .sval_eq_smt(
+                                            Sval.Struct{
+                                                type_name: rv.type_name.clone(),
+                                                type_raw: 0,
+                                                fields: clone_struct_fields(rv.fields),
+                                            },
+                                        )
+                                    )
+                                    if peq != null {
+                                        same = "(and ${lv.is_some} ${peq})"
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         Cval.Int => {
                             match rv {
                                 Cval.Int => same = "(= ${lv.smt} ${rv.smt})"
+                                Cval.Opt => {
+                                    let p: Cval = rv.payload.to_cval()
+                                    match p {
+                                        Cval.Int => {
+                                            same = "(and ${rv.is_some} (= ${lv.smt} ${p.smt}))"
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 _ => {}
                             }
                         }
                         Cval.Bool => {
                             match rv {
                                 Cval.Bool => same = "(= ${lv.smt} ${rv.smt})"
+                                Cval.Opt => {
+                                    let p: Cval = rv.payload.to_cval()
+                                    match p {
+                                        Cval.Bool => {
+                                            same = "(and ${rv.is_some} (= ${lv.smt} ${p.smt}))"
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Cval.Str => {
+                            match rv {
+                                Cval.Str => same = "(= ${lv.smt} ${rv.smt})"
+                                Cval.Opt => {
+                                    let p: Cval = rv.payload.to_cval()
+                                    match p {
+                                        Cval.Str => {
+                                            same = "(and ${rv.is_some} (= ${lv.smt} ${p.smt}))"
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Cval.Enum => {
+                            match rv {
+                                Cval.Enum => {
+                                    if lv.type_name == rv.type_name {
+                                        same = "(= ${lv.tag_smt} ${rv.tag_smt})"
+                                    }
+                                }
+                                Cval.Opt => {
+                                    let p: Cval = rv.payload.to_cval()
+                                    match p {
+                                        Cval.Enum => {
+                                            if lv.type_name == p.type_name {
+                                                same = "(and ${rv.is_some} (= ${lv.tag_smt} ${p.tag_smt}))"
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Cval.Result => {
+                            let lu: Cval = lv.ok_val.to_cval()
+                            let ru: Cval = rv.unwrap_opt()
+                            match lu {
+                                Cval.Int => {
+                                    match ru {
+                                        Cval.Int => same = "(= ${lu.smt} ${ru.smt})"
+                                        _ => {}
+                                    }
+                                }
+                                Cval.Bool => {
+                                    match ru {
+                                        Cval.Bool => same = "(= ${lu.smt} ${ru.smt})"
+                                        _ => {}
+                                    }
+                                }
+                                Cval.Str => {
+                                    match ru {
+                                        Cval.Str => same = "(= ${lu.smt} ${ru.smt})"
+                                        _ => {}
+                                    }
+                                }
+                                Cval.Enum => {
+                                    match ru {
+                                        Cval.Enum => {
+                                            if lu.type_name == ru.type_name {
+                                                same = "(= ${lu.tag_smt} ${ru.tag_smt})"
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -543,6 +902,16 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                         }
                                     }
                                 }
+                                Cval.Opt => {
+                                    let peq: ?String = Sval.Struct{
+                                        type_name: lv.type_name.clone(),
+                                        type_raw: 0,
+                                        fields: clone_struct_fields(lv.fields),
+                                    }.sval_eq_smt(rv.payload.to_sval())
+                                    if peq != null {
+                                        same = "(and ${rv.is_some} ${peq})"
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -553,7 +922,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                             VerdictKind.Error,
                             line,
                             col,
-                            "`==`/`!=` in contract requires matching int, bool, or struct operands",
+                            "`==`/`!=` in contract requires matching int, bool, struct, or optional operands",
                         )
                         return Cval.Err
                     }
@@ -563,9 +932,11 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                     return Cval.Bool{ smt: "(not ${same})" }
                 }
                 CbinOp.Lt, CbinOp.Le, CbinOp.Gt, CbinOp.Ge => {
-                    match lv {
+                    let lu: Cval = lv.unwrap_opt()
+                    let ru: Cval = rv.unwrap_opt()
+                    match lu {
                         Cval.Int => {
-                            match rv {
+                            match ru {
                                 Cval.Int => {
                                     let sym: String
                                     match node.op {
@@ -574,7 +945,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                         CbinOp.Gt => sym = ">"
                                         _ => sym = ">="
                                     }
-                                    return Cval.Bool{ smt: "(${sym} ${lv.smt} ${rv.smt})" }
+                                    return Cval.Bool{ smt: "(${sym} ${lu.smt} ${ru.smt})" }
                                 }
                                 _ => {
                                     ctx->abort(
@@ -599,28 +970,30 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                     }
                 }
                 CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
-                    match lv {
+                    let lu: Cval = lv.unwrap_opt()
+                    let ru: Cval = rv.unwrap_opt()
+                    match lu {
                         Cval.Int => {
-                            match rv {
+                            match ru {
                                 Cval.Int => {
                                     match node.op {
                                         CbinOp.Add => {
-                                            return Cval.Int{ smt: "(+ ${lv.smt} ${rv.smt})" }
+                                            return Cval.Int{ smt: "(+ ${lu.smt} ${ru.smt})" }
                                         }
                                         CbinOp.Sub => {
-                                            return Cval.Int{ smt: "(- ${lv.smt} ${rv.smt})" }
+                                            return Cval.Int{ smt: "(- ${lu.smt} ${ru.smt})" }
                                         }
                                         CbinOp.Mul => {
-                                            return Cval.Int{ smt: "(* ${lv.smt} ${rv.smt})" }
+                                            return Cval.Int{ smt: "(* ${lu.smt} ${ru.smt})" }
                                         }
                                         CbinOp.Div => {
                                             return Cval.Int{
-                                                smt: "(kova_tdiv ${lv.smt} ${rv.smt})",
+                                                smt: "(kova_tdiv ${lu.smt} ${ru.smt})",
                                             }
                                         }
                                         CbinOp.Rem => {
                                             return Cval.Int{
-                                                smt: "(kova_trem ${lv.smt} ${rv.smt})",
+                                                smt: "(kova_trem ${lu.smt} ${ru.smt})",
                                             }
                                         }
                                         _ => return Cval.Err
@@ -1204,7 +1577,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
     unit: LoadedUnit,
     contracts: BoundContracts,
     call: checked::Call,
-    env: SymEnv,
+    env: mut SymEnv,
 ) Sval {
     var line: u32 = ctx.cur_fn_line
     var col: u32 = 1
@@ -1218,7 +1591,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
             VerdictKind.Unsupported,
             line,
             col,
-            "indirect function-value call is unsupported in Stage 1",
+            "indirect function-value call is unsupported",
         )
         return Sval.Void
     }
@@ -1230,18 +1603,19 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 ctx->abort(VerdictKind.Unsupported, line, col, "unexpected `.len()` arity")
                 return Sval.Void
             }
-            let recv: Sval = ctx->eval_expr(unit, contracts, arg_ids[0], env)
+            let recv: Sval = ctx->eval_expr(unit, contracts, arg_ids[0], mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
             match recv {
                 Sval.Slice => return Sval.Int{ smt: recv.len.clone(), kind: IntKind.Usize }
+                Sval.Str => return Sval.Int{ smt: "(str.len ${recv.smt})", kind: IntKind.Usize }
                 _ => {
                     ctx->abort(
                         VerdictKind.Unsupported,
                         line,
                         col,
-                        "`.len()` on non-slice is unsupported in Stage 1",
+                        "`.len()` on non-slice/non-string is unsupported",
                     )
                     return Sval.Void
                 }
@@ -1252,7 +1626,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 VerdictKind.Unsupported,
                 line,
                 col,
-                "call to `${callee.name}` is unsupported in Stage 1",
+                "call to `${callee.name}` is unsupported",
             )
             return Sval.Void
         }
@@ -1267,7 +1641,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     VerdictKind.Unsupported,
                     line,
                     col,
-                    "recursive call to `${callee.name}` is unsupported in Stage 1",
+                    "recursive call to `${callee.name}` is unsupported",
                 )
                 return Sval.Void
             }
@@ -1284,18 +1658,15 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 return Sval.Void
             }
 
-            var callee_scope = Map<String, Sval>.new()
+            var callee_old_scope = Map<String, Sval>.new()
+            var mut_arg_locals = List<u32>.new()
+            var mut_arg_names = List<String>.new()
+            var mut_arg_types = List<Ktype>.new()
+            var seen_mut_locals = Set<u32>.new()
+
             for ai in 0..<arg_ids.len() {
                 let param_local: checked::Local = unit.module.bodies.local(target_body, u32(ai))
-                if param_local.by_ref && !param_local.read_only {
-                    ctx->abort(
-                        VerdictKind.Unsupported,
-                        line,
-                        col,
-                        "`mut` parameter in call to `${callee.name}` is unsupported in Stage 1",
-                    )
-                    return Sval.Void
-                }
+                let pname: String = String.over(unit.module.text(param_local.name)).clone()
                 let pty: Ktype = unit.classify_type(param_local.type)
                 match pty {
                     Ktype.Unsupported => {
@@ -1309,12 +1680,62 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     }
                     _ => {}
                 }
-                let arg_val: Sval = ctx->eval_expr(unit, contracts, arg_ids[ai], env)
-                if ctx.fail_kind != null {
-                    return Sval.Void
+                if param_local.by_ref && !param_local.read_only {
+                    let arg_expr: checked::Expr = unit.module.bodies.expr(arg_ids[ai])
+                    match arg_expr.kind {
+                        checked::ExprKind.Ref => {
+                            if arg_expr.kind.path.count != 0 {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    line,
+                                    col,
+                                    "partial-path `mut` borrow in call to `${callee.name}` is unsupported",
+                                )
+                                return Sval.Void
+                            }
+                            let target_loc: u32 = arg_expr.kind.local
+                            if seen_mut_locals.contains(target_loc) {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    line,
+                                    col,
+                                    "aliased `mut` arguments in call to `${callee.name}`",
+                                )
+                                return Sval.Void
+                            }
+                            seen_mut_locals->add(target_loc)
+                            let cur_v: ?Sval = env.locals.get(target_loc)
+                            if cur_v == null {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    line,
+                                    col,
+                                    "uninitialized `mut` argument in call to `${callee.name}`",
+                                )
+                                return Sval.Void
+                            }
+                            mut_arg_locals->push(target_loc)
+                            mut_arg_names->push(pname.clone())
+                            mut_arg_types->push(own pty)
+                            callee_old_scope->put(own pname, cur_v.clone_val())
+                        }
+                        _ => {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                line,
+                                col,
+                                "non-local `mut` argument in call to `${callee.name}` is unsupported",
+                            )
+                            return Sval.Void
+                        }
+                    }
+                } else {
+                    let arg_val: Sval = ctx->eval_expr(unit, contracts, arg_ids[ai], mut env)
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                    callee_old_scope->put(own pname, own arg_val)
                 }
-                let pname: String = String.over(unit.module.text(param_local.name)).clone()
-                callee_scope->put(own pname, own arg_val)
             }
 
             let fcs_opt: ?FnContracts = contracts.by_fn.get(callee.row_index)
@@ -1323,7 +1744,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     let req_smt: ?String = ctx->eval_contract_bool(
                         contracts,
                         req.expr,
-                        callee_scope,
+                        callee_old_scope,
                         null,
                         line,
                         col,
@@ -1340,6 +1761,96 @@ fn (ctx: mut VerifierCtx)->eval_call(
                         req_smt,
                     )
                 }
+            }
+
+            // Havoc each `mut` argument to represent its post-call state
+            var callee_exit_scope: Map<String, Sval> = clone_sval_map(callee_old_scope)
+            for mi in 0..<mut_arg_locals.len() {
+                let loc_id: u32 = mut_arg_locals[mi]
+                let mname: String = mut_arg_names[mi].clone()
+                let mty: Ktype = mut_arg_types[mi]
+                let post_v: Sval
+                match mty {
+                    Ktype.Int => {
+                        let sym: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        ctx.decls->push("(declare-const ${sym} Int)")
+                        ctx.facts->push(mty.kind.smt_in_range(sym))
+                        post_v = Sval.Int{ smt: own sym, kind: mty.kind }
+                    }
+                    Ktype.Bool => {
+                        let sym: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        ctx.decls->push("(declare-const ${sym} Bool)")
+                        post_v = Sval.Bool{ smt: own sym }
+                    }
+                    Ktype.Str => {
+                        let sym: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        ctx.decls->push("(declare-const ${sym} String)")
+                        post_v = Sval.Str{ smt: own sym }
+                    }
+                    Ktype.Enum => {
+                        let sym: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        ctx.decls->push("(declare-const ${sym} Int)")
+                        ctx.facts->push("(and (<= 0 ${sym}) (< ${sym} ${mty.variant_count}))")
+                        post_v = Sval.Enum{
+                            type_name: mty.name.clone(),
+                            variant_count: mty.variant_count,
+                            tag_smt: own sym,
+                        }
+                    }
+                    Ktype.Result => {
+                        let pref: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        post_v = ctx->make_fresh_result(
+                            unit,
+                            contracts,
+                            mty.ok,
+                            mty.err,
+                            pref,
+                            null,
+                            env.path_cond,
+                        )
+                    }
+                    Ktype.Struct => {
+                        let pref: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        post_v = ctx->make_fresh_struct(
+                            unit,
+                            contracts,
+                            mty.type_raw,
+                            mty.name,
+                            pref,
+                            null,
+                            env.path_cond,
+                        )
+                    }
+                    Ktype.Optional => {
+                        let pref: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        post_v = ctx->make_fresh_opt(
+                            unit,
+                            contracts,
+                            mty.inner,
+                            pref,
+                            null,
+                            env.path_cond,
+                        )
+                    }
+                    Ktype.Slice => {
+                        let prev_v: Sval = env.locals.at(loc_id).clone_val()
+                        post_v = ctx->havoc_slice_elems(prev_v, "mut_${callee.name}_${mname}_arr")
+                    }
+                    _ => {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            line,
+                            col,
+                            "unsupported `mut` parameter type in `${callee.name}`",
+                        )
+                        return Sval.Void
+                    }
+                }
+                if ctx.fail_kind != null {
+                    return Sval.Void
+                }
+                env.locals->put(loc_id, post_v.clone_val())
+                callee_exit_scope->put(own mname, own post_v)
             }
 
             var ret_ktype: Ktype = Ktype.Void
@@ -1360,6 +1871,36 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     ctx.decls->push("(declare-const ${rname} Bool)")
                     ret_val = Sval.Bool{ smt: own rname }
                 }
+                Ktype.Str => {
+                    let rname: String = ctx->fresh("call_${callee.name}")
+                    ctx.decls->push("(declare-const ${rname} String)")
+                    ret_val = Sval.Str{ smt: own rname }
+                }
+                Ktype.Enum => {
+                    let rname: String = ctx->fresh("call_${callee.name}_tag")
+                    ctx.decls->push("(declare-const ${rname} Int)")
+                    ctx.facts->push("(and (<= 0 ${rname}) (< ${rname} ${ret_ktype.variant_count}))")
+                    ret_val = Sval.Enum{
+                        type_name: ret_ktype.name.clone(),
+                        variant_count: ret_ktype.variant_count,
+                        tag_smt: own rname,
+                    }
+                }
+                Ktype.Result => {
+                    let pref: String = ctx->fresh("call_${callee.name}")
+                    ret_val = ctx->make_fresh_result(
+                        unit,
+                        contracts,
+                        ret_ktype.ok,
+                        ret_ktype.err,
+                        pref,
+                        null,
+                        env.path_cond,
+                    )
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                }
                 Ktype.Struct => {
                     let pref: String = ctx->fresh("call_${callee.name}")
                     ret_val = ctx->make_fresh_struct(
@@ -1375,12 +1916,26 @@ fn (ctx: mut VerifierCtx)->eval_call(
                         return Sval.Void
                     }
                 }
+                Ktype.Optional => {
+                    let pref: String = ctx->fresh("call_${callee.name}")
+                    ret_val = ctx->make_fresh_opt(
+                        unit,
+                        contracts,
+                        ret_ktype.inner,
+                        pref,
+                        null,
+                        env.path_cond,
+                    )
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                }
                 Ktype.Slice => {
                     ctx->abort(
                         VerdictKind.Unsupported,
                         line,
                         col,
-                        "returning a slice from `${callee.name}` is unsupported in Stage 1",
+                        "returning a slice from `${callee.name}` is unsupported",
                     )
                     return Sval.Void
                 }
@@ -1396,20 +1951,24 @@ fn (ctx: mut VerifierCtx)->eval_call(
             }
 
             if fcs_opt != null {
+                let saved_entry: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+                ctx.entry_scope = own callee_old_scope
                 for ens in fcs_opt.ensures {
                     let ens_smt: ?String = ctx->eval_contract_bool(
                         contracts,
                         ens.expr,
-                        callee_scope,
+                        callee_exit_scope,
                         ret_val.clone_val(),
                         line,
                         col,
                     )
                     if ens_smt == null {
+                        ctx.entry_scope = own saved_entry
                         return Sval.Void
                     }
                     ctx.facts->push("(=> ${env.path_cond} ${ens_smt})")
                 }
+                ctx.entry_scope = own saved_entry
             }
             return ret_val
         }
@@ -1420,7 +1979,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
     unit: LoadedUnit,
     contracts: BoundContracts,
     eid: checked::ExprId,
-    env: SymEnv,
+    env: mut SymEnv,
 ) Sval {
     if ctx.fail_kind != null {
         return Sval.Void
@@ -1498,7 +2057,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             return found.clone_val()
         }
         checked::ExprKind.Not => {
-            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, env)
+            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
@@ -1511,7 +2070,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             }
         }
         checked::ExprKind.Neg => {
-            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, env)
+            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
@@ -1555,7 +2114,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
         }
         checked::ExprKind.Binary => {
             if k.op == ast::BinOp.And {
-                let lv: Sval = ctx->eval_expr(unit, contracts, k.lhs, env)
+                let lv: Sval = ctx->eval_expr(unit, contracts, k.lhs, mut env)
                 if ctx.fail_kind != null {
                     return Sval.Void
                 }
@@ -1563,7 +2122,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     Sval.Bool => {
                         var rhs_env: SymEnv = env.clone_env()
                         rhs_env.path_cond = smt_and(env.path_cond, lv.smt)
-                        let rv: Sval = ctx->eval_expr(unit, contracts, k.rhs, rhs_env)
+                        let rv: Sval = ctx->eval_expr(unit, contracts, k.rhs, mut rhs_env)
                         if ctx.fail_kind != null {
                             return Sval.Void
                         }
@@ -1592,7 +2151,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                 }
             }
             if k.op == ast::BinOp.Or {
-                let lv: Sval = ctx->eval_expr(unit, contracts, k.lhs, env)
+                let lv: Sval = ctx->eval_expr(unit, contracts, k.lhs, mut env)
                 if ctx.fail_kind != null {
                     return Sval.Void
                 }
@@ -1600,7 +2159,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     Sval.Bool => {
                         var rhs_env: SymEnv = env.clone_env()
                         rhs_env.path_cond = smt_and(env.path_cond, "(not ${lv.smt})")
-                        let rv: Sval = ctx->eval_expr(unit, contracts, k.rhs, rhs_env)
+                        let rv: Sval = ctx->eval_expr(unit, contracts, k.rhs, mut rhs_env)
                         if ctx.fail_kind != null {
                             return Sval.Void
                         }
@@ -1628,15 +2187,15 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     }
                 }
             }
-            let lv: Sval = ctx->eval_expr(unit, contracts, k.lhs, env)
-            let rv: Sval = ctx->eval_expr(unit, contracts, k.rhs, env)
+            let lv: Sval = ctx->eval_expr(unit, contracts, k.lhs, mut env)
+            let rv: Sval = ctx->eval_expr(unit, contracts, k.rhs, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
             return ctx->eval_binop(k.op, lv, rv, ty, k.loc, env.path_cond)
         }
         checked::ExprKind.Convert => {
-            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, env)
+            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
@@ -1681,7 +2240,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             }
         }
         checked::ExprKind.WrapConvert => {
-            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, env)
+            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
@@ -1715,8 +2274,8 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             }
         }
         checked::ExprKind.ListIndex => {
-            let obj: Sval = ctx->eval_expr(unit, contracts, k.object, env)
-            let idx: Sval = ctx->eval_expr(unit, contracts, k.at.index, env)
+            let obj: Sval = ctx->eval_expr(unit, contracts, k.object, mut env)
+            let idx: Sval = ctx->eval_expr(unit, contracts, k.at.index, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
@@ -1769,13 +2328,253 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                 }
             }
         }
-        checked::ExprKind.Call => return ctx->eval_call(unit, contracts, k.call, env)
+        checked::ExprKind.Call => return ctx->eval_call(unit, contracts, k.call, mut env)
         checked::ExprKind.BitNot => {
-            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, env)
+            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
             return ctx->eval_bitnot(inner, ty, line, col)
+        }
+        checked::ExprKind.Null => {
+            match ty {
+                Ktype.Optional => return ctx->make_null_opt(unit, ty.inner)
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "unsupported `null` type")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.Wrap => {
+            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            let pl: ?OptPayloadVal = inner.to_opt_payload()
+            if pl == null {
+                ctx->abort(VerdictKind.Unsupported, line, col, "unsupported optional payload type")
+                return Sval.Void
+            }
+            return Sval.Opt{ is_some: "true", payload: own pl }
+        }
+        checked::ExprKind.Payload => {
+            let inner: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match inner {
+                Sval.Opt => {
+                    ctx->push_vc(
+                        "null-deref",
+                        line,
+                        col,
+                        "optional value is non-null before unwrap",
+                        env.path_cond,
+                        inner.is_some,
+                    )
+                    return inner.payload.to_sval()
+                }
+                Sval.Result => {
+                    ctx->push_vc(
+                        "err-deref",
+                        line,
+                        col,
+                        "result value has no error before unwrap",
+                        env.path_cond,
+                        inner.is_ok,
+                    )
+                    return inner.ok_val.to_sval()
+                }
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        line,
+                        col,
+                        "unwrap of non-optional/non-result",
+                    )
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.String => {
+            let txt: String = String.over(unit.module.text(k.text)).clone()
+            return Sval.Str{ smt: smt_string_lit(txt) }
+        }
+        checked::ExprKind.StrLen => {
+            let op_v: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match op_v {
+                Sval.Str => return Sval.Int{ smt: "(str.len ${op_v.smt})", kind: IntKind.Usize }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "`.len()` on non-string")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.Variant => {
+            if k.fields.count != 0 {
+                ctx->abort(
+                    VerdictKind.Unsupported,
+                    line,
+                    col,
+                    "enum variant with payload fields is not yet supported",
+                )
+                return Sval.Void
+            }
+            match ty {
+                Ktype.Enum => {
+                    return Sval.Enum{
+                        type_name: ty.name.clone(),
+                        variant_count: ty.variant_count,
+                        tag_smt: "${k.index}",
+                    }
+                }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "unsupported enum variant type")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.Ok => {
+            match ty {
+                Ktype.Result => {
+                    var ok_rv: ResVal = ResVal.Void
+                    if k.operand != null {
+                        let ov: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
+                        let rvo: ?ResVal = ov.to_res_val()
+                        if rvo == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                line,
+                                col,
+                                "unsupported `Ok` payload",
+                            )
+                            return Sval.Void
+                        }
+                        ok_rv = own rvo
+                    }
+                    let err_rv: ResVal = ctx->make_fresh_res_part(
+                        unit,
+                        contracts,
+                        ty.err,
+                        ctx->fresh("ok_err"),
+                        null,
+                        null,
+                        false,
+                    )
+                    return Sval.Result{ is_ok: "true", ok_val: own ok_rv, err_val: own err_rv }
+                }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "unsupported `Ok` result type")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.Fail => {
+            match ty {
+                Ktype.Result => {
+                    let ev: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                    let rve: ?ResVal = ev.to_res_val()
+                    if rve == null {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            line,
+                            col,
+                            "unsupported `Fail` error payload",
+                        )
+                        return Sval.Void
+                    }
+                    let ok_rv: ResVal = ctx->make_fresh_res_part(
+                        unit,
+                        contracts,
+                        ty.ok,
+                        ctx->fresh("fail_ok"),
+                        null,
+                        null,
+                        false,
+                    )
+                    return Sval.Result{ is_ok: "false", ok_val: own ok_rv, err_val: own rve }
+                }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "unsupported `Fail` result type")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.ErrorOf => {
+            let op_v: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match op_v {
+                Sval.Result => {
+                    let epl: ?OptPayloadVal = op_v.err_val.to_opt_payload()
+                    if epl == null {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            line,
+                            col,
+                            "unsupported `.error` payload",
+                        )
+                        return Sval.Void
+                    }
+                    return Sval.Opt{ is_some: "(not ${op_v.is_ok})", payload: own epl }
+                }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "`.error` on non-result value")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.Try => {
+            return ctx->eval_try_expr(unit, contracts, k.operand, k.loc, mut env)
+        }
+        checked::ExprKind.Default => {
+            let opt_v: Sval = ctx->eval_expr(unit, contracts, k.optional, mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match opt_v {
+                Sval.Opt => {
+                    var alt_env: SymEnv = env.clone_env()
+                    alt_env.path_cond = smt_and(env.path_cond, "(not ${opt_v.is_some})")
+                    let alt_v: Sval = ctx->eval_expr(unit, contracts, k.alt, mut alt_env)
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                    var pcs = List<String>.new()
+                    pcs->push(opt_v.is_some.clone())
+                    pcs->push("(not ${opt_v.is_some})")
+                    var vs = List<Sval>.new()
+                    vs->push(opt_v.payload.to_sval())
+                    vs->push(own alt_v)
+                    return ctx->merge_svals(pcs, vs)
+                }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "`??` on non-optional")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.Ref => {
+            if k.path.count != 0 {
+                ctx->abort(VerdictKind.Unsupported, line, col, "borrowed sub-path is unsupported")
+                return Sval.Void
+            }
+            let found: ?Sval = env.locals.get(k.local)
+            if found == null {
+                ctx->abort(VerdictKind.Unsupported, line, col, "uninitialized borrowed local")
+                return Sval.Void
+            }
+            return found.clone_val()
         }
         checked::ExprKind.Field => {
             if k.arm != null {
@@ -1787,7 +2586,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                 )
                 return Sval.Void
             }
-            let obj: Sval = ctx->eval_expr(unit, contracts, k.object, env)
+            let obj: Sval = ctx->eval_expr(unit, contracts, k.object, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
             }
@@ -1831,7 +2630,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     }
                     var fvals = List<StructFieldVal>.new()
                     for fi in 0..<fexprs.len() {
-                        let fv: Sval = ctx->eval_expr(unit, contracts, fexprs[fi], env)
+                        let fv: Sval = ctx->eval_expr(unit, contracts, fexprs[fi], mut env)
                         if ctx.fail_kind != null {
                             return Sval.Void
                         }
@@ -2058,7 +2857,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 _ => {}
             }
             if s.value != null {
-                let v: Sval = ctx->eval_expr(unit, contracts, s.value, env)
+                let v: Sval = ctx->eval_expr(unit, contracts, s.value, mut env)
                 if ctx.fail_kind != null {
                     return
                 }
@@ -2072,8 +2871,8 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 let step: checked::PathStep = steps[0]
                 match step {
                     checked::PathStep.Field => {
-                        let prev_obj: ?Sval = env.locals.get(a.local)
-                        if prev_obj == null {
+                        let prev_ref: ?Sval = env.locals.get(a.local)
+                        if prev_ref == null {
                             ctx->abort(
                                 VerdictKind.Unsupported,
                                 a.loc.line,
@@ -2082,7 +2881,8 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                             )
                             return
                         }
-                        let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, env)
+                        let prev_obj: Sval = prev_ref.clone_val()
+                        let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
                         if ctx.fail_kind != null {
                             return
                         }
@@ -2157,12 +2957,145 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                             }
                         }
                     }
+                    checked::PathStep.Item => {
+                        let prev_ref: ?Sval = env.locals.get(a.local)
+                        if prev_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "element assignment to uninitialized local",
+                            )
+                            return
+                        }
+                        let prev_obj: Sval = prev_ref.clone_val()
+                        let idx_v: Sval = ctx->eval_expr(unit, contracts, step.at.index, mut env)
+                        let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        match prev_obj {
+                            Sval.Slice => {
+                                match idx_v {
+                                    Sval.Int => {
+                                        ctx->push_vc(
+                                            "bounds",
+                                            step.at.loc.line,
+                                            step.at.loc.col,
+                                            "0 <= index && index < slice.len()",
+                                            env.path_cond,
+                                            "(and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${prev_obj.len}))",
+                                        )
+                                        var new_val: Sval = own rhs
+                                        if a.op != null {
+                                            let sel: String = "(select ${prev_obj.arr} ${idx_v.smt})"
+                                            let old_el: Sval
+                                            match prev_obj.elem {
+                                                ElemType.Int => {
+                                                    ctx.facts->push(
+                                                        "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${prev_obj.len})) ${prev_obj.elem.kind.smt_in_range(sel)})",
+                                                    )
+                                                    let ov: String = ctx->bind_int("elem", sel)
+                                                    old_el = Sval.Int{
+                                                        smt: own ov,
+                                                        kind: prev_obj.elem.kind,
+                                                    }
+                                                }
+                                                ElemType.Bool => {
+                                                    let ov: String = ctx->bind_bool("elem", sel)
+                                                    old_el = Sval.Bool{ smt: own ov }
+                                                }
+                                            }
+                                            let aty: Ktype = unit.classify_type(a.type)
+                                            new_val = ctx->eval_binop(
+                                                a.op,
+                                                old_el,
+                                                new_val,
+                                                aty,
+                                                a.loc,
+                                                env.path_cond,
+                                            )
+                                            if ctx.fail_kind != null {
+                                                return
+                                            }
+                                        }
+                                        let elem_sort: String
+                                        let val_smt: String
+                                        match prev_obj.elem {
+                                            ElemType.Int => {
+                                                elem_sort = "Int"
+                                                match new_val {
+                                                    Sval.Int => val_smt = new_val.smt.clone()
+                                                    _ => {
+                                                        ctx->abort(
+                                                            VerdictKind.Unsupported,
+                                                            a.loc.line,
+                                                            a.loc.col,
+                                                            "non-integer element stored into integer slice",
+                                                        )
+                                                        return
+                                                    }
+                                                }
+                                            }
+                                            ElemType.Bool => {
+                                                elem_sort = "Bool"
+                                                match new_val {
+                                                    Sval.Bool => val_smt = new_val.smt.clone()
+                                                    _ => {
+                                                        ctx->abort(
+                                                            VerdictKind.Unsupported,
+                                                            a.loc.line,
+                                                            a.loc.col,
+                                                            "non-bool element stored into bool slice",
+                                                        )
+                                                        return
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let new_arr: String = ctx->bind_array(
+                                            "arr",
+                                            elem_sort,
+                                            "(store ${prev_obj.arr} ${idx_v.smt} ${val_smt})",
+                                        )
+                                        env.locals->put(
+                                            a.local,
+                                            Sval.Slice{
+                                                arr: own new_arr,
+                                                len: prev_obj.len.clone(),
+                                                elem: prev_obj.elem,
+                                            },
+                                        )
+                                        return
+                                    }
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            step.at.loc.line,
+                                            step.at.loc.col,
+                                            "non-integer slice index in assignment",
+                                        )
+                                        return
+                                    }
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    a.loc.line,
+                                    a.loc.col,
+                                    "element assignment on non-slice is unsupported",
+                                )
+                                return
+                            }
+                        }
+                    }
                     _ => {
                         ctx->abort(
                             VerdictKind.Unsupported,
                             a.loc.line,
                             a.loc.col,
-                            "element/variant assignment is unsupported",
+                            "variant assignment is unsupported",
                         )
                         return
                     }
@@ -2177,7 +3110,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 )
                 return
             }
-            let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, env)
+            let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
             if ctx.fail_kind != null {
                 return
             }
@@ -2209,8 +3142,8 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 env.locals->put(a.local, own rhs)
             }
         }
-        checked::Stmt.Call => ctx->eval_call(unit, contracts, s.call, env)
-        checked::Stmt.Eval => ctx->eval_expr(unit, contracts, s.value, env)
+        checked::Stmt.Call => ctx->eval_call(unit, contracts, s.call, mut env)
+        checked::Stmt.Eval => ctx->eval_expr(unit, contracts, s.value, mut env)
         checked::Stmt.Block => {
             var end_ln: ?u32 = null
             if s.end != null {
@@ -2241,7 +3174,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
         checked::Stmt.Ret => {
             var ret_val: ?Sval = null
             if s.value != null {
-                let rv: Sval = ctx->eval_expr(unit, contracts, s.value, env)
+                let rv: Sval = ctx->eval_expr(unit, contracts, s.value, mut env)
                 if ctx.fail_kind != null {
                     return
                 }
@@ -2251,13 +3184,38 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 ret_val = own rv
             }
             if !ctx.in_equiv_ref {
+                let cur_fn: checked::Function = unit.module.function_rows()[ctx.cur_fn_row]
+                var exit_params = Map<String, Sval>.new()
+                for pi in 0..<cur_fn.params {
+                    let ploc: checked::Local = unit.module.bodies.local(body, pi)
+                    let pname: String = String.over(unit.module.text(ploc.name)).clone()
+                    let pv: ?Sval = env.locals.get(pi)
+                    if pv != null {
+                        if ploc.by_ref && !ploc.read_only {
+                            match pv {
+                                Sval.Struct => {
+                                    ctx->check_struct_invariants(
+                                        contracts,
+                                        pv.type_name,
+                                        pv,
+                                        env.path_cond,
+                                        s.loc.line,
+                                        s.loc.col,
+                                    )
+                                }
+                                _ => {}
+                            }
+                        }
+                        exit_params->put(own pname, pv.clone_val())
+                    }
+                }
                 let fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                 if fcs_opt != null {
                     for ens in fcs_opt.ensures {
                         let ens_smt: ?String = ctx->eval_contract_bool(
                             contracts,
                             ens.expr,
-                            entry_params,
+                            exit_params,
                             ret_val,
                             s.loc.line,
                             s.loc.col,
@@ -2289,7 +3247,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 let cond_eid: checked::ExprId = conds[ci]
                 var cond_env: SymEnv = env.clone_env()
                 cond_env.path_cond = rem_cond.clone()
-                let cond_val: Sval = ctx->eval_expr(unit, contracts, cond_eid, cond_env)
+                let cond_val: Sval = ctx->eval_expr(unit, contracts, cond_eid, mut cond_env)
                 if ctx.fail_kind != null {
                     return
                 }
@@ -2408,12 +3366,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
             )
         }
         checked::Stmt.Match => {
-            ctx->abort(
-                VerdictKind.Unsupported,
-                fallback_line,
-                1,
-                "`match` is unsupported in Stage 1",
-            )
+            ctx->exec_match(unit, contracts, entry_params, body, s.match_, fallback_line, mut env)
         }
         _ => {
             ctx->abort(
@@ -2591,38 +3544,6 @@ pub fn (unit: LoadedUnit).verify_function(
     for pi in 0..<f.params {
         let loc: checked::Local = unit.module.bodies.local(body, pi)
         let pname: String = String.over(unit.module.text(loc.name)).clone()
-        if loc.by_ref && !loc.read_only {
-            if static_eff_ok {
-                return FnVerdict{
-                    fn_name: own fn_name,
-                    file: unit.path.clone(),
-                    line: fn_line,
-                    col: fn_col,
-                    kind: VerdictKind.Proved,
-                    vc_kind: "static-effects",
-                    condition: "",
-                    detail: "effects verified statically",
-                    vcs_checked: 1,
-                    model: List<CounterexampleItem>.new(),
-                    smt_script: "",
-                    ..
-                }
-            }
-            return FnVerdict{
-                fn_name: own fn_name,
-                file: unit.path.clone(),
-                line: fn_line,
-                col: fn_col,
-                kind: VerdictKind.Unsupported,
-                vc_kind: "unsupported",
-                condition: "",
-                detail: "`mut` parameter `${pname}` is unsupported",
-                vcs_checked: 0,
-                model: List<CounterexampleItem>.new(),
-                smt_script: "",
-                ..
-            }
-        }
         let pty: Ktype = unit.classify_type(loc.type)
         match pty {
             Ktype.Int => {
@@ -2640,6 +3561,43 @@ pub fn (unit: LoadedUnit).verify_function(
                 ctx.decls->push("(declare-const ${sym} Bool)")
                 ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
                 let sv = Sval.Bool{ smt: own sym }
+                env.locals->put(pi, sv.clone_val())
+                entry_param_list->push(sv.clone_val())
+                entry_params->put(own pname, own sv)
+            }
+            Ktype.Str => {
+                let sym: String = "p_${pi}_${pname}"
+                ctx.decls->push("(declare-const ${sym} String)")
+                ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
+                let sv = Sval.Str{ smt: own sym }
+                env.locals->put(pi, sv.clone_val())
+                entry_param_list->push(sv.clone_val())
+                entry_params->put(own pname, own sv)
+            }
+            Ktype.Enum => {
+                let sym: String = "p_${pi}_${pname}"
+                ctx.decls->push("(declare-const ${sym} Int)")
+                ctx.facts->push("(and (<= 0 ${sym}) (< ${sym} ${pty.variant_count}))")
+                ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
+                let sv = Sval.Enum{
+                    type_name: pty.name.clone(),
+                    variant_count: pty.variant_count,
+                    tag_smt: own sym,
+                }
+                env.locals->put(pi, sv.clone_val())
+                entry_param_list->push(sv.clone_val())
+                entry_params->put(own pname, own sv)
+            }
+            Ktype.Result => {
+                let sv: Sval = ctx->make_fresh_result(
+                    unit,
+                    contracts,
+                    pty.ok,
+                    pty.err,
+                    "p_${pi}_${pname}",
+                    pname.clone(),
+                    null,
+                )
                 env.locals->put(pi, sv.clone_val())
                 entry_param_list->push(sv.clone_val())
                 entry_params->put(own pname, own sv)
@@ -2679,6 +3637,19 @@ pub fn (unit: LoadedUnit).verify_function(
                 entry_param_list->push(sv.clone_val())
                 entry_params->put(own pname, own sv)
             }
+            Ktype.Optional => {
+                let sv: Sval = ctx->make_fresh_opt(
+                    unit,
+                    contracts,
+                    pty.inner,
+                    "p_${pi}_${pname}",
+                    pname.clone(),
+                    null,
+                )
+                env.locals->put(pi, sv.clone_val())
+                entry_param_list->push(sv.clone_val())
+                entry_params->put(own pname, own sv)
+            }
             Ktype.Void => {
                 ctx->abort(VerdictKind.Unsupported, fn_line, fn_col, "void parameter `${pname}`")
             }
@@ -2692,6 +3663,7 @@ pub fn (unit: LoadedUnit).verify_function(
             }
         }
     }
+    ctx.entry_scope = clone_sval_map(entry_params)
 
     if ctx.fail_kind != null {
         if ctx.fail_kind == VerdictKind.Unsupported && static_eff_ok {
@@ -2800,27 +3772,53 @@ pub fn (unit: LoadedUnit).verify_function(
         }
         ctx->exec_stmts(unit, contracts, entry_params, body, body.stmts, fn_line, end_ln, mut env)
 
-        if ctx.fail_kind == null && !env.terminated && fcs_opt != null {
-            for ens in fcs_opt.ensures {
-                let ens_smt: ?String = ctx->eval_contract_bool(
-                    contracts,
-                    ens.expr,
-                    entry_params,
-                    null,
-                    ens.line,
-                    ens.col,
-                )
-                if ens_smt == null {
-                    break
+        if ctx.fail_kind == null && !env.terminated {
+            var exit_params = Map<String, Sval>.new()
+            for pi in 0..<f.params {
+                let ploc: checked::Local = unit.module.bodies.local(body, pi)
+                let pname: String = String.over(unit.module.text(ploc.name)).clone()
+                let pv: ?Sval = env.locals.get(pi)
+                if pv != null {
+                    if ploc.by_ref && !ploc.read_only {
+                        match pv {
+                            Sval.Struct => {
+                                ctx->check_struct_invariants(
+                                    contracts,
+                                    pv.type_name,
+                                    pv,
+                                    env.path_cond,
+                                    end_ln ?? fn_line,
+                                    1,
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                    exit_params->put(own pname, pv.clone_val())
                 }
-                ctx->push_vc(
-                    "ensures",
-                    end_ln ?? fn_line,
-                    1,
-                    "ensures: ${ens.raw}",
-                    env.path_cond,
-                    ens_smt,
-                )
+            }
+            if fcs_opt != null {
+                for ens in fcs_opt.ensures {
+                    let ens_smt: ?String = ctx->eval_contract_bool(
+                        contracts,
+                        ens.expr,
+                        exit_params,
+                        null,
+                        ens.line,
+                        ens.col,
+                    )
+                    if ens_smt == null {
+                        break
+                    }
+                    ctx->push_vc(
+                        "ensures",
+                        end_ln ?? fn_line,
+                        1,
+                        "ensures: ${ens.raw}",
+                        env.path_cond,
+                        ens_smt,
+                    )
+                }
             }
         }
     }

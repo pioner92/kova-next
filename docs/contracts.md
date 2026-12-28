@@ -1,6 +1,6 @@
-# `kprove` Contract Language & Architecture (Stages 1 & 2)
+# `kprove` Contract Language & Architecture (Stages 1 & 2+)
 
-Version: Stage 2 (loops, structs & type invariants, bitwise ops, static performance/effect checks, shared Z3 cache & slot pool, loop-free `//@ equivalent`).
+Version: Stage 2+ (`enum` + `match`, `?T` + `T!E`, `String` + `?String`, `--audit-callers`, `mut` + `old()`, bounded `forall`/`exists`, `--emit-tests` differential `--sanitize` vs `--release`, plus loops, structs & invariants, bitwise ops, static checks, shared Z3 cache & pool, `//@ equivalent`).
 Target compiler: Kova `0.3.1` (`commit cf2205dfa6ee`), Apple Silicon (`arm64`) / 64-bit targets.
 
 ## 1. Architectural Decisions (Stage 1.1)
@@ -32,29 +32,31 @@ Target compiler: Kova `0.3.1` (`commit cf2205dfa6ee`), Apple Silicon (`arm64`) /
 
 ---
 
-## 2. Supported Kova Subset (Stages 1 & 2)
+## 2. Supported Kova Subset (Stages 1 & 2+)
 
-Any construct outside this subset produces outcome **`unsupported`** (never silently ignored, never `proved`), except for functions whose *only* contract is a non-`pure` I/O `//@ effects` boundary (which is verified statically over the call graph).
+Any construct outside this subset produces outcome **`unsupported`** (never silently ignored, never `proved`), except for functions whose *only* contract is a non-`pure` I/O `//@ effects` boundary (which is verified statically over the call graph, and flagged by `--audit-callers` whenever it calls a contracted function).
 
-- **Types:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit), `i8`, `i16`, `i32`, `i64`, `isize` (64-bit), `bool`, read-only slices `[]T` (where `T` is a supported integer or `bool`), and plain user-defined `struct`s with scalar (`Int`/`bool`) fields (including methods `fn (s: S).m(...)`).
+- **Types:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit), `i8`, `i16`, `i32`, `i64`, `isize` (64-bit), `bool`, `String` (equality, inequality, `.len()`, literals), unit-variant `enum`s (`Enum.Variant` + exhaustive/wildcard `match`), single-level optionals `?T` (`T` in `Int`, `bool`, `String`, `Enum`, plain `struct`), error unions `T!E` (`T` in `void`/`Int`/`bool`/`String`/`Enum`/`struct`, `E` unit `enum`), read-only and `mut` slices `[]T` (`Int`/`bool`), `mut` scalar/struct/slice parameters, and plain user-defined `struct`s with `Int`/`bool`/`String`/`Enum` fields (including methods `fn (s: S).m(...)` and `fn (s: mut S)->m(...)`).
 - **Statements:**
   - `let x: T = expr` / `let x: T` / `var x: T = expr`
-  - Local variable assignment (`x = expr`, compound `+=`, `-=`, `*=`, `/=`, `%=`, `+%=`, `-%=`, `*%=`, `<<=`, `>>=`, `&=`, `|=`, `^=`) and single-level struct field assignment (`s.field = expr`, `s.field += expr`, re-checking struct `//@ invariant`s)
+  - Local variable assignment (`x = expr`, compound ops), `mut` parameter updates (`p.* = expr`, `s.field = expr`, `s.field += expr` re-checking struct `//@ invariant`s), and mutable slice element writes (`xs[i] = expr`, `xs[i] += expr` checking bounds and updating SMT `(store arr idx val)`)
   - `if cond { ... } else if cond2 { ... } else { ... }`
+  - `match subject { ... }` over unit `enum`s, integers/ranges, `String`s, and `?T` (`null` vs narrowed non-null arm)
   - `for cond { ... }` (`Stmt.Loop`) with `//@ invariant` and `//@ decreases`
-  - `for i in start..<end { ... }` and `for i in start..=end { ... }` (`Stmt.Range`) with automatic counter bounds/termination plus optional user `//@ invariant` and `//@ decreases`
+  - `for i in start..<end { ... }` and `for i in start..=end { ... }` (`Stmt.Range`) with automatic counter bounds/termination plus optional user `//@ invariant` and `//@ decreases` (loop-only `xs[i]` writes preserve `xs.len()` automatically while havocing only array contents)
   - `break` and `continue` inside loops (`continue` proves invariant preservation and strict decrease; `break` merges into post-loop exit branches)
   - `return expr` / `return`, nested blocks `{ ... }`, `panic(...)`
 - **Expressions:**
-  - Integer & character literals, `T.MIN`, `T.MAX`, `bool` literals
-  - Local variables & parameters, struct literals `S{ ... }`, zero-default records `S{ .. }`, struct field access `s.field`, struct equality `a == b` / `a != b`
+  - Integer, character, `bool`, `String`, and `null` literals, `T.MIN`, `T.MAX`, `Enum.Variant`
+  - Local variables & parameters, struct literals `S{ ... }`, zero-default records `S{ .. }`, struct field access `s.field`, struct/optional/string/enum equality `==` / `!=`
+  - Optionals & error unions: implicit wrap, `null`, `??` (`Default`), `.error` (`ErrorOf`), `fail E.Variant`, `try expr` (checks `ensures` on early error propagation path and narrows happy path), checked payload deref (`null-deref` / `err-deref` VCs)
   - Unary `-`, `!`, `~`
   - Binary `+`, `-`, `*`, `/`, `%`, `+%`, `-%`, `*%`, `<<`, `>>`, `&`, `|`, `^`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||` (exact short-circuiting)
   - Conversions `T(x)` (checked), `T.wrap(x)` (wrapping)
-  - Read-only slice `.len()` and `xs[i]`
-  - Modular calls to user functions (checking callee `requires`, assuming callee `ensures` and returned struct invariants)
+  - Slice `.len()` and `xs[i]`, `String.len()`
+  - Modular calls to user functions (including `mut` arguments with aliasing rejection, `old(...)` pre-state binding, post-call havoc + callee `ensures` assumption, and returned struct invariants)
 
-Currently `unsupported` (returns exit `3`): `for x in collection` (`Stmt.Each`), `mut` parameters, recursion, enums/optionals/`T!E`, floats, strings (in SMT expressions; static `no_alloc`/`effects` inspect them), slicing `xs[a..b]`, generics, function pointers, C/std calls outside slice `.len()`, and `//@ equivalent` on functions containing loops.
+Currently `unsupported` (returns exit `3`): `for x in collection` (`Stmt.Each`), recursion, data-carrying enum variants, nested `??T`, floats, string slicing/concatenation in SMT expressions (static `no_alloc`/`effects` inspect them), slice sub-slicing `xs[a..b]`, generics, function pointers, C/std calls outside `.len()`, and `//@ equivalent` on functions containing loops.
 
 ---
 
@@ -82,7 +84,8 @@ clause        ::= "requires"   ws+ expr                       (* above fn *)
 eff           ::= "pure" | "fs.read" | "fs.write" | "stdio"
                 | "net" | "process" | "clock" | "random" | "env" | "c"
 
-expr          ::= iff_expr
+expr          ::= quant_expr | iff_expr
+quant_expr    ::= ("forall" | "exists") ws+ IDENT ws+ "in" ws+ add_expr (".." | "..<") add_expr ":" expr
 iff_expr      ::= imp_expr ( "<==>" imp_expr )*
 imp_expr      ::= or_expr  ( "==>" imp_expr )?        (* right-associative *)
 or_expr       ::= and_expr ( "||"  and_expr )*
@@ -93,10 +96,13 @@ mul_expr      ::= unary    ( ("*" | "/" | "%") unary )*
 unary         ::= "!" unary
                 | "-" unary
                 | postfix
-postfix       ::= primary ( ".len()" | "." IDENT | "[" expr "]" )*
+postfix       ::= primary ( ".len()" | ".error" | "." IDENT | "[" expr "]" )*
 primary       ::= INT
-                | "true" | "false"
+                | STRING
+                | "true" | "false" | "null"
                 | "result"                (* allowed only in `ensures` *)
+                | "old" "(" expr ")"      (* allowed in `ensures`, `invariant`, `assert`; rejected in `requires` *)
+                | ENUM "." VARIANT
                 | TYPE "." ("MIN" | "MAX")
                 | IDENT
                 | "(" expr ")"
@@ -193,6 +199,8 @@ For every function being verified, `kprove` checks:
 | `div-overflow` | For signed `/` and `%`: `!(lhs == min(T) && rhs == -1)` |
 | `shift-range` | For `<<` and `>>`: `0 <= rhs && rhs < bit_width(T)` |
 | `convert-range` | For checked `T(x)`: `min(T) <= x <= max(T)` |
+| `null-deref` | For payload dereference of `?T`: value is proven non-`null` under current path condition |
+| `err-deref` | For payload dereference of `T!E`: `val.error == null` under current path condition |
 | `panic-unreachable` | For explicit `panic(...)`: current path condition is unsatisfiable (`false`) |
 | `call-requires` | At every call `f(args...)`: `f`'s preconditions hold under current path condition |
 | `assert` | At `//@ assert P`: `P` holds under current path condition |
@@ -225,7 +233,8 @@ Each function yields one of five outcomes (file/project status is the worst acro
 | `contract-regression` | (`kprove diff` only) New version strengthened `requires` or weakened `ensures` | `5` |
 
 ### CLI Modes
-- `kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] <file.kova>...` — verify files; `--json` emits machine-readable JSON diagnostics for agents.
+- `kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] [--audit-callers] <file.kova>...` — verify files; `--json` emits machine-readable JSON diagnostics for agents; `--audit-callers` reports unverified callers (`unverified-caller`) and public/FFI preconditions (`pub-boundary-requires`, `ffi-boundary-requires`) as text or in JSON `"boundary_audit"`.
+- `kprove --emit-tests=<out.test.kova> <file.kova>` — generate runnable property tests from `//@ requires`/`ensures`/`equivalent` contracts for differential `kova test --sanitize` vs `kova test --release` checks (automated by `kprove/run_diff_test.sh`).
 - `kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>` — lists every changed/added/removed contract separately from code changes, and checks via Z3 that `old_requires ==> new_requires` (no silent precondition strengthening) and `old_requires && new_ensures ==> old_ensures` (no silent postcondition weakening).
 
 ### Text Diagnostic Format (Task 1.5)

@@ -1,0 +1,34 @@
+//! Security regression test for S-12 (`may_report`): omits `&& caller == active`, allowing a
+//! stale/non-active caller with matching `assigned` owner to report! `kprove` MUST refute this.
+
+import std
+
+pub enum StepAttemptState implements std::Equality {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+//@ ensures result <==> (state == StepAttemptState.Running && !superseded && !queued && assigned != null && active != null && assigned == caller && active == caller)
+pub fn (state: StepAttemptState).may_report_buggy(
+    superseded: bool,
+    queued: bool,
+    assigned: ?String,
+    active: ?String,
+    caller: String,
+) bool {
+    match state {
+        StepAttemptState.Running => {}
+        _ => return false
+    }
+    if superseded || queued {
+        return false
+    }
+    if assigned == null || active == null {
+        return false
+    }
+    // BUG: forgets `&& caller == active`!
+    return assigned == caller
+}

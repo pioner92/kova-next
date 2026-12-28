@@ -200,6 +200,38 @@ pub fn (old_unit: LoadedUnit).diff_units(
                     ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
                     scope->put(own pname, Sval.Bool{ smt: own sym })
                 }
+                Ktype.Str => {
+                    let sym: String = "p_${pi}_${pname}"
+                    ctx.decls->push("(declare-const ${sym} String)")
+                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
+                    scope->put(own pname, Sval.Str{ smt: own sym })
+                }
+                Ktype.Enum => {
+                    let sym: String = "p_${pi}_${pname}"
+                    ctx.decls->push("(declare-const ${sym} Int)")
+                    ctx.facts->push("(and (<= 0 ${sym}) (< ${sym} ${pty.variant_count}))")
+                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
+                    scope->put(
+                        own pname,
+                        Sval.Enum{
+                            type_name: pty.name.clone(),
+                            variant_count: pty.variant_count,
+                            tag_smt: own sym,
+                        },
+                    )
+                }
+                Ktype.Result => {
+                    let sv: Sval = ctx->make_fresh_result(
+                        old_unit,
+                        old_bound,
+                        pty.ok,
+                        pty.err,
+                        "p_${pi}_${pname}",
+                        pname.clone(),
+                        null,
+                    )
+                    scope->put(own pname, own sv)
+                }
                 Ktype.Slice => {
                     let arr: String = "p_${pi}_${pname}__arr"
                     let len: String = "p_${pi}_${pname}__len"
@@ -228,6 +260,17 @@ pub fn (old_unit: LoadedUnit).diff_units(
                     )
                     scope->put(own pname, own sv)
                 }
+                Ktype.Optional => {
+                    let sv: Sval = ctx->make_fresh_opt(
+                        old_unit,
+                        old_bound,
+                        pty.inner,
+                        "p_${pi}_${pname}",
+                        pname.clone(),
+                        null,
+                    )
+                    scope->put(own pname, own sv)
+                }
                 _ => ctx->abort(VerdictKind.Unsupported, 1, 1, "unsupported param type in diff")
             }
         }
@@ -246,12 +289,48 @@ pub fn (old_unit: LoadedUnit).diff_units(
                     ctx.model_vars->push(ModelVar{ display: "result", smt_expr: "diff_result" })
                     res_val = Sval.Bool{ smt: "diff_result" }
                 }
+                Ktype.Str => {
+                    ctx.decls->push("(declare-const diff_result String)")
+                    ctx.model_vars->push(ModelVar{ display: "result", smt_expr: "diff_result" })
+                    res_val = Sval.Str{ smt: "diff_result" }
+                }
+                Ktype.Enum => {
+                    ctx.decls->push("(declare-const diff_result Int)")
+                    ctx.facts->push("(and (<= 0 diff_result) (< diff_result ${rty.variant_count}))")
+                    ctx.model_vars->push(ModelVar{ display: "result", smt_expr: "diff_result" })
+                    res_val = Sval.Enum{
+                        type_name: rty.name.clone(),
+                        variant_count: rty.variant_count,
+                        tag_smt: "diff_result",
+                    }
+                }
+                Ktype.Result => {
+                    res_val = ctx->make_fresh_result(
+                        old_unit,
+                        old_bound,
+                        rty.ok,
+                        rty.err,
+                        "diff_result",
+                        "result",
+                        null,
+                    )
+                }
                 Ktype.Struct => {
                     res_val = ctx->make_fresh_struct(
                         old_unit,
                         old_bound,
                         rty.type_raw,
                         rty.name,
+                        "diff_result",
+                        "result",
+                        null,
+                    )
+                }
+                Ktype.Optional => {
+                    res_val = ctx->make_fresh_opt(
+                        old_unit,
+                        old_bound,
+                        rty.inner,
                         "diff_result",
                         "result",
                         null,

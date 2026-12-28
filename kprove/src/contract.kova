@@ -46,7 +46,21 @@ pub enum Cexpr {
     BoolLit {
         value: bool,
     },
+    StrLit {
+        value: String,
+    },
+    NullLit,
     Result,
+    Old {
+        inner: usize,
+    },
+    Quant {
+        is_forall: bool,
+        var_name: String,
+        lo: usize,
+        hi: usize,
+        body: usize,
+    },
     Ident {
         name: String,
     },
@@ -90,11 +104,37 @@ pub fn (a: Carena).expr_uses_result(id: usize) bool {
     let node: Cexpr = a.nodes[id]
     match node {
         Cexpr.Result => return true
+        Cexpr.Old => return a.expr_uses_result(node.inner)
+        Cexpr.Quant => {
+            return (
+                a.expr_uses_result(node.lo)
+                || a.expr_uses_result(node.hi)
+                || a.expr_uses_result(node.body)
+            )
+        }
         Cexpr.Unary => return a.expr_uses_result(node.operand)
         Cexpr.Binary => return a.expr_uses_result(node.lhs) || a.expr_uses_result(node.rhs)
         Cexpr.Len => return a.expr_uses_result(node.target)
         Cexpr.Field => return a.expr_uses_result(node.target)
         Cexpr.Index => return a.expr_uses_result(node.target) || a.expr_uses_result(node.index)
+        _ => return false
+    }
+}
+
+pub fn (a: Carena).expr_uses_old(id: usize) bool {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.Old => return true
+        Cexpr.Quant => {
+            return (
+                a.expr_uses_old(node.lo) || a.expr_uses_old(node.hi) || a.expr_uses_old(node.body)
+            )
+        }
+        Cexpr.Unary => return a.expr_uses_old(node.operand)
+        Cexpr.Binary => return a.expr_uses_old(node.lhs) || a.expr_uses_old(node.rhs)
+        Cexpr.Len => return a.expr_uses_old(node.target)
+        Cexpr.Field => return a.expr_uses_old(node.target)
+        Cexpr.Index => return a.expr_uses_old(node.target) || a.expr_uses_old(node.index)
         _ => return false
     }
 }
@@ -135,17 +175,21 @@ pub struct BoundContracts {
     pub arena: Carena,
     pub by_fn: Map<usize, FnContracts>,
     pub by_struct: Map<String, StructContracts>,
+    pub enum_consts: Map<String, EnumConstInfo>,
     pub errors: List<String>,
 }
 
 enum TokKind implements std::Equality {
     Ident,
     Int,
+    Str,
     Lparen,
     Rparen,
     Lbracket,
     Rbracket,
     Dot,
+    DotDot,
+    Colon,
     Comma,
     Iff,
     Imp,
@@ -295,7 +339,22 @@ fn lex_contract(src: String) LexResult {
             continue
         }
         if b == '.' {
+            if i + 2 < bs.len() && bs[i + 1] == '.' && bs[i + 2] == '<' {
+                out->push(Tok{ kind: TokKind.DotDot, text: "..<", pos: i })
+                i += 3
+                continue
+            }
+            if i + 1 < bs.len() && bs[i + 1] == '.' {
+                out->push(Tok{ kind: TokKind.DotDot, text: "..", pos: i })
+                i += 2
+                continue
+            }
             out->push(Tok{ kind: TokKind.Dot, text: ".", pos: i })
+            i += 1
+            continue
+        }
+        if b == ':' {
+            out->push(Tok{ kind: TokKind.Colon, text: ":", pos: i })
             i += 1
             continue
         }
@@ -332,6 +391,43 @@ fn lex_contract(src: String) LexResult {
         if b == '!' {
             out->push(Tok{ kind: TokKind.Bang, text: "!", pos: i })
             i += 1
+            continue
+        }
+        if b == '"' {
+            let start: usize = i
+            i += 1
+            var val = ""
+            var closed: bool = false
+            for i < bs.len() {
+                let c: u8 = bs[i]
+                if c == '"' {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if c == '\\' && i + 1 < bs.len() {
+                    let next: u8 = bs[i + 1]
+                    if next == 'n' {
+                        val->append("\n")
+                    } else if next == 't' {
+                        val->append("\t")
+                    } else if next == '"' {
+                        val->append("\"")
+                    } else if next == '\\' {
+                        val->append("\\")
+                    } else {
+                        val->append(src[(i + 1)..<(i + 2)])
+                    }
+                    i += 2
+                    continue
+                }
+                val->append(src[i..<(i + 1)])
+                i += 1
+            }
+            if !closed {
+                return LexResult{ tokens: own out, err: "unterminated string literal in contract" }
+            }
+            out->push(Tok{ kind: TokKind.Str, text: own val, pos: start })
             continue
         }
         return LexResult{
@@ -540,6 +636,9 @@ fn (p: mut Cparser)->parse_primary(arena: mut Carena) usize {
     if t.kind == TokKind.Int {
         return arena->add(Cexpr.IntLit{ text: t.text.clone() })
     }
+    if t.kind == TokKind.Str {
+        return arena->add(Cexpr.StrLit{ value: t.text.clone() })
+    }
     if t.kind == TokKind.Lparen {
         let inner: usize = p->parse_expr(mut arena)
         p->expect(TokKind.Rparen, "`)`")
@@ -552,8 +651,43 @@ fn (p: mut Cparser)->parse_primary(arena: mut Carena) usize {
         if t.text == "false" {
             return arena->add(Cexpr.BoolLit{ value: false })
         }
+        if t.text == "null" {
+            return arena->add(Cexpr.NullLit)
+        }
         if t.text == "result" {
             return arena->add(Cexpr.Result)
+        }
+        if t.text == "old" && p.peek().kind == TokKind.Lparen {
+            p->advance()
+            let inner: usize = p->parse_expr(mut arena)
+            p->expect(TokKind.Rparen, "`)` after `old(`")
+            return arena->add(Cexpr.Old{ inner: inner })
+        }
+        if (t.text == "forall" || t.text == "exists") && p.peek().kind == TokKind.Ident {
+            let is_forall: bool = t.text == "forall"
+            let vtok: Tok = p->advance()
+            let in_tok: Tok = p->advance()
+            if in_tok.kind != TokKind.Ident || in_tok.text != "in" {
+                return p->fail("expected `in` after quantifier variable `${vtok.text}`")
+            }
+            let lo: usize = p->parse_add(mut arena)
+            if !p->expect(TokKind.DotDot, "`..` or `..<` in quantifier range") {
+                return 0
+            }
+            let hi: usize = p->parse_add(mut arena)
+            if !p->expect(TokKind.Colon, "`:` after quantifier range") {
+                return 0
+            }
+            let body: usize = p->parse_expr(mut arena)
+            return arena->add(
+                Cexpr.Quant{
+                    is_forall: is_forall,
+                    var_name: vtok.text.clone(),
+                    lo: lo,
+                    hi: hi,
+                    body: body,
+                },
+            )
         }
         let int_kind: ?IntKind = IntKind.from_name(t.text)
         if int_kind != null && p.peek().kind == TokKind.Dot {
@@ -891,6 +1025,12 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
                     )
                     continue
                 }
+                if clause.kind == ClauseKind.Requires && arena.expr_uses_old(clause.expr) {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `old(...)` is not allowed inside `//@ requires`",
+                    )
+                    continue
+                }
                 if (
                     clause.kind == ClauseKind.Ensures
                     && !fn_has_ret[target_idx]
@@ -1030,10 +1170,12 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
         }
     }
 
+    let enum_consts: Map<String, EnumConstInfo> = unit.collect_enum_consts()
     return BoundContracts{
         arena: own arena,
         by_fn: own by_fn,
         by_struct: own by_struct,
+        enum_consts: own enum_consts,
         errors: own errors,
     }
 }

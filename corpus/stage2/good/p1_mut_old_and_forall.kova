@@ -1,0 +1,80 @@
+//@ max_size 64
+pub struct Stats {
+    pub count: u64 = 0,
+    pub sum_lat: u64 = 0,
+    pub max_lat: u64 = 0,
+    pub sum_bytes: u64 = 0,
+    pub errors: u64 = 0,
+}
+
+//@ requires s.count < u64.MAX
+//@ requires s.sum_lat <= u64.MAX - lat
+//@ requires s.sum_bytes <= u64.MAX - nbytes
+//@ requires s.errors < u64.MAX
+//@ ensures s.count == old(s.count) + 1
+//@ ensures s.sum_lat == old(s.sum_lat) + lat
+//@ ensures s.sum_bytes == old(s.sum_bytes) + nbytes
+//@ ensures s.max_lat >= old(s.max_lat) && s.max_lat >= lat
+//@ ensures (code >= 500 ==> s.errors == old(s.errors) + 1) && (code < 500 ==> s.errors == old(s.errors))
+pub fn (s: mut Stats)->add(lat: u64, nbytes: u64, code: u64) {
+    s.count += 1
+    s.sum_lat += lat
+    if lat > s.max_lat {
+        s.max_lat = lat
+    }
+    s.sum_bytes += nbytes
+    if code >= 500 {
+        s.errors += 1
+    }
+}
+
+//@ requires s.count <= u64.MAX - 2
+//@ requires s.sum_lat <= u64.MAX - 20
+//@ requires s.sum_bytes <= u64.MAX - 200
+//@ requires s.errors <= u64.MAX - 2
+//@ ensures s.count == old(s.count) + 2
+//@ ensures s.errors == old(s.errors) + 1
+pub fn (s: mut Stats)->add_pair() {
+    s->add(10, 100, 200)
+    s->add(10, 100, 503)
+}
+
+//@ ensures xs.len() == old(xs.len())
+//@ ensures forall k in 0..<xs.len(): xs[k] == 0
+pub fn fill_zero(xs: mut []u32) {
+    //@ invariant forall k in 0..<i: xs[k] == 0
+    for i in 0..<xs.len() {
+        xs[i] = 0
+    }
+}
+
+//@ ensures result <==> (a.len() == b.len() && forall k in 0..<a.len(): a[k] == b[k])
+pub fn bytes_eq_spec(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant 0 <= i && i <= a.len()
+    //@ invariant forall k in 0..<i: a[k] == b[k]
+    //@ decreases a.len() - i
+    for i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ ensures result <= xs.len()
+//@ ensures forall k in 0..<result: xs[k] != 0
+//@ ensures result < xs.len() ==> xs[result] == 0
+pub fn find_first_zero_spec(xs: []u32) usize {
+    //@ invariant forall k in 0..<i: xs[k] != 0
+    for i in 0..<xs.len() {
+        if xs[i] == 0 {
+            return i
+        }
+    }
+    return xs.len()
+}

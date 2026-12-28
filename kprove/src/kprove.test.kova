@@ -94,6 +94,54 @@ test "contract parser accepts Stage 2 clauses" {
     testing::expect(c8.error == null && c8 != null && arena.expr_uses_result(c8.expr))
 }
 
+test "contract parser accepts P0 and P1 clauses" {
+    var arena = Carena{ .. }
+    let c1: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures result == null || result < hay.len()",
+        1,
+        1,
+        mut arena,
+    )
+    testing::expect(c1.error == null && c1 != null && arena.expr_uses_result(c1.expr))
+
+    let c2: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures caller == \"agent-a\" && result.error == TransitionErr.Closed",
+        2,
+        1,
+        mut arena,
+    )
+    testing::expect(c2.error == null && c2 != null && arena.expr_uses_result(c2.expr))
+
+    let c3: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures s.count == old(s.count) + 1",
+        3,
+        1,
+        mut arena,
+    )
+    testing::expect(
+        c3.error == null
+        && c3 != null
+        && arena.expr_uses_old(c3.expr)
+        && !arena.expr_uses_result(c3.expr),
+    )
+
+    let c4: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures forall k in 0..<xs.len(): xs[k] == 0",
+        4,
+        1,
+        mut arena,
+    )
+    testing::expect(c4.error == null && c4 != null && c4.kind == ClauseKind.Ensures)
+
+    let c5: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures exists i in 0..n: a[i] == 0",
+        5,
+        1,
+        mut arena,
+    )
+    testing::expect(c5.error == null && c5 != null && c5.kind == ClauseKind.Ensures)
+}
+
 test "contract parser rejects invalid syntax" {
     var arena = Carena{ .. }
     let bad1: ?ContractClause!ParseClauseErr = parse_clause_line("//@", 1, 1, mut arena)
@@ -125,6 +173,30 @@ test "contract parser rejects invalid syntax" {
 
     let bad5: ?ContractClause!ParseClauseErr = parse_clause_line("//@ max_size", 5, 1, mut arena)
     testing::expect(bad5.error != null)
+
+    let bad6: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures s == \"unterminated",
+        6,
+        1,
+        mut arena,
+    )
+    testing::expect(bad6.error != null)
+
+    let bad7: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures forall k 0..n: k >= 0",
+        7,
+        1,
+        mut arena,
+    )
+    testing::expect(bad7.error != null)
+
+    let bad8: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures exists i in 0..n i == 0",
+        8,
+        1,
+        mut arena,
+    )
+    testing::expect(bad8.error != null)
 }
 
 test "smt bounds and json escaping" {

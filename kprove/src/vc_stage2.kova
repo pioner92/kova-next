@@ -12,6 +12,14 @@ enum ScalarVal {
     Bool {
         smt: String,
     },
+    Str {
+        smt: String,
+    },
+    Enum {
+        smt: String,
+        type_name: String,
+        variant_count: u32,
+    },
 }
 
 struct StructFieldVal {
@@ -23,6 +31,14 @@ fn (sv: ScalarVal).clone_scalar() ScalarVal {
     match sv {
         ScalarVal.Int => return ScalarVal.Int{ smt: sv.smt.clone(), kind: sv.kind }
         ScalarVal.Bool => return ScalarVal.Bool{ smt: sv.smt.clone() }
+        ScalarVal.Str => return ScalarVal.Str{ smt: sv.smt.clone() }
+        ScalarVal.Enum => {
+            return ScalarVal.Enum{
+                smt: sv.smt.clone(),
+                type_name: sv.type_name.clone(),
+                variant_count: sv.variant_count,
+            }
+        }
     }
 }
 
@@ -30,6 +46,14 @@ fn (sv: ScalarVal).to_sval() Sval {
     match sv {
         ScalarVal.Int => return Sval.Int{ smt: sv.smt.clone(), kind: sv.kind }
         ScalarVal.Bool => return Sval.Bool{ smt: sv.smt.clone() }
+        ScalarVal.Str => return Sval.Str{ smt: sv.smt.clone() }
+        ScalarVal.Enum => {
+            return Sval.Enum{
+                type_name: sv.type_name.clone(),
+                variant_count: sv.variant_count,
+                tag_smt: sv.smt.clone(),
+            }
+        }
     }
 }
 
@@ -37,6 +61,10 @@ fn (sv: ScalarVal).to_cval() Cval {
     match sv {
         ScalarVal.Int => return Cval.Int{ smt: sv.smt.clone() }
         ScalarVal.Bool => return Cval.Bool{ smt: sv.smt.clone() }
+        ScalarVal.Str => return Cval.Str{ smt: sv.smt.clone() }
+        ScalarVal.Enum => {
+            return Cval.Enum{ type_name: sv.type_name.clone(), tag_smt: sv.smt.clone() }
+        }
     }
 }
 
@@ -44,6 +72,14 @@ fn (v: Sval).to_scalar() ?ScalarVal {
     match v {
         Sval.Int => return ScalarVal.Int{ smt: v.smt.clone(), kind: v.kind }
         Sval.Bool => return ScalarVal.Bool{ smt: v.smt.clone() }
+        Sval.Str => return ScalarVal.Str{ smt: v.smt.clone() }
+        Sval.Enum => {
+            return ScalarVal.Enum{
+                smt: v.tag_smt.clone(),
+                type_name: v.type_name.clone(),
+                variant_count: v.variant_count,
+            }
+        }
         _ => return null
     }
 }
@@ -56,17 +92,422 @@ fn clone_struct_fields(fields: []StructFieldVal) List<StructFieldVal> {
     return out
 }
 
+enum OptPayloadVal {
+    Int {
+        smt: String,
+        kind: IntKind,
+    },
+    Bool {
+        smt: String,
+    },
+    Str {
+        smt: String,
+    },
+    Enum {
+        type_name: String,
+        variant_count: u32,
+        tag_smt: String,
+    },
+    Struct {
+        type_name: String,
+        type_raw: u64,
+        fields: List<StructFieldVal>,
+    },
+}
+
+fn (pv: OptPayloadVal).clone_payload() OptPayloadVal {
+    match pv {
+        OptPayloadVal.Int => return OptPayloadVal.Int{ smt: pv.smt.clone(), kind: pv.kind }
+        OptPayloadVal.Bool => return OptPayloadVal.Bool{ smt: pv.smt.clone() }
+        OptPayloadVal.Str => return OptPayloadVal.Str{ smt: pv.smt.clone() }
+        OptPayloadVal.Enum => {
+            return OptPayloadVal.Enum{
+                type_name: pv.type_name.clone(),
+                variant_count: pv.variant_count,
+                tag_smt: pv.tag_smt.clone(),
+            }
+        }
+        OptPayloadVal.Struct => {
+            return OptPayloadVal.Struct{
+                type_name: pv.type_name.clone(),
+                type_raw: pv.type_raw,
+                fields: clone_struct_fields(pv.fields),
+            }
+        }
+    }
+}
+
+fn (pv: OptPayloadVal).to_sval() Sval {
+    match pv {
+        OptPayloadVal.Int => return Sval.Int{ smt: pv.smt.clone(), kind: pv.kind }
+        OptPayloadVal.Bool => return Sval.Bool{ smt: pv.smt.clone() }
+        OptPayloadVal.Str => return Sval.Str{ smt: pv.smt.clone() }
+        OptPayloadVal.Enum => {
+            return Sval.Enum{
+                type_name: pv.type_name.clone(),
+                variant_count: pv.variant_count,
+                tag_smt: pv.tag_smt.clone(),
+            }
+        }
+        OptPayloadVal.Struct => {
+            return Sval.Struct{
+                type_name: pv.type_name.clone(),
+                type_raw: pv.type_raw,
+                fields: clone_struct_fields(pv.fields),
+            }
+        }
+    }
+}
+
+fn (pv: OptPayloadVal).to_cval() Cval {
+    match pv {
+        OptPayloadVal.Int => return Cval.Int{ smt: pv.smt.clone() }
+        OptPayloadVal.Bool => return Cval.Bool{ smt: pv.smt.clone() }
+        OptPayloadVal.Str => return Cval.Str{ smt: pv.smt.clone() }
+        OptPayloadVal.Enum => {
+            return Cval.Enum{ type_name: pv.type_name.clone(), tag_smt: pv.tag_smt.clone() }
+        }
+        OptPayloadVal.Struct => {
+            return Cval.Struct{
+                type_name: pv.type_name.clone(),
+                fields: clone_struct_fields(pv.fields),
+            }
+        }
+    }
+}
+
+fn (v: Sval).to_opt_payload() ?OptPayloadVal {
+    match v {
+        Sval.Int => return OptPayloadVal.Int{ smt: v.smt.clone(), kind: v.kind }
+        Sval.Bool => return OptPayloadVal.Bool{ smt: v.smt.clone() }
+        Sval.Str => return OptPayloadVal.Str{ smt: v.smt.clone() }
+        Sval.Enum => {
+            return OptPayloadVal.Enum{
+                type_name: v.type_name.clone(),
+                variant_count: v.variant_count,
+                tag_smt: v.tag_smt.clone(),
+            }
+        }
+        Sval.Struct => {
+            return OptPayloadVal.Struct{
+                type_name: v.type_name.clone(),
+                type_raw: v.type_raw,
+                fields: clone_struct_fields(v.fields),
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (cv: Cval).unwrap_opt() Cval {
+    match cv {
+        Cval.Opt => return cv.payload.to_cval()
+        Cval.Result => return cv.ok_val.to_cval()
+        Cval.Int => return Cval.Int{ smt: cv.smt.clone() }
+        Cval.Bool => return Cval.Bool{ smt: cv.smt.clone() }
+        Cval.Str => return Cval.Str{ smt: cv.smt.clone() }
+        Cval.Enum => {
+            return Cval.Enum{ type_name: cv.type_name.clone(), tag_smt: cv.tag_smt.clone() }
+        }
+        Cval.Slice => return Cval.Slice{ arr: cv.arr.clone(), len: cv.len.clone(), elem: cv.elem }
+        Cval.Struct => {
+            return Cval.Struct{
+                type_name: cv.type_name.clone(),
+                fields: clone_struct_fields(cv.fields),
+            }
+        }
+        Cval.NullLit => return Cval.NullLit
+        Cval.Err => return Cval.Err
+    }
+}
+
+fn clone_sval_map(m: Map<String, Sval>) Map<String, Sval> {
+    var out = Map<String, Sval>.new()
+    for kv in m.entries() {
+        out->put(kv.key.clone(), kv.value.clone_val())
+    }
+    return out
+}
+
+fn (ctx: mut VerifierCtx)->bind_array(prefix: String, elem_sort: String, expr: String) String {
+    let name: String = ctx->fresh(prefix)
+    ctx.decls->push("(declare-const ${name} (Array Int ${elem_sort}))")
+    ctx.facts->push("(= ${name} ${expr})")
+    return name
+}
+
+fn (ctx: mut VerifierCtx)->ensure_slice_range_axiom(arr: String, len: String, elem: ElemType) {
+    match elem {
+        ElemType.Int => {
+            if !ctx.slice_range_axioms.contains(arr) {
+                ctx.slice_range_axioms->add(arr.clone())
+                let sel: String = "(select ${arr} _idx)"
+                ctx.facts->push(
+                    "(forall ((_idx Int)) (=> (and (<= 0 _idx) (< _idx ${len})) ${elem.kind.smt_in_range(sel)}))",
+                )
+            }
+        }
+        ElemType.Bool => {}
+    }
+}
+
+fn (ctx: mut VerifierCtx)->make_fresh_opt(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    inner: OptInner,
+    prefix: String,
+    display_prefix: ?String,
+    assume_cond: ?String,
+) Sval {
+    let some_sym: String = "${prefix}__some"
+    ctx.decls->push("(declare-const ${some_sym} Bool)")
+    if display_prefix != null {
+        ctx.model_vars->push(
+            ModelVar{ display: "${display_prefix} != null", smt_expr: some_sym.clone() },
+        )
+    }
+    var guard: String = some_sym.clone()
+    if assume_cond != null && assume_cond != "true" {
+        guard = smt_and(assume_cond, some_sym)
+    }
+    match inner {
+        OptInner.Int => {
+            let val_sym: String = "${prefix}__val"
+            ctx.decls->push("(declare-const ${val_sym} Int)")
+            ctx.facts->push("(=> ${guard} ${inner.kind.smt_in_range(val_sym)})")
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: val_sym.clone() },
+                )
+            }
+            return Sval.Opt{
+                is_some: own some_sym,
+                payload: OptPayloadVal.Int{ smt: own val_sym, kind: inner.kind },
+            }
+        }
+        OptInner.Bool => {
+            let val_sym: String = "${prefix}__val"
+            ctx.decls->push("(declare-const ${val_sym} Bool)")
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: val_sym.clone() },
+                )
+            }
+            return Sval.Opt{
+                is_some: own some_sym,
+                payload: OptPayloadVal.Bool{ smt: own val_sym },
+            }
+        }
+        OptInner.Str => {
+            let val_sym: String = "${prefix}__val"
+            ctx.decls->push("(declare-const ${val_sym} String)")
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: val_sym.clone() },
+                )
+            }
+            return Sval.Opt{ is_some: own some_sym, payload: OptPayloadVal.Str{ smt: own val_sym } }
+        }
+        OptInner.Enum => {
+            let val_sym: String = "${prefix}__tag"
+            ctx.decls->push("(declare-const ${val_sym} Int)")
+            ctx.facts->push(
+                "(=> ${guard} (and (<= 0 ${val_sym}) (< ${val_sym} ${inner.variant_count})))",
+            )
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: val_sym.clone() },
+                )
+            }
+            return Sval.Opt{
+                is_some: own some_sym,
+                payload: OptPayloadVal.Enum{
+                    type_name: inner.name.clone(),
+                    variant_count: inner.variant_count,
+                    tag_smt: own val_sym,
+                },
+            }
+        }
+        OptInner.Struct => {
+            let sv: Sval = ctx->make_fresh_struct(
+                unit,
+                contracts,
+                inner.type_raw,
+                inner.name,
+                "${prefix}__val",
+                display_prefix,
+                guard,
+            )
+            let pl: ?OptPayloadVal = sv.to_opt_payload()
+            if pl == null {
+                return Sval.Void
+            }
+            return Sval.Opt{ is_some: own some_sym, payload: own pl }
+        }
+    }
+}
+
+fn (ctx: mut VerifierCtx)->make_null_opt(unit: LoadedUnit, inner: OptInner) Sval {
+    match inner {
+        OptInner.Int => {
+            let sym: String = ctx->fresh("null_v")
+            ctx.decls->push("(declare-const ${sym} Int)")
+            return Sval.Opt{
+                is_some: "false",
+                payload: OptPayloadVal.Int{ smt: own sym, kind: inner.kind },
+            }
+        }
+        OptInner.Bool => {
+            let sym: String = ctx->fresh("null_v")
+            ctx.decls->push("(declare-const ${sym} Bool)")
+            return Sval.Opt{ is_some: "false", payload: OptPayloadVal.Bool{ smt: own sym } }
+        }
+        OptInner.Str => {
+            let sym: String = ctx->fresh("null_v")
+            ctx.decls->push("(declare-const ${sym} String)")
+            return Sval.Opt{ is_some: "false", payload: OptPayloadVal.Str{ smt: own sym } }
+        }
+        OptInner.Enum => {
+            let sym: String = ctx->fresh("null_tag")
+            ctx.decls->push("(declare-const ${sym} Int)")
+            return Sval.Opt{
+                is_some: "false",
+                payload: OptPayloadVal.Enum{
+                    type_name: inner.name.clone(),
+                    variant_count: inner.variant_count,
+                    tag_smt: own sym,
+                },
+            }
+        }
+        OptInner.Struct => {
+            let finfos: ?List<StructFieldInfo> = unit.struct_fields(inner.type_raw)
+            if finfos == null {
+                ctx->abort(
+                    VerdictKind.Unsupported,
+                    ctx.cur_fn_line,
+                    1,
+                    "unknown struct `${inner.name}` in null literal",
+                )
+                return Sval.Void
+            }
+            var fields = List<StructFieldVal>.new()
+            for fi in finfos {
+                match fi.ty {
+                    Ktype.Int => {
+                        let sym: String = ctx->fresh("null_${fi.name}")
+                        ctx.decls->push("(declare-const ${sym} Int)")
+                        fields->push(
+                            StructFieldVal{
+                                name: fi.name.clone(),
+                                val: ScalarVal.Int{ smt: own sym, kind: fi.ty.kind },
+                            },
+                        )
+                    }
+                    Ktype.Bool => {
+                        let sym: String = ctx->fresh("null_${fi.name}")
+                        ctx.decls->push("(declare-const ${sym} Bool)")
+                        fields->push(
+                            StructFieldVal{
+                                name: fi.name.clone(),
+                                val: ScalarVal.Bool{ smt: own sym },
+                            },
+                        )
+                    }
+                    Ktype.Str => {
+                        let sym: String = ctx->fresh("null_${fi.name}")
+                        ctx.decls->push("(declare-const ${sym} String)")
+                        fields->push(
+                            StructFieldVal{
+                                name: fi.name.clone(),
+                                val: ScalarVal.Str{ smt: own sym },
+                            },
+                        )
+                    }
+                    Ktype.Enum => {
+                        let sym: String = ctx->fresh("null_${fi.name}")
+                        ctx.decls->push("(declare-const ${sym} Int)")
+                        fields->push(
+                            StructFieldVal{
+                                name: fi.name.clone(),
+                                val: ScalarVal.Enum{
+                                    smt: own sym,
+                                    type_name: fi.ty.name.clone(),
+                                    variant_count: fi.ty.variant_count,
+                                },
+                            },
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            return Sval.Opt{
+                is_some: "false",
+                payload: OptPayloadVal.Struct{
+                    type_name: inner.name.clone(),
+                    type_raw: inner.type_raw,
+                    fields: own fields,
+                },
+            }
+        }
+    }
+}
+
 fn (a: Sval).sval_eq_smt(b: Sval) ?String {
     match a {
         Sval.Int => {
             match b {
                 Sval.Int => return "(= ${a.smt} ${b.smt})"
+                Sval.Opt => {
+                    let peq: ?String = a.sval_eq_smt(b.payload.to_sval())
+                    if peq == null {
+                        return null
+                    }
+                    return "(and ${b.is_some} ${peq})"
+                }
                 _ => return null
             }
         }
         Sval.Bool => {
             match b {
                 Sval.Bool => return "(= ${a.smt} ${b.smt})"
+                Sval.Opt => {
+                    let peq: ?String = a.sval_eq_smt(b.payload.to_sval())
+                    if peq == null {
+                        return null
+                    }
+                    return "(and ${b.is_some} ${peq})"
+                }
+                _ => return null
+            }
+        }
+        Sval.Str => {
+            match b {
+                Sval.Str => return "(= ${a.smt} ${b.smt})"
+                Sval.Opt => {
+                    let peq: ?String = a.sval_eq_smt(b.payload.to_sval())
+                    if peq == null {
+                        return null
+                    }
+                    return "(and ${b.is_some} ${peq})"
+                }
+                _ => return null
+            }
+        }
+        Sval.Enum => {
+            match b {
+                Sval.Enum => {
+                    if a.type_name != b.type_name {
+                        return null
+                    }
+                    return "(= ${a.tag_smt} ${b.tag_smt})"
+                }
+                Sval.Opt => {
+                    let peq: ?String = a.sval_eq_smt(b.payload.to_sval())
+                    if peq == null {
+                        return null
+                    }
+                    return "(and ${b.is_some} ${peq})"
+                }
                 _ => return null
             }
         }
@@ -90,7 +531,41 @@ fn (a: Sval).sval_eq_smt(b: Sval) ?String {
                     }
                     return acc
                 }
+                Sval.Opt => {
+                    let peq: ?String = a.sval_eq_smt(b.payload.to_sval())
+                    if peq == null {
+                        return null
+                    }
+                    return "(and ${b.is_some} ${peq})"
+                }
                 _ => return null
+            }
+        }
+        Sval.Opt => {
+            match b {
+                Sval.Opt => {
+                    if a.is_some == "false" && b.is_some == "false" {
+                        return "true"
+                    }
+                    if b.is_some == "false" {
+                        return "(not ${a.is_some})"
+                    }
+                    if a.is_some == "false" {
+                        return "(not ${b.is_some})"
+                    }
+                    let peq: ?String = a.payload.to_sval().sval_eq_smt(b.payload.to_sval())
+                    if peq == null {
+                        return null
+                    }
+                    return "(or (and (not ${a.is_some}) (not ${b.is_some})) (and ${a.is_some} ${b.is_some} ${peq}))"
+                }
+                _ => {
+                    let peq: ?String = a.payload.to_sval().sval_eq_smt(b)
+                    if peq == null {
+                        return null
+                    }
+                    return "(and ${a.is_some} ${peq})"
+                }
             }
         }
         _ => return null
@@ -158,6 +633,43 @@ fn (ctx: mut VerifierCtx)->make_fresh_struct(
                 }
                 fields->push(
                     StructFieldVal{ name: fi.name.clone(), val: ScalarVal.Bool{ smt: own sym } },
+                )
+            }
+            Ktype.Str => {
+                let sym: String = "${prefix}__${fi.name}"
+                ctx.decls->push("(declare-const ${sym} String)")
+                if display_prefix != null {
+                    ctx.model_vars->push(
+                        ModelVar{ display: "${display_prefix}.${fi.name}", smt_expr: sym.clone() },
+                    )
+                }
+                fields->push(
+                    StructFieldVal{ name: fi.name.clone(), val: ScalarVal.Str{ smt: own sym } },
+                )
+            }
+            Ktype.Enum => {
+                let sym: String = "${prefix}__${fi.name}"
+                ctx.decls->push("(declare-const ${sym} Int)")
+                let erng: String = "(and (<= 0 ${sym}) (< ${sym} ${fi.ty.variant_count}))"
+                if assume_cond != null && assume_cond != "true" {
+                    ctx.facts->push("(=> ${assume_cond} ${erng})")
+                } else {
+                    ctx.facts->push(own erng)
+                }
+                if display_prefix != null {
+                    ctx.model_vars->push(
+                        ModelVar{ display: "${display_prefix}.${fi.name}", smt_expr: sym.clone() },
+                    )
+                }
+                fields->push(
+                    StructFieldVal{
+                        name: fi.name.clone(),
+                        val: ScalarVal.Enum{
+                            smt: own sym,
+                            type_name: fi.ty.name.clone(),
+                            variant_count: fi.ty.variant_count,
+                        },
+                    },
                 )
             }
             _ => {
@@ -409,6 +921,84 @@ fn (ctx: mut VerifierCtx)->merge_scalar_vals(path_conds: []String, vals: []Scala
             let joined: String = ctx->bind_bool("phi", expr)
             return ScalarVal.Bool{ smt: own joined }
         }
+        ScalarVal.Str => {
+            var all_same: bool = true
+            for bi in 1..<vals.len() {
+                let cur: ScalarVal = vals[bi].clone_scalar()
+                match cur {
+                    ScalarVal.Str => {
+                        if cur.smt != first.smt {
+                            all_same = false
+                        }
+                    }
+                    _ => all_same = false
+                }
+            }
+            if all_same {
+                return first
+            }
+            let last_idx: usize = vals.len() - 1
+            var expr: String = "\"\""
+            let last_v: ScalarVal = vals[last_idx].clone_scalar()
+            match last_v {
+                ScalarVal.Str => expr = last_v.smt.clone()
+                _ => {}
+            }
+            var bi: usize = last_idx
+            for bi > 0 {
+                bi -= 1
+                var val_b: String = "\"\""
+                let cur_v: ScalarVal = vals[bi].clone_scalar()
+                match cur_v {
+                    ScalarVal.Str => val_b = cur_v.smt.clone()
+                    _ => {}
+                }
+                expr = "(ite ${path_conds[bi]} ${val_b} ${expr})"
+            }
+            let joined: String = ctx->bind_str("phi", expr)
+            return ScalarVal.Str{ smt: own joined }
+        }
+        ScalarVal.Enum => {
+            var all_same: bool = true
+            for bi in 1..<vals.len() {
+                let cur: ScalarVal = vals[bi].clone_scalar()
+                match cur {
+                    ScalarVal.Enum => {
+                        if cur.smt != first.smt {
+                            all_same = false
+                        }
+                    }
+                    _ => all_same = false
+                }
+            }
+            if all_same {
+                return first
+            }
+            let last_idx: usize = vals.len() - 1
+            var expr: String = "0"
+            let last_v: ScalarVal = vals[last_idx].clone_scalar()
+            match last_v {
+                ScalarVal.Enum => expr = last_v.smt.clone()
+                _ => {}
+            }
+            var bi: usize = last_idx
+            for bi > 0 {
+                bi -= 1
+                var val_b: String = "0"
+                let cur_v: ScalarVal = vals[bi].clone_scalar()
+                match cur_v {
+                    ScalarVal.Enum => val_b = cur_v.smt.clone()
+                    _ => {}
+                }
+                expr = "(ite ${path_conds[bi]} ${val_b} ${expr})"
+            }
+            let joined: String = ctx->bind_int("phi_tag", expr)
+            return ScalarVal.Enum{
+                smt: own joined,
+                type_name: first.type_name.clone(),
+                variant_count: first.variant_count,
+            }
+        }
     }
 }
 
@@ -421,7 +1011,7 @@ fn (ctx: mut VerifierCtx)->merge_svals(path_conds: []String, vals: []Sval) Sval 
     }
     let first: Sval = vals[0].clone_val()
     match first {
-        Sval.Int, Sval.Bool => {
+        Sval.Int, Sval.Bool, Sval.Str, Sval.Enum => {
             var scalars = List<ScalarVal>.new()
             for v in vals {
                 let sc: ?ScalarVal = v.to_scalar()
@@ -466,7 +1056,112 @@ fn (ctx: mut VerifierCtx)->merge_svals(path_conds: []String, vals: []Sval) Sval 
                 fields: own out_fields,
             }
         }
-        Sval.Slice => return first
+        Sval.Slice => {
+            var all_same: bool = true
+            for bi in 1..<vals.len() {
+                let cur: Sval = vals[bi].clone_val()
+                match cur {
+                    Sval.Slice => {
+                        if cur.arr != first.arr || cur.len != first.len {
+                            all_same = false
+                        }
+                    }
+                    _ => all_same = false
+                }
+            }
+            if all_same {
+                return first
+            }
+            let elem_sort: String
+            match first.elem {
+                ElemType.Int => elem_sort = "Int"
+                ElemType.Bool => elem_sort = "Bool"
+            }
+            let last_idx: usize = vals.len() - 1
+            var arr_expr: String = first.arr.clone()
+            var len_expr: String = first.len.clone()
+            let last_v: Sval = vals[last_idx].clone_val()
+            match last_v {
+                Sval.Slice => {
+                    arr_expr = last_v.arr.clone()
+                    len_expr = last_v.len.clone()
+                }
+                _ => {}
+            }
+            var bi: usize = last_idx
+            for bi > 0 {
+                bi -= 1
+                let cur_v: Sval = vals[bi].clone_val()
+                match cur_v {
+                    Sval.Slice => {
+                        arr_expr = "(ite ${path_conds[bi]} ${cur_v.arr} ${arr_expr})"
+                        len_expr = "(ite ${path_conds[bi]} ${cur_v.len} ${len_expr})"
+                    }
+                    _ => {}
+                }
+            }
+            let joined_arr: String = ctx->bind_array("phi_arr", elem_sort, arr_expr)
+            let joined_len: String = ctx->bind_int("phi_len", len_expr)
+            return Sval.Slice{ arr: own joined_arr, len: own joined_len, elem: first.elem }
+        }
+        Sval.Opt => {
+            var some_vals = List<ScalarVal>.new()
+            var pl_vals = List<Sval>.new()
+            for v in vals {
+                match v {
+                    Sval.Opt => {
+                        some_vals->push(ScalarVal.Bool{ smt: v.is_some.clone() })
+                        pl_vals->push(v.payload.to_sval())
+                    }
+                    _ => {}
+                }
+            }
+            if some_vals.len() == vals.len() {
+                let ms: ScalarVal = ctx->merge_scalar_vals(path_conds, some_vals)
+                let mp: Sval = ctx->merge_svals(path_conds, pl_vals)
+                let pl_opt: ?OptPayloadVal = mp.to_opt_payload()
+                var some_smt: String = "false"
+                match ms {
+                    ScalarVal.Bool => some_smt = ms.smt.clone()
+                    _ => {}
+                }
+                if pl_opt != null {
+                    return Sval.Opt{ is_some: own some_smt, payload: own pl_opt }
+                }
+            }
+            return first
+        }
+        Sval.Result => {
+            var ok_flags = List<ScalarVal>.new()
+            var ok_vals = List<Sval>.new()
+            var err_vals = List<Sval>.new()
+            for v in vals {
+                match v {
+                    Sval.Result => {
+                        ok_flags->push(ScalarVal.Bool{ smt: v.is_ok.clone() })
+                        ok_vals->push(v.ok_val.to_sval())
+                        err_vals->push(v.err_val.to_sval())
+                    }
+                    _ => {}
+                }
+            }
+            if ok_flags.len() == vals.len() {
+                let mf: ScalarVal = ctx->merge_scalar_vals(path_conds, ok_flags)
+                let mo: Sval = ctx->merge_svals(path_conds, ok_vals)
+                let me: Sval = ctx->merge_svals(path_conds, err_vals)
+                let mo_r: ?ResVal = mo.to_res_val()
+                let me_r: ?ResVal = me.to_res_val()
+                var ok_smt: String = "false"
+                match mf {
+                    ScalarVal.Bool => ok_smt = mf.smt.clone()
+                    _ => {}
+                }
+                if mo_r != null && me_r != null {
+                    return Sval.Result{ is_ok: own ok_smt, ok_val: own mo_r, err_val: own me_r }
+                }
+            }
+            return first
+        }
         Sval.Void => return Sval.Void
     }
 }
@@ -517,42 +1212,190 @@ fn (ctx: mut VerifierCtx)->merge_live_branches(
     env.terminated = false
 }
 
+fn (unit: LoadedUnit).collect_call_mut_targets(
+    call: checked::Call,
+    whole_out: mut Set<u32>,
+    elem_out: mut Set<u32>,
+) {
+    let arg_ids: []checked::ExprId = unit.module.bodies.item_run(call.args)
+    for aid in arg_ids {
+        unit.collect_expr_mut_targets(aid, mut whole_out, mut elem_out)
+    }
+    let callee: CalleeKind = unit.resolve_call(call.func)
+    match callee {
+        CalleeKind.UserFn => {
+            let tf: checked::Function = unit.module.function_rows()[callee.row_index]
+            let tb: checked::Body = unit.module.bodies.body(tf.body)
+            for ai in 0..<arg_ids.len() {
+                if ai < usize(tf.params) {
+                    let pl: checked::Local = unit.module.bodies.local(tb, u32(ai))
+                    if pl.by_ref && !pl.read_only {
+                        let ae: checked::Expr = unit.module.bodies.expr(arg_ids[ai])
+                        match ae.kind {
+                            checked::ExprKind.Ref => {
+                                let pty: Ktype = unit.classify_type(pl.type)
+                                match pty {
+                                    Ktype.Slice => elem_out->add(ae.kind.local)
+                                    _ => whole_out->add(ae.kind.local)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (unit: LoadedUnit).collect_expr_mut_targets(
+    eid: checked::ExprId,
+    whole_out: mut Set<u32>,
+    elem_out: mut Set<u32>,
+) {
+    let e: checked::Expr = unit.module.bodies.expr(eid)
+    let k: checked::ExprKind = e.kind
+    match k {
+        checked::ExprKind.Call => unit.collect_call_mut_targets(k.call, mut whole_out, mut elem_out)
+        checked::ExprKind.Binary => {
+            unit.collect_expr_mut_targets(k.lhs, mut whole_out, mut elem_out)
+            unit.collect_expr_mut_targets(k.rhs, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.Neg => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.Not => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.BitNot => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.Convert => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.WrapConvert => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.Wrap => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.Payload => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.Default => {
+            unit.collect_expr_mut_targets(k.optional, mut whole_out, mut elem_out)
+            unit.collect_expr_mut_targets(k.alt, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.Field => {
+            unit.collect_expr_mut_targets(k.object, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.ListIndex => {
+            unit.collect_expr_mut_targets(k.object, mut whole_out, mut elem_out)
+            unit.collect_expr_mut_targets(k.at.index, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.StructLit => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                unit.collect_expr_mut_targets(f, mut whole_out, mut elem_out)
+            }
+        }
+        _ => {}
+    }
+}
+
 fn (unit: LoadedUnit).collect_modified_locals(
     stmts: checked::Run<checked::Stmt>,
-    out: mut Set<u32>,
+    whole_out: mut Set<u32>,
+    elem_out: mut Set<u32>,
 ) {
     for s in unit.module.bodies.stmt_run(stmts) {
         match s {
-            checked::Stmt.Assign => out->add(s.assign.local)
-            checked::Stmt.If => {
-                for b in unit.module.bodies.block_run(s.blocks) {
-                    unit.collect_modified_locals(b.stmts, mut out)
+            checked::Stmt.Local => {
+                if s.value != null {
+                    unit.collect_expr_mut_targets(s.value, mut whole_out, mut elem_out)
                 }
             }
-            checked::Stmt.Block => unit.collect_modified_locals(s.stmts, mut out)
-            checked::Stmt.Loop => unit.collect_modified_locals(s.body, mut out)
+            checked::Stmt.Assign => {
+                unit.collect_expr_mut_targets(s.assign.value, mut whole_out, mut elem_out)
+                var is_elem_only: bool = false
+                if s.assign.path.count == 1 {
+                    let steps: []checked::PathStep = unit.module.bodies.step_run(s.assign.path)
+                    match steps[0] {
+                        checked::PathStep.Item => is_elem_only = true
+                        _ => {}
+                    }
+                }
+                if is_elem_only {
+                    elem_out->add(s.assign.local)
+                } else {
+                    whole_out->add(s.assign.local)
+                }
+            }
+            checked::Stmt.Call => unit.collect_call_mut_targets(s.call, mut whole_out, mut elem_out)
+            checked::Stmt.Eval => {
+                unit.collect_expr_mut_targets(s.value, mut whole_out, mut elem_out)
+            }
+            checked::Stmt.Ret => {
+                if s.value != null {
+                    unit.collect_expr_mut_targets(s.value, mut whole_out, mut elem_out)
+                }
+            }
+            checked::Stmt.If => {
+                for c in unit.module.bodies.item_run(s.conds) {
+                    unit.collect_expr_mut_targets(c, mut whole_out, mut elem_out)
+                }
+                for b in unit.module.bodies.block_run(s.blocks) {
+                    unit.collect_modified_locals(b.stmts, mut whole_out, mut elem_out)
+                }
+            }
+            checked::Stmt.Block => {
+                unit.collect_modified_locals(s.stmts, mut whole_out, mut elem_out)
+            }
+            checked::Stmt.Loop => {
+                if s.cond != null {
+                    unit.collect_expr_mut_targets(s.cond, mut whole_out, mut elem_out)
+                }
+                unit.collect_modified_locals(s.body, mut whole_out, mut elem_out)
+            }
             checked::Stmt.Range => {
                 if s.range.counter != null {
-                    out->add(s.range.counter)
+                    whole_out->add(s.range.counter)
                 }
-                unit.collect_modified_locals(s.range.body, mut out)
+                unit.collect_modified_locals(s.range.body, mut whole_out, mut elem_out)
             }
             checked::Stmt.Each => {
                 if s.each.item != null {
-                    out->add(s.each.item)
+                    whole_out->add(s.each.item)
                 }
                 if s.each.index != null {
-                    out->add(s.each.index)
+                    whole_out->add(s.each.index)
                 }
-                unit.collect_modified_locals(s.each.body, mut out)
+                unit.collect_modified_locals(s.each.body, mut whole_out, mut elem_out)
             }
             checked::Stmt.Match => {
                 for b in unit.module.bodies.block_run(s.match_.blocks) {
-                    unit.collect_modified_locals(b.stmts, mut out)
+                    unit.collect_modified_locals(b.stmts, mut whole_out, mut elem_out)
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn (ctx: mut VerifierCtx)->havoc_slice_elems(prev: Sval, prefix: String) Sval {
+    match prev {
+        Sval.Slice => {
+            let elem_sort: String
+            match prev.elem {
+                ElemType.Int => elem_sort = "Int"
+                ElemType.Bool => elem_sort = "Bool"
+            }
+            let arr: String = ctx->fresh(prefix)
+            ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
+            ctx->ensure_slice_range_axiom(arr, prev.len, prev.elem)
+            return Sval.Slice{ arr: own arr, len: prev.len.clone(), elem: prev.elem }
+        }
+        _ => return prev.clone_val()
     }
 }
 
@@ -578,6 +1421,25 @@ fn (ctx: mut VerifierCtx)->havoc_local(
             ctx.decls->push("(declare-const ${sym} Bool)")
             return Sval.Bool{ smt: own sym }
         }
+        Ktype.Str => {
+            let sym: String = ctx->fresh("loop_${lname}")
+            ctx.decls->push("(declare-const ${sym} String)")
+            return Sval.Str{ smt: own sym }
+        }
+        Ktype.Enum => {
+            let sym: String = ctx->fresh("loop_${lname}_tag")
+            ctx.decls->push("(declare-const ${sym} Int)")
+            ctx.facts->push("(and (<= 0 ${sym}) (< ${sym} ${lty.variant_count}))")
+            return Sval.Enum{
+                type_name: lty.name.clone(),
+                variant_count: lty.variant_count,
+                tag_smt: own sym,
+            }
+        }
+        Ktype.Result => {
+            let pref: String = ctx->fresh("loop_${lname}")
+            return ctx->make_fresh_result(unit, contracts, lty.ok, lty.err, pref, null, guard_cond)
+        }
         Ktype.Struct => {
             let pref: String = ctx->fresh("loop_${lname}")
             return ctx->make_fresh_struct(
@@ -589,6 +1451,10 @@ fn (ctx: mut VerifierCtx)->havoc_local(
                 null,
                 guard_cond,
             )
+        }
+        Ktype.Optional => {
+            let pref: String = ctx->fresh("loop_${lname}")
+            return ctx->make_fresh_opt(unit, contracts, lty.inner, pref, null, guard_cond)
         }
         Ktype.Slice => {
             let arr: String = ctx->fresh("loop_${lname}_arr")
@@ -754,15 +1620,23 @@ fn (ctx: mut VerifierCtx)->exec_loop(
     }
 
     // 2. Havoc all modified pre-existing locals for an arbitrary iteration
-    var modified = Set<u32>.new()
-    unit.collect_modified_locals(loop_body, mut modified)
+    var whole_mod = Set<u32>.new()
+    var elem_mod = Set<u32>.new()
+    unit.collect_modified_locals(loop_body, mut whole_mod, mut elem_mod)
     var ind_env: SymEnv = env.clone_env()
     for loc_id in 0..<body.locals.count {
-        if modified.contains(loc_id) && ind_env.locals.contains(loc_id) {
+        if !ind_env.locals.contains(loc_id) {
+            continue
+        }
+        if whole_mod.contains(loc_id) {
             let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, env.path_cond)
             if ctx.fail_kind != null {
                 return
             }
+            ind_env.locals->put(loc_id, own hv)
+        } else if elem_mod.contains(loc_id) {
+            let prev_v: Sval = ind_env.locals.at(loc_id).clone_val()
+            let hv: Sval = ctx->havoc_slice_elems(prev_v, "loop_arr")
             ind_env.locals->put(loc_id, own hv)
         }
     }
@@ -789,7 +1663,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
     // 4. Evaluate loop condition under ind_env (checks bounds/overflow in cond itself!)
     var cond_smt: String = "true"
     if cond_opt != null {
-        let cv: Sval = ctx->eval_expr(unit, contracts, cond_opt, ind_env)
+        let cv: Sval = ctx->eval_expr(unit, contracts, cond_opt, mut ind_env)
         if ctx.fail_kind != null {
             return
         }
@@ -937,8 +1811,8 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             return
         }
     }
-    let start_v: Sval = ctx->eval_expr(unit, contracts, rng.start, env)
-    let end_v: Sval = ctx->eval_expr(unit, contracts, rng.end, env)
+    let start_v: Sval = ctx->eval_expr(unit, contracts, rng.start, mut env)
+    let end_v: Sval = ctx->eval_expr(unit, contracts, rng.end, mut env)
     if ctx.fail_kind != null {
         return
     }
@@ -1010,19 +1884,28 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
     }
 
     // 2. Havoc modified outer locals + fresh counter c_sym in [start, end) (or [start, end])
-    var modified = Set<u32>.new()
-    unit.collect_modified_locals(rng.body, mut modified)
+    var whole_mod = Set<u32>.new()
+    var elem_mod = Set<u32>.new()
+    unit.collect_modified_locals(rng.body, mut whole_mod, mut elem_mod)
     var body_env: SymEnv = env.clone_env()
     body_env.path_cond = active_base_path.clone()
     for loc_id in 0..<body.locals.count {
-        if modified.contains(loc_id) && body_env.locals.contains(loc_id) {
-            if rng.counter == null || loc_id != rng.counter {
-                let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
-                if ctx.fail_kind != null {
-                    return
-                }
-                body_env.locals->put(loc_id, own hv)
+        if !body_env.locals.contains(loc_id) {
+            continue
+        }
+        if rng.counter != null && loc_id == rng.counter {
+            continue
+        }
+        if whole_mod.contains(loc_id) {
+            let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
+            if ctx.fail_kind != null {
+                return
             }
+            body_env.locals->put(loc_id, own hv)
+        } else if elem_mod.contains(loc_id) {
+            let prev_v: Sval = body_env.locals.at(loc_id).clone_val()
+            let hv: Sval = ctx->havoc_slice_elems(prev_v, "range_arr")
+            body_env.locals->put(loc_id, own hv)
         }
     }
     let c_sym: String = ctx->fresh("range_i")
@@ -1218,20 +2101,22 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             var norm_exit: SymEnv = env.clone_env()
             norm_exit.path_cond = active_base_path.clone()
             for loc_id in 0..<body.locals.count {
-                if modified.contains(loc_id) && norm_exit.locals.contains(loc_id) {
-                    if rng.counter == null || loc_id != rng.counter {
-                        let hv: Sval = ctx->havoc_local(
-                            unit,
-                            contracts,
-                            body,
-                            loc_id,
-                            active_base_path,
-                        )
-                        if ctx.fail_kind != null {
-                            return
-                        }
-                        norm_exit.locals->put(loc_id, own hv)
+                if !norm_exit.locals.contains(loc_id) {
+                    continue
+                }
+                if rng.counter != null && loc_id == rng.counter {
+                    continue
+                }
+                if whole_mod.contains(loc_id) {
+                    let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
+                    if ctx.fail_kind != null {
+                        return
                     }
+                    norm_exit.locals->put(loc_id, own hv)
+                } else if elem_mod.contains(loc_id) {
+                    let prev_v: Sval = norm_exit.locals.at(loc_id).clone_val()
+                    let hv: Sval = ctx->havoc_slice_elems(prev_v, "range_exit_arr")
+                    norm_exit.locals->put(loc_id, own hv)
                 }
             }
             if rng.counter != null {

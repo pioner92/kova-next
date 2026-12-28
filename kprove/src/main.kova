@@ -176,12 +176,18 @@ fn (verdict: FnVerdict).emit_verdict(
     }
 }
 
+fn (b: BoundaryFinding).format_audit_json() String {
+    return "{\"kind\":\"${json_escape(b.kind)}\",\"file\":\"${json_escape(b.file)}\",\"line\":${b.line},\"col\":${b.col},\"caller\":\"${json_escape(b.caller)}\",\"callee\":\"${json_escape(b.callee)}\",\"detail\":\"${json_escape(b.detail)}\"}"
+}
+
 pub fn verify_file(
     file_path: String,
     cfg: SmtConfig,
     json_mode: bool,
     dump_smt: bool,
+    audit_callers: bool,
     json_items: mut List<String>,
+    audit_json_items: mut List<String>,
     io: std::Io,
 ) u8!std::IoError {
     let loaded: LoadResult = load_file(file_path, io)
@@ -213,6 +219,7 @@ pub fn verify_file(
             }
             var worst: u8 = 0
             var item_count: usize = 0
+            var verdicts_by_row = Map<usize, VerdictKind>.new()
 
             let struct_verdicts: List<FnVerdict> = unit.check_struct_max_sizes(bound)
             for sv in struct_verdicts {
@@ -232,9 +239,29 @@ pub fn verify_file(
                 }
                 item_count += 1
                 let verdict: FnVerdict = unit.verify_function(bound, row_idx, cfg, io)
+                if verdict.kind == VerdictKind.Proved && verdict.vc_kind == "static-effects" {
+                    verdicts_by_row->put(row_idx, VerdictKind.Unsupported)
+                } else {
+                    verdicts_by_row->put(row_idx, verdict.kind)
+                }
                 worst = worse_code(worst, verdict.kind.severity_code())
                 try verdict.emit_verdict(json_mode, dump_smt, mut json_items, io)
             }
+
+            if audit_callers {
+                let findings: List<BoundaryFinding> = unit.audit_callers(bound, verdicts_by_row)
+                for fd in findings {
+                    if json_mode {
+                        audit_json_items->push(fd.format_audit_json())
+                    } else {
+                        try stdout::print(
+                            "AUDIT [${fd.kind}] ${fd.file}:${fd.line}:${fd.col} ${fd.caller} -> ${fd.callee}: ${fd.detail}\n",
+                            io,
+                        )
+                    }
+                }
+            }
+
             if item_count == 0 {
                 if json_mode {
                     json_items->push(
@@ -368,6 +395,8 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var dump_smt: bool = false
     var json_mode: bool = false
     var diff_mode: bool = false
+    var audit_callers: bool = false
+    var emit_tests_path: ?String = null
     var files = List<String>.new()
     var i: usize = 1
     if i < args.len() && args[i] == "diff" {
@@ -389,12 +418,45 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             dump_smt = true
         } else if a == "--json" {
             json_mode = true
+        } else if a == "--audit-callers" {
+            audit_callers = true
+        } else if a.starts_with("--emit-tests=") {
+            emit_tests_path = a.trim_prefix("--emit-tests=").clone()
         } else {
             files->push(a.clone())
         }
         i += 1
     }
     let cfg: SmtConfig = init_smt_config(timeout_sec, use_cache, io)
+    if emit_tests_path != null {
+        if files.len() != 1 {
+            try stdout::print("usage: kprove --emit-tests=<out.test.kova> <file.kova>\n", io)
+            return 4
+        }
+        let loaded: LoadResult = load_file(files[0], io)
+        match loaded {
+            LoadResult.Err => {
+                try stdout::print("ERROR ${files[0]}: ${loaded.message}\n", io)
+                return 4
+            }
+            LoadResult.Ok => {
+                let unit: LoadedUnit = own loaded.unit
+                let bound: BoundContracts = unit.bind_contracts()
+                if bound.errors.len() > 0 {
+                    for err in bound.errors {
+                        try stdout::print("ERROR ${err}\n", io)
+                    }
+                    return 4
+                }
+                let count: usize = try unit.emit_differential_tests(bound, emit_tests_path, io)
+                try stdout::print(
+                    "EMITTED ${count} differential property tests to ${emit_tests_path}\n",
+                    io,
+                )
+                return 0
+            }
+        }
+    }
     if diff_mode {
         if files.len() != 2 {
             try stdout::print(
@@ -407,15 +469,25 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     }
     if files.len() == 0 {
         try stdout::print(
-            "usage: kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] <file.kova>...\n",
+            "usage: kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] [--audit-callers] <file.kova>...\n",
             io,
         )
         return 4
     }
     var overall: u8 = 0
     var json_items = List<String>.new()
+    var audit_json_items = List<String>.new()
     for f in files {
-        let rc: u8 = try verify_file(f, cfg, json_mode, dump_smt, mut json_items, io)
+        let rc: u8 = try verify_file(
+            f,
+            cfg,
+            json_mode,
+            dump_smt,
+            audit_callers,
+            mut json_items,
+            mut audit_json_items,
+            io,
+        )
         overall = worse_code(overall, rc)
     }
     if json_mode {
@@ -426,7 +498,18 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             }
             out->append(item)
         }
-        out->append("]}\n")
+        out->append("]")
+        if audit_callers {
+            out->append(",\"boundary_audit\":[")
+            for idx, item in audit_json_items {
+                if idx > 0 {
+                    out->append(",")
+                }
+                out->append(item)
+            }
+            out->append("]")
+        }
+        out->append("}\n")
         try stdout::print(out, io)
     }
     return overall

@@ -1,0 +1,269 @@
+//! Unverified-caller & Rust/C FFI boundary audit (`--audit-callers`, Stage 2 P0).
+
+import kova_compiler::checked
+
+pub struct BoundaryFinding {
+    pub kind: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub caller: String,
+    pub callee: String,
+    pub detail: String,
+}
+
+fn (unit: LoadedUnit).fn_requires_summary(bound: BoundContracts, fn_row: usize) String {
+    var parts = List<String>.new()
+    let fcs: ?FnContracts = bound.by_fn.get(fn_row)
+    if fcs != null {
+        for r in fcs.requires {
+            parts->push(r.raw.clone())
+        }
+    }
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    for pi in 0..<f.params {
+        let loc: checked::Local = unit.module.bodies.local(body, pi)
+        let pty: Ktype = unit.classify_type(loc.type)
+        match pty {
+            Ktype.Struct => {
+                let sc: ?StructContracts = bound.by_struct.get(pty.name)
+                if sc != null && sc.invariants.len() > 0 {
+                    parts->push("struct `${pty.name}` invariant")
+                }
+            }
+            _ => {}
+        }
+    }
+    var out = ""
+    for i, p in parts {
+        if i > 0 {
+            out->append("; ")
+        }
+        out->append(p)
+    }
+    return out
+}
+
+fn (unit: LoadedUnit).collect_direct_calls_stmts(
+    stmts: checked::Run<checked::Stmt>,
+    out: mut List<DirectCallSite>,
+) {
+    for s in unit.module.bodies.stmt_run(stmts) {
+        match s {
+            checked::Stmt.Local => {
+                if s.value != null {
+                    unit.collect_direct_calls_expr(s.value, mut out)
+                }
+            }
+            checked::Stmt.Assign => unit.collect_direct_calls_expr(s.assign.value, mut out)
+            checked::Stmt.Call => unit.collect_direct_calls_call(s.call, mut out)
+            checked::Stmt.Eval => unit.collect_direct_calls_expr(s.value, mut out)
+            checked::Stmt.Ret => {
+                if s.value != null {
+                    unit.collect_direct_calls_expr(s.value, mut out)
+                }
+            }
+            checked::Stmt.If => {
+                for c in unit.module.bodies.item_run(s.conds) {
+                    unit.collect_direct_calls_expr(c, mut out)
+                }
+                for b in unit.module.bodies.block_run(s.blocks) {
+                    unit.collect_direct_calls_stmts(b.stmts, mut out)
+                }
+            }
+            checked::Stmt.Match => {
+                unit.collect_direct_calls_expr(s.match_.subject, mut out)
+                for b in unit.module.bodies.block_run(s.match_.blocks) {
+                    unit.collect_direct_calls_stmts(b.stmts, mut out)
+                }
+                if s.match_.null_block != null {
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    unit.collect_direct_calls_stmts(nb.stmts, mut out)
+                }
+            }
+            checked::Stmt.Loop => {
+                if s.cond != null {
+                    unit.collect_direct_calls_expr(s.cond, mut out)
+                }
+                unit.collect_direct_calls_stmts(s.body, mut out)
+            }
+            checked::Stmt.Range => {
+                unit.collect_direct_calls_expr(s.range.start, mut out)
+                unit.collect_direct_calls_expr(s.range.end, mut out)
+                unit.collect_direct_calls_stmts(s.range.body, mut out)
+            }
+            checked::Stmt.Each => {
+                unit.collect_direct_calls_expr(s.each.list, mut out)
+                unit.collect_direct_calls_stmts(s.each.body, mut out)
+            }
+            checked::Stmt.Block => unit.collect_direct_calls_stmts(s.stmts, mut out)
+            _ => {}
+        }
+    }
+}
+
+struct DirectCallSite {
+    target_row: usize,
+    target_name: String,
+    line: u32,
+    col: u32,
+}
+
+fn (unit: LoadedUnit).collect_direct_calls_call(
+    call: checked::Call,
+    out: mut List<DirectCallSite>,
+) {
+    for a in unit.module.bodies.item_run(call.args) {
+        unit.collect_direct_calls_expr(a, mut out)
+    }
+    let callee: CalleeKind = unit.resolve_call(call.func)
+    match callee {
+        CalleeKind.UserFn => {
+            var line: u32 = 1
+            var col: u32 = 1
+            if call.loc != null {
+                let lc: checked::Loc = unit.module.bodies.loc(call.loc)
+                line = lc.line
+                col = lc.col
+            }
+            out->push(
+                DirectCallSite{
+                    target_row: callee.row_index,
+                    target_name: callee.name.clone(),
+                    line: line,
+                    col: col,
+                },
+            )
+        }
+        _ => {}
+    }
+}
+
+fn (unit: LoadedUnit).collect_direct_calls_expr(
+    eid: checked::ExprId,
+    out: mut List<DirectCallSite>,
+) {
+    let e: checked::Expr = unit.module.bodies.expr(eid)
+    let k: checked::ExprKind = e.kind
+    match k {
+        checked::ExprKind.Call => unit.collect_direct_calls_call(k.call, mut out)
+        checked::ExprKind.Binary => {
+            unit.collect_direct_calls_expr(k.lhs, mut out)
+            unit.collect_direct_calls_expr(k.rhs, mut out)
+        }
+        checked::ExprKind.Neg => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Not => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.BitNot => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Convert => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.WrapConvert => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Wrap => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Payload => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.ErrorOf => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Ok => {
+            if k.operand != null {
+                unit.collect_direct_calls_expr(k.operand, mut out)
+            }
+        }
+        checked::ExprKind.Fail => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Try => unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Default => {
+            unit.collect_direct_calls_expr(k.optional, mut out)
+            unit.collect_direct_calls_expr(k.alt, mut out)
+        }
+        checked::ExprKind.Field => unit.collect_direct_calls_expr(k.object, mut out)
+        checked::ExprKind.ListIndex => {
+            unit.collect_direct_calls_expr(k.object, mut out)
+            unit.collect_direct_calls_expr(k.at.index, mut out)
+        }
+        checked::ExprKind.StructLit => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                unit.collect_direct_calls_expr(f, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn (unit: LoadedUnit).audit_callers(
+    bound: BoundContracts,
+    verdicts_by_row: Map<usize, VerdictKind>,
+) List<BoundaryFinding> {
+    var findings = List<BoundaryFinding>.new()
+    let lines: List<String> = split_lines(unit.text)
+    let all_fns: []checked::Function = unit.module.function_rows()
+
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let ffile: String = String.over(unit.module.text(f.file)).clone()
+        if ffile != unit.path {
+            continue
+        }
+        var fn_name: String = String.over(unit.module.text(f.name)).clone()
+        if f.owner != null {
+            let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+            fn_name = "${ow}.${fn_name}"
+        }
+        let reqs: String = unit.fn_requires_summary(bound, row_idx)
+
+        // 1. Flag FFI (`export c fn`) and public entry points with preconditions that external Rust/C callers must uphold
+        if reqs.len() > 0 {
+            if f.exported != null {
+                findings->push(
+                    BoundaryFinding{
+                        kind: "ffi-boundary-requires",
+                        file: unit.path.clone(),
+                        line: f.loc.line,
+                        col: f.loc.col,
+                        caller: "<external-ffi>",
+                        callee: fn_name.clone(),
+                        detail: "exported C/Rust FFI boundary relies on unproved caller obligations: ${reqs}",
+                    },
+                )
+            } else if usize(f.loc.line) > 0 && usize(f.loc.line) <= lines.len() {
+                let src_ln: String = lines[usize(f.loc.line) - 1].trim()
+                if src_ln.starts_with("pub fn ") || src_ln.starts_with("pub fn(") {
+                    findings->push(
+                        BoundaryFinding{
+                            kind: "pub-boundary-requires",
+                            file: unit.path.clone(),
+                            line: f.loc.line,
+                            col: f.loc.col,
+                            caller: "<external-caller>",
+                            callee: fn_name.clone(),
+                            detail: "public function relies on caller obligations outside this file: ${reqs}",
+                        },
+                    )
+                }
+            }
+        }
+
+        // 2. Flag calls from UNVERIFIED (Unsupported/Unknown/static-only) functions into contracted functions
+        let caller_verdict: ?VerdictKind = verdicts_by_row.get(row_idx)
+        let caller_verified: bool = caller_verdict != null && caller_verdict == VerdictKind.Proved
+        if !caller_verified {
+            let body: checked::Body = unit.module.bodies.body(f.body)
+            var sites = List<DirectCallSite>.new()
+            unit.collect_direct_calls_stmts(body.stmts, mut sites)
+            for site in sites {
+                let target_reqs: String = unit.fn_requires_summary(bound, site.target_row)
+                if target_reqs.len() > 0 {
+                    findings->push(
+                        BoundaryFinding{
+                            kind: "unverified-caller",
+                            file: unit.path.clone(),
+                            line: site.line,
+                            col: site.col,
+                            caller: fn_name.clone(),
+                            callee: site.target_name.clone(),
+                            detail: "unverified caller `${fn_name}` calls `${site.target_name}` without proving: ${target_reqs}",
+                        },
+                    )
+                }
+            }
+        }
+    }
+    return findings
+}

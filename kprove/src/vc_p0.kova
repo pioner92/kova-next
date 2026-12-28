@@ -1,0 +1,648 @@
+//! P0 verification helpers: `String` SMT encoding, `enum` + `match` (`Stmt.Match`), and `T!E` (`Result`).
+
+import kova_compiler::checked
+
+enum ResVal {
+    Void,
+    Int {
+        smt: String,
+        kind: IntKind,
+    },
+    Bool {
+        smt: String,
+    },
+    Str {
+        smt: String,
+    },
+    Enum {
+        type_name: String,
+        variant_count: u32,
+        tag_smt: String,
+    },
+    Struct {
+        type_name: String,
+        type_raw: u64,
+        fields: List<StructFieldVal>,
+    },
+}
+
+fn (rv: ResVal).clone_res_val() ResVal {
+    match rv {
+        ResVal.Void => return ResVal.Void
+        ResVal.Int => return ResVal.Int{ smt: rv.smt.clone(), kind: rv.kind }
+        ResVal.Bool => return ResVal.Bool{ smt: rv.smt.clone() }
+        ResVal.Str => return ResVal.Str{ smt: rv.smt.clone() }
+        ResVal.Enum => {
+            return ResVal.Enum{
+                type_name: rv.type_name.clone(),
+                variant_count: rv.variant_count,
+                tag_smt: rv.tag_smt.clone(),
+            }
+        }
+        ResVal.Struct => {
+            return ResVal.Struct{
+                type_name: rv.type_name.clone(),
+                type_raw: rv.type_raw,
+                fields: clone_struct_fields(rv.fields),
+            }
+        }
+    }
+}
+
+fn (rv: ResVal).to_sval() Sval {
+    match rv {
+        ResVal.Void => return Sval.Void
+        ResVal.Int => return Sval.Int{ smt: rv.smt.clone(), kind: rv.kind }
+        ResVal.Bool => return Sval.Bool{ smt: rv.smt.clone() }
+        ResVal.Str => return Sval.Str{ smt: rv.smt.clone() }
+        ResVal.Enum => {
+            return Sval.Enum{
+                type_name: rv.type_name.clone(),
+                variant_count: rv.variant_count,
+                tag_smt: rv.tag_smt.clone(),
+            }
+        }
+        ResVal.Struct => {
+            return Sval.Struct{
+                type_name: rv.type_name.clone(),
+                type_raw: rv.type_raw,
+                fields: clone_struct_fields(rv.fields),
+            }
+        }
+    }
+}
+
+fn (rv: ResVal).to_cval() Cval {
+    match rv {
+        ResVal.Void => return Cval.Err
+        ResVal.Int => return Cval.Int{ smt: rv.smt.clone() }
+        ResVal.Bool => return Cval.Bool{ smt: rv.smt.clone() }
+        ResVal.Str => return Cval.Str{ smt: rv.smt.clone() }
+        ResVal.Enum => {
+            return Cval.Enum{ type_name: rv.type_name.clone(), tag_smt: rv.tag_smt.clone() }
+        }
+        ResVal.Struct => {
+            return Cval.Struct{
+                type_name: rv.type_name.clone(),
+                fields: clone_struct_fields(rv.fields),
+            }
+        }
+    }
+}
+
+fn (rv: ResVal).to_opt_payload() ?OptPayloadVal {
+    match rv {
+        ResVal.Int => return OptPayloadVal.Int{ smt: rv.smt.clone(), kind: rv.kind }
+        ResVal.Bool => return OptPayloadVal.Bool{ smt: rv.smt.clone() }
+        ResVal.Str => return OptPayloadVal.Str{ smt: rv.smt.clone() }
+        ResVal.Enum => {
+            return OptPayloadVal.Enum{
+                type_name: rv.type_name.clone(),
+                variant_count: rv.variant_count,
+                tag_smt: rv.tag_smt.clone(),
+            }
+        }
+        ResVal.Struct => {
+            return OptPayloadVal.Struct{
+                type_name: rv.type_name.clone(),
+                type_raw: rv.type_raw,
+                fields: clone_struct_fields(rv.fields),
+            }
+        }
+        ResVal.Void => return null
+    }
+}
+
+fn (v: Sval).to_res_val() ?ResVal {
+    match v {
+        Sval.Void => return ResVal.Void
+        Sval.Int => return ResVal.Int{ smt: v.smt.clone(), kind: v.kind }
+        Sval.Bool => return ResVal.Bool{ smt: v.smt.clone() }
+        Sval.Str => return ResVal.Str{ smt: v.smt.clone() }
+        Sval.Enum => {
+            return ResVal.Enum{
+                type_name: v.type_name.clone(),
+                variant_count: v.variant_count,
+                tag_smt: v.tag_smt.clone(),
+            }
+        }
+        Sval.Struct => {
+            return ResVal.Struct{
+                type_name: v.type_name.clone(),
+                type_raw: v.type_raw,
+                fields: clone_struct_fields(v.fields),
+            }
+        }
+        _ => return null
+    }
+}
+
+fn smt_string_lit(s: String) String {
+    var out = "\""
+    let bs: []u8 = s.bytes()
+    for i in 0..<bs.len() {
+        let b: u8 = bs[i]
+        if b == '"' {
+            out->append("\"\"")
+        } else if b >= 32 && b <= 126 {
+            out->append(s[i..<(i + 1)])
+        } else if b == '\n' {
+            out->append("\\u{0a}")
+        } else if b == '\r' {
+            out->append("\\u{0d}")
+        } else if b == '\t' {
+            out->append("\\u{09}")
+        } else {
+            out->append(" ")
+        }
+    }
+    out->append("\"")
+    return out
+}
+
+fn (ctx: mut VerifierCtx)->bind_str(prefix: String, expr: String) String {
+    let name: String = ctx->fresh(prefix)
+    ctx.decls->push("(declare-const ${name} String)")
+    ctx.facts->push("(= ${name} ${expr})")
+    return name
+}
+
+fn (ctx: mut VerifierCtx)->make_fresh_res_part(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    part: ResPart,
+    prefix: String,
+    display_prefix: ?String,
+    guard_cond: ?String,
+    constrained: bool,
+) ResVal {
+    match part {
+        ResPart.Void => return ResVal.Void
+        ResPart.Int => {
+            let sym: String = "${prefix}_v"
+            ctx.decls->push("(declare-const ${sym} Int)")
+            if constrained {
+                if guard_cond != null && guard_cond != "true" {
+                    ctx.facts->push("(=> ${guard_cond} ${part.kind.smt_in_range(sym)})")
+                } else {
+                    ctx.facts->push(part.kind.smt_in_range(sym))
+                }
+            }
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ResVal.Int{ smt: own sym, kind: part.kind }
+        }
+        ResPart.Bool => {
+            let sym: String = "${prefix}_v"
+            ctx.decls->push("(declare-const ${sym} Bool)")
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ResVal.Bool{ smt: own sym }
+        }
+        ResPart.Str => {
+            let sym: String = "${prefix}_v"
+            ctx.decls->push("(declare-const ${sym} String)")
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ResVal.Str{ smt: own sym }
+        }
+        ResPart.Enum => {
+            let sym: String = "${prefix}_tag"
+            ctx.decls->push("(declare-const ${sym} Int)")
+            if constrained {
+                let rng: String = "(and (<= 0 ${sym}) (< ${sym} ${part.variant_count}))"
+                if guard_cond != null && guard_cond != "true" {
+                    ctx.facts->push("(=> ${guard_cond} ${rng})")
+                } else {
+                    ctx.facts->push(own rng)
+                }
+            }
+            if display_prefix != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_prefix.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ResVal.Enum{
+                type_name: part.name.clone(),
+                variant_count: part.variant_count,
+                tag_smt: own sym,
+            }
+        }
+        ResPart.Struct => {
+            if constrained {
+                let sv: Sval = ctx->make_fresh_struct(
+                    unit,
+                    contracts,
+                    part.type_raw,
+                    part.name,
+                    prefix,
+                    display_prefix,
+                    guard_cond,
+                )
+                let rv: ?ResVal = sv.to_res_val()
+                if rv != null {
+                    return rv
+                }
+                return ResVal.Void
+            }
+            let finfos: ?List<StructFieldInfo> = unit.struct_fields(part.type_raw)
+            var fields = List<StructFieldVal>.new()
+            if finfos != null {
+                for fi in finfos {
+                    match fi.ty {
+                        Ktype.Int => {
+                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
+                            ctx.decls->push("(declare-const ${sym} Int)")
+                            fields->push(
+                                StructFieldVal{
+                                    name: fi.name.clone(),
+                                    val: ScalarVal.Int{ smt: own sym, kind: fi.ty.kind },
+                                },
+                            )
+                        }
+                        Ktype.Bool => {
+                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
+                            ctx.decls->push("(declare-const ${sym} Bool)")
+                            fields->push(
+                                StructFieldVal{
+                                    name: fi.name.clone(),
+                                    val: ScalarVal.Bool{ smt: own sym },
+                                },
+                            )
+                        }
+                        Ktype.Str => {
+                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
+                            ctx.decls->push("(declare-const ${sym} String)")
+                            fields->push(
+                                StructFieldVal{
+                                    name: fi.name.clone(),
+                                    val: ScalarVal.Str{ smt: own sym },
+                                },
+                            )
+                        }
+                        Ktype.Enum => {
+                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
+                            ctx.decls->push("(declare-const ${sym} Int)")
+                            fields->push(
+                                StructFieldVal{
+                                    name: fi.name.clone(),
+                                    val: ScalarVal.Enum{
+                                        smt: own sym,
+                                        type_name: fi.ty.name.clone(),
+                                        variant_count: fi.ty.variant_count,
+                                    },
+                                },
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return ResVal.Struct{
+                type_name: part.name.clone(),
+                type_raw: part.type_raw,
+                fields: own fields,
+            }
+        }
+    }
+}
+
+fn (ctx: mut VerifierCtx)->make_fresh_result(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    ok_part: ResPart,
+    err_part: ResPart,
+    prefix: String,
+    display_prefix: ?String,
+    assume_cond: ?String,
+) Sval {
+    let ok_sym: String = "${prefix}__is_ok"
+    ctx.decls->push("(declare-const ${ok_sym} Bool)")
+    if display_prefix != null {
+        ctx.model_vars->push(
+            ModelVar{ display: "${display_prefix}.error == null", smt_expr: ok_sym.clone() },
+        )
+    }
+    var ok_guard: String = ok_sym.clone()
+    var err_guard: String = "(not ${ok_sym})"
+    if assume_cond != null && assume_cond != "true" {
+        ok_guard = smt_and(assume_cond, ok_sym)
+        err_guard = smt_and(assume_cond, "(not ${ok_sym})")
+    }
+    var err_disp: ?String = null
+    if display_prefix != null {
+        err_disp = "${display_prefix}.error"
+    }
+    let ov: ResVal = ctx->make_fresh_res_part(
+        unit,
+        contracts,
+        ok_part,
+        "${prefix}__ok",
+        display_prefix,
+        ok_guard,
+        true,
+    )
+    let ev: ResVal = ctx->make_fresh_res_part(
+        unit,
+        contracts,
+        err_part,
+        "${prefix}__err",
+        err_disp,
+        err_guard,
+        true,
+    )
+    return Sval.Result{ is_ok: own ok_sym, ok_val: own ov, err_val: own ev }
+}
+
+fn (ctx: mut VerifierCtx)->exec_match(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    entry_params: Map<String, Sval>,
+    body: checked::Body,
+    m: checked::Match,
+    fallback_line: u32,
+    env: mut SymEnv,
+) {
+    let subj_raw: Sval = ctx->eval_expr(unit, contracts, m.subject, mut env)
+    if ctx.fail_kind != null {
+        return
+    }
+    var live_branches = List<SymEnv>.new()
+    var rem_cond: String = env.path_cond.clone()
+    var subj: Sval = own subj_raw
+
+    if m.null_block != null {
+        match subj {
+            Sval.Opt => {
+                let nb: checked::Block = unit.module.bodies.block(m.null_block)
+                var nb_end: ?u32 = null
+                if nb.end != null {
+                    nb_end = nb.end.line
+                }
+                var n_env: SymEnv = env.clone_env()
+                n_env.path_cond = smt_and(rem_cond, "(not ${subj.is_some})")
+                ctx->exec_stmts(
+                    unit,
+                    contracts,
+                    entry_params,
+                    body,
+                    nb.stmts,
+                    fallback_line,
+                    nb_end,
+                    mut n_env,
+                )
+                if ctx.fail_kind != null {
+                    return
+                }
+                if !n_env.terminated {
+                    live_branches->push(own n_env)
+                }
+                rem_cond = smt_and(rem_cond, subj.is_some)
+                subj = subj.payload.to_sval()
+            }
+            _ => {
+                ctx->abort(
+                    VerdictKind.Unsupported,
+                    fallback_line,
+                    1,
+                    "`null` match arm on non-optional subject",
+                )
+                return
+            }
+        }
+    }
+
+    let blocks: []checked::Block = unit.module.bodies.block_run(m.blocks)
+    if blocks.len() == 0 {
+        ctx->merge_live_branches(body, live_branches, mut env)
+        return
+    }
+    let values: []checked::Values = unit.module.bodies.values_run(m.values)
+    let arms: []u32 = unit.module.bodies.word_run(m.arms)
+    let strs: []checked::Text = unit.module.bodies.text_run(m.strings)
+    let last_idx: usize = blocks.len() - 1
+
+    var cur_min: u32 = fallback_line
+    for bi in 0..<last_idx {
+        var arm_cond: String = "false"
+        for ki in 0..<values.len() {
+            if usize(arms[ki]) != bi {
+                continue
+            }
+            let vr: checked::Values = values[ki]
+            let piece: String
+            if strs.len() > 0 {
+                let s_idx: usize = usize(vr.min.low)
+                if s_idx >= strs.len() {
+                    ctx->abort(
+                        VerdictKind.Error,
+                        fallback_line,
+                        1,
+                        "match string index out of bounds",
+                    )
+                    return
+                }
+                let s_lit: String = smt_string_lit(
+                    String.over(unit.module.text(strs[s_idx])).clone(),
+                )
+                match subj {
+                    Sval.Str => piece = "(= ${subj.smt} ${s_lit})"
+                    _ => {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            fallback_line,
+                            1,
+                            "string pattern on non-string",
+                        )
+                        return
+                    }
+                }
+            } else {
+                let lo_s: ?String = int128_to_smt(vr.min)
+                let hi_s: ?String = int128_to_smt(vr.max)
+                if lo_s == null || hi_s == null {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        fallback_line,
+                        1,
+                        "match pattern out of 64-bit range",
+                    )
+                    return
+                }
+                let subj_smt: String
+                match subj {
+                    Sval.Int => subj_smt = subj.smt.clone()
+                    Sval.Enum => subj_smt = subj.tag_smt.clone()
+                    Sval.Bool => {
+                        if lo_s == "1" {
+                            subj_smt = "(ite ${subj.smt} 1 0)"
+                        } else {
+                            subj_smt = "(ite ${subj.smt} 1 0)"
+                        }
+                    }
+                    _ => {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            fallback_line,
+                            1,
+                            "unsupported `match` subject type",
+                        )
+                        return
+                    }
+                }
+                if vr.min == vr.max {
+                    piece = "(= ${subj_smt} ${lo_s})"
+                } else {
+                    piece = "(and (<= ${lo_s} ${subj_smt}) (<= ${subj_smt} ${hi_s}))"
+                }
+            }
+            arm_cond = smt_or(arm_cond, piece)
+        }
+        let blk: checked::Block = blocks[bi]
+        var b_end: ?u32 = null
+        if blk.end != null {
+            b_end = blk.end.line
+        }
+        var b_env: SymEnv = env.clone_env()
+        b_env.path_cond = smt_and(rem_cond, arm_cond)
+        ctx->exec_stmts(unit, contracts, entry_params, body, blk.stmts, cur_min, b_end, mut b_env)
+        if ctx.fail_kind != null {
+            return
+        }
+        if !b_env.terminated {
+            live_branches->push(own b_env)
+        }
+        if b_end != null {
+            cur_min = b_end
+        }
+        rem_cond = smt_and(rem_cond, "(not ${arm_cond})")
+    }
+
+    // Last arm (catch-all or remaining variant) runs under `rem_cond`
+    let last_blk: checked::Block = blocks[last_idx]
+    var l_end: ?u32 = null
+    if last_blk.end != null {
+        l_end = last_blk.end.line
+    }
+    var l_env: SymEnv = env.clone_env()
+    l_env.path_cond = own rem_cond
+    ctx->exec_stmts(unit, contracts, entry_params, body, last_blk.stmts, cur_min, l_end, mut l_env)
+    if ctx.fail_kind != null {
+        return
+    }
+    if !l_env.terminated {
+        live_branches->push(own l_env)
+    }
+
+    ctx->merge_live_branches(body, live_branches, mut env)
+}
+
+fn (ctx: mut VerifierCtx)->eval_try_expr(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    operand: checked::ExprId,
+    loc: checked::Loc,
+    env: mut SymEnv,
+) Sval {
+    let op_v: Sval = ctx->eval_expr(unit, contracts, operand, mut env)
+    if ctx.fail_kind != null {
+        return Sval.Void
+    }
+    match op_v {
+        Sval.Result => {
+            let cur_fn: checked::Function = unit.module.function_rows()[ctx.cur_fn_row]
+            let cur_body: checked::Body = unit.module.bodies.body(cur_fn.body)
+            let fail_path: String = smt_and(env.path_cond, "(not ${op_v.is_ok})")
+            if cur_fn.ret != null {
+                let rty: Ktype = unit.classify_type(cur_fn.ret)
+                match rty {
+                    Ktype.Result => {
+                        let dummy_ok: ResVal = ctx->make_fresh_res_part(
+                            unit,
+                            contracts,
+                            rty.ok,
+                            ctx->fresh("try_err_ok"),
+                            null,
+                            null,
+                            false,
+                        )
+                        let fail_res = Sval.Result{
+                            is_ok: "false",
+                            ok_val: own dummy_ok,
+                            err_val: op_v.err_val.clone_res_val(),
+                        }
+                        ctx.ret_paths->push(
+                            RetPath{ path_cond: fail_path.clone(), val: fail_res.clone_val() },
+                        )
+                        if !ctx.in_equiv_ref {
+                            var exit_params = Map<String, Sval>.new()
+                            for pi in 0..<cur_fn.params {
+                                let ploc: checked::Local = unit.module.bodies.local(cur_body, pi)
+                                let pname: String = String.over(unit.module.text(ploc.name)).clone()
+                                let pv: ?Sval = env.locals.get(pi)
+                                if pv != null {
+                                    if ploc.by_ref && !ploc.read_only {
+                                        match pv {
+                                            Sval.Struct => {
+                                                ctx->check_struct_invariants(
+                                                    contracts,
+                                                    pv.type_name,
+                                                    pv,
+                                                    fail_path,
+                                                    loc.line,
+                                                    loc.col,
+                                                )
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    exit_params->put(own pname, pv.clone_val())
+                                }
+                            }
+                            let fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
+                            if fcs_opt != null {
+                                for ens in fcs_opt.ensures {
+                                    let ens_smt: ?String = ctx->eval_contract_bool(
+                                        contracts,
+                                        ens.expr,
+                                        exit_params,
+                                        fail_res.clone_val(),
+                                        loc.line,
+                                        loc.col,
+                                    )
+                                    if ens_smt == null {
+                                        return Sval.Void
+                                    }
+                                    ctx->push_vc(
+                                        "ensures",
+                                        loc.line,
+                                        loc.col,
+                                        "ensures (on `try` error propagation): ${ens.raw}",
+                                        fail_path,
+                                        ens_smt,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            env.path_cond = smt_and(env.path_cond, op_v.is_ok)
+            return op_v.ok_val.to_sval()
+        }
+        _ => {
+            ctx->abort(VerdictKind.Unsupported, loc.line, loc.col, "`try` on non-result expression")
+            return Sval.Void
+        }
+    }
+}

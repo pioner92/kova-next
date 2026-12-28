@@ -1,6 +1,6 @@
 # План: язык на базе Kova с контрактами и (при необходимости) мостом к C++
 
-Дата: 2026-12-28. Статус: этап 0 (PoC) завершён ([STAGE0-REPORT.md](bench/results/STAGE0-REPORT.md)), этап 1 (`kprove` + защита от ложных доказательств) завершён (66/66 корпус), **этап 2 (`kprove` для реального кода и роя агентов) реализован и подтверждён** (100/100 корпус, 0 ложных доказательств, ядро `jsonl_core.kova` доказано за 605 мс холодно / 14.4 мс из кеша).
+Дата: 2026-12-28. Статус: этап 0 (PoC) завершён ([STAGE0-REPORT.md](bench/results/STAGE0-REPORT.md)), этап 1 (`kprove` + защита от ложных доказательств) завершён (66/66 корпус), **этап 2 и расширение 2+ (P0/P1 под AgentsQuarters) реализованы и подтверждены** (110/110 корпус, 0 ложных доказательств; `jsonl_core.kova` доказано за 605 мс / 14.4 мс кеш; реальная `may_report` S-12 из AgentsQuarters доказана за 82.8 мс / 10.9 мс кеш + пройдены дифференциальные тесты `--sanitize` vs `--release`).
 Главная целевая платформа: **Apple Silicon** (M3 Max: 10 P-ядер + 4 E-ядра, NEON 128 бит, без SVE/SME, линия кеша 128 байт).
 Проект отдельный от AgentsQuarters: код живёт в `~/Documents/lang`.
 
@@ -95,9 +95,28 @@ lang/
 - **Проверка на реальном коде `bench/kova/src/jsonl.kova`:**
   - `kprove` **автоматически нашёл два реальных бага переполнения** в коде этапа 0 (`start + nlen` в `find_bytes` и `v * 10 + digit` в `parse_u64_at`) — зафиксированы в `corpus/stage2/bad/`;
   - исправленное чистое ядро `corpus/stage2/good/jsonl_core.kova` (`Stats`, `ParsedLine`, `FindHit`, `find_bytes`, `parse_u64_at`, `bytes_eq`, `fnv1a_bytes`, `parse_line_slices`, 66 VC, `//@ no_alloc` + `//@ no_panic` + `//@ effects pure`) **доказано полностью**: **`605.5 мс`** холодный прогон, **`14.4 мс`** с кешем (**`42.0×` быстрее**, сильно ниже порога `< 1 с`).
-- **Оставлено в бэклоге этапа 2+ (при появлении конкретной задачи):** `mut`-параметры с `old(x)`, `?T`/`T!E`, кванторы `forall`, `for x in collection`, `//@ spec fn`, дифференциальный генератор тестов из контрактов, аудит вызовов из недоказанного кода.
+### Этап 2+. Расширение `kprove` под реальный доменный код AgentsQuarters (P0 + P1) — ЗАВЕРШЁН
 
-**Условие перехода этапа 2:** выполнено (ядро разбора и индексации доказано, повторный прогон `14.4 мс << 1 с`, 100/100 корпус, 0 ложных доказательств).
+Реализовано поверх ядра этапа 2, проверено на **110 файлах корпуса** (66 Stage 1 + 44 Stage 2, **0 ложных доказательств**) и реальной политике `may_report` (S-12) из `AgentsRoomCustom/crates/core/src/teams/report_gate.rs`:
+
+- **P0 — `enum` и `match` (`kprove/src/vc_p0.kova`):** unit-варианты `Enum.Variant`, полная ветвящаяся семантика `match` по `enum`, целым диапазонам, `String` и `?T` (`null` / payload-ветка). Проверено на машине состояний `TaskState.step_state` (`corpus/stage2/good/p0_state_machine_and_result.kova`, `171.2 мс` холодно / `14.0 мс` кеш).
+- **P0 — `?T` и `T!E` (`vc_p0.kova`, `vc_stage2.kova`, `vc.kova`):** одноуровневые `?T` (`Int`, `bool`, `String`, `Enum`, `struct`) и `T!E`, операторы `null`, `??`, `.error`, `fail`, `try` (проверка `ensures` на ветке раннего возврата ошибки), проверки `null-deref`/`err-deref`. Неиспользуемые слоты (`null`/ошибка) моделируются свежими неограниченными SMT-символами (не константой `0`), чтобы незащищённый `ensures` гарантированно опровергался (`p0_optional_jsonl_find_bytes.kova`: `248.6 мс` / `12.2 мс`; `p0_optional_unguarded_null_ensures.kova` и `p0_result_bad_error_branch.kova` отвергнуты).
+- **P0 — `String` и `?String`:** равенство/неравенство, `.len()`, строковые литералы в коде и контрактах через встроенную теорию строк Z3.
+- **P0 — Реальная функция `may_report` (S-12 из AgentsQuarters):**
+  - `corpus/stage2/good/p0_may_report.kova` (`StepAttemptState.may_report`, `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, полный двусторонний контракт `<==>`) — **`PROVED` (6 VCs, `82.8 мс` холодно / `10.9 мс` кеш)**;
+  - `corpus/stage2/bad/p0_may_report_missing_active_check.kova` (убранная проверка `caller == active`) — **`REFUTED`** с конкретным контрпримером Z3;
+  - `kprove diff` ловит ослабление контракта `may_report` (`CONTRACT_REGRESSION`, exit `5`) с контрпримером.
+- **P0 — Аудит вызывающего кода и границы Rust/C FFI (`kprove --audit-callers`, `kprove/src/audit.kova`):**
+  - выявляет `ffi-boundary-requires` (`export c fn`), `pub-boundary-requires` (`pub fn` с `requires`/инвариантами структур) и `unverified-caller` (вызовы из недоказанного или `static-effects`-кода в функции с контрактами), вывод в текст и `--json` (`"boundary_audit"`).
+- **P1 — `mut`-параметры и `old(...)`:**
+  - `mut Struct`, `mut []T` (`xs[i] = v` через SMT `(store arr idx val)` с сохранением `xs.len()` в циклах), `mut` скаляры, модульные вызовы с проверкой отсутствия алиасинга и перепроверкой инвариантов структур; `old(...)` запрещён в `requires` (`p1_mut_old_and_forall.kova`: `520.2 мс` / `12.7 мс`; `p1_mut_bad_old.kova` отвергнут).
+- **P1 — Ограниченные кванторы `forall` / `exists`:**
+  - `forall k in lo..<hi: body` и `exists i in lo..hi: body` с корректной областью видимости аксиом диапазона элементов среза (`fill_zero`, `bytes_eq_spec`, `find_first_zero_spec` доказаны; `p1_forall_off_by_one.kova` отвергнут).
+- **Дифференциальный генератор тестов (`--emit-tests=<out.test.kova>`, `kprove/run_diff_test.sh`):**
+  - генерирует исполняемые property-тесты из `//@ requires`/`ensures`/`equivalent` и прогоняет их под `kova test --sanitize` и `kova test --release` (подтверждено на `p0_may_report.kova`, `equivalent_branchless.kova`, `p0_optional_jsonl_find_bytes.kova`).
+- **Следующие кандидаты из дорожной карты:** автоматическая интеграция с Cargo (`P1`: `build.rs` + C-ABI обёртка для смешанного проекта Rust + Kova) и этап 4 (`P2`: форк Kova с удалением доказанных runtime-проверок на M3 Max).
+
+**Условие перехода этапа 2:** выполнено (ядро разбора и индексации `jsonl_core.kova` и доменная политика `may_report` доказаны, повторный прогон `10.9–14.4 мс << 1 с`, 110/110 корпус, 0 ложных доказательств, дифференциальная проверка `--sanitize` vs `--release` пройдена).
 
 ### M3 Max (`std::simd` NEON) — проверено на этапе 0
 

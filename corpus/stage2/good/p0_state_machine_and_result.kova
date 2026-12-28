@@ -1,0 +1,48 @@
+import std
+
+pub enum TaskState implements std::Equality {
+    Queued,
+    Running,
+    Done,
+    Failed,
+}
+
+pub enum TransitionErr implements std::Equality, std::Error {
+    InvalidTransition,
+    BudgetExceeded,
+}
+
+//@ ensures (cur == TaskState.Queued && next == TaskState.Running) ==> (result.error == null && result == TaskState.Running)
+//@ ensures (cur == TaskState.Done) ==> (result.error != null && result.error == TransitionErr.InvalidTransition)
+pub fn (cur: TaskState).step_state(next: TaskState) TaskState!TransitionErr {
+    match cur {
+        TaskState.Queued => {
+            match next {
+                TaskState.Running => return TaskState.Running
+                _ => return TransitionErr.InvalidTransition
+            }
+        }
+        TaskState.Running => {
+            match next {
+                TaskState.Done => return TaskState.Done
+                TaskState.Failed => return TaskState.Failed
+                _ => return TransitionErr.InvalidTransition
+            }
+        }
+        TaskState.Done, TaskState.Failed => return TransitionErr.InvalidTransition
+    }
+}
+
+//@ ensures (retries >= max_retries) ==> (result.error == TransitionErr.BudgetExceeded)
+//@ ensures (cur == TaskState.Queued && next == TaskState.Running && retries < max_retries) ==> (result.error == null && result == TaskState.Running)
+pub fn (cur: TaskState).start_with_budget(
+    next: TaskState,
+    retries: u32,
+    max_retries: u32,
+) TaskState!TransitionErr {
+    if retries >= max_retries {
+        return TransitionErr.BudgetExceeded
+    }
+    let s: TaskState = try cur.step_state(next)
+    return s
+}

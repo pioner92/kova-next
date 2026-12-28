@@ -1,0 +1,491 @@
+//! Property-test generator from `//@` contracts for differential `kova test --sanitize` vs `--release` runs.
+
+import std
+import std::fs
+import kova_compiler::checked
+
+fn (unit: LoadedUnit).enum_variant_names(type_raw: u64) List<String> {
+    var out = List<String>.new()
+    let ty: checked::Type = checked::Type.of_word(type_raw)
+    let decl: ?checked::TypeDecl = unit.module.declaration(ty)
+    if decl == null || decl.variants == null {
+        return out
+    }
+    let ename: String = short_type_name(String.over(unit.module.text(decl.name)).clone())
+    for v in unit.module.variant_run(decl.variants) {
+        let vname: String = String.over(unit.module.text(v.name)).clone()
+        out->push("${ename}.${vname}")
+    }
+    return out
+}
+
+fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.IntLit => return node.text.clone()
+        Cexpr.BoolLit => {
+            if node.value {
+                return "true"
+            }
+            return "false"
+        }
+        Cexpr.StrLit => {
+            var escaped = "\""
+            let bs: []u8 = node.value.bytes()
+            for i in 0..<bs.len() {
+                if bs[i] == '"' {
+                    escaped->append("\\\"")
+                } else if bs[i] == '\\' {
+                    escaped->append("\\\\")
+                } else {
+                    escaped->append(node.value[i..<(i + 1)])
+                }
+            }
+            escaped->append("\"")
+            return escaped
+        }
+        Cexpr.NullLit => return "null"
+        Cexpr.Result => return use_result_ident.clone()
+        Cexpr.Ident => return node.name.clone()
+        Cexpr.TypeBound => {
+            if node.is_max {
+                return "${node.type_name}.MAX"
+            }
+            return "${node.type_name}.MIN"
+        }
+        Cexpr.Old => return null
+        Cexpr.Quant => return null
+        Cexpr.Len => {
+            let t: ?String = a.cexpr_to_kova(node.target, use_result_ident)
+            if t == null {
+                return null
+            }
+            return "${t}.len()"
+        }
+        Cexpr.Field => {
+            let t: ?String = a.cexpr_to_kova(node.target, use_result_ident)
+            if t == null {
+                return null
+            }
+            return "${t}.${node.field}"
+        }
+        Cexpr.Index => {
+            let t: ?String = a.cexpr_to_kova(node.target, use_result_ident)
+            let i: ?String = a.cexpr_to_kova(node.index, use_result_ident)
+            if t == null || i == null {
+                return null
+            }
+            return "${t}[${i}]"
+        }
+        Cexpr.Unary => {
+            let inner: ?String = a.cexpr_to_kova(node.operand, use_result_ident)
+            if inner == null {
+                return null
+            }
+            match node.op {
+                CunOp.Not => return "(!(${inner}))"
+                CunOp.Neg => return "(-(${inner}))"
+            }
+        }
+        Cexpr.Binary => {
+            let l: ?String = a.cexpr_to_kova(node.lhs, use_result_ident)
+            let r: ?String = a.cexpr_to_kova(node.rhs, use_result_ident)
+            if l == null || r == null {
+                return null
+            }
+            match node.op {
+                CbinOp.Iff => return "((${l}) == (${r}))"
+                CbinOp.Imp => return "(!(${l}) || (${r}))"
+                CbinOp.Or => return "((${l}) || (${r}))"
+                CbinOp.And => return "((${l}) && (${r}))"
+                CbinOp.Eq => return "((${l}) == (${r}))"
+                CbinOp.Ne => return "((${l}) != (${r}))"
+                CbinOp.Lt => return "((${l}) < (${r}))"
+                CbinOp.Le => return "((${l}) <= (${r}))"
+                CbinOp.Gt => return "((${l}) > (${r}))"
+                CbinOp.Ge => return "((${l}) >= (${r}))"
+                CbinOp.Add => return "((${l}) + (${r}))"
+                CbinOp.Sub => return "((${l}) - (${r}))"
+                CbinOp.Mul => return "((${l}) * (${r}))"
+                CbinOp.Div => return "((${l}) / (${r}))"
+                CbinOp.Rem => return "((${l}) % (${r}))"
+            }
+        }
+    }
+}
+
+fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String {
+    match pty {
+        Ktype.Bool => return "((${idx_var} % 2) == 1)"
+        Ktype.Str => return "kprove_sample_str(${idx_var})"
+        Ktype.Optional => {
+            match pty.inner {
+                OptInner.Str => return "kprove_sample_opt_str(${idx_var})"
+                OptInner.Int => {
+                    if pty.inner.kind == IntKind.Usize {
+                        return "kprove_sample_opt_usize(${idx_var})"
+                    }
+                    return null
+                }
+                _ => return null
+            }
+        }
+        Ktype.Int => {
+            match pty.kind {
+                IntKind.U8 => return "u8(${idx_var} % 256)"
+                IntKind.U16 => return "u16(${idx_var} % 65536)"
+                IntKind.U32 => return "kprove_sample_u32(${idx_var})"
+                IntKind.U64 => return "kprove_sample_u64(${idx_var})"
+                IntKind.Usize => return "usize(${idx_var} % 12)"
+                IntKind.I8 => return "i8(i64(${idx_var} % 256) - 128)"
+                IntKind.I16 => return "i16(i64(${idx_var} % 2001) - 1000)"
+                IntKind.I32 => return "kprove_sample_i32(${idx_var})"
+                IntKind.I64 => return "kprove_sample_i64(${idx_var})"
+                IntKind.Isize => return "isize(i64(${idx_var} % 201) - 100)"
+            }
+        }
+        Ktype.Enum => {
+            let names: List<String> = unit.enum_variant_names(pty.type_raw)
+            if names.len() == 0 {
+                return null
+            }
+            return "__enum_vals_${pty.type_raw}[usize(${idx_var}) % ${names.len()}]"
+        }
+        Ktype.Slice => {
+            match pty.elem {
+                ElemType.Int => {
+                    if pty.elem.kind == IntKind.U8 {
+                        return "kprove_sample_u8_list(${idx_var})"
+                    }
+                    if pty.elem.kind == IntKind.U32 {
+                        return "kprove_sample_u32_list(${idx_var})"
+                    }
+                    return null
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (k: Ktype).kova_type_spelling() ?String {
+    match k {
+        Ktype.Int => return k.kind.name()
+        Ktype.Bool => return "bool"
+        Ktype.Str => return "String"
+        Ktype.Enum => return k.name.clone()
+        Ktype.Optional => {
+            match k.inner {
+                OptInner.Str => return "?String"
+                OptInner.Int => return "?${k.inner.kind.name()}"
+                OptInner.Bool => return "?bool"
+                OptInner.Enum => return "?${k.inner.name}"
+                _ => return null
+            }
+        }
+        Ktype.Slice => {
+            match k.elem {
+                ElemType.Int => return "[]${k.elem.kind.name()}"
+                ElemType.Bool => return "[]bool"
+            }
+        }
+        _ => return null
+    }
+}
+
+pub fn (unit: LoadedUnit).emit_differential_tests(
+    bound: BoundContracts,
+    out_path: String,
+    io: std::Io,
+) usize!std::IoError {
+    var out = ""
+    out->append(
+        "// Auto-generated by `kprove --emit-tests` for differential `--sanitize` vs `--release` checks.\n",
+    )
+    out->append("import std::testing\n\n")
+    out->append("fn kprove_rng(state: mut u64) u64 {\n")
+    out->append("    var x: u64 = state\n")
+    out->append("    x ^= x << 13\n")
+    out->append("    x ^= x >> 7\n")
+    out->append("    x ^= x << 17\n")
+    out->append("    state.* = x\n")
+    out->append("    return x\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_u32(r: u64) u32 {\n")
+    out->append("    let m: u64 = r % 8\n")
+    out->append("    if m == 0 { return 0 }\n")
+    out->append("    if m == 1 { return 1 }\n")
+    out->append("    if m == 2 { return 7 }\n")
+    out->append("    if m == 3 { return 100 }\n")
+    out->append("    if m == 4 { return 1000 }\n")
+    out->append("    if m == 5 { return 477218588 }\n")
+    out->append("    if m == 6 { return u32.MAX - 1 }\n")
+    out->append("    return u32.wrap(r)\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_u64(r: u64) u64 {\n")
+    out->append("    let m: u64 = r % 6\n")
+    out->append("    if m == 0 { return 0 }\n")
+    out->append("    if m == 1 { return 1 }\n")
+    out->append("    if m == 2 { return 42 }\n")
+    out->append("    if m == 3 { return 10000 }\n")
+    out->append("    if m == 4 { return u64.MAX - 1 }\n")
+    out->append("    return r\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_i32(r: u64) i32 {\n")
+    out->append("    let m: u64 = r % 8\n")
+    out->append("    if m == 0 { return 0 }\n")
+    out->append("    if m == 1 { return 1 }\n")
+    out->append("    if m == 2 { return -1 }\n")
+    out->append("    if m == 3 { return 42 }\n")
+    out->append("    if m == 4 { return -42 }\n")
+    out->append("    if m == 5 { return i32.MAX }\n")
+    out->append("    if m == 6 { return i32.MIN + 1 }\n")
+    out->append("    return i32.wrap(r)\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_i64(r: u64) i64 {\n")
+    out->append("    let m: u64 = r % 6\n")
+    out->append("    if m == 0 { return 0 }\n")
+    out->append("    if m == 1 { return 1 }\n")
+    out->append("    if m == 2 { return -1 }\n")
+    out->append("    if m == 3 { return 1000 }\n")
+    out->append("    if m == 4 { return -1000 }\n")
+    out->append("    return i64.wrap(r)\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_str(r: u64) String {\n")
+    out->append("    let m: u64 = r % 4\n")
+    out->append("    if m == 0 { return \"\" }\n")
+    out->append("    if m == 1 { return \"agent-a\" }\n")
+    out->append("    if m == 2 { return \"agent-b\" }\n")
+    out->append("    return \"agent-c\"\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_opt_str(r: u64) ?String {\n")
+    out->append("    let m: u64 = r % 5\n")
+    out->append("    if m == 0 { return null }\n")
+    out->append("    if m == 1 { return \"\" }\n")
+    out->append("    if m == 2 { return \"agent-a\" }\n")
+    out->append("    if m == 3 { return \"agent-b\" }\n")
+    out->append("    return \"agent-c\"\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_opt_usize(r: u64) ?usize {\n")
+    out->append("    if (r % 3) == 0 { return null }\n")
+    out->append("    return usize(r % 16)\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_u8_list(r: u64) List<u8> {\n")
+    out->append("    let m: u64 = r % 5\n")
+    out->append("    if m == 0 { return List<u8>.new() }\n")
+    out->append("    if m == 1 { return List<u8>.from([48, 49, 50]) }\n")
+    out->append(
+        "    if m == 2 { return List<u8>.from([57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57]) }\n",
+    )
+    out->append("    if m == 3 { return List<u8>.from([34, 97, 98, 34, 58, 49, 50, 51]) }\n")
+    out->append("    return List<u8>.from([0, 1, 2, 3, 255])\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_u32_list(r: u64) List<u32> {\n")
+    out->append("    let m: u64 = r % 4\n")
+    out->append("    if m == 0 { return List<u32>.new() }\n")
+    out->append("    if m == 1 { return List<u32>.from([1, 2, 3, 4]) }\n")
+    out->append("    if m == 2 { return List<u32>.from([0, 10, 20, 30, 40]) }\n")
+    out->append("    return List<u32>.from([u32.MAX, 1, 2, 3])\n")
+    out->append("}\n\n")
+    out->append("test \"kprove_diff_generators_sanity\" {\n")
+    out->append("    var s: u64 = 1\n")
+    out->append("    let r: u64 = kprove_rng(mut s)\n")
+    out->append("    var mix: u64 = u64(kprove_sample_u32(r)) +% kprove_sample_u64(r)\n")
+    out->append("    mix +%= u64.wrap(kprove_sample_i32(r)) +% u64.wrap(kprove_sample_i64(r))\n")
+    out->append("    mix +%= u64(kprove_sample_str(r).len())\n")
+    out->append("    let f: ?String = kprove_sample_opt_str(r)\n")
+    out->append("    if f != null {\n        mix +%= u64(f.len())\n    }\n")
+    out->append("    let g: ?usize = kprove_sample_opt_usize(r)\n")
+    out->append("    if g != null {\n        mix +%= u64(g)\n    }\n")
+    out->append(
+        "    mix +%= u64(kprove_sample_u8_list(r).len()) +% u64(kprove_sample_u32_list(r).len())\n",
+    )
+    out->append("    testing::expect(s != 0 || mix == 0)\n")
+    out->append("}\n\n")
+
+    var generated: usize = 0
+    let all_fns: []checked::Function = unit.module.function_rows()
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null || f.generic {
+            continue
+        }
+        let ffile: String = String.over(unit.module.text(f.file)).clone()
+        if ffile != unit.path {
+            continue
+        }
+        let body: checked::Body = unit.module.bodies.body(f.body)
+        let raw_name: String = String.over(unit.module.text(f.name)).clone()
+        var display_name: String = raw_name.clone()
+        var is_method: bool = false
+        if f.owner != null {
+            is_method = true
+            let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+            display_name = "${ow}.${raw_name}"
+        }
+        var ret_ty: Ktype = Ktype.Void
+        if f.ret != null {
+            ret_ty = unit.classify_type(f.ret)
+        }
+        match ret_ty {
+            Ktype.Unsupported, Ktype.Slice, Ktype.Struct => continue
+            _ => {}
+        }
+
+        // Check all params are sampleable and non-mut
+        var param_names = List<String>.new()
+        var param_types = List<Ktype>.new()
+        var enum_decls = Map<u64, List<String>>.new()
+        var enum_names = Map<u64, String>.new()
+        var ok_params: bool = true
+        for pi in 0..<f.params {
+            let loc: checked::Local = unit.module.bodies.local(body, pi)
+            if loc.by_ref && !loc.read_only {
+                ok_params = false
+                break
+            }
+            let pname: String = String.over(unit.module.text(loc.name)).clone()
+            let pty: Ktype = unit.classify_type(loc.type)
+            let sample: ?String = unit.sample_expr_for_param(pty, "0")
+            let tspell: ?String = pty.kova_type_spelling()
+            if sample == null || tspell == null {
+                ok_params = false
+                break
+            }
+            match pty {
+                Ktype.Enum => {
+                    if !enum_decls.contains(pty.type_raw) {
+                        enum_decls->put(pty.type_raw, unit.enum_variant_names(pty.type_raw))
+                        enum_names->put(pty.type_raw, pty.name.clone())
+                    }
+                }
+                _ => {}
+            }
+            param_names->push(own pname)
+            param_types->push(own pty)
+        }
+        if !ok_params {
+            continue
+        }
+
+        let fcs: ?FnContracts = bound.by_fn.get(row_idx)
+        // Only emit if all requires can be checked at runtime (skip if requires uses unsupported syntax)
+        var req_exprs = List<String>.new()
+        var req_ok: bool = true
+        if fcs != null {
+            for rq in fcs.requires {
+                let kr: ?String = bound.arena.cexpr_to_kova(rq.expr, "__res")
+                if kr == null {
+                    req_ok = false
+                    break
+                }
+                req_exprs->push(own kr)
+            }
+        }
+        if !req_ok {
+            continue
+        }
+
+        var ens_exprs = List<String>.new()
+        var ens_uses_res: bool = false
+        if fcs != null {
+            for en in fcs.ensures {
+                let ke: ?String = bound.arena.cexpr_to_kova(en.expr, "__res")
+                if ke != null {
+                    if bound.arena.expr_uses_result(en.expr) {
+                        ens_uses_res = true
+                    }
+                    ens_exprs->push(own ke)
+                }
+            }
+        }
+
+        generated += 1
+        out->append("test \"kprove_diff_${display_name}\" {\n")
+        for ev in enum_decls.entries() {
+            let ename: String = enum_names.at(ev.key).clone()
+            out->append("    let __enum_vals_${ev.key}: [${ev.value.len()}]${ename} = [")
+            for vi, vn in ev.value {
+                if vi > 0 {
+                    out->append(", ")
+                }
+                out->append(vn)
+            }
+            out->append("]\n")
+        }
+        out->append("    var __rng: u64 = 0x9e3779b97f4a7c15\n")
+        out->append("    var __executed: usize = 0\n")
+        out->append("    for _ in 0..<256 {\n")
+        for pi in 0..<param_names.len() {
+            let pty: Ktype = param_types[pi]
+            let tsp: ?String = pty.kova_type_spelling()
+            let smp: ?String = unit.sample_expr_for_param(pty, "kprove_rng(mut __rng)")
+            if tsp != null && smp != null {
+                match pty {
+                    Ktype.Slice => {
+                        out->append("        let __buf_${param_names[pi]} = ${smp}\n")
+                        out->append(
+                            "        let ${param_names[pi]}: ${tsp} = __buf_${param_names[pi]}[0..]\n",
+                        )
+                    }
+                    _ => out->append("        let ${param_names[pi]}: ${tsp} = ${smp}\n")
+                }
+            }
+        }
+        for rq in req_exprs {
+            out->append("        if !(${rq}) {\n            continue\n        }\n")
+        }
+        var call_str = ""
+        if is_method && param_names.len() > 0 {
+            call_str->append("${param_names[0]}.${raw_name}(")
+            for pi in 1..<param_names.len() {
+                if pi > 1 {
+                    call_str->append(", ")
+                }
+                call_str->append(param_names[pi])
+            }
+            call_str->append(")")
+        } else {
+            call_str->append("${raw_name}(")
+            for pi in 0..<param_names.len() {
+                if pi > 0 {
+                    call_str->append(", ")
+                }
+                call_str->append(param_names[pi])
+            }
+            call_str->append(")")
+        }
+        let needs_res: bool = (
+            ret_ty != Ktype.Void && (ens_uses_res || (fcs != null && fcs.equivalent != null))
+        )
+        if !needs_res {
+            out->append("        ${call_str}\n")
+        } else {
+            out->append("        let __res = ${call_str}\n")
+        }
+        for en in ens_exprs {
+            out->append("        testing::expect(${en})\n")
+        }
+        if fcs != null && fcs.equivalent != null {
+            let ref_fn: String = fcs.equivalent.text_arg.clone()
+            var ref_call = "${ref_fn}("
+            for pi in 0..<param_names.len() {
+                if pi > 0 {
+                    ref_call->append(", ")
+                }
+                ref_call->append(param_names[pi])
+            }
+            ref_call->append(")")
+            out->append("        testing::expect(__res == ${ref_call})\n")
+        }
+        out->append("        __executed += 1\n")
+        out->append("    }\n")
+        out->append("    testing::expect(__executed > 0)\n")
+        out->append("}\n\n")
+    }
+
+    var draft: fs::Draft = try fs::Draft.open(out_path, io)
+    try draft->write(out.bytes(), io)
+    try (own draft).finish(io)
+    return generated
+}

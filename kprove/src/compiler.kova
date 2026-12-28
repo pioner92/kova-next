@@ -138,17 +138,70 @@ pub enum ElemType implements std::Equality {
     Bool,
 }
 
+pub struct EnumConstInfo {
+    pub type_name: String,
+    pub tag: u32,
+}
+
+pub enum OptInner implements std::Equality {
+    Int {
+        kind: IntKind,
+    },
+    Bool,
+    Str,
+    Enum {
+        type_raw: u64,
+        name: String,
+        variant_count: u32,
+    },
+    Struct {
+        type_raw: u64,
+        name: String,
+    },
+}
+
+pub enum ResPart implements std::Equality {
+    Void,
+    Int {
+        kind: IntKind,
+    },
+    Bool,
+    Str,
+    Enum {
+        type_raw: u64,
+        name: String,
+        variant_count: u32,
+    },
+    Struct {
+        type_raw: u64,
+        name: String,
+    },
+}
+
 pub enum Ktype implements std::Equality {
     Int {
         kind: IntKind,
     },
     Bool,
+    Str,
+    Enum {
+        type_raw: u64,
+        name: String,
+        variant_count: u32,
+    },
     Slice {
         elem: ElemType,
     },
     Struct {
         type_raw: u64,
         name: String,
+    },
+    Optional {
+        inner: OptInner,
+    },
+    Result {
+        ok: ResPart,
+        err: ResPart,
     },
     Void,
     Unsupported {
@@ -203,9 +256,60 @@ pub fn IntKind.from_name(name: String) ?IntKind {
     }
 }
 
+fn (k: Ktype).to_res_part() ?ResPart {
+    match k {
+        Ktype.Void => return ResPart.Void
+        Ktype.Int => return ResPart.Int{ kind: k.kind }
+        Ktype.Bool => return ResPart.Bool
+        Ktype.Str => return ResPart.Str
+        Ktype.Enum => {
+            return ResPart.Enum{
+                type_raw: k.type_raw,
+                name: k.name.clone(),
+                variant_count: k.variant_count,
+            }
+        }
+        Ktype.Struct => return ResPart.Struct{ type_raw: k.type_raw, name: k.name.clone() }
+        _ => return null
+    }
+}
+
 pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
-    if ty.is_optional() || ty.is_union() {
-        return Ktype.Unsupported{ name: "optional/error-union" }
+    if ty.is_union() {
+        let ok_ty: Ktype = u.classify_type(ty.union_value())
+        let err_ty: Ktype = u.classify_type(ty.union_error())
+        let ok_p: ?ResPart = ok_ty.to_res_part()
+        let err_p: ?ResPart = err_ty.to_res_part()
+        if ok_p != null && err_p != null {
+            return Ktype.Result{ ok: own ok_p, err: own err_p }
+        }
+        return Ktype.Unsupported{ name: "error-union" }
+    }
+    if ty.is_optional() {
+        if ty.depth() != 1 {
+            return Ktype.Unsupported{ name: "nested-optional" }
+        }
+        let inner: Ktype = u.classify_type(ty.item())
+        match inner {
+            Ktype.Int => return Ktype.Optional{ inner: OptInner.Int{ kind: inner.kind } }
+            Ktype.Bool => return Ktype.Optional{ inner: OptInner.Bool }
+            Ktype.Str => return Ktype.Optional{ inner: OptInner.Str }
+            Ktype.Enum => {
+                return Ktype.Optional{
+                    inner: OptInner.Enum{
+                        type_raw: inner.type_raw,
+                        name: inner.name.clone(),
+                        variant_count: inner.variant_count,
+                    },
+                }
+            }
+            Ktype.Struct => {
+                return Ktype.Optional{
+                    inner: OptInner.Struct{ type_raw: inner.type_raw, name: inner.name.clone() },
+                }
+            }
+            _ => return Ktype.Unsupported{ name: "optional-of-unsupported" }
+        }
     }
     if ty == checked::TYPE_U8 {
         return Ktype.Int{ kind: IntKind.U8 }
@@ -240,6 +344,9 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
     if ty == checked::BOOL {
         return Ktype.Bool
     }
+    if ty == checked::STRING {
+        return Ktype.Str
+    }
     if ty == checked::VOID {
         return Ktype.Void
     }
@@ -252,8 +359,34 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
             _ => return Ktype.Unsupported{ name: "slice-of-unsupported" }
         }
     }
-    // Check user-defined plain structs with scalar fields (Stage 2)
+    // Check user-defined unit-variant enums and plain structs (Stage 2+)
     let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if (
+        decl != null
+        && decl.variants != null
+        && !decl.generic
+        && decl.interface_ == null
+        && decl.c_record == null
+    ) {
+        let vars: []checked::Variant = u.module.variant_run(decl.variants)
+        if vars.len() > 0 {
+            var all_unit: bool = true
+            for v in vars {
+                if v.fields.count != 0 {
+                    all_unit = false
+                    break
+                }
+            }
+            if all_unit {
+                let ename: String = short_type_name(String.over(u.module.text(decl.name)).clone())
+                return Ktype.Enum{
+                    type_raw: ty.word(),
+                    name: own ename,
+                    variant_count: u32(vars.len()),
+                }
+            }
+        }
+    }
     if (
         decl != null
         && decl.slice == null
@@ -270,7 +403,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         for fld in fields {
             let fty: Ktype = u.classify_type(fld.type)
             match fty {
-                Ktype.Int, Ktype.Bool => {}
+                Ktype.Int, Ktype.Bool, Ktype.Str, Ktype.Enum => {}
                 _ => {
                     all_scalar = false
                     break
@@ -283,6 +416,32 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         }
     }
     return Ktype.Unsupported{ name: u.type_name(ty) }
+}
+
+pub fn (u: LoadedUnit).collect_enum_consts() Map<String, EnumConstInfo> {
+    var out = Map<String, EnumConstInfo>.new()
+    for decl in u.module.type_rows() {
+        if decl.variants == null || decl.generic {
+            continue
+        }
+        let vars: []checked::Variant = u.module.variant_run(decl.variants)
+        var all_unit: bool = vars.len() > 0
+        for v in vars {
+            if v.fields.count != 0 {
+                all_unit = false
+                break
+            }
+        }
+        if !all_unit {
+            continue
+        }
+        let ename: String = short_type_name(String.over(u.module.text(decl.name)).clone())
+        for vi, v in vars {
+            let vname: String = String.over(u.module.text(v.name)).clone()
+            out->put("${ename}.${vname}", EnumConstInfo{ type_name: ename.clone(), tag: u32(vi) })
+        }
+    }
+    return out
 }
 
 fn short_type_name(full: String) String {

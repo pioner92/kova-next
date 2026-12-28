@@ -18,18 +18,21 @@ Inspired by Rattle's `THREAT_MODEL.md`: this document lists everything `kprove` 
 
 1. **Target pointer width:**
    - Stage 1 assumes 64-bit `usize` and `isize` (`macos-arm64` / `linux-x86_64` / `linux-arm64`). Verifications are not valid for 32-bit targets (`browser-wasm`).
-2. **Unverified callers:**
-   - `kprove` proves a function *assuming* its `//@ requires` clauses hold on entry.
-   - If unverified Kova code (or C/FFI code) calls a proved function without satisfying its `requires`, runtime panics or contract violations can still occur. (Stage 2 adds an unverified-caller audit report.)
+2. **Unverified callers & Rust/C FFI boundaries:**
+   - `kprove` proves a function *assuming* its `//@ requires` clauses and input struct invariants hold on entry.
+   - If unverified Kova code (or external Rust/C FFI code calling `export c fn` / `pub fn`) invokes a proved function without satisfying its `requires`, runtime panics or contract violations can still occur.
+   - Running `kprove --audit-callers` explicitly flags every `ffi-boundary-requires` (`export c fn`), `pub-boundary-requires` (`pub fn`), and `unverified-caller` (calls from unverified or static-only functions into contracted functions) so boundary obligations are never hidden.
 3. **Standard library, static checks, and C/FFI boundaries:**
-   - SMT verification models read-only slice `.len()` and indexing `xs[i]`, plain scalar structs, bitwise operations (via Z3 `int2bv`/`bv2int`), and loops with inductive invariants. Any other `std` or `import c` call returns `unsupported` during SMT verification.
+   - SMT verification models `Int`, `bool`, `String` (equality, `.len()`, literals), unit `enum`s + `match`, single-level `?T` and `T!E` (`try`, `??`, `.error`), read-only and `mut` slices `.len()` / `xs[i]` / `xs[i] = v`, plain structs (with `Int`/`bool`/`String`/`Enum` fields) + `mut` params + `old(...)`, bounded `forall`/`exists`, bitwise operations (via Z3 `int2bv`/`bv2int`), and loops with inductive invariants. Any other `std` or `import c` call returns `unsupported` during SMT verification.
+   - Unconstrained `null` optional payloads and inactive `T!E` slots use fresh unconstrained SMT symbols (never concrete `0`), preventing unsound proofs from reading unguarded payloads.
    - Zero-Z3 static checks (`//@ no_alloc`, `//@ effects`, `//@ max_size`) rely on a conservative classification of `std` symbol names and compiler layout (`TypeDecl.layout`). Foreign C calls (`calls_c`, `ForeignCall`, `PointerCall`) are conservatively treated as both allocating and having effect `c`.
-   - For functions annotated *only* with non-`pure` I/O `//@ effects` (and no `//@ no_panic`, `requires`, `ensures`, or `equivalent`), `kprove` verifies the effect boundary statically (`vc_kind: "static-effects"`) and explicitly notes that SMT panic-freedom did not run on the I/O body.
+   - For functions annotated *only* with non-`pure` I/O `//@ effects` (and no `//@ no_panic`, `requires`, `ensures`, or `equivalent`), `kprove` verifies the effect boundary statically (`vc_kind: "static-effects"`), explicitly notes that SMT panic-freedom did not run on the I/O body, and marks the function as an unverified caller in `--audit-callers`.
+   - Differential testing (`kprove --emit-tests=...` + `run_diff_test.sh`) cross-checks SMT verdicts against live execution under both `kova test --sanitize` and `kova test --release` to catch compiler backend or SMT-model drift.
 4. **Shared verdict cache:**
    - The content-addressed cache (`~/.cache/kprove/verdicts/`) trusts local filesystem integrity and keys verdicts by schema version + exact `z3 --version` output + exact SMT-LIB2 query + model variables. `unknown` and timeout results are never cached. Passing `--no-cache` bypasses the cache completely.
 5. **Resource exhaustion & OS failures:**
    - Out-of-memory (OOM), stack overflow, hardware faults, signals, and OS/hardware bugs are outside the model.
 6. **Concurrency & aliasing:**
-   - Stage 2 verifies single-threaded functions with read-only slices and value-type structs (no `mut` parameters, no shared mutable state). Kova's single-owner value semantics and non-aliasing views guarantee that distinct read-only slice parameters cannot be mutated during execution.
+   - `kprove` verifies single-threaded functions. `mut` parameters (`mut Struct`, `mut []T`, `mut` scalars) are supported modularly via `old(...)` and post-call havoc; passing the same mutable local twice (aliasing two `mut` arguments or aliasing a `mut` argument with a read-only argument at a call site) is rejected. Concurrent access and multi-agent protocol races remain outside SMT function proofs (planned for Quint model checking).
 7. **Specification accuracy:**
    - `kprove` proves that code matches its `//@` contract, not that the contract matches user intent. Contracts must be reviewed by humans (`kprove diff` separates contract changes from code changes).
