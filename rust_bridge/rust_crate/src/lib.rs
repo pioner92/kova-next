@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 2;
+pub const EXPECTED_ABI_VERSION: u32 = 3;
 
 mod ffi {
     use std::ffi::c_char;
@@ -43,6 +43,17 @@ mod ffi {
         pub fn aq_bridge_budget_reached(units: u64, partial: bool, budget_cents: u32) -> bool;
 
         pub fn aq_bridge_shown_cents(units: u64, partial: bool) -> u64;
+
+        pub fn aq_bridge_looks_like_secret(text: *const u8, text_len: usize) -> u8;
+        pub fn aq_bridge_validate_secret_name(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_permission_strictest(a_tag: u8, b_tag: u8) -> u8;
+        pub fn aq_bridge_resolve_workspace_access(
+            mode_tag: u8,
+            can_edit: bool,
+            has_limits: bool,
+            limits_allow_edits: bool,
+        ) -> u8;
+        pub fn aq_bridge_allows_writing_commands(access_tag: u8) -> bool;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -120,6 +131,31 @@ pub enum AuthDenyReason {
 pub struct RunSpend {
     pub units: u64,
     pub partial: bool,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretShape {
+    PrivateKey = 1,
+    ServiceKey = 2,
+    AddressPassword = 3,
+    CardNumber = 4,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    AcceptEdits = 0,
+    Autonomous = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceAccess {
+    Full,
+    Edit,
+    Review,
+    ReadOnly,
+    Limited { allow_edits: bool },
 }
 
 pub fn abi_version() -> u32 {
@@ -231,6 +267,72 @@ pub fn budget_reached(spend: RunSpend, budget_cents: u32) -> bool {
 /// Calls the Z3+cvc5-proved US-75 cent rounding helper in Kova.
 pub fn shown_cents(spend: RunSpend) -> u64 {
     unsafe { ffi::aq_bridge_shown_cents(spend.units, spend.partial) }
+}
+
+/// Calls the Z3+cvc5-proved LB-105 zero-allocation secret-shape detector in Kova.
+pub fn looks_like_secret(text: &str) -> Option<SecretShape> {
+    let bytes = text.as_bytes();
+    let code = unsafe { ffi::aq_bridge_looks_like_secret(bytes.as_ptr(), bytes.len()) };
+    match code {
+        1 => Some(SecretShape::PrivateKey),
+        2 => Some(SecretShape::ServiceKey),
+        3 => Some(SecretShape::AddressPassword),
+        4 => Some(SecretShape::CardNumber),
+        _ => None,
+    }
+}
+
+/// Calls the Z3+cvc5-proved CM-73 secret-name validator in Kova.
+pub fn validate_secret_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    unsafe { ffi::aq_bridge_validate_secret_name(bytes.as_ptr(), bytes.len()) }
+}
+
+/// Calls the Z3+cvc5-proved S-12/S-23/S-24 strictest permission mode resolver in Kova.
+pub fn permission_strictest(a: PermissionMode, b: PermissionMode) -> PermissionMode {
+    let code = unsafe { ffi::aq_bridge_permission_strictest(a as u8, b as u8) };
+    match code {
+        1 => PermissionMode::Autonomous,
+        _ => PermissionMode::AcceptEdits,
+    }
+}
+
+/// Calls the Z3+cvc5-proved workspace-access resolver in Kova.
+pub fn resolve_workspace_access(
+    mode: PermissionMode,
+    can_edit: bool,
+    has_limits: bool,
+    limits_allow_edits: bool,
+) -> WorkspaceAccess {
+    let code = unsafe {
+        ffi::aq_bridge_resolve_workspace_access(
+            mode as u8,
+            can_edit,
+            has_limits,
+            limits_allow_edits,
+        )
+    };
+    match code {
+        0 => WorkspaceAccess::Full,
+        1 => WorkspaceAccess::Edit,
+        2 => WorkspaceAccess::Review,
+        4 => WorkspaceAccess::Limited { allow_edits: false },
+        5 => WorkspaceAccess::Limited { allow_edits: true },
+        _ => WorkspaceAccess::ReadOnly,
+    }
+}
+
+/// Calls the Z3+cvc5-proved `WorkspaceAccess::allows_writing_commands` predicate in Kova.
+pub fn allows_writing_commands(access: WorkspaceAccess) -> bool {
+    let tag: u8 = match access {
+        WorkspaceAccess::Full => 0,
+        WorkspaceAccess::Edit => 1,
+        WorkspaceAccess::Review => 2,
+        WorkspaceAccess::ReadOnly => 3,
+        WorkspaceAccess::Limited { allow_edits: false } => 4,
+        WorkspaceAccess::Limited { allow_edits: true } => 5,
+    };
+    unsafe { ffi::aq_bridge_allows_writing_commands(tag) }
 }
 
 /// Calls the Z3+cvc5-proved M3 Max 4-way NEON `u32x4` dot product in Kova.

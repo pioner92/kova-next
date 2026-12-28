@@ -1,7 +1,7 @@
 import std::testing
 
 test "aq_bridge exports match aq_core policies and reject invalid tags safely" {
-    testing::expect(aq_bridge_abi_version() == 2)
+    testing::expect(aq_bridge_abi_version() == 3)
     testing::expect(!aq_bridge_team_run_is_terminal(0))
     testing::expect(aq_bridge_team_run_is_terminal(4))
     testing::expect(aq_bridge_team_run_is_terminal(5))
@@ -56,6 +56,24 @@ test "aq_bridge exports match aq_core policies and reject invalid tags safely" {
     testing::expect(!aq_bridge_budget_reached(9999999, false, 1))
     testing::expect(aq_bridge_budget_reached(10000000, false, 1))
     testing::expect(aq_bridge_shown_cents(15000000, false) == 2)
+
+    // LB-105 looks_like_secret + CM-73 validate_secret_name + run_limits workspace access
+    testing::expect(aq_bridge_looks_like_secret("plain text".bytes()) == AQ_BRIDGE_SECRET_NONE)
+    testing::expect(
+        aq_bridge_looks_like_secret("Card 4111 1111 1111 1111".bytes())
+        == AQ_BRIDGE_SECRET_CARD_NUMBER,
+    )
+    testing::expect(aq_bridge_validate_secret_name("STRIPE_KEY".bytes()))
+    testing::expect(!aq_bridge_validate_secret_name("bad-name".bytes()))
+    testing::expect(aq_bridge_permission_strictest(1, 0) == 0)
+    testing::expect(aq_bridge_permission_strictest(1, 1) == 1)
+    testing::expect(aq_bridge_permission_strictest(2, 0) == AQ_BRIDGE_INVALID_TAG)
+    testing::expect(aq_bridge_resolve_workspace_access(1, false, true, true) == 4)
+    testing::expect(aq_bridge_resolve_workspace_access(1, true, false, false) == 0)
+    testing::expect(aq_bridge_allows_writing_commands(0))
+    testing::expect(!aq_bridge_allows_writing_commands(1))
+    testing::expect(aq_bridge_allows_writing_commands(4))
+    testing::expect(!aq_bridge_allows_writing_commands(99))
 
     // NEON dot product (tail + SIMD loop)
     let a: [5]u32 = [1, 2, 3, 4, 5]

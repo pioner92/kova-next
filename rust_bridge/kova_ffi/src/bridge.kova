@@ -7,12 +7,17 @@
 
 import aq_core
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 2
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 3
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
 export c const AQ_BRIDGE_AUTH_NEEDS_PROJECT: u8 = 3
 export c const AQ_BRIDGE_AUTH_INSUFFICIENT_KIND: u8 = 4
+export c const AQ_BRIDGE_SECRET_NONE: u8 = 0
+export c const AQ_BRIDGE_SECRET_PRIVATE_KEY: u8 = 1
+export c const AQ_BRIDGE_SECRET_SERVICE_KEY: u8 = 2
+export c const AQ_BRIDGE_SECRET_ADDRESS_PASSWORD: u8 = 3
+export c const AQ_BRIDGE_SECRET_CARD_NUMBER: u8 = 4
 export c const AQ_BRIDGE_INVALID_TAG: u8 = 255
 
 //@ no_alloc
@@ -247,6 +252,118 @@ export c fn aq_bridge_budget_reached(units: u64, partial: bool, budget_cents: u3
 export c fn aq_bridge_shown_cents(units: u64, partial: bool) u64 {
     let spend = aq_core::RunSpend{ units: units, partial: partial }
     return spend.shown_cents()
+}
+
+/// LB-105 zero-allocation secret-shape classifier exported to C/Rust.
+/// Returns `0` (None), `1` (PrivateKey), `2` (ServiceKey), `3` (AddressPassword), `4` (CardNumber).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() == 0 ==> result == AQ_BRIDGE_SECRET_NONE
+//@ ensures result <= AQ_BRIDGE_SECRET_CARD_NUMBER
+export c fn aq_bridge_looks_like_secret(text: []u8) u8 {
+    let found: ?aq_core::SecretShape = aq_core::looks_like_secret(text)
+    if found == null {
+        return AQ_BRIDGE_SECRET_NONE
+    }
+    match found {
+        aq_core::SecretShape.PrivateKey => return AQ_BRIDGE_SECRET_PRIVATE_KEY
+        aq_core::SecretShape.ServiceKey => return AQ_BRIDGE_SECRET_SERVICE_KEY
+        aq_core::SecretShape.AddressPassword => return AQ_BRIDGE_SECRET_ADDRESS_PASSWORD
+        aq_core::SecretShape.CardNumber => return AQ_BRIDGE_SECRET_CARD_NUMBER
+    }
+}
+
+/// CM-73 secret-name validator (`^[A-Z][A-Z0-9_]{1,63}$` after trimming).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() < 2 ==> !result
+export c fn aq_bridge_validate_secret_name(name: []u8) bool {
+    return aq_core::validate_secret_name_bytes(name)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 1 ==> result == null
+//@ ensures tag <= 1 ==> result != null
+fn decode_permission_mode(tag: u8) ?aq_core::PermissionMode {
+    match tag {
+        0 => return aq_core::PermissionMode.AcceptEdits
+        1 => return aq_core::PermissionMode.Autonomous
+        _ => return null
+    }
+}
+
+/// S-12 / S-23 / S-24 strictest permission mode (`0` = AcceptEdits, `1` = Autonomous, `255` = invalid).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (a_tag > 1 || b_tag > 1) ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_permission_strictest(a_tag: u8, b_tag: u8) u8 {
+    let a: ?aq_core::PermissionMode = decode_permission_mode(a_tag)
+    let b: ?aq_core::PermissionMode = decode_permission_mode(b_tag)
+    if a == null || b == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match a.strictest(b) {
+        aq_core::PermissionMode.AcceptEdits => return 0
+        aq_core::PermissionMode.Autonomous => return 1
+    }
+}
+
+/// Workspace access resolution (`0`=Full, `1`=Edit, `2`=Review, `3`=ReadOnly,
+/// `4`=Limited{false}, `5`=Limited{true}, `255`=invalid).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures mode_tag > 1 ==> result == AQ_BRIDGE_INVALID_TAG
+//@ ensures (mode_tag <= 1 && !can_edit && has_limits) ==> result == 4
+export c fn aq_bridge_resolve_workspace_access(
+    mode_tag: u8,
+    can_edit: bool,
+    has_limits: bool,
+    limits_allow_edits: bool,
+) u8 {
+    let mode: ?aq_core::PermissionMode = decode_permission_mode(mode_tag)
+    if mode == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    let acc: aq_core::WorkspaceAccess = mode.resolve_workspace_access(
+        can_edit,
+        has_limits,
+        limits_allow_edits,
+    )
+    match acc {
+        aq_core::WorkspaceAccess.Full => return 0
+        aq_core::WorkspaceAccess.Edit => return 1
+        aq_core::WorkspaceAccess.Review => return 2
+        aq_core::WorkspaceAccess.ReadOnly => return 3
+        aq_core::WorkspaceAccess.Limited => {
+            if acc.allow_edits {
+                return 5
+            }
+            return 4
+        }
+    }
+}
+
+/// True iff workspace access permits writing ad-hoc commands (`Full` or `Limited`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (access_tag == 0 || access_tag == 4 || access_tag == 5)
+export c fn aq_bridge_allows_writing_commands(access_tag: u8) bool {
+    match access_tag {
+        0 => return aq_core::WorkspaceAccess.Full.allows_writing_commands()
+        1 => return aq_core::WorkspaceAccess.Edit.allows_writing_commands()
+        2 => return aq_core::WorkspaceAccess.Review.allows_writing_commands()
+        3 => return aq_core::WorkspaceAccess.ReadOnly.allows_writing_commands()
+        4 => return aq_core::WorkspaceAccess.Limited{ allow_edits: false }.allows_writing_commands()
+        5 => return aq_core::WorkspaceAccess.Limited{ allow_edits: true }.allows_writing_commands()
+        _ => return false
+    }
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

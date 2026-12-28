@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-const EXPECTED_ABI_DEFINE: &str = "#define AQ_BRIDGE_ABI_VERSION UINT32_C(2)";
+const EXPECTED_ABI_DEFINE: &str = "#define AQ_BRIDGE_ABI_VERSION UINT32_C(3)";
 const SUPPORTED_TARGET: &str = "aarch64-apple-darwin";
 
 struct ResolvedBinary {
@@ -481,7 +481,8 @@ fn watch_resolved_binary(bin: &str, emitted: &mut HashSet<PathBuf>) -> Option<Re
         if fs::read_link(&abs).is_ok() {
             if let Some(parent) = abs.parent() {
                 if parent.is_dir() {
-                    let parent_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                    let parent_canon =
+                        fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
                     emit_watch(&parent_canon, emitted);
                 }
             }

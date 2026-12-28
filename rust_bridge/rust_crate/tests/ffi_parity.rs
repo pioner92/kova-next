@@ -2,10 +2,12 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use aq_kova_bridge::{
-    abi_version, authorize_action, budget_reached, dot_u32_simd, may_report, raw_authorize_tags,
-    raw_may_report_tag, raw_step_attempt_has_ended_tag, raw_team_run_is_terminal_tag, shown_cents,
-    step_attempt_has_ended, team_run_is_terminal, validate_command_prefix, AgentAction, AgentKind,
-    AuthDenyReason, RunSpend, StepAttemptState, TeamRunState, EXPECTED_ABI_VERSION,
+    abi_version, allows_writing_commands, authorize_action, budget_reached, dot_u32_simd,
+    looks_like_secret, may_report, permission_strictest, raw_authorize_tags, raw_may_report_tag,
+    raw_step_attempt_has_ended_tag, raw_team_run_is_terminal_tag, resolve_workspace_access,
+    shown_cents, step_attempt_has_ended, team_run_is_terminal, validate_command_prefix,
+    validate_secret_name, AgentAction, AgentKind, AuthDenyReason, PermissionMode, RunSpend,
+    SecretShape, StepAttemptState, TeamRunState, WorkspaceAccess, EXPECTED_ABI_VERSION,
 };
 
 fn rust_ref_dot_u32(a: &[u32], b: &[u32]) -> u64 {
@@ -20,6 +22,41 @@ fn rust_ref_dot_u32(a: &[u32], b: &[u32]) -> u64 {
 #[test]
 fn abi_version_matches() {
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+}
+
+#[test]
+fn lb105_secret_shapes_and_run_limits_abi_v3() {
+    assert_eq!(looks_like_secret(""), None);
+    assert_eq!(looks_like_secret("ordinary sentence"), None);
+    assert_eq!(
+        looks_like_secret("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0B\n"),
+        Some(SecretShape::PrivateKey)
+    );
+    assert_eq!(
+        looks_like_secret("postgres://app:h7Kq2mZp9@db.shop.internal:5432/main"),
+        Some(SecretShape::AddressPassword)
+    );
+    assert_eq!(
+        looks_like_secret("Card 4111 1111 1111 1111, 12/29"),
+        Some(SecretShape::CardNumber)
+    );
+    assert!(validate_secret_name("STRIPE_KEY"));
+    assert!(validate_secret_name("  A1  "));
+    assert!(!validate_secret_name("bad-name"));
+
+    assert_eq!(
+        permission_strictest(PermissionMode::Autonomous, PermissionMode::AcceptEdits),
+        PermissionMode::AcceptEdits
+    );
+    assert_eq!(
+        resolve_workspace_access(PermissionMode::Autonomous, false, true, true),
+        WorkspaceAccess::Limited { allow_edits: false }
+    );
+    assert!(allows_writing_commands(WorkspaceAccess::Full));
+    assert!(!allows_writing_commands(WorkspaceAccess::Edit));
+    assert!(allows_writing_commands(WorkspaceAccess::Limited {
+        allow_edits: false
+    }));
 }
 
 #[test]
@@ -173,7 +210,9 @@ fn s40_validate_command_prefix_unicode_and_fences() {
     assert!(validate_command_prefix("cargo test"));
     assert!(!validate_command_prefix(""));
     assert!(!validate_command_prefix("   \t  "));
-    assert!(!validate_command_prefix("git -c core.sshCommand=evil status"));
+    assert!(!validate_command_prefix(
+        "git -c core.sshCommand=evil status"
+    ));
     assert!(!validate_command_prefix("echo hi; rm -rf /"));
     assert!(!validate_command_prefix("echo hi\0bad"));
 
@@ -271,8 +310,12 @@ fn neon_dot_u32_simd_bit_exact_parity_and_perf() {
     // Apples-to-apples timing diagnostic (visible with --nocapture, guarded with black_box).
     let n = 1_000_000usize;
     let iters = 50u32;
-    let a: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(3) ^ 0x5a5a).collect();
-    let b: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(7) ^ 0xa5a5).collect();
+    let a: Vec<u32> = (0..n)
+        .map(|i| (i as u32).wrapping_mul(3) ^ 0x5a5a)
+        .collect();
+    let b: Vec<u32> = (0..n)
+        .map(|i| (i as u32).wrapping_mul(7) ^ 0xa5a5)
+        .collect();
     // Warm up both implementations so cache state is identical.
     assert_eq!(dot_u32_simd(&a, &b), rust_ref_dot_u32(&a, &b));
 
