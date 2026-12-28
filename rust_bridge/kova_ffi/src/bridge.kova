@@ -7,10 +7,11 @@
 
 import aq_core
 import civil_time
+import http_wire
 import json_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 6
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 7
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -1150,6 +1151,326 @@ export c fn aq_bridge_json_parse_hex4(raw: []u8, pos: usize) i32 {
         return -1
     }
     return json_guard::parse_hex4(raw, pos)
+}
+
+/// W-1 JS-safe base-10 integer check (`|v| <= 2^53 - 1`, rejects `"-0"`, `.`, `e`, `E`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_js_safe_integer(raw: []u8) bool {
+    return json_guard::is_js_safe_integer_bytes(raw)
+}
+
+/// Zero-allocation exact bound-port `Host` header check (`http_wire::is_allowed_host_for_port`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_http_is_allowed_host_for_port(host: []u8, bound_port: u16) bool {
+    return http_wire::is_allowed_host_for_port(host, bound_port)
+}
+
+/// Zero-allocation exact bound-port `Origin` header check (`http_wire::is_allowed_origin_for_port`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_http_is_allowed_origin_for_port(origin: []u8, bound_port: u16) bool {
+    return http_wire::is_allowed_origin_for_port(origin, bound_port)
+}
+
+/// Zero-allocation Host/Origin/CSRF middleware decision (`http_wire::check_engine_middleware`).
+/// Returns: `0=Allow`, `1=InvalidHost`, `2=ForbiddenOrigin`, `3=CrossSiteRejected`, `4=MissingCsrf`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_http_check_engine_middleware(
+    has_host: bool,
+    host: []u8,
+    bound_port: u16,
+    has_origin: bool,
+    origin: []u8,
+    is_mutating: bool,
+    is_post: bool,
+    path: []u8,
+    has_sec_fetch_site: bool,
+    sec_fetch_site: []u8,
+    has_xrw_aq: bool,
+    has_auth: bool,
+    has_engine_token: bool,
+) u8 {
+    let v: http_wire::MiddlewareVerdict = http_wire::check_engine_middleware(
+        has_host,
+        host,
+        bound_port,
+        has_origin,
+        origin,
+        is_mutating,
+        is_post,
+        path,
+        has_sec_fetch_site,
+        sec_fetch_site,
+        has_xrw_aq,
+        has_auth,
+        has_engine_token,
+    )
+    match v {
+        http_wire::MiddlewareVerdict.Allow => return 0
+        http_wire::MiddlewareVerdict.InvalidHost => return 1
+        http_wire::MiddlewareVerdict.ForbiddenOrigin => return 2
+        http_wire::MiddlewareVerdict.CrossSiteRejected => return 3
+        http_wire::MiddlewareVerdict.MissingCsrf => return 4
+    }
+}
+
+/// Finds the byte offset right after `\r\n\r\n` (`http_wire::find_http_head_end`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_pos.len() < 1 ==> !result
+export c fn aq_bridge_http_find_head_end(buf: []u8, out_pos: mut []usize) bool {
+    if out_pos.len() < 1 {
+        return false
+    }
+    let found: ?usize = http_wire::find_http_head_end(buf)
+    if found == null {
+        return false
+    }
+    out_pos[0] = found
+    return true
+}
+
+/// Classifies one stripped SSE wire line (`0=EmptyDispatch, 1=Comment, 2=Data, 3=Event, 4=Id, 5=Retry, 6=Unknown`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+export c fn aq_bridge_http_classify_sse_line(line: []u8) u8 {
+    match http_wire::classify_sse_line(line) {
+        http_wire::SseLineKind.EmptyDispatch => return 0
+        http_wire::SseLineKind.Comment => return 1
+        http_wire::SseLineKind.Data => return 2
+        http_wire::SseLineKind.Event => return 3
+        http_wire::SseLineKind.Id => return 4
+        http_wire::SseLineKind.Retry => return 5
+        http_wire::SseLineKind.Unknown => return 6
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 5 ==> result == null
+fn decode_setting_scope_kind(tag: u8) ?aq_core::SettingScopeKind {
+    match tag {
+        0 => return aq_core::SettingScopeKind.Global
+        1 => return aq_core::SettingScopeKind.Folder
+        2 => return aq_core::SettingScopeKind.Project
+        3 => return aq_core::SettingScopeKind.Agent
+        4 => return aq_core::SettingScopeKind.Role
+        5 => return aq_core::SettingScopeKind.Task
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 4 ==> result == null
+fn decode_changed_by_tag(tag: u8) ?aq_core::ChangedByTag {
+    match tag {
+        0 => return aq_core::ChangedByTag.OnlyPerson
+        1 => return aq_core::ChangedByTag.Card
+        2 => return aq_core::ChangedByTag.Tool
+        3 => return aq_core::ChangedByTag.Words
+        4 => return aq_core::ChangedByTag.WordsToHoldBack
+        _ => return null
+    }
+}
+
+/// S-32..S-36 `Hold::at(kind, level)` authorization matrix.
+/// Returns: `0=NoneRoleOrTask`, `1=NoneOnlyAssistantOrCoord`, `2=NoneNotOwn`, `3=Leads`, `4=LedByIt`, `255=Invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (kind_tag > 3 || scope_tag > 5) ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_setting_hold_at(kind_tag: u8, scope_tag: u8) u8 {
+    let kind: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    let scope: ?aq_core::SettingScopeKind = decode_setting_scope_kind(scope_tag)
+    if kind == null || scope == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match aq_core::HoldDecision.hold_at(kind, scope) {
+        aq_core::HoldDecision.NoneRoleOrTask => return 0
+        aq_core::HoldDecision.NoneOnlyAssistantOrCoord => return 1
+        aq_core::HoldDecision.NoneNotOwn => return 2
+        aq_core::HoldDecision.Leads => return 3
+        aq_core::HoldDecision.LedByIt => return 4
+    }
+}
+
+/// S-34..S-35 `refuse_setting` verdict (`0=Allow, 1=NoHold, 2=OnlyPerson, 3=ToolOnly, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures changed_by_tag > 4 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_refuse_setting_verdict(hold_is_none: bool, changed_by_tag: u8) u8 {
+    let cb: ?aq_core::ChangedByTag = decode_changed_by_tag(changed_by_tag)
+    if cb == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match aq_core::refuse_setting_verdict(hold_is_none, cb) {
+        aq_core::SettingRefusal.Allow => return 0
+        aq_core::SettingRefusal.NoHold => return 1
+        aq_core::SettingRefusal.OnlyPerson => return 2
+        aq_core::SettingRefusal.ToolOnly => return 3
+    }
+}
+
+/// S-36..S-39 `needs_a_card` decision (`0=false, 1=true, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures changed_by_tag > 4 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_needs_a_card_decision(
+    changed_by_tag: u8,
+    hold_is_led_by_it: bool,
+    steers: bool,
+    brake_loosened: bool,
+) u8 {
+    let cb: ?aq_core::ChangedByTag = decode_changed_by_tag(changed_by_tag)
+    if cb == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    if cb.needs_a_card_decision(hold_is_led_by_it, steers, brake_loosened) {
+        return 1
+    }
+    return 0
+}
+
+/// EP-1 `epics::terms::at_once` clamped into `1..=5`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= 5
+export c fn aq_bridge_epic_at_once(has_wish: bool, wish: u32) u32 {
+    return aq_core::epic_at_once(has_wish, wish)
+}
+
+/// EP-15 `epics::terms::check_start` (`0=Ok, 1=MustBeFuture, 2=TooFarAhead`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_epic_check_start(starts_at_ms: u64, now_ms: u64) u8 {
+    match aq_core::epic_check_start(starts_at_ms, now_ms) {
+        aq_core::EpicStartCheck.Ok => return 0
+        aq_core::EpicStartCheck.MustBeFuture => return 1
+        aq_core::EpicStartCheck.TooFarAhead => return 2
+    }
+}
+
+/// `session_choice::specified` ASCII predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_specified_ascii(raw: []u8) bool {
+    return aq_core::is_specified_ascii(raw)
+}
+
+/// `session_choice::validate_reasoning_effort` ASCII classifier (`0=None, 1..=9=effort, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 9 || result == 255
+export c fn aq_bridge_validate_reasoning_effort_ascii(raw: []u8) u8 {
+    return aq_core::validate_reasoning_effort_ascii(raw)
+}
+
+/// `session_choice::validate_model_choice` ASCII check.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_validate_model_choice_ascii(
+    has_provider: bool,
+    provider: []u8,
+    has_model: bool,
+    model: []u8,
+) bool {
+    return aq_core::validate_model_choice_ascii(has_provider, provider, has_model, model)
+}
+
+/// US-33 `telemetry::activity::clip_turn`. Writes `[start_ms, end_ms]` into `out_pair[0..2]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_pair.len() < 2 ==> !result
+export c fn aq_bridge_clip_turn_bounds(
+    start_ms: u64,
+    has_end: bool,
+    end_ms: u64,
+    from_ms: u64,
+    to_ms: u64,
+    out_pair: mut []u64,
+) bool {
+    if out_pair.len() < 2 {
+        return false
+    }
+    let clipped: ?aq_core::ClippedTurn = aq_core::clip_turn_bounds(
+        start_ms,
+        has_end,
+        end_ms,
+        from_ms,
+        to_ms,
+    )
+    if clipped == null {
+        return false
+    }
+    out_pair[0] = clipped.start_ms
+    out_pair[1] = clipped.end_ms
+    return true
+}
+
+/// US-33 `DayActivity::add` update on `in_out_state[0..4] = [agent_work_ms, busy_ms, first_start_ms, last_end_ms]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures in_out_state.len() < 4 ==> !result
+export c fn aq_bridge_day_activity_add(
+    in_out_state: mut []u64,
+    has_first_start: bool,
+    start_ms: u64,
+    end_ms: u64,
+) bool {
+    if in_out_state.len() < 4 {
+        return false
+    }
+    let cur = aq_core::DayActivityState{
+        agent_work_ms: in_out_state[0],
+        busy_ms: in_out_state[1],
+        has_first_start: has_first_start,
+        first_start_ms: in_out_state[2],
+        last_end_ms: in_out_state[3],
+    }
+    let next: aq_core::DayActivityState = cur.add_turn(start_ms, end_ms)
+    in_out_state[0] = next.agent_work_ms
+    in_out_state[1] = next.busy_ms
+    in_out_state[2] = next.first_start_ms
+    in_out_state[3] = next.last_end_ms
+    return true
+}
+
+/// US-33 `DayActivity::idle_until`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= until_ms
+export c fn aq_bridge_day_activity_idle_until(
+    has_first_start: bool,
+    first_start_ms: u64,
+    busy_ms: u64,
+    until_ms: u64,
+) u64 {
+    return aq_core::day_activity_idle_until(has_first_start, first_start_ms, busy_ms, until_ms)
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

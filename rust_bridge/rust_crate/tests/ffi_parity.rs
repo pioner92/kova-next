@@ -700,3 +700,144 @@ fn neon_dot_u32_simd_bit_exact_parity_and_perf() {
         dt_cmd.as_secs_f64() * 1e9 / f64::from(calls),
     );
 }
+
+#[test]
+fn http_wire_and_batch5_abi_v7() {
+    use aq_kova_bridge::*;
+    // 1. http_wire bound-port host/origin + full engine middleware decision + framing/SSE
+    assert!(http_is_allowed_host_for_port(" 127.0.0.1:43120 ", 43120));
+    assert!(http_is_allowed_host_for_port("localhost:43120", 43120));
+    assert!(http_is_allowed_host_for_port("127.0.0.1", 80));
+    assert!(!http_is_allowed_host_for_port("127.0.0.1", 43120));
+    assert!(!http_is_allowed_host_for_port("evil.com", 43120));
+    assert!(http_is_allowed_origin_for_port(
+        "http://localhost:43120",
+        43120
+    ));
+    assert!(!http_is_allowed_origin_for_port(
+        "https://localhost:43120",
+        43120
+    ));
+
+    let base = EngineMiddlewareRequest {
+        host: Some("127.0.0.1:43120"),
+        bound_port: 43120,
+        origin: None,
+        is_mutating: true,
+        is_post: true,
+        path: "/v1/projects",
+        sec_fetch_site: None,
+        has_xrw_aq: false,
+        has_auth: false,
+        has_engine_token: false,
+    };
+    assert_eq!(
+        http_check_engine_middleware(EngineMiddlewareRequest { host: None, ..base }),
+        MiddlewareVerdict::InvalidHost
+    );
+    assert_eq!(
+        http_check_engine_middleware(EngineMiddlewareRequest {
+            origin: Some("https://evil.example"),
+            ..base
+        }),
+        MiddlewareVerdict::ForbiddenOrigin
+    );
+    assert_eq!(
+        http_check_engine_middleware(EngineMiddlewareRequest {
+            origin: Some("null"),
+            path: "/v1/auth/exchange",
+            sec_fetch_site: Some("Cross-Site"),
+            ..base
+        }),
+        MiddlewareVerdict::Allow
+    );
+    assert_eq!(
+        http_check_engine_middleware(EngineMiddlewareRequest {
+            sec_fetch_site: Some("cross-site"),
+            has_xrw_aq: true,
+            ..base
+        }),
+        MiddlewareVerdict::CrossSiteRejected
+    );
+    assert_eq!(
+        http_check_engine_middleware(base),
+        MiddlewareVerdict::MissingCsrf
+    );
+    assert_eq!(
+        http_check_engine_middleware(EngineMiddlewareRequest {
+            path: "/mcp/control",
+            ..base
+        }),
+        MiddlewareVerdict::Allow
+    );
+    assert_eq!(
+        http_find_head_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody"),
+        Some(27)
+    );
+    assert_eq!(http_classify_sse_line(b"data: 1"), SseLineKind::Data);
+    assert_eq!(http_classify_sse_line(b": ping"), SseLineKind::Comment);
+
+    // 2. Batch Kova-5: JS safe int, setting_rights, epic_terms, session_choice, day_activity
+    assert!(is_js_safe_integer("9007199254740991"));
+    assert!(is_js_safe_integer("-9007199254740991"));
+    assert!(!is_js_safe_integer("9007199254740992"));
+    assert!(!is_js_safe_integer("-0"));
+    assert!(!is_js_safe_integer("1.5"));
+
+    assert_eq!(
+        setting_hold_at(AgentKind::PersonalAssistant, SettingScopeKind::Global),
+        HoldDecision::LedByIt
+    );
+    assert_eq!(
+        setting_hold_at(AgentKind::Worker, SettingScopeKind::Agent),
+        HoldDecision::NoneOnlyAssistantOrCoord
+    );
+    assert_eq!(
+        refuse_setting_verdict(false, ChangedByTag::OnlyPerson),
+        SettingRefusal::OnlyPerson
+    );
+    assert!(needs_a_card_decision(
+        ChangedByTag::Words,
+        true,
+        true,
+        false
+    ));
+    assert!(!needs_a_card_decision(
+        ChangedByTag::Words,
+        true,
+        false,
+        false
+    ));
+
+    assert_eq!(epic_at_once(None), 2);
+    assert_eq!(epic_at_once(Some(0)), 1);
+    assert_eq!(epic_at_once(Some(99)), 5);
+    assert_eq!(epic_check_start(100, 100), EpicStartCheck::MustBeFuture);
+    assert_eq!(epic_check_start(200, 100), EpicStartCheck::Ok);
+
+    assert!(!is_specified_ascii(" auto "));
+    assert!(is_specified_ascii("claude"));
+    assert_eq!(
+        validate_reasoning_effort_ascii(" DEFAULT "),
+        ReasoningEffortVerdict::NotSpecified
+    );
+    assert_eq!(
+        validate_reasoning_effort_ascii("XHigh"),
+        ReasoningEffortVerdict::Valid("xhigh")
+    );
+    assert_eq!(
+        validate_reasoning_effort_ascii("turbo"),
+        ReasoningEffortVerdict::Invalid
+    );
+    assert!(!validate_model_choice_ascii(None, Some("opus")));
+    assert!(validate_model_choice_ascii(Some("claude"), Some("opus")));
+
+    assert_eq!(clip_turn_bounds(100, Some(500), 200, 400), Some((200, 400)));
+    let mut st = DayActivityState::default();
+    st = day_activity_add(st, 100, 300);
+    st = day_activity_add(st, 200, 400);
+    st = day_activity_add(st, 500, 600);
+    assert_eq!(st.agent_work_ms, 500);
+    assert_eq!(st.busy_ms, 400);
+    assert_eq!(day_activity_idle_until(st, st.last_end_ms), 100);
+}

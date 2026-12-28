@@ -1,134 +1,41 @@
-//! Pure, Z3-verifiable HTTP/1.1 loopback security and framing rules.
+//! HTTP/1.1 loopback security re-exports delegating to the verified `libs/http_wire` package.
 
-pub const MAX_HTTP_BODY_BYTES: u64 = 65536
-pub const MAX_HTTP_HEAD_BYTES: usize = 16384
+import http_wire
 
-//@ no_alloc
-//@ no_panic
-//@ effects pure
-//@ ensures result <==> (b >= 48 && b <= 57)
-fn is_ascii_digit(b: u8) bool {
-    return b >= 48 && b <= 57
-}
+pub const MAX_HTTP_BODY_BYTES: u64 = http_wire::MAX_HTTP_BODY_BYTES
+pub const MAX_HTTP_HEAD_BYTES: usize = http_wire::MAX_HTTP_HEAD_BYTES
 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures colon_idx == host.len() ==> result
-//@ ensures colon_idx > host.len() ==> !result
-//@ ensures (colon_idx < host.len() && host[colon_idx] != 58) ==> !result
-//@ ensures (colon_idx < host.len() && colon_idx + 1 == host.len()) ==> !result
-//@ ensures (colon_idx + 6 < host.len()) ==> !result
-//@ ensures (result && colon_idx < host.len()) ==> (forall j in (colon_idx + 1)..<host.len(): host[j] >= 48 && host[j] <= 57)
-fn is_valid_port_suffix(host: []u8, colon_idx: usize) bool {
-    let n: usize = host.len()
-    if colon_idx == n {
-        return true
-    }
-    if colon_idx > n || host[colon_idx] != 58 {
-        return false
-    }
-    let start: usize = colon_idx + 1
-    if start >= n || n - start > 5 {
-        return false
-    }
-    var i: usize = start
-    var port_val: u32 = 0
-    //@ invariant start <= i && i <= n
-    //@ invariant port_val <= 65535
-    //@ invariant forall j in start..<i: host[j] >= 48 && host[j] <= 57
-    //@ decreases n - i
-    for i < n {
-        let b: u8 = host[i]
-        if !is_ascii_digit(b) {
-            return false
-        }
-        let next_val: u32 = port_val * 10 + u32(b - 48)
-        if next_val > 65535 {
-            return false
-        }
-        port_val = next_val
-        i += 1
-    }
-    return port_val >= 1 && port_val <= 65535
-}
-
-//@ no_alloc
-//@ no_panic
-//@ effects pure
-//@ ensures result <==> (b == lo || b == hi)
-fn eq_ci(b: u8, lo: u8, hi: u8) bool {
-    return b == lo || b == hi
-}
-
-/// Allows only `127.0.0.1`, `localhost`, or `[::1]` (optionally with `:<port>` in `1..=65535`).
-//@ no_alloc
-//@ no_panic
-//@ effects pure
-//@ ensures host.len() < 5 ==> !result
-//@ ensures host.len() > 15 ==> !result
-//@ ensures result ==> (host[0] == 49 || host[0] == 108 || host[0] == 76 || host[0] == 91)
 pub fn is_loopback_host(host: []u8) bool {
-    let n: usize = host.len()
-    if n < 5 || n > 15 {
-        return false
-    }
-    if host[0] == 91 && host[1] == 58 && host[2] == 58 && host[3] == 49 && host[4] == 93 {
-        return is_valid_port_suffix(host, 5)
-    }
-    if n < 9 {
-        return false
-    }
-    if host[0] == 49 && host[1] == 50 && host[2] == 55 && host[3] == 46 {
-        if host[4] == 48 && host[5] == 46 && host[6] == 48 && host[7] == 46 && host[8] == 49 {
-            return is_valid_port_suffix(host, 9)
-        }
-    }
-    if eq_ci(host[0], 108, 76) && eq_ci(host[1], 111, 79) && eq_ci(host[2], 99, 67) {
-        if eq_ci(host[3], 97, 65) && eq_ci(host[4], 108, 76) && eq_ci(host[5], 104, 72) {
-            if eq_ci(host[6], 111, 79) && eq_ci(host[7], 115, 83) && eq_ci(host[8], 116, 84) {
-                return is_valid_port_suffix(host, 9)
-            }
-        }
-    }
-    return false
+    return http_wire::is_loopback_host(host)
 }
 
-/// Rejects any browser `Origin` header on mutating routes (`POST`, `PUT`, `PATCH`, `DELETE`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (is_mutating && has_origin) ==> !result
-//@ ensures !has_origin ==> result
-//@ ensures result <==> !(is_mutating && has_origin)
 pub fn is_allowed_origin(has_origin: bool, is_mutating: bool) bool {
-    return !(is_mutating && has_origin)
+    return http_wire::is_allowed_origin(has_origin, is_mutating)
 }
 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> content_len <= max_bytes
 pub fn check_body_size(content_len: u64, max_bytes: u64) bool {
-    return content_len <= max_bytes
+    return http_wire::check_body_size(content_len, max_bytes)
 }
 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") ==> result
-//@ ensures (method == "GET" || method == "HEAD" || method == "OPTIONS") ==> !result
 pub fn is_mutating_method(method: String) bool {
-    return method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+    return http_wire::is_mutating_method(method)
 }
 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures !host_ok ==> result == 403
-//@ ensures (host_ok && is_mutating && has_origin) ==> result == 403
-//@ ensures (host_ok && !(is_mutating && has_origin) && content_len > max_bytes) ==> result == 413
-//@ ensures (result == 200) <==> (host_ok && !(is_mutating && has_origin) && content_len <= max_bytes)
 pub fn check_request_security(
     host_ok: bool,
     has_origin: bool,
@@ -136,64 +43,25 @@ pub fn check_request_security(
     content_len: u64,
     max_bytes: u64,
 ) u16 {
-    if !host_ok || !is_allowed_origin(has_origin, is_mutating) {
-        return 403
-    }
-    if !check_body_size(content_len, max_bytes) {
-        return 413
-    }
-    return 200
+    return http_wire::check_request_security(
+        host_ok,
+        has_origin,
+        is_mutating,
+        content_len,
+        max_bytes,
+    )
 }
 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures raw.len() == 0 ==> result == null
-//@ ensures raw.len() > 18 ==> result == null
 pub fn parse_content_length(raw: []u8) ?u64 {
-    let n: usize = raw.len()
-    if n == 0 || n > 18 {
-        return null
-    }
-    var i: usize = 0
-    var acc: u64 = 0
-    //@ invariant i <= n
-    //@ invariant acc <= 1000000000000000000
-    //@ decreases n - i
-    for i < n {
-        let b: u8 = raw[i]
-        if !is_ascii_digit(b) || acc > 99999999999999999 {
-            return null
-        }
-        acc = acc * 10 + u64(b - 48)
-        i += 1
-    }
-    return acc
+    return http_wire::parse_content_length(raw)
 }
 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures code == 200 ==> result == "OK"
-//@ ensures code == 400 ==> result == "Bad Request"
-//@ ensures code == 403 ==> result == "Forbidden"
-//@ ensures code == 404 ==> result == "Not Found"
-//@ ensures code == 405 ==> result == "Method Not Allowed"
-//@ ensures code == 409 ==> result == "Conflict"
-//@ ensures code == 413 ==> result == "Payload Too Large"
-//@ ensures code == 429 ==> result == "Too Many Requests"
-//@ ensures code == 500 ==> result == "Internal Server Error"
 pub fn http_status_text(code: u16) String {
-    match code {
-        200 => return "OK"
-        400 => return "Bad Request"
-        403 => return "Forbidden"
-        404 => return "Not Found"
-        405 => return "Method Not Allowed"
-        409 => return "Conflict"
-        413 => return "Payload Too Large"
-        429 => return "Too Many Requests"
-        500 => return "Internal Server Error"
-        _ => return "Error"
-    }
+    return http_wire::http_status_text(code)
 }

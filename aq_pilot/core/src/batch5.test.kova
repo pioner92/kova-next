@@ -1,0 +1,115 @@
+import std::testing
+
+test "setting_rights hold_at, refuse_setting_verdict, and needs_a_card_decision" {
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.PersonalAssistant, SettingScopeKind.Global)
+        == HoldDecision.LedByIt,
+    )
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.PersonalAssistant, SettingScopeKind.Project)
+        == HoldDecision.Leads,
+    )
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.ProjectOrchestrator, SettingScopeKind.Project)
+        == HoldDecision.LedByIt,
+    )
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.ProjectOrchestrator, SettingScopeKind.Agent)
+        == HoldDecision.Leads,
+    )
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.ProjectOrchestrator, SettingScopeKind.Global)
+        == HoldDecision.NoneNotOwn,
+    )
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.Worker, SettingScopeKind.Agent)
+        == HoldDecision.NoneOnlyAssistantOrCoord,
+    )
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.PersonalAssistant, SettingScopeKind.Role)
+        == HoldDecision.NoneRoleOrTask,
+    )
+    testing::expect(
+        HoldDecision.hold_at(AgentKind.PersonalAssistant, SettingScopeKind.Task)
+        == HoldDecision.NoneRoleOrTask,
+    )
+
+    testing::expect(refuse_setting_verdict(true, ChangedByTag.Words) == SettingRefusal.NoHold)
+    testing::expect(
+        refuse_setting_verdict(false, ChangedByTag.OnlyPerson) == SettingRefusal.OnlyPerson,
+    )
+    testing::expect(refuse_setting_verdict(false, ChangedByTag.Tool) == SettingRefusal.ToolOnly)
+    testing::expect(refuse_setting_verdict(false, ChangedByTag.Card) == SettingRefusal.Allow)
+
+    testing::expect(ChangedByTag.Card.needs_a_card_decision(false, false, false))
+    testing::expect(ChangedByTag.Words.needs_a_card_decision(true, true, false))
+    testing::expect(!ChangedByTag.Words.needs_a_card_decision(true, false, false))
+    testing::expect(ChangedByTag.WordsToHoldBack.needs_a_card_decision(false, false, true))
+    testing::expect(!ChangedByTag.WordsToHoldBack.needs_a_card_decision(false, false, false))
+}
+
+test "epic_terms at_once clamp and check_start horizon" {
+    testing::expect(epic_at_once(false, 0) == 2)
+    testing::expect(epic_at_once(true, 0) == 1)
+    testing::expect(epic_at_once(true, 3) == 3)
+    testing::expect(epic_at_once(true, 99) == 5)
+    testing::expect(epic_check_start(1000, 1000) == EpicStartCheck.MustBeFuture)
+    testing::expect(epic_check_start(999, 1000) == EpicStartCheck.MustBeFuture)
+    testing::expect(epic_check_start(1000 + MAX_EPIC_START_HORIZON_MS, 1000) == EpicStartCheck.Ok)
+    testing::expect(
+        epic_check_start(1000 + MAX_EPIC_START_HORIZON_MS + 1, 1000) == EpicStartCheck.TooFarAhead,
+    )
+}
+
+test "session_choice specified, reasoning effort, and model choice" {
+    testing::expect(!is_specified_ascii("".bytes()))
+    testing::expect(!is_specified_ascii("   ".bytes()))
+    testing::expect(!is_specified_ascii(" auto ".bytes()))
+    testing::expect(!is_specified_ascii("default".bytes()))
+    testing::expect(is_specified_ascii("claude".bytes()))
+
+    testing::expect(validate_reasoning_effort_ascii("".bytes()) == 0)
+    testing::expect(validate_reasoning_effort_ascii(" DEFAULT ".bytes()) == 0)
+    testing::expect(validate_reasoning_effort_ascii("none".bytes()) == 1)
+    testing::expect(validate_reasoning_effort_ascii("Minimal".bytes()) == 2)
+    testing::expect(validate_reasoning_effort_ascii("LOW".bytes()) == 3)
+    testing::expect(validate_reasoning_effort_ascii("medium".bytes()) == 4)
+    testing::expect(validate_reasoning_effort_ascii("high".bytes()) == 5)
+    testing::expect(validate_reasoning_effort_ascii("XHIGH".bytes()) == 6)
+    testing::expect(validate_reasoning_effort_ascii("max".bytes()) == 7)
+    testing::expect(validate_reasoning_effort_ascii("ultra".bytes()) == 8)
+    testing::expect(validate_reasoning_effort_ascii("Persistent".bytes()) == 9)
+    testing::expect(validate_reasoning_effort_ascii("turbo".bytes()) == 255)
+
+    testing::expect(validate_model_choice_ascii(false, "".bytes(), false, "".bytes()))
+    testing::expect(validate_model_choice_ascii(false, "auto".bytes(), true, "default".bytes()))
+    testing::expect(!validate_model_choice_ascii(false, "".bytes(), true, "opus".bytes()))
+    testing::expect(!validate_model_choice_ascii(true, "auto".bytes(), true, "opus".bytes()))
+    testing::expect(validate_model_choice_ascii(true, "claude".bytes(), true, "opus".bytes()))
+}
+
+test "day_activity clip_turn_bounds, add, and idle_until" {
+    let c1: ?ClippedTurn = clip_turn_bounds(100, true, 500, 200, 400)
+    testing::expect(c1 != null && c1.start_ms == 200 && c1.end_ms == 400)
+    let c2: ?ClippedTurn = clip_turn_bounds(100, false, 0, 200, 400)
+    testing::expect(c2 != null && c2.start_ms == 200 && c2.end_ms == 400)
+    testing::expect(clip_turn_bounds(400, true, 500, 200, 400) == null)
+
+    var st = DayActivityState{
+        agent_work_ms: 0,
+        busy_ms: 0,
+        has_first_start: false,
+        first_start_ms: 0,
+        last_end_ms: 0,
+    }
+    st = st.add_turn(100, 300)
+    st = st.add_turn(200, 400)
+    st = st.add_turn(500, 600)
+    testing::expect(st.agent_work_ms == 500)
+    testing::expect(st.busy_ms == 400)
+    testing::expect(
+        day_activity_idle_until(st.has_first_start, st.first_start_ms, st.busy_ms, st.last_end_ms)
+        == 100,
+    )
+    testing::expect(day_activity_idle_until(false, 0, 0, 1000) == 0)
+}

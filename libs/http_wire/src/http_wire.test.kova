@@ -1,0 +1,218 @@
+import std::testing
+
+test "http_wire loopback host, bound-port host/origin, CSRF middleware, framing, and SSE" {
+    // 1. General loopback Host checks
+    testing::expect(is_loopback_host("127.0.0.1".bytes()))
+    testing::expect(is_loopback_host("127.0.0.1:43120".bytes()))
+    testing::expect(is_loopback_host("LOCALHOST:80".bytes()))
+    testing::expect(is_loopback_host("[::1]:65535".bytes()))
+    testing::expect(!is_loopback_host("127.0.0.1:0".bytes()))
+    testing::expect(!is_loopback_host("127.0.0.1:65536".bytes()))
+    testing::expect(!is_loopback_host("evil.com".bytes()))
+    testing::expect(!is_loopback_host("127.0.0.1.evil".bytes()))
+
+    // 2. Exact bound-port Host & Origin checks (DNS rebinding & cross-port protection)
+    testing::expect(is_allowed_host_for_port(" 127.0.0.1:43120 ".bytes(), 43120))
+    testing::expect(is_allowed_host_for_port("localhost:43120".bytes(), 43120))
+    testing::expect(!is_allowed_host_for_port("127.0.0.1:43121".bytes(), 43120))
+    testing::expect(!is_allowed_host_for_port("127.0.0.1:043120".bytes(), 43120))
+    testing::expect(!is_allowed_host_for_port("127.0.0.1".bytes(), 43120))
+    testing::expect(is_allowed_host_for_port("127.0.0.1".bytes(), 80))
+    testing::expect(is_allowed_host_for_port("localhost".bytes(), 80))
+    testing::expect(is_allowed_host_for_port("localhost:80".bytes(), 80))
+    testing::expect(!is_allowed_host_for_port("127.0.0.1:8080".bytes(), 80))
+
+    testing::expect(is_allowed_origin_for_port(" http://127.0.0.1:43120 ".bytes(), 43120))
+    testing::expect(is_allowed_origin_for_port("http://localhost:43120".bytes(), 43120))
+    testing::expect(!is_allowed_origin_for_port("https://127.0.0.1:43120".bytes(), 43120))
+    testing::expect(!is_allowed_origin_for_port("http://127.0.0.1:43120/".bytes(), 43120))
+    testing::expect(!is_allowed_origin_for_port("http://evil.example".bytes(), 43120))
+    testing::expect(!is_allowed_origin_for_port("null".bytes(), 43120))
+
+    // 3. Full engine middleware security matrix
+    let h_ok: []u8 = "127.0.0.1:43120".bytes()
+    let empty: []u8 = "".bytes()
+    // Missing host -> InvalidHost
+    testing::expect(
+        check_engine_middleware(
+            false,
+            empty,
+            43120,
+            false,
+            empty,
+            false,
+            false,
+            "/v1/status".bytes(),
+            false,
+            empty,
+            false,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.InvalidHost,
+    )
+    // Foreign Origin rejected even on GET
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            true,
+            "https://evil.example".bytes(),
+            false,
+            false,
+            "/v1/status".bytes(),
+            false,
+            empty,
+            false,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.ForbiddenOrigin,
+    )
+    // Origin: null allowed ONLY on POST /v1/auth/exchange
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            true,
+            " null ".bytes(),
+            true,
+            true,
+            "/v1/auth/exchange".bytes(),
+            true,
+            "Cross-Site".bytes(),
+            false,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.Allow,
+    )
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            true,
+            "null".bytes(),
+            true,
+            true,
+            "/v1/projects".bytes(),
+            false,
+            empty,
+            true,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.ForbiddenOrigin,
+    )
+    // Sec-Fetch-Site: cross-site rejected on non-exchange mutating routes
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            false,
+            empty,
+            true,
+            true,
+            "/v1/projects".bytes(),
+            true,
+            "Cross-Site".bytes(),
+            true,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.CrossSiteRejected,
+    )
+    // Mutating route without CSRF proof -> MissingCsrf
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            false,
+            empty,
+            true,
+            true,
+            "/v1/projects".bytes(),
+            false,
+            empty,
+            false,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.MissingCsrf,
+    )
+    // Mutating route with same-origin OR /mcp/control OR /hooks/* -> Allow
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            true,
+            "http://localhost:43120".bytes(),
+            true,
+            true,
+            "/v1/projects".bytes(),
+            false,
+            empty,
+            false,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.Allow,
+    )
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            false,
+            empty,
+            true,
+            true,
+            "/mcp/control".bytes(),
+            false,
+            empty,
+            false,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.Allow,
+    )
+    testing::expect(
+        check_engine_middleware(
+            true,
+            h_ok,
+            43120,
+            false,
+            empty,
+            true,
+            true,
+            "/hooks/gh".bytes(),
+            false,
+            empty,
+            false,
+            false,
+            false,
+        )
+        == MiddlewareVerdict.Allow,
+    )
+
+    // 4. Framing & SSE wire classification
+    testing::expect(parse_content_length("65536".bytes()) == 65536)
+    testing::expect(parse_content_length("".bytes()) == null)
+    testing::expect(is_mutating_method_bytes("POST".bytes()))
+    testing::expect(!is_mutating_method_bytes("GET".bytes()))
+    testing::expect(find_http_head_end("GET / HTTP/1.1\r\nHost: x\r\n\r\nbody".bytes()) == 27)
+    testing::expect(find_http_head_end("GET / HTTP/1.1\r\n".bytes()) == null)
+    testing::expect(classify_sse_line("".bytes()) == SseLineKind.EmptyDispatch)
+    testing::expect(classify_sse_line(": keepalive".bytes()) == SseLineKind.Comment)
+    testing::expect(classify_sse_line("data: {}".bytes()) == SseLineKind.Data)
+    testing::expect(classify_sse_line("event: ping".bytes()) == SseLineKind.Event)
+    testing::expect(classify_sse_line("id: 42".bytes()) == SseLineKind.Id)
+    testing::expect(classify_sse_line("retry: 1000".bytes()) == SseLineKind.Retry)
+    testing::expect(classify_sse_line("foo: bar".bytes()) == SseLineKind.Unknown)
+}

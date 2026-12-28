@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 6;
+pub const EXPECTED_ABI_VERSION: u32 = 7;
 
 mod ffi {
     use std::ffi::c_char;
@@ -262,6 +262,87 @@ mod ffi {
             out_next_len: usize,
         ) -> bool;
         pub fn aq_bridge_json_parse_hex4(raw: *const u8, raw_len: usize, pos: usize) -> i32;
+        pub fn aq_bridge_is_js_safe_integer(raw: *const u8, raw_len: usize) -> bool;
+
+        pub fn aq_bridge_http_is_allowed_host_for_port(
+            host: *const u8,
+            host_len: usize,
+            bound_port: u16,
+        ) -> bool;
+        pub fn aq_bridge_http_is_allowed_origin_for_port(
+            origin: *const u8,
+            origin_len: usize,
+            bound_port: u16,
+        ) -> bool;
+        pub fn aq_bridge_http_check_engine_middleware(
+            has_host: bool,
+            host: *const u8,
+            host_len: usize,
+            bound_port: u16,
+            has_origin: bool,
+            origin: *const u8,
+            origin_len: usize,
+            is_mutating: bool,
+            is_post: bool,
+            path: *const u8,
+            path_len: usize,
+            has_sec_fetch_site: bool,
+            sec_fetch_site: *const u8,
+            sec_fetch_site_len: usize,
+            has_xrw_aq: bool,
+            has_auth: bool,
+            has_engine_token: bool,
+        ) -> u8;
+        pub fn aq_bridge_http_find_head_end(
+            buf: *const u8,
+            buf_len: usize,
+            out_pos: *mut usize,
+            out_pos_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_http_classify_sse_line(line: *const u8, line_len: usize) -> u8;
+
+        pub fn aq_bridge_setting_hold_at(kind_tag: u8, scope_tag: u8) -> u8;
+        pub fn aq_bridge_refuse_setting_verdict(hold_is_none: bool, changed_by_tag: u8) -> u8;
+        pub fn aq_bridge_needs_a_card_decision(
+            changed_by_tag: u8,
+            hold_is_led_by_it: bool,
+            steers: bool,
+            brake_loosened: bool,
+        ) -> u8;
+        pub fn aq_bridge_epic_at_once(has_wish: bool, wish: u32) -> u32;
+        pub fn aq_bridge_epic_check_start(starts_at_ms: u64, now_ms: u64) -> u8;
+        pub fn aq_bridge_is_specified_ascii(raw: *const u8, raw_len: usize) -> bool;
+        pub fn aq_bridge_validate_reasoning_effort_ascii(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_validate_model_choice_ascii(
+            has_provider: bool,
+            provider: *const u8,
+            provider_len: usize,
+            has_model: bool,
+            model: *const u8,
+            model_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_clip_turn_bounds(
+            start_ms: u64,
+            has_end: bool,
+            end_ms: u64,
+            from_ms: u64,
+            to_ms: u64,
+            out_pair: *mut u64,
+            out_pair_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_day_activity_add(
+            in_out_state: *mut u64,
+            in_out_state_len: usize,
+            has_first_start: bool,
+            start_ms: u64,
+            end_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_day_activity_idle_until(
+            has_first_start: bool,
+            first_start_ms: u64,
+            busy_ms: u64,
+            until_ms: u64,
+        ) -> u64;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -1493,6 +1574,352 @@ pub fn reject_duplicate_json_keys(raw: &str) -> Result<(), String> {
                 }
             }
         }
+    }
+}
+
+/// Outcome of `http_wire::check_engine_middleware`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiddlewareVerdict {
+    Allow = 0,
+    InvalidHost = 1,
+    ForbiddenOrigin = 2,
+    CrossSiteRejected = 3,
+    MissingCsrf = 4,
+}
+
+/// Classification of one stripped SSE wire line (`http_wire::classify_sse_line`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseLineKind {
+    EmptyDispatch = 0,
+    Comment = 1,
+    Data = 2,
+    Event = 3,
+    Id = 4,
+    Retry = 5,
+    Unknown = 6,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingScopeKind {
+    Global = 0,
+    Folder = 1,
+    Project = 2,
+    Agent = 3,
+    Role = 4,
+    Task = 5,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldDecision {
+    NoneRoleOrTask = 0,
+    NoneOnlyAssistantOrCoord = 1,
+    NoneNotOwn = 2,
+    Leads = 3,
+    LedByIt = 4,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangedByTag {
+    OnlyPerson = 0,
+    Card = 1,
+    Tool = 2,
+    Words = 3,
+    WordsToHoldBack = 4,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingRefusal {
+    Allow = 0,
+    NoHold = 1,
+    OnlyPerson = 2,
+    ToolOnly = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpicStartCheck {
+    Ok = 0,
+    MustBeFuture = 1,
+    TooFarAhead = 2,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DayActivityState {
+    pub agent_work_ms: u64,
+    pub busy_ms: u64,
+    pub first_start_ms: Option<u64>,
+    pub last_end_ms: u64,
+}
+
+/// W-1 JS-safe base-10 integer check (`|v| <= 2^53 - 1`, rejects `"-0"`, `.`, `e`, `E`).
+pub fn is_js_safe_integer(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    unsafe { ffi::aq_bridge_is_js_safe_integer(b.as_ptr(), b.len()) }
+}
+
+/// Zero-allocation exact bound-port `Host` check (`http_wire::is_allowed_host_for_port`).
+pub fn http_is_allowed_host_for_port(host: &str, bound_port: u16) -> bool {
+    let b = host.as_bytes();
+    unsafe { ffi::aq_bridge_http_is_allowed_host_for_port(b.as_ptr(), b.len(), bound_port) }
+}
+
+/// Zero-allocation exact bound-port `Origin` check (`http_wire::is_allowed_origin_for_port`).
+pub fn http_is_allowed_origin_for_port(origin: &str, bound_port: u16) -> bool {
+    let b = origin.as_bytes();
+    unsafe { ffi::aq_bridge_http_is_allowed_origin_for_port(b.as_ptr(), b.len(), bound_port) }
+}
+
+/// Inputs to the zero-allocation Host/Origin/CSRF middleware check.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineMiddlewareRequest<'a> {
+    pub host: Option<&'a str>,
+    pub bound_port: u16,
+    pub origin: Option<&'a str>,
+    pub is_mutating: bool,
+    pub is_post: bool,
+    pub path: &'a str,
+    pub sec_fetch_site: Option<&'a str>,
+    pub has_xrw_aq: bool,
+    pub has_auth: bool,
+    pub has_engine_token: bool,
+}
+
+/// Zero-allocation Host/Origin/CSRF middleware decision (`http_wire::check_engine_middleware`).
+pub fn http_check_engine_middleware(req: EngineMiddlewareRequest<'_>) -> MiddlewareVerdict {
+    let (has_host, host_b) = match req.host {
+        Some(h) => (true, h.as_bytes()),
+        None => (false, &[][..]),
+    };
+    let (has_origin, origin_b) = match req.origin {
+        Some(o) => (true, o.as_bytes()),
+        None => (false, &[][..]),
+    };
+    let path_b = req.path.as_bytes();
+    let (has_sfs, sfs_b) = match req.sec_fetch_site {
+        Some(s) => (true, s.as_bytes()),
+        None => (false, &[][..]),
+    };
+    let tag = unsafe {
+        ffi::aq_bridge_http_check_engine_middleware(
+            has_host,
+            host_b.as_ptr(),
+            host_b.len(),
+            req.bound_port,
+            has_origin,
+            origin_b.as_ptr(),
+            origin_b.len(),
+            req.is_mutating,
+            req.is_post,
+            path_b.as_ptr(),
+            path_b.len(),
+            has_sfs,
+            sfs_b.as_ptr(),
+            sfs_b.len(),
+            req.has_xrw_aq,
+            req.has_auth,
+            req.has_engine_token,
+        )
+    };
+    match tag {
+        0 => MiddlewareVerdict::Allow,
+        1 => MiddlewareVerdict::InvalidHost,
+        2 => MiddlewareVerdict::ForbiddenOrigin,
+        3 => MiddlewareVerdict::CrossSiteRejected,
+        _ => MiddlewareVerdict::MissingCsrf,
+    }
+}
+
+/// Finds the byte offset immediately after `\r\n\r\n` (capped at `16 KiB`).
+pub fn http_find_head_end(buf: &[u8]) -> Option<usize> {
+    let mut out = [0usize; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_http_find_head_end(buf.as_ptr(), buf.len(), out.as_mut_ptr(), out.len())
+    };
+    ok.then_some(out[0])
+}
+
+/// Classifies one stripped SSE wire line (`http_wire::classify_sse_line`).
+pub fn http_classify_sse_line(line: &[u8]) -> SseLineKind {
+    match unsafe { ffi::aq_bridge_http_classify_sse_line(line.as_ptr(), line.len()) } {
+        0 => SseLineKind::EmptyDispatch,
+        1 => SseLineKind::Comment,
+        2 => SseLineKind::Data,
+        3 => SseLineKind::Event,
+        4 => SseLineKind::Id,
+        5 => SseLineKind::Retry,
+        _ => SseLineKind::Unknown,
+    }
+}
+
+/// S-32..S-36 `Hold::at` authorization decision.
+pub fn setting_hold_at(kind: AgentKind, scope: SettingScopeKind) -> HoldDecision {
+    match unsafe { ffi::aq_bridge_setting_hold_at(kind as u8, scope as u8) } {
+        0 => HoldDecision::NoneRoleOrTask,
+        1 => HoldDecision::NoneOnlyAssistantOrCoord,
+        2 => HoldDecision::NoneNotOwn,
+        3 => HoldDecision::Leads,
+        4 => HoldDecision::LedByIt,
+        _ => HoldDecision::NoneOnlyAssistantOrCoord,
+    }
+}
+
+/// S-34..S-35 `refuse_setting` verdict.
+pub fn refuse_setting_verdict(hold_is_none: bool, changed_by: ChangedByTag) -> SettingRefusal {
+    match unsafe { ffi::aq_bridge_refuse_setting_verdict(hold_is_none, changed_by as u8) } {
+        0 => SettingRefusal::Allow,
+        1 => SettingRefusal::NoHold,
+        2 => SettingRefusal::OnlyPerson,
+        _ => SettingRefusal::ToolOnly,
+    }
+}
+
+/// S-36..S-39 `needs_a_card` decision.
+pub fn needs_a_card_decision(
+    changed_by: ChangedByTag,
+    hold_is_led_by_it: bool,
+    steers: bool,
+    brake_loosened: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_needs_a_card_decision(
+            changed_by as u8,
+            hold_is_led_by_it,
+            steers,
+            brake_loosened,
+        ) == 1
+    }
+}
+
+/// EP-1 `epics::terms::at_once`.
+pub fn epic_at_once(wish: Option<u32>) -> u32 {
+    unsafe { ffi::aq_bridge_epic_at_once(wish.is_some(), wish.unwrap_or(0)) }
+}
+
+/// EP-15 `epics::terms::check_start`.
+pub fn epic_check_start(starts_at_ms: u64, now_ms: u64) -> EpicStartCheck {
+    match unsafe { ffi::aq_bridge_epic_check_start(starts_at_ms, now_ms) } {
+        0 => EpicStartCheck::Ok,
+        1 => EpicStartCheck::MustBeFuture,
+        _ => EpicStartCheck::TooFarAhead,
+    }
+}
+
+/// `session_choice::specified` ASCII check.
+pub fn is_specified_ascii(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    unsafe { ffi::aq_bridge_is_specified_ascii(b.as_ptr(), b.len()) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffortVerdict {
+    NotSpecified,
+    Valid(&'static str),
+    Invalid,
+}
+
+/// `session_choice::validate_reasoning_effort` ASCII classifier.
+pub fn validate_reasoning_effort_ascii(raw: &str) -> ReasoningEffortVerdict {
+    let b = raw.as_bytes();
+    match unsafe { ffi::aq_bridge_validate_reasoning_effort_ascii(b.as_ptr(), b.len()) } {
+        0 => ReasoningEffortVerdict::NotSpecified,
+        1 => ReasoningEffortVerdict::Valid("none"),
+        2 => ReasoningEffortVerdict::Valid("minimal"),
+        3 => ReasoningEffortVerdict::Valid("low"),
+        4 => ReasoningEffortVerdict::Valid("medium"),
+        5 => ReasoningEffortVerdict::Valid("high"),
+        6 => ReasoningEffortVerdict::Valid("xhigh"),
+        7 => ReasoningEffortVerdict::Valid("max"),
+        8 => ReasoningEffortVerdict::Valid("ultra"),
+        9 => ReasoningEffortVerdict::Valid("persistent"),
+        _ => ReasoningEffortVerdict::Invalid,
+    }
+}
+
+/// `session_choice::validate_model_choice` ASCII check.
+pub fn validate_model_choice_ascii(provider: Option<&str>, model: Option<&str>) -> bool {
+    let (hp, pb) = match provider {
+        Some(p) => (true, p.as_bytes()),
+        None => (false, &[][..]),
+    };
+    let (hm, mb) = match model {
+        Some(m) => (true, m.as_bytes()),
+        None => (false, &[][..]),
+    };
+    unsafe {
+        ffi::aq_bridge_validate_model_choice_ascii(
+            hp,
+            pb.as_ptr(),
+            pb.len(),
+            hm,
+            mb.as_ptr(),
+            mb.len(),
+        )
+    }
+}
+
+/// US-33 `telemetry::activity::clip_turn`.
+pub fn clip_turn_bounds(
+    start_ms: u64,
+    end_ms: Option<u64>,
+    from_ms: u64,
+    to_ms: u64,
+) -> Option<(u64, u64)> {
+    let mut pair = [0u64; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_clip_turn_bounds(
+            start_ms,
+            end_ms.is_some(),
+            end_ms.unwrap_or(0),
+            from_ms,
+            to_ms,
+            pair.as_mut_ptr(),
+            pair.len(),
+        )
+    };
+    ok.then_some((pair[0], pair[1]))
+}
+
+/// US-33 `DayActivity::add`.
+pub fn day_activity_add(state: DayActivityState, start_ms: u64, end_ms: u64) -> DayActivityState {
+    let mut buf = [
+        state.agent_work_ms,
+        state.busy_ms,
+        state.first_start_ms.unwrap_or(0),
+        state.last_end_ms,
+    ];
+    let ok = unsafe {
+        ffi::aq_bridge_day_activity_add(
+            buf.as_mut_ptr(),
+            buf.len(),
+            state.first_start_ms.is_some(),
+            start_ms,
+            end_ms,
+        )
+    };
+    debug_assert!(ok);
+    DayActivityState {
+        agent_work_ms: buf[0],
+        busy_ms: buf[1],
+        first_start_ms: Some(buf[2]),
+        last_end_ms: buf[3],
+    }
+}
+
+/// US-33 `DayActivity::idle_until`.
+pub fn day_activity_idle_until(state: DayActivityState, until_ms: u64) -> u64 {
+    unsafe {
+        ffi::aq_bridge_day_activity_idle_until(
+            state.first_start_ms.is_some(),
+            state.first_start_ms.unwrap_or(0),
+            state.busy_ms,
+            until_ms,
+        )
     }
 }
 

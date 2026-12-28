@@ -418,3 +418,47 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
     let end_wp: usize = write_small_i64(sci_exp, mut out, wp)
     return i32(end_wp)
 }
+
+pub const JS_MAX_SAFE_INT_U64: u64 = 9007199254740991
+
+/// Checks whether `raw` is a JS-safe base-10 integer (`|v| <= 2^53 - 1`), matching
+/// `crates/core/src/teams/flags_decimal.rs::is_js_safe_integer` (rejects `"-0"`, `.`, `e`, `E`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() == 0 ==> !result
+//@ ensures (raw.len() == 2 && raw[0] == 45 && raw[1] == 48) ==> !result
+pub fn is_js_safe_integer_bytes(raw: []u8) bool {
+    let n: usize = raw.len()
+    if n == 0 {
+        return false
+    }
+    if n == 2 && raw[0] == 45 && raw[1] == 48 {
+        return false
+    }
+    var i: usize = 0
+    if raw[0] == 45 || raw[0] == 43 {
+        i = 1
+        if i == n {
+            return false
+        }
+    }
+    var acc: u64 = 0
+    //@ invariant i <= n
+    //@ invariant acc <= JS_MAX_SAFE_INT_U64
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if !is_dec_digit(b) {
+            return false
+        }
+        let d: u64 = u64(b - 48)
+        let next: u64 = acc * 10 + d
+        if next > JS_MAX_SAFE_INT_U64 {
+            return false
+        }
+        acc = next
+        i += 1
+    }
+    return true
+}

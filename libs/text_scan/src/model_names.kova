@@ -57,7 +57,7 @@ pub fn starts_with_ascii_ci_at(hay: []u8, pos: usize, needle: []u8) bool {
     return true
 }
 
-/// Checks whether `words` contains ASCII `"model"` (case-insensitive, branchless `| 32` fold).
+/// Checks whether `words` contains ASCII `"model"` (case-insensitive, 16-byte NEON `u8x16` fast path).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -68,7 +68,34 @@ pub fn contains_model_ascii(words: []u8) bool {
         return false
     }
     let limit: usize = n - 4
+    let mask32: u8x16 = u8x16.filled(32)
+    let target_m: u8x16 = u8x16.filled(109)
     var i: usize = 0
+    //@ invariant i <= limit
+    //@ decreases limit - i
+    for limit - i >= 16 {
+        let v: u8x16 = u8x16.load(words[i..<(i + 16)]) | mask32
+        if (v == target_m).any() {
+            let chunk_end: usize = i + 16
+            var k: usize = i
+            //@ invariant i <= k && k <= chunk_end && chunk_end <= limit
+            //@ decreases chunk_end - k
+            for k < chunk_end {
+                if (words[k] | 32) == 109 {
+                    if (
+                        (words[k + 1] | 32) == 111
+                        && (words[k + 2] | 32) == 100
+                        && (words[k + 3] | 32) == 101
+                        && (words[k + 4] | 32) == 108
+                    ) {
+                        return true
+                    }
+                }
+                k += 1
+            }
+        }
+        i += 16
+    }
     //@ invariant i <= limit
     //@ decreases limit - i
     for i < limit {
@@ -87,7 +114,7 @@ pub fn contains_model_ascii(words: []u8) bool {
     return false
 }
 
-/// Checks whether `words` contains ASCII `"effort"` (case-insensitive, branchless `| 32` fold).
+/// Checks whether `words` contains ASCII `"effort"` (case-insensitive, 16-byte NEON `u8x16` scan on rare `'f'`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -98,13 +125,41 @@ pub fn contains_effort_ascii(words: []u8) bool {
         return false
     }
     let limit: usize = n - 5
+    let mask32: u8x16 = u8x16.filled(32)
+    let target_f: u8x16 = u8x16.filled(102)
     var i: usize = 0
     //@ invariant i <= limit
     //@ decreases limit - i
+    for limit - i >= 16 {
+        let v: u8x16 = u8x16.load(words[(i + 1)..<(i + 17)]) | mask32
+        if (v == target_f).any() {
+            let chunk_end: usize = i + 16
+            var k: usize = i
+            //@ invariant i <= k && k <= chunk_end && chunk_end <= limit
+            //@ decreases chunk_end - k
+            for k < chunk_end {
+                if (words[k + 1] | 32) == 102 {
+                    if (
+                        (words[k] | 32) == 101
+                        && (words[k + 2] | 32) == 102
+                        && (words[k + 3] | 32) == 111
+                        && (words[k + 4] | 32) == 114
+                        && (words[k + 5] | 32) == 116
+                    ) {
+                        return true
+                    }
+                }
+                k += 1
+            }
+        }
+        i += 16
+    }
+    //@ invariant i <= limit
+    //@ decreases limit - i
     for i < limit {
-        if (words[i] | 32) == 101 {
+        if (words[i + 1] | 32) == 102 {
             if (
-                (words[i + 1] | 32) == 102
+                (words[i] | 32) == 101
                 && (words[i + 2] | 32) == 102
                 && (words[i + 3] | 32) == 111
                 && (words[i + 4] | 32) == 114
@@ -163,8 +218,37 @@ fn matches_no_prefix_at(words: []u8, i: usize) bool {
     return false
 }
 
-/// Single-pass zero-allocation check mirroring `model_names.rs::says_no_such_model`.
-/// Every target phrase is >= 9 bytes and begins with `no`, `ma`, `do`, `un`, or `in`.
+/// Checks whether any no-such-model phrase starts at `i`, given `(words[i + 1] | 33) == 111` (`'n'` or `'o'`).
+/// Note: `"may not exist"` is strictly subsumed by `"not exist"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires i + 9 <= words.len()
+fn matches_no_such_candidate_at(words: []u8, i: usize) bool {
+    let c1: u8 = words[i + 1] | 32
+    let c0: u8 = words[i] | 32
+    if c1 == 111 {
+        if c0 == 110 {
+            return matches_no_prefix_at(words, i)
+        }
+        if c0 == 100 {
+            return starts_with_ascii_ci_at(words, i, "doesn't exist".bytes())
+        }
+        return false
+    }
+    if c1 == 110 {
+        if c0 == 117 {
+            return starts_with_ascii_ci_at(words, i, "unknown model".bytes())
+        }
+        if c0 == 105 {
+            return starts_with_ascii_ci_at(words, i, "invalid model".bytes())
+        }
+    }
+    return false
+}
+
+/// Single-pass zero-allocation NEON `u8x16` check mirroring `model_names.rs::says_no_such_model`.
+/// Every non-redundant phrase is >= 9 bytes and has `(words[i + 1] | 33) == 111` (`'n'`/`'o'`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -175,43 +259,32 @@ pub fn says_no_such_model_ascii(words: []u8) bool {
         return false
     }
     let limit: usize = n - 8
+    let mask33: u8x16 = u8x16.filled(33)
+    let target_no: u8x16 = u8x16.filled(111)
     var i: usize = 0
     //@ invariant i <= limit
     //@ decreases limit - i
+    for limit - i >= 16 {
+        let v: u8x16 = u8x16.load(words[(i + 1)..<(i + 17)]) | mask33
+        if (v == target_no).any() {
+            let chunk_end: usize = i + 16
+            var k: usize = i
+            //@ invariant i <= k && k <= chunk_end && chunk_end <= limit
+            //@ decreases chunk_end - k
+            for k < chunk_end {
+                if (words[k + 1] | 33) == 111 && matches_no_such_candidate_at(words, k) {
+                    return true
+                }
+                k += 1
+            }
+        }
+        i += 16
+    }
+    //@ invariant i <= limit
+    //@ decreases limit - i
     for i < limit {
-        let c: u8 = words[i] | 32
-        if c == 110 {
-            if (words[i + 1] | 32) == 111 && matches_no_prefix_at(words, i) {
-                return true
-            }
-        } else if c == 109 {
-            if (
-                (words[i + 1] | 32) == 97
-                && starts_with_ascii_ci_at(words, i, "may not exist".bytes())
-            ) {
-                return true
-            }
-        } else if c == 100 {
-            if (
-                (words[i + 1] | 32) == 111
-                && starts_with_ascii_ci_at(words, i, "doesn't exist".bytes())
-            ) {
-                return true
-            }
-        } else if c == 117 {
-            if (
-                (words[i + 1] | 32) == 110
-                && starts_with_ascii_ci_at(words, i, "unknown model".bytes())
-            ) {
-                return true
-            }
-        } else if c == 105 {
-            if (
-                (words[i + 1] | 32) == 110
-                && starts_with_ascii_ci_at(words, i, "invalid model".bytes())
-            ) {
-                return true
-            }
+        if (words[i + 1] | 33) == 111 && matches_no_such_candidate_at(words, i) {
+            return true
         }
         i += 1
     }

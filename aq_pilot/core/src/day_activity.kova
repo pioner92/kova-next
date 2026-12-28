@@ -1,0 +1,123 @@
+//! Verified turn clipping and day-activity aggregation (US-33, HM-57).
+//! Mirrors `crates/core/src/telemetry/activity.rs`.
+
+import std
+
+/// Clipped turn interval `[start_ms, end_ms)` guaranteed to be strictly non-empty.
+pub struct ClippedTurn implements std::Equality {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Snapshot of `DayActivity` fields for overflow-safe pure updates.
+pub struct DayActivityState implements std::Equality {
+    pub agent_work_ms: u64,
+    pub busy_ms: u64,
+    pub has_first_start: bool,
+    pub first_start_ms: u64,
+    pub last_end_ms: u64,
+}
+
+/// Clips a turn `(start_ms, optional end_ms)` into `[from_ms, to_ms)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures from_ms >= to_ms ==> result == null
+//@ ensures result != null ==> (result.start_ms < result.end_ms && result.start_ms >= from_ms && result.end_ms <= to_ms)
+pub fn clip_turn_bounds(
+    start_ms: u64,
+    has_end: bool,
+    end_ms_val: u64,
+    from_ms: u64,
+    to_ms: u64,
+) ?ClippedTurn {
+    let s: u64
+    if start_ms > from_ms {
+        s = start_ms
+    } else {
+        s = from_ms
+    }
+    let e: u64
+    if has_end {
+        if end_ms_val < to_ms {
+            e = end_ms_val
+        } else {
+            e = to_ms
+        }
+    } else {
+        e = to_ms
+    }
+    if s < e {
+        return ClippedTurn{ start_ms: s, end_ms: e }
+    }
+    return null
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a >= b ==> result == a - b
+//@ ensures a < b ==> result == 0
+fn activity_sat_sub_u64(a: u64, b: u64) u64 {
+    if a >= b {
+        return a - b
+    }
+    return 0
+}
+
+/// Adds one clipped turn `[start_ms, end_ms]` to `DayActivityState` (saturating on extreme overflow).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.has_first_start
+//@ ensures result.agent_work_ms >= st.agent_work_ms
+//@ ensures result.busy_ms >= st.busy_ms
+//@ ensures result.last_end_ms >= st.last_end_ms && result.last_end_ms >= end_ms
+pub fn (st: DayActivityState).add_turn(start_ms: u64, end_ms: u64) DayActivityState {
+    let first: u64
+    if st.has_first_start {
+        first = st.first_start_ms
+    } else {
+        first = start_ms
+    }
+    let dur: u64 = activity_sat_sub_u64(end_ms, start_ms)
+    let effective_start: u64
+    if start_ms > st.last_end_ms {
+        effective_start = start_ms
+    } else {
+        effective_start = st.last_end_ms
+    }
+    let added_busy: u64 = activity_sat_sub_u64(end_ms, effective_start)
+    let new_last: u64
+    if end_ms > st.last_end_ms {
+        new_last = end_ms
+    } else {
+        new_last = st.last_end_ms
+    }
+    return DayActivityState{
+        agent_work_ms: sat_add_u64(st.agent_work_ms, dur),
+        busy_ms: sat_add_u64(st.busy_ms, added_busy),
+        has_first_start: true,
+        first_start_ms: first,
+        last_end_ms: new_last,
+    }
+}
+
+/// Idle time between `first_start_ms` and `until_ms` where nobody worked (`DayActivity::idle_until`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_first_start ==> result == 0
+//@ ensures result <= until_ms
+pub fn day_activity_idle_until(
+    has_first_start: bool,
+    first_start_ms: u64,
+    busy_ms: u64,
+    until_ms: u64,
+) u64 {
+    if !has_first_start {
+        return 0
+    }
+    let span: u64 = activity_sat_sub_u64(until_ms, first_start_ms)
+    return activity_sat_sub_u64(span, busy_ms)
+}

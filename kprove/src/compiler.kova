@@ -421,7 +421,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
     if ty == checked::VOID {
         return Ktype.Void
     }
-    if ty.is_vector() && ty.lane_count() > 0 {
+    if (ty.is_vector() || ty.is_mask()) && ty.lane_count() > 0 {
         return Ktype.Simd{ lanes: ty.lane_count(), elem_name: u.type_name(ty) }
     }
     let elem_ty: ?checked::Type = u.slice_elem(ty)
@@ -1517,6 +1517,10 @@ pub enum CalleeKind {
     SimdSum {
         ret_kind: IntKind,
     },
+    SimdMinMax {
+        ret_kind: IntKind,
+    },
+    SimdMaskBool,
     UnsupportedCall {
         name: String,
     },
@@ -1525,10 +1529,10 @@ pub enum CalleeKind {
 fn simd_lanes_from_owner(owner: String) ?u8 {
     let short: String = short_type_name(owner)
     match short {
-        "u8x16", "i8x16" => return 16
-        "u16x8", "i16x8" => return 8
-        "u32x4", "i32x4", "f32x4" => return 4
-        "u64x2", "i64x2", "f64x2" => return 2
+        "u8x16", "i8x16", "mask8x16" => return 16
+        "u16x8", "i16x8", "mask16x8" => return 8
+        "u32x4", "i32x4", "f32x4", "mask32x4" => return 4
+        "u64x2", "i64x2", "f64x2", "mask64x2" => return 2
         _ => return null
     }
 }
@@ -1538,6 +1542,21 @@ fn simd_sum_ret_from_owner(owner: String) ?IntKind {
     match short {
         "u8x16", "u16x8", "u32x4", "u64x2" => return IntKind.U64
         "i8x16", "i16x8", "i32x4", "i64x2" => return IntKind.I64
+        _ => return null
+    }
+}
+
+fn simd_elem_ret_from_owner(owner: String) ?IntKind {
+    let short: String = short_type_name(owner)
+    match short {
+        "u8x16" => return IntKind.U8
+        "i8x16" => return IntKind.I8
+        "u16x8" => return IntKind.U16
+        "i16x8" => return IntKind.I16
+        "u32x4" => return IntKind.U32
+        "i32x4" => return IntKind.I32
+        "u64x2" => return IntKind.U64
+        "i64x2" => return IntKind.I64
         _ => return null
     }
 }
@@ -1573,6 +1592,15 @@ fn simd_callee_from_spelling(sp: String) ?CalleeKind {
         if rk != null {
             return CalleeKind.SimdSum{ ret_kind: rk }
         }
+    }
+    if meth == "min" || meth == "max" {
+        let rk: ?IntKind = simd_elem_ret_from_owner(owner)
+        if rk != null {
+            return CalleeKind.SimdMinMax{ ret_kind: rk }
+        }
+    }
+    if meth == "any" || meth == "all" {
+        return CalleeKind.SimdMaskBool
     }
     return null
 }

@@ -1,0 +1,203 @@
+//! Zero-allocation verified session choice validation (`crates/core/src/session_choice.rs`).
+//! Validates `specified` (non-empty, non-`"auto"`, non-`"default"`), `validate_reasoning_effort`,
+//! and `validate_model_choice` with Z3+cvc5 bounds & purity proofs.
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12)
+fn is_choice_ws(b: u8) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= bs.len()
+fn choice_trim_lo(bs: []u8) usize {
+    let n: usize = bs.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && is_choice_ws(bs[lo]) {
+        lo += 1
+    }
+    return lo
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= bs.len()
+//@ ensures lo <= result && result <= bs.len()
+fn choice_trim_hi(bs: []u8, lo: usize) usize {
+    var hi: usize = bs.len()
+    //@ invariant lo <= hi && hi <= bs.len()
+    //@ decreases hi - lo
+    for hi > lo && is_choice_ws(bs[hi - 1]) {
+        hi -= 1
+    }
+    return hi
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn eq_exact_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    if hi - lo != lit.len() {
+        return false
+    }
+    let m: usize = lit.len()
+    var i: usize = 0
+    //@ invariant i <= m
+    //@ decreases m - i
+    for i < m {
+        if bs[lo + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn eq_ci_lower_range(bs: []u8, lo: usize, hi: usize, lit_lower: []u8) bool {
+    if hi - lo != lit_lower.len() {
+        return false
+    }
+    let m: usize = lit_lower.len()
+    var i: usize = 0
+    //@ invariant i <= m
+    //@ decreases m - i
+    for i < m {
+        let b: u8 = bs[lo + i]
+        let lb: u8
+        if b >= 65 && b <= 90 {
+            lb = b + 32
+        } else {
+            lb = b
+        }
+        if lb != lit_lower[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Returns `true` iff trimmed `raw` is non-empty and neither `"auto"` nor `"default"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() == 0 ==> !result
+pub fn is_specified_ascii(raw: []u8) bool {
+    let lo: usize = choice_trim_lo(raw)
+    let hi: usize = choice_trim_hi(raw, lo)
+    if hi == lo {
+        return false
+    }
+    if eq_exact_range(raw, lo, hi, "auto".bytes()) {
+        return false
+    }
+    if eq_exact_range(raw, lo, hi, "default".bytes()) {
+        return false
+    }
+    return true
+}
+
+/// Validates an ASCII reasoning effort string (`crates/core/src/session_choice.rs`):
+///   - `0`   = Ok(None) (empty or `"default"`, case-insensitive)
+///   - `1`   = `"none"`
+///   - `2`   = `"minimal"`
+///   - `3`   = `"low"`
+///   - `4`   = `"medium"`
+///   - `5`   = `"high"`
+///   - `6`   = `"xhigh"`
+///   - `7`   = `"max"`
+///   - `8`   = `"ultra"`
+///   - `9`   = `"persistent"`
+///   - `255` = Err (unknown effort)
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() == 0 ==> result == 0
+//@ ensures result <= 9 || result == 255
+pub fn validate_reasoning_effort_ascii(raw: []u8) u8 {
+    let lo: usize = choice_trim_lo(raw)
+    let hi: usize = choice_trim_hi(raw, lo)
+    let len: usize = hi - lo
+    if len == 0 {
+        return 0
+    }
+    if len == 3 {
+        if eq_ci_lower_range(raw, lo, hi, "low".bytes()) {
+            return 3
+        }
+        if eq_ci_lower_range(raw, lo, hi, "max".bytes()) {
+            return 7
+        }
+        return 255
+    }
+    if len == 4 {
+        if eq_ci_lower_range(raw, lo, hi, "none".bytes()) {
+            return 1
+        }
+        if eq_ci_lower_range(raw, lo, hi, "high".bytes()) {
+            return 5
+        }
+        return 255
+    }
+    if len == 5 {
+        if eq_ci_lower_range(raw, lo, hi, "xhigh".bytes()) {
+            return 6
+        }
+        if eq_ci_lower_range(raw, lo, hi, "ultra".bytes()) {
+            return 8
+        }
+        return 255
+    }
+    if len == 6 {
+        if eq_ci_lower_range(raw, lo, hi, "medium".bytes()) {
+            return 4
+        }
+        return 255
+    }
+    if len == 7 {
+        if eq_ci_lower_range(raw, lo, hi, "default".bytes()) {
+            return 0
+        }
+        if eq_ci_lower_range(raw, lo, hi, "minimal".bytes()) {
+            return 2
+        }
+        return 255
+    }
+    if len == 10 {
+        if eq_ci_lower_range(raw, lo, hi, "persistent".bytes()) {
+            return 9
+        }
+        return 255
+    }
+    return 255
+}
+
+/// Returns `true` iff the `(provider, model)` pair is valid: a specified model requires a
+/// specified provider (`crates/core/src/session_choice.rs::validate_model_choice`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_model ==> result
+pub fn validate_model_choice_ascii(
+    has_provider: bool,
+    provider: []u8,
+    has_model: bool,
+    model: []u8,
+) bool {
+    if !has_model || !is_specified_ascii(model) {
+        return true
+    }
+    return has_provider && is_specified_ascii(provider)
+}

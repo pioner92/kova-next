@@ -1,0 +1,126 @@
+//! Verified setting authorization matrix (S-32, S-34..S-36, S-39 in `specs/domain/scopes.md`).
+//! Mirrors `crates/core/src/setting_rights.rs` (`Hold::at`, `refuse_setting`, `needs_a_card`).
+
+import std
+
+/// Scope kind tag matching `crates/core/src/scopes.rs::ScopeKind`.
+///   0 = Global, 1 = Folder, 2 = Project, 3 = Agent, 4 = Role, 5 = Task
+pub enum SettingScopeKind implements std::Equality {
+    Global,
+    Folder,
+    Project,
+    Agent,
+    Role,
+    Task,
+}
+
+/// Hold outcome matching `crates/core/src/setting_rights.rs::Hold`.
+pub enum HoldDecision implements std::Equality {
+    /// Denied: a role and a ticket are changed with tools of their own.
+    NoneRoleOrTask,
+    /// Denied: only the assistant and the Coordinator change settings.
+    NoneOnlyAssistantOrCoord,
+    /// Denied: a Coordinator changes settings of its own project/agents; assistant changes others.
+    NoneNotOwn,
+    /// Allowed when the person says so.
+    Leads,
+    /// Allowed, and the caller works by this level itself.
+    LedByIt,
+}
+
+/// ChangedBy variant tag matching `crates/core/src/setting_kinds.rs::ChangedBy`.
+///   0 = OnlyPerson, 1 = Card, 2 = Tool, 3 = Words, 4 = WordsToHoldBack
+pub enum ChangedByTag implements std::Equality {
+    OnlyPerson,
+    Card,
+    Tool,
+    Words,
+    WordsToHoldBack,
+}
+
+/// Refusal verdict of `refuse_setting`.
+pub enum SettingRefusal implements std::Equality {
+    Allow,
+    NoHold,
+    OnlyPerson,
+    ToolOnly,
+}
+
+/// Exact authorization table for `Hold::at(kind, level)` (S-32, S-34..S-36).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (level == SettingScopeKind.Role || level == SettingScopeKind.Task) ==> result == HoldDecision.NoneRoleOrTask
+//@ ensures (level != SettingScopeKind.Role && level != SettingScopeKind.Task && (kind == AgentKind.Worker || kind == AgentKind.Ephemeral)) ==> result == HoldDecision.NoneOnlyAssistantOrCoord
+//@ ensures (kind == AgentKind.PersonalAssistant && level == SettingScopeKind.Global) ==> result == HoldDecision.LedByIt
+//@ ensures (kind == AgentKind.ProjectOrchestrator && level == SettingScopeKind.Project) ==> result == HoldDecision.LedByIt
+//@ ensures (kind == AgentKind.ProjectOrchestrator && (level == SettingScopeKind.Global || level == SettingScopeKind.Folder)) ==> result == HoldDecision.NoneNotOwn
+pub fn HoldDecision.hold_at(kind: AgentKind, level: SettingScopeKind) HoldDecision {
+    match level {
+        SettingScopeKind.Role, SettingScopeKind.Task => return HoldDecision.NoneRoleOrTask
+        _ => {}
+    }
+    match kind {
+        AgentKind.Worker, AgentKind.Ephemeral => return HoldDecision.NoneOnlyAssistantOrCoord
+        AgentKind.PersonalAssistant => {
+            if level == SettingScopeKind.Global {
+                return HoldDecision.LedByIt
+            }
+            return HoldDecision.Leads
+        }
+        AgentKind.ProjectOrchestrator => {
+            if level == SettingScopeKind.Project {
+                return HoldDecision.LedByIt
+            }
+            if level == SettingScopeKind.Agent {
+                return HoldDecision.Leads
+            }
+            return HoldDecision.NoneNotOwn
+        }
+    }
+}
+
+/// Exact decision for `refuse_setting` (S-34, S-35): no card helps when hold is None,
+/// `OnlyPerson`, or `Tool`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures hold_is_none ==> result == SettingRefusal.NoHold
+//@ ensures (!hold_is_none && changed_by == ChangedByTag.OnlyPerson) ==> result == SettingRefusal.OnlyPerson
+//@ ensures (!hold_is_none && changed_by == ChangedByTag.Tool) ==> result == SettingRefusal.ToolOnly
+//@ ensures (!hold_is_none && (changed_by == ChangedByTag.Card || changed_by == ChangedByTag.Words || changed_by == ChangedByTag.WordsToHoldBack)) ==> result == SettingRefusal.Allow
+pub fn refuse_setting_verdict(hold_is_none: bool, changed_by: ChangedByTag) SettingRefusal {
+    if hold_is_none {
+        return SettingRefusal.NoHold
+    }
+    match changed_by {
+        ChangedByTag.OnlyPerson => return SettingRefusal.OnlyPerson
+        ChangedByTag.Tool => return SettingRefusal.ToolOnly
+        _ => return SettingRefusal.Allow
+    }
+}
+
+/// Exact decision for `needs_a_card` (S-36, S-39).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures changed_by == ChangedByTag.Card ==> result
+//@ ensures (hold_is_led_by_it && steers) ==> result
+//@ ensures (changed_by == ChangedByTag.WordsToHoldBack && brake_loosened) ==> result
+//@ ensures (changed_by == ChangedByTag.Words && !(hold_is_led_by_it && steers)) ==> !result
+pub fn (changed_by: ChangedByTag).needs_a_card_decision(
+    hold_is_led_by_it: bool,
+    steers: bool,
+    brake_loosened: bool,
+) bool {
+    if changed_by == ChangedByTag.Card {
+        return true
+    }
+    if hold_is_led_by_it && steers {
+        return true
+    }
+    if changed_by == ChangedByTag.WordsToHoldBack {
+        return brake_loosened
+    }
+    return false
+}

@@ -1,5 +1,5 @@
---- a/src/build_command.kova
-+++ b/src/build_command.kova
+--- a/src/build_command.kova	2026-12-28 01:21:47
++++ b/src/build_command.kova	2026-12-28 14:49:16
 @@ -248,6 +248,7 @@
      checks: bool,
      use_packs: bool,
@@ -41,8 +41,8 @@
      }
      settings.checked_heap = opts.checked_heap
      settings.verify_lowered = opts.test_run.verify_lowered
---- a/src/build_javascript.kova
-+++ b/src/build_javascript.kova
+--- a/src/build_javascript.kova	2026-12-28 01:21:47
++++ b/src/build_javascript.kova	2026-12-28 14:49:16
 @@ -78,6 +78,7 @@
                      checks: input.checks,
                      use_packs: made.use_packs,
@@ -51,8 +51,42 @@
                  }
              }
              for d in made.snapshot.diags {
---- a/src/code_reuse.kova
-+++ b/src/code_reuse.kova
+--- a/src/c_build/system_link.kova	2026-12-28 01:21:47
++++ b/src/c_build/system_link.kova	2026-12-28 17:47:18
+@@ -318,7 +318,7 @@
+     if machine.is_browser() {
+         object = try inputs.page_object(fragments, names, io)
+     } else {
+-        object = try system_object(machine, fragments, names)
++        object = try system_object_for(machine, fragments, names, !flags.library)
+     }
+     try inputs.check_duplicates(origins, module, tables, fragments, object, mut definitions, io)
+     return object
+@@ -356,10 +356,21 @@
+     fragments: image::Packet<image::Image>,
+     names: link::ObjectNames,
+ ) List<u8>!SystemLinkError {
++    return try system_object_for(machine, fragments, names, true)
++}
++
++pub fn system_object_for(
++    machine: target::Target,
++    fragments: image::Packet<image::Image>,
++    names: link::ObjectNames,
++    mark_exports_no_dead_strip: bool,
++) List<u8>!SystemLinkError {
+     let object: List<u8>!link::ObjectError
+     match machine.object_format() {
+         target::ObjectFormat.Elf => object = link::write_elf_object(fragments, machine.arch, names)
+-        target::ObjectFormat.Macho => object = link::write_macho_object(fragments, names)
++        target::ObjectFormat.Macho => {
++            object = link::write_macho_object_opts(fragments, names, mark_exports_no_dead_strip)
++        }
+         target::ObjectFormat.Coff => {
+             object = link::write_coff_object(fragments, machine.arch, names)
+         }
+--- a/src/code_reuse.kova	2026-12-28 01:21:47
++++ b/src/code_reuse.kova	2026-12-28 14:49:16
 @@ -130,7 +130,14 @@
      } else if resolved.layout_scope != null {
          command->append(" ${resolved.layout_scope.dir}")
@@ -69,8 +103,60 @@
      if out.place == null {
          return out
      }
---- a/src/mir/allocate.kova
-+++ b/src/mir/allocate.kova
+--- a/src/library_outputs.kova	2026-12-28 01:21:47
++++ b/src/library_outputs.kova	2026-12-28 17:44:22
+@@ -484,7 +484,13 @@
+             return failed
+         }
+         if darwin {
+-            argv->append(["-dynamiclib", "-install_name", "@rpath/${shared}", "-Wl,-dead_strip"])
++            argv->append([
++                "-dynamiclib",
++                "-install_name",
++                "@rpath/${shared}",
++                "-Wl,-dead_strip",
++                "-Wl,-exported_symbols_list,${object}.exports",
++            ])
+             c_build::append_repeatable(mut argv, scratch)
+         } else {
+             argv->append([
+--- a/src/link/macho_relocatable.kova	2026-12-28 01:21:47
++++ b/src/link/macho_relocatable.kova	2026-12-28 17:47:18
+@@ -186,6 +186,17 @@
+ // An arm64 `MH_OBJECT` of `p`'s fragments, its external names spelled by
+ // `names` behind Mach-O's `_`. Nothing is returned on refusal.
+ pub fn write_macho_object(p: image::Packet<image::Image>, names: ObjectNames) List<u8>!ObjectError {
++    return try write_macho_object_opts(p, names, true)
++}
++
++// Same as `write_macho_object`, allowing static library objects to omit
++// `N_DESC_NO_DEAD_STRIP` on C exports so `ld64 -dead_strip` can eliminate
++// unreferenced exports while `.dylib` preserves them via `-exported_symbols_list`.
++pub fn write_macho_object_opts(
++    p: image::Packet<image::Image>,
++    names: ObjectNames,
++    mark_exports_no_dead_strip: bool,
++) List<u8>!ObjectError {
+     let im: image::Image = p.rows
+     let fragments: []image::Fragment = im.fragments()
+     var o = MachoObject{ .. }
+@@ -327,7 +338,13 @@
+                 return ObjectError.InvalidImage
+             }
+             let place: MachoPlace = places[at]
+-            let id: u32 = o->add(GROUP_DEFINED, name, place.out, place.offset, exported)
++            let id: u32 = o->add(
++                GROUP_DEFINED,
++                name,
++                place.out,
++                place.offset,
++                exported && mark_exports_no_dead_strip,
++            )
+             globals->put(own name, id)
+             targets[symbol_firsts[fi] + k] = MachoTarget{ symbol: id, .. }
+             starts[at] = id
+--- a/src/mir/allocate.kova	2026-12-28 01:21:47
++++ b/src/mir/allocate.kova	2026-12-28 14:49:16
 @@ -544,7 +544,7 @@
      }
      // The register of a two-address definition's first input, which ends there.
@@ -91,8 +177,8 @@
          if i.dst != NONE {
              def = i.fixed
              if def == NO_PREG {
---- a/src/mir/assign.kova
-+++ b/src/mir/assign.kova
+--- a/src/mir/assign.kova	2026-12-28 01:21:47
++++ b/src/mir/assign.kova	2026-12-28 14:49:16
 @@ -302,7 +302,13 @@
              continue
          }
@@ -108,8 +194,8 @@
              let u: u32 = uses[0].value
              a->pair(gd, u, 0)
              a->pair(l.gid[usize(u)], i.dst, 0)
---- a/src/mir/emit_arm64.kova
-+++ b/src/mir/emit_arm64.kova
+--- a/src/mir/emit_arm64.kova	2026-12-28 01:21:47
++++ b/src/mir/emit_arm64.kova	2026-12-28 14:49:16
 @@ -3268,7 +3268,21 @@
              w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
              after = false
@@ -133,8 +219,8 @@
          Op.FloatSqrt => w.e->float_sqrt(op.width.arm_float(), vdst, vreg(src[0]))
          // A 32-bit `rev` clears the upper half; a u16's swapped bytes are
          // the top two of the 32-bit swap.
---- a/src/mir/select.kova
-+++ b/src/mir/select.kova
+--- a/src/mir/select.kova	2026-12-28 01:21:47
++++ b/src/mir/select.kova	2026-12-28 14:49:16
 @@ -158,6 +158,10 @@
      defs: List<u32> = List<u32>.new(),
      core_values: usize = 0,
@@ -146,21 +232,21 @@
      // Whether fields of a word are looked for: `Rules.fields`, with the
      // matcher.
      fields: bool = false,
-@@ -208,6 +212,14 @@
-     bits: u64,
-     lane: u16,
+@@ -210,6 +214,14 @@
      block: u32,
-+}
-+
+ }
+ 
 +// Stage 4 M3 Max: memoized vector base address `base + (idx << shift)` inside a block.
 +struct VecBaseKey implements std::Equality, std::Hash {
 +    block: u32,
 +    base: u32,
 +    idx: u32,
 +    shift: u8,
- }
- 
++}
++
  fn lane_key(ty: Lane) u16 {
+     match ty {
+         Lane.Bool => return 0
 @@ -616,6 +628,8 @@
          && g.access_rows().len() == 0,
      )
@@ -183,10 +269,12 @@
                          } else {
                              s->select_arithmetic(mut m, g, inst)
                              if (
-@@ -916,6 +936,25 @@
+@@ -914,6 +934,25 @@
+                             ) {
+                                 scheduled_until = k + 2
                              }
-                         }
-                     }
++                        }
++                    }
 +                    core::Op.Vector => {
 +                        if (
 +                            o.matcher
@@ -204,13 +292,11 @@
 +                            s->defer(m, inst.result)
 +                        } else {
 +                            s->select_inst(mut m, g, p, inputs, inst, mut frame)
-+                        }
-+                    }
+                         }
+                     }
                      _ => s->select_inst(mut m, g, p, inputs, inst, mut frame)
-                 }
-             }
---- a/src/mir/select_memory.kova
-+++ b/src/mir/select_memory.kova
+--- a/src/mir/select_memory.kova	2026-12-28 01:21:47
++++ b/src/mir/select_memory.kova	2026-12-28 14:49:16
 @@ -1059,6 +1059,81 @@
          s.access(mut m, g, store, ptr, lane_bytes(ty), null)
      }
@@ -293,17 +379,18 @@
      // A place can start outside the scaled or unscaled immediate range.
      // Only peeled offsets have already passed fits_disp. Frame references
      // wait for the final stack layout; indexed arm64 accesses have no offset.
-@@ -1333,7 +1408,205 @@
+@@ -1332,6 +1407,204 @@
+         s.made[usize(v.index)] = s.block.index
      }
      return true
- }
++}
 +
 +// Stage 4 M3 Max: defer unchecked `(i + k)` and `(i + k) * pow2` when all uses in the block feed
 +// ARM64 vector load/store addresses (so folded `[x6, #16/#32/#48]` leaves zero dead index adds).
 +// Uses O(1) `s.sole(v)` for single-use values and a bounded 64-instruction forward window with
 +// immediate exit at `seen == total` for multi-use values so compilation stays strictly O(B).
 +const VEC_ADDR_SCAN_WINDOW: usize = 64
- 
++
 +fn (s: Selector).ptr_add_feeds_vec(
 +    g: core::Graph,
 +    row: core::Inst,
@@ -494,14 +581,12 @@
 +        }
 +        _ => return false
 +    }
-+}
-+
+ }
+ 
  // `kind` of `operands` in a shifted-register form: reading a fold deferred
- // in this block in place, or a zero first operand of a subtraction as the
- // zero register. Whether it selected one.
---- a/src/mir/select_term.kova
-+++ b/src/mir/select_term.kova
-@@ -1575,15 +1575,24 @@
+--- a/src/mir/select_term.kova	2026-12-28 01:21:47
++++ b/src/mir/select_term.kova	2026-12-28 14:49:16
+@@ -1575,16 +1575,25 @@
              }
              // A fold reads what `write_def` will make it from.
              core::Op.Arithmetic => {
@@ -526,13 +611,14 @@
 +                    s->mark(op.pair[1])
                  }
 -                s->mark(from)
-+            }
+             }
 +            core::Op.Vector => {
 +                s->mark(op.pair[0])
 +                s->mark(op.pair[1])
-             }
++            }
              _ => panic("a deferred definition with inputs is an address or a fold")
          }
+     }
 @@ -1698,6 +1707,10 @@
          }
          // A fold its use didn't read in place.
@@ -552,15 +638,12 @@
          _ => panic("a deferred definition is a literal, an address or a fold")
      }
  }
---- a/src/mir/select_vector.kova
-+++ b/src/mir/select_vector.kova
-@@ -327,9 +327,153 @@
-     } else {
-         let sum: ValueId = s.vector_step(mut m, 0x0e31_b800, sums, Lane.F64)
-         s.add1(mut m, Op.Canonical{ lane: word_lane() }, in_reg(sum), dst, 0)
-+    }
-+}
-+
+--- a/src/mir/select_vector.kova	2026-12-28 01:21:47
++++ b/src/mir/select_vector.kova	2026-12-28 14:49:16
+@@ -330,6 +330,150 @@
+     }
+ }
+ 
 +// Stage 4 M3 Max: ARM64 NEON integer multiply-accumulate opcode (mla / mls).
 +// Float lanes are intentionally NOT fused into fmla/fmls because single-rounded FMA
 +// alters IEEE-754 double-rounding semantics of ordinary `a * b + c` / `c - a * b`.
@@ -580,10 +663,10 @@
 +    let size: u32 = log << 22
 +    if kind == core::VectorKind.Add {
 +        return 0x4e20_9400 | size
-     }
++    }
 +    return 0x6e20_9400 | size
- }
- 
++}
++
 +fn (s: mut Selector)->defer_vec_mul(
 +    g: core::Graph,
 +    p: core::Payloads,
@@ -718,8 +801,8 @@
      match kind {
          core::VectorKind.Splat => s.vector_splat(mut m, g, lane, pair[0], dst)
          core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
---- a/src/native_pipeline.kova
-+++ b/src/native_pipeline.kova
+--- a/src/native_pipeline.kova	2026-12-28 01:21:47
++++ b/src/native_pipeline.kova	2026-12-28 14:49:16
 @@ -51,6 +51,8 @@
      pub note_facts: bool = false,
      // Keep whose each definition of a development image is.
@@ -744,8 +827,8 @@
      plan.inputs = w.plan.shapes.entry_inputs(shape)
      plan.result = target.result
      plan.result_home = target.result_home
---- a/src/native_release.kova
-+++ b/src/native_release.kova
+--- a/src/native_release.kova	2026-12-28 01:21:47
++++ b/src/native_release.kova	2026-12-28 14:49:16
 @@ -50,6 +50,7 @@
      }
      config = config.image(true, false)
@@ -762,8 +845,8 @@
          ..
      }
  }
---- a/src/proved_cert.kova
-+++ b/src/proved_cert.kova
+--- a/src/proved_cert.kova	1970-01-01 01:00:00
++++ b/src/proved_cert.kova	2026-12-28 14:49:16
 @@ -0,0 +1,836 @@
 +//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 + membership verifier.
 +//!
@@ -1601,8 +1684,8 @@
 +    }
 +    return false
 +}
---- a/src/start.kova
-+++ b/src/start.kova
+--- a/src/start.kova	2026-12-28 01:21:47
++++ b/src/start.kova	2026-12-28 14:49:16
 @@ -237,18 +237,16 @@
          }
      }
@@ -1638,8 +1721,8 @@
  
  fn source_commit(io: std::Io) String {
      let file: ?String = std_assets::installed_path("commit", io)
---- a/src/std_assets/snapshot.kova
-+++ b/src/std_assets/snapshot.kova
+--- a/src/std_assets/snapshot.kova	2026-12-28 01:21:47
++++ b/src/std_assets/snapshot.kova	2026-12-28 14:49:16
 @@ -130,7 +130,7 @@
      if content {
          // An external bootstrap kit has local pins. Its launcher cannot
@@ -1649,8 +1732,8 @@
              return null
          }
          var count: usize = 0
---- a/src/test_command.kova
-+++ b/src/test_command.kova
+--- a/src/test_command.kova	2026-12-28 01:21:47
++++ b/src/test_command.kova	2026-12-28 14:49:16
 @@ -505,6 +505,11 @@
      if settings.error != null {
          return invalid_optimiser(io)

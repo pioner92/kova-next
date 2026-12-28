@@ -1,0 +1,58 @@
+//! Verified epic run terms & start-horizon checks (EP-1, EP-3, EP-13, EP-15).
+//! Mirrors `crates/core/src/epics/terms.rs`.
+
+import std
+
+pub const DEFAULT_EPIC_AT_ONCE: u32 = 2
+pub const MAX_EPIC_RUN_PARALLEL: u32 = 5
+pub const MAX_EPIC_START_MINUTES: u64 = 365 * 24 * 60
+pub const MAX_EPIC_START_HORIZON_MS: u64 = MAX_EPIC_START_MINUTES * 60000
+
+/// Result of `check_start(starts_at_ms, now_ms)` (EP-15).
+pub enum EpicStartCheck implements std::Equality {
+    Ok,
+    MustBeFuture,
+    TooFarAhead,
+}
+
+/// Clamps how many tickets of an epic run in parallel into `1..=MAX_EPIC_RUN_PARALLEL` (EP-1).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= MAX_EPIC_RUN_PARALLEL
+//@ ensures !has_wish ==> result == DEFAULT_EPIC_AT_ONCE
+//@ ensures (has_wish && wish == 0) ==> result == 1
+//@ ensures (has_wish && wish > MAX_EPIC_RUN_PARALLEL) ==> result == MAX_EPIC_RUN_PARALLEL
+//@ ensures (has_wish && wish >= 1 && wish <= MAX_EPIC_RUN_PARALLEL) ==> result == wish
+pub fn epic_at_once(has_wish: bool, wish: u32) u32 {
+    let raw: u32
+    if has_wish {
+        raw = wish
+    } else {
+        raw = DEFAULT_EPIC_AT_ONCE
+    }
+    if raw < 1 {
+        return 1
+    }
+    if raw > MAX_EPIC_RUN_PARALLEL {
+        return MAX_EPIC_RUN_PARALLEL
+    }
+    return raw
+}
+
+/// Validates an epic's scheduled start timestamp against `now_ms` without overflow (EP-15).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures starts_at_ms <= now_ms ==> result == EpicStartCheck.MustBeFuture
+//@ ensures (starts_at_ms > now_ms && starts_at_ms - now_ms > MAX_EPIC_START_HORIZON_MS) ==> result == EpicStartCheck.TooFarAhead
+//@ ensures (starts_at_ms > now_ms && starts_at_ms - now_ms <= MAX_EPIC_START_HORIZON_MS) ==> result == EpicStartCheck.Ok
+pub fn epic_check_start(starts_at_ms: u64, now_ms: u64) EpicStartCheck {
+    if starts_at_ms <= now_ms {
+        return EpicStartCheck.MustBeFuture
+    }
+    if starts_at_ms - now_ms > MAX_EPIC_START_HORIZON_MS {
+        return EpicStartCheck.TooFarAhead
+    }
+    return EpicStartCheck.Ok
+}

@@ -2282,6 +2282,27 @@ fn (ctx: mut VerifierCtx)->eval_binop(
             return Sval.Int{ smt: own v, kind: ik }
         }
         ast::BinOp.Eq, ast::BinOp.Ne => {
+            match res_ty {
+                Ktype.Simd => {
+                    match lhs {
+                        Sval.Simd => {
+                            match rhs {
+                                Sval.Simd => return Sval.Simd{ lanes: res_ty.lanes }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        loc.line,
+                        loc.col,
+                        "mismatched SIMD equality operands",
+                    )
+                    return Sval.Void
+                }
+                _ => {}
+            }
             let eq_expr: ?String = lhs.sval_eq_smt(rhs)
             if eq_expr == null {
                 ctx->abort(
@@ -2463,17 +2484,34 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 }
             }
         }
-        CalleeKind.SimdSum => {
+        CalleeKind.SimdSum, CalleeKind.SimdMinMax => {
+            let rk: IntKind
+            match callee {
+                CalleeKind.SimdSum => rk = callee.ret_kind
+                CalleeKind.SimdMinMax => rk = callee.ret_kind
+                _ => rk = IntKind.U64
+            }
             for a in arg_ids {
                 ctx->eval_expr(unit, contracts, a, mut env)
                 if ctx.fail_kind != null {
                     return Sval.Void
                 }
             }
-            let sym: String = ctx->fresh("simd_sum")
+            let sym: String = ctx->fresh("simd_red")
             ctx.decls->push("(declare-const ${sym} Int)")
-            ctx.facts->push(callee.ret_kind.smt_in_range(sym))
-            return Sval.Int{ smt: own sym, kind: callee.ret_kind }
+            ctx.facts->push(rk.smt_in_range(sym))
+            return Sval.Int{ smt: own sym, kind: rk }
+        }
+        CalleeKind.SimdMaskBool => {
+            for a in arg_ids {
+                ctx->eval_expr(unit, contracts, a, mut env)
+                if ctx.fail_kind != null {
+                    return Sval.Void
+                }
+            }
+            let sym: String = ctx->fresh("simd_mask")
+            ctx.decls->push("(declare-const ${sym} Bool)")
+            return Sval.Bool{ smt: own sym }
         }
         CalleeKind.UnsupportedCall => {
             ctx->abort(

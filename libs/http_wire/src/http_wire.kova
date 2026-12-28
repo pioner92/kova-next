@@ -1,0 +1,600 @@
+//! Verified zero-allocation HTTP/1.1 loopback security, middleware CSRF/Origin/Host validation,
+//! and SSE wire-framing primitives.
+//!
+//! Reused across both `aq_pilot` and `aq-engine` (`crates/engine/src/http/middleware.rs`) with
+//! zero heap allocations and full Z3+cvc5 panic-freedom & security-invariant proofs.
+
+import std
+
+pub const MAX_HTTP_BODY_BYTES: u64 = 65536
+pub const MAX_HTTP_HEAD_BYTES: usize = 16384
+
+/// Outcome of the loopback HTTP middleware security gate (`crates/engine/src/http/middleware.rs`).
+pub enum MiddlewareVerdict implements std::Equality {
+    Allow,
+    InvalidHost,
+    ForbiddenOrigin,
+    CrossSiteRejected,
+    MissingCsrf,
+}
+
+/// Classification of one Server-Sent Events (SSE) wire line (without trailing `\r`/`\n`).
+pub enum SseLineKind implements std::Equality {
+    EmptyDispatch,
+    Comment,
+    Data,
+    Event,
+    Id,
+    Retry,
+    Unknown,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn is_ascii_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12)
+fn is_ascii_trim_ws(b: u8) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= bs.len()
+fn trimmed_start(bs: []u8) usize {
+    let n: usize = bs.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && is_ascii_trim_ws(bs[lo]) {
+        lo += 1
+    }
+    return lo
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= bs.len()
+//@ ensures lo <= result && result <= bs.len()
+fn trimmed_end(bs: []u8, lo: usize) usize {
+    var hi: usize = bs.len()
+    //@ invariant lo <= hi && hi <= bs.len()
+    //@ decreases hi - lo
+    for hi > lo && is_ascii_trim_ws(bs[hi - 1]) {
+        hi -= 1
+    }
+    return hi
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures result ==> (hi - lo == lit.len())
+fn eq_slice_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    if hi - lo != lit.len() {
+        return false
+    }
+    let m: usize = lit.len()
+    var i: usize = 0
+    //@ invariant i <= m
+    //@ decreases m - i
+    for i < m {
+        if bs[lo + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures result ==> (hi - lo >= lit.len())
+fn starts_with_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    if hi - lo < lit.len() {
+        return false
+    }
+    let m: usize = lit.len()
+    var i: usize = 0
+    //@ invariant i <= m
+    //@ decreases m - i
+    for i < m {
+        if bs[lo + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Checks whether `bs[lo..<hi]` is the exact canonical base-10 decimal spelling of `port`
+/// (matching Rust `format!("{port}")`: no leading zeros unless `port == 0` -> `"0"`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures (hi == lo || hi - lo > 5) ==> !result
+fn eq_u16_decimal(bs: []u8, lo: usize, hi: usize, port: u16) bool {
+    let n: usize = hi - lo
+    if n == 0 || n > 5 {
+        return false
+    }
+    if n > 1 && bs[lo] == 48 {
+        return false
+    }
+    var i: usize = lo
+    var val: u32 = 0
+    //@ invariant lo <= i && i <= hi
+    //@ invariant val <= 65535
+    //@ decreases hi - i
+    for i < hi {
+        let b: u8 = bs[i]
+        if !is_ascii_digit(b) {
+            return false
+        }
+        let next_val: u32 = val * 10 + u32(b - 48)
+        if next_val > 65535 {
+            return false
+        }
+        val = next_val
+        i += 1
+    }
+    return val == u32(port)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures colon_idx == host.len() ==> result
+//@ ensures colon_idx > host.len() ==> !result
+//@ ensures (colon_idx < host.len() && host[colon_idx] != 58) ==> !result
+//@ ensures (colon_idx < host.len() && colon_idx + 1 == host.len()) ==> !result
+//@ ensures (colon_idx + 6 < host.len()) ==> !result
+//@ ensures (result && colon_idx < host.len()) ==> (forall j in (colon_idx + 1)..<host.len(): host[j] >= 48 && host[j] <= 57)
+fn is_valid_port_suffix(host: []u8, colon_idx: usize) bool {
+    let n: usize = host.len()
+    if colon_idx == n {
+        return true
+    }
+    if colon_idx > n || host[colon_idx] != 58 {
+        return false
+    }
+    let start: usize = colon_idx + 1
+    if start >= n || n - start > 5 {
+        return false
+    }
+    var i: usize = start
+    var port_val: u32 = 0
+    //@ invariant start <= i && i <= n
+    //@ invariant port_val <= 65535
+    //@ invariant forall j in start..<i: host[j] >= 48 && host[j] <= 57
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = host[i]
+        if !is_ascii_digit(b) {
+            return false
+        }
+        let next_val: u32 = port_val * 10 + u32(b - 48)
+        if next_val > 65535 {
+            return false
+        }
+        port_val = next_val
+        i += 1
+    }
+    return port_val >= 1 && port_val <= 65535
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == lo || b == hi)
+fn eq_ci(b: u8, lo: u8, hi: u8) bool {
+    return b == lo || b == hi
+}
+
+/// Allows only `127.0.0.1`, `localhost`, or `[::1]` (optionally with `:<port>` in `1..=65535`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures host.len() < 5 ==> !result
+//@ ensures host.len() > 15 ==> !result
+//@ ensures result ==> (host[0] == 49 || host[0] == 108 || host[0] == 76 || host[0] == 91)
+pub fn is_loopback_host(host: []u8) bool {
+    let n: usize = host.len()
+    if n < 5 || n > 15 {
+        return false
+    }
+    if host[0] == 91 && host[1] == 58 && host[2] == 58 && host[3] == 49 && host[4] == 93 {
+        return is_valid_port_suffix(host, 5)
+    }
+    if n < 9 {
+        return false
+    }
+    if host[0] == 49 && host[1] == 50 && host[2] == 55 && host[3] == 46 {
+        if host[4] == 48 && host[5] == 46 && host[6] == 48 && host[7] == 46 && host[8] == 49 {
+            return is_valid_port_suffix(host, 9)
+        }
+    }
+    if eq_ci(host[0], 108, 76) && eq_ci(host[1], 111, 79) && eq_ci(host[2], 99, 67) {
+        if eq_ci(host[3], 97, 65) && eq_ci(host[4], 108, 76) && eq_ci(host[5], 104, 72) {
+            if eq_ci(host[6], 111, 79) && eq_ci(host[7], 115, 83) && eq_ci(host[8], 116, 84) {
+                return is_valid_port_suffix(host, 9)
+            }
+        }
+    }
+    return false
+}
+
+/// Zero-allocation exact `Host` header check for a specific bound port (`crates/engine/src/http/middleware.rs`):
+/// allows `127.0.0.1:<port>` or `localhost:<port>`, plus bare `127.0.0.1`/`localhost` when `bound_port == 80`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures host.len() < 9 ==> !result
+pub fn is_allowed_host_for_port(host: []u8, bound_port: u16) bool {
+    let lo: usize = trimmed_start(host)
+    let hi: usize = trimmed_end(host, lo)
+    let len: usize = hi - lo
+    if len < 9 || len > 15 {
+        return false
+    }
+    let is_loopback_prefix: bool = (
+        starts_with_range(host, lo, hi, "127.0.0.1".bytes())
+        || starts_with_range(host, lo, hi, "localhost".bytes())
+    )
+    if !is_loopback_prefix {
+        return false
+    }
+    if len == 9 {
+        return bound_port == 80
+    }
+    if host[lo + 9] != 58 {
+        return false
+    }
+    return eq_u16_decimal(host, lo + 10, hi, bound_port)
+}
+
+/// Zero-allocation exact `Origin` header check for a specific bound port (`crates/engine/src/http/middleware.rs`):
+/// allows strictly `http://127.0.0.1:<port>` or `http://localhost:<port>`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures origin.len() < 18 ==> !result
+pub fn is_allowed_origin_for_port(origin: []u8, bound_port: u16) bool {
+    let lo: usize = trimmed_start(origin)
+    let hi: usize = trimmed_end(origin, lo)
+    let len: usize = hi - lo
+    if len < 18 || len > 22 {
+        return false
+    }
+    if !starts_with_range(origin, lo, hi, "http://".bytes()) {
+        return false
+    }
+    let host_lo: usize = lo + 7
+    let is_loopback_prefix: bool = (
+        starts_with_range(origin, host_lo, hi, "127.0.0.1".bytes())
+        || starts_with_range(origin, host_lo, hi, "localhost".bytes())
+    )
+    if !is_loopback_prefix {
+        return false
+    }
+    if origin[host_lo + 9] != 58 {
+        return false
+    }
+    return eq_u16_decimal(origin, host_lo + 10, hi, bound_port)
+}
+
+/// Checks whether `origin` (trimmed of ASCII whitespace) equals literal `"null"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures origin.len() < 4 ==> !result
+pub fn is_null_origin_trimmed(origin: []u8) bool {
+    let lo: usize = trimmed_start(origin)
+    let hi: usize = trimmed_end(origin, lo)
+    return eq_slice_range(origin, lo, hi, "null".bytes())
+}
+
+/// Checks whether a `Sec-Fetch-Site` header value equals ASCII `"cross-site"` (case-insensitive).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures val.len() != 10 ==> !result
+pub fn is_cross_site_fetch_site(val: []u8) bool {
+    if val.len() != 10 {
+        return false
+    }
+    return (
+        (val[0] | 32) == 99
+        && (val[1] | 32) == 114
+        && (val[2] | 32) == 111
+        && (val[3] | 32) == 115
+        && (val[4] | 32) == 115
+        && val[5] == 45
+        && (val[6] | 32) == 115
+        && (val[7] | 32) == 105
+        && (val[8] | 32) == 116
+        && (val[9] | 32) == 101
+    )
+}
+
+/// Checks whether `path` is `/v1/auth/exchange` under `POST`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !is_post ==> !result
+pub fn is_exchange_route(is_post: bool, path: []u8) bool {
+    if !is_post {
+        return false
+    }
+    return eq_slice_range(path, 0, path.len(), "/v1/auth/exchange".bytes())
+}
+
+/// Checks whether `path` carries its own cryptographic proof (`/mcp/control` or `/hooks/*`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures path.len() < 7 ==> !result
+pub fn path_proves_itself(path: []u8) bool {
+    return (
+        eq_slice_range(path, 0, path.len(), "/mcp/control".bytes())
+        || starts_with_range(path, 0, path.len(), "/hooks/".bytes())
+    )
+}
+
+/// Complete loopback HTTP Host/Origin/CSRF middleware decision mirroring
+/// `crates/engine/src/http/middleware.rs::host_origin_csrf_middleware` with zero heap allocations.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_host ==> result == MiddlewareVerdict.InvalidHost
+//@ ensures host.len() < 9 ==> result == MiddlewareVerdict.InvalidHost
+//@ ensures (is_mutating && !is_post && !has_origin && !has_xrw_aq && !has_auth && !has_engine_token && path.len() < 7) ==> result != MiddlewareVerdict.Allow
+pub fn check_engine_middleware(
+    has_host: bool,
+    host: []u8,
+    bound_port: u16,
+    has_origin: bool,
+    origin: []u8,
+    is_mutating: bool,
+    is_post: bool,
+    path: []u8,
+    has_sec_fetch_site: bool,
+    sec_fetch_site: []u8,
+    has_xrw_aq: bool,
+    has_auth: bool,
+    has_engine_token: bool,
+) MiddlewareVerdict {
+    if !has_host || !is_allowed_host_for_port(host, bound_port) {
+        return MiddlewareVerdict.InvalidHost
+    }
+
+    let is_exchange: bool = is_exchange_route(is_post, path)
+    var same_origin: bool = false
+    if has_origin {
+        let allowed_file_exchange: bool = is_exchange && is_null_origin_trimmed(origin)
+        let allowed_origin: bool = is_allowed_origin_for_port(origin, bound_port)
+        if !allowed_file_exchange && !allowed_origin {
+            return MiddlewareVerdict.ForbiddenOrigin
+        }
+        same_origin = allowed_origin
+    }
+
+    if is_mutating {
+        if has_sec_fetch_site && is_cross_site_fetch_site(sec_fetch_site) && !is_exchange {
+            return MiddlewareVerdict.CrossSiteRejected
+        }
+        if !is_exchange && !path_proves_itself(path) {
+            if !(has_xrw_aq || has_auth || has_engine_token || same_origin) {
+                return MiddlewareVerdict.MissingCsrf
+            }
+        }
+    }
+
+    return MiddlewareVerdict.Allow
+}
+
+/// Rejects any browser `Origin` header on mutating routes (`POST`, `PUT`, `PATCH`, `DELETE`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (is_mutating && has_origin) ==> !result
+//@ ensures !has_origin ==> result
+//@ ensures result <==> !(is_mutating && has_origin)
+pub fn is_allowed_origin(has_origin: bool, is_mutating: bool) bool {
+    return !(is_mutating && has_origin)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> content_len <= max_bytes
+pub fn check_body_size(content_len: u64, max_bytes: u64) bool {
+    return content_len <= max_bytes
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") ==> result
+//@ ensures (method == "GET" || method == "HEAD" || method == "OPTIONS") ==> !result
+pub fn is_mutating_method(method: String) bool {
+    return method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (method.len() < 3 || method.len() > 6) ==> !result
+pub fn is_mutating_method_bytes(method: []u8) bool {
+    let n: usize = method.len()
+    if n == 3 {
+        return eq_slice_range(method, 0, n, "PUT".bytes())
+    }
+    if n == 4 {
+        return eq_slice_range(method, 0, n, "POST".bytes())
+    }
+    if n == 5 {
+        return eq_slice_range(method, 0, n, "PATCH".bytes())
+    }
+    if n == 6 {
+        return eq_slice_range(method, 0, n, "DELETE".bytes())
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !host_ok ==> result == 403
+//@ ensures (host_ok && is_mutating && has_origin) ==> result == 403
+//@ ensures (host_ok && !(is_mutating && has_origin) && content_len > max_bytes) ==> result == 413
+//@ ensures (result == 200) <==> (host_ok && !(is_mutating && has_origin) && content_len <= max_bytes)
+pub fn check_request_security(
+    host_ok: bool,
+    has_origin: bool,
+    is_mutating: bool,
+    content_len: u64,
+    max_bytes: u64,
+) u16 {
+    if !host_ok || !is_allowed_origin(has_origin, is_mutating) {
+        return 403
+    }
+    if !check_body_size(content_len, max_bytes) {
+        return 413
+    }
+    return 200
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() == 0 ==> result == null
+//@ ensures raw.len() > 18 ==> result == null
+pub fn parse_content_length(raw: []u8) ?u64 {
+    let n: usize = raw.len()
+    if n == 0 || n > 18 {
+        return null
+    }
+    var i: usize = 0
+    var acc: u64 = 0
+    //@ invariant i <= n
+    //@ invariant acc <= 1000000000000000000
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if !is_ascii_digit(b) || acc > 99999999999999999 {
+            return null
+        }
+        acc = acc * 10 + u64(b - 48)
+        i += 1
+    }
+    return acc
+}
+
+/// Finds the byte offset immediately after the first `\r\n\r\n` HTTP header terminator,
+/// searching at most `MAX_HTTP_HEAD_BYTES`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures buf.len() < 4 ==> result == null
+//@ ensures result != null ==> (result >= 4 && result <= buf.len())
+pub fn find_http_head_end(buf: []u8) ?usize {
+    let raw_n: usize = buf.len()
+    if raw_n < 4 {
+        return null
+    }
+    let scan_n: usize
+    if raw_n > MAX_HTTP_HEAD_BYTES {
+        scan_n = MAX_HTTP_HEAD_BYTES
+    } else {
+        scan_n = raw_n
+    }
+    let limit: usize = scan_n - 3
+    var i: usize = 0
+    //@ invariant i <= limit
+    //@ decreases limit - i
+    for i < limit {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return i + 4
+        }
+        i += 1
+    }
+    return null
+}
+
+/// Classifies a single Server-Sent Events (SSE) wire line (stripped of `\r`/`\n`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() == 0 ==> result == SseLineKind.EmptyDispatch
+//@ ensures (line.len() > 0 && line[0] == 58) ==> result == SseLineKind.Comment
+pub fn classify_sse_line(line: []u8) SseLineKind {
+    let n: usize = line.len()
+    if n == 0 {
+        return SseLineKind.EmptyDispatch
+    }
+    if line[0] == 58 {
+        return SseLineKind.Comment
+    }
+    if (
+        eq_slice_range(line, 0, n, "data".bytes()) || starts_with_range(line, 0, n, "data:".bytes())
+    ) {
+        return SseLineKind.Data
+    }
+    if (
+        eq_slice_range(line, 0, n, "event".bytes())
+        || starts_with_range(line, 0, n, "event:".bytes())
+    ) {
+        return SseLineKind.Event
+    }
+    if eq_slice_range(line, 0, n, "id".bytes()) || starts_with_range(line, 0, n, "id:".bytes()) {
+        return SseLineKind.Id
+    }
+    if (
+        eq_slice_range(line, 0, n, "retry".bytes())
+        || starts_with_range(line, 0, n, "retry:".bytes())
+    ) {
+        return SseLineKind.Retry
+    }
+    return SseLineKind.Unknown
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures code == 200 ==> result == "OK"
+//@ ensures code == 400 ==> result == "Bad Request"
+//@ ensures code == 403 ==> result == "Forbidden"
+//@ ensures code == 404 ==> result == "Not Found"
+//@ ensures code == 405 ==> result == "Method Not Allowed"
+//@ ensures code == 409 ==> result == "Conflict"
+//@ ensures code == 413 ==> result == "Payload Too Large"
+//@ ensures code == 429 ==> result == "Too Many Requests"
+//@ ensures code == 500 ==> result == "Internal Server Error"
+pub fn http_status_text(code: u16) String {
+    match code {
+        200 => return "OK"
+        400 => return "Bad Request"
+        403 => return "Forbidden"
+        404 => return "Not Found"
+        405 => return "Method Not Allowed"
+        409 => return "Conflict"
+        413 => return "Payload Too Large"
+        429 => return "Too Many Requests"
+        500 => return "Internal Server Error"
+        _ => return "Error"
+    }
+}

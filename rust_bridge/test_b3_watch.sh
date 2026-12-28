@@ -19,7 +19,7 @@ trap 'rm -rf "$TMPD"' EXIT
 mkdir -p "$TMPD/rust_bridge" "$TMPD/aq_pilot" "$TMPD/libs"
 cp -R "$BRIDGE_ROOT/kova_ffi" "$TMPD/rust_bridge/kova_ffi"
 cp -R "$LANG_ROOT/aq_pilot/core" "$TMPD/aq_pilot/core"
-for lib in civil_time json_guard text_scan; do
+for lib in civil_time http_wire json_guard text_scan; do
   cp -R "$LANG_ROOT/libs/$lib" "$TMPD/libs/$lib"
 done
 
@@ -350,7 +350,7 @@ R5_ROOT="$TMPD/r5_004"
 mkdir -p "$R5_ROOT/rust_bridge" "$R5_ROOT/aq_pilot" "$R5_ROOT/libs" "$R5_ROOT/extra_dep/src"
 cp -R "$BRIDGE_ROOT/kova_ffi" "$R5_ROOT/rust_bridge/kova_ffi"
 cp -R "$LANG_ROOT/aq_pilot/core" "$R5_ROOT/aq_pilot/core"
-for lib in civil_time json_guard text_scan; do
+for lib in civil_time http_wire json_guard text_scan; do
   cp -R "$LANG_ROOT/libs/$lib" "$R5_ROOT/libs/$lib"
 done
 mkdir -p "$R5_ROOT/rust_bridge/rust_crate"
