@@ -489,6 +489,37 @@ else
   fail "S5-15: slice shrinking failed"
 fi
 
+# ---------------------------------------------------------------------------
+# 10. Stage 6: Canonical VIR semantic dump distinguishes choose_min vs choose_max
+# ---------------------------------------------------------------------------
+cat > "$TMP/vir_semantic_choose.kova" <<'EOF'
+//@ ensures result <= x && result <= y
+pub fn choose_min(x: u32, y: u32) u32 {
+    if x < y { return x }
+    return y
+}
+
+//@ ensures result >= x && result >= y
+pub fn choose_max(x: u32, y: u32) u32 {
+    if x > y { return x }
+    return y
+}
+EOF
+VIR_CH_OUT="$("$KPROVE" --dump-vir --no-cache "$TMP/vir_semantic_choose.kova" 2>&1)" || {
+  echo "$VIR_CH_OUT" >&2
+  fail "S5-16: --dump-vir failed on choose_min/choose_max"
+}
+if echo "$VIR_CH_OUT" | grep -q "cond=(x < y)" \
+  && echo "$VIR_CH_OUT" | grep -q "cond=(x > y)" \
+  && echo "$VIR_CH_OUT" | grep -q "return x (val=true)" \
+  && echo "$VIR_CH_OUT" | grep -q "return y (val=true)" \
+  && "$KPROVE" --solver=both --no-cache "$TMP/vir_semantic_choose.kova" >/dev/null 2>&1; then
+  pass "S5-16: canonical VIR distinguishes choose_min (x < y) vs choose_max (x > y) and proves both on Z3+cvc5"
+else
+  echo "$VIR_CH_OUT" >&2
+  fail "S5-16: semantic VIR dump did not distinguish choose_min vs choose_max"
+fi
+
 echo "---------------------------------------------------------------------------"
-echo "Stage 5A+5B-shrink suite: $PASS passed, $FAIL failed"
+echo "Stage 5A+5B-shrink+6 suite: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

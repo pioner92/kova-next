@@ -1918,10 +1918,10 @@ fn (unit: LoadedUnit).find_for_line(min_line: u32, max_line: u32) u32 {
     return min_line
 }
 
-fn (ctx: mut VerifierCtx)->collect_loop_clauses(
+fn (ctx: mut VerifierCtx)->resolve_vir_loop_clauses(
     contracts: BoundContracts,
-    min_line: u32,
-    loop_line: u32,
+    inv_indices: []usize,
+    dec_indices: []usize,
     out_invs: mut List<ContractClause>,
     out_decs: mut List<ContractClause>,
 ) {
@@ -1929,16 +1929,16 @@ fn (ctx: mut VerifierCtx)->collect_loop_clauses(
     if fcs == null {
         return
     }
-    for i, c in fcs.invariants {
-        if !ctx.consumed_invariants.contains(i) && c.line >= min_line && c.line <= loop_line {
-            ctx.consumed_invariants->add(i)
-            out_invs->push(c.clone())
+    for ii in inv_indices {
+        ctx.consumed_invariants->add(ii)
+        if ii < fcs.invariants.len() {
+            out_invs->push(fcs.invariants[ii].clone())
         }
     }
-    for i, c in fcs.decreases {
-        if !ctx.consumed_decreases.contains(i) && c.line >= min_line && c.line <= loop_line {
-            ctx.consumed_decreases->add(i)
-            out_decs->push(c.clone())
+    for di in dec_indices {
+        ctx.consumed_decreases->add(di)
+        if di < fcs.decreases.len() {
+            out_decs->push(fcs.decreases[di].clone())
         }
     }
 }
@@ -1975,21 +1975,26 @@ fn (ctx: mut VerifierCtx)->eval_decreases_int(
     }
 }
 
-fn (ctx: mut VerifierCtx)->exec_loop(
+fn (ctx: mut VerifierCtx)->exec_vir_loop(
     unit: LoadedUnit,
     contracts: BoundContracts,
     entry_params: Map<String, Sval>,
     body: checked::Body,
+    vir_fn: VirFunction,
+    hdr_bb: usize,
     cond_opt: ?checked::ExprId,
-    loop_body: checked::Run<checked::Stmt>,
-    body_end: ?checked::Loc,
-    cursor_line: u32,
+    body_bb: usize,
+    whole_mod_locals: []u32,
+    elem_mod_locals: []u32,
+    mod_ghosts: []String,
+    inv_indices: []usize,
+    dec_indices: []usize,
     loop_line: u32,
     env: mut SymEnv,
 ) {
     var loop_invs = List<ContractClause>.new()
     var loop_decs = List<ContractClause>.new()
-    ctx->collect_loop_clauses(contracts, cursor_line, loop_line, mut loop_invs, mut loop_decs)
+    ctx->resolve_vir_loop_clauses(contracts, inv_indices, dec_indices, mut loop_invs, mut loop_decs)
     if loop_invs.len() == 0 {
         ctx->abort(
             VerdictKind.Unsupported,
@@ -2044,39 +2049,26 @@ fn (ctx: mut VerifierCtx)->exec_loop(
         )
     }
 
-    // 2. Havoc all modified pre-existing locals for an arbitrary iteration
-    // R3-001: Include `mut` side effects in BOTH the loop condition AND the loop body!
-    var whole_mod = Set<u32>.new()
-    var elem_mod = Set<u32>.new()
-    if cond_opt != null {
-        unit.collect_expr_mut_targets(cond_opt, mut whole_mod, mut elem_mod)
-    }
-    unit.collect_modified_locals(loop_body, mut whole_mod, mut elem_mod)
+    // 2. Havoc modified locals & ghosts directly from precomputed VIR LoopHeader summaries!
     var ind_env: SymEnv = env.clone_env()
-    for loc_id in 0..<body.locals.count {
+    for loc_id in whole_mod_locals {
         if !ind_env.locals.contains(loc_id) {
             continue
         }
-        if whole_mod.contains(loc_id) {
-            let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, env.path_cond)
-            if ctx.fail_kind != null {
-                return
-            }
-            ind_env.locals->put(loc_id, own hv)
-        } else if elem_mod.contains(loc_id) {
-            let prev_v: Sval = ind_env.locals.at(loc_id).clone_val()
-            let hv: Sval = ctx->havoc_slice_elems(prev_v, "loop_arr")
-            ind_env.locals->put(loc_id, own hv)
+        let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, env.path_cond)
+        if ctx.fail_kind != null {
+            return
         }
+        ind_env.locals->put(loc_id, own hv)
     }
-
-    // Stage 5A: Havoc any ghost variable updated inside this loop body!
-    let loop_fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
-    var g_end_ln: u32 = loop_line + 1
-    if body_end != null {
-        g_end_ln = body_end.line
+    for loc_id in elem_mod_locals {
+        if !ind_env.locals.contains(loc_id) {
+            continue
+        }
+        let prev_v: Sval = ind_env.locals.at(loc_id).clone_val()
+        let hv: Sval = ctx->havoc_slice_elems(prev_v, "loop_arr")
+        ind_env.locals->put(loc_id, own hv)
     }
-    let mod_ghosts: List<String> = collect_ghost_sets_in_range(loop_fcs_opt, loop_line, g_end_ln)
     for gname in mod_ghosts {
         let prev_g: ?Sval = ind_env.ghosts.get(gname)
         if prev_g != null {
@@ -2171,28 +2163,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
             breaks: List<SymEnv>.new(),
         },
     )
-    var b_min: u32 = loop_line + 1
-    var b_end: ?u32 = null
-    let saved_loop_depth: u32 = ctx.cur_block_depth
-    if body_end != null {
-        b_end = body_end.line
-        let lsp: ?BraceSpan = unit.file_brace_span(
-            ctx.cur_contract_file,
-            body_end.line,
-            body_end.col,
-        )
-        if lsp != null {
-            b_min = lsp.open_line
-            b_end = lsp.close_line
-            ctx.cur_block_depth = lsp.depth
-        } else {
-            ctx.cur_block_depth = saved_loop_depth + 1
-        }
-    } else {
-        ctx.cur_block_depth = saved_loop_depth + 1
-    }
-    ctx->exec_stmts(unit, contracts, entry_params, body, loop_body, b_min, b_end, mut body_env)
-    ctx.cur_block_depth = saved_loop_depth
+    ctx->exec_vir_block(unit, contracts, entry_params, body, vir_fn, body_bb, hdr_bb, mut body_env)
     let popped: ?LoopFrame = ctx.loop_stack->pop()
     if ctx.fail_kind != null {
         return
@@ -2252,13 +2223,20 @@ fn (ctx: mut VerifierCtx)->exec_loop(
     ctx->merge_live_branches(body, exits, mut env)
 }
 
-fn (ctx: mut VerifierCtx)->exec_range_loop(
+fn (ctx: mut VerifierCtx)->exec_vir_range_loop(
     unit: LoadedUnit,
     contracts: BoundContracts,
     entry_params: Map<String, Sval>,
     body: checked::Body,
+    vir_fn: VirFunction,
+    hdr_bb: usize,
     rng: checked::RangeLoop,
-    cursor_line: u32,
+    body_bb: usize,
+    whole_mod_locals: []u32,
+    elem_mod_locals: []u32,
+    mod_ghosts: []String,
+    inv_indices: []usize,
+    dec_indices: []usize,
     loop_line: u32,
     env: mut SymEnv,
 ) {
@@ -2298,7 +2276,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
 
     var loop_invs = List<ContractClause>.new()
     var loop_decs = List<ContractClause>.new()
-    ctx->collect_loop_clauses(contracts, cursor_line, loop_line, mut loop_invs, mut loop_decs)
+    ctx->resolve_vir_loop_clauses(contracts, inv_indices, dec_indices, mut loop_invs, mut loop_decs)
     if loop_decs.len() > 1 {
         ctx->abort(
             VerdictKind.Error,
@@ -2353,30 +2331,32 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
         )
     }
 
-    // 2. Havoc modified outer locals + fresh counter c_sym in [start, end) (or [start, end])
-    var whole_mod = Set<u32>.new()
-    var elem_mod = Set<u32>.new()
-    unit.collect_modified_locals(rng.body, mut whole_mod, mut elem_mod)
+    // 2. Havoc modified outer locals + ghosts directly from VIR LoopHeader summaries
     var body_env: SymEnv = env.clone_env()
     body_env.path_cond = active_base_path.clone()
-    for loc_id in 0..<body.locals.count {
+    for loc_id in whole_mod_locals {
         if !body_env.locals.contains(loc_id) {
             continue
         }
         if rng.counter != null && loc_id == rng.counter {
             continue
         }
-        if whole_mod.contains(loc_id) {
-            let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
-            if ctx.fail_kind != null {
-                return
-            }
-            body_env.locals->put(loc_id, own hv)
-        } else if elem_mod.contains(loc_id) {
-            let prev_v: Sval = body_env.locals.at(loc_id).clone_val()
-            let hv: Sval = ctx->havoc_slice_elems(prev_v, "range_arr")
-            body_env.locals->put(loc_id, own hv)
+        let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
+        if ctx.fail_kind != null {
+            return
         }
+        body_env.locals->put(loc_id, own hv)
+    }
+    for loc_id in elem_mod_locals {
+        if !body_env.locals.contains(loc_id) {
+            continue
+        }
+        if rng.counter != null && loc_id == rng.counter {
+            continue
+        }
+        let prev_v: Sval = body_env.locals.at(loc_id).clone_val()
+        let hv: Sval = ctx->havoc_slice_elems(prev_v, "range_arr")
+        body_env.locals->put(loc_id, own hv)
     }
     let c_sym: String = ctx->fresh("range_i")
     ctx.decls->push("(declare-const ${c_sym} Int)")
@@ -2391,19 +2371,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
     if rng.counter != null {
         body_env.locals->put(rng.counter, Sval.Int{ smt: c_sym.clone(), kind: ik })
     }
-
-    // Stage 5A: Havoc any ghost variable updated inside this range loop body!
-    let rng_fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
-    var rg_end_ln: u32 = loop_line + 1
-    if rng.body_end != null {
-        rg_end_ln = rng.body_end.line
-    }
-    let rng_mod_ghosts: List<String> = collect_ghost_sets_in_range(
-        rng_fcs_opt,
-        loop_line,
-        rg_end_ln,
-    )
-    for gname in rng_mod_ghosts {
+    for gname in mod_ghosts {
         let prev_g: ?Sval = body_env.ghosts.get(gname)
         if prev_g != null {
             match prev_g {
@@ -2488,28 +2456,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             breaks: List<SymEnv>.new(),
         },
     )
-    var b_min: u32 = loop_line + 1
-    var b_end: ?u32 = null
-    let saved_rng_depth: u32 = ctx.cur_block_depth
-    if rng.body_end != null {
-        b_end = rng.body_end.line
-        let rsp: ?BraceSpan = unit.file_brace_span(
-            ctx.cur_contract_file,
-            rng.body_end.line,
-            rng.body_end.col,
-        )
-        if rsp != null {
-            b_min = rsp.open_line
-            b_end = rsp.close_line
-            ctx.cur_block_depth = rsp.depth
-        } else {
-            ctx.cur_block_depth = saved_rng_depth + 1
-        }
-    } else {
-        ctx.cur_block_depth = saved_rng_depth + 1
-    }
-    ctx->exec_stmts(unit, contracts, entry_params, body, rng.body, b_min, b_end, mut body_env)
-    ctx.cur_block_depth = saved_rng_depth
+    ctx->exec_vir_block(unit, contracts, entry_params, body, vir_fn, body_bb, hdr_bb, mut body_env)
     let popped: ?LoopFrame = ctx.loop_stack->pop()
     if ctx.fail_kind != null {
         return
@@ -2612,26 +2559,52 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
                     "(< ${da} ${dec_before})",
                 )
             }
-            // Normal exit: fresh havoc'd modified outer locals with counter == end_smt and all_invs(end_smt)
+            // Normal exit: fresh havoc'd modified outer locals & ghosts with counter == end_smt
             var norm_exit: SymEnv = env.clone_env()
             norm_exit.path_cond = active_base_path.clone()
-            for loc_id in 0..<body.locals.count {
+            for loc_id in whole_mod_locals {
                 if !norm_exit.locals.contains(loc_id) {
                     continue
                 }
                 if rng.counter != null && loc_id == rng.counter {
                     continue
                 }
-                if whole_mod.contains(loc_id) {
-                    let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
-                    if ctx.fail_kind != null {
-                        return
+                let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
+                if ctx.fail_kind != null {
+                    return
+                }
+                norm_exit.locals->put(loc_id, own hv)
+            }
+            for loc_id in elem_mod_locals {
+                if !norm_exit.locals.contains(loc_id) {
+                    continue
+                }
+                if rng.counter != null && loc_id == rng.counter {
+                    continue
+                }
+                let prev_v: Sval = norm_exit.locals.at(loc_id).clone_val()
+                let hv: Sval = ctx->havoc_slice_elems(prev_v, "range_exit_arr")
+                norm_exit.locals->put(loc_id, own hv)
+            }
+            for gname in mod_ghosts {
+                let prev_g: ?Sval = norm_exit.ghosts.get(gname)
+                if prev_g != null {
+                    match prev_g {
+                        Sval.Int => {
+                            let sym: String = ctx->fresh("range_exit_ghost_${gname}")
+                            ctx.decls->push("(declare-const ${sym} Int)")
+                            norm_exit.ghosts->put(
+                                gname.clone(),
+                                Sval.Int{ smt: own sym, kind: IntKind.Isize },
+                            )
+                        }
+                        Sval.Bool => {
+                            let sym: String = ctx->fresh("range_exit_ghost_${gname}")
+                            ctx.decls->push("(declare-const ${sym} Bool)")
+                            norm_exit.ghosts->put(gname.clone(), Sval.Bool{ smt: own sym })
+                        }
+                        _ => {}
                     }
-                    norm_exit.locals->put(loc_id, own hv)
-                } else if elem_mod.contains(loc_id) {
-                    let prev_v: Sval = norm_exit.locals.at(loc_id).clone_val()
-                    let hv: Sval = ctx->havoc_slice_elems(prev_v, "range_exit_arr")
-                    norm_exit.locals->put(loc_id, own hv)
                 }
             }
             if rng.counter != null {
@@ -2996,18 +2969,15 @@ fn (ctx: mut VerifierCtx)->check_equivalent_clause(
         ref_env.locals->put(pi, pv.clone_val())
         ref_entry_params->put(own pname, own pv)
     }
-    var ref_end: ?u32 = null
-    if ref_body.end != null {
-        ref_end = ref_body.end.line
-    }
-    ctx->exec_stmts(
+    let ref_vir: VirFunction = unit.lower_fn_to_vir_opts(contracts, ref_row, false)
+    ctx->exec_vir_block(
         unit,
         contracts,
         ref_entry_params,
         ref_body,
-        ref_body.stmts,
-        ref_line,
-        ref_end,
+        ref_vir,
+        ref_vir.entry_bb,
+        null,
         mut ref_env,
     )
     var ref_rets = List<RetPath>.new()

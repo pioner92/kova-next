@@ -6,7 +6,7 @@ Inspired by Rattle's `THREAT_MODEL.md`: this document lists everything `kprove` 
 
 1. **Kova compiler (`kova 0.3.1`, commit `cf2205dfa6ee`):**
    - We trust `kova_compiler`'s lexer, parser, typechecker (`checker` -> `checked::Module`), optimizer (`opt`), code generator (`mir`), linker, and runtime (`libkova-runtime`).
-   - `kprove` lowers `checked::Module` into an explicit validated Typed CFG Verification IR (`src/vir.kova`, `--dump-vir`, returning exit `4` on any validation error) for CFG validation, lexical proof-statement placement (`//@ assert`, `//@ ghost`, `//@ use`), loop mutation summaries, and acyclic lemma DAG checks, while expression-level symbolic execution runs directly over compiler-checked `checked::Module` expressions (not emitted ARM64/x86-64 machine code).
+   - `kprove` lowers `checked::Module` **once** into a canonical executable Typed CFG Verification IR (`src/vir.kova`, `--dump-vir`, returning exit `4` on any validation error) and executes symbolic VC generation directly over `VirFunction.blocks` (`exec_vir_block`, `exec_vir_switch`, `exec_vir_loop`, `exec_vir_range_loop`) using pre-attached proof statements, precomputed loop mutation summaries, and compiler-checked `checked::ExprId` expression operands (not emitted ARM64/x86-64 machine code).
 2. **SMT solver(s) (`z3 5.5.0`, optional `cvc5 1.5.0`):**
    - By default (`--solver=z3`) we trust Z3 to be sound: if Z3 returns `unsat`, we trust the negated VC has no satisfying assignment.
    - For critical domain code, `--solver=both` runs **two independent SMT solvers** (`z3 5.5.0` and `cvc5 1.5.0`) on every VC and aborts with `UNKNOWN [SOLVER_DISAGREEMENT]` if they disagree, dramatically reducing trust in any single solver implementation.

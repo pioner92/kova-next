@@ -340,12 +340,16 @@ fn (ctx: mut VerifierCtx)->make_fresh_result(
     return Sval.Result{ is_ok: own ok_sym, ok_val: own ov, err_val: own ev }
 }
 
-fn (ctx: mut VerifierCtx)->exec_match(
+fn (ctx: mut VerifierCtx)->exec_vir_switch(
     unit: LoadedUnit,
     contracts: BoundContracts,
     entry_params: Map<String, Sval>,
     body: checked::Body,
+    vir_fn: VirFunction,
     m: checked::Match,
+    arm_bbs: []usize,
+    null_bb: ?usize,
+    join_bb: usize,
     fallback_line: u32,
     env: mut SymEnv,
 ) {
@@ -357,43 +361,21 @@ fn (ctx: mut VerifierCtx)->exec_match(
     var rem_cond: String = env.path_cond.clone()
     var subj: Sval = own subj_raw
 
-    if m.null_block != null {
+    if null_bb != null {
         match subj {
             Sval.Opt => {
-                let nb: checked::Block = unit.module.bodies.block(m.null_block)
-                var nb_min: u32 = fallback_line
-                var nb_end: ?u32 = null
-                let saved_depth_n: u32 = ctx.cur_block_depth
-                if nb.end != null {
-                    nb_end = nb.end.line
-                    let sp: ?BraceSpan = unit.file_brace_span(
-                        ctx.cur_contract_file,
-                        nb.end.line,
-                        nb.end.col,
-                    )
-                    if sp != null {
-                        nb_min = sp.open_line
-                        nb_end = sp.close_line
-                        ctx.cur_block_depth = sp.depth
-                    } else {
-                        ctx.cur_block_depth = saved_depth_n + 2
-                    }
-                } else {
-                    ctx.cur_block_depth = saved_depth_n + 2
-                }
                 var n_env: SymEnv = env.clone_env()
                 n_env.path_cond = smt_and(rem_cond, "(not ${subj.is_some})")
-                ctx->exec_stmts(
+                ctx->exec_vir_block(
                     unit,
                     contracts,
                     entry_params,
                     body,
-                    nb.stmts,
-                    nb_min,
-                    nb_end,
+                    vir_fn,
+                    null_bb,
+                    join_bb,
                     mut n_env,
                 )
-                ctx.cur_block_depth = saved_depth_n
                 if ctx.fail_kind != null {
                     return
                 }
@@ -415,17 +397,15 @@ fn (ctx: mut VerifierCtx)->exec_match(
         }
     }
 
-    let blocks: []checked::Block = unit.module.bodies.block_run(m.blocks)
-    if blocks.len() == 0 {
+    if arm_bbs.len() == 0 {
         ctx->merge_live_branches(body, live_branches, mut env)
         return
     }
     let values: []checked::Values = unit.module.bodies.values_run(m.values)
     let arms: []u32 = unit.module.bodies.word_run(m.arms)
     let strs: []checked::Text = unit.module.bodies.text_run(m.strings)
-    let last_idx: usize = blocks.len() - 1
+    let last_idx: usize = arm_bbs.len() - 1
 
-    var cur_min: u32 = fallback_line
     for bi in 0..<last_idx {
         var arm_cond: String = "false"
         for ki in 0..<values.len() {
@@ -476,13 +456,7 @@ fn (ctx: mut VerifierCtx)->exec_match(
                 match subj {
                     Sval.Int => subj_smt = subj.smt.clone()
                     Sval.Enum => subj_smt = subj.tag_smt.clone()
-                    Sval.Bool => {
-                        if lo_s == "1" {
-                            subj_smt = "(ite ${subj.smt} 1 0)"
-                        } else {
-                            subj_smt = "(ite ${subj.smt} 1 0)"
-                        }
-                    }
+                    Sval.Bool => subj_smt = "(ite ${subj.smt} 1 0)"
                     _ => {
                         ctx->abort(
                             VerdictKind.Unsupported,
@@ -501,71 +475,40 @@ fn (ctx: mut VerifierCtx)->exec_match(
             }
             arm_cond = smt_or(arm_cond, piece)
         }
-        let blk: checked::Block = blocks[bi]
-        var b_min: u32 = cur_min
-        var b_end: ?u32 = null
-        let saved_depth_b: u32 = ctx.cur_block_depth
-        if blk.end != null {
-            b_end = blk.end.line
-            let sp: ?BraceSpan = unit.file_brace_span(
-                ctx.cur_contract_file,
-                blk.end.line,
-                blk.end.col,
-            )
-            if sp != null {
-                b_min = sp.open_line
-                b_end = sp.close_line
-                ctx.cur_block_depth = sp.depth
-            } else {
-                // Single-statement match arm without `{}`: strictly deeper than outer block so
-                // it can NEVER steal unconditional outer-level `//@ assert` clauses (R3-009)!
-                ctx.cur_block_depth = saved_depth_b + 2
-            }
-        } else {
-            ctx.cur_block_depth = saved_depth_b + 2
-        }
         var b_env: SymEnv = env.clone_env()
         b_env.path_cond = smt_and(rem_cond, arm_cond)
-        ctx->exec_stmts(unit, contracts, entry_params, body, blk.stmts, b_min, b_end, mut b_env)
-        ctx.cur_block_depth = saved_depth_b
+        ctx->exec_vir_block(
+            unit,
+            contracts,
+            entry_params,
+            body,
+            vir_fn,
+            arm_bbs[bi],
+            join_bb,
+            mut b_env,
+        )
         if ctx.fail_kind != null {
             return
         }
         if !b_env.terminated {
             live_branches->push(own b_env)
         }
-        if b_end != null {
-            cur_min = b_end
-        }
         rem_cond = smt_and(rem_cond, "(not ${arm_cond})")
     }
 
     // Last arm (catch-all or remaining variant) runs under `rem_cond`
-    let last_blk: checked::Block = blocks[last_idx]
-    var l_min: u32 = cur_min
-    var l_end: ?u32 = null
-    let saved_depth_l: u32 = ctx.cur_block_depth
-    if last_blk.end != null {
-        l_end = last_blk.end.line
-        let sp: ?BraceSpan = unit.file_brace_span(
-            ctx.cur_contract_file,
-            last_blk.end.line,
-            last_blk.end.col,
-        )
-        if sp != null {
-            l_min = sp.open_line
-            l_end = sp.close_line
-            ctx.cur_block_depth = sp.depth
-        } else {
-            ctx.cur_block_depth = saved_depth_l + 2
-        }
-    } else {
-        ctx.cur_block_depth = saved_depth_l + 2
-    }
     var l_env: SymEnv = env.clone_env()
     l_env.path_cond = own rem_cond
-    ctx->exec_stmts(unit, contracts, entry_params, body, last_blk.stmts, l_min, l_end, mut l_env)
-    ctx.cur_block_depth = saved_depth_l
+    ctx->exec_vir_block(
+        unit,
+        contracts,
+        entry_params,
+        body,
+        vir_fn,
+        arm_bbs[last_idx],
+        join_bb,
+        mut l_env,
+    )
     if ctx.fail_kind != null {
         return
     }
