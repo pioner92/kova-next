@@ -80,11 +80,33 @@ pub struct WebSessionRow {
     pub expires_at_ms: u64,
 }
 
+pub struct ExecutionRow {
+    pub id: String,
+    pub project_id: String,
+    pub agent_id: String,
+    pub command_redacted: String,
+    pub cwd_rel: String,
+    pub pid: u32,
+    pub state: String,
+    pub exit_code: ?i64,
+    pub signal_num: ?i64,
+    pub output_preview: String,
+    pub started_at_ms: u64,
+    pub finished_at_ms: ?u64,
+    pub timeout_ms: u64,
+}
+
+pub struct ExecutionEventResult {
+    pub execution: ExecutionRow,
+    pub event: JournalEventRow,
+}
+
 pub struct EngineStore {
     pub db: sqlite::Db,
     pub project_counter: u64,
     pub agent_counter: u64,
     pub task_counter: u64,
+    pub exec_counter: u64,
 }
 
 //@ no_alloc
@@ -169,17 +191,62 @@ pub fn (t: TaskRow).format_task_json() String {
 }
 
 //@ effects c
+pub fn (e: ExecutionRow).format_execution_json() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{}"
+    }
+    w->set_str("id", e.id)
+    w->set_str("project_id", e.project_id)
+    w->set_str("agent_id", e.agent_id)
+    w->set_str("command_redacted", e.command_redacted)
+    w->set_str("cwd_rel", e.cwd_rel)
+    w->set_u64("pid", u64(e.pid))
+    w->set_str("state", e.state)
+    if e.exit_code == null {
+        w->set_null("exit_code")
+    } else {
+        w->set_i64("exit_code", e.exit_code)
+    }
+    if e.signal_num == null {
+        w->set_null("signal_num")
+    } else {
+        w->set_i64("signal_num", e.signal_num)
+    }
+    w->set_str("output_preview", e.output_preview)
+    w->set_u64("started_at_ms", e.started_at_ms)
+    if e.finished_at_ms == null {
+        w->set_null("finished_at_ms")
+    } else {
+        w->set_u64("finished_at_ms", e.finished_at_ms)
+    }
+    w->set_u64("timeout_ms", e.timeout_ms)
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{}"
+    }
+    return out
+}
+
+//@ effects c
 pub fn EngineStore.open(path: String) EngineStore!StoreError {
     let opened: sqlite::Db!sqlite::SqlError = sqlite::Db.open(path)
     if opened.error != null {
         return map_sql_err(opened.error)
     }
-    var store = EngineStore{ db: own opened, project_counter: 0, agent_counter: 0, task_counter: 0 }
+    var store = EngineStore{
+        db: own opened,
+        project_counter: 0,
+        agent_counter: 0,
+        task_counter: 0,
+        exec_counter: 0,
+    }
     try store->exec_sql("PRAGMA foreign_keys = ON;")
     try store->migrate()
     store.project_counter = try store->count_projects()
     store.agent_counter = try store->count_agents()
     store.task_counter = try store->count_tasks()
+    store.exec_counter = try store->count_executions()
     return store
 }
 
@@ -252,6 +319,19 @@ fn bind_i64(st: mut sqlite::Stmt, idx: i32, val: i64) !StoreError {
 }
 
 //@ effects c
+fn bind_opt_i64(st: mut sqlite::Stmt, idx: i32, val: ?i64) !StoreError {
+    let r: !sqlite::SqlError
+    if val == null {
+        r = st->bind_null(idx)
+    } else {
+        r = st->bind_i64(idx, val)
+    }
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+//@ effects c
 fn step_stmt(st: mut sqlite::Stmt) sqlite::StepStatus!StoreError {
     let r: sqlite::StepStatus!sqlite::SqlError = st->step()
     if r.error != null {
@@ -266,6 +346,26 @@ fn read_opt_text(st: mut sqlite::Stmt, col: i32) ?String {
         return null
     }
     return st->col_text(col)
+}
+
+//@ effects c
+fn read_opt_i64(st: mut sqlite::Stmt, col: i32) ?i64 {
+    if st->col_is_null(col) {
+        return null
+    }
+    return st->col_i64(col)
+}
+
+//@ effects c
+fn read_opt_u64(st: mut sqlite::Stmt, col: i32) ?u64 {
+    if st->col_is_null(col) {
+        return null
+    }
+    let v: i64 = st->col_i64(col)
+    if v < 0 {
+        return 0
+    }
+    return u64(v)
 }
 
 //@ effects c
@@ -323,13 +423,29 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
             expires_at_ms INTEGER NOT NULL,
             created_at_ms INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS executions (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            command_redacted TEXT NOT NULL,
+            cwd_rel TEXT NOT NULL,
+            pid INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL,
+            exit_code INTEGER,
+            signal_num INTEGER,
+            output_preview TEXT NOT NULL DEFAULT '',
+            started_at_ms INTEGER NOT NULL,
+            finished_at_ms INTEGER,
+            timeout_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_executions_state ON executions(state);
         CREATE TABLE IF NOT EXISTS journal_events (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             event_type TEXT NOT NULL,
             payload_json TEXT NOT NULL,
             created_at_ms INTEGER NOT NULL
         );
-        INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '2');
+        INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '3');
         """)
 }
 
@@ -1178,4 +1294,501 @@ pub fn (s: mut EngineStore)->foreign_keys_enabled() bool!StoreError {
         return false
     }
     return st->col_i64(0) != 0
+}
+
+// --- Supervised Executions Persistence & Startup Crash Reconciliation ---
+
+//@ effects c
+fn read_execution_row(st: mut sqlite::Stmt) ExecutionRow {
+    let id: String = st->col_text(0)
+    let project_id: String = st->col_text(1)
+    let agent_id: String = st->col_text(2)
+    let cmd_redacted: String = st->col_text(3)
+    let cwd_rel: String = st->col_text(4)
+    let pid_i: i64 = st->col_i64(5)
+    var pid_u: u32 = 0
+    if pid_i > 0 {
+        pid_u = u32(pid_i)
+    }
+    let state: String = st->col_text(6)
+    let exit_code: ?i64 = read_opt_i64(mut st, 7)
+    let signal_num: ?i64 = read_opt_i64(mut st, 8)
+    let output_preview: String = st->col_text(9)
+    let started_i: i64 = st->col_i64(10)
+    var started_u: u64 = 0
+    if started_i > 0 {
+        started_u = u64(started_i)
+    }
+    let finished_at_ms: ?u64 = read_opt_u64(mut st, 11)
+    let timeout_i: i64 = st->col_i64(12)
+    var timeout_u: u64 = 0
+    if timeout_i > 0 {
+        timeout_u = u64(timeout_i)
+    }
+    return ExecutionRow{
+        id: own id,
+        project_id: own project_id,
+        agent_id: own agent_id,
+        command_redacted: own cmd_redacted,
+        cwd_rel: own cwd_rel,
+        pid: pid_u,
+        state: own state,
+        exit_code: exit_code,
+        signal_num: signal_num,
+        output_preview: own output_preview,
+        started_at_ms: started_u,
+        finished_at_ms: finished_at_ms,
+        timeout_ms: timeout_u,
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->prepare_execution_tx(
+    exec_id: String,
+    project_id: String,
+    agent_id: String,
+    command_redacted: String,
+    cwd_rel: String,
+    timeout_ms: u64,
+    token_sha256: String,
+    token_expires_at_ms: u64,
+    now_ms: u64,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO executions(id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, 'queued', NULL, NULL, '', ?6, NULL, ?7)",
+    )
+    try bind_text(mut st, 1, exec_id)
+    try bind_text(mut st, 2, project_id)
+    try bind_text(mut st, 3, agent_id)
+    try bind_text(mut st, 4, command_redacted)
+    try bind_text(mut st, 5, cwd_rel)
+    try bind_i64(mut st, 6, i64(now_ms))
+    try bind_i64(mut st, 7, i64(timeout_ms))
+    try step_stmt(mut st)
+
+    try s->insert_token_tx(token_sha256, exec_id, agent_id, project_id, token_expires_at_ms, now_ms)
+}
+
+/// Atomically persists a `queued` execution row AND its SHA-256 execution-scoped MCP token hash
+/// BEFORE `fork()` so a fast child can never race ahead of token insertion.
+//@ effects c
+pub fn (s: mut EngineStore)->prepare_execution_with_token(
+    project_id: String,
+    agent_id: String,
+    command_redacted: String,
+    cwd_rel: String,
+    timeout_ms: u64,
+    token_sha256: String,
+    token_expires_at_ms: u64,
+    now_ms: u64,
+) ExecutionRow!StoreError {
+    if !is_valid_sha256_hex(token_sha256.bytes()) {
+        return StoreError.InvalidInput
+    }
+    let next_num: u64 = s.exec_counter + 1
+    let rand_suf: ?String = net_random_hex(4)
+    let suffix: String
+    if rand_suf != null {
+        suffix = rand_suf
+    } else {
+        suffix = "00000000"
+    }
+    let exec_id: String = "exec-${next_num}-${suffix}"
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: !StoreError = s->prepare_execution_tx(
+        exec_id,
+        project_id,
+        agent_id,
+        command_redacted,
+        cwd_rel,
+        timeout_ms,
+        token_sha256,
+        token_expires_at_ms,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    s.exec_counter = next_num
+    return ExecutionRow{
+        id: own exec_id,
+        project_id: project_id.clone(),
+        agent_id: agent_id.clone(),
+        command_redacted: command_redacted.clone(),
+        cwd_rel: cwd_rel.clone(),
+        pid: 0,
+        state: "queued",
+        exit_code: null,
+        signal_num: null,
+        output_preview: "",
+        started_at_ms: now_ms,
+        finished_at_ms: null,
+        timeout_ms: timeout_ms,
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->mark_execution_running_tx(
+    exec_id: String,
+    pid: u32,
+    payload_json: String,
+    now_ms: u64,
+) u64!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "UPDATE executions SET pid = ?1, state = 'running' WHERE id = ?2",
+    )
+    try bind_i64(mut st, 1, i64(pid))
+    try bind_text(mut st, 2, exec_id)
+    try step_stmt(mut st)
+    return try s->append_journal_in_tx("execution.started", payload_json, now_ms)
+}
+
+/// Transitions a spawned execution to `running` with its OS PID and appends `execution.started`
+/// inside one linear `TxToken` transaction.
+//@ effects c
+pub fn (s: mut EngineStore)->mark_execution_running(
+    row: ExecutionRow,
+    pid: u32,
+    now_ms: u64,
+) ExecutionEventResult!StoreError {
+    let running = ExecutionRow{
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        agent_id: row.agent_id.clone(),
+        command_redacted: row.command_redacted.clone(),
+        cwd_rel: row.cwd_rel.clone(),
+        pid: pid,
+        state: "running",
+        exit_code: null,
+        signal_num: null,
+        output_preview: row.output_preview.clone(),
+        started_at_ms: row.started_at_ms,
+        finished_at_ms: null,
+        timeout_ms: row.timeout_ms,
+    }
+    let payload_json: String = running.format_execution_json()
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let seq_res: u64!StoreError = s->mark_execution_running_tx(
+        running.id,
+        pid,
+        payload_json,
+        now_ms,
+    )
+    if seq_res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return seq_res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return ExecutionEventResult{
+        execution: own running,
+        event: JournalEventRow{
+            seq: seq_res,
+            event_type: "execution.started",
+            payload_json: own payload_json,
+            created_at_ms: now_ms,
+        },
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->abort_failed_spawn_tx(exec_id: String) !StoreError {
+    try s->revoke_token_tx(exec_id)
+    var st: sqlite::Stmt = try s->prep("DELETE FROM executions WHERE id = ?1")
+    try bind_text(mut st, 1, exec_id)
+    try step_stmt(mut st)
+}
+
+/// Cleans up the prepared execution row and immediately revokes its MCP token if spawn failed.
+//@ effects c
+pub fn (s: mut EngineStore)->abort_failed_spawn(exec_id: String) !StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: !StoreError = s->abort_failed_spawn_tx(exec_id)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->append_exec_output_tx(
+    exec_id: String,
+    new_preview: String,
+    payload_json: String,
+    now_ms: u64,
+) u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("UPDATE executions SET output_preview = ?1 WHERE id = ?2")
+    try bind_text(mut st, 1, new_preview)
+    try bind_text(mut st, 2, exec_id)
+    try step_stmt(mut st)
+    return try s->append_journal_in_tx("execution.output", payload_json, now_ms)
+}
+
+/// Updates `executions.output_preview` and appends an `execution.output` journal event.
+//@ effects c
+pub fn (s: mut EngineStore)->append_execution_output(
+    exec_id: String,
+    stream_name: String,
+    chunk: String,
+    new_preview: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return StoreError.InvalidInput
+    }
+    w->set_str("execution_id", exec_id)
+    w->set_str("stream", stream_name)
+    w->set_str("chunk", chunk)
+    w->set_u64("created_at_ms", now_ms)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return StoreError.InvalidInput
+    }
+    let payload_json: String = own encoded
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let seq_res: u64!StoreError = s->append_exec_output_tx(
+        exec_id,
+        new_preview,
+        payload_json,
+        now_ms,
+    )
+    if seq_res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return seq_res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return JournalEventRow{
+        seq: seq_res,
+        event_type: "execution.output",
+        payload_json: own payload_json,
+        created_at_ms: now_ms,
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->get_execution_in_tx(exec_id: String) ?ExecutionRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms FROM executions WHERE id = ?1",
+    )
+    try bind_text(mut st, 1, exec_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return read_execution_row(mut st)
+}
+
+//@ effects c
+fn (s: mut EngineStore)->finish_execution_tx(
+    exec_id: String,
+    final_state: ExecState,
+    exit_code: ?i64,
+    signal_num: ?i64,
+    output_preview: String,
+    finished_at_ms: u64,
+) ExecutionEventResult!StoreError {
+    let state_str: String = final_state.exec_state_name()
+    let ev_type: String = final_state.exec_state_event_type()
+
+    var ust: sqlite::Stmt = try s->prep(
+        "UPDATE executions SET state = ?1, exit_code = ?2, signal_num = ?3, output_preview = ?4, finished_at_ms = ?5 WHERE id = ?6",
+    )
+    try bind_text(mut ust, 1, state_str)
+    try bind_opt_i64(mut ust, 2, exit_code)
+    try bind_opt_i64(mut ust, 3, signal_num)
+    try bind_text(mut ust, 4, output_preview)
+    try bind_i64(mut ust, 5, i64(finished_at_ms))
+    try bind_text(mut ust, 6, exec_id)
+    try step_stmt(mut ust)
+
+    // Automatically revoke execution-scoped MCP token in the same atomic transaction!
+    try s->revoke_token_tx(exec_id)
+
+    let row_opt: ?ExecutionRow = try s->get_execution_in_tx(exec_id)
+    if row_opt == null {
+        return StoreError.NotFound
+    }
+    let row: ExecutionRow = own row_opt
+    let payload_json: String = row.format_execution_json()
+    let seq: u64 = try s->append_journal_in_tx(ev_type, payload_json, finished_at_ms)
+    return ExecutionEventResult{
+        execution: own row,
+        event: JournalEventRow{
+            seq: seq,
+            event_type: own ev_type,
+            payload_json: own payload_json,
+            created_at_ms: finished_at_ms,
+        },
+    }
+}
+
+/// Atomically marks an execution terminal, revokes its execution-scoped MCP bearer token,
+/// and appends the terminal `execution.*` event to `journal_events`.
+//@ effects c
+pub fn (s: mut EngineStore)->finish_execution_and_revoke_token(
+    exec_id: String,
+    final_state: ExecState,
+    exit_code: ?i64,
+    signal_num: ?i64,
+    output_preview: String,
+    finished_at_ms: u64,
+) ExecutionEventResult!StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: ExecutionEventResult!StoreError = s->finish_execution_tx(
+        exec_id,
+        final_state,
+        exit_code,
+        signal_num,
+        output_preview,
+        finished_at_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+fn (s: mut EngineStore)->reconcile_interrupted_tx(now_ms: u64) u64!StoreError {
+    var sel: sqlite::Stmt = try s->prep(
+        "SELECT id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms FROM executions WHERE state IN ('running', 'queued') ORDER BY started_at_ms ASC, id ASC",
+    )
+    var interrupted: List<ExecutionRow> = List<ExecutionRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut sel)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        interrupted->push(read_execution_row(mut sel))
+    }
+
+    var count: u64 = 0
+    var i: usize = 0
+    for i < interrupted.len() {
+        let row: ExecutionRow = interrupted[i]
+        let prev_opt: ?ExecState = parse_exec_state(row.state.bytes())
+        let prev_state: ExecState
+        if prev_opt != null {
+            prev_state = prev_opt
+        } else {
+            prev_state = ExecState.Running
+        }
+        // Formally verified crash-safety transition: Running -> UnknownOutcome, Queued -> Cancelled!
+        let next_state: ExecState = prev_state.reconcile_exec_on_startup()
+        let next_name: String = next_state.exec_state_name()
+        let ev_type: String = next_state.exec_state_event_type()
+
+        var ust: sqlite::Stmt = try s->prep(
+            "UPDATE executions SET state = ?1, finished_at_ms = ?2 WHERE id = ?3",
+        )
+        try bind_text(mut ust, 1, next_name)
+        try bind_i64(mut ust, 2, i64(now_ms))
+        try bind_text(mut ust, 3, row.id)
+        try step_stmt(mut ust)
+
+        try s->revoke_token_tx(row.id)
+
+        let updated = ExecutionRow{
+            id: row.id.clone(),
+            project_id: row.project_id.clone(),
+            agent_id: row.agent_id.clone(),
+            command_redacted: row.command_redacted.clone(),
+            cwd_rel: row.cwd_rel.clone(),
+            pid: row.pid,
+            state: own next_name,
+            exit_code: row.exit_code,
+            signal_num: row.signal_num,
+            output_preview: row.output_preview.clone(),
+            started_at_ms: row.started_at_ms,
+            finished_at_ms: now_ms,
+            timeout_ms: row.timeout_ms,
+        }
+        let payload_json: String = updated.format_execution_json()
+        try s->append_journal_in_tx(ev_type, payload_json, now_ms)
+        count += 1
+        i += 1
+    }
+    return count
+}
+
+/// Startup crash reconciliation: transitions persisted `running` -> `unknown_outcome` and
+/// `queued` -> `cancelled`, revokes their execution-scoped MCP tokens, and appends durable
+/// `journal_events` (`execution.unknown_outcome` / `execution.cancelled`) without EVER retrying.
+//@ effects c
+pub fn (s: mut EngineStore)->reconcile_interrupted_executions(now_ms: u64) u64!StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: u64!StoreError = s->reconcile_interrupted_tx(now_ms)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->list_executions() List<ExecutionRow>!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms FROM executions ORDER BY started_at_ms ASC, id ASC",
+    )
+    var out: List<ExecutionRow> = List<ExecutionRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        out->push(read_execution_row(mut st))
+    }
+    return out
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->get_execution_by_id(exec_id: String) ?ExecutionRow!StoreError {
+    return try s->get_execution_in_tx(exec_id)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->count_executions() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT COUNT(*) FROM executions")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let n: i64 = st->col_i64(0)
+    if n <= 0 {
+        return 0
+    }
+    return u64(n)
 }

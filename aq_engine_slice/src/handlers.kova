@@ -9,6 +9,27 @@ pub const ENGINE_VERSION: String = "0.1.0"
 
 const DUMMY_SHA256_HEX: String = "0000000000000000000000000000000000000000000000000000000000000000"
 
+pub struct ActiveExec {
+    pub handle_id: u64,
+    pub exec_id: String,
+    pub pid: u32,
+    pub started_at_ms: u64,
+    pub timeout_ms: u64,
+    pub grace_ms: u64,
+    pub cancel_requested: bool,
+    pub timed_out: bool,
+    pub term_sent: bool,
+    pub term_sent_at_ms: u64,
+    pub kill_sent: bool,
+    pub output_preview: String,
+}
+
+struct CancelExecResult {
+    found: bool,
+    cancelling: bool,
+    state: String,
+}
+
 pub struct EngineRuntime {
     pub profile: String,
     pub instance_id: String,
@@ -17,10 +38,12 @@ pub struct EngineRuntime {
     pub bound_port: u16,
     pub http_addr: String,
     pub control_socket: String,
+    pub workspace_root: String,
     pub active_executions: u64,
     pub connected_clients: u64,
     pub master_epoch: u64,
     pub require_auth: bool,
+    pub active_procs: List<ActiveExec>,
     pub store: EngineStore,
 }
 
@@ -169,6 +192,44 @@ fn format_tasks_array_json(tasks: []TaskRow) String {
 }
 
 //@ effects c
+fn format_executions_array_json(execs: []ExecutionRow) String {
+    var out: String = "["
+    var i: usize = 0
+    for i < execs.len() {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append(execs[i].format_execution_json())
+        i += 1
+    }
+    out->append("]")
+    return out
+}
+
+//@ effects c
+fn append_bounded_preview(prev: String, chunk: String) String {
+    let prev_bs: []u8 = prev.bytes()
+    if prev_bs.len() >= MAX_OUTPUT_PREVIEW_BYTES {
+        return prev.clone()
+    }
+    let rem: usize = MAX_OUTPUT_PREVIEW_BYTES - prev_bs.len()
+    let ch_bs: []u8 = chunk.bytes()
+    if ch_bs.len() <= rem {
+        var out: String = prev.clone()
+        out->append(chunk)
+        return out
+    }
+    var cut: usize = rem
+    // Avoid splitting a multi-byte UTF-8 sequence.
+    for cut > 0 && (ch_bs[cut] & 192) == 128 {
+        cut -= 1
+    }
+    var out: String = prev.clone()
+    out->append(String.over(ch_bs[0..<cut]))
+    return out
+}
+
+//@ effects c
 pub fn build_http_json_response(status: u16, body: String, extra_header: ?String) String {
     let reason: String = http_wire::http_status_text(status)
     let blen: usize = body.bytes().len()
@@ -222,6 +283,11 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     if tc.error == null {
         task_count = tc
     }
+    var exec_count: u64 = 0
+    let ec: u64!StoreError = rt.store->count_executions()
+    if ec.error == null {
+        exec_count = ec
+    }
     var seq: u64 = 0
     let sq: u64!StoreError = rt.store->latest_journal_seq()
     if sq.error == null {
@@ -253,6 +319,7 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     w->set_u64("projects_count", project_count)
     w->set_u64("agents_count", agent_count)
     w->set_u64("queued_tasks", task_count)
+    w->set_u64("executions_count", exec_count)
     w->set_u64("active_executions", rt.active_executions)
     w->set_u64("connected_clients", rt.connected_clients)
     w->set_u64("latest_seq", seq)
@@ -533,6 +600,26 @@ fn (v: TaskValidateVerdict).task_validate_error_message() String {
     }
 }
 
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+fn (v: ExecValidateVerdict).exec_validate_error_message() String {
+    match v {
+        ExecValidateVerdict.InvalidCommand => {
+            return "invalid command (must be 1..=4096 non-whitespace bytes without NUL)"
+        }
+        ExecValidateVerdict.SecretLeakInCommand => {
+            return "command rejected: secrets or tokens must never appear in command argv"
+        }
+        ExecValidateVerdict.InvalidCwd => {
+            return "invalid cwd_rel (must be relative without traversal, .git, or NUL)"
+        }
+        ExecValidateVerdict.InvalidTimeout => return "invalid timeout_ms (must be 1..=600000)"
+        ExecValidateVerdict.Ok => return "ok"
+    }
+}
+
 //@ effects c
 fn (rt: mut EngineRuntime)->handle_v1_projects_post(body: String) HttpDispatchOutcome {
     let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
@@ -751,6 +838,448 @@ fn (rt: mut EngineRuntime)->handle_v1_tasks_post(body: String) HttpDispatchOutco
         null,
     )
     return http_outcome_with_event(resp, created.event)
+}
+
+// --- Supervised Subprocess Executions HTTP, Control & Poll-Loop Handlers ---
+
+//@ effects c
+fn (rt: mut EngineRuntime)->handle_v1_executions_post(
+    body: String,
+    srv: mut NetServer,
+) HttpDispatchOutcome {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc.error != null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+        )
+    }
+    var cmd_opt: ?String = doc.get_str("command")
+    if cmd_opt == null {
+        cmd_opt = doc.get_str("cmd")
+    }
+    if cmd_opt == null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "missing required string field 'command'"),
+        )
+    }
+    let cmd_str: String = own cmd_opt
+
+    let has_cwd_field: bool = extract_json_field(body, "cwd_rel") != null
+    let cwd_opt: ?String = doc.get_str("cwd_rel")
+    let cwd_rel: String
+    if cwd_opt != null {
+        cwd_rel = own cwd_opt
+    } else if has_cwd_field {
+        return http_outcome(build_http_error_json(400, "invalid_input", "cwd_rel must be a string"))
+    } else {
+        cwd_rel = "."
+    }
+
+    let has_timeout_field: bool = extract_json_field(body, "timeout_ms") != null
+    let timeout_opt: ?u64 = doc.get_u64("timeout_ms")
+    var timeout_ms: u64 = DEFAULT_EXEC_TIMEOUT_MS
+    if timeout_opt != null {
+        timeout_ms = timeout_opt
+    } else if has_timeout_field {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "timeout_ms must be an integer"),
+        )
+    }
+
+    let grace_opt: ?u64 = doc.get_u64("grace_ms")
+    var grace_ms: u64 = DEFAULT_EXEC_GRACE_MS
+    if grace_opt != null {
+        grace_ms = clamp_exec_grace_ms(grace_opt)
+    }
+
+    let proj_opt: ?String = doc.get_str("project_id")
+    let project_id: String
+    if proj_opt != null {
+        project_id = own proj_opt
+    } else {
+        project_id = "proj-default"
+    }
+    if !is_valid_exec_ident(project_id.bytes()) {
+        return http_outcome(build_http_error_json(400, "invalid_input", "invalid project_id"))
+    }
+
+    let agent_opt: ?String = doc.get_str("agent_id")
+    let agent_id: String
+    if agent_opt != null {
+        agent_id = own agent_opt
+    } else {
+        agent_id = "agent-default"
+    }
+    if !is_valid_exec_ident(agent_id.bytes()) {
+        return http_outcome(build_http_error_json(400, "invalid_input", "invalid agent_id"))
+    }
+
+    // Formally verified spawn input & secret-leak guard.
+    let v: ExecValidateVerdict = validate_exec_spawn_inputs(
+        cmd_str.bytes(),
+        cwd_rel.bytes(),
+        timeout_ms,
+    )
+    if v != ExecValidateVerdict.Ok {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", v.exec_validate_error_message()),
+        )
+    }
+
+    if rt.active_procs.len() >= MAX_CONCURRENT_EXECS {
+        return http_outcome(
+            build_http_error_json(
+                429,
+                "too_many_executions",
+                "maximum concurrent supervised executions reached",
+            ),
+        )
+    }
+
+    // Mint automatic per-execution MCP bearer token (ONLY SHA-256 hash stored in SQLite;
+    // plaintext injected strictly via child env AQ_EXEC_TOKEN, NEVER argv/logs/HTTP).
+    let rhex: ?String = net_random_hex(32)
+    if rhex == null {
+        return http_outcome(build_http_error_json(500, "internal", "CSPRNG failure"))
+    }
+    let token_plain: String = "aqmcp_${rhex}"
+    let sha_opt: ?String = net_sha256_hex(token_plain)
+    if sha_opt == null {
+        return http_outcome(build_http_error_json(500, "internal", "SHA-256 failure"))
+    }
+    let token_sha256: String = own sha_opt
+
+    let now_ms: u64 = net_now_ms()
+    let token_expires_at_ms: u64 = now_ms + timeout_ms + grace_ms + 60000
+
+    // Persist queued row + SHA-256 token hash BEFORE fork() so fast children can immediately
+    // call back into POST /mcp/control without racing the database commit.
+    let prep_res: ExecutionRow!StoreError = rt.store->prepare_execution_with_token(
+        project_id,
+        agent_id,
+        cmd_str,
+        cwd_rel,
+        timeout_ms,
+        token_sha256,
+        token_expires_at_ms,
+        now_ms,
+    )
+    if prep_res.error != null {
+        return http_outcome(
+            build_http_error_json(500, "store_error", "failed to prepare execution"),
+        )
+    }
+    let prepared: ExecutionRow = own prep_res
+
+    let engine_url: String = "http://127.0.0.1:${rt.bound_port}"
+    let spawn_res: ProcSpawnResult!ProcSpawnError = srv->proc_spawn(
+        cmd_str,
+        rt.workspace_root,
+        cwd_rel,
+        prepared.id,
+        token_plain,
+        engine_url,
+    )
+    if spawn_res.error != null {
+        let ab: !StoreError = rt.store->abort_failed_spawn(prepared.id)
+        if ab.error != null {}
+        match spawn_res.error {
+            ProcSpawnError.TableFull => {
+                return http_outcome(
+                    build_http_error_json(
+                        429,
+                        "too_many_executions",
+                        "maximum concurrent supervised executions reached",
+                    ),
+                )
+            }
+            ProcSpawnError.InvalidCwd => {
+                return http_outcome(
+                    build_http_error_json(
+                        400,
+                        "invalid_cwd",
+                        "cwd_rel does not exist or escapes workspace root",
+                    ),
+                )
+            }
+            ProcSpawnError.InvalidInput => {
+                return http_outcome(
+                    build_http_error_json(400, "invalid_input", "invalid spawn parameters"),
+                )
+            }
+            ProcSpawnError.SupervisorUnavailable => {
+                return http_outcome(
+                    build_http_error_json(
+                        503,
+                        "supervisor_unavailable",
+                        "subprocess supervisor is not attached",
+                    ),
+                )
+            }
+            ProcSpawnError.SystemError => {
+                return http_outcome(
+                    build_http_error_json(500, "spawn_failed", "failed to spawn child process"),
+                )
+            }
+        }
+    }
+    let spawned: ProcSpawnResult = spawn_res
+
+    let start_ms: u64 = net_now_ms()
+    let started_res: ExecutionEventResult!StoreError = rt.store->mark_execution_running(
+        prepared,
+        spawned.pid,
+        start_ms,
+    )
+    if started_res.error != null {
+        srv->proc_signal_group(spawned.handle_id, true)
+        return http_outcome(
+            build_http_error_json(500, "store_error", "failed to mark execution running"),
+        )
+    }
+    let started: ExecutionEventResult = own started_res
+
+    rt.active_procs->push(
+        ActiveExec{
+            handle_id: spawned.handle_id,
+            exec_id: started.execution.id.clone(),
+            pid: spawned.pid,
+            started_at_ms: start_ms,
+            timeout_ms: timeout_ms,
+            grace_ms: grace_ms,
+            cancel_requested: false,
+            timed_out: false,
+            term_sent: false,
+            term_sent_at_ms: 0,
+            kill_sent: false,
+            output_preview: "",
+        },
+    )
+    rt.active_executions = u64(rt.active_procs.len())
+
+    let exec_json: String = started.execution.format_execution_json()
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"execution\":${exec_json},\"seq\":${started.event.seq}}",
+        null,
+    )
+    return http_outcome_with_event(resp, started.event)
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->request_cancel_execution(
+    exec_id: String,
+    srv: mut NetServer,
+) CancelExecResult {
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        if rt.active_procs[i].exec_id == exec_id {
+            rt.active_procs[i].cancel_requested = true
+            if !rt.active_procs[i].term_sent {
+                srv->proc_signal_group(rt.active_procs[i].handle_id, false)
+                rt.active_procs[i].term_sent = true
+                rt.active_procs[i].term_sent_at_ms = net_now_ms()
+            }
+            return CancelExecResult{ found: true, cancelling: true, state: "running" }
+        }
+        i += 1
+    }
+    let row_res: ?ExecutionRow!StoreError = rt.store->get_execution_by_id(exec_id)
+    if row_res.error != null || row_res == null {
+        return CancelExecResult{ found: false, cancelling: false, state: "" }
+    }
+    let row: ExecutionRow = own row_res
+    return CancelExecResult{ found: true, cancelling: false, state: own row.state }
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_proc_output(
+    handle_id: u64,
+    stream_name: String,
+    chunk: String,
+    srv: mut NetServer,
+) {
+    var idx: usize = 0
+    var found: bool = false
+    for idx < rt.active_procs.len() {
+        if rt.active_procs[idx].handle_id == handle_id {
+            found = true
+            break
+        }
+        idx += 1
+    }
+    if !found {
+        return
+    }
+    let new_prev: String = append_bounded_preview(rt.active_procs[idx].output_preview, chunk)
+    rt.active_procs[idx].output_preview = new_prev.clone()
+    let exec_id: String = rt.active_procs[idx].exec_id.clone()
+    let ev_res: JournalEventRow!StoreError = rt.store->append_execution_output(
+        exec_id,
+        stream_name,
+        chunk,
+        new_prev,
+        net_now_ms(),
+    )
+    if ev_res.error == null {
+        let frame_opt: ?String = ev_res.format_sse_event_frame()
+        if frame_opt != null {
+            srv->sse_broadcast(frame_opt)
+            rt.connected_clients = srv.sse_client_count()
+        }
+    }
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_proc_exited(
+    handle_id: u64,
+    exit_code: i32,
+    signal_num: i32,
+    srv: mut NetServer,
+) {
+    var found_idx: usize = 0
+    var found: bool = false
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        if rt.active_procs[i].handle_id == handle_id {
+            found_idx = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        return
+    }
+
+    let exec_id: String = rt.active_procs[found_idx].exec_id.clone()
+    let cancel_req: bool = rt.active_procs[found_idx].cancel_requested
+    let timed_out: bool = rt.active_procs[found_idx].timed_out
+    let preview: String = rt.active_procs[found_idx].output_preview.clone()
+
+    var remaining: List<ActiveExec> = List<ActiveExec>.new()
+    var j: usize = 0
+    for j < rt.active_procs.len() {
+        if j != found_idx {
+            let item: ActiveExec = rt.active_procs[j]
+            remaining->push(
+                ActiveExec{
+                    handle_id: item.handle_id,
+                    exec_id: item.exec_id.clone(),
+                    pid: item.pid,
+                    started_at_ms: item.started_at_ms,
+                    timeout_ms: item.timeout_ms,
+                    grace_ms: item.grace_ms,
+                    cancel_requested: item.cancel_requested,
+                    timed_out: item.timed_out,
+                    term_sent: item.term_sent,
+                    term_sent_at_ms: item.term_sent_at_ms,
+                    kill_sent: item.kill_sent,
+                    output_preview: item.output_preview.clone(),
+                },
+            )
+        }
+        j += 1
+    }
+    rt.active_procs = own remaining
+    rt.active_executions = u64(rt.active_procs.len())
+
+    let final_state: ExecState = classify_exec_exit_state(
+        cancel_req,
+        timed_out,
+        exit_code,
+        signal_num,
+    )
+    var exit_opt: ?i64 = null
+    if signal_num == 0 && exit_code >= 0 {
+        exit_opt = i64(exit_code)
+    }
+    var sig_opt: ?i64 = null
+    if signal_num > 0 {
+        sig_opt = i64(signal_num)
+    }
+
+    let fin_res: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
+        exec_id,
+        final_state,
+        exit_opt,
+        sig_opt,
+        preview,
+        net_now_ms(),
+    )
+    if fin_res.error == null {
+        let frame_opt: ?String = fin_res.event.format_sse_event_frame()
+        if frame_opt != null {
+            srv->sse_broadcast(frame_opt)
+            rt.connected_clients = srv.sse_client_count()
+        }
+    }
+}
+
+/// Evaluates verified timeout & SIGTERM -> SIGKILL grace escalation for all running executions.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->tick_execution_timeouts(srv: mut NetServer) {
+    if rt.active_procs.len() == 0 {
+        return
+    }
+    let now_ms: u64 = net_now_ms()
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        if !rt.active_procs[i].kill_sent {
+            let elapsed_ms: u64 = saturating_elapsed_ms(now_ms, rt.active_procs[i].started_at_ms)
+            var grace_elapsed_ms: u64 = 0
+            if rt.active_procs[i].term_sent {
+                grace_elapsed_ms = saturating_elapsed_ms(now_ms, rt.active_procs[i].term_sent_at_ms)
+            }
+            let act: ExecTimeoutAction = decide_exec_timeout_action(
+                elapsed_ms,
+                rt.active_procs[i].timeout_ms,
+                rt.active_procs[i].term_sent,
+                grace_elapsed_ms,
+                rt.active_procs[i].grace_ms,
+            )
+            match act {
+                ExecTimeoutAction.SendSigTerm => {
+                    rt.active_procs[i].timed_out = true
+                    rt.active_procs[i].term_sent = true
+                    rt.active_procs[i].term_sent_at_ms = now_ms
+                    srv->proc_signal_group(rt.active_procs[i].handle_id, false)
+                }
+                ExecTimeoutAction.SendSigKill => {
+                    rt.active_procs[i].kill_sent = true
+                    srv->proc_signal_group(rt.active_procs[i].handle_id, true)
+                }
+                ExecTimeoutAction.None => {}
+            }
+        }
+        i += 1
+    }
+}
+
+/// Cleanly terminates all running child process groups during graceful daemon shutdown
+/// (SIGTERM / forced stop) and updates SQLite rows to `cancelled` + revokes MCP tokens.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->shutdown_active_executions(srv: mut NetServer) {
+    if rt.active_procs.len() == 0 {
+        return
+    }
+    srv->proc_kill_all_and_reap(200)
+    let now_ms: u64 = net_now_ms()
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        let fin: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
+            rt.active_procs[i].exec_id,
+            ExecState.Cancelled,
+            null,
+            null,
+            rt.active_procs[i].output_preview,
+            now_ms,
+        )
+        if fin.error != null {}
+        i += 1
+    }
+    rt.active_procs = List<ActiveExec>.new()
+    rt.active_executions = 0
 }
 
 // --- Embedded Control-Plane MCP (`POST /mcp/control`) ---
@@ -1097,9 +1626,12 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
 }
 
 /// Complete HTTP/1.1 request parser, verified security middleware gate, session cookie + CSRF
-/// gate, and route dispatcher.
+/// gate, and route dispatcher with live supervisor access.
 //@ effects c
-pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) HttpDispatchOutcome {
+pub fn (rt: mut EngineRuntime)->dispatch_http_with_server(
+    raw: String,
+    srv: mut NetServer,
+) HttpDispatchOutcome {
     let bs: []u8 = raw.bytes()
     let head_end_opt: ?usize = http_wire::find_http_head_end(bs)
     if head_end_opt == null {
@@ -1399,6 +1931,68 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) HttpDispatchOutco
             }
             return rt->handle_v1_events(target_str, lei_opt)
         }
+        HttpRoute.V1Executions => {
+            if method == HttpMethod.Get {
+                let execs: List<ExecutionRow>!StoreError = rt.store->list_executions()
+                if execs.error != null {
+                    return http_outcome(
+                        build_http_error_json(500, "store_error", "Failed to read executions"),
+                    )
+                }
+                let arr: String = format_executions_array_json(execs)
+                return http_outcome(
+                    build_http_json_response(200, "{\"ok\":true,\"executions\":${arr}}", null),
+                )
+            }
+            return rt->handle_v1_executions_post(body_str, mut srv)
+        }
+        HttpRoute.V1ExecutionDetail => {
+            let id_sp: Span = extract_execution_id_span(path_slice)
+            if !id_sp.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Execution not found"))
+            }
+            let exec_id: String = String.over(path_slice[id_sp.lo..<id_sp.hi]).clone()
+            let row_res: ?ExecutionRow!StoreError = rt.store->get_execution_by_id(exec_id)
+            if row_res.error != null {
+                return http_outcome(
+                    build_http_error_json(500, "store_error", "Failed to read execution"),
+                )
+            }
+            if row_res == null {
+                return http_outcome(build_http_error_json(404, "not_found", "Execution not found"))
+            }
+            let row: ExecutionRow = own row_res
+            let ej: String = row.format_execution_json()
+            return http_outcome(
+                build_http_json_response(200, "{\"ok\":true,\"execution\":${ej}}", null),
+            )
+        }
+        HttpRoute.V1ExecutionCancel => {
+            let id_sp: Span = extract_execution_id_span(path_slice)
+            if !id_sp.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Execution not found"))
+            }
+            let exec_id: String = String.over(path_slice[id_sp.lo..<id_sp.hi]).clone()
+            let cr: CancelExecResult = rt->request_cancel_execution(exec_id, mut srv)
+            if !cr.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Execution not found"))
+            }
+            let eq: String = json_quote(exec_id)
+            let sq: String = json_quote(cr.state)
+            let cstr: String
+            if cr.cancelling {
+                cstr = "true"
+            } else {
+                cstr = "false"
+            }
+            return http_outcome(
+                build_http_json_response(
+                    200,
+                    "{\"ok\":true,\"execution_id\":${eq},\"cancelling\":${cstr},\"state\":${sq}}",
+                    null,
+                ),
+            )
+        }
         HttpRoute.McpControl => {
             let auth_str: String
             if auth_sp.found {
@@ -1414,9 +2008,19 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) HttpDispatchOutco
     }
 }
 
+/// Standalone HTTP/1.1 dispatcher for unit tests (uses an inert non-spawning `NetServer`).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) HttpDispatchOutcome {
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+    return rt->dispatch_http_with_server(raw, mut inert)
+}
+
 /// Local Unix `control.sock` JSON-line request dispatcher 100% compatible with native Kova `aq_cli`.
 //@ effects c
-pub fn (rt: mut EngineRuntime)->dispatch_control_line(raw_line: String) ControlDispatchOutcome {
+pub fn (rt: mut EngineRuntime)->dispatch_control_with_server(
+    raw_line: String,
+    srv: mut NetServer,
+) ControlDispatchOutcome {
     let trimmed: String = raw_line.trim().clone()
     let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(trimmed)
     if doc.error != null {
@@ -1598,6 +2202,34 @@ pub fn (rt: mut EngineRuntime)->dispatch_control_line(raw_line: String) ControlD
                 should_stop: false,
             }
         }
+        ControlOp.CancelExecution => {
+            let exec_opt: ?String = doc.get_str("execution_id")
+            if exec_opt == null || !is_valid_exec_ident(exec_opt.bytes()) {
+                return ControlDispatchOutcome{
+                    response_line: "{\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"cancel_execution requires valid execution_id\",\"retryable\":false,\"details\":null}}\n",
+                    should_stop: false,
+                }
+            }
+            let cr: CancelExecResult = rt->request_cancel_execution(exec_opt, mut srv)
+            if !cr.found {
+                return ControlDispatchOutcome{
+                    response_line: "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"execution not found\",\"retryable\":false,\"details\":null}}\n",
+                    should_stop: false,
+                }
+            }
+            let eq: String = json_quote(exec_opt)
+            let sq: String = json_quote(cr.state)
+            let cstr: String
+            if cr.cancelling {
+                cstr = "true"
+            } else {
+                cstr = "false"
+            }
+            return ControlDispatchOutcome{
+                response_line: "{\"ok\":true,\"data\":{\"execution_id\":${eq},\"cancelling\":${cstr},\"state\":${sq}},\"error\":null}\n",
+                should_stop: false,
+            }
+        }
         ControlOp.Unknown => {
             return ControlDispatchOutcome{
                 response_line: "{\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"unknown control op\",\"retryable\":false,\"details\":null}}\n",
@@ -1605,4 +2237,11 @@ pub fn (rt: mut EngineRuntime)->dispatch_control_line(raw_line: String) ControlD
             }
         }
     }
+}
+
+/// Standalone `control.sock` dispatcher for unit tests (uses an inert `NetServer`).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->dispatch_control_line(raw_line: String) ControlDispatchOutcome {
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+    return rt->dispatch_control_with_server(raw_line, mut inert)
 }

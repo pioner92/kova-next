@@ -1647,8 +1647,8 @@ fn abi_v13_batch11_search_likeness_ideas_missing_links_notices_router() {
 fn abi_v14_batch12_documents_secrets_folders_variables_memory_lessons_roles_closing_hub() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 14);
-    assert_eq!(abi_version(), 14);
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert!(abi_version() >= 14);
 
     // 1. ops/documents.rs
     assert_eq!(doc_scope_from_str_tag("app"), Some(0));
@@ -1800,4 +1800,188 @@ fn abi_v14_batch12_documents_secrets_folders_variables_memory_lessons_roles_clos
     assert_eq!(hub_utilisation_percent_x10(1.0, 2.0), 500.0);
     assert!(hub_template_is_exact_secret_ref("{{secret:API_KEY}}"));
     assert!(!hub_template_is_exact_secret_ref("{{secret: API_KEY}}"));
+}
+
+#[test]
+fn abi_v15_batch13_bug_reports_errors_triggers_tasks_backlog_portraits_roles_folders_defaults() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(EXPECTED_ABI_VERSION, 15);
+    assert_eq!(abi_version(), 15);
+
+    // 1. bug_reports/{mod,rules}.rs
+    assert!(!bug_standing_is_settled(0));
+    assert!(!bug_standing_is_settled(2));
+    assert!(bug_standing_is_settled(3));
+    assert!(bug_standing_is_settled(4));
+    assert_eq!(bug_report_standing(1, false, false), 1);
+    assert_eq!(bug_report_standing(1, true, false), 2);
+    assert_eq!(bug_report_standing(1, true, true), 3);
+    assert_eq!(
+        bug_report_met_again(2, false, false, Some(100), None, 100),
+        1
+    );
+    assert_eq!(
+        bug_report_met_again(2, false, false, Some(99), None, 100),
+        2
+    );
+    assert_eq!(bug_report_met_again(2, false, false, None, None, 100), 2);
+    assert_eq!(
+        bug_report_check_ticket(3, false),
+        BugCheckTicketVerdict::Settled
+    );
+    assert_eq!(
+        bug_report_check_ticket(1, true),
+        BugCheckTicketVerdict::AlreadyHasTicket
+    );
+    assert_eq!(
+        bug_check_title_trimmed("abcd"),
+        BugTitleVerdict {
+            status: BugTitleStatus::TooShort,
+            char_count: 4,
+        }
+    );
+    assert_eq!(
+        bug_check_title_trimmed("café!"),
+        BugTitleVerdict {
+            status: BugTitleStatus::Ok,
+            char_count: 5,
+        }
+    );
+    assert_eq!(
+        bug_check_part_trimmed("", true),
+        CharLimitVerdict {
+            status: CharLimitStatus::Empty,
+            char_count: 0,
+        }
+    );
+    assert_eq!(
+        bug_check_part_trimmed("", false),
+        CharLimitVerdict {
+            status: CharLimitStatus::Ok,
+            char_count: 0,
+        }
+    );
+    assert_eq!(
+        bug_settle_plan(2, 3, true, 0, false).verdict,
+        BugSettleVerdict::RefuseAgentReopen
+    );
+    assert_eq!(
+        bug_settle_plan(2, 3, true, 1, false).verdict,
+        BugSettleVerdict::RefuseClosedByPerson
+    );
+    assert_eq!(
+        bug_settle_plan(2, 3, true, 1, true),
+        BugSettlePlan {
+            verdict: BugSettleVerdict::Ok,
+            note_required: false,
+            is_reopen: false,
+            clears_ticket: true,
+        }
+    );
+    let long_err = "é".repeat(305);
+    assert_eq!(bug_error_truncate_end(&long_err), 600);
+
+    // 2. error_log/{mod,waiting}.rs
+    assert_eq!(error_kind_parse_tag("mcp_server"), Some(2));
+    assert_eq!(error_kind_parse_tag("engine"), Some(8));
+    assert_eq!(error_kind_parse_tag("nope"), None);
+    assert_eq!(error_category_of_tag(1, "invalid input"), 3);
+    assert_eq!(error_category_of_tag(1, "confirmation required"), 2);
+    assert_eq!(error_category_of_tag(0, "retry"), 1);
+    assert_eq!(error_category_of_tag(8, "warning"), 1);
+    assert_eq!(error_category_of_tag(8, "retry"), 0);
+    assert_eq!(
+        error_waiting_keep_action(false, 500),
+        ErrorWaitingKeepAction::OverflowMore
+    );
+    assert_eq!(error_waiting_drain_count(4, 3), 2);
+    assert!(error_waiting_is_more(8, "error_log"));
+    assert!(!error_waiting_is_more(1, "error_log"));
+
+    // 3. triggers/{keeping,template,events}.rs
+    assert!(trigger_brings_somebody_new(false, true, false));
+    assert!(trigger_origin_is_chained(true));
+    assert_eq!(
+        trigger_refuse_others_verdict(false, false, 2),
+        TriggerKeepVerdict::NotOwnOrLeader
+    );
+    assert_eq!(
+        trigger_refuse_run_verdict(false, true, 2, true, true),
+        TriggerRunVerdict::NeedsUserConsent
+    );
+    assert_eq!(
+        trigger_refuse_for_itself_verdict(3, false),
+        TriggerSelfSaveVerdict::EphemeralCannotKeep
+    );
+    assert_eq!(
+        trigger_save_consent_mode(true, true, true, true, false, true),
+        TriggerSaveConsentMode::ForcePendingDisabled
+    );
+    assert_eq!(
+        trigger_template_next_token("hi {{ event.title }}!"),
+        TriggerTemplateToken::ClosedPlaceholder { open: 3, close: 18 }
+    );
+    assert_eq!(
+        trigger_var_classify("event.title"),
+        TriggerVarKind::EventField { path_offset: 6 }
+    );
+    assert_eq!(trigger_var_classify("event."), TriggerVarKind::Unknown);
+    assert_eq!(
+        trigger_var_classify("payload."),
+        TriggerVarKind::PayloadField { path_offset: 8 }
+    );
+    assert!(trigger_event_is_unwanted(true, true, false));
+    assert!(trigger_bucket_is_ready(5000, 1000, 6000));
+    assert!(!trigger_bucket_is_ready(10, u64::MAX - 5, u64::MAX));
+    assert!(trigger_event_in_bucket(u64::MAX, u64::MAX - 5, 10));
+
+    // 4. assistant/tasks.rs, backlog/{activity,ticket_choice,roadmap}.rs
+    assert!(assistant_needs_consent_to_give_tasks(0, false));
+    assert!(assistant_task_is_recent(100, 200));
+    assert_eq!(assistant_task_free_index(3, 0), None);
+    assert_eq!(assistant_task_free_index(5, 3), Some(2));
+    assert_eq!(assistant_task_wait_minutes(60_101, 100), 2);
+    assert_eq!(
+        ticket_activity_tag(true, false, false, false, false, false, true, 2),
+        7
+    );
+    assert!(ticket_choice_clears_effort(true, true, true, true, false));
+    assert!(ticket_choice_is_replaced(
+        true, false, false, false, false, false, true
+    ));
+    assert!(roadmap_shipped_within(Some(100), 200, 100));
+    assert_eq!(roadmap_pace_per_week(5), 2.5);
+    assert!(roadmap_can_project_finish(2, 2.5));
+    assert_eq!(roadmap_saturating_add_ms(u64::MAX - 5, 100), u64::MAX);
+
+    // 5. looks/portraits.rs, roles/mod.rs, folder_words.rs, ops/defaults.rs
+    assert!(is_portrait_of_set("software-architect"));
+    assert!(is_portrait_of_set("operations-and-logistics"));
+    assert!(!is_portrait_of_set("nonexistent"));
+    assert_eq!(role_section_tag(false, 0), 4);
+    assert!(role_is_retired(true, false));
+    assert!(role_is_offered(false, false, false));
+    assert!(folder_is_named_plain_ascii(
+        "open ~/work/shop",
+        "/opt/dev/work/shop",
+        Some("/opt/dev")
+    ));
+    assert!(!folder_is_named_plain_ascii(
+        "open shop.old",
+        "/opt/dev/shop",
+        None
+    ));
+    assert!(default_is_name_ascii("db.password-1_a"));
+    assert_eq!(
+        default_classify_inside_ascii("PW:-?secret"),
+        DefaultInsidePlan::ExpandDefault {
+            name_end: 2,
+            text_start: 4,
+        }
+    );
+    assert_eq!(
+        default_classify_inside_ascii("PW:?err"),
+        DefaultInsidePlan::KeepNameOnly { name_end: 2 }
+    );
 }

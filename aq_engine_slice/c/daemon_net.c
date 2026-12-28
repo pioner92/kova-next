@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -16,12 +17,22 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern char **environ;
+#endif
 
 #define AQ_MAX_PATH_BUF 4096
 #define AQ_MAX_ENV_NAME 256
 #define AQ_MAX_SSE_OUTBUF 262144
+#define AQ_MAX_CMD_BUF 4097
+#define AQ_MAX_EXEC_ID_BUF 129
+#define AQ_MAX_TOKEN_BUF 256
+#define AQ_MAX_URL_BUF 256
 
 typedef struct AqSseClient {
     int fd;
@@ -31,30 +42,70 @@ typedef struct AqSseClient {
     size_t out_off;
 } AqSseClient;
 
+typedef struct AqProcSlot {
+    bool active;
+    uint64_t handle_id;
+    pid_t pid;
+    int stdout_fd;
+    int stderr_fd;
+    bool exited;
+    int32_t exit_code;
+    int32_t signal_num;
+} AqProcSlot;
+
 struct AqNetServer {
     int lock_fd;
     int unix_fd;
     int tcp_fd;
     uint16_t bound_port;
     uint8_t rr_toggle;
+    uint8_t net_streak;
+    uint32_t proc_rr_cursor;
+    uint64_t next_proc_handle;
     size_t sse_count;
     AqSseClient sse_clients[AQ_MAX_SSE_CLIENTS];
+    AqProcSlot procs[AQ_MAX_PROCS];
     char lock_path[AQ_MAX_PATH_BUF];
     char sock_path[AQ_MAX_PATH_BUF];
     char inst_path[AQ_MAX_PATH_BUF];
 };
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_chld_pending = 0;
 static int g_sig_pipe[2] = {-1, -1};
+static int g_chld_pipe[2] = {-1, -1};
 
 static void aq_signal_handler(int signo) {
     (void)signo;
+    int saved_errno = errno;
     g_stop_requested = 1;
     int fd = g_sig_pipe[1];
     if (fd >= 0) {
         uint8_t b = 1;
         ssize_t ignored = write(fd, &b, 1);
         (void)ignored;
+    }
+    errno = saved_errno;
+}
+
+static void aq_sigchld_handler(int signo) {
+    (void)signo;
+    int saved_errno = errno;
+    g_chld_pending = 1;
+    int fd = g_chld_pipe[1];
+    if (fd >= 0) {
+        uint8_t b = 1;
+        ssize_t ignored = write(fd, &b, 1);
+        (void)ignored;
+    }
+    errno = saved_errno;
+}
+
+static void aq_secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len > 0) {
+        *p++ = 0;
+        len--;
     }
 }
 
@@ -116,27 +167,34 @@ static bool aq_write_all_fd(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-static void aq_init_signals(void) {
-    g_stop_requested = 0;
-    signal(SIGPIPE, SIG_IGN);
-    if (g_sig_pipe[0] < 0) {
-        if (pipe(g_sig_pipe) == 0) {
+static void aq_init_self_pipe(int pfd[2]) {
+    if (pfd[0] < 0) {
+        if (pipe(pfd) == 0) {
             for (int i = 0; i < 2; i++) {
-                int fl = fcntl(g_sig_pipe[i], F_GETFL, 0);
+                int fl = fcntl(pfd[i], F_GETFL, 0);
                 if (fl >= 0) {
-                    (void)fcntl(g_sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+                    (void)fcntl(pfd[i], F_SETFL, fl | O_NONBLOCK);
                 }
-                int fdfl = fcntl(g_sig_pipe[i], F_GETFD, 0);
+                int fdfl = fcntl(pfd[i], F_GETFD, 0);
                 if (fdfl >= 0) {
-                    (void)fcntl(g_sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+                    (void)fcntl(pfd[i], F_SETFD, fdfl | FD_CLOEXEC);
                 }
             }
         }
     } else {
         uint8_t drain[32];
-        while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) {
+        while (read(pfd[0], drain, sizeof(drain)) > 0) {
         }
     }
+}
+
+static void aq_init_signals(void) {
+    g_stop_requested = 0;
+    g_chld_pending = 0;
+    signal(SIGPIPE, SIG_IGN);
+    aq_init_self_pipe(g_sig_pipe);
+    aq_init_self_pipe(g_chld_pipe);
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = aq_signal_handler;
@@ -144,6 +202,13 @@ static void aq_init_signals(void) {
     sa.sa_flags = 0;
     (void)sigaction(SIGTERM, &sa, NULL);
     (void)sigaction(SIGINT, &sa, NULL);
+
+    struct sigaction sa_chld;
+    memset(&sa_chld, 0, sizeof(sa_chld));
+    sa_chld.sa_handler = aq_sigchld_handler;
+    sigemptyset(&sa_chld.sa_mask);
+    sa_chld.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    (void)sigaction(SIGCHLD, &sa_chld, NULL);
 }
 
 static void aq_set_client_opts(int fd, uint32_t timeout_ms) {
@@ -443,9 +508,22 @@ AqNetServer *aq_net_start(
     srv->unix_fd = -1;
     srv->tcp_fd = -1;
     srv->rr_toggle = 0;
+    srv->net_streak = 0;
+    srv->proc_rr_cursor = 0;
+    srv->next_proc_handle = 0;
     srv->sse_count = 0;
     for (size_t i = 0; i < AQ_MAX_SSE_CLIENTS; i++) {
         srv->sse_clients[i].fd = -1;
+    }
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        srv->procs[i].active = false;
+        srv->procs[i].handle_id = 0;
+        srv->procs[i].pid = -1;
+        srv->procs[i].stdout_fd = -1;
+        srv->procs[i].stderr_fd = -1;
+        srv->procs[i].exited = false;
+        srv->procs[i].exit_code = -1;
+        srv->procs[i].signal_num = 0;
     }
 
     if (!aq_join_path(dir_buf, "engine.lock", srv->lock_path, sizeof(srv->lock_path))
@@ -829,16 +907,619 @@ static int32_t aq_accept_http_req(
     return AQ_EV_HTTP_REQ;
 }
 
+static void aq_sanitize_utf8_inplace(uint8_t *buf, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b = buf[i];
+        if (b >= 0x01 && b <= 0x7F) {
+            i += 1;
+            continue;
+        }
+        if (b >= 0xC2 && b <= 0xDF && i + 1 < len) {
+            uint8_t b1 = buf[i + 1];
+            if ((b1 & 0xC0) == 0x80) {
+                i += 2;
+                continue;
+            }
+        } else if (b >= 0xE0 && b <= 0xEF && i + 2 < len) {
+            uint8_t b1 = buf[i + 1];
+            uint8_t b2 = buf[i + 2];
+            bool ok = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80);
+            if (b == 0xE0 && b1 < 0xA0) {
+                ok = false;
+            }
+            if (b == 0xED && b1 >= 0xA0) {
+                ok = false;
+            }
+            if (ok) {
+                i += 3;
+                continue;
+            }
+        } else if (b >= 0xF0 && b <= 0xF4 && i + 3 < len) {
+            uint8_t b1 = buf[i + 1];
+            uint8_t b2 = buf[i + 2];
+            uint8_t b3 = buf[i + 3];
+            bool ok = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) && ((b3 & 0xC0) == 0x80);
+            if (b == 0xF0 && b1 < 0x90) {
+                ok = false;
+            }
+            if (b == 0xF4 && b1 >= 0x90) {
+                ok = false;
+            }
+            if (ok) {
+                i += 4;
+                continue;
+            }
+        }
+        buf[i] = '?';
+        i += 1;
+    }
+}
+
+static bool aq_resolve_cwd_in_root(
+    const char *root_dir,
+    const char *cwd_rel,
+    char *target_real_out,
+    size_t out_cap
+) {
+    char root_real[PATH_MAX];
+    char cand[PATH_MAX];
+    char resolved[PATH_MAX];
+    if (realpath(root_dir, root_real) == NULL) {
+        return false;
+    }
+    struct stat rst;
+    if (stat(root_real, &rst) != 0 || !S_ISDIR(rst.st_mode)) {
+        return false;
+    }
+    if (cwd_rel == NULL || cwd_rel[0] == '\0'
+        || (cwd_rel[0] == '.' && cwd_rel[1] == '\0')) {
+        size_t rlen = strlen(root_real);
+        if (rlen + 1U > out_cap) {
+            return false;
+        }
+        memcpy(target_real_out, root_real, rlen + 1U);
+        return true;
+    }
+    if (!aq_join_path(root_real, cwd_rel, cand, sizeof(cand))) {
+        return false;
+    }
+    if (realpath(cand, resolved) == NULL) {
+        return false;
+    }
+    struct stat tst;
+    if (stat(resolved, &tst) != 0 || !S_ISDIR(tst.st_mode)) {
+        return false;
+    }
+    size_t rlen = strlen(root_real);
+    bool contained = false;
+    if (rlen == 1 && root_real[0] == '/') {
+        contained = (resolved[0] == '/');
+    } else if (strcmp(resolved, root_real) == 0) {
+        contained = true;
+    } else if (strncmp(resolved, root_real, rlen) == 0 && resolved[rlen] == '/') {
+        contained = true;
+    }
+    if (!contained) {
+        return false;
+    }
+    size_t tlen = strlen(resolved);
+    if (tlen + 1U > out_cap) {
+        return false;
+    }
+    memcpy(target_real_out, resolved, tlen + 1U);
+    return true;
+}
+
+static bool aq_env_key_excluded(const char *entry) {
+    return (
+        strncmp(entry, "AQ_EXEC_TOKEN=", 14) == 0
+        || strncmp(entry, "AQ_ENGINE_URL=", 14) == 0
+        || strncmp(entry, "AQ_EXECUTION_ID=", 16) == 0
+    );
+}
+
+static char **aq_get_environ(void) {
+#ifdef __APPLE__
+    char ***ep = _NSGetEnviron();
+    return (ep != NULL) ? *ep : NULL;
+#else
+    return environ;
+#endif
+}
+
+static void aq_proc_clear_slot(AqProcSlot *slot) {
+    if (slot == NULL) {
+        return;
+    }
+    if (slot->stdout_fd >= 0) {
+        close(slot->stdout_fd);
+        slot->stdout_fd = -1;
+    }
+    if (slot->stderr_fd >= 0) {
+        close(slot->stderr_fd);
+        slot->stderr_fd = -1;
+    }
+    slot->active = false;
+    slot->handle_id = 0;
+    slot->pid = -1;
+    slot->exited = false;
+    slot->exit_code = -1;
+    slot->signal_num = 0;
+}
+
+static void aq_proc_reap_nonblock(AqNetServer *srv) {
+    if (srv == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        AqProcSlot *slot = &srv->procs[i];
+        if (!slot->active || slot->exited || slot->pid <= 0) {
+            continue;
+        }
+        int wstatus = 0;
+        pid_t r = waitpid(slot->pid, &wstatus, WNOHANG);
+        if (r == slot->pid) {
+            slot->exited = true;
+            if (WIFEXITED(wstatus)) {
+                slot->exit_code = WEXITSTATUS(wstatus);
+                slot->signal_num = 0;
+            } else if (WIFSIGNALED(wstatus)) {
+                slot->exit_code = -1;
+                slot->signal_num = WTERMSIG(wstatus);
+            } else {
+                slot->exit_code = -1;
+                slot->signal_num = 0;
+            }
+        } else if (r < 0 && errno == ECHILD) {
+            slot->exited = true;
+            slot->exit_code = -1;
+            slot->signal_num = 0;
+        }
+    }
+}
+
+static int32_t aq_proc_try_emit_event(
+    AqNetServer *srv,
+    uint64_t *proc_handle_out,
+    int32_t *proc_exit_code_out,
+    int32_t *proc_signal_out,
+    uint8_t *buf_out,
+    size_t buf_cap,
+    size_t *len_out
+) {
+    size_t chunk_cap = buf_cap < AQ_MAX_PROC_READ_CHUNK ? buf_cap : AQ_MAX_PROC_READ_CHUNK;
+    for (size_t k = 0; k < AQ_MAX_PROCS; k++) {
+        size_t idx = ((size_t)srv->proc_rr_cursor + k) % AQ_MAX_PROCS;
+        AqProcSlot *slot = &srv->procs[idx];
+        if (!slot->active) {
+            continue;
+        }
+        if (slot->stdout_fd >= 0) {
+            ssize_t n = read(slot->stdout_fd, buf_out, chunk_cap);
+            if (n > 0) {
+                aq_sanitize_utf8_inplace(buf_out, (size_t)n);
+                if (proc_handle_out != NULL) {
+                    *proc_handle_out = slot->handle_id;
+                }
+                if (len_out != NULL) {
+                    *len_out = (size_t)n;
+                }
+                srv->proc_rr_cursor = (uint32_t)((idx + 1U) % AQ_MAX_PROCS);
+                return AQ_EV_PROC_STDOUT;
+            }
+            if (n == 0) {
+                close(slot->stdout_fd);
+                slot->stdout_fd = -1;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (slot->exited) {
+                    close(slot->stdout_fd);
+                    slot->stdout_fd = -1;
+                }
+            } else if (errno != EINTR) {
+                close(slot->stdout_fd);
+                slot->stdout_fd = -1;
+            }
+        }
+        if (slot->stderr_fd >= 0) {
+            ssize_t n = read(slot->stderr_fd, buf_out, chunk_cap);
+            if (n > 0) {
+                aq_sanitize_utf8_inplace(buf_out, (size_t)n);
+                if (proc_handle_out != NULL) {
+                    *proc_handle_out = slot->handle_id;
+                }
+                if (len_out != NULL) {
+                    *len_out = (size_t)n;
+                }
+                srv->proc_rr_cursor = (uint32_t)((idx + 1U) % AQ_MAX_PROCS);
+                return AQ_EV_PROC_STDERR;
+            }
+            if (n == 0) {
+                close(slot->stderr_fd);
+                slot->stderr_fd = -1;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (slot->exited) {
+                    close(slot->stderr_fd);
+                    slot->stderr_fd = -1;
+                }
+            } else if (errno != EINTR) {
+                close(slot->stderr_fd);
+                slot->stderr_fd = -1;
+            }
+        }
+        if (slot->exited && slot->stdout_fd < 0 && slot->stderr_fd < 0) {
+            if (proc_handle_out != NULL) {
+                *proc_handle_out = slot->handle_id;
+            }
+            if (proc_exit_code_out != NULL) {
+                *proc_exit_code_out = slot->exit_code;
+            }
+            if (proc_signal_out != NULL) {
+                *proc_signal_out = slot->signal_num;
+            }
+            if (len_out != NULL) {
+                *len_out = 0;
+            }
+            aq_proc_clear_slot(slot);
+            srv->proc_rr_cursor = (uint32_t)((idx + 1U) % AQ_MAX_PROCS);
+            return AQ_EV_PROC_EXITED;
+        }
+    }
+    return AQ_EV_TIMEOUT;
+}
+
+int32_t aq_net_proc_spawn(
+    AqNetServer *srv,
+    const uint8_t *cmd,
+    size_t cmd_len,
+    const uint8_t *workspace_root,
+    size_t workspace_root_len,
+    const uint8_t *cwd_rel,
+    size_t cwd_rel_len,
+    const uint8_t *exec_id,
+    size_t exec_id_len,
+    const uint8_t *exec_token,
+    size_t exec_token_len,
+    const uint8_t *engine_url,
+    size_t engine_url_len,
+    uint64_t *handle_out,
+    uint32_t *pid_out
+) {
+    if (handle_out != NULL) {
+        *handle_out = 0;
+    }
+    if (pid_out != NULL) {
+        *pid_out = 0;
+    }
+    if (srv == NULL) {
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+
+    int free_idx = -1;
+    for (int i = 0; i < AQ_MAX_PROCS; i++) {
+        if (!srv->procs[i].active) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx < 0) {
+        return AQ_PROC_SPAWN_FULL;
+    }
+
+    char cmd_buf[AQ_MAX_CMD_BUF];
+    char root_buf[AQ_MAX_PATH_BUF];
+    char cwd_buf[AQ_MAX_PATH_BUF];
+    char id_buf[AQ_MAX_EXEC_ID_BUF];
+    char tok_buf[AQ_MAX_TOKEN_BUF];
+    char url_buf[AQ_MAX_URL_BUF];
+    char target_real[PATH_MAX];
+
+    if (!aq_copy_cstr(cmd, cmd_len, cmd_buf, sizeof(cmd_buf))
+        || !aq_copy_cstr(workspace_root, workspace_root_len, root_buf, sizeof(root_buf))
+        || !aq_copy_cstr(exec_id, exec_id_len, id_buf, sizeof(id_buf))
+        || !aq_copy_cstr(exec_token, exec_token_len, tok_buf, sizeof(tok_buf))
+        || !aq_copy_cstr(engine_url, engine_url_len, url_buf, sizeof(url_buf))) {
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_INVALID_INPUT;
+    }
+
+    if (cwd_rel_len == 0) {
+        cwd_buf[0] = '.';
+        cwd_buf[1] = '\0';
+    } else if (!aq_copy_cstr(cwd_rel, cwd_rel_len, cwd_buf, sizeof(cwd_buf))) {
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_INVALID_CWD;
+    }
+
+    if (!aq_resolve_cwd_in_root(root_buf, cwd_buf, target_real, sizeof(target_real))) {
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_INVALID_CWD;
+    }
+
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+    aq_set_cloexec(out_pipe[0]);
+    aq_set_cloexec(out_pipe[1]);
+    aq_set_cloexec(err_pipe[0]);
+    aq_set_cloexec(err_pipe[1]);
+    if (!aq_set_nonblock(out_pipe[0]) || !aq_set_nonblock(err_pipe[0])) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+
+    /* Build child environment BEFORE fork() so secrets enter child envp ONLY (NEVER argv,
+     * NEVER parent environ, and zero heap allocations between fork() and execve()). */
+    char **parent_env = aq_get_environ();
+    size_t env_count = 0;
+    if (parent_env != NULL) {
+        for (size_t i = 0; parent_env[i] != NULL; i++) {
+            if (!aq_env_key_excluded(parent_env[i])) {
+                env_count++;
+            }
+        }
+    }
+
+    size_t tok_kv_len = 14U + strlen(tok_buf) + 1U;
+    size_t url_kv_len = 14U + strlen(url_buf) + 1U;
+    size_t id_kv_len = 16U + strlen(id_buf) + 1U;
+    char *tok_kv = (char *)malloc(tok_kv_len);
+    char *url_kv = (char *)malloc(url_kv_len);
+    char *id_kv = (char *)malloc(id_kv_len);
+    char **child_envp = (char **)calloc(env_count + 4U, sizeof(char *));
+    if (tok_kv == NULL || url_kv == NULL || id_kv == NULL || child_envp == NULL) {
+        if (tok_kv != NULL) {
+            aq_secure_zero(tok_kv, tok_kv_len);
+            free(tok_kv);
+        }
+        free(url_kv);
+        free(id_kv);
+        free(child_envp);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+    snprintf(tok_kv, tok_kv_len, "AQ_EXEC_TOKEN=%s", tok_buf);
+    snprintf(url_kv, url_kv_len, "AQ_ENGINE_URL=%s", url_buf);
+    snprintf(id_kv, id_kv_len, "AQ_EXECUTION_ID=%s", id_buf);
+    aq_secure_zero(tok_buf, sizeof(tok_buf));
+
+    size_t epos = 0;
+    if (parent_env != NULL) {
+        for (size_t i = 0; parent_env[i] != NULL; i++) {
+            if (!aq_env_key_excluded(parent_env[i])) {
+                child_envp[epos++] = parent_env[i];
+            }
+        }
+    }
+    child_envp[epos++] = tok_kv;
+    child_envp[epos++] = url_kv;
+    child_envp[epos++] = id_kv;
+    child_envp[epos] = NULL;
+
+    char *child_argv[4];
+    child_argv[0] = (char *)"/bin/sh";
+    child_argv[1] = (char *)"-c";
+    child_argv[2] = cmd_buf;
+    child_argv[3] = NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        aq_secure_zero(tok_kv, tok_kv_len);
+        free(tok_kv);
+        free(url_kv);
+        free(id_kv);
+        free(child_envp);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+
+    if (pid == 0) {
+        /* Dedicated process group for clean grandchild termination on cancel/timeout. */
+        (void)setpgid(0, 0);
+
+        /* Restore default signal dispositions in child. */
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        } else {
+            close(STDIN_FILENO);
+        }
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+
+        /* Close all non-stdio FDs so child NEVER inherits engine.lock, sockets, or SQLite FDs. */
+        if (srv->lock_fd > STDERR_FILENO) {
+            close(srv->lock_fd);
+        }
+        if (srv->unix_fd > STDERR_FILENO) {
+            close(srv->unix_fd);
+        }
+        if (srv->tcp_fd > STDERR_FILENO) {
+            close(srv->tcp_fd);
+        }
+        for (int fd = 3; fd < 1024; fd++) {
+            close(fd);
+        }
+
+        if (chdir(target_real) != 0) {
+            _exit(126);
+        }
+        execve("/bin/sh", child_argv, child_envp);
+        _exit(127);
+    }
+
+    /* Parent: race-free process group assignment, wipe secret buffer, record slot. */
+    (void)setpgid(pid, pid);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    aq_secure_zero(tok_kv, tok_kv_len);
+    free(tok_kv);
+    free(url_kv);
+    free(id_kv);
+    free(child_envp);
+
+    srv->next_proc_handle++;
+    if (srv->next_proc_handle == 0) {
+        srv->next_proc_handle = 1;
+    }
+    AqProcSlot *slot = &srv->procs[free_idx];
+    slot->active = true;
+    slot->handle_id = srv->next_proc_handle;
+    slot->pid = pid;
+    slot->stdout_fd = out_pipe[0];
+    slot->stderr_fd = err_pipe[0];
+    slot->exited = false;
+    slot->exit_code = -1;
+    slot->signal_num = 0;
+
+    if (handle_out != NULL) {
+        *handle_out = slot->handle_id;
+    }
+    if (pid_out != NULL) {
+        *pid_out = (uint32_t)pid;
+    }
+    return AQ_PROC_SPAWN_OK;
+}
+
+int32_t aq_net_proc_signal_group(
+    AqNetServer *srv,
+    uint64_t handle_id,
+    bool use_sigkill
+) {
+    if (srv == NULL || handle_id == 0) {
+        return -1;
+    }
+    int signo = use_sigkill ? SIGKILL : SIGTERM;
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        AqProcSlot *slot = &srv->procs[i];
+        if (!slot->active || slot->handle_id != handle_id) {
+            continue;
+        }
+        if (slot->exited || slot->pid <= 1) {
+            return 0;
+        }
+        if (kill(-slot->pid, signo) != 0 && errno != ESRCH) {
+            return -1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+uint64_t aq_net_proc_active_count(const AqNetServer *srv) {
+    if (srv == NULL) {
+        return 0;
+    }
+    uint64_t count = 0;
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        if (srv->procs[i].active) {
+            count++;
+        }
+    }
+    return count;
+}
+
+void aq_net_proc_kill_all_and_reap(AqNetServer *srv, uint32_t grace_ms) {
+    if (srv == NULL) {
+        return;
+    }
+    bool any = false;
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        AqProcSlot *slot = &srv->procs[i];
+        if (slot->active && !slot->exited && slot->pid > 1) {
+            (void)kill(-slot->pid, SIGTERM);
+            any = true;
+        }
+    }
+    if (any) {
+        uint64_t deadline = aq_net_now_ms() + (uint64_t)grace_ms;
+        while (aq_net_now_ms() < deadline) {
+            aq_proc_reap_nonblock(srv);
+            bool still_alive = false;
+            for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+                if (srv->procs[i].active && !srv->procs[i].exited) {
+                    still_alive = true;
+                    break;
+                }
+            }
+            if (!still_alive) {
+                break;
+            }
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 10000000L; /* 10 ms */
+            (void)nanosleep(&ts, NULL);
+        }
+        for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+            AqProcSlot *slot = &srv->procs[i];
+            if (slot->active && !slot->exited && slot->pid > 1) {
+                (void)kill(-slot->pid, SIGKILL);
+            }
+        }
+    }
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        AqProcSlot *slot = &srv->procs[i];
+        if (slot->active) {
+            if (!slot->exited && slot->pid > 0) {
+                int wstatus = 0;
+                while (waitpid(slot->pid, &wstatus, 0) < 0 && errno == EINTR) {
+                }
+            }
+            aq_proc_clear_slot(slot);
+        }
+    }
+}
+
 int32_t aq_net_poll_next(
     AqNetServer *srv,
     int32_t timeout_ms,
     int32_t *client_fd_out,
+    uint64_t *proc_handle_out,
+    int32_t *proc_exit_code_out,
+    int32_t *proc_signal_out,
     uint8_t *buf_out,
     size_t buf_cap,
     size_t *len_out
 ) {
     if (client_fd_out != NULL) {
         *client_fd_out = -1;
+    }
+    if (proc_handle_out != NULL) {
+        *proc_handle_out = 0;
+    }
+    if (proc_exit_code_out != NULL) {
+        *proc_exit_code_out = -1;
+    }
+    if (proc_signal_out != NULL) {
+        *proc_signal_out = 0;
     }
     if (len_out != NULL) {
         *len_out = 0;
@@ -850,15 +1531,41 @@ int32_t aq_net_poll_next(
         return AQ_EV_SIGNAL_STOP;
     }
 
-    struct pollfd pfds[3 + AQ_MAX_SSE_CLIENTS];
+    if (g_chld_pending) {
+        g_chld_pending = 0;
+        if (g_chld_pipe[0] >= 0) {
+            uint8_t drain[32];
+            while (read(g_chld_pipe[0], drain, sizeof(drain)) > 0) {
+            }
+        }
+        aq_proc_reap_nonblock(srv);
+    }
+
+    bool has_exited_proc = false;
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        if (srv->procs[i].active && srv->procs[i].exited) {
+            has_exited_proc = true;
+            break;
+        }
+    }
+
+    struct pollfd pfds[4 + AQ_MAX_SSE_CLIENTS + (2 * AQ_MAX_PROCS)];
     nfds_t nfds = 0;
     int sig_idx = -1;
+    int chld_idx = -1;
     int unix_idx = -1;
     int tcp_idx = -1;
 
     if (g_sig_pipe[0] >= 0) {
         sig_idx = (int)nfds;
         pfds[nfds].fd = g_sig_pipe[0];
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+    if (g_chld_pipe[0] >= 0) {
+        chld_idx = (int)nfds;
+        pfds[nfds].fd = g_chld_pipe[0];
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         nfds++;
@@ -888,18 +1595,58 @@ int32_t aq_net_poll_next(
         nfds++;
     }
 
-    int prc = poll(pfds, nfds, timeout_ms);
+    size_t proc_base = (size_t)nfds;
+    size_t proc_polled = 0;
+    for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
+        AqProcSlot *slot = &srv->procs[i];
+        if (!slot->active) {
+            continue;
+        }
+        if (slot->stdout_fd >= 0) {
+            pfds[nfds].fd = slot->stdout_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+            proc_polled++;
+        }
+        if (slot->stderr_fd >= 0) {
+            pfds[nfds].fd = slot->stderr_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+            proc_polled++;
+        }
+    }
+
+    int effective_timeout = has_exited_proc ? 0 : timeout_ms;
+    int prc = poll(pfds, nfds, effective_timeout);
     if (g_stop_requested) {
         return AQ_EV_SIGNAL_STOP;
     }
     if (prc < 0) {
         if (errno == EINTR) {
-            return g_stop_requested ? AQ_EV_SIGNAL_STOP : AQ_EV_TIMEOUT;
+            if (g_stop_requested) {
+                return AQ_EV_SIGNAL_STOP;
+            }
+            if (g_chld_pending) {
+                g_chld_pending = 0;
+                aq_proc_reap_nonblock(srv);
+                int32_t pev = aq_proc_try_emit_event(
+                    srv,
+                    proc_handle_out,
+                    proc_exit_code_out,
+                    proc_signal_out,
+                    buf_out,
+                    buf_cap,
+                    len_out
+                );
+                if (pev != AQ_EV_TIMEOUT) {
+                    return pev;
+                }
+            }
+            return AQ_EV_TIMEOUT;
         }
         return AQ_EV_ERR;
-    }
-    if (prc == 0) {
-        return AQ_EV_TIMEOUT;
     }
 
     if (sig_idx >= 0 && (pfds[sig_idx].revents & POLLIN)) {
@@ -907,6 +1654,16 @@ int32_t aq_net_poll_next(
         while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) {
         }
         return AQ_EV_SIGNAL_STOP;
+    }
+
+    bool chld_woke = false;
+    if (chld_idx >= 0 && (pfds[chld_idx].revents & POLLIN)) {
+        uint8_t drain[32];
+        while (read(g_chld_pipe[0], drain, sizeof(drain)) > 0) {
+        }
+        g_chld_pending = 0;
+        aq_proc_reap_nonblock(srv);
+        chld_woke = true;
     }
 
     /* Sweep persistent SSE subscribers for disconnects (POLLHUP/POLLERR/EOF) and write flushes. */
@@ -959,21 +1716,74 @@ int32_t aq_net_poll_next(
         aq_sse_compact(srv);
     }
 
+    bool proc_pipe_ready = false;
+    bool proc_pipe_hup = false;
+    for (size_t i = 0; i < proc_polled; i++) {
+        short rev = pfds[proc_base + i].revents;
+        if (rev != 0) {
+            proc_pipe_ready = true;
+            if (rev & (POLLHUP | POLLERR | POLLNVAL)) {
+                proc_pipe_hup = true;
+            }
+        }
+    }
+    if (proc_pipe_hup) {
+        aq_proc_reap_nonblock(srv);
+    }
+
+    bool proc_ready = proc_pipe_ready || chld_woke || has_exited_proc;
     bool unix_ready = (unix_idx >= 0 && (pfds[unix_idx].revents & POLLIN) != 0);
     bool tcp_ready = (tcp_idx >= 0 && (pfds[tcp_idx].revents & POLLIN) != 0);
+    bool net_ready = unix_ready || tcp_ready;
 
-    if (unix_ready && tcp_ready) {
-        srv->rr_toggle ^= 1U;
-        if (srv->rr_toggle == 0) {
+    /* Fair anti-starvation scheduling: prioritize HTTP/control requests so noisy child pipes
+     * never starve GET /v1/status or MCP, while yielding 1 bounded proc tick every 3 net ticks. */
+    if (net_ready) {
+        if (proc_ready && srv->net_streak >= 3) {
+            int32_t pev = aq_proc_try_emit_event(
+                srv,
+                proc_handle_out,
+                proc_exit_code_out,
+                proc_signal_out,
+                buf_out,
+                buf_cap,
+                len_out
+            );
+            if (pev != AQ_EV_TIMEOUT) {
+                srv->net_streak = 0;
+                return pev;
+            }
+        }
+        if (srv->net_streak < 255) {
+            srv->net_streak++;
+        }
+        if (unix_ready && tcp_ready) {
+            srv->rr_toggle ^= 1U;
+            if (srv->rr_toggle == 0) {
+                return aq_accept_control_req(srv, client_fd_out, buf_out, buf_cap, len_out);
+            }
+            return aq_accept_http_req(srv, client_fd_out, buf_out, buf_cap, len_out);
+        }
+        if (unix_ready) {
             return aq_accept_control_req(srv, client_fd_out, buf_out, buf_cap, len_out);
         }
         return aq_accept_http_req(srv, client_fd_out, buf_out, buf_cap, len_out);
     }
-    if (unix_ready) {
-        return aq_accept_control_req(srv, client_fd_out, buf_out, buf_cap, len_out);
-    }
-    if (tcp_ready) {
-        return aq_accept_http_req(srv, client_fd_out, buf_out, buf_cap, len_out);
+
+    srv->net_streak = 0;
+    if (proc_ready) {
+        int32_t pev = aq_proc_try_emit_event(
+            srv,
+            proc_handle_out,
+            proc_exit_code_out,
+            proc_signal_out,
+            buf_out,
+            buf_cap,
+            len_out
+        );
+        if (pev != AQ_EV_TIMEOUT) {
+            return pev;
+        }
     }
 
     return AQ_EV_TIMEOUT;
@@ -1083,6 +1893,7 @@ void aq_net_stop_and_cleanup(AqNetServer *srv) {
     if (srv == NULL) {
         return;
     }
+    aq_net_proc_kill_all_and_reap(srv, 100);
     for (size_t i = 0; i < srv->sse_count; i++) {
         aq_sse_free_client(&srv->sse_clients[i]);
     }

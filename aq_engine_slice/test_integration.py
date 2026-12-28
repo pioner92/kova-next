@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained live integration test & concurrent stress benchmark for native Kova `aq_engine_slice` v2.
+"""Self-contained live integration test & concurrent stress benchmark for native Kova `aq_engine_slice` v3.
 
 Spawns the proof-certified `aq_engine_slice` daemon in an isolated temporary profile
 directory on an OS-assigned ephemeral loopback port (`127.0.0.1:0`).
@@ -242,7 +242,12 @@ def wait_for_engine_ready(profile_dir: Path, proc: subprocess.Popen[str], timeou
             try:
                 meta = json.loads(inst_path.read_text(encoding="utf-8"))
                 lock_meta = json.loads(lock_path.read_text(encoding="utf-8"))
-                if meta.get("http_addr") and lock_meta.get("port", 0) > 0:
+                if (
+                    meta.get("pid") == proc.pid
+                    and lock_meta.get("pid") == proc.pid
+                    and meta.get("http_addr")
+                    and lock_meta.get("port", 0) > 0
+                ):
                     return {"instance": meta, "lock": lock_meta}
             except (OSError, json.JSONDecodeError):
                 pass
@@ -381,6 +386,63 @@ def summarize_ms(samples: list[float]) -> tuple[float, float, float]:
     med = statistics.median(s)
     p95 = s[max(0, int(len(s) * 0.95) - 1)]
     return s[0], med, p95
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def wait_pid_dead(pid: int, timeout_s: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid):
+            return True
+        time.sleep(0.02)
+    return not is_pid_alive(pid)
+
+
+def count_zombie_children(ppid: int) -> int:
+    out = subprocess.check_output(
+        ["ps", "-axo", "pid=,ppid=,state="], text=True, stderr=subprocess.DEVNULL
+    )
+    zombies = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                p_ppid = int(parts[1])
+            except ValueError:
+                continue
+            if p_ppid == ppid and "Z" in parts[2]:
+                zombies += 1
+    return zombies
+
+
+def collect_sse_until(
+    sub: LiveSseSubscriber,
+    predicate,
+    timeout_s: float = 5.0,
+) -> tuple[list[dict], dict | None]:
+    seen: list[dict] = []
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        rem = max(0.05, deadline - time.monotonic())
+        try:
+            ev = sub.next_event(timeout=min(0.25, rem))
+        except queue.Empty:
+            continue
+        seen.append(ev)
+        if predicate(ev):
+            return seen, ev
+    return seen, None
 
 
 def main() -> int:
@@ -1373,6 +1435,417 @@ def main() -> int:
                 f"errors={stress_errors[:5]} total={stress_total_reqs} sse={len(stress_sse_events)} inc={strictly_inc} cnt={stress_closed_cnt} fds={stress_end_fds}/{base_tcp_fds}",
             )
 
+            # --- Section 8b: v3 Non-Blocking Subprocess Execution Supervisor ---
+            worksub = pdir / "worksub"
+            worksub.mkdir(exist_ok=True)
+            esc_link = pdir / "esc_link"
+            if not esc_link.exists():
+                os.symlink("/tmp", esc_link)
+
+            # 10a. Spawn validation: secret leakage, traversal, .git, absolute, timeout=0, symlink escape
+            sc_ex_sec1, _, _ = raw_http_request(
+                port1,
+                "POST",
+                "/v1/executions",
+                headers=xrw_hdr,
+                body=b'{"command":"AQ_EXEC_TOKEN=leaked echo hi","cwd_rel":".","timeout_ms":5000}',
+            )
+            sc_ex_sec2, _, _ = raw_http_request(
+                port1,
+                "POST",
+                "/v1/executions",
+                headers=xrw_hdr,
+                body=b'{"command":"curl -H \\"Authorization: Bearer leaked\\" http://127.0.0.1","cwd_rel":".","timeout_ms":5000}',
+            )
+            sc_ex_trav, _, _ = raw_http_request(
+                port1,
+                "POST",
+                "/v1/executions",
+                headers=xrw_hdr,
+                body=b'{"command":"echo hi","cwd_rel":"../outside","timeout_ms":5000}',
+            )
+            sc_ex_git, _, _ = raw_http_request(
+                port1,
+                "POST",
+                "/v1/executions",
+                headers=xrw_hdr,
+                body=b'{"command":"echo hi","cwd_rel":"repo/.git","timeout_ms":5000}',
+            )
+            sc_ex_abs, _, _ = raw_http_request(
+                port1,
+                "POST",
+                "/v1/executions",
+                headers=xrw_hdr,
+                body=b'{"command":"echo hi","cwd_rel":"/tmp","timeout_ms":5000}',
+            )
+            sc_ex_t0, _, _ = raw_http_request(
+                port1,
+                "POST",
+                "/v1/executions",
+                headers=xrw_hdr,
+                body=b'{"command":"echo hi","cwd_rel":".","timeout_ms":0}',
+            )
+            sc_ex_sym, _, _ = raw_http_request(
+                port1,
+                "POST",
+                "/v1/executions",
+                headers=xrw_hdr,
+                body=b'{"command":"echo hi","cwd_rel":"esc_link","timeout_ms":5000}',
+            )
+            sc_ex_404, _, _ = raw_http_request(port1, "GET", "/v1/executions/exec-nonexistent-99")
+            check(
+                "10a. POST /v1/executions rejects secret leakage, path traversal, .git, abs, symlink escape, timeout=0 (400) & unknown id (404)",
+                sc_ex_sec1 == 400
+                and sc_ex_sec2 == 400
+                and sc_ex_trav == 400
+                and sc_ex_git == 400
+                and sc_ex_abs == 400
+                and sc_ex_t0 == 400
+                and sc_ex_sym == 400
+                and sc_ex_404 == 404,
+                f"sec1={sc_ex_sec1} sec2={sc_ex_sec2} trav={sc_ex_trav} git={sc_ex_git} abs={sc_ex_abs} t0={sc_ex_t0} sym={sc_ex_sym} g404={sc_ex_404}",
+            )
+
+            # 10b. Real child stdout/stderr + live SSE streaming + concurrent GET /v1/status < 2 ms
+            exec_sse = LiveSseSubscriber(port1, "/v1/events?live=1")
+            exec_sse.start()
+            _ = exec_sse.next_event(timeout=3.0)  # initial status event
+            noisy_status_ms: list[float] = []
+            try:
+                noisy_cmd = (
+                    "pwd; echo 'HELLO_STDOUT_V3'; echo 'HELLO_STDERR_V3' >&2; "
+                    "i=0; while [ $i -lt 300 ]; do echo \"NOISE_LINE_$i\"; i=$((i+1)); done"
+                )
+                sc_sp1, _, b_sp1 = raw_http_request(
+                    port1,
+                    "POST",
+                    "/v1/executions",
+                    headers=xrw_hdr,
+                    body=json.dumps(
+                        {
+                            "project_id": persisted_proj_id,
+                            "agent_id": persisted_agent_id,
+                            "command": noisy_cmd,
+                            "cwd_rel": "worksub",
+                            "timeout_ms": 10000,
+                        }
+                    ).encode("utf-8"),
+                )
+                j_sp1 = json.loads(b_sp1.decode("utf-8"))
+                exec1_id = j_sp1["execution"]["id"]
+
+                # Hammer GET /v1/status concurrently while child floods stdout/stderr
+                for _ in range(25):
+                    t0 = time.perf_counter_ns()
+                    sc_ns, _, _ = raw_http_request(port1, "GET", "/v1/status")
+                    dt_ns = (time.perf_counter_ns() - t0) / 1_000_000.0
+                    assert sc_ns == 200
+                    noisy_status_ms.append(dt_ns)
+
+                ev_list1, done_ev1 = collect_sse_until(
+                    exec_sse,
+                    lambda e: e["event"] == "execution.completed"
+                    and json.loads(e["data"]).get("id") == exec1_id,
+                    timeout_s=5.0,
+                )
+                ev_types1 = [e["event"] for e in ev_list1]
+                out_chunks1 = [
+                    json.loads(e["data"])
+                    for e in ev_list1
+                    if e["event"] == "execution.output"
+                    and json.loads(e["data"]).get("execution_id") == exec1_id
+                ]
+                stdout_text1 = "".join(
+                    c["chunk"] for c in out_chunks1 if c.get("stream") == "stdout"
+                )
+                stderr_text1 = "".join(
+                    c["chunk"] for c in out_chunks1 if c.get("stream") == "stderr"
+                )
+
+                sc_det1, _, b_det1 = raw_http_request(port1, "GET", f"/v1/executions/{exec1_id}")
+                det1 = json.loads(b_det1.decode("utf-8"))["execution"]
+                _, noisy_p50, noisy_p95 = summarize_ms(noisy_status_ms)
+                check(
+                    "10b. Real child stdout/stderr -> live SSE (started+output+completed), persisted exit_code=0, concurrent /v1/status < 2 ms",
+                    sc_sp1 == 200
+                    and done_ev1 is not None
+                    and "execution.started" in ev_types1
+                    and "execution.output" in ev_types1
+                    and "HELLO_STDOUT_V3" in stdout_text1
+                    and "worksub" in stdout_text1
+                    and "HELLO_STDERR_V3" in stderr_text1
+                    and sc_det1 == 200
+                    and det1["state"] == "completed"
+                    and det1["exit_code"] == 0
+                    and det1["signal_num"] is None
+                    and "HELLO_STDOUT_V3" in det1["output_preview"]
+                    and noisy_p50 < 2.0
+                    and noisy_p95 < 2.0
+                    and count_zombie_children(proc1.pid) == 0,
+                    f"sp={sc_sp1} done={done_ev1} det={det1} noisy_p50={noisy_p50:.3f}ms noisy_p95={noisy_p95:.3f}ms",
+                )
+
+                # 10c. Non-zero exit code -> execution.failed + persisted exit_code=7
+                sc_fail, _, b_fail = raw_http_request(
+                    port1,
+                    "POST",
+                    "/v1/executions",
+                    headers=xrw_hdr,
+                    body=b'{"command":"echo FAIL_MARKER >&2; exit 7","cwd_rel":".","timeout_ms":5000}',
+                )
+                fail_id = json.loads(b_fail.decode("utf-8"))["execution"]["id"]
+                _, fail_ev = collect_sse_until(
+                    exec_sse,
+                    lambda e: e["event"] == "execution.failed"
+                    and json.loads(e["data"]).get("id") == fail_id,
+                    timeout_s=5.0,
+                )
+                sc_fdet, _, b_fdet = raw_http_request(port1, "GET", f"/v1/executions/{fail_id}")
+                fdet = json.loads(b_fdet.decode("utf-8"))["execution"]
+                check(
+                    "10c. Non-zero child exit -> execution.failed SSE + persisted exit_code=7",
+                    sc_fail == 200
+                    and fail_ev is not None
+                    and sc_fdet == 200
+                    and fdet["state"] == "failed"
+                    and fdet["exit_code"] == 7
+                    and "FAIL_MARKER" in fdet["output_preview"],
+                    f"fail_ev={fail_ev} fdet={fdet}",
+                )
+
+                # 10d. Live child-to-engine MCP callback via env AQ_EXEC_TOKEN + ZERO secrets in ps/argv/DB + auto-revoke on exit!
+                tok_capture_file = pdir / ".child_mcp_tok_test"
+                mcp_script = worksub / "mcp_child.py"
+                mcp_script.write_text(
+                    "\n".join(
+                        [
+                            "import json, os, subprocess, sys, urllib.request",
+                            "tok = os.environ['AQ_EXEC_TOKEN']",
+                            "url = os.environ['AQ_ENGINE_URL']",
+                            "eid = os.environ['AQ_EXECUTION_ID']",
+                            "ps_self = subprocess.check_output(['ps', '-ww', '-o', 'args=', '-p', str(os.getpid())], text=True)",
+                            "ps_parent = subprocess.check_output(['ps', '-ww', '-o', 'args=', '-p', str(os.getppid())], text=True)",
+                            "assert tok not in ps_self and tok not in ps_parent, 'SECRET LEAKED IN ARGV!'",
+                            f"open({str(tok_capture_file)!r}, 'w', encoding='utf-8').write(tok)",
+                            "payload = json.dumps({'jsonrpc':'2.0','id':501,'method':'tools/call','params':{'name':'aq_task_create','arguments':{'title':'Child Live MCP Task','workspace_rel':'crates/engine','agent_id':'SPOOF_CHILD','execution_id':'SPOOF_EXEC'}}}).encode('utf-8')",
+                            "req = urllib.request.Request(url + '/mcp/control', data=payload, method='POST', headers={'Authorization': 'Bear' + 'er ' + tok, 'Content-Type': 'application/json'})",
+                            "with urllib.request.urlopen(req, timeout=5) as resp:",
+                            "    body = json.loads(resp.read().decode('utf-8'))",
+                            "    assert resp.status == 200, f'bad status {resp.status}'",
+                            "    inner = json.loads(body['result']['content'][0]['text'])",
+                            "    assert body['result']['isError'] is False",
+                            "    assert inner['caller_execution_id'] == eid",
+                            "    print('CHILD_MCP_OK:' + inner['task']['id'], flush=True)",
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                sc_mc, _, b_mc = raw_http_request(
+                    port1,
+                    "POST",
+                    "/v1/executions",
+                    headers=xrw_hdr,
+                    body=json.dumps(
+                        {
+                            "project_id": persisted_proj_id,
+                            "agent_id": persisted_agent_id,
+                            "command": f"{sys.executable} mcp_child.py",
+                            "cwd_rel": "worksub",
+                            "timeout_ms": 10000,
+                        }
+                    ).encode("utf-8"),
+                )
+                mc_exec_id = json.loads(b_mc.decode("utf-8"))["execution"]["id"]
+                mc_evs, mc_done = collect_sse_until(
+                    exec_sse,
+                    lambda e: e["event"] == "execution.completed"
+                    and json.loads(e["data"]).get("id") == mc_exec_id,
+                    timeout_s=5.0,
+                )
+                captured_child_tok = tok_capture_file.read_text(encoding="utf-8").strip()
+                tok_capture_file.unlink(missing_ok=True)
+
+                sc_mc_det, _, b_mc_det = raw_http_request(
+                    port1, "GET", f"/v1/executions/{mc_exec_id}"
+                )
+                mc_det = json.loads(b_mc_det.decode("utf-8"))["execution"]
+
+                # Verify post-exit reuse of exact child token immediately returns 403!
+                sc_post_exit_mcp, _, _ = raw_http_request(
+                    port1,
+                    "POST",
+                    "/mcp/control",
+                    headers={"Authorization": f"Bearer {captured_child_tok}"},
+                    body=mcp_status_body,
+                )
+
+                # Verify task created by child has authoritative caller identity & zero token in DB/SSE/HTTP
+                sc_t_all, _, b_t_all = raw_http_request(port1, "GET", "/v1/tasks")
+                all_tasks_v3 = json.loads(b_t_all.decode("utf-8"))["tasks"]
+                child_tasks = [t for t in all_tasks_v3 if t["title"] == "Child Live MCP Task"]
+                raw_db_after_child = db_path.read_bytes()
+                sse_blob_mc = "".join(str(e.get("data", "")) for e in mc_evs)
+                check(
+                    "10d. Supervised child calls POST /mcp/control via env AQ_EXEC_TOKEN (0 in ps/argv/DB/SSE) -> 200 during run, 403 after exit!",
+                    sc_mc == 200
+                    and mc_done is not None
+                    and captured_child_tok.startswith("aqmcp_")
+                    and sc_mc_det == 200
+                    and mc_det["state"] == "completed"
+                    and mc_det["exit_code"] == 0
+                    and "CHILD_MCP_OK:" in mc_det["output_preview"]
+                    and captured_child_tok not in b_mc.decode("utf-8")
+                    and captured_child_tok not in b_mc_det.decode("utf-8")
+                    and captured_child_tok not in sse_blob_mc
+                    and captured_child_tok.encode("utf-8") not in raw_db_after_child
+                    and len(child_tasks) == 1
+                    and child_tasks[0]["created_by_exec_id"] == mc_exec_id
+                    and child_tasks[0]["created_by_agent_id"] == persisted_agent_id
+                    and sc_post_exit_mcp == 403,
+                    f"mc={sc_mc} det={mc_det} post_exit={sc_post_exit_mcp} tasks={child_tasks}",
+                )
+
+                # 10e. Timeout escalation (SIGTERM -> SIGKILL process group) kills stubborn child + sleeping grandchild!
+                sc_to, _, b_to = raw_http_request(
+                    port1,
+                    "POST",
+                    "/v1/executions",
+                    headers=xrw_hdr,
+                    body=json.dumps(
+                        {
+                            "command": "trap '' TERM; sleep 60 & echo GC_PID=$!; wait",
+                            "cwd_rel": ".",
+                            "timeout_ms": 350,
+                            "grace_ms": 200,
+                        }
+                    ).encode("utf-8"),
+                )
+                to_exec = json.loads(b_to.decode("utf-8"))["execution"]
+                to_exec_id = to_exec["id"]
+                to_child_pid = int(to_exec["pid"])
+                to_evs, to_done = collect_sse_until(
+                    exec_sse,
+                    lambda e: e["event"] == "execution.timed_out"
+                    and json.loads(e["data"]).get("id") == to_exec_id,
+                    timeout_s=5.0,
+                )
+                sc_to_det, _, b_to_det = raw_http_request(
+                    port1, "GET", f"/v1/executions/{to_exec_id}"
+                )
+                to_det = json.loads(b_to_det.decode("utf-8"))["execution"]
+                gc_pid = 0
+                for line in to_det["output_preview"].splitlines():
+                    if line.startswith("GC_PID="):
+                        gc_pid = int(line.split("=", 1)[1].strip())
+                child_dead = wait_pid_dead(to_child_pid, timeout_s=2.0)
+                gc_dead = wait_pid_dead(gc_pid, timeout_s=2.0) if gc_pid > 0 else False
+                to_dur = (
+                    (to_det["finished_at_ms"] - to_det["started_at_ms"])
+                    if to_det["finished_at_ms"] is not None
+                    else 0
+                )
+                check(
+                    "10e. Timeout escalation (SIGTERM -> SIGKILL -pgid) kills trapped child & sleeping grandchild (state=timed_out, sig=9, 0 zombies)",
+                    sc_to == 200
+                    and to_done is not None
+                    and sc_to_det == 200
+                    and to_det["state"] == "timed_out"
+                    and to_det["signal_num"] == 9
+                    and gc_pid > 0
+                    and child_dead
+                    and gc_dead
+                    and to_dur >= 450
+                    and count_zombie_children(proc1.pid) == 0,
+                    f"to_det={to_det} gc_pid={gc_pid} child_dead={child_dead} gc_dead={gc_dead} dur={to_dur}",
+                )
+
+                # 10f. Explicit cancel via HTTP POST /v1/executions/<id>/cancel + stop confirmation guard + control.sock cancel_execution!
+                sc_c1, _, b_c1 = raw_http_request(
+                    port1,
+                    "POST",
+                    "/v1/executions",
+                    headers=xrw_hdr,
+                    body=b'{"command":"sleep 30","cwd_rel":".","timeout_ms":30000,"grace_ms":150}',
+                )
+                c1_exec = json.loads(b_c1.decode("utf-8"))["execution"]
+                c1_id = c1_exec["id"]
+                c1_pid = int(c1_exec["pid"])
+
+                # Active execution MUST block non-force control.sock stop with confirmation_required!
+                st_active = json.loads(raw_http_request(port1, "GET", "/v1/status")[2].decode("utf-8"))
+                stop_guard_resp = unix_control_rpc(sock_path, {"op": "stop", "force": False})
+
+                sc_can1, _, b_can1 = raw_http_request(
+                    port1,
+                    "POST",
+                    f"/v1/executions/{c1_id}/cancel",
+                    headers=xrw_hdr,
+                )
+                j_can1 = json.loads(b_can1.decode("utf-8"))
+                _, c1_done = collect_sse_until(
+                    exec_sse,
+                    lambda e: e["event"] == "execution.cancelled"
+                    and json.loads(e["data"]).get("id") == c1_id,
+                    timeout_s=5.0,
+                )
+                c1_det = json.loads(
+                    raw_http_request(port1, "GET", f"/v1/executions/{c1_id}")[2].decode("utf-8")
+                )["execution"]
+                c1_dead = wait_pid_dead(c1_pid, timeout_s=2.0)
+
+                # Second cancel via control.sock cancel_execution
+                sc_c2, _, b_c2 = raw_http_request(
+                    port1,
+                    "POST",
+                    "/v1/executions",
+                    headers=xrw_hdr,
+                    body=b'{"command":"sleep 30","cwd_rel":".","timeout_ms":30000,"grace_ms":150}',
+                )
+                c2_exec = json.loads(b_c2.decode("utf-8"))["execution"]
+                c2_id = c2_exec["id"]
+                c2_pid = int(c2_exec["pid"])
+                ctrl_can2 = unix_control_rpc(
+                    sock_path, {"op": "cancel_execution", "execution_id": c2_id}
+                )
+                _, c2_done = collect_sse_until(
+                    exec_sse,
+                    lambda e: e["event"] == "execution.cancelled"
+                    and json.loads(e["data"]).get("id") == c2_id,
+                    timeout_s=5.0,
+                )
+                c2_det = json.loads(
+                    raw_http_request(port1, "GET", f"/v1/executions/{c2_id}")[2].decode("utf-8")
+                )["execution"]
+                c2_dead = wait_pid_dead(c2_pid, timeout_s=2.0)
+                st_after_cancel = json.loads(
+                    raw_http_request(port1, "GET", "/v1/status")[2].decode("utf-8")
+                )
+                check(
+                    "10f. Explicit cancel (HTTP + control.sock) & active stop confirmation guard -> state=cancelled, active=0, 0 zombies",
+                    sc_c1 == 200
+                    and st_active["active_executions"] == 1
+                    and stop_guard_resp.get("ok") is False
+                    and stop_guard_resp["error"]["code"] == "confirmation_required"
+                    and sc_can1 == 200
+                    and j_can1["cancelling"] is True
+                    and c1_done is not None
+                    and c1_det["state"] == "cancelled"
+                    and c1_dead
+                    and sc_c2 == 200
+                    and ctrl_can2.get("ok") is True
+                    and ctrl_can2["data"]["cancelling"] is True
+                    and c2_done is not None
+                    and c2_det["state"] == "cancelled"
+                    and c2_dead
+                    and st_after_cancel["active_executions"] == 0
+                    and count_zombie_children(proc1.pid) == 0,
+                    f"active={st_active['active_executions']} guard={stop_guard_resp} c1={c1_det} c2={c2_det}",
+                )
+            finally:
+                exec_sse.close()
+            assert wait_for_connected_clients(port1, 0, timeout_s=2.0) == 0
+
             rss_samples_kib.append(get_rss_kib(proc1.pid))
 
             # --- Section 9: Graceful Stop via native aq_cli stop ---
@@ -1487,6 +1960,154 @@ def main() -> int:
                 proc2.kill()
                 proc2.wait(timeout=5)
 
+        # --- Section 11: Crash-Recovery Invariant (SIGKILL Daemon Mid-Execution -> Startup Reconciliation) ---
+        crash_tok_file = pdir / ".crash_mcp_tok_test"
+        crash_script = pdir / "worksub" / "crash_sleeper.py"
+        crash_script.write_text(
+            "\n".join(
+                [
+                    "import os, time",
+                    f"open({str(crash_tok_file)!r}, 'w', encoding='utf-8').write(os.environ['AQ_EXEC_TOKEN'])",
+                    "print('CRASH_CHILD_READY', flush=True)",
+                    "time.sleep(30)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        crash_child_pid = 0
+        crash_exec_id = ""
+        crash_tok = ""
+        proc3 = start_daemon(engine_bin, pdir, profile_name="slice-crash")
+        try:
+            ready3 = wait_for_engine_ready(pdir, proc3)
+            port3 = int(ready3["lock"]["port"])
+            sse3 = LiveSseSubscriber(port3, "/v1/events?live=1")
+            sse3.start()
+            _ = sse3.next_event(timeout=3.0)
+            try:
+                sc_cr, _, b_cr = raw_http_request(
+                    port3,
+                    "POST",
+                    "/v1/executions",
+                    headers={"X-Requested-With": "AgentsQuarters"},
+                    body=json.dumps(
+                        {
+                            "command": f"{sys.executable} crash_sleeper.py",
+                            "cwd_rel": "worksub",
+                            "timeout_ms": 60000,
+                        }
+                    ).encode("utf-8"),
+                )
+                assert sc_cr == 200
+                cr_exec = json.loads(b_cr.decode("utf-8"))["execution"]
+                crash_exec_id = cr_exec["id"]
+                crash_child_pid = int(cr_exec["pid"])
+                _, ready_ev = collect_sse_until(
+                    sse3,
+                    lambda e: e["event"] == "execution.output"
+                    and "CRASH_CHILD_READY" in json.loads(e["data"]).get("chunk", ""),
+                    timeout_s=5.0,
+                )
+                assert ready_ev is not None, "crash sleeper did not emit ready marker"
+                crash_tok = crash_tok_file.read_text(encoding="utf-8").strip()
+                crash_tok_file.unlink(missing_ok=True)
+                # Confirm token is live (200) right before SIGKILL
+                sc_pre_kill, _, _ = raw_http_request(
+                    port3,
+                    "POST",
+                    "/mcp/control",
+                    headers={"Authorization": f"Bearer {crash_tok}"},
+                    body=mcp_status_body,
+                )
+                assert sc_pre_kill == 200
+            finally:
+                sse3.close()
+
+            # Simulate sudden daemon crash with SIGKILL while child is running!
+            proc3.kill()
+            proc3.wait(timeout=5)
+
+            # Confirm SQLite WAL retained state='running' and revoked=0 before restart
+            conn_cr = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                pre_row = conn_cr.execute(
+                    "SELECT state FROM executions WHERE id = ?", (crash_exec_id,)
+                ).fetchone()
+                pre_tok = conn_cr.execute(
+                    "SELECT revoked FROM execution_tokens WHERE execution_id = ?",
+                    (crash_exec_id,),
+                ).fetchone()
+            finally:
+                conn_cr.close()
+            check(
+                "11a. SIGKILL daemon mid-execution leaves SQLite WAL row in state='running' & token unrevoked",
+                proc3.returncode == -9
+                and pre_row == ("running",)
+                and pre_tok == (0,),
+                f"rc={proc3.returncode} pre_row={pre_row} pre_tok={pre_tok}",
+            )
+
+            # Restart daemon on the exact same profile dir -> startup crash reconciliation MUST run!
+            proc4 = start_daemon(engine_bin, pdir, profile_name="slice-crash")
+            try:
+                ready4 = wait_for_engine_ready(pdir, proc4)
+                port4 = int(ready4["lock"]["port"])
+                sc_rec_det, _, b_rec_det = raw_http_request(
+                    port4, "GET", f"/v1/executions/{crash_exec_id}"
+                )
+                rec_det = json.loads(b_rec_det.decode("utf-8"))["execution"]
+                sc_rec_st, _, b_rec_st = raw_http_request(port4, "GET", "/v1/status")
+                rec_st = json.loads(b_rec_st.decode("utf-8"))
+                sc_rec_mcp, _, _ = raw_http_request(
+                    port4,
+                    "POST",
+                    "/mcp/control",
+                    headers={"Authorization": f"Bearer {crash_tok}"},
+                    body=mcp_status_body,
+                )
+                sc_rec_ev, _, b_rec_ev = raw_http_request(
+                    port4, "GET", "/v1/events?once=1&after_seq=0"
+                )
+                rec_events = parse_sse_blocks(b_rec_ev.decode("utf-8"))
+                has_unk_ev = any(
+                    e["event"] == "execution.unknown_outcome"
+                    and json.loads(e["data"]).get("id") == crash_exec_id
+                    for e in rec_events
+                )
+                check(
+                    "11b. Restart reconciliation marks interrupted exec 'unknown_outcome' (NEVER completed/retried), emits journal event & revokes MCP token (403)",
+                    sc_rec_det == 200
+                    and rec_det["state"] == "unknown_outcome"
+                    and rec_det["finished_at_ms"] is not None
+                    and sc_rec_st == 200
+                    and rec_st["active_executions"] == 0
+                    and sc_rec_mcp == 403
+                    and sc_rec_ev == 200
+                    and has_unk_ev,
+                    f"rec_det={rec_det} active={rec_st.get('active_executions')} mcp={sc_rec_mcp} has_unk={has_unk_ev}",
+                )
+                proc4.send_signal(signal.SIGTERM)
+                proc4.wait(timeout=5)
+                assert proc4.returncode == 0
+            finally:
+                if proc4.poll() is None:
+                    proc4.kill()
+                    proc4.wait(timeout=5)
+        finally:
+            if proc3.poll() is None:
+                proc3.kill()
+                proc3.wait(timeout=5)
+            if crash_child_pid > 1:
+                try:
+                    os.killpg(crash_child_pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(crash_child_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            crash_tok_file.unlink(missing_ok=True)
+
     # Build time & binary size measurements
     file_size = engine_bin.stat().st_size
     size_out = subprocess.check_output(["size", str(engine_bin)], text=True).strip()
@@ -1510,7 +2131,7 @@ def main() -> int:
     peak_rss_kib = max(rss_samples_kib)
 
     print(f"\nALL LIVE INTEGRATION CHECKS PASSED: {passed}/{total}")
-    print("\n=== Measured Native Kova `aq_engine_slice` v2 Benchmarks ===")
+    print("\n=== Measured Native Kova `aq_engine_slice` v3 Benchmarks ===")
     print(f"Release binary (`kova_proved` + cert-v4): {file_size:,} bytes ({file_size / 1024.0:.1f} KiB)")
     print("Mach-O segments (`size`):")
     for line in size_out.splitlines():
@@ -1519,6 +2140,8 @@ def main() -> int:
     print(f"Cold release build (`--no-cache`)       : {cold_ms:.1f} ms")
     print(f"Warm 1-file rebuild (`handlers.kova`)   : {warm_ms:.1f} ms")
     print(f"GET /v1/status (100x single-client)     : min={st_min:.3f} ms  p50={st_med:.3f} ms  p95={st_p95:.3f} ms")
+    _, nst_med, nst_p95 = summarize_ms(noisy_status_ms)
+    print(f"GET /v1/status during noisy child (25x) : p50={nst_med:.3f} ms  p95={nst_p95:.3f} ms")
     print(f"POST /mcp/control (100x single-client)  : min={mcp_min:.3f} ms  p50={mcp_med:.3f} ms  p95={mcp_p95:.3f} ms")
     print(f"aq_cli -> control.sock (50x single)     : min={cli_min:.2f} ms  p50={cli_med:.2f} ms  p95={cli_p95:.2f} ms")
     print(

@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 14;
+pub const EXPECTED_ABI_VERSION: u32 = 15;
 
 mod ffi {
     use std::ffi::c_char;
@@ -1140,6 +1140,186 @@ mod ffi {
             value: *const u8,
             value_len: usize,
         ) -> bool;
+
+        pub fn aq_bridge_bug_standing_is_settled(standing_tag: u8) -> bool;
+        pub fn aq_bridge_bug_report_standing(
+            state_tag: u8,
+            has_ticket: bool,
+            ticket_shipped: bool,
+        ) -> u8;
+        pub fn aq_bridge_bug_report_met_again(
+            state_tag: u8,
+            has_ticket: bool,
+            ticket_shipped: bool,
+            has_decided_at: bool,
+            decided_at_ms: u64,
+            ticket_shipped_at_ms: u64,
+            engine_started_at_ms: u64,
+        ) -> u8;
+        pub fn aq_bridge_bug_report_check_ticket(standing_tag: u8, has_ticket: bool) -> u8;
+        pub fn aq_bridge_bug_check_title_trimmed(
+            trimmed: *const u8,
+            trimmed_len: usize,
+            out_chars: *mut usize,
+            out_chars_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_bug_check_part_trimmed(
+            trimmed: *const u8,
+            trimmed_len: usize,
+            required: bool,
+            out_chars: *mut usize,
+            out_chars_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_bug_settle_plan(
+            current_state_tag: u8,
+            current_standing_tag: u8,
+            decided_by_person: bool,
+            to_state_tag: u8,
+            by_is_person: bool,
+            out_flags: *mut u8,
+            out_flags_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_bug_error_truncate_end(message: *const u8, message_len: usize) -> usize;
+        pub fn aq_bridge_error_kind_parse(word: *const u8, word_len: usize) -> u8;
+        pub fn aq_bridge_error_category_of(kind_tag: u8, code: *const u8, code_len: usize) -> u8;
+        pub fn aq_bridge_error_waiting_keep_action(has_existing: bool, current_len: usize) -> u8;
+        pub fn aq_bridge_error_waiting_drain_count(
+            current_cases: usize,
+            added_cases: usize,
+        ) -> usize;
+        pub fn aq_bridge_error_waiting_is_more(
+            kind_tag: u8,
+            place: *const u8,
+            place_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_trigger_brings_somebody_new(
+            has_role: bool,
+            has_team: bool,
+            has_board_action: bool,
+        ) -> bool;
+        pub fn aq_bridge_trigger_origin_is_chained(saved_by_agent: bool) -> bool;
+        pub fn aq_bridge_trigger_refuse_others_verdict(
+            is_built_in: bool,
+            is_own: bool,
+            by_kind_tag: u8,
+        ) -> u8;
+        pub fn aq_bridge_trigger_refuse_run_verdict(
+            is_built_in: bool,
+            is_own: bool,
+            by_kind_tag: u8,
+            needs_consent: bool,
+            brings_new: bool,
+        ) -> u8;
+        pub fn aq_bridge_trigger_refuse_for_itself_verdict(
+            by_kind_tag: u8,
+            runs_on_changed: bool,
+        ) -> u8;
+        pub fn aq_bridge_trigger_save_consent_mode(
+            needs_consent: bool,
+            brings_new: bool,
+            has_before: bool,
+            same_as_before: bool,
+            before_enabled: bool,
+            after_enabled: bool,
+        ) -> u8;
+        pub fn aq_bridge_trigger_template_next_token(
+            text: *const u8,
+            text_len: usize,
+            out_bounds: *mut usize,
+            out_bounds_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_trigger_var_classify(
+            name: *const u8,
+            name_len: usize,
+            out_offset: *mut usize,
+            out_offset_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_trigger_event_is_unwanted(
+            has_hours: bool,
+            drop_outside: bool,
+            open_at_arrival: bool,
+        ) -> bool;
+        pub fn aq_bridge_trigger_bucket_is_ready(
+            coalesce_ms: u64,
+            min_arrived_ms: u64,
+            now_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_trigger_event_in_bucket(
+            arrived_ms: u64,
+            min_arrived_ms: u64,
+            coalesce_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_assistant_needs_consent_to_give_tasks(
+            by_kind_tag: u8,
+            gives_tasks_without_asking: bool,
+        ) -> bool;
+        pub fn aq_bridge_assistant_task_is_recent(now_ms: u64, task_at_ms: u64) -> bool;
+        pub fn aq_bridge_assistant_task_free_index(
+            given_count: usize,
+            limit: u32,
+            out_index: *mut usize,
+            out_index_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_assistant_task_wait_minutes(at_ms: u64, now_ms: u64) -> u64;
+        pub fn aq_bridge_ticket_activity(
+            needs_worker: bool,
+            running: bool,
+            queued: bool,
+            team_running: bool,
+            open_question: bool,
+            waits_for_others: bool,
+            has_worker: bool,
+            last_outcome_tag: u8,
+        ) -> u8;
+        pub fn aq_bridge_ticket_choice_clears_effort(
+            self_has_provider: bool,
+            provider_changed: bool,
+            by_has_provider: bool,
+            next_has_provider: bool,
+            by_has_effort: bool,
+        ) -> bool;
+        pub fn aq_bridge_ticket_choice_is_replaced(
+            col_has_provider: bool,
+            ticket_is_open: bool,
+            col_is_open: bool,
+            choices_equal: bool,
+            ticket_has_effort: bool,
+            col_has_effort: bool,
+            efforts_equal: bool,
+        ) -> bool;
+        pub fn aq_bridge_roadmap_shipped_within(
+            has_shipped: bool,
+            shipped_at_ms: u64,
+            now_ms: u64,
+            window_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_roadmap_pace_per_week(shipped_last_14_days: u64) -> f64;
+        pub fn aq_bridge_roadmap_can_project_finish(open_count: u64, pace_per_week: f64) -> bool;
+        pub fn aq_bridge_roadmap_saturating_add_ms(now_ms: u64, delta_ms: u64) -> u64;
+        pub fn aq_bridge_is_portrait_of_set(id: *const u8, id_len: usize) -> bool;
+        pub fn aq_bridge_role_section(builtin: bool, category_tag: u8) -> u8;
+        pub fn aq_bridge_role_is_retired(builtin: bool, found_in_builtin: bool) -> bool;
+        pub fn aq_bridge_role_is_offered(
+            is_retired: bool,
+            deleted: bool,
+            worker_refused: bool,
+        ) -> bool;
+        pub fn aq_bridge_folder_is_named_plain_ascii(
+            words: *const u8,
+            words_len: usize,
+            path: *const u8,
+            path_len: usize,
+            has_home: bool,
+            home: *const u8,
+            home_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_default_is_name_ascii(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_default_classify_inside_ascii(
+            inside: *const u8,
+            inside_len: usize,
+            out_bounds: *mut usize,
+            out_bounds_len: usize,
+        ) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -5805,4 +5985,566 @@ pub fn hub_utilisation_percent_x10(active_f: f64, total_f: f64) -> f64 {
 pub fn hub_template_is_exact_secret_ref(value: &str) -> bool {
     let b = value.as_bytes();
     unsafe { ffi::aq_bridge_hub_template_is_exact_secret_ref(b.as_ptr(), b.len()) }
+}
+
+// ── Batch Kova-13 (ABI v15) ──────────────────────────────────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BugTitleStatus {
+    Ok = 0,
+    TooShort = 1,
+    TooLong = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BugTitleVerdict {
+    pub status: BugTitleStatus,
+    pub char_count: usize,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BugCheckTicketVerdict {
+    Ok = 0,
+    Settled = 1,
+    AlreadyHasTicket = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BugSettleVerdict {
+    Ok = 0,
+    RefuseAgentReopen = 1,
+    RefuseClosedByPerson = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BugSettlePlan {
+    pub verdict: BugSettleVerdict,
+    pub note_required: bool,
+    pub is_reopen: bool,
+    pub clears_ticket: bool,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorWaitingKeepAction {
+    UpdateExisting = 0,
+    InsertNew = 1,
+    OverflowMore = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerKeepVerdict {
+    Ok = 0,
+    BuiltIn = 1,
+    NotOwnOrLeader = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerRunVerdict {
+    Ok = 0,
+    BuiltIn = 1,
+    NotOwnOrLeader = 2,
+    NeedsUserConsent = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerSelfSaveVerdict {
+    Ok = 0,
+    EphemeralCannotKeep = 1,
+    CannotChooseRunsOn = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerSaveConsentMode {
+    KeepAfter = 0,
+    PreserveBeforeWaits = 1,
+    ForcePendingDisabled = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTemplateToken {
+    NoOpen,
+    UnclosedOpen { open: usize },
+    ClosedPlaceholder { open: usize, close: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerVarKind {
+    Date,
+    Time,
+    Datetime,
+    LaunchReason,
+    Downtime,
+    PayloadRoot,
+    EventField { path_offset: usize },
+    PayloadField { path_offset: usize },
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultInsidePlan {
+    NotDefault,
+    KeepNameOnly { name_end: usize },
+    ExpandDefault { name_end: usize, text_start: usize },
+}
+
+pub fn bug_standing_is_settled(standing_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_bug_standing_is_settled(standing_tag) }
+}
+
+pub fn bug_report_standing(state_tag: u8, has_ticket: bool, ticket_shipped: bool) -> u8 {
+    unsafe { ffi::aq_bridge_bug_report_standing(state_tag, has_ticket, ticket_shipped) }
+}
+
+pub fn bug_report_met_again(
+    state_tag: u8,
+    has_ticket: bool,
+    ticket_shipped: bool,
+    decided_at_ms: Option<u64>,
+    ticket_shipped_at_ms: Option<u64>,
+    engine_started_at_ms: u64,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_bug_report_met_again(
+            state_tag,
+            has_ticket,
+            ticket_shipped,
+            decided_at_ms.is_some(),
+            decided_at_ms.unwrap_or(0),
+            ticket_shipped_at_ms.unwrap_or(0),
+            engine_started_at_ms,
+        )
+    }
+}
+
+pub fn bug_report_check_ticket(standing_tag: u8, has_ticket: bool) -> BugCheckTicketVerdict {
+    match unsafe { ffi::aq_bridge_bug_report_check_ticket(standing_tag, has_ticket) } {
+        0 => BugCheckTicketVerdict::Ok,
+        1 => BugCheckTicketVerdict::Settled,
+        _ => BugCheckTicketVerdict::AlreadyHasTicket,
+    }
+}
+
+pub fn bug_check_title_trimmed(trimmed: &str) -> BugTitleVerdict {
+    let b = trimmed.as_bytes();
+    let mut chars = [0usize; 1];
+    let status = unsafe {
+        ffi::aq_bridge_bug_check_title_trimmed(b.as_ptr(), b.len(), chars.as_mut_ptr(), chars.len())
+    };
+    let status = match status {
+        0 => BugTitleStatus::Ok,
+        1 => BugTitleStatus::TooShort,
+        _ => BugTitleStatus::TooLong,
+    };
+    BugTitleVerdict {
+        status,
+        char_count: chars[0],
+    }
+}
+
+pub fn bug_check_part_trimmed(trimmed: &str, required: bool) -> CharLimitVerdict {
+    let b = trimmed.as_bytes();
+    let mut chars = [0usize; 1];
+    let status = unsafe {
+        ffi::aq_bridge_bug_check_part_trimmed(
+            b.as_ptr(),
+            b.len(),
+            required,
+            chars.as_mut_ptr(),
+            chars.len(),
+        )
+    };
+    decode_char_limit(status, chars[0])
+}
+
+pub fn bug_settle_plan(
+    current_state_tag: u8,
+    current_standing_tag: u8,
+    decided_by_person: bool,
+    to_state_tag: u8,
+    by_is_person: bool,
+) -> BugSettlePlan {
+    let mut flags = [0u8; 3];
+    let verdict = unsafe {
+        ffi::aq_bridge_bug_settle_plan(
+            current_state_tag,
+            current_standing_tag,
+            decided_by_person,
+            to_state_tag,
+            by_is_person,
+            flags.as_mut_ptr(),
+            flags.len(),
+        )
+    };
+    let verdict = match verdict {
+        0 => BugSettleVerdict::Ok,
+        1 => BugSettleVerdict::RefuseAgentReopen,
+        _ => BugSettleVerdict::RefuseClosedByPerson,
+    };
+    BugSettlePlan {
+        verdict,
+        note_required: flags[0] != 0,
+        is_reopen: flags[1] != 0,
+        clears_ticket: flags[2] != 0,
+    }
+}
+
+pub fn bug_error_truncate_end(message: &str) -> usize {
+    let b = message.as_bytes();
+    unsafe { ffi::aq_bridge_bug_error_truncate_end(b.as_ptr(), b.len()) }
+}
+
+pub fn error_kind_parse_tag(word: &str) -> Option<u8> {
+    let b = word.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_error_kind_parse(b.as_ptr(), b.len()) };
+    (tag <= 8).then_some(tag)
+}
+
+pub fn error_category_of_tag(kind_tag: u8, code: &str) -> u8 {
+    let b = code.as_bytes();
+    unsafe { ffi::aq_bridge_error_category_of(kind_tag, b.as_ptr(), b.len()) }
+}
+
+pub fn error_waiting_keep_action(has_existing: bool, current_len: usize) -> ErrorWaitingKeepAction {
+    match unsafe { ffi::aq_bridge_error_waiting_keep_action(has_existing, current_len) } {
+        0 => ErrorWaitingKeepAction::UpdateExisting,
+        1 => ErrorWaitingKeepAction::InsertNew,
+        _ => ErrorWaitingKeepAction::OverflowMore,
+    }
+}
+
+pub fn error_waiting_drain_count(current_cases: usize, added_cases: usize) -> usize {
+    unsafe { ffi::aq_bridge_error_waiting_drain_count(current_cases, added_cases) }
+}
+
+pub fn error_waiting_is_more(kind_tag: u8, place: &str) -> bool {
+    let b = place.as_bytes();
+    unsafe { ffi::aq_bridge_error_waiting_is_more(kind_tag, b.as_ptr(), b.len()) }
+}
+
+pub fn trigger_brings_somebody_new(has_role: bool, has_team: bool, has_board_action: bool) -> bool {
+    unsafe { ffi::aq_bridge_trigger_brings_somebody_new(has_role, has_team, has_board_action) }
+}
+
+pub fn trigger_origin_is_chained(saved_by_agent: bool) -> bool {
+    unsafe { ffi::aq_bridge_trigger_origin_is_chained(saved_by_agent) }
+}
+
+pub fn trigger_refuse_others_verdict(
+    is_built_in: bool,
+    is_own: bool,
+    by_kind_tag: u8,
+) -> TriggerKeepVerdict {
+    match unsafe { ffi::aq_bridge_trigger_refuse_others_verdict(is_built_in, is_own, by_kind_tag) }
+    {
+        0 => TriggerKeepVerdict::Ok,
+        1 => TriggerKeepVerdict::BuiltIn,
+        _ => TriggerKeepVerdict::NotOwnOrLeader,
+    }
+}
+
+pub fn trigger_refuse_run_verdict(
+    is_built_in: bool,
+    is_own: bool,
+    by_kind_tag: u8,
+    needs_consent: bool,
+    brings_new: bool,
+) -> TriggerRunVerdict {
+    match unsafe {
+        ffi::aq_bridge_trigger_refuse_run_verdict(
+            is_built_in,
+            is_own,
+            by_kind_tag,
+            needs_consent,
+            brings_new,
+        )
+    } {
+        0 => TriggerRunVerdict::Ok,
+        1 => TriggerRunVerdict::BuiltIn,
+        2 => TriggerRunVerdict::NotOwnOrLeader,
+        _ => TriggerRunVerdict::NeedsUserConsent,
+    }
+}
+
+pub fn trigger_refuse_for_itself_verdict(
+    by_kind_tag: u8,
+    runs_on_changed: bool,
+) -> TriggerSelfSaveVerdict {
+    match unsafe { ffi::aq_bridge_trigger_refuse_for_itself_verdict(by_kind_tag, runs_on_changed) }
+    {
+        0 => TriggerSelfSaveVerdict::Ok,
+        1 => TriggerSelfSaveVerdict::EphemeralCannotKeep,
+        _ => TriggerSelfSaveVerdict::CannotChooseRunsOn,
+    }
+}
+
+pub fn trigger_save_consent_mode(
+    needs_consent: bool,
+    brings_new: bool,
+    has_before: bool,
+    same_as_before: bool,
+    before_enabled: bool,
+    after_enabled: bool,
+) -> TriggerSaveConsentMode {
+    match unsafe {
+        ffi::aq_bridge_trigger_save_consent_mode(
+            needs_consent,
+            brings_new,
+            has_before,
+            same_as_before,
+            before_enabled,
+            after_enabled,
+        )
+    } {
+        0 => TriggerSaveConsentMode::KeepAfter,
+        1 => TriggerSaveConsentMode::PreserveBeforeWaits,
+        _ => TriggerSaveConsentMode::ForcePendingDisabled,
+    }
+}
+
+pub fn trigger_template_next_token(text: &str) -> TriggerTemplateToken {
+    let b = text.as_bytes();
+    let mut bounds = [0usize; 2];
+    match unsafe {
+        ffi::aq_bridge_trigger_template_next_token(
+            b.as_ptr(),
+            b.len(),
+            bounds.as_mut_ptr(),
+            bounds.len(),
+        )
+    } {
+        0 => TriggerTemplateToken::NoOpen,
+        1 => TriggerTemplateToken::UnclosedOpen { open: bounds[0] },
+        _ => TriggerTemplateToken::ClosedPlaceholder {
+            open: bounds[0],
+            close: bounds[1],
+        },
+    }
+}
+
+pub fn trigger_var_classify(name: &str) -> TriggerVarKind {
+    let b = name.as_bytes();
+    let mut offset = [0usize; 1];
+    match unsafe {
+        ffi::aq_bridge_trigger_var_classify(b.as_ptr(), b.len(), offset.as_mut_ptr(), offset.len())
+    } {
+        0 => TriggerVarKind::Date,
+        1 => TriggerVarKind::Time,
+        2 => TriggerVarKind::Datetime,
+        3 => TriggerVarKind::LaunchReason,
+        4 => TriggerVarKind::Downtime,
+        5 => TriggerVarKind::PayloadRoot,
+        6 => TriggerVarKind::EventField {
+            path_offset: offset[0],
+        },
+        7 => TriggerVarKind::PayloadField {
+            path_offset: offset[0],
+        },
+        _ => TriggerVarKind::Unknown,
+    }
+}
+
+pub fn trigger_event_is_unwanted(
+    has_hours: bool,
+    drop_outside: bool,
+    open_at_arrival: bool,
+) -> bool {
+    unsafe { ffi::aq_bridge_trigger_event_is_unwanted(has_hours, drop_outside, open_at_arrival) }
+}
+
+pub fn trigger_bucket_is_ready(coalesce_ms: u64, min_arrived_ms: u64, now_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_trigger_bucket_is_ready(coalesce_ms, min_arrived_ms, now_ms) }
+}
+
+pub fn trigger_event_in_bucket(arrived_ms: u64, min_arrived_ms: u64, coalesce_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_trigger_event_in_bucket(arrived_ms, min_arrived_ms, coalesce_ms) }
+}
+
+pub fn assistant_needs_consent_to_give_tasks(
+    by_kind_tag: u8,
+    gives_tasks_without_asking: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_assistant_needs_consent_to_give_tasks(
+            by_kind_tag,
+            gives_tasks_without_asking,
+        )
+    }
+}
+
+pub fn assistant_task_is_recent(now_ms: u64, task_at_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_assistant_task_is_recent(now_ms, task_at_ms) }
+}
+
+pub fn assistant_task_free_index(given_count: usize, limit: u32) -> Option<usize> {
+    let mut index = [0usize; 1];
+    let blocked = unsafe {
+        ffi::aq_bridge_assistant_task_free_index(
+            given_count,
+            limit,
+            index.as_mut_ptr(),
+            index.len(),
+        )
+    };
+    blocked.then_some(index[0])
+}
+
+pub fn assistant_task_wait_minutes(at_ms: u64, now_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_assistant_task_wait_minutes(at_ms, now_ms) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ticket_activity_tag(
+    needs_worker: bool,
+    running: bool,
+    queued: bool,
+    team_running: bool,
+    open_question: bool,
+    waits_for_others: bool,
+    has_worker: bool,
+    last_outcome_tag: u8,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_ticket_activity(
+            needs_worker,
+            running,
+            queued,
+            team_running,
+            open_question,
+            waits_for_others,
+            has_worker,
+            last_outcome_tag,
+        )
+    }
+}
+
+pub fn ticket_choice_clears_effort(
+    self_has_provider: bool,
+    provider_changed: bool,
+    by_has_provider: bool,
+    next_has_provider: bool,
+    by_has_effort: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_ticket_choice_clears_effort(
+            self_has_provider,
+            provider_changed,
+            by_has_provider,
+            next_has_provider,
+            by_has_effort,
+        )
+    }
+}
+
+pub fn ticket_choice_is_replaced(
+    col_has_provider: bool,
+    ticket_is_open: bool,
+    col_is_open: bool,
+    choices_equal: bool,
+    ticket_has_effort: bool,
+    col_has_effort: bool,
+    efforts_equal: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_ticket_choice_is_replaced(
+            col_has_provider,
+            ticket_is_open,
+            col_is_open,
+            choices_equal,
+            ticket_has_effort,
+            col_has_effort,
+            efforts_equal,
+        )
+    }
+}
+
+pub fn roadmap_shipped_within(shipped_at_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
+    unsafe {
+        ffi::aq_bridge_roadmap_shipped_within(
+            shipped_at_ms.is_some(),
+            shipped_at_ms.unwrap_or(0),
+            now_ms,
+            window_ms,
+        )
+    }
+}
+
+pub fn roadmap_pace_per_week(shipped_last_14_days: u64) -> f64 {
+    unsafe { ffi::aq_bridge_roadmap_pace_per_week(shipped_last_14_days) }
+}
+
+pub fn roadmap_can_project_finish(open_count: u64, pace_per_week: f64) -> bool {
+    unsafe { ffi::aq_bridge_roadmap_can_project_finish(open_count, pace_per_week) }
+}
+
+pub fn roadmap_saturating_add_ms(now_ms: u64, delta_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_roadmap_saturating_add_ms(now_ms, delta_ms) }
+}
+
+pub fn is_portrait_of_set(id: &str) -> bool {
+    let b = id.as_bytes();
+    unsafe { ffi::aq_bridge_is_portrait_of_set(b.as_ptr(), b.len()) }
+}
+
+pub fn role_section_tag(builtin: bool, category_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_role_section(builtin, category_tag) }
+}
+
+pub fn role_is_retired(builtin: bool, found_in_builtin: bool) -> bool {
+    unsafe { ffi::aq_bridge_role_is_retired(builtin, found_in_builtin) }
+}
+
+pub fn role_is_offered(is_retired: bool, deleted: bool, worker_refused: bool) -> bool {
+    unsafe { ffi::aq_bridge_role_is_offered(is_retired, deleted, worker_refused) }
+}
+
+pub fn folder_is_named_plain_ascii(words: &str, path: &str, home: Option<&str>) -> bool {
+    let wb = words.as_bytes();
+    let pb = path.as_bytes();
+    let hb = home.map(str::as_bytes).unwrap_or(&[]);
+    unsafe {
+        ffi::aq_bridge_folder_is_named_plain_ascii(
+            wb.as_ptr(),
+            wb.len(),
+            pb.as_ptr(),
+            pb.len(),
+            home.is_some(),
+            hb.as_ptr(),
+            hb.len(),
+        )
+    }
+}
+
+pub fn default_is_name_ascii(name: &str) -> bool {
+    let b = name.as_bytes();
+    unsafe { ffi::aq_bridge_default_is_name_ascii(b.as_ptr(), b.len()) }
+}
+
+pub fn default_classify_inside_ascii(inside: &str) -> DefaultInsidePlan {
+    let b = inside.as_bytes();
+    let mut bounds = [0usize; 2];
+    match unsafe {
+        ffi::aq_bridge_default_classify_inside_ascii(
+            b.as_ptr(),
+            b.len(),
+            bounds.as_mut_ptr(),
+            bounds.len(),
+        )
+    } {
+        1 => DefaultInsidePlan::KeepNameOnly {
+            name_end: bounds[0],
+        },
+        2 => DefaultInsidePlan::ExpandDefault {
+            name_end: bounds[0],
+            text_start: bounds[1],
+        },
+        _ => DefaultInsidePlan::NotDefault,
+    }
 }

@@ -21,12 +21,31 @@ pub enum PollEventKind implements std::Equality {
     HttpReq,
     HttpHeadTooLarge,
     HttpBodyTooLarge,
+    ProcStdout,
+    ProcStderr,
+    ProcExited,
     Error,
+}
+
+pub enum ProcSpawnError implements std::Error, std::Equality {
+    SupervisorUnavailable,
+    TableFull,
+    InvalidCwd,
+    InvalidInput,
+    SystemError,
+}
+
+pub struct ProcSpawnResult {
+    pub handle_id: u64,
+    pub pid: u32,
 }
 
 pub struct PollEvent {
     pub kind: PollEventKind,
     pub client_fd: i32,
+    pub proc_handle: u64,
+    pub proc_exit_code: i32,
+    pub proc_signal: i32,
     pub payload: String,
 }
 
@@ -64,6 +83,9 @@ pub fn map_start_error(code: i32) StartError {
 //@ ensures code == 3 ==> result == PollEventKind.HttpReq
 //@ ensures code == 4 ==> result == PollEventKind.HttpHeadTooLarge
 //@ ensures code == 5 ==> result == PollEventKind.HttpBodyTooLarge
+//@ ensures code == 6 ==> result == PollEventKind.ProcStdout
+//@ ensures code == 7 ==> result == PollEventKind.ProcStderr
+//@ ensures code == 8 ==> result == PollEventKind.ProcExited
 pub fn map_poll_event_kind(code: i32) PollEventKind {
     match code {
         0 => return PollEventKind.Timeout
@@ -72,8 +94,31 @@ pub fn map_poll_event_kind(code: i32) PollEventKind {
         3 => return PollEventKind.HttpReq
         4 => return PollEventKind.HttpHeadTooLarge
         5 => return PollEventKind.HttpBodyTooLarge
+        6 => return PollEventKind.ProcStdout
+        7 => return PollEventKind.ProcStderr
+        8 => return PollEventKind.ProcExited
         _ => return PollEventKind.Error
     }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures code == 1 ==> result == ProcSpawnError.TableFull
+//@ ensures code == 2 ==> result == ProcSpawnError.InvalidCwd
+//@ ensures code == 3 ==> result == ProcSpawnError.InvalidInput
+pub fn map_proc_spawn_error(code: i32) ProcSpawnError {
+    match code {
+        1 => return ProcSpawnError.TableFull
+        2 => return ProcSpawnError.InvalidCwd
+        3 => return ProcSpawnError.InvalidInput
+        _ => return ProcSpawnError.SystemError
+    }
+}
+
+//@ effects c
+pub fn NetServer.inert(bound_port: u16) NetServer {
+    return NetServer{ raw: null, bound_port: bound_port }
 }
 
 //@ effects c
@@ -108,15 +153,28 @@ pub fn NetServer.start(
 #c(never_blocks)
 pub fn (srv: mut NetServer)->poll_next(timeout_ms: i32) PollEvent {
     if srv.raw == null {
-        return PollEvent{ kind: PollEventKind.Error, client_fd: -1, payload: "" }
+        return PollEvent{
+            kind: PollEventKind.Error,
+            client_fd: -1,
+            proc_handle: 0,
+            proc_exit_code: -1,
+            proc_signal: 0,
+            payload: "",
+        }
     }
     var buf: List<u8> = List<u8>.filled(MAX_EVENT_BUF_BYTES, 0)
     var cfd: i32 = -1
+    var phandle: u64 = 0
+    var pexit: i32 = -1
+    var psig: i32 = 0
     var n: usize = 0
     let ev: i32 = c::aq_net_poll_next(
         srv.raw,
         timeout_ms,
         mut cfd,
+        mut phandle,
+        mut pexit,
+        mut psig,
         mut buf,
         MAX_EVENT_BUF_BYTES,
         mut n,
@@ -126,7 +184,93 @@ pub fn (srv: mut NetServer)->poll_next(timeout_ms: i32) PollEvent {
         n = MAX_EVENT_BUF_BYTES
     }
     buf->keep_first(n)
-    return PollEvent{ kind: kind, client_fd: cfd, payload: String.from(own buf) }
+    return PollEvent{
+        kind: kind,
+        client_fd: cfd,
+        proc_handle: phandle,
+        proc_exit_code: pexit,
+        proc_signal: psig,
+        payload: String.from(own buf),
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (srv: mut NetServer)->proc_spawn(
+    cmd: String,
+    workspace_root: String,
+    cwd_rel: String,
+    exec_id: String,
+    exec_token: String,
+    engine_url: String,
+) ProcSpawnResult!ProcSpawnError {
+    if srv.raw == null {
+        return ProcSpawnError.SupervisorUnavailable
+    }
+    let cmd_bs: []u8 = cmd.bytes()
+    let root_bs: []u8 = workspace_root.bytes()
+    let cwd_bs: []u8 = cwd_rel.bytes()
+    let id_bs: []u8 = exec_id.bytes()
+    let tok_bs: []u8 = exec_token.bytes()
+    let url_bs: []u8 = engine_url.bytes()
+    if (
+        cmd_bs.len() == 0
+        || root_bs.len() == 0
+        || id_bs.len() == 0
+        || tok_bs.len() == 0
+        || url_bs.len() == 0
+    ) {
+        return ProcSpawnError.InvalidInput
+    }
+    var handle_id: u64 = 0
+    var pid: u32 = 0
+    let rc: i32 = c::aq_net_proc_spawn(
+        srv.raw,
+        cmd_bs,
+        cmd_bs.len(),
+        root_bs,
+        root_bs.len(),
+        cwd_bs,
+        cwd_bs.len(),
+        id_bs,
+        id_bs.len(),
+        tok_bs,
+        tok_bs.len(),
+        url_bs,
+        url_bs.len(),
+        mut handle_id,
+        mut pid,
+    )
+    if rc != c::AQ_PROC_SPAWN_OK || handle_id == 0 || pid == 0 {
+        return map_proc_spawn_error(rc)
+    }
+    return ProcSpawnResult{ handle_id: handle_id, pid: pid }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (srv: mut NetServer)->proc_signal_group(handle_id: u64, use_sigkill: bool) bool {
+    if srv.raw == null || handle_id == 0 {
+        return false
+    }
+    return c::aq_net_proc_signal_group(srv.raw, handle_id, use_sigkill) == 0
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (srv: NetServer).proc_active_count() u64 {
+    if srv.raw == null {
+        return 0
+    }
+    return c::aq_net_proc_active_count(srv.raw)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (srv: mut NetServer)->proc_kill_all_and_reap(grace_ms: u32) {
+    if srv.raw != null {
+        c::aq_net_proc_kill_all_and_reap(srv.raw, grace_ms)
+    }
 }
 
 //@ effects c

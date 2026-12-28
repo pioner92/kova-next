@@ -33,7 +33,7 @@ fn take_flag_value(args: []String, idx: mut usize, prefix: String) ?String {
 
 //@ effects c, stdio
 fn print_usage(to_stderr: bool, io: std::Io) !std::IoError {
-    let text = "AgentsQuarters Engine Core Vertical Slice (Kova native)\n\nUsage: aq_engine_slice --profile-dir <DIR> [OPTIONS]\n\nOptions:\n  --profile-dir <DIR>    Isolated profile directory for lockfile, control.sock, and state.db\n  --profile <NAME>       Profile label reported in status (default: isolated)\n  --port <0..65535>      Loopback TCP port on 127.0.0.1 (default: 0 = OS auto-assign)\n  --instance-id <ID>     Explicit instance identifier (default: generated)\n  --require-auth         Require session cookie on all /v1/* routes (except /v1/status & /v1/auth/exchange)\n  -V, --version          Print version\n  -h, --help             Print help\n"
+    let text = "AgentsQuarters Engine Core Vertical Slice (Kova native)\n\nUsage: aq_engine_slice --profile-dir <DIR> [OPTIONS]\n\nOptions:\n  --profile-dir <DIR>      Isolated profile directory for lockfile, control.sock, and state.db\n  --workspace-root <DIR>   Workspace root directory for supervised execution cwd_rel (default: profile-dir)\n  --profile <NAME>         Profile label reported in status (default: isolated)\n  --port <0..65535>        Loopback TCP port on 127.0.0.1 (default: 0 = OS auto-assign)\n  --instance-id <ID>       Explicit instance identifier (default: generated)\n  --require-auth           Require session cookie on all /v1/* routes (except /v1/status & /v1/auth/exchange)\n  -V, --version            Print version\n  -h, --help               Print help\n"
     if to_stderr {
         net_write_stderr(text)
     } else {
@@ -44,6 +44,7 @@ fn print_usage(to_stderr: bool, io: std::Io) !std::IoError {
 //@ effects c, stdio
 fn main(args: []String, io: std::Io) u8!std::IoError {
     var profile_dir: ?String = null
+    var workspace_root_opt: ?String = null
     var profile_name: String = "isolated"
     var requested_port: u16 = 0
     var instance_id_opt: ?String = null
@@ -65,6 +66,13 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 return 2
             }
             profile_dir = own v
+        } else if a == "--workspace-root" || a.starts_with("--workspace-root=") {
+            let v: ?String = take_flag_value(args, mut i, "--workspace-root=")
+            if v == null {
+                net_write_stderr("missing value for --workspace-root\n")
+                return 2
+            }
+            workspace_root_opt = own v
         } else if a == "--profile" || a.starts_with("--profile=") {
             let v: ?String = take_flag_value(args, mut i, "--profile=")
             if v == null {
@@ -166,6 +174,12 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     let sock_path: String = join_path(dir, "control.sock")
     let inst_path: String = join_path(dir, "instance.json")
     let http_addr: String = "127.0.0.1:${srv.bound_port}"
+    let workspace_root: String
+    if workspace_root_opt != null && workspace_root_opt.len() > 0 {
+        workspace_root = own workspace_root_opt
+    } else {
+        workspace_root = dir.clone()
+    }
 
     var rt = EngineRuntime{
         profile: own profile_name,
@@ -175,11 +189,24 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         bound_port: srv.bound_port,
         http_addr: own http_addr,
         control_socket: own sock_path,
+        workspace_root: own workspace_root,
         active_executions: 0,
         connected_clients: 0,
         master_epoch: 1,
         require_auth: require_auth,
+        active_procs: List<ActiveExec>.new(),
         store: own store_res,
+    }
+
+    // 2b. Startup crash reconciliation: transition any persisted `running` executions ->
+    //     `unknown_outcome` (NEVER retrying or marking `completed`) and revoke their MCP tokens!
+    let rec_res: u64!StoreError = rt.store->reconcile_interrupted_executions(started_ms)
+    if rec_res.error != null {
+        let cl: !StoreError = rt.store->close()
+        if cl.error != null {}
+        srv->stop()
+        net_write_stderr("error: failed to reconcile interrupted executions on startup\n")
+        return 1
     }
 
     // 3. Write 0600 instance.json atomically for native aq_cli discovery.
@@ -192,22 +219,32 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         return 1
     }
 
-    // 4. Single-process poll() multiplex loop serving control.sock + loopback HTTP/1.1 + live SSE.
+    // 4. Single-process poll() multiplex loop serving control.sock + loopback HTTP/1.1 + live SSE
+    //    + non-blocking supervised subprocess pipes/reaping.
     for {
-        let ev: PollEvent = srv->poll_next(100)
+        let poll_ms: i32
+        if rt.active_procs.len() > 0 {
+            poll_ms = 20
+        } else {
+            poll_ms = 100
+        }
+        let ev: PollEvent = srv->poll_next(poll_ms)
         rt.connected_clients = srv.sse_client_count()
         match ev.kind {
             PollEventKind.Timeout => {}
             PollEventKind.SignalStop => break
             PollEventKind.ControlReq => {
-                let out: ControlDispatchOutcome = rt->dispatch_control_line(ev.payload)
+                let out: ControlDispatchOutcome = rt->dispatch_control_with_server(
+                    ev.payload,
+                    mut srv,
+                )
                 net_send_and_close(ev.client_fd, out.response_line)
                 if out.should_stop {
                     break
                 }
             }
             PollEventKind.HttpReq => {
-                let out: HttpDispatchOutcome = rt->dispatch_http_raw(ev.payload)
+                let out: HttpDispatchOutcome = rt->dispatch_http_with_server(ev.payload, mut srv)
                 if out.is_sse_stream {
                     // `sse_register` takes ownership of `ev.client_fd` (closes on failure).
                     let registered: bool = srv->sse_register(ev.client_fd, out.response)
@@ -238,6 +275,15 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 )
                 net_send_and_close(ev.client_fd, resp)
             }
+            PollEventKind.ProcStdout => {
+                rt->handle_proc_output(ev.proc_handle, "stdout", ev.payload, mut srv)
+            }
+            PollEventKind.ProcStderr => {
+                rt->handle_proc_output(ev.proc_handle, "stderr", ev.payload, mut srv)
+            }
+            PollEventKind.ProcExited => {
+                rt->handle_proc_exited(ev.proc_handle, ev.proc_exit_code, ev.proc_signal, mut srv)
+            }
             PollEventKind.Error => {
                 if ev.client_fd >= 0 {
                     net_close_fd(ev.client_fd)
@@ -245,9 +291,11 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 break
             }
         }
+        rt->tick_execution_timeouts(mut srv)
     }
 
-    // 5. Graceful cleanup: close SQLite WAL, unlink control.sock / instance.json / engine.lock.
+    // 5. Graceful cleanup: terminate running children, close SQLite WAL, unlink lock/socket/instance.
+    rt->shutdown_active_executions(mut srv)
     let cl: !StoreError = rt.store->close()
     if cl.error != null {}
     srv->stop()

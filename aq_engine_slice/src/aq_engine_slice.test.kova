@@ -304,10 +304,12 @@ test "in-memory SQLite store, bootstrap/cookie auth, projects/agents FK, and liv
         bound_port: 49999,
         http_addr: "127.0.0.1:49999",
         control_socket: "/tmp/unit/control.sock",
+        workspace_root: "/tmp",
         active_executions: 0,
         connected_clients: 0,
         master_epoch: 1,
         require_auth: false,
+        active_procs: List<ActiveExec>.new(),
         store: own store,
     }
 
@@ -463,10 +465,12 @@ test "in-memory MCP anti-spoofing, tasks CSRF, path_guard, dag_guard, and contro
         bound_port: 49998,
         http_addr: "127.0.0.1:49998",
         control_socket: "/tmp/unit2/control.sock",
+        workspace_root: "/tmp",
         active_executions: 1,
         connected_clients: 0,
         master_epoch: 1,
         require_auth: false,
+        active_procs: List<ActiveExec>.new(),
         store: own store,
     }
 
@@ -543,5 +547,260 @@ test "in-memory MCP anti-spoofing, tasks CSRF, path_guard, dag_guard, and contro
         "{\"op\":\"stop\",\"force\":true}\n",
     )
     testing::expect(stop_force.should_stop)
+    try rt.store->close()
+}
+
+test "verified execution state machine, timeout escalation, spawn validation, and routes" {
+    // Terminal state classification
+    testing::expect(!ExecState.Queued.is_exec_terminal())
+    testing::expect(!ExecState.Running.is_exec_terminal())
+    testing::expect(ExecState.Completed.is_exec_terminal())
+    testing::expect(ExecState.Failed.is_exec_terminal())
+    testing::expect(ExecState.TimedOut.is_exec_terminal())
+    testing::expect(ExecState.Cancelled.is_exec_terminal())
+    testing::expect(ExecState.UnknownOutcome.is_exec_terminal())
+
+    // Crash reconciliation invariant: Running -> UnknownOutcome (NEVER Completed/Queued), Queued -> Cancelled
+    testing::expect(ExecState.Running.reconcile_exec_on_startup() == ExecState.UnknownOutcome)
+    testing::expect(ExecState.Queued.reconcile_exec_on_startup() == ExecState.Cancelled)
+    testing::expect(ExecState.Completed.reconcile_exec_on_startup() == ExecState.Completed)
+    testing::expect(ExecState.Failed.reconcile_exec_on_startup() == ExecState.Failed)
+    testing::expect(ExecState.TimedOut.reconcile_exec_on_startup() == ExecState.TimedOut)
+    testing::expect(ExecState.Cancelled.reconcile_exec_on_startup() == ExecState.Cancelled)
+    testing::expect(
+        ExecState.UnknownOutcome.reconcile_exec_on_startup() == ExecState.UnknownOutcome,
+    )
+
+    // Timeout escalation: None -> SendSigTerm -> SendSigKill
+    testing::expect(decide_exec_timeout_action(100, 300, false, 0, 200) == ExecTimeoutAction.None)
+    testing::expect(
+        decide_exec_timeout_action(300, 300, false, 0, 200) == ExecTimeoutAction.SendSigTerm,
+    )
+    testing::expect(decide_exec_timeout_action(450, 300, true, 150, 200) == ExecTimeoutAction.None)
+    testing::expect(
+        decide_exec_timeout_action(500, 300, true, 200, 200) == ExecTimeoutAction.SendSigKill,
+    )
+    testing::expect(saturating_elapsed_ms(100, 200) == 0)
+    testing::expect(saturating_elapsed_ms(500, 200) == 300)
+
+    // Exit classification
+    testing::expect(classify_exec_exit_state(true, false, 0, 0) == ExecState.Cancelled)
+    testing::expect(classify_exec_exit_state(false, true, -1, 9) == ExecState.TimedOut)
+    testing::expect(classify_exec_exit_state(false, false, 0, 0) == ExecState.Completed)
+    testing::expect(classify_exec_exit_state(false, false, 1, 0) == ExecState.Failed)
+    testing::expect(classify_exec_exit_state(false, false, -1, 15) == ExecState.Failed)
+
+    // Spawn input validation & secret-leak prevention
+    testing::expect(
+        validate_exec_spawn_inputs("echo hello".bytes(), ".".bytes(), 5000)
+        == ExecValidateVerdict.Ok,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("python3 worker.py".bytes(), "sub/dir".bytes(), 30000)
+        == ExecValidateVerdict.Ok,
+    )
+    // Reading env var $AQ_EXEC_TOKEN is allowed; embedding AQ_EXEC_TOKEN= or Bearer is rejected!
+    testing::expect(
+        validate_exec_spawn_inputs("echo $AQ_EXEC_TOKEN >/dev/null".bytes(), ".".bytes(), 5000)
+        == ExecValidateVerdict.Ok,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("".bytes(), ".".bytes(), 5000)
+        == ExecValidateVerdict.InvalidCommand,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("   \t\n ".bytes(), ".".bytes(), 5000)
+        == ExecValidateVerdict.InvalidCommand,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("AQ_EXEC_TOKEN=leak echo hi".bytes(), ".".bytes(), 5000)
+        == ExecValidateVerdict.SecretLeakInCommand,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs(
+            "curl -H 'Authorization: Bearer secret'".bytes(),
+            ".".bytes(),
+            5000,
+        )
+        == ExecValidateVerdict.SecretLeakInCommand,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("echo aqmcp_1234".bytes(), ".".bytes(), 5000)
+        == ExecValidateVerdict.SecretLeakInCommand,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("echo hi".bytes(), "../etc".bytes(), 5000)
+        == ExecValidateVerdict.InvalidCwd,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("echo hi".bytes(), "/tmp".bytes(), 5000)
+        == ExecValidateVerdict.InvalidCwd,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("echo hi".bytes(), "repo/.git".bytes(), 5000)
+        == ExecValidateVerdict.InvalidCwd,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("echo hi".bytes(), ".".bytes(), 0)
+        == ExecValidateVerdict.InvalidTimeout,
+    )
+    testing::expect(
+        validate_exec_spawn_inputs("echo hi".bytes(), ".".bytes(), 600001)
+        == ExecValidateVerdict.InvalidTimeout,
+    )
+
+    // Execution routes & ID span extraction
+    testing::expect(classify_http_route("/v1/executions".bytes()) == HttpRoute.V1Executions)
+    testing::expect(
+        classify_http_route("/v1/executions/exec-1-abcd1234".bytes())
+        == HttpRoute.V1ExecutionDetail,
+    )
+    testing::expect(
+        classify_http_route("/v1/executions/exec-1-abcd1234/cancel".bytes())
+        == HttpRoute.V1ExecutionCancel,
+    )
+    testing::expect(
+        classify_http_route("/v1/executions/exec-1-abcd1234/other".bytes()) == HttpRoute.NotFound,
+    )
+    testing::expect(classify_http_route("/v1/executions/../bad".bytes()) == HttpRoute.NotFound)
+    testing::expect(HttpRoute.V1Executions.check_route_method(HttpMethod.Get) == 200)
+    testing::expect(HttpRoute.V1Executions.check_route_method(HttpMethod.Post) == 200)
+    testing::expect(HttpRoute.V1ExecutionDetail.check_route_method(HttpMethod.Get) == 200)
+    testing::expect(HttpRoute.V1ExecutionDetail.check_route_method(HttpMethod.Post) == 405)
+    testing::expect(HttpRoute.V1ExecutionCancel.check_route_method(HttpMethod.Post) == 200)
+    testing::expect(HttpRoute.V1ExecutionCancel.check_route_method(HttpMethod.Get) == 405)
+    testing::expect(classify_control_op("cancel_execution".bytes()) == ControlOp.CancelExecution)
+
+    let sp: Span = extract_execution_id_span("/v1/executions/exec-9-cafe/cancel?x=1".bytes())
+    testing::expect(sp.found)
+    testing::expect(
+        String.over("/v1/executions/exec-9-cafe/cancel?x=1".bytes()[sp.lo..<sp.hi])
+        == "exec-9-cafe",
+    )
+}
+
+test "in-memory SQLite execution crash reconciliation, token revocation, and HTTP guards" {
+    var store: EngineStore = try EngineStore.open_memory()
+    let sha_r: ?String = net_sha256_hex("aqmcp_crash_token_1")
+    let sha_q: ?String = net_sha256_hex("aqmcp_crash_token_2")
+    let sha_c: ?String = net_sha256_hex("aqmcp_done_token_3")
+    testing::expect(sha_r != null && sha_q != null && sha_c != null)
+    if sha_r != null && sha_q != null && sha_c != null {
+        // 1. Running execution left behind by simulated SIGKILL crash
+        let row_r: ExecutionRow = try store->prepare_execution_with_token(
+            "proj-1",
+            "agent-1",
+            "sleep 30",
+            ".",
+            30000,
+            sha_r,
+            9000000000000,
+            1000,
+        )
+        let started_r: ExecutionEventResult = try store->mark_execution_running(row_r, 55555, 1001)
+        testing::expect(started_r.execution.state == "running")
+
+        // 2. Queued execution that never started before crash
+        let row_q: ExecutionRow = try store->prepare_execution_with_token(
+            "proj-1",
+            "agent-1",
+            "echo never",
+            ".",
+            30000,
+            sha_q,
+            9000000000000,
+            1002,
+        )
+
+        // 3. Already completed execution MUST stay completed after reconciliation
+        let row_c: ExecutionRow = try store->prepare_execution_with_token(
+            "proj-1",
+            "agent-1",
+            "echo ok",
+            ".",
+            30000,
+            sha_c,
+            9000000000000,
+            1003,
+        )
+        try store->mark_execution_running(row_c, 55556, 1004)
+        try store->finish_execution_and_revoke_token(
+            row_c.id,
+            ExecState.Completed,
+            0,
+            null,
+            "ok\n",
+            1005,
+        )
+
+        // Run startup crash reconciliation
+        let reconciled: u64 = try store->reconcile_interrupted_executions(2000)
+        testing::expect(reconciled == 2)
+
+        let after_r: ?ExecutionRow = try store->get_execution_by_id(started_r.execution.id)
+        let after_q: ?ExecutionRow = try store->get_execution_by_id(row_q.id)
+        let after_c: ?ExecutionRow = try store->get_execution_by_id(row_c.id)
+        testing::expect(after_r != null && after_q != null && after_c != null)
+        if after_r != null && after_q != null && after_c != null {
+            testing::expect(after_r.state == "unknown_outcome")
+            testing::expect(after_q.state == "cancelled")
+            testing::expect(after_c.state == "completed")
+        }
+
+        // Verify ALL tokens for reconciled & finished executions are revoked!
+        let tr: ?TokenRow = try store->lookup_execution_token_by_hash(sha_r)
+        let tq: ?TokenRow = try store->lookup_execution_token_by_hash(sha_q)
+        let tc: ?TokenRow = try store->lookup_execution_token_by_hash(sha_c)
+        testing::expect(tr != null && tr.revoked)
+        testing::expect(tq != null && tq.revoked)
+        testing::expect(tc != null && tc.revoked)
+
+        // Verify durable journal_events includes execution.unknown_outcome
+        let evs: List<JournalEventRow> = try store->list_journal_events_after(0, 100)
+        var saw_unknown: bool = false
+        var ei: usize = 0
+        for ei < evs.len() {
+            if evs[ei].event_type == "execution.unknown_outcome" {
+                saw_unknown = true
+            }
+            ei += 1
+        }
+        testing::expect(saw_unknown)
+    }
+
+    // Verify HTTP POST /v1/executions rejects secret leakage & unsafe paths before spawning
+    var rt = EngineRuntime{
+        profile: "unit-exec",
+        instance_id: "inst-exec",
+        pid: 4244,
+        started_at_ms: 1700000000000,
+        bound_port: 49997,
+        http_addr: "127.0.0.1:49997",
+        control_socket: "/tmp/unit3/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        active_procs: List<ActiveExec>.new(),
+        store: own store,
+    }
+    let leak_body = "{\"command\":\"AQ_EXEC_TOKEN=abc echo hi\",\"cwd_rel\":\".\",\"timeout_ms\":5000}"
+    let leak_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/executions HTTP/1.1\r\nHost: 127.0.0.1:49997\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${leak_body.bytes().len()}\r\n\r\n${leak_body}",
+    )
+    testing::expect(leak_resp.response.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+
+    let trav_body = "{\"command\":\"echo hi\",\"cwd_rel\":\"../etc\",\"timeout_ms\":5000}"
+    let trav_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/executions HTTP/1.1\r\nHost: 127.0.0.1:49997\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${trav_body.bytes().len()}\r\n\r\n${trav_body}",
+    )
+    testing::expect(trav_resp.response.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+
+    let miss_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "GET /v1/executions/exec-missing-123 HTTP/1.1\r\nHost: 127.0.0.1:49997\r\n\r\n",
+    )
+    testing::expect(miss_resp.response.starts_with("HTTP/1.1 404 Not Found\r\n"))
+
     try rt.store->close()
 }

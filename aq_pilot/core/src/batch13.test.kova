@@ -1,0 +1,276 @@
+import std::testing
+
+test "batch13 bug_reports standing, met_again, validation, settle, and truncation" {
+    testing::expect(!bug_standing_is_settled(0))
+    testing::expect(!bug_standing_is_settled(1))
+    testing::expect(!bug_standing_is_settled(2))
+    testing::expect(bug_standing_is_settled(3))
+    testing::expect(bug_standing_is_settled(4))
+    testing::expect(!bug_standing_is_settled(99))
+
+    testing::expect(bug_report_standing(0, false, false) == 0)
+    testing::expect(bug_report_standing(1, false, false) == 1)
+    testing::expect(bug_report_standing(1, true, false) == 2)
+    testing::expect(bug_report_standing(1, true, true) == 3)
+    testing::expect(bug_report_standing(2, false, false) == 3)
+    testing::expect(bug_report_standing(3, false, false) == 4)
+
+    testing::expect(bug_report_met_again(0, false, false, false, 0, 0, 100) == 0)
+    testing::expect(bug_report_met_again(3, false, false, true, 50, 0, 100) == 3)
+    testing::expect(bug_report_met_again(2, false, false, true, 100, 0, 100) == 1)
+    testing::expect(bug_report_met_again(2, false, false, true, 99, 0, 100) == 2)
+    testing::expect(bug_report_met_again(2, false, false, false, 0, 0, 100) == 2)
+    testing::expect(bug_report_met_again(1, true, true, false, 0, 200, 100) == 1)
+    testing::expect(bug_report_met_again(1, true, true, false, 0, 50, 100) == 2)
+
+    testing::expect(bug_report_check_ticket(0, false) == 0)
+    testing::expect(bug_report_check_ticket(3, false) == 1)
+    testing::expect(bug_report_check_ticket(4, true) == 1)
+    testing::expect(bug_report_check_ticket(1, true) == 2)
+
+    let t_short: BugTitleVerdict = bug_check_title_trimmed("abcd".bytes())
+    testing::expect(t_short.status == 1 && t_short.char_count == 4)
+    let t_ok: BugTitleVerdict = bug_check_title_trimmed("café!".bytes())
+    testing::expect(t_ok.status == 0 && t_ok.char_count == 5)
+
+    let p_req: CharLimitVerdict = bug_check_part_trimmed("".bytes(), true)
+    testing::expect(p_req.status == 1 && p_req.char_count == 0)
+    let p_opt: CharLimitVerdict = bug_check_part_trimmed("".bytes(), false)
+    testing::expect(p_opt.status == 0 && p_opt.char_count == 0)
+    let p_ok: CharLimitVerdict = bug_check_part_trimmed("hello".bytes(), true)
+    testing::expect(p_ok.status == 0 && p_ok.char_count == 5)
+
+    let s1: BugSettlePlan = bug_settle_plan(2, 3, true, 0, false)
+    testing::expect(s1.verdict == 1)
+    let s2: BugSettlePlan = bug_settle_plan(2, 3, true, 1, false)
+    testing::expect(s2.verdict == 2)
+    let s3: BugSettlePlan = bug_settle_plan(2, 3, true, 1, true)
+    testing::expect(s3.verdict == 0 && !s3.note_required && !s3.is_reopen && s3.clears_ticket)
+    let s4: BugSettlePlan = bug_settle_plan(1, 1, false, 2, false)
+    testing::expect(s4.verdict == 0 && s4.note_required && !s4.is_reopen && !s4.clears_ticket)
+    let s5: BugSettlePlan = bug_settle_plan(1, 1, false, 3, true)
+    testing::expect(s5.verdict == 0 && s5.note_required && !s5.is_reopen && !s5.clears_ticket)
+    let s6: BugSettlePlan = bug_settle_plan(2, 3, true, 0, true)
+    testing::expect(s6.verdict == 0 && !s6.note_required && s6.is_reopen && s6.clears_ticket)
+
+    testing::expect(bug_error_truncate_end("short".bytes()) == 5)
+}
+
+test "batch13 error_log kind, category, and waiting rules" {
+    testing::expect(error_kind_parse("turn".bytes()) == 0)
+    testing::expect(error_kind_parse("tool".bytes()) == 1)
+    testing::expect(error_kind_parse("mcp_server".bytes()) == 2)
+    testing::expect(error_kind_parse("trigger".bytes()) == 3)
+    testing::expect(error_kind_parse("command".bytes()) == 4)
+    testing::expect(error_kind_parse("worktree".bytes()) == 5)
+    testing::expect(error_kind_parse("request".bytes()) == 6)
+    testing::expect(error_kind_parse("page".bytes()) == 7)
+    testing::expect(error_kind_parse("engine".bytes()) == 8)
+    testing::expect(error_kind_parse("unknown".bytes()) == 255)
+
+    testing::expect(error_category_of(1, "invalid input".bytes()) == 3)
+    testing::expect(error_category_of(1, "forbidden".bytes()) == 2)
+    testing::expect(error_category_of(1, "conflict".bytes()) == 2)
+    testing::expect(error_category_of(1, "confirmation required".bytes()) == 2)
+    testing::expect(error_category_of(1, "not found".bytes()) == 2)
+    testing::expect(error_category_of(1, "unsupported".bytes()) == 2)
+    testing::expect(error_category_of(1, "internal".bytes()) == 0)
+    testing::expect(error_category_of(0, "warning".bytes()) == 1)
+    testing::expect(error_category_of(0, "retry".bytes()) == 1)
+    testing::expect(error_category_of(0, "failed".bytes()) == 0)
+    testing::expect(error_category_of(8, "warning".bytes()) == 1)
+    testing::expect(error_category_of(8, "retry".bytes()) == 0)
+    testing::expect(error_category_of(5, "warning".bytes()) == 0)
+
+    testing::expect(error_waiting_keep_action(true, 500) == 0)
+    testing::expect(error_waiting_keep_action(false, 499) == 1)
+    testing::expect(error_waiting_keep_action(false, 500) == 2)
+
+    testing::expect(error_waiting_drain_count(3, 2) == 0)
+    testing::expect(error_waiting_drain_count(3, 3) == 1)
+    testing::expect(error_waiting_drain_count(5, 4) == 4)
+    testing::expect(error_waiting_drain_count(18446744073709551615, 10) == 18446744073709551615)
+
+    testing::expect(error_waiting_is_more(8, "error_log".bytes()))
+    testing::expect(!error_waiting_is_more(0, "error_log".bytes()))
+    testing::expect(!error_waiting_is_more(8, "other".bytes()))
+}
+
+test "batch13 triggers keeping, template, and events" {
+    testing::expect(!trigger_brings_somebody_new(false, false, false))
+    testing::expect(trigger_brings_somebody_new(true, false, false))
+    testing::expect(trigger_origin_is_chained(true))
+    testing::expect(!trigger_origin_is_chained(false))
+
+    testing::expect(trigger_refuse_others_verdict(true, true, 0) == 1)
+    testing::expect(trigger_refuse_others_verdict(false, false, 1) == 0)
+    testing::expect(trigger_refuse_others_verdict(false, true, 2) == 0)
+    testing::expect(trigger_refuse_others_verdict(false, false, 2) == 2)
+
+    testing::expect(trigger_refuse_run_verdict(false, false, 0, true, true) == 3)
+    testing::expect(trigger_refuse_run_verdict(false, false, 0, true, false) == 0)
+    testing::expect(trigger_refuse_for_itself_verdict(1, true) == 0)
+    testing::expect(trigger_refuse_for_itself_verdict(3, false) == 1)
+    testing::expect(trigger_refuse_for_itself_verdict(2, true) == 2)
+    testing::expect(trigger_refuse_for_itself_verdict(2, false) == 0)
+
+    testing::expect(trigger_save_consent_mode(false, true, false, false, false, true) == 0)
+    testing::expect(trigger_save_consent_mode(true, true, true, true, true, true) == 1)
+    testing::expect(trigger_save_consent_mode(true, true, true, true, false, false) == 1)
+    testing::expect(trigger_save_consent_mode(true, true, true, true, false, true) == 2)
+    testing::expect(trigger_save_consent_mode(true, true, false, true, true, true) == 2)
+
+    let tok0: TriggerTemplateToken = trigger_template_next_token("plain".bytes())
+    testing::expect(tok0.status == 0 && tok0.open == 5)
+    let tok1: TriggerTemplateToken = trigger_template_next_token("a {{date".bytes())
+    testing::expect(tok1.status == 1 && tok1.open == 2)
+    let tok2: TriggerTemplateToken = trigger_template_next_token("a {{ date }} b".bytes())
+    testing::expect(tok2.status == 2 && tok2.open == 2 && tok2.close == 10)
+
+    testing::expect(trigger_var_classify("date".bytes()).kind == 0)
+    testing::expect(trigger_var_classify("time".bytes()).kind == 1)
+    testing::expect(trigger_var_classify("datetime".bytes()).kind == 2)
+    testing::expect(trigger_var_classify("launchReason".bytes()).kind == 3)
+    testing::expect(trigger_var_classify("downtime".bytes()).kind == 4)
+    testing::expect(trigger_var_classify("payload".bytes()).kind == 5)
+    let ev: TriggerVarSpec = trigger_var_classify("event.title".bytes())
+    testing::expect(ev.kind == 6 && ev.path_offset == 6)
+    testing::expect(trigger_var_classify("event.".bytes()).kind == 255)
+    let pl: TriggerVarSpec = trigger_var_classify("payload.".bytes())
+    testing::expect(pl.kind == 7 && pl.path_offset == 8)
+
+    testing::expect(trigger_event_is_unwanted(true, true, false))
+    testing::expect(!trigger_event_is_unwanted(true, true, true))
+    testing::expect(!trigger_bucket_is_ready(5000, 1000, 5999))
+    testing::expect(trigger_bucket_is_ready(5000, 1000, 6000))
+    testing::expect(!trigger_bucket_is_ready(10, 18446744073709551610, 18446744073709551615))
+    testing::expect(trigger_event_in_bucket(18446744073709551615, 18446744073709551610, 10))
+    testing::expect(!trigger_event_in_bucket(6000, 1000, 5000))
+}
+
+test "batch13 assistant_tasks, backlog activity/choice/roadmap, portraits, roles, folder_words, defaults" {
+    testing::expect(assistant_needs_consent_to_give_tasks(0, false))
+    testing::expect(!assistant_needs_consent_to_give_tasks(0, true))
+    testing::expect(!assistant_needs_consent_to_give_tasks(1, false))
+    testing::expect(assistant_task_is_recent(1000, 2000))
+    testing::expect(assistant_task_is_recent(3600000, 1))
+    testing::expect(!assistant_task_is_recent(3600000, 0))
+    let fi0: AssistantFreeIndex = assistant_task_free_index(3, 0)
+    testing::expect(!fi0.blocked)
+    let fi1: AssistantFreeIndex = assistant_task_free_index(2, 3)
+    testing::expect(!fi1.blocked)
+    let fi2: AssistantFreeIndex = assistant_task_free_index(3, 3)
+    testing::expect(fi2.blocked && fi2.index == 0)
+    let fi3: AssistantFreeIndex = assistant_task_free_index(5, 3)
+    testing::expect(fi3.blocked && fi3.index == 2)
+    testing::expect(assistant_task_wait_minutes(100, 100) == 1)
+    testing::expect(assistant_task_wait_minutes(101, 100) == 1)
+    testing::expect(assistant_task_wait_minutes(60100, 100) == 1)
+    testing::expect(assistant_task_wait_minutes(60101, 100) == 2)
+
+    testing::expect(ticket_activity(true, true, true, true, true, true, true, 2) == 2)
+    testing::expect(ticket_activity(true, false, true, true, true, true, true, 2) == 4)
+    testing::expect(ticket_activity(true, false, true, true, false, true, true, 2) == 3)
+    testing::expect(ticket_activity(true, false, true, false, false, true, true, 2) == 1)
+    testing::expect(ticket_activity(true, false, false, false, false, true, true, 2) == 5)
+    testing::expect(ticket_activity(false, false, false, false, false, false, false, 0) == 0)
+    testing::expect(ticket_activity(true, false, false, false, false, false, false, 0) == 8)
+    testing::expect(ticket_activity(true, false, false, false, false, false, true, 2) == 7)
+    testing::expect(ticket_activity(true, false, false, false, false, false, true, 1) == 6)
+
+    testing::expect(ticket_choice_clears_effort(true, true, true, true, false))
+    testing::expect(!ticket_choice_clears_effort(true, true, true, true, true))
+    testing::expect(ticket_choice_clears_effort(false, false, true, false, false))
+    testing::expect(ticket_choice_is_replaced(true, false, false, false, false, false, true))
+    testing::expect(!ticket_choice_is_replaced(true, true, false, false, false, false, true))
+    testing::expect(ticket_choice_is_replaced(false, false, false, true, true, true, false))
+
+    testing::expect(roadmap_shipped_within(true, 100, 200, 100))
+    testing::expect(!roadmap_shipped_within(true, 201, 200, 100))
+    testing::expect(!roadmap_shipped_within(false, 100, 200, 100))
+    testing::expect(roadmap_pace_per_week(5) == 2.5)
+    testing::expect(roadmap_can_project_finish(1, 0.5))
+    testing::expect(!roadmap_can_project_finish(0, 0.5))
+    testing::expect(!roadmap_can_project_finish(1, 0.0))
+    testing::expect(roadmap_saturating_add_ms(18446744073709551610, 100) == 18446744073709551615)
+
+    testing::expect(is_portrait_of_set("writer".bytes()))
+    testing::expect(is_portrait_of_set("custom-agent".bytes()))
+    testing::expect(is_portrait_of_set("operations-and-logistics".bytes()))
+    testing::expect(!is_portrait_of_set("unknown-portrait".bytes()))
+    testing::expect(role_section(false, 0) == 4)
+    testing::expect(role_section(true, 2) == 2)
+    testing::expect(role_is_retired(true, false))
+    testing::expect(!role_is_retired(false, false))
+    testing::expect(role_is_offered(false, false, false))
+    testing::expect(!role_is_offered(true, false, false))
+
+    testing::expect(
+        folder_is_named_plain_ascii(
+            "open shop please".bytes(),
+            "/opt/dev/shop".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(
+        !folder_is_named_plain_ascii(
+            "open shop.old".bytes(),
+            "/opt/dev/shop".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(
+        folder_is_named_plain_ascii(
+            "open shop.".bytes(),
+            "/opt/dev/shop".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(
+        folder_is_named_plain_ascii(
+            "open ~/work/shop".bytes(),
+            "/opt/dev/work/shop".bytes(),
+            true,
+            "/opt/dev".bytes(),
+        ),
+    )
+    testing::expect(
+        !folder_is_named_plain_ascii(
+            "open ~/other/shop".bytes(),
+            "/opt/dev/work/shop".bytes(),
+            true,
+            "/opt/dev".bytes(),
+        ),
+    )
+    testing::expect(
+        folder_is_named_plain_ascii(
+            "open ./shop".bytes(),
+            "/opt/dev/work/shop".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(
+        folder_is_named_plain_ascii("open /shop".bytes(), "/shop".bytes(), false, "".bytes()),
+    )
+    testing::expect(
+        !folder_is_named_plain_ascii("open /shop".bytes(), "/opt/shop".bytes(), false, "".bytes()),
+    )
+
+    testing::expect(default_is_name_ascii("DB_PASS-1.prod".bytes()))
+    testing::expect(!default_is_name_ascii("".bytes()))
+    testing::expect(!default_is_name_ascii("DB PASS".bytes()))
+    let d0: DefaultInsidePlan = default_classify_inside_ascii("NO_COLON".bytes())
+    testing::expect(d0.status == 0)
+    let d1: DefaultInsidePlan = default_classify_inside_ascii("PW:-".bytes())
+    testing::expect(d1.status == 1 && d1.name_end == 2 && d1.text_start == 4)
+    let d2: DefaultInsidePlan = default_classify_inside_ascii("PW:?must set".bytes())
+    testing::expect(d2.status == 1 && d2.name_end == 2 && d2.text_start == 3)
+    let d3: DefaultInsidePlan = default_classify_inside_ascii("PW:-?secret".bytes())
+    testing::expect(d3.status == 2 && d3.name_end == 2 && d3.text_start == 4)
+    let d4: DefaultInsidePlan = default_classify_inside_ascii("PW:fallback".bytes())
+    testing::expect(d4.status == 2 && d4.name_end == 2 && d4.text_start == 3)
+}

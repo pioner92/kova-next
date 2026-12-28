@@ -9,6 +9,15 @@ import http_wire
 import path_guard
 import std
 
+pub const MAX_EXEC_CMD_BYTES: usize = 4096
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 600000
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30000
+pub const DEFAULT_EXEC_GRACE_MS: u64 = 200
+pub const MIN_EXEC_GRACE_MS: u64 = 50
+pub const MAX_EXEC_GRACE_MS: u64 = 5000
+pub const MAX_OUTPUT_PREVIEW_BYTES: usize = 16384
+pub const MAX_CONCURRENT_EXECS: usize = 16
+
 pub enum HttpMethod implements std::Equality {
     Get,
     Post,
@@ -29,8 +38,35 @@ pub enum HttpRoute implements std::Equality {
     V1Agents,
     V1Tasks,
     V1Events,
+    V1Executions,
+    V1ExecutionDetail,
+    V1ExecutionCancel,
     McpControl,
     NotFound,
+}
+
+pub enum ExecState implements std::Equality {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    UnknownOutcome,
+}
+
+pub enum ExecTimeoutAction implements std::Equality {
+    None,
+    SendSigTerm,
+    SendSigKill,
+}
+
+pub enum ExecValidateVerdict implements std::Equality {
+    Ok,
+    InvalidCommand,
+    SecretLeakInCommand,
+    InvalidCwd,
+    InvalidTimeout,
 }
 
 pub enum AuthVerdict implements std::Equality {
@@ -91,6 +127,7 @@ pub enum ControlOp implements std::Equality {
     Extension,
     MintExecutionToken,
     RevokeExecutionToken,
+    CancelExecution,
     Unknown,
 }
 
@@ -413,6 +450,124 @@ pub fn strip_query_len(target: []u8) usize {
     return i
 }
 
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45)
+fn is_exec_id_byte(b: u8) bool {
+    return (
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+    )
+}
+
+/// Validates a safe execution/project/agent identifier (`1..=128` bytes in `[0-9A-Za-z_-]`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (bs.len() == 0 || bs.len() > 128) ==> !result
+pub fn is_valid_exec_ident(bs: []u8) bool {
+    let n: usize = bs.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if !is_exec_id_byte(bs[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures needle.len() == 0 ==> result
+//@ ensures hay.len() < needle.len() ==> !result
+fn contains_exact_bytes(hay: []u8, needle: []u8) bool {
+    let hn: usize = hay.len()
+    let nn: usize = needle.len()
+    if nn == 0 {
+        return true
+    }
+    if hn < nn {
+        return false
+    }
+    let limit: usize = hn - nn
+    var i: usize = 0
+    //@ invariant i <= limit
+    //@ decreases limit - i
+    for i < limit {
+        if eq_exact_range(hay, i, i + nn, needle) {
+            return true
+        }
+        i += 1
+    }
+    return eq_exact_range(hay, limit, limit + nn, needle)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures lower_needle.len() == 0 ==> result
+//@ ensures hay.len() < lower_needle.len() ==> !result
+fn contains_ci_bytes(hay: []u8, lower_needle: []u8) bool {
+    let hn: usize = hay.len()
+    let nn: usize = lower_needle.len()
+    if nn == 0 {
+        return true
+    }
+    if hn < nn {
+        return false
+    }
+    let limit: usize = hn - nn
+    var i: usize = 0
+    //@ invariant i <= limit
+    //@ decreases limit - i
+    for i < limit {
+        if eq_ci_range(hay, i, i + nn, lower_needle) {
+            return true
+        }
+        i += 1
+    }
+    return eq_ci_range(hay, limit, limit + nn, lower_needle)
+}
+
+/// Extracts the `<id>` byte span from `/v1/executions/<id>` or `/v1/executions/<id>/cancel`
+/// (ignoring any `?query` suffix). Rejects empty, oversized, or unsafe IDs.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.found ==> (result.lo == 15 && result.lo < result.hi && result.hi <= path.len() && result.hi - result.lo <= 128)
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn extract_execution_id_span(path: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    let plen: usize = strip_query_len(path)
+    if plen <= 15 || !starts_with_range(path, 0, plen, "/v1/executions/".bytes()) {
+        return none
+    }
+    var id_end: usize = 15
+    //@ invariant 15 <= id_end && id_end <= plen
+    //@ decreases plen - id_end
+    for id_end < plen && path[id_end] != 47 {
+        id_end += 1
+    }
+    let id_len: usize = id_end - 15
+    if id_len == 0 || id_len > 128 {
+        return none
+    }
+    if !is_valid_exec_ident(path[15..<id_end]) {
+        return none
+    }
+    if id_end == plen || eq_exact_range(path, id_end, plen, "/cancel".bytes()) {
+        return Span{ found: true, lo: 15, hi: id_end }
+    }
+    return none
+}
+
 /// Classifies the route path (ignoring any `?query` suffix).
 //@ no_alloc
 //@ no_panic
@@ -447,6 +602,21 @@ pub fn classify_http_route(path: []u8) HttpRoute {
     if eq_exact_range(path, 0, plen, "/v1/events".bytes()) {
         return HttpRoute.V1Events
     }
+    if eq_exact_range(path, 0, plen, "/v1/executions".bytes()) {
+        return HttpRoute.V1Executions
+    }
+    if starts_with_range(path, 0, plen, "/v1/executions/".bytes()) {
+        let id_sp: Span = extract_execution_id_span(path)
+        if id_sp.found {
+            if id_sp.hi == plen {
+                return HttpRoute.V1ExecutionDetail
+            }
+            if id_sp.hi < plen && eq_exact_range(path, id_sp.hi, plen, "/cancel".bytes()) {
+                return HttpRoute.V1ExecutionCancel
+            }
+        }
+        return HttpRoute.NotFound
+    }
     if eq_exact_range(path, 0, plen, "/mcp/control".bytes()) {
         return HttpRoute.McpControl
     }
@@ -465,6 +635,9 @@ pub fn classify_http_route(path: []u8) HttpRoute {
 //@ ensures (route == HttpRoute.V1AuthMe && method != HttpMethod.Get) ==> result == 405
 //@ ensures (route == HttpRoute.V1Status && method == HttpMethod.Get) ==> result == 200
 //@ ensures (route == HttpRoute.V1Events && method == HttpMethod.Get) ==> result == 200
+//@ ensures (route == HttpRoute.V1Executions && (method == HttpMethod.Get || method == HttpMethod.Post)) ==> result == 200
+//@ ensures (route == HttpRoute.V1ExecutionDetail && method != HttpMethod.Get) ==> result == 405
+//@ ensures (route == HttpRoute.V1ExecutionCancel && method != HttpMethod.Post) ==> result == 405
 //@ ensures result != 401
 pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
     match route {
@@ -512,6 +685,24 @@ pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
         }
         HttpRoute.V1Events => {
             if method == HttpMethod.Get {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1Executions => {
+            if method == HttpMethod.Get || method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1ExecutionDetail => {
+            if method == HttpMethod.Get {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1ExecutionCancel => {
+            if method == HttpMethod.Post {
                 return 200
             }
             return 405
@@ -1106,7 +1297,274 @@ pub fn classify_control_op(op: []u8) ControlOp {
     if eq_exact_range(op, 0, n, "revoke_execution_token".bytes()) {
         return ControlOp.RevokeExecutionToken
     }
+    if eq_exact_range(op, 0, n, "cancel_execution".bytes()) {
+        return ControlOp.CancelExecution
+    }
     return ControlOp.Unknown
+}
+
+// --- Formally Verified Subprocess Execution State Machine & Spawn Validation ---
+
+/// Returns `true` iff `state` is a terminal execution state (never transitions further).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state != ExecState.Queued && state != ExecState.Running)
+pub fn (state: ExecState).is_exec_terminal() bool {
+    match state {
+        ExecState.Queued, ExecState.Running => return false
+        _ => return true
+    }
+}
+
+/// Startup crash-reconciliation transition (AGENTS.md crash-safety invariant):
+/// - `Running -> UnknownOutcome` (NEVER silently retried as `Queued` and NEVER marked `Completed`).
+/// - `Queued -> Cancelled` (never started before crash).
+/// - Every terminal state stays unchanged.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures prev_state == ExecState.Running ==> result == ExecState.UnknownOutcome
+//@ ensures prev_state == ExecState.Running ==> (result != ExecState.Completed && result != ExecState.Queued && result != ExecState.Running)
+//@ ensures prev_state == ExecState.Queued ==> result == ExecState.Cancelled
+//@ ensures prev_state.is_exec_terminal() ==> result == prev_state
+//@ ensures result.is_exec_terminal()
+pub fn (prev_state: ExecState).reconcile_exec_on_startup() ExecState {
+    match prev_state {
+        ExecState.Running => return ExecState.UnknownOutcome
+        ExecState.Queued => return ExecState.Cancelled
+        _ => return prev_state
+    }
+}
+
+/// Computes `max(0, now_ms - since_ms)` without unsigned underflow.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures now_ms <= since_ms ==> result == 0
+//@ ensures now_ms > since_ms ==> result == now_ms - since_ms
+pub fn saturating_elapsed_ms(now_ms: u64, since_ms: u64) u64 {
+    if now_ms <= since_ms {
+        return 0
+    }
+    return now_ms - since_ms
+}
+
+/// Overflow-free timeout and grace-period escalation state machine:
+/// `None -> SendSigTerm (once elapsed_ms >= timeout_ms) -> SendSigKill (once grace_elapsed_ms >= grace_ms)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!term_sent && elapsed_ms < timeout_ms) ==> result == ExecTimeoutAction.None
+//@ ensures (!term_sent && elapsed_ms >= timeout_ms) ==> result == ExecTimeoutAction.SendSigTerm
+//@ ensures (term_sent && grace_elapsed_ms < grace_ms) ==> result == ExecTimeoutAction.None
+//@ ensures (term_sent && grace_elapsed_ms >= grace_ms) ==> result == ExecTimeoutAction.SendSigKill
+pub fn decide_exec_timeout_action(
+    elapsed_ms: u64,
+    timeout_ms: u64,
+    term_sent: bool,
+    grace_elapsed_ms: u64,
+    grace_ms: u64,
+) ExecTimeoutAction {
+    if !term_sent {
+        if elapsed_ms >= timeout_ms {
+            return ExecTimeoutAction.SendSigTerm
+        }
+        return ExecTimeoutAction.None
+    }
+    if grace_elapsed_ms >= grace_ms {
+        return ExecTimeoutAction.SendSigKill
+    }
+    return ExecTimeoutAction.None
+}
+
+/// Classifies the final terminal execution state once `waitpid` has reaped the child.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cancel_requested ==> result == ExecState.Cancelled
+//@ ensures (!cancel_requested && timed_out) ==> result == ExecState.TimedOut
+//@ ensures (!cancel_requested && !timed_out && signal_num == 0 && exit_code == 0) ==> result == ExecState.Completed
+//@ ensures (!cancel_requested && !timed_out && (signal_num != 0 || exit_code != 0)) ==> result == ExecState.Failed
+//@ ensures result.is_exec_terminal()
+pub fn classify_exec_exit_state(
+    cancel_requested: bool,
+    timed_out: bool,
+    exit_code: i32,
+    signal_num: i32,
+) ExecState {
+    if cancel_requested {
+        return ExecState.Cancelled
+    }
+    if timed_out {
+        return ExecState.TimedOut
+    }
+    if signal_num == 0 && exit_code == 0 {
+        return ExecState.Completed
+    }
+    return ExecState.Failed
+}
+
+/// Clamps SIGTERM -> SIGKILL escalation grace period into `[50, 5000]` milliseconds.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 50 && result <= 5000
+pub fn clamp_exec_grace_ms(grace_ms: u64) u64 {
+    if grace_ms < MIN_EXEC_GRACE_MS {
+        return MIN_EXEC_GRACE_MS
+    }
+    if grace_ms > MAX_EXEC_GRACE_MS {
+        return MAX_EXEC_GRACE_MS
+    }
+    return grace_ms
+}
+
+/// Canonical SQLite/API string representation of an `ExecState`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn (state: ExecState).exec_state_name() String {
+    match state {
+        ExecState.Queued => return "queued"
+        ExecState.Running => return "running"
+        ExecState.Completed => return "completed"
+        ExecState.Failed => return "failed"
+        ExecState.TimedOut => return "timed_out"
+        ExecState.Cancelled => return "cancelled"
+        ExecState.UnknownOutcome => return "unknown_outcome"
+    }
+}
+
+/// Canonical SSE/journal event type string for an `ExecState` transition.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn (state: ExecState).exec_state_event_type() String {
+    match state {
+        ExecState.Queued => return "execution.queued"
+        ExecState.Running => return "execution.started"
+        ExecState.Completed => return "execution.completed"
+        ExecState.Failed => return "execution.failed"
+        ExecState.TimedOut => return "execution.timed_out"
+        ExecState.Cancelled => return "execution.cancelled"
+        ExecState.UnknownOutcome => return "execution.unknown_outcome"
+    }
+}
+
+/// Parses a persisted SQLite execution state string back into an `ExecState`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() == 0 ==> result == null
+pub fn parse_exec_state(bs: []u8) ?ExecState {
+    let n: usize = bs.len()
+    if n == 0 {
+        return null
+    }
+    if eq_exact_range(bs, 0, n, "queued".bytes()) {
+        return ExecState.Queued
+    }
+    if eq_exact_range(bs, 0, n, "running".bytes()) {
+        return ExecState.Running
+    }
+    if eq_exact_range(bs, 0, n, "completed".bytes()) {
+        return ExecState.Completed
+    }
+    if eq_exact_range(bs, 0, n, "failed".bytes()) {
+        return ExecState.Failed
+    }
+    if eq_exact_range(bs, 0, n, "timed_out".bytes()) {
+        return ExecState.TimedOut
+    }
+    if eq_exact_range(bs, 0, n, "cancelled".bytes()) {
+        return ExecState.Cancelled
+    }
+    if eq_exact_range(bs, 0, n, "unknown_outcome".bytes()) {
+        return ExecState.UnknownOutcome
+    }
+    return null
+}
+
+/// Validates subprocess execution spawn inputs (`cmd`, `cwd_rel`, `timeout_ms`):
+/// - Rejects empty/whitespace-only/oversized `cmd` and embedded NUL bytes.
+/// - Rejects secret leakage in `cmd` (`AQ_EXEC_TOKEN=`, case-insensitive `Bearer `,
+///   or literal token prefixes `aqmcp_`, `aqses_`, `aqcsrf_`, `aqb_`).
+/// - Rejects unsafe `cwd_rel` via `path_guard::is_safe_workspace_rel_path` and
+///   `path_guard::validate_relative_cwd_bytes`.
+/// - Rejects `timeout_ms == 0` or `timeout_ms > MAX_EXEC_TIMEOUT_MS` (`600000`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (cmd.len() == 0 || cmd.len() > 4096) ==> result == ExecValidateVerdict.InvalidCommand
+//@ ensures (timeout_ms == 0 || timeout_ms > 600000) ==> result != ExecValidateVerdict.Ok
+//@ ensures (cwd_rel.len() > 512) ==> result != ExecValidateVerdict.Ok
+//@ ensures (cwd_rel.len() > 0 && (cwd_rel[0] == 47 || cwd_rel[0] == 92 || cwd_rel[0] == 0)) ==> result != ExecValidateVerdict.Ok
+pub fn validate_exec_spawn_inputs(cmd: []u8, cwd_rel: []u8, timeout_ms: u64) ExecValidateVerdict {
+    let cn: usize = cmd.len()
+    if cn == 0 || cn > MAX_EXEC_CMD_BYTES {
+        return ExecValidateVerdict.InvalidCommand
+    }
+    var has_non_ws: bool = false
+    var ci: usize = 0
+    //@ invariant ci <= cn
+    //@ decreases cn - ci
+    for ci < cn {
+        let b: u8 = cmd[ci]
+        if b == 0 {
+            return ExecValidateVerdict.InvalidCommand
+        }
+        if !is_json_ws(b) {
+            has_non_ws = true
+        }
+        ci += 1
+    }
+    if !has_non_ws {
+        return ExecValidateVerdict.InvalidCommand
+    }
+
+    if (
+        contains_exact_bytes(cmd, "AQ_EXEC_TOKEN=".bytes())
+        || contains_ci_bytes(cmd, "bearer ".bytes())
+        || contains_exact_bytes(cmd, "aqmcp_".bytes())
+        || contains_exact_bytes(cmd, "aqses_".bytes())
+        || contains_exact_bytes(cmd, "aqcsrf_".bytes())
+        || contains_exact_bytes(cmd, "aqb_".bytes())
+    ) {
+        return ExecValidateVerdict.SecretLeakInCommand
+    }
+
+    let pn: usize = cwd_rel.len()
+    if pn > 512 {
+        return ExecValidateVerdict.InvalidCwd
+    }
+    var pi: usize = 0
+    //@ invariant pi <= pn
+    //@ decreases pn - pi
+    for pi < pn {
+        let pb: u8 = cwd_rel[pi]
+        if pb < 32 || pb == 127 {
+            return ExecValidateVerdict.InvalidCwd
+        }
+        pi += 1
+    }
+    if !path_guard::is_safe_workspace_rel_path(cwd_rel) {
+        return ExecValidateVerdict.InvalidCwd
+    }
+    let cwd_v: path_guard::CwdVerdict = path_guard::validate_relative_cwd_bytes(cwd_rel)
+    if (
+        cwd_v == path_guard::CwdVerdict.ErrNotRelative
+        || cwd_v == path_guard::CwdVerdict.ErrTraversal
+    ) {
+        return ExecValidateVerdict.InvalidCwd
+    }
+
+    if timeout_ms == 0 || timeout_ms > MAX_EXEC_TIMEOUT_MS {
+        return ExecValidateVerdict.InvalidTimeout
+    }
+    return ExecValidateVerdict.Ok
 }
 
 /// Returns `true` iff `stop` requires `--force` confirmation because executions are active.
@@ -1676,6 +2134,8 @@ fn is_forbidden_status_key(raw: []u8, lo: usize, hi: usize) bool {
         || eq_ci_range(raw, lo, hi, "session_token".bytes())
         || eq_ci_range(raw, lo, hi, "cookie".bytes())
         || eq_ci_range(raw, lo, hi, "aq_session".bytes())
+        || eq_ci_range(raw, lo, hi, "aq_exec_token".bytes())
+        || eq_ci_range(raw, lo, hi, "exec_token".bytes())
     )
 }
 

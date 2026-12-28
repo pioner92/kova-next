@@ -21,13 +21,25 @@
 #define AQ_EV_HTTP_REQ 3
 #define AQ_EV_HTTP_HEAD_TOO_LARGE 4
 #define AQ_EV_HTTP_BODY_TOO_LARGE 5
+#define AQ_EV_PROC_STDOUT 6
+#define AQ_EV_PROC_STDERR 7
+#define AQ_EV_PROC_EXITED 8
 #define AQ_EV_ERR -1
 
-/* Protocol buffer limits */
+/* Subprocess spawn status codes */
+#define AQ_PROC_SPAWN_OK 0
+#define AQ_PROC_SPAWN_FULL 1
+#define AQ_PROC_SPAWN_INVALID_CWD 2
+#define AQ_PROC_SPAWN_INVALID_INPUT 3
+#define AQ_PROC_SPAWN_SYS_ERR 4
+
+/* Protocol & supervisor limits */
 #define AQ_MAX_HTTP_HEAD 16384
 #define AQ_MAX_HTTP_BODY 65536
 #define AQ_MAX_CONTROL_LINE 65536
 #define AQ_MAX_SSE_CLIENTS 64
+#define AQ_MAX_PROCS 16
+#define AQ_MAX_PROC_READ_CHUNK 4096
 
 typedef struct AqNetServer AqNetServer;
 
@@ -58,10 +70,41 @@ int32_t aq_net_poll_next(
     AqNetServer *srv,
     int32_t timeout_ms,
     int32_t *client_fd_out,
+    uint64_t *proc_handle_out,
+    int32_t *proc_exit_code_out,
+    int32_t *proc_signal_out,
     uint8_t *buf_out,
     size_t buf_cap,
     size_t *len_out
 );
+
+int32_t aq_net_proc_spawn(
+    AqNetServer *srv,
+    const uint8_t *cmd,
+    size_t cmd_len,
+    const uint8_t *workspace_root,
+    size_t workspace_root_len,
+    const uint8_t *cwd_rel,
+    size_t cwd_rel_len,
+    const uint8_t *exec_id,
+    size_t exec_id_len,
+    const uint8_t *exec_token,
+    size_t exec_token_len,
+    const uint8_t *engine_url,
+    size_t engine_url_len,
+    uint64_t *handle_out,
+    uint32_t *pid_out
+);
+
+int32_t aq_net_proc_signal_group(
+    AqNetServer *srv,
+    uint64_t handle_id,
+    bool use_sigkill
+);
+
+uint64_t aq_net_proc_active_count(const AqNetServer *srv);
+
+void aq_net_proc_kill_all_and_reap(AqNetServer *srv, uint32_t grace_ms);
 
 int32_t aq_net_sse_register(
     AqNetServer *srv,
