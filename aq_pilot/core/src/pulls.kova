@@ -1,0 +1,173 @@
+//! Verified GitHub Pull Request domain rules (`crates/core/src/pulls.rs`, K-20 through K-24).
+
+import std
+
+/// Target lane configuration when a ticket's PR is merged.
+pub enum MergedPrLane implements std::Equality {
+    Off,
+    InReview,
+    Done,
+}
+
+/// Resulting column move after evaluating a merged PR against ticket state.
+pub enum MergeDestination implements std::Equality {
+    None,
+    InReview,
+    Done,
+}
+
+/// Decides which column a ticket should move to upon PR merge (`MergedPrLane::destination`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lane == MergedPrLane.Off || is_epic || agent_locked || !seq_matches || in_done_col || held || open_steps) ==> result == MergeDestination.None
+//@ ensures (lane == MergedPrLane.Done && !has_reviewer && would_merge_locally) ==> result == MergeDestination.None
+//@ ensures (in_review_col && (lane == MergedPrLane.InReview || has_reviewer)) ==> result == MergeDestination.None
+pub fn (lane: MergedPrLane).merged_pr_destination(
+    is_epic: bool,
+    agent_locked: bool,
+    seq_matches: bool,
+    in_done_col: bool,
+    in_review_col: bool,
+    held: bool,
+    open_steps: bool,
+    has_reviewer: bool,
+    would_merge_locally: bool,
+) MergeDestination {
+    if (
+        lane == MergedPrLane.Off
+        || is_epic
+        || agent_locked
+        || !seq_matches
+        || in_done_col
+        || held
+        || open_steps
+    ) {
+        return MergeDestination.None
+    }
+    if lane == MergedPrLane.InReview || has_reviewer {
+        if in_review_col {
+            return MergeDestination.None
+        }
+        return MergeDestination.InReview
+    }
+    if would_merge_locally {
+        return MergeDestination.None
+    }
+    return MergeDestination.Done
+}
+
+/// Pull request lifecycle state (`PullState`).
+pub enum PullState implements std::Equality {
+    Draft,
+    Open,
+    Closed,
+    Merged,
+}
+
+/// Pull request review decision (`Option<Review>`).
+pub enum PullReview implements std::Equality {
+    None,
+    Approved,
+    ChangesRequested,
+}
+
+/// Pull request CI checks rollup (`Option<Checks>`).
+pub enum PullChecks implements std::Equality {
+    None,
+    Pending,
+    Passed,
+    Failed,
+}
+
+/// Tri-state conflict field (`Option<bool>`).
+pub enum PullConflict implements std::Equality {
+    Unknown,
+    Clean,
+    Conflicting,
+}
+
+/// True iff the pull request has ended (`PullStatus::finished`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (st == PullState.Merged || st == PullState.Closed)
+pub fn (st: PullState).is_finished() bool {
+    return st == PullState.Merged || st == PullState.Closed
+}
+
+/// Polling interval in milliseconds (`PullStatus::interval_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures failed ==> result == 900000
+//@ ensures (!failed && checks == PullChecks.Pending) ==> result == 60000
+//@ ensures (!failed && checks != PullChecks.Pending) ==> result == 180000
+pub fn pull_poll_interval_ms(failed: bool, checks: PullChecks) u64 {
+    if failed {
+        return 900000
+    }
+    if checks == PullChecks.Pending {
+        return 60000
+    }
+    return 180000
+}
+
+/// Computes the exact change-event bitmask between two readings of a previously open PR
+/// (`PullStatus::changes_from`):
+///   bit 0 (1)   = "merged" (exclusive)
+///   bit 1 (2)   = "closed without merging" (exclusive)
+///   bit 2 (4)   = "approved"
+///   bit 3 (8)   = "changes requested"
+///   bit 4 (16)  = "new review activity"
+///   bit 5 (32)  = "checks passed"
+///   bit 6 (64)  = "checks failed"
+///   bit 7 (128) = "new conflict"
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures now_state == PullState.Merged ==> result == 1
+//@ ensures now_state == PullState.Closed ==> result == 2
+//@ ensures (result / 4) % 4 != 3
+//@ ensures (result / 32) % 4 != 3
+//@ ensures (now_state != PullState.Merged && now_state != PullState.Closed && now_review == old_review && now_activity <= old_activity && now_checks == old_checks && !commit_changed && !(old_conflict == PullConflict.Clean && now_conflict == PullConflict.Conflicting)) ==> result == 0
+pub fn (now_state: PullState).pull_changes_mask(
+    now_review: PullReview,
+    now_activity: u64,
+    now_conflict: PullConflict,
+    now_checks: PullChecks,
+    old_review: PullReview,
+    old_activity: u64,
+    old_conflict: PullConflict,
+    old_checks: PullChecks,
+    commit_changed: bool,
+) u8 {
+    if now_state == PullState.Merged {
+        return 1
+    }
+    if now_state == PullState.Closed {
+        return 2
+    }
+    var mask: u8 = 0
+    if now_review != old_review {
+        if now_review == PullReview.Approved {
+            mask += 4
+        } else if now_review == PullReview.ChangesRequested {
+            mask += 8
+        }
+    }
+    if now_activity > old_activity {
+        mask += 16
+    }
+    if now_checks != old_checks || commit_changed {
+        if now_checks == PullChecks.Passed {
+            mask += 32
+        } else if now_checks == PullChecks.Failed {
+            mask += 64
+        }
+    }
+    if old_conflict == PullConflict.Clean && now_conflict == PullConflict.Conflicting {
+        mask += 128
+    }
+    return mask
+}

@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 8;
+pub const EXPECTED_ABI_VERSION: u32 = 9;
 
 mod ffi {
     use std::ffi::c_char;
@@ -392,6 +392,96 @@ mod ffi {
             task_kind_tag: u8,
             parent_kind_tag: u8,
         ) -> u8;
+
+        pub fn aq_bridge_parse_github_repository_span(
+            origin: *const u8,
+            origin_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_github_repository_lower_into(
+            origin: *const u8,
+            origin_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_merged_pr_destination(
+            lane_tag: u8,
+            is_epic: bool,
+            agent_locked: bool,
+            seq_matches: bool,
+            in_done_col: bool,
+            in_review_col: bool,
+            held: bool,
+            open_steps: bool,
+            has_reviewer: bool,
+            would_merge_locally: bool,
+        ) -> u8;
+        pub fn aq_bridge_pull_state_is_finished(state_tag: u8) -> bool;
+        pub fn aq_bridge_pull_poll_interval_ms(failed: bool, checks_tag: u8) -> u64;
+        pub fn aq_bridge_pull_changes_mask(
+            now_state_tag: u8,
+            now_review_tag: u8,
+            now_activity: u64,
+            now_conflict_tag: u8,
+            now_checks_tag: u8,
+            old_review_tag: u8,
+            old_activity: u64,
+            old_conflict_tag: u8,
+            old_checks_tag: u8,
+            commit_changed: bool,
+        ) -> u8;
+
+        pub fn aq_bridge_later_start_check_horizon(at_ms: u64, now_ms: u64) -> u8;
+        pub fn aq_bridge_later_start_is_ahead(starts_at_ms: u64, now_ms: u64) -> bool;
+        pub fn aq_bridge_later_start_ahead_duration(
+            left_ms: u64,
+            out_count: *mut u64,
+            out_count_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_ticket_time_needs_program(
+            has_come: bool,
+            has_held_by: bool,
+            held_is_program: bool,
+        ) -> bool;
+        pub fn aq_bridge_ticket_time_begins_at_ms(
+            at_ms: u64,
+            has_come: bool,
+            has_held_by: bool,
+            out_ms: *mut u64,
+            out_ms_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_refuse_later_start(task_kind_tag: u8, is_col_todo: bool) -> u8;
+        pub fn aq_bridge_first_start_obstacle(
+            is_paused: bool,
+            is_locked: bool,
+            has_waits_for: bool,
+            has_not_ready: bool,
+        ) -> u8;
+
+        pub fn aq_bridge_parse_live_status_tone_ascii(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_normalize_live_status_ascii_into(
+            raw: *const u8,
+            raw_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_decide_live_status_transition(
+            has_text: bool,
+            while_waiting: bool,
+            same_conv: bool,
+            same_as_prev_slot: bool,
+        ) -> u8;
+
+        pub fn aq_bridge_parse_list_version_number(
+            version: *const u8,
+            version_len: usize,
+            name: *const u8,
+            name_len: usize,
+            current_version: u64,
+            out_num: *mut u64,
+            out_num_len: usize,
+        ) -> bool;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -2195,6 +2285,358 @@ pub fn raw_validate_parent_assignment_tags(task_kind_tag: u8, parent_kind_tag: u
     unsafe {
         ffi::aq_bridge_validate_parent_assignment(false, false, task_kind_tag, parent_kind_tag)
     }
+}
+
+/// Zero-copy GitHub remote origin span parser (`path_guard::parse_github_repository_span`).
+pub fn parse_github_repository_span(origin: &str) -> Option<&str> {
+    let b = origin.as_bytes();
+    let mut span = [0usize; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_parse_github_repository_span(
+            b.as_ptr(),
+            b.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    origin.get(span[0]..span[1])
+}
+
+/// Zero-allocation-parse GitHub remote origin parser & lowercaser.
+pub fn github_repository_lower(origin: &str) -> Option<String> {
+    parse_github_repository_span(origin).map(str::to_ascii_lowercase)
+}
+
+/// Stack-buffer lowercasing entry point (`path_guard::github_repository_lower_into`).
+pub fn github_repository_lower_into_buf(origin: &str, out: &mut [u8]) -> usize {
+    let b = origin.as_bytes();
+    unsafe {
+        ffi::aq_bridge_github_repository_lower_into(
+            b.as_ptr(),
+            b.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergedPrLaneTag {
+    Off = 0,
+    InReview = 1,
+    Done = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeDestinationTag {
+    None = 0,
+    InReview = 1,
+    Done = 2,
+}
+
+/// K-20..K-24 `MergedPrLane::destination`.
+#[allow(clippy::too_many_arguments)]
+pub fn merged_pr_destination(
+    lane: MergedPrLaneTag,
+    is_epic: bool,
+    agent_locked: bool,
+    seq_matches: bool,
+    in_done_col: bool,
+    in_review_col: bool,
+    held: bool,
+    open_steps: bool,
+    has_reviewer: bool,
+    would_merge_locally: bool,
+) -> MergeDestinationTag {
+    match unsafe {
+        ffi::aq_bridge_merged_pr_destination(
+            lane as u8,
+            is_epic,
+            agent_locked,
+            seq_matches,
+            in_done_col,
+            in_review_col,
+            held,
+            open_steps,
+            has_reviewer,
+            would_merge_locally,
+        )
+    } {
+        1 => MergeDestinationTag::InReview,
+        2 => MergeDestinationTag::Done,
+        _ => MergeDestinationTag::None,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullStateTag {
+    Draft = 0,
+    Open = 1,
+    Closed = 2,
+    Merged = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullReviewTag {
+    None = 0,
+    Approved = 1,
+    ChangesRequested = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullChecksTag {
+    None = 0,
+    Pending = 1,
+    Passed = 2,
+    Failed = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullConflictTag {
+    Unknown = 0,
+    Clean = 1,
+    Conflicting = 2,
+}
+
+/// `PullStatus::finished`.
+pub fn pull_state_is_finished(state: PullStateTag) -> bool {
+    unsafe { ffi::aq_bridge_pull_state_is_finished(state as u8) }
+}
+
+/// `PullStatus::interval_ms`.
+pub fn pull_poll_interval_ms(failed: bool, checks: PullChecksTag) -> u64 {
+    unsafe { ffi::aq_bridge_pull_poll_interval_ms(failed, checks as u8) }
+}
+
+/// `PullStatus::changes_from` exact bitmask (`1=merged, 2=closed, 4=approved, 8=changes_req, 16=activity, 32=passed, 64=failed, 128=conflict`).
+#[allow(clippy::too_many_arguments)]
+pub fn pull_changes_mask(
+    now_state: PullStateTag,
+    now_review: PullReviewTag,
+    now_activity: u64,
+    now_conflict: PullConflictTag,
+    now_checks: PullChecksTag,
+    old_review: PullReviewTag,
+    old_activity: u64,
+    old_conflict: PullConflictTag,
+    old_checks: PullChecksTag,
+    commit_changed: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_pull_changes_mask(
+            now_state as u8,
+            now_review as u8,
+            now_activity,
+            now_conflict as u8,
+            now_checks as u8,
+            old_review as u8,
+            old_activity,
+            old_conflict as u8,
+            old_checks as u8,
+            commit_changed,
+        )
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartHorizonVerdict {
+    Ok = 0,
+    AlreadyPassed = 1,
+    TooFarAhead = 2,
+}
+
+/// W-36..W-42 `StartTime::moment` horizon check.
+pub fn later_start_check_horizon(at_ms: u64, now_ms: u64) -> StartHorizonVerdict {
+    match unsafe { ffi::aq_bridge_later_start_check_horizon(at_ms, now_ms) } {
+        0 => StartHorizonVerdict::Ok,
+        1 => StartHorizonVerdict::AlreadyPassed,
+        _ => StartHorizonVerdict::TooFarAhead,
+    }
+}
+
+/// `LaterStart::is_ahead`.
+pub fn later_start_is_ahead(starts_at_ms: u64, now_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_later_start_is_ahead(starts_at_ms, now_ms) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AheadUnitTag {
+    Minute = 0,
+    Hour = 1,
+    Day = 2,
+}
+
+/// Overflow-free `later_start::ahead` rounded-up `(count, unit)`.
+pub fn later_start_ahead_duration(left_ms: u64) -> (u64, AheadUnitTag) {
+    let mut cnt = [0u64; 1];
+    let u = unsafe { ffi::aq_bridge_later_start_ahead_duration(left_ms, cnt.as_mut_ptr(), 1) };
+    let unit = match u {
+        0 => AheadUnitTag::Minute,
+        1 => AheadUnitTag::Hour,
+        _ => AheadUnitTag::Day,
+    };
+    (cnt[0], unit)
+}
+
+/// `TicketTime::needs_program`.
+pub fn ticket_time_needs_program(has_come: bool, has_held_by: bool, held_is_program: bool) -> bool {
+    unsafe { ffi::aq_bridge_ticket_time_needs_program(has_come, has_held_by, held_is_program) }
+}
+
+/// `TicketTime::begins_at_ms`.
+pub fn ticket_time_begins_at_ms(at_ms: u64, has_come: bool, has_held_by: bool) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_ticket_time_begins_at_ms(at_ms, has_come, has_held_by, out.as_mut_ptr(), 1)
+    };
+    ok.then_some(out[0])
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaterStartRefusal {
+    Allowed = 0,
+    EpicCannotSelfStart = 1,
+    NotInTodo = 2,
+}
+
+/// Rule W-36 `refuse_later_start`.
+pub fn refuse_later_start(task_kind: BacklogTaskKind, is_col_todo: bool) -> LaterStartRefusal {
+    match unsafe { ffi::aq_bridge_refuse_later_start(task_kind as u8, is_col_todo) } {
+        0 => LaterStartRefusal::Allowed,
+        1 => LaterStartRefusal::EpicCannotSelfStart,
+        _ => LaterStartRefusal::NotInTodo,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartObstacleKind {
+    None = 0,
+    Paused = 1,
+    Locked = 2,
+    WaitsFor = 3,
+    NotReady = 4,
+}
+
+/// Rule W-38 `StartObstacles::first` priority.
+pub fn first_start_obstacle(
+    is_paused: bool,
+    is_locked: bool,
+    has_waits_for: bool,
+    has_not_ready: bool,
+) -> StartObstacleKind {
+    match unsafe {
+        ffi::aq_bridge_first_start_obstacle(is_paused, is_locked, has_waits_for, has_not_ready)
+    } {
+        1 => StartObstacleKind::Paused,
+        2 => StartObstacleKind::Locked,
+        3 => StartObstacleKind::WaitsFor,
+        4 => StartObstacleKind::NotReady,
+        _ => StartObstacleKind::None,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveStatusToneTag {
+    Green = 1,
+    Amber = 2,
+    Red = 3,
+    Gray = 4,
+}
+
+/// Zero-allocation ASCII `LiveStatusTone::from_str_tone`.
+pub fn parse_live_status_tone_ascii(raw: &str) -> Option<LiveStatusToneTag> {
+    let b = raw.as_bytes();
+    match unsafe { ffi::aq_bridge_parse_live_status_tone_ascii(b.as_ptr(), b.len()) } {
+        1 => Some(LiveStatusToneTag::Green),
+        2 => Some(LiveStatusToneTag::Amber),
+        3 => Some(LiveStatusToneTag::Red),
+        4 => Some(LiveStatusToneTag::Gray),
+        _ => None,
+    }
+}
+
+/// Zero-allocation single-pass ASCII `normalize_live_status` using a stack `[u8; 44]` buffer.
+pub fn normalize_live_status_ascii(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut out = [0u8; 44];
+    let n = unsafe {
+        ffi::aq_bridge_normalize_live_status_ascii_into(
+            b.as_ptr(),
+            b.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    if n == 0 {
+        return None;
+    }
+    std::str::from_utf8(&out[..n]).ok().map(str::to_string)
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveStatusTransition {
+    Clear = 0,
+    KeepWait = 1,
+    SetWait = 2,
+    KeepWork = 3,
+    SetWork = 4,
+}
+
+/// `LiveStatusRecord::reported` transition decision.
+pub fn decide_live_status_transition(
+    has_text: bool,
+    while_waiting: bool,
+    same_conv: bool,
+    same_as_prev_slot: bool,
+) -> LiveStatusTransition {
+    match unsafe {
+        ffi::aq_bridge_decide_live_status_transition(
+            has_text,
+            while_waiting,
+            same_conv,
+            same_as_prev_slot,
+        )
+    } {
+        1 => LiveStatusTransition::KeepWait,
+        2 => LiveStatusTransition::SetWait,
+        3 => LiveStatusTransition::KeepWork,
+        4 => LiveStatusTransition::SetWork,
+        _ => LiveStatusTransition::Clear,
+    }
+}
+
+/// Zero-allocation `ListMemory::number_of` parser.
+pub fn parse_list_version_number(version: &str, name: &str, current_version: u64) -> Option<u64> {
+    let vb = version.as_bytes();
+    let nb = name.as_bytes();
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_parse_list_version_number(
+            vb.as_ptr(),
+            vb.len(),
+            nb.as_ptr(),
+            nb.len(),
+            current_version,
+            out.as_mut_ptr(),
+            1,
+        )
+    };
+    ok.then_some(out[0])
 }
 
 /// Raw adversarial test entry points exposing invalid `u8` tags cleanly to integration tests.

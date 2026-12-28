@@ -975,3 +975,129 @@ fn abi_v8_http_auth_path_guard_and_batch6() {
     );
     assert_eq!(raw_validate_parent_assignment_tags(3, 0), 255);
 }
+
+#[test]
+fn abi_v9_pulls_later_start_live_status_and_list_parts() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(
+        github_repository_lower("https://github.com/Test/team.dev.git").as_deref(),
+        Some("test/team.dev")
+    );
+    assert_eq!(
+        github_repository_lower("ssh://git@github.com/test/team.dev/").as_deref(),
+        Some("test/team.dev")
+    );
+    assert_eq!(
+        github_repository_lower("git@github.com:test/team.dev").as_deref(),
+        Some("test/team.dev")
+    );
+    assert_eq!(github_repository_lower("https://github.com/a/.."), None);
+    assert_eq!(
+        merged_pr_destination(
+            MergedPrLaneTag::Done,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ),
+        MergeDestinationTag::Done
+    );
+    assert_eq!(
+        merged_pr_destination(
+            MergedPrLaneTag::Done,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false
+        ),
+        MergeDestinationTag::InReview
+    );
+    assert!(pull_state_is_finished(PullStateTag::Merged));
+    assert!(!pull_state_is_finished(PullStateTag::Open));
+    assert_eq!(pull_poll_interval_ms(true, PullChecksTag::Pending), 900_000);
+    assert_eq!(pull_poll_interval_ms(false, PullChecksTag::Pending), 60_000);
+    assert_eq!(pull_poll_interval_ms(false, PullChecksTag::Passed), 180_000);
+    assert_eq!(
+        pull_changes_mask(
+            PullStateTag::Open,
+            PullReviewTag::Approved,
+            4,
+            PullConflictTag::Conflicting,
+            PullChecksTag::Passed,
+            PullReviewTag::None,
+            0,
+            PullConflictTag::Clean,
+            PullChecksTag::Pending,
+            true
+        ),
+        4 | 16 | 32 | 128
+    );
+
+    assert_eq!(
+        later_start_check_horizon(100, 100),
+        StartHorizonVerdict::AlreadyPassed
+    );
+    assert_eq!(
+        later_start_check_horizon(100 + 365 * 86_400_000, 100),
+        StartHorizonVerdict::Ok
+    );
+    assert_eq!(
+        later_start_check_horizon(100 + 365 * 86_400_000 + 1, 100),
+        StartHorizonVerdict::TooFarAhead
+    );
+    assert!(later_start_is_ahead(101, 100));
+    assert_eq!(later_start_ahead_duration(1), (1, AheadUnitTag::Minute));
+    assert_eq!(
+        later_start_ahead_duration(3_600_000),
+        (1, AheadUnitTag::Hour)
+    );
+    assert_eq!(
+        later_start_ahead_duration(86_400_001),
+        (2, AheadUnitTag::Day)
+    );
+    assert!(ticket_time_needs_program(true, true, true));
+    assert_eq!(ticket_time_begins_at_ms(500, true, true), None);
+    assert_eq!(ticket_time_begins_at_ms(500, false, true), Some(500));
+    assert_eq!(
+        refuse_later_start(BacklogTaskKind::Epic, true),
+        LaterStartRefusal::EpicCannotSelfStart
+    );
+    assert_eq!(
+        first_start_obstacle(false, true, true, true),
+        StartObstacleKind::Locked
+    );
+
+    assert_eq!(
+        parse_live_status_tone_ascii(" Amber "),
+        Some(LiveStatusToneTag::Amber)
+    );
+    assert_eq!(parse_live_status_tone_ascii("purple"), None);
+    assert_eq!(
+        normalize_live_status_ascii("  CI\n running\t\x07now ").as_deref(),
+        Some("CI running now")
+    );
+    assert_eq!(
+        normalize_live_status_ascii("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").as_deref(),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{2026}")
+    );
+    assert_eq!(
+        decide_live_status_transition(true, true, true, true),
+        LiveStatusTransition::KeepWait
+    );
+    assert_eq!(
+        parse_list_version_number("this run.1", "this run", 1),
+        Some(1)
+    );
+    assert_eq!(parse_list_version_number("this run.2", "this run", 1), None);
+}

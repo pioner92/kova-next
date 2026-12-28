@@ -12,7 +12,7 @@ import json_guard
 import path_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 8
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 9
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -1709,6 +1709,402 @@ export c fn aq_bridge_validate_parent_assignment(
         aq_core::ParentAssignVerdict.TaskOnlyUnderEpic => return 4
         aq_core::ParentAssignVerdict.SubtaskCannotUnderSubtask => return 5
     }
+}
+
+/// Zero-allocation GitHub remote origin span parser (`out_span[0..2] = [lo, hi)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_span.len() < 2 || origin.len() < 18) ==> !result
+export c fn aq_bridge_parse_github_repository_span(origin: []u8, out_span: mut []usize) bool {
+    if out_span.len() < 2 {
+        return false
+    }
+    let sp: ?path_guard::RepoSpan = path_guard::parse_github_repository_span(origin)
+    if sp == null {
+        return false
+    }
+    out_span[0] = sp.lo
+    out_span[1] = sp.hi
+    return true
+}
+
+/// Zero-allocation GitHub remote origin parser & lowercaser (`path_guard::github_repository_lower_into`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 140 && result <= out.len()
+export c fn aq_bridge_github_repository_lower_into(origin: []u8, out: mut []u8) usize {
+    return path_guard::github_repository_lower_into(origin, mut out)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 2 ==> result == null
+fn decode_merged_pr_lane(tag: u8) ?aq_core::MergedPrLane {
+    match tag {
+        0 => return aq_core::MergedPrLane.Off
+        1 => return aq_core::MergedPrLane.InReview
+        2 => return aq_core::MergedPrLane.Done
+        _ => return null
+    }
+}
+
+/// K-20..K-24 `MergedPrLane::destination` (`0=None, 1=InReview, 2=Done, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures lane_tag > 2 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_merged_pr_destination(
+    lane_tag: u8,
+    is_epic: bool,
+    agent_locked: bool,
+    seq_matches: bool,
+    in_done_col: bool,
+    in_review_col: bool,
+    held: bool,
+    open_steps: bool,
+    has_reviewer: bool,
+    would_merge_locally: bool,
+) u8 {
+    let lane: ?aq_core::MergedPrLane = decode_merged_pr_lane(lane_tag)
+    if lane == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match lane.merged_pr_destination(
+        is_epic,
+        agent_locked,
+        seq_matches,
+        in_done_col,
+        in_review_col,
+        held,
+        open_steps,
+        has_reviewer,
+        would_merge_locally,
+    ) {
+        aq_core::MergeDestination.None => return 0
+        aq_core::MergeDestination.InReview => return 1
+        aq_core::MergeDestination.Done => return 2
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 3 ==> result == null
+//@ ensures tag <= 3 ==> result != null
+//@ ensures (result == PullState.Closed) <==> (tag == 2)
+//@ ensures (result == PullState.Merged) <==> (tag == 3)
+fn decode_pull_state(tag: u8) ?aq_core::PullState {
+    match tag {
+        0 => return aq_core::PullState.Draft
+        1 => return aq_core::PullState.Open
+        2 => return aq_core::PullState.Closed
+        3 => return aq_core::PullState.Merged
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 2 ==> result == null
+fn decode_pull_review(tag: u8) ?aq_core::PullReview {
+    match tag {
+        0 => return aq_core::PullReview.None
+        1 => return aq_core::PullReview.Approved
+        2 => return aq_core::PullReview.ChangesRequested
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 3 ==> result == null
+fn decode_pull_checks(tag: u8) ?aq_core::PullChecks {
+    match tag {
+        0 => return aq_core::PullChecks.None
+        1 => return aq_core::PullChecks.Pending
+        2 => return aq_core::PullChecks.Passed
+        3 => return aq_core::PullChecks.Failed
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 2 ==> result == null
+fn decode_pull_conflict(tag: u8) ?aq_core::PullConflict {
+    match tag {
+        0 => return aq_core::PullConflict.Unknown
+        1 => return aq_core::PullConflict.Clean
+        2 => return aq_core::PullConflict.Conflicting
+        _ => return null
+    }
+}
+
+/// `PullStatus::finished` (`2=Closed` or `3=Merged`, false on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 2 || state_tag == 3)
+export c fn aq_bridge_pull_state_is_finished(state_tag: u8) bool {
+    let st: ?aq_core::PullState = decode_pull_state(state_tag)
+    if st == null {
+        return false
+    }
+    return st.is_finished()
+}
+
+/// `PullStatus::interval_ms` (`900_000` failed, `60_000` pending, `180_000` otherwise).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures failed ==> result == 900000
+export c fn aq_bridge_pull_poll_interval_ms(failed: bool, checks_tag: u8) u64 {
+    let ch: ?aq_core::PullChecks = decode_pull_checks(checks_tag)
+    if ch == null {
+        if failed {
+            return 900000
+        }
+        return 180000
+    }
+    return aq_core::pull_poll_interval_ms(failed, ch)
+}
+
+/// `PullStatus::changes_from` exact bitmask (`0` on invalid raw tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_pull_changes_mask(
+    now_state_tag: u8,
+    now_review_tag: u8,
+    now_activity: u64,
+    now_conflict_tag: u8,
+    now_checks_tag: u8,
+    old_review_tag: u8,
+    old_activity: u64,
+    old_conflict_tag: u8,
+    old_checks_tag: u8,
+    commit_changed: bool,
+) u8 {
+    let ns: ?aq_core::PullState = decode_pull_state(now_state_tag)
+    let nr: ?aq_core::PullReview = decode_pull_review(now_review_tag)
+    let nc: ?aq_core::PullConflict = decode_pull_conflict(now_conflict_tag)
+    let nch: ?aq_core::PullChecks = decode_pull_checks(now_checks_tag)
+    let orv: ?aq_core::PullReview = decode_pull_review(old_review_tag)
+    let oc: ?aq_core::PullConflict = decode_pull_conflict(old_conflict_tag)
+    let och: ?aq_core::PullChecks = decode_pull_checks(old_checks_tag)
+    if (
+        ns == null
+        || nr == null
+        || nc == null
+        || nch == null
+        || orv == null
+        || oc == null
+        || och == null
+    ) {
+        return 0
+    }
+    return ns.pull_changes_mask(
+        nr,
+        now_activity,
+        nc,
+        nch,
+        orv,
+        old_activity,
+        oc,
+        och,
+        commit_changed,
+    )
+}
+
+/// W-36..W-42 `StartTime::moment` horizon check (`0=Ok, 1=AlreadyPassed, 2=TooFarAhead`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_later_start_check_horizon(at_ms: u64, now_ms: u64) u8 {
+    match aq_core::check_start_horizon(at_ms, now_ms) {
+        aq_core::StartHorizonVerdict.Ok => return 0
+        aq_core::StartHorizonVerdict.AlreadyPassed => return 1
+        aq_core::StartHorizonVerdict.TooFarAhead => return 2
+    }
+}
+
+/// `LaterStart::is_ahead` (`starts_at_ms > now_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> starts_at_ms > now_ms
+export c fn aq_bridge_later_start_is_ahead(starts_at_ms: u64, now_ms: u64) bool {
+    return aq_core::later_start_is_ahead(starts_at_ms, now_ms)
+}
+
+/// Overflow-free `later_start::ahead` duration (`0=Minute, 1=Hour, 2=Day`; writes count to `out_count[0]`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_later_start_ahead_duration(left_ms: u64, out_count: mut []u64) u8 {
+    let ad: aq_core::AheadDuration = aq_core::compute_ahead_duration(left_ms)
+    if out_count.len() >= 1 {
+        out_count[0] = ad.count
+    }
+    match ad.unit {
+        aq_core::AheadUnit.Minute => return 0
+        aq_core::AheadUnit.Hour => return 1
+        aq_core::AheadUnit.Day => return 2
+    }
+}
+
+/// `TicketTime::needs_program`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_come && has_held_by && held_is_program)
+export c fn aq_bridge_ticket_time_needs_program(
+    has_come: bool,
+    has_held_by: bool,
+    held_is_program: bool,
+) bool {
+    return aq_core::ticket_time_needs_program(has_come, has_held_by, held_is_program)
+}
+
+/// `TicketTime::begins_at_ms` (writes `out_ms[0]` when returning `true`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_ms.len() < 1 || (has_come && has_held_by)) ==> !result
+export c fn aq_bridge_ticket_time_begins_at_ms(
+    at_ms: u64,
+    has_come: bool,
+    has_held_by: bool,
+    out_ms: mut []u64,
+) bool {
+    if out_ms.len() < 1 {
+        return false
+    }
+    let m: ?u64 = aq_core::ticket_time_begins_at_ms(at_ms, has_come, has_held_by)
+    if m == null {
+        return false
+    }
+    out_ms[0] = m
+    return true
+}
+
+/// Rule W-36 `refuse_later_start` (`0=Allowed, 1=EpicCannotSelfStart, 2=NotInTodo, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures task_kind_tag > 2 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_refuse_later_start(task_kind_tag: u8, is_col_todo: bool) u8 {
+    let tk: ?aq_core::BacklogTaskKind = decode_backlog_task_kind(task_kind_tag)
+    if tk == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match tk.refuse_later_start_rule(is_col_todo) {
+        aq_core::LaterStartRefusal.Allowed => return 0
+        aq_core::LaterStartRefusal.EpicCannotSelfStart => return 1
+        aq_core::LaterStartRefusal.NotInTodo => return 2
+    }
+}
+
+/// Rule W-38 `StartObstacles::first` priority (`0=None, 1=Paused, 2=Locked, 3=WaitsFor, 4=NotReady`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_first_start_obstacle(
+    is_paused: bool,
+    is_locked: bool,
+    has_waits_for: bool,
+    has_not_ready: bool,
+) u8 {
+    match aq_core::first_start_obstacle(is_paused, is_locked, has_waits_for, has_not_ready) {
+        aq_core::StartObstacleKind.None => return 0
+        aq_core::StartObstacleKind.Paused => return 1
+        aq_core::StartObstacleKind.Locked => return 2
+        aq_core::StartObstacleKind.WaitsFor => return 3
+        aq_core::StartObstacleKind.NotReady => return 4
+    }
+}
+
+/// Zero-allocation ASCII `LiveStatusTone::from_str_tone` (`0=None, 1=Green, 2=Amber, 3=Red, 4=Gray`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_parse_live_status_tone_ascii(raw: []u8) u8 {
+    let t: ?aq_core::LiveStatusTone = aq_core::parse_live_status_tone_ascii(raw)
+    if t == null {
+        return 0
+    }
+    match t {
+        aq_core::LiveStatusTone.Green => return 1
+        aq_core::LiveStatusTone.Amber => return 2
+        aq_core::LiveStatusTone.Red => return 3
+        aq_core::LiveStatusTone.Gray => return 4
+    }
+}
+
+/// Zero-allocation single-pass ASCII `normalize_live_status` into `out` (`>= 42` bytes).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 42 && result <= out.len()
+export c fn aq_bridge_normalize_live_status_ascii_into(raw: []u8, out: mut []u8) usize {
+    return aq_core::normalize_live_status_ascii_into(raw, mut out)
+}
+
+/// `LiveStatusRecord::reported` transition (`0=Clear, 1=KeepWait, 2=SetWait, 3=KeepWork, 4=SetWork`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_decide_live_status_transition(
+    has_text: bool,
+    while_waiting: bool,
+    same_conv: bool,
+    same_as_prev_slot: bool,
+) u8 {
+    match aq_core::decide_live_status_transition(
+        has_text,
+        while_waiting,
+        same_conv,
+        same_as_prev_slot,
+    ) {
+        aq_core::LiveStatusTransition.Clear => return 0
+        aq_core::LiveStatusTransition.KeepWait => return 1
+        aq_core::LiveStatusTransition.SetWait => return 2
+        aq_core::LiveStatusTransition.KeepWork => return 3
+        aq_core::LiveStatusTransition.SetWork => return 4
+    }
+}
+
+/// Zero-allocation `ListMemory::number_of` parser (`text_scan::parse_list_version_number`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_num.len() < 1 ==> !result
+export c fn aq_bridge_parse_list_version_number(
+    version: []u8,
+    name: []u8,
+    current_version: u64,
+    out_num: mut []u64,
+) bool {
+    if out_num.len() < 1 {
+        return false
+    }
+    let parsed: ?u64 = text_scan::parse_list_version_number(version, name, current_version)
+    if parsed == null {
+        return false
+    }
+    out_num[0] = parsed
+    return true
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

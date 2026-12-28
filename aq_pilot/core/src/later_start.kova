@@ -1,0 +1,172 @@
+//! Verified scheduled ticket start-time and obstacle priority rules
+//! (`crates/core/src/backlog/later_start.rs`, rules W-36 to W-42).
+
+import std
+
+pub const LS_MINUTE_MS: u64 = 60000
+pub const LS_HOUR_MS: u64 = 3600000
+pub const LS_DAY_MS: u64 = 86400000
+pub const LS_YEAR_MS: u64 = 31536000000
+
+/// Horizon verdict for `StartTime::moment` (must be strictly in the future and <= 1 year ahead).
+pub enum StartHorizonVerdict implements std::Equality {
+    Ok,
+    AlreadyPassed,
+    TooFarAhead,
+}
+
+/// Checks whether candidate start moment `at_ms` is valid relative to `now_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures at_ms <= now_ms ==> result == StartHorizonVerdict.AlreadyPassed
+//@ ensures (at_ms > now_ms && at_ms - now_ms > LS_YEAR_MS) ==> result == StartHorizonVerdict.TooFarAhead
+//@ ensures (at_ms > now_ms && at_ms - now_ms <= LS_YEAR_MS) ==> result == StartHorizonVerdict.Ok
+pub fn check_start_horizon(at_ms: u64, now_ms: u64) StartHorizonVerdict {
+    if at_ms <= now_ms {
+        return StartHorizonVerdict.AlreadyPassed
+    }
+    if at_ms - now_ms > LS_YEAR_MS {
+        return StartHorizonVerdict.TooFarAhead
+    }
+    return StartHorizonVerdict.Ok
+}
+
+/// True iff `starts_at_ms` is strictly ahead of `now_ms` (`LaterStart::is_ahead`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> starts_at_ms > now_ms
+pub fn later_start_is_ahead(starts_at_ms: u64, now_ms: u64) bool {
+    return starts_at_ms > now_ms
+}
+
+/// Time unit for rounded-up remaining duration (`ahead()`).
+pub enum AheadUnit implements std::Equality {
+    Minute,
+    Hour,
+    Day,
+}
+
+/// Rounded-up remaining duration (`(count, unit)` matching Rust `div_ceil`).
+pub struct AheadDuration implements std::Equality {
+    pub count: u64,
+    pub unit: AheadUnit,
+}
+
+/// Overflow-free `div_ceil(x, d)` for all `u64` (`d > 0`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires d > 0
+//@ ensures x == 0 ==> result == 0
+//@ ensures x > 0 ==> result >= 1
+fn div_ceil_u64(x: u64, d: u64) u64 {
+    if x == 0 {
+        return 0
+    }
+    return (x - 1) / d + 1
+}
+
+/// Computes rounded-up `(count, unit)` for `later_start.rs::ahead(left_ms)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures left_ms < LS_HOUR_MS ==> result.unit == AheadUnit.Minute
+//@ ensures (left_ms >= LS_HOUR_MS && left_ms < LS_DAY_MS) ==> result.unit == AheadUnit.Hour
+//@ ensures left_ms >= LS_DAY_MS ==> result.unit == AheadUnit.Day
+//@ ensures left_ms > 0 ==> result.count >= 1
+pub fn compute_ahead_duration(left_ms: u64) AheadDuration {
+    if left_ms < LS_HOUR_MS {
+        return AheadDuration{ count: div_ceil_u64(left_ms, LS_MINUTE_MS), unit: AheadUnit.Minute }
+    }
+    if left_ms < LS_DAY_MS {
+        return AheadDuration{ count: div_ceil_u64(left_ms, LS_HOUR_MS), unit: AheadUnit.Hour }
+    }
+    return AheadDuration{ count: div_ceil_u64(left_ms, LS_DAY_MS), unit: AheadUnit.Day }
+}
+
+/// `TicketTime::needs_program`: true iff start time has come and obstacle is a missing program.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_come && has_held_by && held_is_program)
+pub fn ticket_time_needs_program(has_come: bool, has_held_by: bool, held_is_program: bool) bool {
+    return has_come && has_held_by && held_is_program
+}
+
+/// `TicketTime::begins_at_ms`: returns `null` when time has come and an obstacle holds it.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (has_come && has_held_by) ==> result == null
+//@ ensures !(has_come && has_held_by) ==> result == at_ms
+pub fn ticket_time_begins_at_ms(at_ms: u64, has_come: bool, has_held_by: bool) ?u64 {
+    if has_come && has_held_by {
+        return null
+    }
+    return at_ms
+}
+
+/// Verdict for `refuse_later_start` (W-36).
+pub enum LaterStartRefusal implements std::Equality {
+    Allowed,
+    EpicCannotSelfStart,
+    NotInTodo,
+}
+
+/// Rule W-36: epics cannot start by themselves; only tickets in `'todo'` accept a start time.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures task_kind == BacklogTaskKind.Epic ==> result == LaterStartRefusal.EpicCannotSelfStart
+//@ ensures (task_kind != BacklogTaskKind.Epic && !is_col_todo) ==> result == LaterStartRefusal.NotInTodo
+//@ ensures (task_kind != BacklogTaskKind.Epic && is_col_todo) ==> result == LaterStartRefusal.Allowed
+pub fn (task_kind: BacklogTaskKind).refuse_later_start_rule(is_col_todo: bool) LaterStartRefusal {
+    if task_kind == BacklogTaskKind.Epic {
+        return LaterStartRefusal.EpicCannotSelfStart
+    }
+    if !is_col_todo {
+        return LaterStartRefusal.NotInTodo
+    }
+    return LaterStartRefusal.Allowed
+}
+
+/// Priority-ordered obstacle kind for `StartObstacles::first` (W-38).
+pub enum StartObstacleKind implements std::Equality {
+    None,
+    Paused,
+    Locked,
+    WaitsFor,
+    NotReady,
+}
+
+/// Rule W-38 obstacle priority: `Paused > Locked > WaitsFor > NotReady > None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_paused ==> result == StartObstacleKind.Paused
+//@ ensures (!is_paused && is_locked) ==> result == StartObstacleKind.Locked
+//@ ensures (!is_paused && !is_locked && has_waits_for) ==> result == StartObstacleKind.WaitsFor
+//@ ensures (!is_paused && !is_locked && !has_waits_for && has_not_ready) ==> result == StartObstacleKind.NotReady
+//@ ensures (!is_paused && !is_locked && !has_waits_for && !has_not_ready) ==> result == StartObstacleKind.None
+pub fn first_start_obstacle(
+    is_paused: bool,
+    is_locked: bool,
+    has_waits_for: bool,
+    has_not_ready: bool,
+) StartObstacleKind {
+    if is_paused {
+        return StartObstacleKind.Paused
+    }
+    if is_locked {
+        return StartObstacleKind.Locked
+    }
+    if has_waits_for {
+        return StartObstacleKind.WaitsFor
+    }
+    if has_not_ready {
+        return StartObstacleKind.NotReady
+    }
+    return StartObstacleKind.None
+}

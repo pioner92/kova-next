@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-const EXPECTED_ABI_DEFINE: &str = "#define AQ_BRIDGE_ABI_VERSION UINT32_C(8)";
+const EXPECTED_ABI_DEFINE: &str = "#define AQ_BRIDGE_ABI_VERSION UINT32_C(9)";
 const SUPPORTED_TARGET: &str = "aarch64-apple-darwin";
 
 struct ResolvedBinary {

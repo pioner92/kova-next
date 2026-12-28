@@ -59,4 +59,26 @@ test "path_guard validate_relative_cwd, git branch hygiene, and workspace contai
     testing::expect(!is_safe_workspace_rel_path(".git/config".bytes()))
     testing::expect(!is_safe_workspace_rel_path("sub/.GIT/HEAD".bytes()))
     testing::expect(is_safe_workspace_rel_path(".github/workflows/ci.yml".bytes()))
+
+    // 4. GitHub remote origin parser & lowercasing
+    var out: [140]u8 = [140]u8.filled(0)
+    let n1: usize = github_repository_lower_into(
+        "https://github.com/Test/team.dev.git".bytes(),
+        mut out[0..],
+    )
+    testing::expect(n1 == 13 && String.over(out[0..<n1]) == "test/team.dev")
+    let n2: usize = github_repository_lower_into(
+        "ssh://git@github.com/test/team.dev/".bytes(),
+        mut out[0..],
+    )
+    testing::expect(n2 == 13 && String.over(out[0..<n2]) == "test/team.dev")
+    let n3: usize = github_repository_lower_into(
+        "git@github.com:test/team.dev".bytes(),
+        mut out[0..],
+    )
+    testing::expect(n3 == 13 && String.over(out[0..<n3]) == "test/team.dev")
+    testing::expect(parse_github_repository_span("git@github.com:..//test".bytes()) == null)
+    testing::expect(parse_github_repository_span("https://github.com.evil/a/b".bytes()) == null)
+    testing::expect(parse_github_repository_span("https://github.com/a/..".bytes()) == null)
+    testing::expect(parse_github_repository_span("git@github.com:a/".bytes()) == null)
 }

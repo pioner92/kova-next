@@ -1,0 +1,231 @@
+//! Verified zero-allocation GitHub remote origin parser (`crates/core/src/pulls.rs::github_repository`).
+//!
+//! Accepts only canonical simple GitHub origins (`https://github.com/`, `git@github.com:`,
+//! `ssh://git@github.com/`), strips optional trailing `/` and `.git`, validates owner (`1..=39`,
+//! alphanumeric or internal `-`) and repository (`1..=100`, alphanumeric or `._-`, not `.`/`..`),
+//! and writes lowercased `owner/repo` without heap allocation.
+
+import std
+
+/// Non-empty `[lo, hi)` byte span of `owner/repo` inside an origin URL.
+pub struct RepoSpan implements std::Equality {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn is_gh_alnum(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_gh_alnum(b) || b == 45)
+fn is_gh_owner_byte(b: u8) bool {
+    return is_gh_alnum(b) || b == 45
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_gh_alnum(b) || b == 46 || b == 95 || b == 45)
+fn is_gh_repo_byte(b: u8) bool {
+    return is_gh_alnum(b) || b == 46 || b == 95 || b == 45
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= bs.len()
+//@ ensures result == 0 || result >= 15
+fn gh_prefix_len(bs: []u8) usize {
+    let n: usize = bs.len()
+    if n < 15 {
+        return 0
+    }
+    let b0: u8 = bs[0]
+    if b0 == 104 {
+        // "https://github.com/" (19 bytes)
+        if (
+            n >= 19
+            && bs[1] == 116
+            && bs[2] == 116
+            && bs[3] == 112
+            && bs[4] == 115
+            && bs[5] == 58
+            && bs[6] == 47
+            && bs[7] == 47
+            && bs[8] == 103
+            && bs[9] == 105
+            && bs[10] == 116
+            && bs[11] == 104
+            && bs[12] == 117
+            && bs[13] == 98
+            && bs[14] == 46
+            && bs[15] == 99
+            && bs[16] == 111
+            && bs[17] == 109
+            && bs[18] == 47
+        ) {
+            return 19
+        }
+        return 0
+    }
+    if b0 == 103 {
+        // "git@github.com:" (15 bytes)
+        if (
+            bs[1] == 105
+            && bs[2] == 116
+            && bs[3] == 64
+            && bs[4] == 103
+            && bs[5] == 105
+            && bs[6] == 116
+            && bs[7] == 104
+            && bs[8] == 117
+            && bs[9] == 98
+            && bs[10] == 46
+            && bs[11] == 99
+            && bs[12] == 111
+            && bs[13] == 109
+            && bs[14] == 58
+        ) {
+            return 15
+        }
+        return 0
+    }
+    if b0 == 115 {
+        // "ssh://git@github.com/" (21 bytes)
+        if (
+            n >= 21
+            && bs[1] == 115
+            && bs[2] == 104
+            && bs[3] == 58
+            && bs[4] == 47
+            && bs[5] == 47
+            && bs[6] == 103
+            && bs[7] == 105
+            && bs[8] == 116
+            && bs[9] == 64
+            && bs[10] == 103
+            && bs[11] == 105
+            && bs[12] == 116
+            && bs[13] == 104
+            && bs[14] == 117
+            && bs[15] == 98
+            && bs[16] == 46
+            && bs[17] == 99
+            && bs[18] == 111
+            && bs[19] == 109
+            && bs[20] == 47
+        ) {
+            return 21
+        }
+    }
+    return 0
+}
+
+/// Parses and validates a simple GitHub origin URL in a single pass, returning the `[lo, hi)` byte
+/// span of `owner/repo` inside `origin` (length `3..=140`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures origin.len() < 18 ==> result == null
+//@ ensures result != null ==> (result.lo < result.hi && result.hi <= origin.len() && result.hi - result.lo <= 140)
+pub fn parse_github_repository_span(origin: []u8) ?RepoSpan {
+    let lo: usize = gh_prefix_len(origin)
+    if lo == 0 {
+        return null
+    }
+    var hi: usize = origin.len()
+    if hi > lo && origin[hi - 1] == 47 {
+        hi -= 1
+    }
+    if (
+        hi - lo >= 4
+        && origin[hi - 4] == 46
+        && origin[hi - 3] == 103
+        && origin[hi - 2] == 105
+        && origin[hi - 1] == 116
+    ) {
+        hi -= 4
+    }
+    if hi - lo < 3 || hi - lo > 140 {
+        return null
+    }
+    // Single-pass scan of owner up to first `/`.
+    var slash: usize = lo
+    //@ invariant lo <= slash && slash <= hi
+    //@ decreases hi - slash
+    for slash < hi {
+        let b: u8 = origin[slash]
+        if b == 47 {
+            break
+        }
+        if !is_gh_owner_byte(b) {
+            return null
+        }
+        slash += 1
+    }
+    if slash >= hi {
+        return null
+    }
+    let owner_len: usize = slash - lo
+    let repo_lo: usize = slash + 1
+    let repo_len: usize = hi - repo_lo
+    if owner_len == 0 || owner_len > 39 || repo_len == 0 || repo_len > 100 {
+        return null
+    }
+    if origin[lo] == 45 || origin[slash - 1] == 45 {
+        return null
+    }
+    if (
+        (repo_len == 1 && origin[repo_lo] == 46)
+        || (repo_len == 2 && origin[repo_lo] == 46 && origin[repo_lo + 1] == 46)
+    ) {
+        return null
+    }
+    var ri: usize = repo_lo
+    //@ invariant repo_lo <= ri && ri <= hi
+    //@ decreases hi - ri
+    for ri < hi {
+        if !is_gh_repo_byte(origin[ri]) {
+            return null
+        }
+        ri += 1
+    }
+    return RepoSpan{ lo: lo, hi: hi }
+}
+
+/// Parses a GitHub origin URL and writes the lowercased `owner/repo` into `out` (`>= 140` bytes).
+/// Returns written length (`3..=140`) on success, or `0` on invalid origin or undersized `out`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 140 && result <= out.len()
+pub fn github_repository_lower_into(origin: []u8, out: mut []u8) usize {
+    let sp: ?RepoSpan = parse_github_repository_span(origin)
+    if sp == null {
+        return 0
+    }
+    let len: usize = sp.hi - sp.lo
+    if out.len() < len {
+        return 0
+    }
+    var i: usize = 0
+    //@ invariant i <= len
+    //@ decreases len - i
+    for i < len {
+        let b: u8 = origin[sp.lo + i]
+        if b >= 65 && b <= 90 {
+            out[i] = b + 32
+        } else {
+            out[i] = b
+        }
+        i += 1
+    }
+    return len
+}

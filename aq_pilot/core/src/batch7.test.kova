@@ -1,0 +1,204 @@
+//! Tests for Batch Kova-7 modules (`pulls.kova`, `later_start.kova`, `live_status.kova`).
+
+import std::testing
+
+test "pulls merged_pr_destination, interval_ms, finished, and changes_mask" {
+    testing::expect(
+        MergedPrLane.Done.merged_pr_destination(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        == MergeDestination.Done,
+    )
+    testing::expect(
+        MergedPrLane.Done.merged_pr_destination(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+        )
+        == MergeDestination.InReview,
+    )
+    testing::expect(
+        MergedPrLane.Done.merged_pr_destination(
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+        )
+        == MergeDestination.None,
+    )
+    testing::expect(
+        MergedPrLane.Done.merged_pr_destination(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        == MergeDestination.None,
+    )
+    testing::expect(
+        MergedPrLane.InReview.merged_pr_destination(
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        == MergeDestination.InReview,
+    )
+    testing::expect(PullState.Merged.is_finished() && PullState.Closed.is_finished())
+    testing::expect(!PullState.Open.is_finished() && !PullState.Draft.is_finished())
+    testing::expect(pull_poll_interval_ms(true, PullChecks.Pending) == 900000)
+    testing::expect(pull_poll_interval_ms(false, PullChecks.Pending) == 60000)
+    testing::expect(pull_poll_interval_ms(false, PullChecks.Passed) == 180000)
+    testing::expect(
+        PullState.Open.pull_changes_mask(
+            PullReview.Approved,
+            4,
+            PullConflict.Conflicting,
+            PullChecks.Passed,
+            PullReview.None,
+            0,
+            PullConflict.Clean,
+            PullChecks.Pending,
+            true,
+        )
+        == (4 | 16 | 32 | 128),
+    )
+    testing::expect(
+        PullState.Merged.pull_changes_mask(
+            PullReview.Approved,
+            4,
+            PullConflict.Conflicting,
+            PullChecks.Passed,
+            PullReview.None,
+            0,
+            PullConflict.Clean,
+            PullChecks.Pending,
+            true,
+        )
+        == 1,
+    )
+    testing::expect(
+        PullState.Closed.pull_changes_mask(
+            PullReview.None,
+            0,
+            PullConflict.Unknown,
+            PullChecks.None,
+            PullReview.None,
+            0,
+            PullConflict.Unknown,
+            PullChecks.None,
+            false,
+        )
+        == 2,
+    )
+}
+
+test "later_start horizon, ahead rounding, W-36 refusal, and W-38 obstacle priority" {
+    testing::expect(check_start_horizon(100, 100) == StartHorizonVerdict.AlreadyPassed)
+    testing::expect(check_start_horizon(100 + LS_YEAR_MS, 100) == StartHorizonVerdict.Ok)
+    testing::expect(
+        check_start_horizon(100 + LS_YEAR_MS + 1, 100) == StartHorizonVerdict.TooFarAhead,
+    )
+    testing::expect(later_start_is_ahead(101, 100) && !later_start_is_ahead(100, 100))
+
+    let a1: AheadDuration = compute_ahead_duration(1)
+    testing::expect(a1.count == 1 && a1.unit == AheadUnit.Minute)
+    let a2: AheadDuration = compute_ahead_duration(40 * LS_MINUTE_MS + 1)
+    testing::expect(a2.count == 41 && a2.unit == AheadUnit.Minute)
+    let a3: AheadDuration = compute_ahead_duration(LS_HOUR_MS)
+    testing::expect(a3.count == 1 && a3.unit == AheadUnit.Hour)
+    let a4: AheadDuration = compute_ahead_duration(LS_DAY_MS + 1)
+    testing::expect(a4.count == 2 && a4.unit == AheadUnit.Day)
+
+    testing::expect(ticket_time_needs_program(true, true, true))
+    testing::expect(!ticket_time_needs_program(false, true, true))
+    testing::expect(ticket_time_begins_at_ms(500, false, true) == 500)
+    testing::expect(ticket_time_begins_at_ms(500, true, true) == null)
+
+    testing::expect(
+        BacklogTaskKind.Epic.refuse_later_start_rule(true) == LaterStartRefusal.EpicCannotSelfStart,
+    )
+    testing::expect(
+        BacklogTaskKind.Task.refuse_later_start_rule(false) == LaterStartRefusal.NotInTodo,
+    )
+    testing::expect(BacklogTaskKind.Task.refuse_later_start_rule(true) == LaterStartRefusal.Allowed)
+
+    testing::expect(first_start_obstacle(true, true, true, true) == StartObstacleKind.Paused)
+    testing::expect(first_start_obstacle(false, true, true, true) == StartObstacleKind.Locked)
+    testing::expect(first_start_obstacle(false, false, true, true) == StartObstacleKind.WaitsFor)
+    testing::expect(first_start_obstacle(false, false, false, true) == StartObstacleKind.NotReady)
+    testing::expect(first_start_obstacle(false, false, false, false) == StartObstacleKind.None)
+}
+
+test "live_status tone, ASCII normalizer, and transition state machine" {
+    testing::expect(parse_live_status_tone_ascii(" Amber ".bytes()) == LiveStatusTone.Amber)
+    testing::expect(parse_live_status_tone_ascii("GREEN".bytes()) == LiveStatusTone.Green)
+    testing::expect(parse_live_status_tone_ascii("red".bytes()) == LiveStatusTone.Red)
+    testing::expect(parse_live_status_tone_ascii("gray".bytes()) == LiveStatusTone.Gray)
+    testing::expect(parse_live_status_tone_ascii("purple".bytes()) == null)
+
+    var buf: [44]u8 = [44]u8.filled(0)
+    let n1: usize = normalize_live_status_ascii_into(
+        "  CI\n running\t\x07now ".bytes(),
+        mut buf[0..],
+    )
+    testing::expect(n1 == 14 && String.over(buf[0..<n1]) == "CI running now")
+    testing::expect(normalize_live_status_ascii_into(" \n\t ".bytes(), mut buf[0..]) == 0)
+    // 41-char ASCII string gets truncated to 39 + 3-byte UTF-8 ellipsis = 42 bytes.
+    let n_long: usize = normalize_live_status_ascii_into(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".bytes(),
+        mut buf[0..],
+    )
+    testing::expect(n_long == 42 && buf[39] == 0xE2 && buf[40] == 0x80 && buf[41] == 0xA6)
+    // Trailing space at byte 38 is trimmed before ellipsis -> 38 + 3 = 41 bytes.
+    let n_sp: usize = normalize_live_status_ascii_into(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbb".bytes(),
+        mut buf[0..],
+    )
+    testing::expect(n_sp == 41 && buf[38] == 0xE2 && buf[39] == 0x80 && buf[40] == 0xA6)
+
+    testing::expect(
+        decide_live_status_transition(false, false, true, true) == LiveStatusTransition.Clear,
+    )
+    testing::expect(
+        decide_live_status_transition(true, true, true, true) == LiveStatusTransition.KeepWait,
+    )
+    testing::expect(
+        decide_live_status_transition(true, true, false, true) == LiveStatusTransition.SetWait,
+    )
+    testing::expect(
+        decide_live_status_transition(true, false, true, true) == LiveStatusTransition.KeepWork,
+    )
+    testing::expect(
+        decide_live_status_transition(true, false, true, false) == LiveStatusTransition.SetWork,
+    )
+}

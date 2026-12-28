@@ -1,0 +1,192 @@
+//! Verified agent live-status tone parser, ASCII normalizer, and transition state machine
+//! (`crates/core/src/live_status.rs`).
+
+import std
+
+pub const MAX_LIVE_STATUS_CHARS: usize = 40
+
+/// Live status color tone (`LiveStatusTone`).
+pub enum LiveStatusTone implements std::Equality {
+    Green,
+    Amber,
+    Red,
+    Gray,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b <= 32 || b == 127)
+fn is_ls_sep(b: u8) bool {
+    return b <= 32 || b == 127
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures !(b >= 65 && b <= 90) ==> result == b
+fn ls_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+/// Zero-allocation ASCII `LiveStatusTone::from_str_tone` (`green`, `amber`, `red`, `gray`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() < 3 ==> result == null
+pub fn parse_live_status_tone_ascii(raw: []u8) ?LiveStatusTone {
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && (raw[lo] == 32 || (raw[lo] >= 9 && raw[lo] <= 13)) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && (raw[hi - 1] == 32 || (raw[hi - 1] >= 9 && raw[hi - 1] <= 13)) {
+        hi -= 1
+    }
+    let len: usize = hi - lo
+    if len == 3 {
+        if (
+            ls_lower(raw[lo]) == 114 && ls_lower(raw[lo + 1]) == 101 && ls_lower(raw[lo + 2]) == 100
+        ) {
+            return LiveStatusTone.Red
+        }
+        return null
+    }
+    if len == 4 {
+        if (
+            ls_lower(raw[lo]) == 103
+            && ls_lower(raw[lo + 1]) == 114
+            && ls_lower(raw[lo + 2]) == 97
+            && ls_lower(raw[lo + 3]) == 121
+        ) {
+            return LiveStatusTone.Gray
+        }
+        return null
+    }
+    if len == 5 {
+        let c0: u8 = ls_lower(raw[lo])
+        let c1: u8 = ls_lower(raw[lo + 1])
+        let c2: u8 = ls_lower(raw[lo + 2])
+        let c3: u8 = ls_lower(raw[lo + 3])
+        let c4: u8 = ls_lower(raw[lo + 4])
+        if c0 == 103 && c1 == 114 && c2 == 101 && c3 == 101 && c4 == 110 {
+            return LiveStatusTone.Green
+        }
+        if c0 == 97 && c1 == 109 && c2 == 98 && c3 == 101 && c4 == 114 {
+            return LiveStatusTone.Amber
+        }
+    }
+    return null
+}
+
+/// Zero-allocation single-pass ASCII `normalize_live_status` into `out` (`>= 42` bytes).
+/// Collapses ASCII whitespace & control characters (`<= 32 || == 127`) into single spaces, trims
+/// ends, and when normalized length exceeds 40 appends UTF-8 `…` (`0xE2 0x80 0xA6`) after trimming
+/// any trailing space at index 38. Returns written byte length (`0..=42`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out.len() < 42 ==> result == 0
+//@ ensures result <= 42 && result <= out.len()
+pub fn normalize_live_status_ascii_into(raw: []u8, out: mut []u8) usize {
+    if out.len() < 42 {
+        return 0
+    }
+    let n: usize = raw.len()
+    var w: usize = 0
+    var need_space: bool = false
+    var overflowed: bool = false
+    var i: usize = 0
+    //@ invariant i <= n && w <= 40
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if is_ls_sep(b) {
+            if w > 0 {
+                need_space = true
+            }
+        } else {
+            if need_space {
+                if w < 40 {
+                    out[w] = 32
+                    w += 1
+                } else {
+                    overflowed = true
+                }
+                need_space = false
+            }
+            if w < 40 {
+                out[w] = b
+                w += 1
+            } else {
+                overflowed = true
+            }
+        }
+        i += 1
+    }
+    if !overflowed {
+        return w
+    }
+    // Normalized text had > 40 chars: take first 39 chars, trim trailing space, append `…`.
+    var cut: usize = 39
+    if out[38] == 32 {
+        cut = 38
+    }
+    out[cut] = 0xE2
+    out[cut + 1] = 0x80
+    out[cut + 2] = 0xA6
+    return cut + 3
+}
+
+/// Transition action for `LiveStatusRecord::reported`.
+pub enum LiveStatusTransition implements std::Equality {
+    /// Blank status clears the entire record.
+    Clear,
+    /// Same conversation, waiting status unchanged: preserve existing wait (keep old timestamp).
+    KeepWait,
+    /// Set new waiting status (preserving current-conversation work slot if `same_conv`).
+    SetWait,
+    /// Same conversation, work status unchanged: preserve existing work, clear wait.
+    KeepWork,
+    /// Set new work status and clear wait.
+    SetWork,
+}
+
+/// Decides the exact slot-update transition for `LiveStatusRecord::reported`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_text ==> result == LiveStatusTransition.Clear
+//@ ensures (has_text && while_waiting && same_conv && same_as_prev_slot) ==> result == LiveStatusTransition.KeepWait
+//@ ensures (has_text && while_waiting && (!same_conv || !same_as_prev_slot)) ==> result == LiveStatusTransition.SetWait
+//@ ensures (has_text && !while_waiting && same_conv && same_as_prev_slot) ==> result == LiveStatusTransition.KeepWork
+//@ ensures (has_text && !while_waiting && (!same_conv || !same_as_prev_slot)) ==> result == LiveStatusTransition.SetWork
+pub fn decide_live_status_transition(
+    has_text: bool,
+    while_waiting: bool,
+    same_conv: bool,
+    same_as_prev_slot: bool,
+) LiveStatusTransition {
+    if !has_text {
+        return LiveStatusTransition.Clear
+    }
+    if while_waiting {
+        if same_conv && same_as_prev_slot {
+            return LiveStatusTransition.KeepWait
+        }
+        return LiveStatusTransition.SetWait
+    }
+    if same_conv && same_as_prev_slot {
+        return LiveStatusTransition.KeepWork
+    }
+    return LiveStatusTransition.SetWork
+}

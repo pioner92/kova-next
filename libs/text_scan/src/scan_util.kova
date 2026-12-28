@@ -574,3 +574,56 @@ pub fn fold_ascii_lower_into(src: []u8, out: mut []u8) usize {
     }
     return n
 }
+
+/// Parses `"{name}.{u64}"` matching `crates/core/src/list_parts.rs::ListMemory::number_of`.
+/// Returns `null` if the prefix/dot do not match, digits are invalid/overflow `u64`, or `n > current_version`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result != null ==> result <= current_version
+pub fn parse_list_version_number(version: []u8, name: []u8, current_version: u64) ?u64 {
+    let vn: usize = version.len()
+    let nn: usize = name.len()
+    if vn <= nn || vn - nn < 2 {
+        return null
+    }
+    var i: usize = 0
+    //@ invariant i <= nn
+    //@ decreases nn - i
+    for i < nn {
+        if version[i] != name[i] {
+            return null
+        }
+        i += 1
+    }
+    if version[nn] != 46 {
+        return null
+    }
+    var pos: usize = nn + 1
+    // Match Rust `u64::from_str` optional leading `+`.
+    if pos < vn && version[pos] == 43 {
+        pos += 1
+    }
+    if pos >= vn {
+        return null
+    }
+    var acc: u64 = 0
+    //@ invariant pos <= vn
+    //@ decreases vn - pos
+    for pos < vn {
+        let b: u8 = version[pos]
+        if b < 48 || b > 57 {
+            return null
+        }
+        let d: u64 = u64(b - 48)
+        if acc > (u64.MAX - d) / 10 {
+            return null
+        }
+        acc = acc * 10 + d
+        pos += 1
+    }
+    if acc > current_version {
+        return null
+    }
+    return acc
+}
