@@ -127,13 +127,57 @@ pub fn (s: mut AqStore)->send_team_message(
     body: String,
     now_ms: u64,
 ) !StoreError {
-    try s->begin_tx()
+    let tx: sqlite::TxToken = try s->begin_tx()
     let res: !StoreError = s->send_team_message_tx(msg_id, run_id, from_node, to_node, body, now_ms)
     if res.error != null {
-        s->rollback_silent()
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
         return res.error
     }
-    try s->commit_tx()
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+}
+
+fn (s: mut AqStore)->record_budget_warning_tx(
+    run_id: String,
+    project_id: String,
+    msg: String,
+    now_ms: u64,
+) ?String!StoreError {
+    var upd: sqlite::Stmt = try s->prep(
+        "UPDATE team_runs SET budget_warning = ?2, budget_warned_at_ms = ?3 WHERE id = ?1 AND budget_warning IS NULL",
+    )
+    try bind_text(mut upd, 1, run_id)
+    try bind_text(mut upd, 2, msg)
+    try bind_i64(mut upd, 3, i64(now_ms))
+    try step_stmt(mut upd)
+    if s.db->changes() == 0 {
+        return null
+    }
+    try s->append_journal("team.budget_warned", project_id, run_id, msg, now_ms)
+    return msg.clone()
+}
+
+fn (s: mut AqStore)->record_budget_warning(
+    run_id: String,
+    project_id: String,
+    msg: String,
+    now_ms: u64,
+) ?String!StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: ?String!StoreError = s->record_budget_warning_tx(run_id, project_id, msg, now_ms)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
 }
 
 /// US-75: Checks run spend across executions of agents exclusively bound to `run_id`
@@ -188,29 +232,7 @@ pub fn (s: mut AqStore)->check_run_budget(run_id: String, now_ms: u64) ?String!S
         prefix = "~"
     }
     let msg = "Run budget ${budget_cents}c reached (estimated ${prefix} ${shown}c)"
-    try s->begin_tx()
-    var upd: sqlite::Stmt = try s->prep(
-        "UPDATE team_runs SET budget_warning = ?2, budget_warned_at_ms = ?3 WHERE id = ?1 AND budget_warning IS NULL",
-    )
-    try bind_text(mut upd, 1, run_id)
-    try bind_text(mut upd, 2, msg)
-    try bind_i64(mut upd, 3, i64(now_ms))
-    let step_r: sqlite::StepStatus!StoreError = step_stmt(mut upd)
-    if step_r.error != null {
-        s->rollback_silent()
-        return step_r.error
-    }
-    if s.db->changes() == 0 {
-        try s->commit_tx()
-        return null
-    }
-    let j_r: !StoreError = s->append_journal("team.budget_warned", project_id, run_id, msg, now_ms)
-    if j_r.error != null {
-        s->rollback_silent()
-        return j_r.error
-    }
-    try s->commit_tx()
-    return msg
+    return try s->record_budget_warning(run_id, project_id, msg, now_ms)
 }
 
 pub fn (s: mut AqStore)->journal_count() i64!StoreError {

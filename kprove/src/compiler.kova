@@ -521,7 +521,336 @@ pub fn (u: LoadedUnit).enum_variant_fields(type_raw: u64) ?List<EnumVariantField
     return out
 }
 
-fn scan_source_consts(src_text: String, out: mut Map<String, ConstInfo>) {
+struct RawConstDecl {
+    name: String,
+    src_text: String,
+    rhs_start: usize,
+    rhs_end: usize,
+    tokens: List<lexer::Token>,
+}
+
+struct ConstEvalState {
+    src: String,
+    tokens: List<lexer::Token>,
+    pos: usize,
+    end: usize,
+    ok: bool = true,
+}
+
+fn parse_const_int_literal(raw: String) ?i64 {
+    let bs: []u8 = raw.bytes()
+    if bs.len() == 0 {
+        return null
+    }
+    var base: u64 = 10
+    var start: usize = 0
+    if bs.len() >= 2 && bs[0] == '0' && (bs[1] == 'x' || bs[1] == 'X') {
+        base = 16
+        start = 2
+    } else if bs.len() >= 2 && bs[0] == '0' && (bs[1] == 'b' || bs[1] == 'B') {
+        base = 2
+        start = 2
+    }
+    if start >= bs.len() {
+        return null
+    }
+    var acc: u64 = 0
+    var has_digit: bool = false
+    for i in start..<bs.len() {
+        let b: u8 = bs[i]
+        if b == '_' {
+            continue
+        }
+        var d: u64 = 0
+        if b >= '0' && b <= '9' {
+            d = u64(b - '0')
+        } else if base == 16 && b >= 'a' && b <= 'f' {
+            d = u64(b - 'a') + 10
+        } else if base == 16 && b >= 'A' && b <= 'F' {
+            d = u64(b - 'A') + 10
+        } else {
+            return null
+        }
+        if d >= base {
+            return null
+        }
+        has_digit = true
+        let limit: u64 = u64(i64.MAX)
+        if acc > (limit - d) / base {
+            return null
+        }
+        acc = acc * base + d
+    }
+    if !has_digit {
+        return null
+    }
+    return i64(acc)
+}
+
+fn parse_const_u64_digits(raw: String) ?String {
+    let bs: []u8 = raw.bytes()
+    if bs.len() == 0 {
+        return null
+    }
+    var base: u64 = 10
+    var start: usize = 0
+    if bs.len() >= 2 && bs[0] == '0' && (bs[1] == 'x' || bs[1] == 'X') {
+        base = 16
+        start = 2
+    }
+    var acc: u64 = 0
+    var has_digit: bool = false
+    for i in start..<bs.len() {
+        let b: u8 = bs[i]
+        if b == '_' {
+            continue
+        }
+        var d: u64 = 0
+        if b >= '0' && b <= '9' {
+            d = u64(b - '0')
+        } else if base == 16 && b >= 'a' && b <= 'f' {
+            d = u64(b - 'a') + 10
+        } else if base == 16 && b >= 'A' && b <= 'F' {
+            d = u64(b - 'A') + 10
+        } else {
+            return null
+        }
+        if d >= base {
+            return null
+        }
+        has_digit = true
+        if acc > (u64.MAX - d) / base {
+            return null
+        }
+        acc = acc * base + d
+    }
+    if !has_digit {
+        return null
+    }
+    return "${acc}"
+}
+
+fn smt_to_i64(smt: String) ?i64 {
+    let t: String = smt.trim().clone()
+    if t.starts_with("(- ") && t.ends_with(")") && t.len() > 4 {
+        let inner: String = t[3..<(t.len() - 1)].trim().clone()
+        if inner == "9223372036854775808" {
+            return i64.MIN
+        }
+        let mag: ?i64 = parse_const_int_literal(inner)
+        if mag == null {
+            return null
+        }
+        return -mag
+    }
+    return parse_const_int_literal(t)
+}
+
+fn i64_to_smt(v: i64) String {
+    if v == i64.MIN {
+        return "(- 9223372036854775808)"
+    }
+    if v < 0 {
+        let mag: i64 = -v
+        return "(- ${mag})"
+    }
+    return "${v}"
+}
+
+fn (st: mut ConstEvalState)->eval_add(known: Map<String, ConstInfo>) i64 {
+    var v: i64 = st->eval_mul(known)
+    for st.ok && st.pos < st.end {
+        let tag: lexer::Tag = st.tokens[st.pos].tag
+        if tag == lexer::Tag.Plus {
+            st.pos += 1
+            let r: i64 = st->eval_mul(known)
+            if !st.ok {
+                return 0
+            }
+            if (r > 0 && v > i64.MAX - r) || (r < 0 && v < i64.MIN - r) {
+                st.ok = false
+                return 0
+            }
+            v = v + r
+        } else if tag == lexer::Tag.Minus {
+            st.pos += 1
+            let r: i64 = st->eval_mul(known)
+            if !st.ok {
+                return 0
+            }
+            if (r < 0 && v > i64.MAX + r) || (r > 0 && v < i64.MIN + r) {
+                st.ok = false
+                return 0
+            }
+            v = v - r
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+fn (st: mut ConstEvalState)->eval_mul(known: Map<String, ConstInfo>) i64 {
+    var v: i64 = st->eval_unary(known)
+    for st.ok && st.pos < st.end {
+        let tag: lexer::Tag = st.tokens[st.pos].tag
+        if tag == lexer::Tag.Star {
+            st.pos += 1
+            let r: i64 = st->eval_unary(known)
+            if !st.ok {
+                return 0
+            }
+            if v != 0 && r != 0 {
+                if (v == -1 && r == i64.MIN) || (r == -1 && v == i64.MIN) {
+                    st.ok = false
+                    return 0
+                }
+                let av: u64
+                if v < 0 {
+                    av = u64(0 -% u64(v))
+                } else {
+                    av = u64(v)
+                }
+                let ar: u64
+                if r < 0 {
+                    ar = u64(0 -% u64(r))
+                } else {
+                    ar = u64(r)
+                }
+                if av > u64(i64.MAX) / ar {
+                    st.ok = false
+                    return 0
+                }
+            }
+            v = v * r
+        } else if tag == lexer::Tag.Slash {
+            st.pos += 1
+            let r: i64 = st->eval_unary(known)
+            if !st.ok || r == 0 || (v == i64.MIN && r == -1) {
+                st.ok = false
+                return 0
+            }
+            v = v / r
+        } else if tag == lexer::Tag.Percent {
+            st.pos += 1
+            let r: i64 = st->eval_unary(known)
+            if !st.ok || r == 0 || (v == i64.MIN && r == -1) {
+                st.ok = false
+                return 0
+            }
+            v = v % r
+        } else {
+            break
+        }
+    }
+    return v
+}
+
+fn (st: mut ConstEvalState)->eval_unary(known: Map<String, ConstInfo>) i64 {
+    if !st.ok || st.pos >= st.end {
+        st.ok = false
+        return 0
+    }
+    let tag: lexer::Tag = st.tokens[st.pos].tag
+    if tag == lexer::Tag.Minus {
+        st.pos += 1
+        let inner: i64 = st->eval_unary(known)
+        if !st.ok || inner == i64.MIN {
+            st.ok = false
+            return 0
+        }
+        return -inner
+    }
+    if tag == lexer::Tag.Plus {
+        st.pos += 1
+        return st->eval_unary(known)
+    }
+    if tag == lexer::Tag.Lparen {
+        st.pos += 1
+        let inner: i64 = st->eval_add(known)
+        if !st.ok || st.pos >= st.end || st.tokens[st.pos].tag != lexer::Tag.Rparen {
+            st.ok = false
+            return 0
+        }
+        st.pos += 1
+        return inner
+    }
+    if tag == lexer::Tag.Int {
+        let tk: lexer::Token = st.tokens[st.pos]
+        st.pos += 1
+        let txt: String = st.src[usize(tk.start)..<usize(tk.end)].clone()
+        let val: ?i64 = parse_const_int_literal(txt)
+        if val == null {
+            st.ok = false
+            return 0
+        }
+        return val
+    }
+    if tag == lexer::Tag.Ident {
+        let tk: lexer::Token = st.tokens[st.pos]
+        st.pos += 1
+        let nm: String = st.src[usize(tk.start)..<usize(tk.end)].clone()
+        let ci: ?ConstInfo = known.get(nm)
+        if ci == null || ci.kind != 0 {
+            st.ok = false
+            return 0
+        }
+        let val: ?i64 = smt_to_i64(ci.smt)
+        if val == null {
+            st.ok = false
+            return 0
+        }
+        return val
+    }
+    st.ok = false
+    return 0
+}
+
+fn (decl: RawConstDecl).eval_raw_const_decl(known: Map<String, ConstInfo>) ?ConstInfo {
+    if decl.rhs_start >= decl.rhs_end {
+        return null
+    }
+    let count: usize = decl.rhs_end - decl.rhs_start
+    if count == 1 {
+        let vt: lexer::Token = decl.tokens[decl.rhs_start]
+        if vt.tag == lexer::Tag.KwTrue {
+            return ConstInfo{ kind: 1, smt: "true" }
+        }
+        if vt.tag == lexer::Tag.KwFalse {
+            return ConstInfo{ kind: 1, smt: "false" }
+        }
+        if vt.tag == lexer::Tag.Int {
+            let txt: String = decl.src_text[usize(vt.start)..<usize(vt.end)].clone()
+            let u_smt: ?String = parse_const_u64_digits(txt)
+            if u_smt != null {
+                return ConstInfo{ kind: 0, smt: own u_smt }
+            }
+            return null
+        }
+        if vt.tag == lexer::Tag.Ident {
+            let nm: String = decl.src_text[usize(vt.start)..<usize(vt.end)].clone()
+            let ci: ?ConstInfo = known.get(nm)
+            if ci != null && ci.kind != 255 {
+                return ConstInfo{ kind: ci.kind, smt: ci.smt.clone() }
+            }
+            return null
+        }
+    }
+    var st = ConstEvalState{
+        src: decl.src_text.clone(),
+        tokens: decl.tokens.clone(),
+        pos: decl.rhs_start,
+        end: decl.rhs_end,
+        ok: true,
+    }
+    let v: i64 = st->eval_add(known)
+    if st.ok && st.pos == decl.rhs_end {
+        return ConstInfo{ kind: 0, smt: i64_to_smt(v) }
+    }
+    return null
+}
+
+fn collect_raw_source_consts(src_text: String, decls: mut List<RawConstDecl>) {
     let lexed: lexer::Lexed = lexer::tokenize(src_text)
     var depth: u32 = 0
     for ti in 0..<lexed.tokens.len() {
@@ -548,17 +877,22 @@ fn scan_source_consts(src_text: String, out: mut Map<String, ConstInfo>) {
             }
             let nt: lexer::Token = lexed.tokens[ti + 1]
             let cname: String = src_text[usize(nt.start)..<usize(nt.end)].clone()
-            if out.contains(cname) {
-                continue
-            }
             var eq_idx: ?usize = null
             var k: usize = ti + 2
-            for k < lexed.tokens.len() && k < ti + 8 {
-                if lexed.tokens[k].tag == lexer::Tag.Equal {
+            var type_depth: u32 = 0
+            for k < lexed.tokens.len() {
+                let kt: lexer::Tag = lexed.tokens[k].tag
+                if kt == lexer::Tag.Lbracket || kt == lexer::Tag.Lparen {
+                    type_depth += 1
+                } else if (kt == lexer::Tag.Rbracket || kt == lexer::Tag.Rparen) && type_depth > 0 {
+                    type_depth -= 1
+                } else if type_depth == 0 && kt == lexer::Tag.Equal {
                     eq_idx = k
                     break
-                }
-                if lexed.tokens[k].tag == lexer::Tag.Lbrace {
+                } else if (
+                    type_depth == 0
+                    && (kt == lexer::Tag.Newline || kt == lexer::Tag.Lbrace || kt == lexer::Tag.Eof)
+                ) {
                     break
                 }
                 k += 1
@@ -566,36 +900,44 @@ fn scan_source_consts(src_text: String, out: mut Map<String, ConstInfo>) {
             if eq_idx == null || eq_idx + 1 >= lexed.tokens.len() {
                 continue
             }
-            let vt: lexer::Token = lexed.tokens[eq_idx + 1]
-            let vtext: String = src_text[usize(vt.start)..<usize(vt.end)]
-            if vt.tag == lexer::Tag.Int {
-                let vbs: []u8 = vtext.bytes()
-                var ok_dec: bool = vbs.len() > 0
-                for b in vbs {
-                    if b == '_' {
-                        continue
-                    }
-                    if !(b >= '0' && b <= '9') {
-                        ok_dec = false
-                        break
-                    }
+            // Scan the full RHS expression until Newline/Semicolon/Eof at delimiter depth 0 (R2-004).
+            let rhs_start: usize = eq_idx + 1
+            var rhs_end: usize = rhs_start
+            var pdepth: u32 = 0
+            for rhs_end < lexed.tokens.len() {
+                let rt: lexer::Tag = lexed.tokens[rhs_end].tag
+                if rt == lexer::Tag.Lparen || rt == lexer::Tag.Lbracket || rt == lexer::Tag.Lbrace {
+                    pdepth += 1
+                } else if (
+                    (
+                        rt == lexer::Tag.Rparen
+                        || rt == lexer::Tag.Rbracket
+                        || rt == lexer::Tag.Rbrace
+                    )
+                    && pdepth > 0
+                ) {
+                    pdepth -= 1
+                } else if (
+                    pdepth == 0
+                    && (
+                        rt == lexer::Tag.Newline
+                        || rt == lexer::Tag.Semicolon
+                        || rt == lexer::Tag.Eof
+                    )
+                ) {
+                    break
                 }
-                if ok_dec {
-                    var digits = ""
-                    for ci in 0..<vbs.len() {
-                        if vbs[ci] != '_' {
-                            digits->append(vtext[ci..<(ci + 1)])
-                        }
-                    }
-                    if digits.len() > 0 {
-                        out->put(own cname, ConstInfo{ kind: 0, smt: own digits })
-                    }
-                }
-            } else if vt.tag == lexer::Tag.KwTrue {
-                out->put(own cname, ConstInfo{ kind: 1, smt: "true" })
-            } else if vt.tag == lexer::Tag.KwFalse {
-                out->put(own cname, ConstInfo{ kind: 1, smt: "false" })
+                rhs_end += 1
             }
+            decls->push(
+                RawConstDecl{
+                    name: own cname,
+                    src_text: src_text.clone(),
+                    rhs_start: rhs_start,
+                    rhs_end: rhs_end,
+                    tokens: lexed.tokens.clone(),
+                },
+            )
         }
     }
 }
@@ -626,12 +968,35 @@ pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
             }
         }
     }
-    // Also pick up simple top-level private `const NAME [: Type] = INT_OR_BOOL` from root and extra files.
+    // Collect top-level const declarations across root and dependency files and resolve
+    // cross-file references cleanly; mark unevaluated expressions as Unsupported (kind=255).
+    var all_decls = List<RawConstDecl>.new()
     for rf in u.root_files {
-        scan_source_consts(rf.text, mut out)
+        collect_raw_source_consts(rf.text, mut all_decls)
     }
     for ef in u.extra_files {
-        scan_source_consts(ef.text, mut out)
+        collect_raw_source_consts(ef.text, mut all_decls)
+    }
+    for _ in 0..<8 {
+        var progress: bool = false
+        for decl in all_decls {
+            if out.contains(decl.name) {
+                continue
+            }
+            let evaluated: ?ConstInfo = decl.eval_raw_const_decl(out)
+            if evaluated != null {
+                out->put(decl.name.clone(), own evaluated)
+                progress = true
+            }
+        }
+        if !progress {
+            break
+        }
+    }
+    for decl in all_decls {
+        if !out.contains(decl.name) {
+            out->put(decl.name.clone(), ConstInfo{ kind: 255, smt: "" })
+        }
     }
     return out
 }

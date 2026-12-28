@@ -19,6 +19,7 @@ pub enum SqlError implements std::Error, std::Equality {
     Closed,
     TransactionActive,
     NoActiveTransaction,
+    InvalidToken,
     Unknown,
 }
 
@@ -80,7 +81,11 @@ pub fn clamp_busy_timeout_ms(ms: i32) i32 {
 
 pub struct Db implements std::Cleanup {
     raw: ?Ptr<c::sqlite3>,
+    db_id: u64,
+    tx_gen: u64,
     in_tx: bool,
+    last_tx_err: String,
+    last_rb_err: String,
 }
 
 pub struct Stmt implements std::Cleanup {
@@ -103,7 +108,8 @@ pub fn Db.open(path: String) Db!SqlError {
         }
         return map_sqlite_error(rc, SqlError.OpenFailed)
     }
-    var db = Db{ raw: raw, in_tx: false }
+    let db_id: u64 = c::ksql_next_db_id()
+    var db = Db{ raw: raw, db_id: db_id, tx_gen: 0, in_tx: false, last_tx_err: "", last_rb_err: "" }
     try db->exec("PRAGMA foreign_keys = ON;")
     try db->set_busy_timeout(5000)
     if path != ":memory:" {
@@ -140,7 +146,10 @@ pub fn (db: mut Db)->exec(sql: String) !SqlError {
     if csql == null {
         return SqlError.InvalidSql
     }
+    db.last_tx_err = ""
+    db.last_rb_err = ""
     let rc: i32 = c::ksql_exec(db.raw, csql)
+    db->sync_tx_state()
     if rc != c::SQLITE_OK {
         return map_sqlite_error(rc, SqlError.ExecFailed)
     }
@@ -156,6 +165,8 @@ pub fn (db: mut Db)->prepare(sql: String) Stmt!SqlError {
     if bytes.len() > usize(i32.MAX) {
         return SqlError.InvalidSql
     }
+    db.last_tx_err = ""
+    db.last_rb_err = ""
     var stmt: ?Ptr<c::sqlite3_stmt> = null
     let rc: i32 = c::ksql_prepare_v2(db.raw, bytes, i32(bytes.len()), mut stmt)
     if rc != c::SQLITE_OK || stmt == null {
@@ -187,7 +198,7 @@ pub fn (db: mut Db)->changes() i32 {
 
 //@ effects c
 #c(never_blocks)
-pub fn (db: mut Db)->last_error_message() String {
+fn (db: mut Db)->raw_error_message() String {
     if db.raw == null {
         return "database closed"
     }
@@ -199,19 +210,78 @@ pub fn (db: mut Db)->last_error_message() String {
 }
 
 //@ effects c
+#c(never_blocks)
+pub fn (db: mut Db)->last_error_message() String {
+    if db.raw == null {
+        return "database closed"
+    }
+    let raw_msg: String = db->raw_error_message()
+    if db.last_tx_err.len() > 0 && (raw_msg.len() == 0 || raw_msg == "not an error") {
+        return db.last_tx_err.clone()
+    }
+    return raw_msg
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (db: Db).last_tx_error_message() String {
+    return db.last_tx_err.clone()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (db: Db).last_rollback_error_message() String {
+    return db.last_rb_err.clone()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (db: mut Db)->autocommit() bool {
+    if db.raw == null {
+        return true
+    }
+    return c::ksql_get_autocommit(db.raw) != 0
+}
+
+//@ effects c
+#c(never_blocks)
+fn (db: mut Db)->sync_tx_state() bool {
+    if db.raw == null {
+        db.in_tx = false
+        return false
+    }
+    let active: bool = c::ksql_get_autocommit(db.raw) == 0
+    db.in_tx = active
+    return active
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (db: mut Db)->in_transaction() bool {
+    return db->sync_tx_state()
+}
+
+//@ effects c
 #c(thread_bound)
 pub fn (db: mut Db)->begin() !SqlError {
     if db.raw == null {
         return SqlError.Closed
     }
-    if db.in_tx {
+    if db->sync_tx_state() {
         return SqlError.TransactionActive
     }
+    db.last_tx_err = ""
+    db.last_rb_err = ""
     let rc: i32 = c::ksql_exec(db.raw, "BEGIN IMMEDIATE;")
+    let active: bool = db->sync_tx_state()
     if rc != c::SQLITE_OK {
+        db.last_tx_err = db->raw_error_message()
         return map_sqlite_error(rc, SqlError.ExecFailed)
     }
-    db.in_tx = true
+    if !active {
+        return SqlError.ExecFailed
+    }
+    db.tx_gen += 1
 }
 
 //@ effects c
@@ -220,12 +290,13 @@ pub fn (db: mut Db)->commit() !SqlError {
     if db.raw == null {
         return SqlError.Closed
     }
-    if !db.in_tx {
+    if !db->sync_tx_state() {
         return SqlError.NoActiveTransaction
     }
     let rc: i32 = c::ksql_exec(db.raw, "COMMIT;")
-    db.in_tx = false
+    db->sync_tx_state()
     if rc != c::SQLITE_OK {
+        db.last_tx_err = db->raw_error_message()
         return map_sqlite_error(rc, SqlError.ExecFailed)
     }
 }
@@ -236,12 +307,13 @@ pub fn (db: mut Db)->rollback() !SqlError {
     if db.raw == null {
         return SqlError.Closed
     }
-    if !db.in_tx {
+    if !db->sync_tx_state() {
         return SqlError.NoActiveTransaction
     }
     let rc: i32 = c::ksql_exec(db.raw, "ROLLBACK;")
-    db.in_tx = false
+    db->sync_tx_state()
     if rc != c::SQLITE_OK {
+        db.last_rb_err = db->raw_error_message()
         return map_sqlite_error(rc, SqlError.ExecFailed)
     }
 }
@@ -249,51 +321,111 @@ pub fn (db: mut Db)->rollback() !SqlError {
 /// Linear transaction token (`//@ must_consume`): statically guarantees every transaction
 /// opened with `db->begin_tx()` is ended via `db->commit_tx(tx)` or `db->rollback_tx(tx)`
 /// on every control-flow path (including early `return` and `try` error exits) at zero Z3 cost.
+/// Bound to a specific connection (`db_id`) and transaction generation (`tx_gen`).
 //@ must_consume
 pub struct TxToken {
     active: bool,
+    db_id: u64,
+    tx_gen: u64,
 }
 
 //@ effects c
 #c(thread_bound)
 pub fn (db: mut Db)->begin_tx() TxToken!SqlError {
     try db->begin()
-    return TxToken{ active: true }
+    return TxToken{ active: true, db_id: db.db_id, tx_gen: db.tx_gen }
 }
 
 //@ effects c
 //@ consumes tx
 #c(thread_bound)
 pub fn (db: mut Db)->commit_tx(tx: TxToken) !SqlError {
-    if !tx.active {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    if (
+        !tx.active
+        || tx.db_id == 0
+        || tx.db_id != db.db_id
+        || tx.tx_gen == 0
+        || tx.tx_gen != db.tx_gen
+    ) {
+        return SqlError.InvalidToken
+    }
+    if !db->in_transaction() {
         return SqlError.NoActiveTransaction
     }
-    try db->commit()
+    let com: !SqlError = db->commit()
+    if com.error != null {
+        let primary_msg: String = db->raw_error_message()
+        var rb_msg: String = ""
+        if db->in_transaction() {
+            let rb: !SqlError = db->rollback()
+            if rb.error != null {
+                rb_msg = db->raw_error_message()
+            }
+        }
+        db.last_tx_err = own primary_msg
+        db.last_rb_err = own rb_msg
+        return com.error
+    }
 }
 
 //@ effects c
 //@ consumes tx
 #c(thread_bound)
 pub fn (db: mut Db)->rollback_tx(tx: TxToken) !SqlError {
-    if !tx.active {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    if (
+        !tx.active
+        || tx.db_id == 0
+        || tx.db_id != db.db_id
+        || tx.tx_gen == 0
+        || tx.tx_gen != db.tx_gen
+    ) {
+        return SqlError.InvalidToken
+    }
+    if !db->in_transaction() {
         return SqlError.NoActiveTransaction
     }
     try db->rollback()
 }
 
-/// Runs `body` inside an immediate transaction: commits on success, automatically rolls back on error.
+/// Runs `body` inside an immediate transaction: commits on success, automatically rolls back on error
+/// (including deferred constraint failures during `COMMIT`), preserving primary and rollback diagnostics.
 //@ effects c
 pub fn (db: mut Db)->transaction(body: fn(mut Db) !SqlError) !SqlError {
     try db->begin()
     let res: !SqlError = body(mut db)
     if res.error != null {
-        let rb: !SqlError = db->rollback()
-        if rb.error != null {
-            return res.error
+        let primary_msg: String = db->raw_error_message()
+        var rb_msg: String = ""
+        if db->in_transaction() {
+            let rb: !SqlError = db->rollback()
+            if rb.error != null {
+                rb_msg = db->raw_error_message()
+            }
         }
+        db.last_tx_err = own primary_msg
+        db.last_rb_err = own rb_msg
         return res.error
     }
-    try db->commit()
+    let com: !SqlError = db->commit()
+    if com.error != null {
+        let primary_msg: String = db->raw_error_message()
+        var rb_msg: String = ""
+        if db->in_transaction() {
+            let rb: !SqlError = db->rollback()
+            if rb.error != null {
+                rb_msg = db->raw_error_message()
+            }
+        }
+        db.last_tx_err = own primary_msg
+        db.last_rb_err = own rb_msg
+        return com.error
+    }
 }
 
 //@ effects c
@@ -302,7 +434,7 @@ pub fn (db: mut Db)->close() !SqlError {
     if db.raw == null {
         return
     }
-    if db.in_tx {
+    if db->sync_tx_state() {
         c::ksql_exec(db.raw, "ROLLBACK;")
         db.in_tx = false
     }
@@ -317,7 +449,7 @@ pub fn (db: mut Db)->close() !SqlError {
 #c(thread_bound)
 fn (db: mut Db)->cleanup() {
     if db.raw != null {
-        if db.in_tx {
+        if db->sync_tx_state() {
             c::ksql_exec(db.raw, "ROLLBACK;")
             db.in_tx = false
         }
@@ -483,12 +615,19 @@ pub fn (st: mut Stmt)->col_text(col: i32) String {
     if st.raw == null || !is_valid_col_index(col, st->column_count()) {
         return ""
     }
-    let p: ?Ptr<u8> = c::ksql_column_text_u8(st.raw, col)
-    let s: ?String = ptr::read_string(p)
-    if s == null {
+    if c::sqlite3_column_type(st.raw, col) == c::SQLITE_NULL {
         return ""
     }
-    return s
+    let p: ?Ptr<u8> = c::ksql_column_text_u8(st.raw, col)
+    if p == null {
+        return ""
+    }
+    let n: i32 = c::sqlite3_column_bytes(st.raw, col)
+    if n <= 0 {
+        return ""
+    }
+    let bytes: List<u8> = ptr::read_bytes(p, usize(n))
+    return String.from(own bytes)
 }
 
 //@ effects c

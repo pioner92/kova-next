@@ -19,8 +19,9 @@ import std
 import std::crypto
 import std::fs
 import kova_compiler::checked
+import kova_compiler::lexer
 
-pub const FN_CACHE_SCHEMA: String = "kprove-fn-v1"
+pub const FN_CACHE_SCHEMA: String = "kprove-fn-v2"
 
 pub struct UnitTypeFingerprints {
     pub types_digest: String,
@@ -226,6 +227,44 @@ fn (unit: LoadedUnit).fn_contract_fingerprint(bound: BoundContracts, fn_row: usi
     return out
 }
 
+fn (a: Carena).collect_contract_idents(expr_id: usize, out: mut Set<String>) {
+    let node: Cexpr = a.nodes[expr_id]
+    match node {
+        Cexpr.Ident => out->add(node.name.clone())
+        Cexpr.Old => a.collect_contract_idents(node.inner, mut out)
+        Cexpr.Quant => {
+            a.collect_contract_idents(node.lo, mut out)
+            a.collect_contract_idents(node.hi, mut out)
+            a.collect_contract_idents(node.body, mut out)
+        }
+        Cexpr.Unary => a.collect_contract_idents(node.operand, mut out)
+        Cexpr.Binary => {
+            a.collect_contract_idents(node.lhs, mut out)
+            a.collect_contract_idents(node.rhs, mut out)
+        }
+        Cexpr.Len => a.collect_contract_idents(node.target, mut out)
+        Cexpr.Field => a.collect_contract_idents(node.target, mut out)
+        Cexpr.Index => {
+            a.collect_contract_idents(node.target, mut out)
+            a.collect_contract_idents(node.index, mut out)
+        }
+        Cexpr.FnCall => {
+            out->add(node.name.clone())
+            for ai in 0..<node.arg_count {
+                a.collect_contract_idents(a.arg_pool[node.arg_start + ai], mut out)
+            }
+        }
+        Cexpr.MethodCall => {
+            a.collect_contract_idents(node.target, mut out)
+            out->add(node.method.clone())
+            for ai in 0..<node.arg_count {
+                a.collect_contract_idents(a.arg_pool[node.arg_start + ai], mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
 fn (a: Carena).collect_contract_helper_names(expr_id: usize, out: mut Set<String>) {
     let node: Cexpr = a.nodes[expr_id]
     match node {
@@ -325,8 +364,11 @@ pub fn (unit: LoadedUnit).fn_modular_key(
 
     let f: checked::Function = unit.module.function_rows()[fn_row]
     let body: checked::Body = unit.module.bodies.body(f.body)
-    var sites = List<DirectCallSite>.new()
-    unit.collect_direct_calls_stmts(body.stmts, mut sites)
+    let deps: BodyDeps = unit.collect_body_deps(body)
+    if deps.has_untracked_dep {
+        return null
+    }
+    let sites: List<DirectCallSite> = own deps.calls
 
     var callee_rows = Set<usize>.new()
     var callee_sigs = List<String>.new()
@@ -547,6 +589,7 @@ pub fn (unit: LoadedUnit).verify_function_modular(
 /// functions if any changed file defines structs/enums/constants.
 pub fn (unit: LoadedUnit).compute_affected_rows(
     bound: BoundContracts,
+    tfp: UnitTypeFingerprints,
     changed_paths: []String,
     io: std::Io,
 ) Set<usize> {
@@ -555,32 +598,43 @@ pub fn (unit: LoadedUnit).compute_affected_rows(
         changed_canon->add(canonical_path(p, io))
     }
 
+    var matched_canon = Set<String>.new()
     var changed_src_names = Set<String>.new()
     var changed_struct_names = Set<String>.new()
     var changed_const_names = Set<String>.new()
+    var all_const_decls = List<RawConstDecl>.new()
+
     for rf in unit.root_files {
-        if changed_canon.contains(canonical_path(rf.disk_path, io)) {
+        collect_raw_source_consts(rf.text, mut all_const_decls)
+        let cp: String = canonical_path(rf.disk_path, io)
+        if changed_canon.contains(cp) {
+            matched_canon->add(own cp)
             changed_src_names->add(rf.src_name.clone())
             for st in rf.structs {
                 changed_struct_names->add(st.name.clone())
             }
-            var c_tmp = Map<String, ConstInfo>.new()
-            scan_source_consts(rf.text, mut c_tmp)
-            for kv in c_tmp.entries() {
-                changed_const_names->add(kv.key.clone())
+            var file_consts = List<RawConstDecl>.new()
+            collect_raw_source_consts(rf.text, mut file_consts)
+            for cd in file_consts {
+                changed_const_names->add(cd.name.clone())
             }
         }
     }
     for ef in unit.extra_files {
-        if ef.disk_path.len() > 0 && changed_canon.contains(canonical_path(ef.disk_path, io)) {
-            changed_src_names->add(ef.src_name.clone())
-            for st in ef.structs {
-                changed_struct_names->add(st.name.clone())
-            }
-            var c_tmp = Map<String, ConstInfo>.new()
-            scan_source_consts(ef.text, mut c_tmp)
-            for kv in c_tmp.entries() {
-                changed_const_names->add(kv.key.clone())
+        collect_raw_source_consts(ef.text, mut all_const_decls)
+        if ef.disk_path.len() > 0 {
+            let cp: String = canonical_path(ef.disk_path, io)
+            if changed_canon.contains(cp) {
+                matched_canon->add(own cp)
+                changed_src_names->add(ef.src_name.clone())
+                for st in ef.structs {
+                    changed_struct_names->add(st.name.clone())
+                }
+                var file_consts = List<RawConstDecl>.new()
+                collect_raw_source_consts(ef.text, mut file_consts)
+                for cd in file_consts {
+                    changed_const_names->add(cd.name.clone())
+                }
             }
         }
     }
@@ -588,7 +642,44 @@ pub fn (unit: LoadedUnit).compute_affected_rows(
     let all_fns: []checked::Function = unit.module.function_rows()
     var affected = Set<usize>.new()
 
-    // Build reverse call graph + contract-helper reverse edges + surgical struct-type usage seeds.
+    // Conservative fallback (K7): if any changed path is outside loaded .kova files
+    // (e.g. kova.toml, c.h, deleted/renamed file), re-verify the whole package!
+    if matched_canon.len() < changed_canon.len() {
+        for ri, f in all_fns {
+            if !f.in_std && f.loc != null {
+                affected->add(ri)
+            }
+        }
+        return affected
+    }
+
+    // Transitively propagate changed constants through const-to-const dependencies (`const B = A + 1`).
+    if changed_const_names.len() > 0 {
+        for _ in 0..<8 {
+            var grew: bool = false
+            for decl in all_const_decls {
+                if changed_const_names.contains(decl.name) {
+                    continue
+                }
+                for ti in decl.rhs_start..<decl.rhs_end {
+                    let tk: lexer::Token = decl.tokens[ti]
+                    if tk.tag == lexer::Tag.Ident {
+                        let nm: String = decl.src_text[usize(tk.start)..<usize(tk.end)].clone()
+                        if changed_const_names.contains(nm) {
+                            changed_const_names->add(decl.name.clone())
+                            grew = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break
+            }
+        }
+    }
+
+    // Build reverse call graph + contract-helper reverse edges + surgical struct/const seeds.
     var rev_callers = Map<usize, List<usize>>.new()
     var changed_names = Set<String>.new()
     for ri, f in all_fns {
@@ -622,14 +713,16 @@ pub fn (unit: LoadedUnit).compute_affected_rows(
                 }
             }
         }
+        let body: checked::Body = unit.module.bodies.body(f.body)
+        let deps: BodyDeps = unit.collect_body_deps(body)
+        if !seeded && deps.has_untracked_dep && changed_canon.len() > 0 {
+            seeded = true
+        }
         if seeded {
             affected->add(ri)
             changed_names->add(String.over(unit.module.text(f.name)).clone())
         }
-        let body: checked::Body = unit.module.bodies.body(f.body)
-        var sites = List<DirectCallSite>.new()
-        unit.collect_direct_calls_stmts(body.stmts, mut sites)
-        for s in sites {
+        for s in deps.calls {
             let ex: ?mut List<usize> = mut rev_callers->get(s.target_row)
             if ex != null {
                 ex->push(ri)
@@ -640,35 +733,60 @@ pub fn (unit: LoadedUnit).compute_affected_rows(
             }
         }
     }
-    // If a changed file declared top-level constants, also seed functions whose contracts reference them.
+    // K7: if a changed file declared/modified top-level constants, seed EVERY function whose
+    // body source tokens OR any contract clause references any changed constant name!
     if changed_const_names.len() > 0 {
         for ri, f in all_fns {
             if f.in_std || f.loc == null || affected.contains(ri) {
                 continue
             }
-            let fcs: ?FnContracts = bound.by_fn.get(ri)
-            if fcs != null && (fcs.requires.len() > 0 || fcs.ensures.len() > 0) {
-                for cname in changed_const_names.items() {
-                    var mentions: bool = false
-                    for c in fcs.requires {
-                        if c.raw.contains(cname) {
+            var mentions: bool = false
+            let fsrc: ?String = unit.fn_source_slice(tfp, bound, ri)
+            if fsrc == null {
+                // Conservative: cannot inspect source slice -> re-verify!
+                mentions = true
+            } else {
+                let lexed: lexer::Lexed = lexer::tokenize(fsrc)
+                for tk in lexed.tokens {
+                    if tk.tag == lexer::Tag.Ident {
+                        let nm: String = fsrc[usize(tk.start)..<usize(tk.end)].clone()
+                        if changed_const_names.contains(nm) {
                             mentions = true
                             break
                         }
                     }
-                    if !mentions {
-                        for c in fcs.ensures {
-                            if c.raw.contains(cname) {
-                                mentions = true
-                                break
-                            }
+                }
+            }
+            if !mentions {
+                let fcs: ?FnContracts = bound.by_fn.get(ri)
+                if fcs != null {
+                    var cids = Set<String>.new()
+                    for c in fcs.requires {
+                        bound.arena.collect_contract_idents(c.expr, mut cids)
+                    }
+                    for c in fcs.ensures {
+                        bound.arena.collect_contract_idents(c.expr, mut cids)
+                    }
+                    for c in fcs.asserts {
+                        bound.arena.collect_contract_idents(c.expr, mut cids)
+                    }
+                    for c in fcs.invariants {
+                        bound.arena.collect_contract_idents(c.expr, mut cids)
+                    }
+                    for c in fcs.decreases {
+                        bound.arena.collect_contract_idents(c.expr, mut cids)
+                    }
+                    for cname in changed_const_names.items() {
+                        if cids.contains(cname) {
+                            mentions = true
+                            break
                         }
                     }
-                    if mentions {
-                        affected->add(ri)
-                        break
-                    }
                 }
+            }
+            if mentions {
+                affected->add(ri)
+                changed_names->add(String.over(unit.module.text(f.name)).clone())
             }
         }
     }

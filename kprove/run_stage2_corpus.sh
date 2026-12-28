@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s nullglob
 
-KPROVE="/Users/alex/Documents/lang/kprove/kova-out/release/kprove"
-CORPUS="/Users/alex/Documents/lang/corpus/stage2"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+KPROVE="${KPROVE:-$ROOT/kprove/kova-out/release/kprove}"
+CORPUS="${CORPUS:-$ROOT/corpus/stage2}"
+EXTRA_ARGS=("$@")
+
+if [[ ! -x "$KPROVE" ]]; then
+  echo "ERROR: kprove binary not found or not executable at $KPROVE" >&2
+  exit 1
+fi
+
+good_files=("$CORPUS"/good/*.kova)
+bad_files=("$CORPUS"/bad/*.kova)
+unsup_files=("$CORPUS"/unsupported/*.kova)
+err_files=("$CORPUS"/error/*.kova)
+
+if [[ ${#good_files[@]} -eq 0 || ${#bad_files[@]} -eq 0 || ${#unsup_files[@]} -eq 0 || ${#err_files[@]} -eq 0 ]]; then
+  echo "ERROR: missing expected fixture bucket in $CORPUS" >&2
+  exit 1
+fi
 
 good_pass=0
 good_fail=0
@@ -15,8 +33,8 @@ err_ok=0
 err_fail=0
 
 echo "=== stage2/good (must exit 0 = PROVED) ==="
-for f in "$CORPUS"/good/*.kova; do
-  if out=$("$KPROVE" "$f" 2>&1); then
+for f in "${good_files[@]}"; do
+  if out=$("$KPROVE" "${EXTRA_ARGS[@]}" "$f" 2>&1); then
     good_pass=$((good_pass + 1))
     echo "PASS [good] $(basename "$f")"
     echo "$out" | sed 's/^/  /'
@@ -30,9 +48,9 @@ done
 
 echo ""
 echo "=== stage2/bad (MUST exit 1 = REFUTED; NEVER exit 0!) ==="
-for f in "$CORPUS"/bad/*.kova; do
+for f in "${bad_files[@]}"; do
   set +e
-  out=$("$KPROVE" "$f" 2>&1)
+  out=$("$KPROVE" "${EXTRA_ARGS[@]}" "$f" 2>&1)
   rc=$?
   set -e
   if [[ "$rc" -eq 0 ]]; then
@@ -51,9 +69,9 @@ done
 
 echo ""
 echo "=== stage2/unsupported (must exit 3 = UNSUPPORTED) ==="
-for f in "$CORPUS"/unsupported/*.kova; do
+for f in "${unsup_files[@]}"; do
   set +e
-  out=$("$KPROVE" "$f" 2>&1)
+  out=$("$KPROVE" "${EXTRA_ARGS[@]}" "$f" 2>&1)
   rc=$?
   set -e
   if [[ "$rc" -eq 3 ]]; then
@@ -67,9 +85,9 @@ done
 
 echo ""
 echo "=== stage2/error (must exit 4 = ERROR) ==="
-for f in "$CORPUS"/error/*.kova; do
+for f in "${err_files[@]}"; do
   set +e
-  out=$("$KPROVE" "$f" 2>&1)
+  out=$("$KPROVE" "${EXTRA_ARGS[@]}" "$f" 2>&1)
   rc=$?
   set -e
   if [[ "$rc" -eq 4 ]]; then

@@ -709,10 +709,211 @@ struct LoopFrame {
     dec_before: String,
     is_range: bool,
     range_counter: ?u32,
+    range_c_smt: String,
     range_kind: IntKind,
     range_inclusive: bool,
     range_end_smt: String,
     breaks: List<SymEnv>,
+}
+
+fn (a: ScalarVal).scalar_same_smt(b: ScalarVal) bool {
+    match a {
+        ScalarVal.Int => {
+            match b {
+                ScalarVal.Int => return a.kind == b.kind && a.smt == b.smt
+                _ => return false
+            }
+        }
+        ScalarVal.Bool => {
+            match b {
+                ScalarVal.Bool => return a.smt == b.smt
+                _ => return false
+            }
+        }
+        ScalarVal.Str => {
+            match b {
+                ScalarVal.Str => return a.smt == b.smt
+                _ => return false
+            }
+        }
+        ScalarVal.Enum => {
+            match b {
+                ScalarVal.Enum => return a.type_name == b.type_name && a.smt == b.smt
+                _ => return false
+            }
+        }
+        ScalarVal.OptInt => {
+            match b {
+                ScalarVal.OptInt => {
+                    return a.kind == b.kind && a.is_some == b.is_some && a.smt == b.smt
+                }
+                _ => return false
+            }
+        }
+        ScalarVal.OptBool => {
+            match b {
+                ScalarVal.OptBool => return a.is_some == b.is_some && a.smt == b.smt
+                _ => return false
+            }
+        }
+        ScalarVal.OptStr => {
+            match b {
+                ScalarVal.OptStr => return a.is_some == b.is_some && a.smt == b.smt
+                _ => return false
+            }
+        }
+        ScalarVal.OptEnum => {
+            match b {
+                ScalarVal.OptEnum => {
+                    return a.type_name == b.type_name && a.is_some == b.is_some && a.smt == b.smt
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
+fn (a: Sval).sval_same_smt(b: Sval) bool {
+    match a {
+        Sval.Int => {
+            match b {
+                Sval.Int => return a.kind == b.kind && a.smt == b.smt
+                _ => return false
+            }
+        }
+        Sval.Bool => {
+            match b {
+                Sval.Bool => return a.smt == b.smt
+                _ => return false
+            }
+        }
+        Sval.Str => {
+            match b {
+                Sval.Str => return a.smt == b.smt
+                _ => return false
+            }
+        }
+        Sval.Slice => {
+            match b {
+                Sval.Slice => return a.arr == b.arr && a.len == b.len && a.elem == b.elem
+                _ => return false
+            }
+        }
+        Sval.Enum => {
+            match b {
+                Sval.Enum => {
+                    if a.type_name != b.type_name || a.tag_smt != b.tag_smt {
+                        return false
+                    }
+                    if a.payloads.len() != b.payloads.len() {
+                        return false
+                    }
+                    for i in 0..<a.payloads.len() {
+                        if !a.payloads[i].val.scalar_same_smt(b.payloads[i].val) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+        Sval.Struct => {
+            match b {
+                Sval.Struct => {
+                    if a.type_name != b.type_name || a.fields.len() != b.fields.len() {
+                        return false
+                    }
+                    for i in 0..<a.fields.len() {
+                        if !a.fields[i].val.scalar_same_smt(b.fields[i].val) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+        Sval.Opt => {
+            match b {
+                Sval.Opt => {
+                    return (
+                        a.is_some == b.is_some
+                        && a.payload.to_sval().sval_same_smt(b.payload.to_sval())
+                    )
+                }
+                _ => return false
+            }
+        }
+        Sval.Result => {
+            match b {
+                Sval.Result => {
+                    return (
+                        a.is_ok == b.is_ok
+                        && a.ok_val.to_sval().sval_same_smt(b.ok_val.to_sval())
+                        && a.err_val.to_sval().sval_same_smt(b.err_val.to_sval())
+                    )
+                }
+                _ => return false
+            }
+        }
+        Sval.Simd => {
+            match b {
+                Sval.Simd => return a.lanes == b.lanes
+                _ => return false
+            }
+        }
+        Sval.Void => {
+            match b {
+                Sval.Void => return true
+                _ => return false
+            }
+        }
+    }
+}
+
+/// Joins post-expression mutable environment changes from a conditionally-evaluated branch
+/// (`&&`, `||`, `??`) back into `env` (R2-002).
+fn (ctx: mut VerifierCtx)->join_conditional_env(
+    cond_take_rhs: String,
+    rhs_env: SymEnv,
+    env: mut SymEnv,
+) {
+    let skip_cond: String = "(not ${cond_take_rhs})"
+    if rhs_env.terminated {
+        env.path_cond = smt_and(env.path_cond, skip_cond)
+        return
+    }
+    let expected_rhs_pc: String = smt_and(env.path_cond, cond_take_rhs)
+    let skip_pc: String = smt_and(env.path_cond, skip_cond)
+    var loc_ids = List<u32>.new()
+    for kv in rhs_env.locals.entries() {
+        loc_ids->push(kv.key)
+    }
+    for loc_id in loc_ids {
+        let old_opt: ?Sval = env.locals.get(loc_id)
+        let new_opt: ?Sval = rhs_env.locals.get(loc_id)
+        if old_opt == null || new_opt == null {
+            continue
+        }
+        if old_opt.sval_same_smt(new_opt) {
+            continue
+        }
+        var pcs = List<String>.new()
+        pcs->push(skip_pc.clone())
+        pcs->push(rhs_env.path_cond.clone())
+        var vs = List<Sval>.new()
+        vs->push(old_opt.clone_val())
+        vs->push(new_opt.clone_val())
+        let merged: Sval = ctx->merge_svals(pcs, vs)
+        if ctx.fail_kind != null {
+            return
+        }
+        env.locals->put(loc_id, own merged)
+    }
+    if rhs_env.path_cond != expected_rhs_pc {
+        env.path_cond = smt_or(skip_pc, rhs_env.path_cond)
+    }
 }
 
 fn (ctx: mut VerifierCtx)->make_fresh_struct(
@@ -1902,6 +2103,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
             dec_before: dec_before.clone(),
             is_range: false,
             range_counter: null,
+            range_c_smt: "",
             range_kind: IntKind.Usize,
             range_inclusive: false,
             range_end_smt: "",
@@ -2177,6 +2379,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             dec_before: dec_before.clone(),
             is_range: true,
             range_counter: rng.counter,
+            range_c_smt: c_sym.clone(),
             range_kind: ik,
             range_inclusive: rng.inclusive,
             range_end_smt: end_smt.clone(),
@@ -2376,6 +2579,7 @@ fn (ctx: mut VerifierCtx)->exec_continue(
     let top_idx: usize = ctx.loop_stack.len() - 1
     let is_range: bool = ctx.loop_stack[top_idx].is_range
     let r_counter: ?u32 = ctx.loop_stack[top_idx].range_counter
+    let r_c_smt: String = ctx.loop_stack[top_idx].range_c_smt.clone()
     let r_kind: IntKind = ctx.loop_stack[top_idx].range_kind
     let r_inc: bool = ctx.loop_stack[top_idx].range_inclusive
     let r_end: String = ctx.loop_stack[top_idx].range_end_smt.clone()
@@ -2388,23 +2592,38 @@ fn (ctx: mut VerifierCtx)->exec_continue(
     }
 
     var check_env: SymEnv = env.clone_env()
-    if is_range && r_counter != null {
-        let cur_c: ?Sval = check_env.locals.get(r_counter)
-        if cur_c != null {
-            match cur_c {
-                Sval.Int => {
-                    if r_inc {
-                        var last_exit: SymEnv = env.clone_env()
-                        last_exit.path_cond = smt_and(env.path_cond, "(= ${cur_c.smt} ${r_end})")
-                        ctx.loop_stack[top_idx].breaks->push(own last_exit)
-                        check_env.path_cond = smt_and(env.path_cond, "(< ${cur_c.smt} ${r_end})")
-                    }
-                    check_env.locals->put(
-                        r_counter,
-                        Sval.Int{ smt: "(+ ${cur_c.smt} 1)", kind: r_kind },
-                    )
+    if is_range {
+        var cur_c_smt: String = r_c_smt.clone()
+        if r_counter != null {
+            let cur_c: ?Sval = check_env.locals.get(r_counter)
+            if cur_c != null {
+                match cur_c {
+                    Sval.Int => cur_c_smt = cur_c.smt.clone()
+                    _ => {}
                 }
-                _ => {}
+            }
+        }
+        if cur_c_smt.len() > 0 {
+            if r_inc {
+                var last_exit: SymEnv = env.clone_env()
+                last_exit.path_cond = smt_and(env.path_cond, "(= ${cur_c_smt} ${r_end})")
+                ctx.loop_stack[top_idx].breaks->push(own last_exit)
+                check_env.path_cond = smt_and(env.path_cond, "(< ${cur_c_smt} ${r_end})")
+            } else {
+                // R2-003: In exclusive `lo..<hi`, a `continue` on the final iteration
+                // (`cur_c + 1 == r_end`) exits the loop with the post-body locals!
+                var last_exit: SymEnv = env.clone_env()
+                last_exit.path_cond = smt_and(env.path_cond, "(= (+ ${cur_c_smt} 1) ${r_end})")
+                if r_counter != null {
+                    last_exit.locals->put(r_counter, Sval.Int{ smt: r_end.clone(), kind: r_kind })
+                }
+                ctx.loop_stack[top_idx].breaks->push(own last_exit)
+            }
+            if r_counter != null {
+                check_env.locals->put(
+                    r_counter,
+                    Sval.Int{ smt: "(+ ${cur_c_smt} 1)", kind: r_kind },
+                )
             }
         }
     }

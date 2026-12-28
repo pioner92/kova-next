@@ -153,3 +153,172 @@ test "sqlite on-disk WAL mode persists across reopen" (io: std::Io) {
     let c4: !std::IoError = fs::remove(tmp_dir, io)
     if c1.error != null || c2.error != null || c3.error != null || c4.error != null {}
 }
+
+fn (db: mut Db)->tx_deferred_fk_violation() !SqlError {
+    try db->exec("INSERT INTO child(id, parent_id) VALUES (10, 999);")
+}
+
+test "S1 failed COMMIT on deferred FK preserves active tx state, allows rollback, and restores connection" {
+    var db: Db = try Db.open_memory()
+    try db->exec(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    try db->exec("INSERT INTO parent(id) VALUES (1);")
+
+    // Manual begin/commit/rollback flow with deferred FK failure on COMMIT
+    testing::expect(db->autocommit())
+    testing::expect(!db->in_transaction())
+    try db->begin()
+    testing::expect(!db->autocommit())
+    testing::expect(db->in_transaction())
+    try db->exec("INSERT INTO child(id, parent_id) VALUES (1, 999);")
+
+    let com_res: !SqlError = db->commit()
+    testing::expect(com_res.error == SqlError.Constraint)
+    testing::expect(db->in_transaction())
+    testing::expect(!db->autocommit())
+    testing::expect(db.last_tx_error_message().len() > 0)
+
+    // Rollback must succeed because SQLite remained inside the transaction
+    try db->rollback()
+    testing::expect(!db->in_transaction())
+    testing::expect(db->autocommit())
+
+    // Fresh transaction succeeds cleanly after rollback
+    try db->begin()
+    try db->exec("INSERT INTO child(id, parent_id) VALUES (2, 1);")
+    try db->commit()
+    testing::expect(!db->in_transaction())
+
+    // db->transaction(...) must automatically roll back deferred FK COMMIT failure and preserve diagnostics
+    let tx_fail: !SqlError = db->transaction(Db.tx_deferred_fk_violation)
+    testing::expect(tx_fail.error == SqlError.Constraint)
+    testing::expect(!db->in_transaction())
+    testing::expect(db->autocommit())
+    testing::expect(db.last_tx_error_message().len() > 0)
+    testing::expect(db->last_error_message().len() > 0)
+    testing::expect(db.last_rollback_error_message() == "")
+
+    // Connection remains reusable after db->transaction failure
+    try db->begin()
+    try db->exec("INSERT INTO child(id, parent_id) VALUES (3, 1);")
+    try db->commit()
+
+    var cnt: Stmt = try db->prepare("SELECT COUNT(*) FROM child;")
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 2)
+}
+
+test "S2 TxToken is bound to connection db_id and transaction generation" {
+    var a: Db = try Db.open_memory()
+    var b: Db = try Db.open_memory()
+    try a->exec("CREATE TABLE items (v TEXT NOT NULL);")
+    try b->exec("CREATE TABLE items (v TEXT NOT NULL);")
+
+    let tx_a: TxToken = try a->begin_tx()
+    try a->exec("INSERT INTO items(v) VALUES ('from-a');")
+    let tx_b: TxToken = try b->begin_tx()
+    try b->exec("INSERT INTO items(v) VALUES ('from-b');")
+
+    // Cross-DB token misuse must fail with InvalidToken without touching either DB's transaction
+    let bad_commit: !SqlError = b->commit_tx(tx_a)
+    testing::expect(bad_commit.error == SqlError.InvalidToken)
+    testing::expect(a->in_transaction())
+    testing::expect(b->in_transaction())
+
+    let bad_rollback: !SqlError = a->rollback_tx(tx_b)
+    testing::expect(bad_rollback.error == SqlError.InvalidToken)
+    testing::expect(a->in_transaction())
+    testing::expect(b->in_transaction())
+
+    // Proper commit on a and rollback on b succeed with their matching tokens
+    try a->commit_tx(tx_a)
+    try b->rollback_tx(tx_b)
+    testing::expect(!a->in_transaction())
+    testing::expect(!b->in_transaction())
+
+    var qa: Stmt = try a->prepare("SELECT COUNT(*) FROM items;")
+    testing::expect(try qa->step() == StepStatus.Row)
+    testing::expect(qa->col_i64(0) == 1)
+
+    var qb: Stmt = try b->prepare("SELECT COUNT(*) FROM items;")
+    testing::expect(try qb->step() == StepStatus.Row)
+    testing::expect(qb->col_i64(0) == 0)
+
+    // Stale token from previous generation must be rejected without touching the new transaction
+    let tx_a2: TxToken = try a->begin_tx()
+    try a->exec("INSERT INTO items(v) VALUES ('from-a2');")
+    let stale_commit: !SqlError = a->commit_tx(tx_a)
+    testing::expect(stale_commit.error == SqlError.InvalidToken)
+    testing::expect(a->in_transaction())
+    let stale_rb: !SqlError = a->rollback_tx(tx_a)
+    testing::expect(stale_rb.error == SqlError.InvalidToken)
+    testing::expect(a->in_transaction())
+    try a->commit_tx(tx_a2)
+
+    var qa2: Stmt = try a->prepare("SELECT COUNT(*) FROM items;")
+    testing::expect(try qa2->step() == StepStatus.Row)
+    testing::expect(qa2->col_i64(0) == 2)
+}
+
+test "S3 col_text preserves embedded NUL bytes, empty string, SQL NULL, and UTF-8 Unicode" {
+    var db: Db = try Db.open_memory()
+    try db->exec("CREATE TABLE texts (id INTEGER PRIMARY KEY, val TEXT);")
+
+    var nul_bytes: List<u8> = List<u8>.new()
+    nul_bytes->push(65)
+    nul_bytes->push(0)
+    nul_bytes->push(66)
+    let nul_str: String = String.from(own nul_bytes)
+    let unicode_str: String = "héllo 🚀"
+
+    var ins: Stmt = try db->prepare("INSERT INTO texts(id, val) VALUES (?1, ?2);")
+
+    // Row 1: embedded NUL ("A\0B")
+    try ins->bind_i64(1, 1)
+    try ins->bind_text(2, nul_str)
+    testing::expect(try ins->step() == StepStatus.Done)
+
+    // Row 2: empty string ""
+    try ins->reset()
+    try ins->bind_i64(1, 2)
+    try ins->bind_text(2, "")
+    testing::expect(try ins->step() == StepStatus.Done)
+
+    // Row 3: SQL NULL
+    try ins->reset()
+    try ins->bind_i64(1, 3)
+    try ins->bind_null(2)
+    testing::expect(try ins->step() == StepStatus.Done)
+
+    // Row 4: UTF-8 Unicode
+    try ins->reset()
+    try ins->bind_i64(1, 4)
+    try ins->bind_text(2, unicode_str)
+    testing::expect(try ins->step() == StepStatus.Done)
+
+    var sel: Stmt = try db->prepare("SELECT id, val FROM texts ORDER BY id;")
+
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(!sel->col_is_null(1))
+    let got_nul: String = sel->col_text(1)
+    let got_nul_b: []u8 = got_nul.bytes()
+    testing::expect(got_nul_b.len() == 3)
+    testing::expect(got_nul_b[0] == 65 && got_nul_b[1] == 0 && got_nul_b[2] == 66)
+    testing::expect(got_nul == nul_str)
+
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(!sel->col_is_null(1))
+    let got_empty: String = sel->col_text(1)
+    testing::expect(got_empty == "" && got_empty.bytes().len() == 0)
+
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(sel->col_is_null(1))
+    testing::expect(sel->col_text(1) == "")
+
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(!sel->col_is_null(1))
+    testing::expect(sel->col_text(1) == unicode_str)
+
+    testing::expect(try sel->step() == StepStatus.Done)
+}

@@ -50,3 +50,12 @@ static inline const uint8_t *ksql_column_text_u8(sqlite3_stmt *stmt, int col) {
 static inline const uint8_t *ksql_errmsg_u8(sqlite3 *db) {
     return (const uint8_t *)sqlite3_errmsg(db);
 }
+
+static inline int ksql_get_autocommit(sqlite3 *db) {
+    return sqlite3_get_autocommit(db);
+}
+
+static inline uint64_t ksql_next_db_id(void) {
+    static uint64_t counter = 0;
+    return __atomic_add_fetch(&counter, 1ULL, __ATOMIC_RELAXED);
+}

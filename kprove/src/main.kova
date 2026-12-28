@@ -274,7 +274,7 @@ pub fn verify_loaded_unit(
             let use_affected: bool = affected_files.len() > 0
             var affected_rows = Set<usize>.new()
             if use_affected {
-                affected_rows = unit.compute_affected_rows(bound, affected_files, io)
+                affected_rows = unit.compute_affected_rows(bound, tfp, affected_files, io)
             }
             let allow_fn_cache: bool = cfg.use_cache && !dump_smt
 
@@ -329,6 +329,55 @@ pub fn verify_loaded_unit(
                 }
                 worst = worse_code(worst, verdict.kind.severity_code())
                 try verdict.emit_verdict(json_mode, dump_smt, mut json_items, io)
+            }
+
+            // K3 cross-package closure: verify any transitive non-std dependency callees
+            // (in extra_files) invoked by SMT-proved root functions so certificates rest ONLY
+            // on closed sets of genuinely proved functions (never unchecked dependency contracts).
+            if unit.extra_files.len() > 0 && smt_proved_rows.len() > 0 {
+                var dep_checked = Set<usize>.new()
+                var dep_queue = List<usize>.new()
+                for ri in 0..<all_fns.len() {
+                    if smt_proved_rows.contains(ri) {
+                        dep_checked->add(ri)
+                        dep_queue->push(ri)
+                    }
+                }
+                var dqi: usize = 0
+                for dqi < dep_queue.len() {
+                    let cur_row: usize = dep_queue[dqi]
+                    dqi += 1
+                    let cur_fn: checked::Function = all_fns[cur_row]
+                    let cur_body: checked::Body = unit.module.bodies.body(cur_fn.body)
+                    let deps: BodyDeps = unit.collect_body_deps(cur_body)
+                    for site in deps.calls {
+                        let trow: usize = site.target_row
+                        if dep_checked.contains(trow) {
+                            continue
+                        }
+                        dep_checked->add(trow)
+                        let tf: checked::Function = all_fns[trow]
+                        if tf.in_std || tf.loc == null {
+                            continue
+                        }
+                        let tfile: String = String.over(unit.module.text(tf.file)).clone()
+                        if unit.root_file_for(tfile) != null {
+                            continue
+                        }
+                        let dv: FnVerdict = unit.verify_function_modular(
+                            bound,
+                            tfp,
+                            trow,
+                            cfg,
+                            allow_fn_cache,
+                            io,
+                        )
+                        if dv.kind == VerdictKind.Proved && dv.vc_kind == "ok" {
+                            smt_proved_rows->add(trow)
+                            dep_queue->push(trow)
+                        }
+                    }
+                }
             }
 
             let file_certs: List<CertEntry> = unit.collect_cert_entries(bound, smt_proved_rows)
@@ -777,7 +826,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         cert_emitted_count = cert_entries.len()
         if !json_mode {
             try stdout::print(
-                "EMITTED ${cert_emitted_count} proved function certificate(s) (kprove-cert-v2, ${cert_deps.len()} sealed unit file(s)) to ${emit_cert_path}\n",
+                "EMITTED ${cert_emitted_count} proved function certificate(s) (kprove-cert-v3, ${cert_deps.len()} sealed unit file(s)) to ${emit_cert_path}\n",
                 io,
             )
         }

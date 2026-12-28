@@ -45,64 +45,6 @@ fn (unit: LoadedUnit).fn_requires_summary(bound: BoundContracts, fn_row: usize) 
     return out
 }
 
-fn (unit: LoadedUnit).collect_direct_calls_stmts(
-    stmts: checked::Run<checked::Stmt>,
-    out: mut List<DirectCallSite>,
-) {
-    for s in unit.module.bodies.stmt_run(stmts) {
-        match s {
-            checked::Stmt.Local => {
-                if s.value != null {
-                    unit.collect_direct_calls_expr(s.value, mut out)
-                }
-            }
-            checked::Stmt.Assign => unit.collect_direct_calls_expr(s.assign.value, mut out)
-            checked::Stmt.Call => unit.collect_direct_calls_call(s.call, mut out)
-            checked::Stmt.Eval => unit.collect_direct_calls_expr(s.value, mut out)
-            checked::Stmt.Ret => {
-                if s.value != null {
-                    unit.collect_direct_calls_expr(s.value, mut out)
-                }
-            }
-            checked::Stmt.If => {
-                for c in unit.module.bodies.item_run(s.conds) {
-                    unit.collect_direct_calls_expr(c, mut out)
-                }
-                for b in unit.module.bodies.block_run(s.blocks) {
-                    unit.collect_direct_calls_stmts(b.stmts, mut out)
-                }
-            }
-            checked::Stmt.Match => {
-                unit.collect_direct_calls_expr(s.match_.subject, mut out)
-                for b in unit.module.bodies.block_run(s.match_.blocks) {
-                    unit.collect_direct_calls_stmts(b.stmts, mut out)
-                }
-                if s.match_.null_block != null {
-                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
-                    unit.collect_direct_calls_stmts(nb.stmts, mut out)
-                }
-            }
-            checked::Stmt.Loop => {
-                if s.cond != null {
-                    unit.collect_direct_calls_expr(s.cond, mut out)
-                }
-                unit.collect_direct_calls_stmts(s.body, mut out)
-            }
-            checked::Stmt.Range => {
-                unit.collect_direct_calls_expr(s.range.start, mut out)
-                unit.collect_direct_calls_expr(s.range.end, mut out)
-                unit.collect_direct_calls_stmts(s.range.body, mut out)
-            }
-            checked::Stmt.Each => {
-                unit.collect_direct_calls_expr(s.each.list, mut out)
-                unit.collect_direct_calls_stmts(s.each.body, mut out)
-            }
-            checked::Stmt.Block => unit.collect_direct_calls_stmts(s.stmts, mut out)
-            _ => {}
-        }
-    }
-}
-
 struct DirectCallSite {
     target_row: usize,
     target_name: String,
@@ -110,12 +52,86 @@ struct DirectCallSite {
     col: u32,
 }
 
-fn (unit: LoadedUnit).collect_direct_calls_call(
-    call: checked::Call,
+struct BodyDeps {
+    calls: List<DirectCallSite>,
+    has_untracked_dep: bool,
+}
+
+fn (unit: LoadedUnit).collect_body_deps(body: checked::Body) BodyDeps {
+    var deps = BodyDeps{ calls: List<DirectCallSite>.new(), has_untracked_dep: false }
+    if body.anons.count > 0 {
+        deps.has_untracked_dep = true
+    }
+    unit.collect_body_deps_stmts(body.stmts, mut deps)
+    return deps
+}
+
+fn (unit: LoadedUnit).collect_direct_calls_stmts(
+    stmts: checked::Run<checked::Stmt>,
     out: mut List<DirectCallSite>,
 ) {
+    var deps = BodyDeps{ calls: List<DirectCallSite>.new(), has_untracked_dep: false }
+    unit.collect_body_deps_stmts(stmts, mut deps)
+    for c in deps.calls {
+        out->push(
+            DirectCallSite{
+                target_row: c.target_row,
+                target_name: c.target_name.clone(),
+                line: c.line,
+                col: c.col,
+            },
+        )
+    }
+}
+
+fn (unit: LoadedUnit).collect_body_deps_block(b: checked::Block, deps: mut BodyDeps) {
+    unit.collect_body_deps_stmts(b.stmts, mut deps)
+    if b.value != null {
+        unit.collect_body_deps_expr(b.value, mut deps)
+    }
+}
+
+fn (unit: LoadedUnit).collect_body_deps_path(
+    steps: checked::Run<checked::PathStep>,
+    deps: mut BodyDeps,
+) {
+    for st in unit.module.bodies.step_run(steps) {
+        match st {
+            checked::PathStep.Field => {}
+            checked::PathStep.VariantField => {}
+            checked::PathStep.Payload => {}
+            checked::PathStep.ErrorOf => {}
+            checked::PathStep.Item => unit.collect_body_deps_expr(st.at.index, mut deps)
+        }
+    }
+}
+
+fn (unit: LoadedUnit).collect_body_deps_foreign_args(
+    args: checked::Run<checked::ForeignArg>,
+    deps: mut BodyDeps,
+) {
+    for fa in unit.module.bodies.foreign_arg_run(args) {
+        match fa {
+            checked::ForeignArg.Null => {}
+            checked::ForeignArg.Value => unit.collect_body_deps_expr(fa.value, mut deps)
+            checked::ForeignArg.Pointer => unit.collect_body_deps_expr(fa.value, mut deps)
+            checked::ForeignArg.Read => unit.collect_body_deps_expr(fa.value, mut deps)
+            checked::ForeignArg.Borrowed => unit.collect_body_deps_expr(fa.value, mut deps)
+            checked::ForeignArg.Context => unit.collect_body_deps_expr(fa.value, mut deps)
+            checked::ForeignArg.Items => unit.collect_body_deps_expr(fa.value, mut deps)
+            checked::ForeignArg.String => unit.collect_body_deps_expr(fa.value, mut deps)
+            checked::ForeignArg.Counted => unit.collect_body_deps_expr(fa.value, mut deps)
+        }
+    }
+}
+
+fn (unit: LoadedUnit).collect_body_deps_call(call: checked::Call, deps: mut BodyDeps) {
+    if call.through != null {
+        deps.has_untracked_dep = true
+        unit.collect_body_deps_expr(call.through, mut deps)
+    }
     for a in unit.module.bodies.item_run(call.args) {
-        unit.collect_direct_calls_expr(a, mut out)
+        unit.collect_body_deps_expr(a, mut deps)
     }
     let callee: CalleeKind = unit.resolve_call(call.func)
     match callee {
@@ -127,7 +143,7 @@ fn (unit: LoadedUnit).collect_direct_calls_call(
                 line = lc.line
                 col = lc.col
             }
-            out->push(
+            deps.calls->push(
                 DirectCallSite{
                     target_row: callee.row_index,
                     target_name: callee.name.clone(),
@@ -140,48 +156,324 @@ fn (unit: LoadedUnit).collect_direct_calls_call(
     }
 }
 
-fn (unit: LoadedUnit).collect_direct_calls_expr(
-    eid: checked::ExprId,
-    out: mut List<DirectCallSite>,
+/// Exhaustive statement dependency walker (K5): ZERO wildcards so the compiler enforces
+/// coverage of every `checked::Stmt` variant.
+fn (unit: LoadedUnit).collect_body_deps_stmts(
+    stmts: checked::Run<checked::Stmt>,
+    deps: mut BodyDeps,
 ) {
+    for s in unit.module.bodies.stmt_run(stmts) {
+        match s {
+            checked::Stmt.Local => {
+                if s.value != null {
+                    unit.collect_body_deps_expr(s.value, mut deps)
+                }
+            }
+            checked::Stmt.Assign => {
+                unit.collect_body_deps_path(s.assign.path, mut deps)
+                unit.collect_body_deps_expr(s.assign.value, mut deps)
+                if s.assign.bind != null {
+                    unit.collect_body_deps_expr(s.assign.bind, mut deps)
+                }
+                if s.assign.func != null {
+                    deps.has_untracked_dep = true
+                }
+            }
+            checked::Stmt.Call => unit.collect_body_deps_call(s.call, mut deps)
+            checked::Stmt.Eval => unit.collect_body_deps_expr(s.value, mut deps)
+            checked::Stmt.Ret => {
+                if s.value != null {
+                    unit.collect_body_deps_expr(s.value, mut deps)
+                }
+            }
+            checked::Stmt.Yield => unit.collect_body_deps_expr(s.value, mut deps)
+            checked::Stmt.If => {
+                for c in unit.module.bodies.item_run(s.conds) {
+                    unit.collect_body_deps_expr(c, mut deps)
+                }
+                for b in unit.module.bodies.block_run(s.blocks) {
+                    unit.collect_body_deps_block(b, mut deps)
+                }
+            }
+            checked::Stmt.Match => {
+                unit.collect_body_deps_expr(s.match_.subject, mut deps)
+                for b in unit.module.bodies.block_run(s.match_.blocks) {
+                    unit.collect_body_deps_block(b, mut deps)
+                }
+                if s.match_.null_block != null {
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    unit.collect_body_deps_block(nb, mut deps)
+                }
+            }
+            checked::Stmt.Loop => {
+                if s.cond != null {
+                    unit.collect_body_deps_expr(s.cond, mut deps)
+                }
+                unit.collect_body_deps_stmts(s.body, mut deps)
+            }
+            checked::Stmt.Range => {
+                unit.collect_body_deps_expr(s.range.start, mut deps)
+                unit.collect_body_deps_expr(s.range.end, mut deps)
+                unit.collect_body_deps_stmts(s.range.body, mut deps)
+            }
+            checked::Stmt.Each => {
+                unit.collect_body_deps_expr(s.each.list, mut deps)
+                if s.each.chunk != null {
+                    unit.collect_body_deps_expr(s.each.chunk, mut deps)
+                }
+                unit.collect_body_deps_stmts(s.each.body, mut deps)
+            }
+            checked::Stmt.Iterate => {
+                deps.has_untracked_dep = true
+                unit.collect_body_deps_call(s.iterate.call, mut deps)
+                unit.collect_body_deps_stmts(s.iterate.body, mut deps)
+            }
+            checked::Stmt.Break => {}
+            checked::Stmt.Continue => {}
+            checked::Stmt.Panic => {
+                if s.message != null {
+                    unit.collect_body_deps_expr(s.message, mut deps)
+                }
+            }
+            checked::Stmt.DebugPrint => unit.collect_body_deps_expr(s.line, mut deps)
+            checked::Stmt.Block => unit.collect_body_deps_stmts(s.stmts, mut deps)
+            checked::Stmt.PtrWrite => {
+                unit.collect_body_deps_expr(s.ptr, mut deps)
+                unit.collect_body_deps_expr(s.value, mut deps)
+            }
+            checked::Stmt.PtrFree => unit.collect_body_deps_expr(s.ptr, mut deps)
+            checked::Stmt.PtrCopy => {
+                unit.collect_body_deps_expr(s.to, mut deps)
+                unit.collect_body_deps_expr(s.from, mut deps)
+                unit.collect_body_deps_expr(s.count, mut deps)
+            }
+            checked::Stmt.CopyRun => {
+                unit.collect_body_deps_path(s.copy.path, mut deps)
+                if s.copy.start != null {
+                    unit.collect_body_deps_expr(s.copy.start, mut deps)
+                }
+                if s.copy.end != null {
+                    unit.collect_body_deps_expr(s.copy.end, mut deps)
+                }
+                unit.collect_body_deps_expr(s.copy.src, mut deps)
+            }
+            checked::Stmt.AdoptRun => {}
+            checked::Stmt.Group => {
+                deps.has_untracked_dep = true
+                unit.collect_body_deps_expr(s.group.cap, mut deps)
+                if s.group.limit != null {
+                    unit.collect_body_deps_expr(s.group.limit, mut deps)
+                }
+                if s.group.fail != null {
+                    unit.collect_body_deps_expr(s.group.fail, mut deps)
+                }
+                unit.collect_body_deps_stmts(s.group.body, mut deps)
+            }
+            checked::Stmt.Spawn => {
+                deps.has_untracked_dep = true
+                unit.collect_body_deps_call(s.spawn_.call, mut deps)
+                for sl in unit.module.bodies.item_run(s.spawn_.slots) {
+                    unit.collect_body_deps_expr(sl, mut deps)
+                }
+            }
+            checked::Stmt.Lock => {
+                deps.has_untracked_dep = true
+                unit.collect_body_deps_expr(s.lock_.mutex, mut deps)
+                unit.collect_body_deps_stmts(s.lock_.body, mut deps)
+            }
+        }
+    }
+}
+
+/// Exhaustive expression dependency walker (K5): ZERO wildcards so every `checked::ExprKind`
+/// variant (including `ListSlice`, `StrSlice`, `StrLen`, `Interp`, `Ref` paths, etc.) is covered.
+fn (unit: LoadedUnit).collect_body_deps_expr(eid: checked::ExprId, deps: mut BodyDeps) {
     let e: checked::Expr = unit.module.bodies.expr(eid)
     let k: checked::ExprKind = e.kind
     match k {
-        checked::ExprKind.Call => unit.collect_direct_calls_call(k.call, mut out)
-        checked::ExprKind.Binary => {
-            unit.collect_direct_calls_expr(k.lhs, mut out)
-            unit.collect_direct_calls_expr(k.rhs, mut out)
-        }
-        checked::ExprKind.Neg => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.Not => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.BitNot => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.Convert => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.WrapConvert => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.Wrap => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.Payload => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.ErrorOf => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.Ok => {
-            if k.operand != null {
-                unit.collect_direct_calls_expr(k.operand, mut out)
+        checked::ExprKind.Int => {}
+        checked::ExprKind.String => {}
+        checked::ExprKind.Float => {}
+        checked::ExprKind.ParamFloat => {}
+        checked::ExprKind.TypeConstant => {}
+        checked::ExprKind.Bool => {}
+        checked::ExprKind.Local => {}
+        checked::ExprKind.Moved => {}
+        checked::ExprKind.Prototype => {}
+        checked::ExprKind.ZeroRecord => {}
+        checked::ExprKind.Null => {}
+        checked::ExprKind.TaskResult => {}
+        checked::ExprKind.TaskSlot => {}
+        checked::ExprKind.GroupError => {}
+        checked::ExprKind.PtrNull => {}
+        checked::ExprKind.PtrDrops => {}
+        checked::ExprKind.Interp => {
+            if k.out != null {
+                unit.collect_body_deps_expr(k.out, mut deps)
+            }
+            for pc in unit.module.bodies.piece_run(k.pieces) {
+                match pc {
+                    checked::Piece.Bytes => {}
+                    checked::Piece.Value => {
+                        unit.collect_body_deps_expr(pc.expr, mut deps)
+                        if pc.width != null {
+                            unit.collect_body_deps_expr(pc.width, mut deps)
+                        }
+                        if pc.places != null {
+                            unit.collect_body_deps_expr(pc.places, mut deps)
+                        }
+                    }
+                }
             }
         }
-        checked::ExprKind.Fail => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.Try => unit.collect_direct_calls_expr(k.operand, mut out)
-        checked::ExprKind.Default => {
-            unit.collect_direct_calls_expr(k.optional, mut out)
-            unit.collect_direct_calls_expr(k.alt, mut out)
+        checked::ExprKind.Format => {
+            unit.collect_body_deps_expr(k.value, mut deps)
+            unit.collect_body_deps_expr(k.out, mut deps)
         }
-        checked::ExprKind.Field => unit.collect_direct_calls_expr(k.object, mut out)
+        checked::ExprKind.ListStr => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.StrLen => unit.collect_body_deps_expr(k.operand, mut deps)
         checked::ExprKind.ListIndex => {
-            unit.collect_direct_calls_expr(k.object, mut out)
-            unit.collect_direct_calls_expr(k.at.index, mut out)
+            unit.collect_body_deps_expr(k.object, mut deps)
+            unit.collect_body_deps_expr(k.at.index, mut deps)
         }
+        checked::ExprKind.StrSlice => {
+            unit.collect_body_deps_expr(k.slice.object, mut deps)
+            if k.slice.start != null {
+                unit.collect_body_deps_expr(k.slice.start, mut deps)
+            }
+            if k.slice.end != null {
+                unit.collect_body_deps_expr(k.slice.end, mut deps)
+            }
+        }
+        checked::ExprKind.ListSlice => {
+            unit.collect_body_deps_expr(k.slice.object, mut deps)
+            if k.slice.start != null {
+                unit.collect_body_deps_expr(k.slice.start, mut deps)
+            }
+            if k.slice.end != null {
+                unit.collect_body_deps_expr(k.slice.end, mut deps)
+            }
+        }
+        checked::ExprKind.AsSlice => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.ArraySlice => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.OwnItems => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.ArrayLit => {
+            for it in unit.module.bodies.item_run(k.items) {
+                unit.collect_body_deps_expr(it, mut deps)
+            }
+        }
+        checked::ExprKind.BorrowedItems => {
+            for it in unit.module.bodies.item_run(k.items) {
+                unit.collect_body_deps_expr(it, mut deps)
+            }
+        }
+        checked::ExprKind.ArrayFilled => unit.collect_body_deps_expr(k.value, mut deps)
+        checked::ExprKind.StrBytes => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.BytesStr => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.BorrowedSlice => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Parse => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.CheckedConvert => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.WrapConvert => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.BitsConvert => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Taken => {
+            if k.projection != null {
+                unit.collect_body_deps_expr(k.projection, mut deps)
+            }
+        }
+        checked::ExprKind.TakenFrom => unit.collect_body_deps_expr(k.object, mut deps)
+        checked::ExprKind.Neg => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Not => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.BitNot => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Binary => {
+            unit.collect_body_deps_expr(k.lhs, mut deps)
+            unit.collect_body_deps_expr(k.rhs, mut deps)
+        }
+        checked::ExprKind.Select => {
+            unit.collect_body_deps_expr(k.mask, mut deps)
+            unit.collect_body_deps_expr(k.a, mut deps)
+            unit.collect_body_deps_expr(k.b, mut deps)
+        }
+        checked::ExprKind.Convert => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Call => unit.collect_body_deps_call(k.call, mut deps)
+        checked::ExprKind.ForeignCall => unit.collect_body_deps_foreign_args(k.args, mut deps)
+        checked::ExprKind.PointerCall => {
+            deps.has_untracked_dep = true
+            unit.collect_body_deps_expr(k.through, mut deps)
+            unit.collect_body_deps_foreign_args(k.args, mut deps)
+        }
+        checked::ExprKind.Field => unit.collect_body_deps_expr(k.object, mut deps)
         checked::ExprKind.StructLit => {
             for f in unit.module.bodies.item_run(k.fields) {
-                unit.collect_direct_calls_expr(f, mut out)
+                unit.collect_body_deps_expr(f, mut deps)
             }
         }
-        _ => {}
+        checked::ExprKind.If => {
+            for c in unit.module.bodies.item_run(k.conds) {
+                unit.collect_body_deps_expr(c, mut deps)
+            }
+            for b in unit.module.bodies.block_run(k.blocks) {
+                unit.collect_body_deps_block(b, mut deps)
+            }
+        }
+        checked::ExprKind.Variant => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                unit.collect_body_deps_expr(f, mut deps)
+            }
+        }
+        checked::ExprKind.Clone => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Wrap => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Payload => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.ErrorOf => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Ok => {
+            if k.operand != null {
+                unit.collect_body_deps_expr(k.operand, mut deps)
+            }
+        }
+        checked::ExprKind.Fail => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Try => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Default => {
+            unit.collect_body_deps_expr(k.optional, mut deps)
+            unit.collect_body_deps_expr(k.alt, mut deps)
+        }
+        checked::ExprKind.Ref => unit.collect_body_deps_path(k.path, mut deps)
+        checked::ExprKind.PlaceBound => {
+            unit.collect_body_deps_expr(k.call, mut deps)
+            unit.collect_body_deps_expr(k.then, mut deps)
+        }
+        checked::ExprKind.Dyn => {
+            deps.has_untracked_dep = true
+            unit.collect_body_deps_expr(k.operand, mut deps)
+        }
+        checked::ExprKind.Upcast => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.Hash => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.PtrAdd => {
+            unit.collect_body_deps_expr(k.ptr, mut deps)
+            unit.collect_body_deps_expr(k.index, mut deps)
+        }
+        checked::ExprKind.PtrAt => {
+            unit.collect_body_deps_expr(k.ptr, mut deps)
+            unit.collect_body_deps_expr(k.index, mut deps)
+        }
+        checked::ExprKind.PtrOf => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.AsVoid => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.PtrRead => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.PtrReadString => unit.collect_body_deps_expr(k.operand, mut deps)
+        checked::ExprKind.PtrReadBytes => {
+            unit.collect_body_deps_expr(k.ptr, mut deps)
+            unit.collect_body_deps_expr(k.count, mut deps)
+        }
+        checked::ExprKind.PtrCopyItems => unit.collect_body_deps_foreign_args(k.args, mut deps)
+        checked::ExprKind.PtrResize => {
+            unit.collect_body_deps_expr(k.ptr, mut deps)
+            unit.collect_body_deps_expr(k.count, mut deps)
+        }
+        checked::ExprKind.PtrTryFillBytes => {
+            unit.collect_body_deps_expr(k.ptr, mut deps)
+            unit.collect_body_deps_expr(k.count, mut deps)
+            unit.collect_body_deps_expr(k.seed, mut deps)
+        }
+        checked::ExprKind.Func => deps.has_untracked_dep = true
+        checked::ExprKind.Anon => deps.has_untracked_dep = true
     }
 }
 

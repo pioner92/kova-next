@@ -63,7 +63,7 @@
          }
 -        Op.VectorReuse => panic("a tied vector operation on arm64")
 +        Op.VectorReuse => {
-+            // Stage 4 M3 Max ARM64 NEON fused mla / mls / fmla / fmls:
++            // Stage 4 M3 Max ARM64 NEON integer mla / mls (no implicit float FMA):
 +            // src[0] = accumulator, src[1] = vn, src[2] = vm; result = def.
 +            if def != src[0] {
 +                w.e->vector_move(vreg(def), vreg(src[0]))
@@ -86,7 +86,7 @@
      defs: List<u32> = List<u32>.new(),
      core_values: usize = 0,
      folds: List<u32> = List<u32>.new(),
-+    // Stage 4 M3 Max: deferred ARM64 NEON multiplies fused into mla/mls/fmla/fmls.
++    // Stage 4 M3 Max: deferred ARM64 NEON integer multiplies fused into mla/mls.
 +    vec_muls: List<u32> = List<u32>.new(),
 +    // Stage 4 M3 Max: shared ARM64 vector base addresses `arr_base + (i << shift)` per block.
 +    vec_bases: Map<VecBaseKey, ValueId> = Map<VecBaseKey, ValueId>.new(),
@@ -435,31 +435,26 @@
  }
 --- a/src/mir/select_vector.kova	2026-12-28 01:21:47
 +++ b/src/mir/select_vector.kova	2026-12-28 10:24:50
-@@ -330,6 +330,155 @@
+@@ -330,6 +330,150 @@
      }
  }
  
-+// Stage 4 M3 Max: ARM64 NEON fused multiply-accumulate opcode (mla / mls / fmla / fmls).
++// Stage 4 M3 Max: ARM64 NEON integer multiply-accumulate opcode (mla / mls).
++// Float lanes are intentionally NOT fused into fmla/fmls because single-rounded FMA
++// alters IEEE-754 double-rounding semantics of ordinary `a * b + c` / `c - a * b`.
 +fn arm64_mla_word(kind: core::VectorKind, lane: Lane) ?u32 {
 +    if kind != core::VectorKind.Add && kind != core::VectorKind.Sub {
 +        return null
 +    }
-+    let bytes: u8 = lane_bytes(lane)
-+    let log = u32(ctz64(u64(bytes)))
 +    if lane.is_float() {
-+        if bytes != 4 && bytes != 8 {
-+            return null
-+        }
-+        let arm_float: u32 = (log - 2) << 22
-+        if kind == core::VectorKind.Add {
-+            return 0x4e20_cc00 | arm_float
-+        }
-+        return 0x4ea0_cc00 | arm_float
++        return null
 +    }
++    let bytes: u8 = lane_bytes(lane)
 +    // ARM64 NEON integer mla/mls supports 16b, 8h, 4s (not 2d).
 +    if bytes > 4 {
 +        return null
 +    }
++    let log = u32(ctz64(u64(bytes)))
 +    let size: u32 = log << 22
 +    if kind == core::VectorKind.Add {
 +        return 0x4e20_9400 | size
@@ -591,7 +586,7 @@
  fn (s: Selector).select_vector(
      m: mut Func,
      g: core::Graph,
-@@ -339,6 +488,9 @@
+@@ -339,6 +483,9 @@
      dst: Operand,
  ) {
      let intel: bool = s.rules.isa == Isa.X8664
@@ -650,7 +645,7 @@
 @@ -0,0 +1,288 @@
 +//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 verifier.
 +//!
-+//! Reads `KOVA_PROVED_CERT` (`kprove-cert-v1`), verifies each listed source file's live SHA-256
++//! Reads `KOVA_PROVED_CERT` (`kprove-cert-v3`), verifies each listed source file's live SHA-256
 +//! on disk upfront, and allows `native_pipeline.kova` to set `plan.checked = false` ONLY for
 +//! functions whose exact `(real_path, fn_name)` and source SHA-256 match.
 +
@@ -752,7 +747,7 @@
 +    if h == null {
 +        return " proved-missing"
 +    }
-+    return " proved-${h[0..<16]}"
++    return " proved-v3-${h[0..<16]}"
 +}
 +
 +pub fn ProvedCert.load(io: std::Io) ?ProvedCert {
@@ -793,10 +788,10 @@
 +        }
 +        if first_line {
 +            first_line = false
-+            if ln != "kprove-cert-v1" && ln != "kprove-cert-v2" {
++            if ln != "kprove-cert-v3" {
 +                if log {
 +                    stderr::print(
-+                        "kova-proved: invalid cert header `${ln}` (keeping all checks)\n",
++                        "kova-proved: invalid cert header `${ln}` (expected `kprove-cert-v3`, keeping all checks)\n",
 +                        io,
 +                    )
 +                }

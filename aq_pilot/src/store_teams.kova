@@ -244,7 +244,7 @@ pub fn (s: mut AqStore)->report_team_step(
     needs_input: bool,
     now_ms: u64,
 ) ReportOutcome!StoreError {
-    try s->begin_tx()
+    let tx: sqlite::TxToken = try s->begin_tx()
     let res: ReportOutcome!StoreError = s->report_team_step_tx(
         attempt_id,
         caller_agent_id,
@@ -254,10 +254,14 @@ pub fn (s: mut AqStore)->report_team_step(
         now_ms,
     )
     if res.error != null {
-        s->rollback_silent()
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
         return res.error
     }
-    try s->commit_tx()
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
     return res
 }
 
@@ -317,7 +321,7 @@ pub fn (s: mut AqStore)->retry_team_step(
     new_exec_id: String,
     now_ms: u64,
 ) !StoreError {
-    try s->begin_tx()
+    let tx: sqlite::TxToken = try s->begin_tx()
     let res: !StoreError = s->retry_team_step_tx(
         attempt_id,
         caller_is_agent,
@@ -326,8 +330,12 @@ pub fn (s: mut AqStore)->retry_team_step(
         now_ms,
     )
     if res.error != null {
-        s->rollback_silent()
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
         return res.error
     }
-    try s->commit_tx()
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
 }

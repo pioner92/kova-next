@@ -151,6 +151,15 @@ fn (v: Sval).to_res_val() ?ResVal {
     }
 }
 
+fn hex_nibble_char(n: u8) String {
+    let hex_digits = "0123456789abcdef"
+    let idx: usize = usize(n & 15)
+    return hex_digits[idx..<(idx + 1)].clone()
+}
+
+/// Byte-injective SMT-LIB2 string literal encoding (K2):
+/// Every raw byte 0..255 maps to a distinct SMT Unicode codepoint U+0000..U+00FF so
+/// `(str.len s)` matches Kova's byte length and no two distinct byte sequences ever collide.
 fn smt_string_lit(s: String) String {
     var out = "\""
     let bs: []u8 = s.bytes()
@@ -158,16 +167,14 @@ fn smt_string_lit(s: String) String {
         let b: u8 = bs[i]
         if b == '"' {
             out->append("\"\"")
+        } else if b == '\\' {
+            out->append("\\u{5c}")
         } else if b >= 32 && b <= 126 {
             out->append(s[i..<(i + 1)])
-        } else if b == '\n' {
-            out->append("\\u{0a}")
-        } else if b == '\r' {
-            out->append("\\u{0d}")
-        } else if b == '\t' {
-            out->append("\\u{09}")
         } else {
-            out->append(" ")
+            let hi: String = hex_nibble_char(b >> 4)
+            let lo: String = hex_nibble_char(b & 15)
+            out->append("\\u{${hi}${lo}}")
         }
     }
     out->append("\"")

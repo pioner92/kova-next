@@ -6,7 +6,7 @@ import std::env
 import std::fs
 import std::process
 
-pub const CACHE_SCHEMA: String = "kprove-smt-v2"
+pub const CACHE_SCHEMA: String = "kprove-smt-v3"
 
 pub enum SolverKind implements std::Equality {
     Z3,
@@ -31,6 +31,7 @@ pub struct SmtConfig {
     pub solver: SolverKind = SolverKind.Z3,
     pub z3_slots: usize = 6,
     pub cache_max_mib: u64 = 256,
+    pub cache_max_files: usize = 8192,
 }
 
 pub fn init_smt_config(
@@ -54,6 +55,15 @@ pub fn init_smt_config(
         let parsed_m: ?u32 = parse_u32_simple(env_mib)
         if parsed_m != null {
             cache_max_mib = u64(parsed_m)
+        }
+    }
+
+    var cache_max_files: usize = 8192
+    let env_files: ?String = env::get("KPROVE_CACHE_MAX_FILES", io)
+    if env_files != null {
+        let parsed_f: ?u32 = parse_u32_simple(env_files)
+        if parsed_f != null {
+            cache_max_files = usize(parsed_f)
         }
     }
 
@@ -115,6 +125,7 @@ pub fn init_smt_config(
         solver: solver,
         z3_slots: slots,
         cache_max_mib: cache_max_mib,
+        cache_max_files: cache_max_files,
     }
 }
 
@@ -359,6 +370,13 @@ struct CacheEntryStat {
     mtime_sec: i64,
 }
 
+fn allocated_block_bytes(file_size: u64) u64 {
+    if file_size == 0 {
+        return 4096
+    }
+    return ((file_size + 4095) / 4096) * 4096
+}
+
 fn scan_cache_subdir(dir_path: String, out: mut List<CacheEntryStat>, io: std::Io) u64 {
     var total: u64 = 0
     let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir_path, io)
@@ -372,13 +390,84 @@ fn scan_cache_subdir(dir_path: String, out: mut List<CacheEntryStat>, io: std::I
         let full: String = "${dir_path}/${de.name}"
         let st: ?fs::Stat!std::IoError = fs::stat(full, io)
         if st.error == null && st != null {
-            total += st.size
+            // B4: account for physical 4 KiB filesystem block allocation, not logical st.size.
+            let alloc: u64 = allocated_block_bytes(st.size)
+            total += alloc
             out->push(
-                CacheEntryStat{ path: own full, size: st.size, mtime_sec: st.mtime.unix_seconds() },
+                CacheEntryStat{ path: own full, size: alloc, mtime_sec: st.mtime.unix_seconds() },
             )
         }
     }
     return total
+}
+
+fn (a: CacheEntryStat).cache_entry_less(b: CacheEntryStat) bool {
+    if a.mtime_sec != b.mtime_sec {
+        return a.mtime_sec < b.mtime_sec
+    }
+    return a.path < b.path
+}
+
+fn sift_down_cache_entries(arr: mut List<CacheEntryStat>, start: usize, end: usize) {
+    var root: usize = start
+    for {
+        let left: usize = root * 2 + 1
+        if left >= end {
+            break
+        }
+        var largest: usize = root
+        if arr[largest].cache_entry_less(arr[left]) {
+            largest = left
+        }
+        let right: usize = left + 1
+        if right < end && arr[largest].cache_entry_less(arr[right]) {
+            largest = right
+        }
+        if largest == root {
+            break
+        }
+        let tmp: CacheEntryStat = CacheEntryStat{
+            path: arr[root].path.clone(),
+            size: arr[root].size,
+            mtime_sec: arr[root].mtime_sec,
+        }
+        arr[root] = CacheEntryStat{
+            path: arr[largest].path.clone(),
+            size: arr[largest].size,
+            mtime_sec: arr[largest].mtime_sec,
+        }
+        arr[largest] = own tmp
+        root = largest
+    }
+}
+
+/// In-place O(N log N) heapsort ascending by `(mtime_sec, path)` for bounded eviction (B4).
+fn sort_cache_entries_oldest_first(arr: mut List<CacheEntryStat>) {
+    let n: usize = arr.len()
+    if n < 2 {
+        return
+    }
+    var start: usize = n / 2
+    for start > 0 {
+        start -= 1
+        sift_down_cache_entries(mut arr, start, n)
+    }
+    var end: usize = n
+    for end > 1 {
+        end -= 1
+        let tmp: CacheEntryStat = CacheEntryStat{
+            path: arr[0].path.clone(),
+            size: arr[0].size,
+            mtime_sec: arr[0].mtime_sec,
+        }
+        arr[0] = CacheEntryStat{
+            path: arr[end].path.clone(),
+            size: arr[end].size,
+            mtime_sec: arr[end].mtime_sec,
+        }
+        arr[end] = own tmp
+        sift_down_cache_entries(mut arr, 0, end)
+    }
 }
 
 pub fn (cfg: SmtConfig).measure_cache_bytes(io: std::Io) u64 {
@@ -398,38 +487,34 @@ pub fn (cfg: SmtConfig).prune_cache_if_needed(io: std::Io) u64 {
     var entries = List<CacheEntryStat>.new()
     var total: u64 = scan_cache_subdir("${cfg.cache_dir}/verdicts", mut entries, io)
     total += scan_cache_subdir("${cfg.cache_dir}/fn_verdicts", mut entries, io)
-    if cfg.cache_max_mib == 0 {
+    if cfg.cache_max_mib == 0 && cfg.cache_max_files == 0 {
         return total
     }
     let cap_bytes: u64 = cfg.cache_max_mib * 1024 * 1024
-    if total <= cap_bytes {
+    let over_bytes: bool = cfg.cache_max_mib > 0 && total > cap_bytes
+    let over_files: bool = cfg.cache_max_files > 0 && entries.len() > cfg.cache_max_files
+    if !over_bytes && !over_files {
         return total
     }
     let target_bytes: u64 = (cap_bytes * 3) / 4
-    // Selection-prune oldest entries until total <= 75% of budget (runs only when cap exceeded).
-    var removed = Set<usize>.new()
-    for total > target_bytes && removed.len() < entries.len() {
-        var oldest_idx: ?usize = null
-        var oldest_ts: i64 = i64.MAX
-        for i, e in entries {
-            if removed.contains(i) {
-                continue
-            }
-            if oldest_idx == null || e.mtime_sec < oldest_ts {
-                oldest_idx = i
-                oldest_ts = e.mtime_sec
-            }
-        }
-        if oldest_idx == null {
+    let target_files: usize = (cfg.cache_max_files * 3) / 4
+    sort_cache_entries_oldest_first(mut entries)
+    var remaining_files: usize = entries.len()
+    for e in entries {
+        let need_bytes: bool = cfg.cache_max_mib > 0 && total > target_bytes
+        let need_files: bool = cfg.cache_max_files > 0 && remaining_files > target_files
+        if !need_bytes && !need_files {
             break
         }
-        removed->add(oldest_idx)
-        let rm_res: !std::IoError = fs::remove(entries[oldest_idx].path, io)
+        let rm_res: !std::IoError = fs::remove(e.path, io)
         if rm_res.error == null {
-            if total >= entries[oldest_idx].size {
-                total -= entries[oldest_idx].size
+            if total >= e.size {
+                total -= e.size
             } else {
                 total = 0
+            }
+            if remaining_files > 0 {
+                remaining_files -= 1
             }
         }
     }

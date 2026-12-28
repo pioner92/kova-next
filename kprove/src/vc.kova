@@ -164,6 +164,7 @@ struct VcItem {
     desc: String,
     path_cond: String,
     vc_cond: String,
+    fact_count: usize,
 }
 
 struct VerifierCtx {
@@ -187,6 +188,9 @@ struct VerifierCtx {
     in_equiv_ref: bool = false,
     in_contract_helper: bool = false,
     contract_call_depth: usize = 0,
+    check_contract_definedness: bool = false,
+    contract_guard: String = "true",
+    quant_def_conds: List<String> = List<String>.new(),
     fail_kind: ?VerdictKind = null,
     fail_line: u32 = 0,
     fail_col: u32 = 0,
@@ -241,8 +245,31 @@ fn (ctx: mut VerifierCtx)->push_vc(
             desc: desc.clone(),
             path_cond: path_cond.clone(),
             vc_cond: vc_cond.clone(),
+            fact_count: ctx.facts.len(),
         },
     )
+}
+
+fn (ctx: mut VerifierCtx)->push_contract_definedness(
+    line: u32,
+    col: u32,
+    desc: String,
+    cond: String,
+) {
+    if !ctx.check_contract_definedness || ctx.in_contract_helper {
+        return
+    }
+    if ctx.quant_depth > 0 {
+        let guarded: String
+        if ctx.contract_guard == "true" {
+            guarded = cond.clone()
+        } else {
+            guarded = "(=> ${ctx.contract_guard} ${cond})"
+        }
+        ctx.quant_def_conds->push(own guarded)
+        return
+    }
+    ctx->push_vc("contract-definedness", line, col, desc, ctx.contract_guard.clone(), cond)
 }
 
 fn smt_and(a: String, b: String) String {
@@ -399,6 +426,10 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             let qvar: String = ctx->fresh("q_${node.var_name}")
             var qscope: Map<String, Sval> = clone_sval_map(scope)
             qscope->put(node.var_name.clone(), Sval.Int{ smt: qvar.clone(), kind: IntKind.Isize })
+            let saved_qdefs: List<String> = ctx.quant_def_conds.clone()
+            let saved_cguard: String = ctx.contract_guard.clone()
+            ctx.quant_def_conds = List<String>.new()
+            ctx.contract_guard = "true"
             ctx.quant_depth += 1
             let body_v: Cval = (
                 ctx
@@ -406,8 +437,24 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 .unwrap_opt()
             )
             ctx.quant_depth -= 1
+            let inner_qdefs: List<String> = ctx.quant_def_conds.clone()
+            ctx.quant_def_conds = own saved_qdefs
+            ctx.contract_guard = own saved_cguard
             if ctx.fail_kind != null {
                 return Cval.Err
+            }
+            if ctx.check_contract_definedness && inner_qdefs.len() > 0 {
+                var conj: String = "true"
+                for qd in inner_qdefs {
+                    conj = smt_and(conj, qd)
+                }
+                let wrapped: String = "(forall ((${qvar} Int)) (=> (and (<= ${lo_smt} ${qvar}) (< ${qvar} ${hi_smt})) ${conj}))"
+                ctx->push_contract_definedness(
+                    line,
+                    col,
+                    "quantified contract body is well-defined over range",
+                    wrapped,
+                )
             }
             match body_v {
                 Cval.Bool => {
@@ -461,6 +508,15 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
             let cval: ?ConstInfo = contracts.const_vals.get(node.name)
             if cval != null {
+                if cval.kind == 255 {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        line,
+                        col,
+                        "constant `${node.name}` has unsupported initializer expression",
+                    )
+                    return Cval.Err
+                }
                 if cval.kind == 0 {
                     return Cval.Int{ smt: cval.smt.clone() }
                 }
@@ -643,6 +699,12 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 Cval.Slice => {
                     match idx {
                         Cval.Int => {
+                            ctx->push_contract_definedness(
+                                line,
+                                col,
+                                "slice index in contract is within bounds (0 <= idx < len)",
+                                "(and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len}))",
+                            )
                             let sel: String = "(select ${target.arr} ${idx.smt})"
                             match target.elem {
                                 ElemType.Int => {
@@ -745,6 +807,77 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             )
         }
         Cexpr.Binary => {
+            if node.op == CbinOp.And || node.op == CbinOp.Imp || node.op == CbinOp.Or {
+                let lv: Cval = ctx->eval_contract_expr(
+                    unit,
+                    contracts,
+                    node.lhs,
+                    scope,
+                    result_val,
+                    line,
+                    col,
+                )
+                if ctx.fail_kind != null {
+                    return Cval.Err
+                }
+                let lu: Cval = lv.unwrap_opt()
+                match lu {
+                    Cval.Bool => {
+                        let saved_guard: String = ctx.contract_guard.clone()
+                        if node.op == CbinOp.Or {
+                            ctx.contract_guard = smt_and(saved_guard, "(not ${lu.smt})")
+                        } else {
+                            ctx.contract_guard = smt_and(saved_guard, lu.smt)
+                        }
+                        let rv: Cval = ctx->eval_contract_expr(
+                            unit,
+                            contracts,
+                            node.rhs,
+                            scope,
+                            result_val,
+                            line,
+                            col,
+                        )
+                        ctx.contract_guard = own saved_guard
+                        if ctx.fail_kind != null {
+                            return Cval.Err
+                        }
+                        let ru: Cval = rv.unwrap_opt()
+                        match ru {
+                            Cval.Bool => {
+                                match node.op {
+                                    CbinOp.Imp => {
+                                        return Cval.Bool{ smt: "(=> ${lu.smt} ${ru.smt})" }
+                                    }
+                                    CbinOp.Or => return Cval.Bool{ smt: "(or ${lu.smt} ${ru.smt})" }
+                                    CbinOp.And => {
+                                        return Cval.Bool{ smt: "(and ${lu.smt} ${ru.smt})" }
+                                    }
+                                    _ => return Cval.Err
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Error,
+                                    line,
+                                    col,
+                                    "logical operator in contract requires `bool` operands",
+                                )
+                                return Cval.Err
+                            }
+                        }
+                    }
+                    _ => {
+                        ctx->abort(
+                            VerdictKind.Error,
+                            line,
+                            col,
+                            "logical operator in contract requires `bool` operands",
+                        )
+                        return Cval.Err
+                    }
+                }
+            }
             let lv: Cval = ctx->eval_contract_expr(
                 unit,
                 contracts,
@@ -1130,11 +1263,23 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                             return Cval.Int{ smt: "(* ${lu.smt} ${ru.smt})" }
                                         }
                                         CbinOp.Div => {
+                                            ctx->push_contract_definedness(
+                                                line,
+                                                col,
+                                                "divisor in contract must be non-zero",
+                                                "(not (= ${ru.smt} 0))",
+                                            )
                                             return Cval.Int{
                                                 smt: "(kova_tdiv ${lu.smt} ${ru.smt})",
                                             }
                                         }
                                         CbinOp.Rem => {
+                                            ctx->push_contract_definedness(
+                                                line,
+                                                col,
+                                                "remainder divisor in contract must be non-zero",
+                                                "(not (= ${ru.smt} 0))",
+                                            )
                                             return Cval.Int{
                                                 smt: "(kova_trem ${lu.smt} ${ru.smt})",
                                             }
@@ -1823,9 +1968,9 @@ fn (ctx: mut VerifierCtx)->eval_call(
                         "bounds",
                         line,
                         col,
-                        "SIMD load requires slice.len() >= ${callee.lanes}",
+                        "SIMD load requires slice.len() == ${callee.lanes}",
                         env.path_cond,
-                        "(>= ${src.len} ${callee.lanes})",
+                        "(= ${src.len} ${callee.lanes})",
                     )
                     return Sval.Simd{ lanes: callee.lanes }
                 }
@@ -1836,13 +1981,45 @@ fn (ctx: mut VerifierCtx)->eval_call(
             }
         }
         CalleeKind.SimdLoadPadded => {
-            for a in arg_ids {
-                ctx->eval_expr(unit, contracts, a, mut env)
-                if ctx.fail_kind != null {
+            if arg_ids.len() != 2 {
+                ctx->abort(
+                    VerdictKind.Unsupported,
+                    line,
+                    col,
+                    "SIMD `.load_padded` requires 2 arguments (slice, fill)",
+                )
+                return Sval.Void
+            }
+            let src: Sval = ctx->eval_expr(unit, contracts, arg_ids[0], mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            ctx->eval_expr(unit, contracts, arg_ids[1], mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match src {
+                Sval.Slice => {
+                    ctx->push_vc(
+                        "bounds",
+                        line,
+                        col,
+                        "SIMD load_padded requires slice.len() <= ${callee.lanes}",
+                        env.path_cond,
+                        "(<= ${src.len} ${callee.lanes})",
+                    )
+                    return Sval.Simd{ lanes: callee.lanes }
+                }
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        line,
+                        col,
+                        "SIMD `.load_padded` on non-slice",
+                    )
                     return Sval.Void
                 }
             }
-            return Sval.Simd{ lanes: callee.lanes }
         }
         CalleeKind.SimdSum => {
             for a in arg_ids {
@@ -2394,6 +2571,10 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         if ctx.fail_kind != null {
                             return Sval.Void
                         }
+                        ctx->join_conditional_env(lv.smt, rhs_env, mut env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
                         match rv {
                             Sval.Bool => return Sval.Bool{ smt: "(and ${lv.smt} ${rv.smt})" }
                             _ => {
@@ -2428,6 +2609,10 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         var rhs_env: SymEnv = env.clone_env()
                         rhs_env.path_cond = smt_and(env.path_cond, "(not ${lv.smt})")
                         let rv: Sval = ctx->eval_expr(unit, contracts, k.rhs, mut rhs_env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
+                        ctx->join_conditional_env("(not ${lv.smt})", rhs_env, mut env)
                         if ctx.fail_kind != null {
                             return Sval.Void
                         }
@@ -2975,6 +3160,10 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     var alt_env: SymEnv = env.clone_env()
                     alt_env.path_cond = smt_and(env.path_cond, "(not ${opt_v.is_some})")
                     let alt_v: Sval = ctx->eval_expr(unit, contracts, k.alt, mut alt_env)
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                    ctx->join_conditional_env("(not ${opt_v.is_some})", alt_env, mut env)
                     if ctx.fail_kind != null {
                         return Sval.Void
                     }
@@ -3775,15 +3964,15 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
         checked::Stmt.If => {
             let conds: []checked::ExprId = unit.module.bodies.item_run(s.conds)
             let blocks: []checked::Block = unit.module.bodies.block_run(s.blocks)
+            var cur_env: SymEnv = env.clone_env()
             var rem_cond: String = env.path_cond.clone()
             var live_branches = List<SymEnv>.new()
             var cur_min: u32 = fallback_line
 
             for ci in 0..<conds.len() {
                 let cond_eid: checked::ExprId = conds[ci]
-                var cond_env: SymEnv = env.clone_env()
-                cond_env.path_cond = rem_cond.clone()
-                let cond_val: Sval = ctx->eval_expr(unit, contracts, cond_eid, mut cond_env)
+                cur_env.path_cond = rem_cond.clone()
+                let cond_val: Sval = ctx->eval_expr(unit, contracts, cond_eid, mut cur_env)
                 if ctx.fail_kind != null {
                     return
                 }
@@ -3809,8 +3998,8 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 if blk.end != null {
                     b_end = blk.end.line
                 }
-                var b_env: SymEnv = env.clone_env()
-                b_env.path_cond = smt_and(rem_cond, cond_smt)
+                var b_env: SymEnv = cur_env.clone_env()
+                b_env.path_cond = smt_and(cur_env.path_cond, cond_smt)
                 ctx->exec_stmts(
                     unit,
                     contracts,
@@ -3830,7 +4019,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 if b_end != null {
                     cur_min = b_end
                 }
-                rem_cond = smt_and(rem_cond, "(not ${cond_smt})")
+                rem_cond = smt_and(cur_env.path_cond, "(not ${cond_smt})")
             }
 
             if blocks.len() > conds.len() {
@@ -3839,7 +4028,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 if else_blk.end != null {
                     e_end = else_blk.end.line
                 }
-                var e_env: SymEnv = env.clone_env()
+                var e_env: SymEnv = cur_env.clone_env()
                 e_env.path_cond = rem_cond.clone()
                 ctx->exec_stmts(
                     unit,
@@ -3858,7 +4047,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                     live_branches->push(own e_env)
                 }
             } else {
-                var fall_env: SymEnv = env.clone_env()
+                var fall_env: SymEnv = cur_env.clone_env()
                 fall_env.path_cond = rem_cond.clone()
                 live_branches->push(own fall_env)
             }
@@ -4273,6 +4462,9 @@ pub fn (unit: LoadedUnit).verify_function(
             if ctx.fail_kind != null {
                 break
             }
+            ctx.check_contract_definedness = true
+            ctx.contract_guard = "true"
+            ctx.quant_def_conds = List<String>.new()
             let req_smt: ?String = ctx->eval_contract_bool(
                 unit,
                 contracts,
@@ -4282,6 +4474,8 @@ pub fn (unit: LoadedUnit).verify_function(
                 req.line,
                 req.col,
             )
+            ctx.check_contract_definedness = false
+            ctx.contract_guard = "true"
             if req_smt == null {
                 break
             }
@@ -4497,9 +4691,15 @@ pub fn (unit: LoadedUnit).verify_function(
     var checked_count: usize = 0
     for vc in ctx.vcs {
         checked_count += 1
+        let prefix_end: usize
+        if vc.fact_count <= ctx.facts.len() {
+            prefix_end = vc.fact_count
+        } else {
+            prefix_end = ctx.facts.len()
+        }
         let res: SmtResult = check_vc(
             ctx.decls,
-            ctx.facts,
+            ctx.facts[0..<prefix_end],
             vc.path_cond,
             vc.vc_cond,
             ctx.model_vars,

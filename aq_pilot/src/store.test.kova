@@ -8,6 +8,7 @@ import std
 import std::fs
 import std::testing
 import aq_core
+import sqlite
 
 fn (s: mut AqStore)->setup_basic_run() !StoreError {
     try s->create_project("proj-a", "Alpha", 1000)
@@ -380,4 +381,43 @@ test "US-75 run isolation blocks cross-run agent reuse and prevents spend leakag
     testing::expect(try s->journal_count() == j_before + 1)
     testing::expect(try s->check_run_budget("run-2", 3000) == null)
     testing::expect(try s->journal_count() == j_before + 1)
+}
+
+test "R2-013 early prepare/step error inside record_budget_warning rolls back tx with zero partial writes" {
+    var s: AqStore = try AqStore.open_memory()
+    try s->setup_basic_run()
+    try s->finish_execution("exec-1", "completed", 300000000, false)
+
+    // Case 1: prepare fails on the first statement inside record_budget_warning (missing table)
+    try s->exec_sql("ALTER TABLE team_runs RENAME TO team_runs_hidden;")
+    let prep_fail: ?String!StoreError = s->record_budget_warning(
+        "run-1",
+        "proj-a",
+        "budget exceeded",
+        60000,
+    )
+    testing::expect(prep_fail.error == StoreError.Sql)
+    testing::expect(!s.db->in_transaction())
+    try s->exec_sql("ALTER TABLE team_runs_hidden RENAME TO team_runs;")
+
+    // Case 2: UPDATE succeeds inside tx, then append_journal fails at prepare -> UPDATE must roll back
+    try s->exec_sql("ALTER TABLE journal_events RENAME TO journal_events_hidden;")
+    let mid_fail: ?String!StoreError = s->check_run_budget("run-1", 61000)
+    testing::expect(mid_fail.error == StoreError.Sql)
+    testing::expect(!s.db->in_transaction())
+    try s->exec_sql("ALTER TABLE journal_events_hidden RENAME TO journal_events;")
+
+    // Verify zero partial writes: budget_warning is still NULL and journal_count is 0
+    var chk: sqlite::Stmt = try s->prep("SELECT budget_warning FROM team_runs WHERE id = 'run-1';")
+    testing::expect(try step_stmt(mut chk) == sqlite::StepStatus.Row)
+    testing::expect(chk->col_is_null(0))
+    testing::expect(try s->journal_count() == 0)
+
+    // Next begin_tx and check_run_budget succeed cleanly
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    testing::expect(com.error == null)
+    let ok_warn: ?String = try s->check_run_budget("run-1", 62000)
+    testing::expect(ok_warn != null)
+    testing::expect(try s->journal_count() == 1)
 }

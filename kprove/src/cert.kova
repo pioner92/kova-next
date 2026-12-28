@@ -116,32 +116,7 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
     var out = List<CertEntry>.new()
     let all_fns: []checked::Function = unit.module.function_rows()
 
-    // Collect all callers per callee row across all root files in this unit/package.
-    var callers_of = Map<usize, List<usize>>.new()
-    for row_idx, f in all_fns {
-        if f.in_std || f.loc == null {
-            continue
-        }
-        let ffile: String = String.over(unit.module.text(f.file)).clone()
-        if !unit.is_root_file(ffile) {
-            continue
-        }
-        let body: checked::Body = unit.module.bodies.body(f.body)
-        var sites = List<DirectCallSite>.new()
-        unit.collect_direct_calls_stmts(body.stmts, mut sites)
-        for site in sites {
-            let existing: ?mut List<usize> = mut callers_of->get(site.target_row)
-            if existing != null {
-                existing->push(row_idx)
-            } else {
-                var lst = List<usize>.new()
-                lst->push(row_idx)
-                callers_of->put(site.target_row, own lst)
-            }
-        }
-    }
-
-    // Precompute per-root-file SHA-256 and line slices once.
+    // Precompute per-file SHA-256 and line slices across root AND dependency files.
     var digests = Map<String, String>.new()
     var file_lines = Map<String, List<String>>.new()
     var disk_paths = Map<String, String>.new()
@@ -151,16 +126,140 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
         file_lines->put(rf.src_name.clone(), split_lines(rf.text))
         disk_paths->put(rf.src_name.clone(), rf.disk_path.clone())
     }
+    for ef in unit.extra_files {
+        if !file_lines.contains(ef.src_name) {
+            file_lines->put(ef.src_name.clone(), split_lines(ef.text))
+        }
+    }
+
+    // Build exhaustive caller/callee call graph across ALL user functions (K3 + K4 + K5).
+    var callers_of = Map<usize, List<usize>>.new()
+    var callees_of = Map<usize, List<usize>>.new()
+    var untracked_rows = Set<usize>.new()
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let body: checked::Body = unit.module.bodies.body(f.body)
+        let deps: BodyDeps = unit.collect_body_deps(body)
+        if deps.has_untracked_dep {
+            untracked_rows->add(row_idx)
+        }
+        var my_callees = List<usize>.new()
+        var seen_c = Set<usize>.new()
+        for site in deps.calls {
+            if !seen_c.contains(site.target_row) {
+                seen_c->add(site.target_row)
+                my_callees->push(site.target_row)
+            }
+            let existing: ?mut List<usize> = mut callers_of->get(site.target_row)
+            if existing != null {
+                existing->push(row_idx)
+            } else {
+                var lst = List<usize>.new()
+                lst->push(row_idx)
+                callers_of->put(site.target_row, own lst)
+            }
+        }
+        callees_of->put(row_idx, own my_callees)
+    }
+
+    // K3 fixed point: a function is `callee_sound` iff it is SMT-proved (`vc_kind == "ok"`),
+    // has no untracked indirect calls, AND every direct user callee it calls (whose postconditions/
+    // frames may have been assumed) is ALSO `callee_sound`!
+    var callee_sound = Set<usize>.new()
+    for row_idx in 0..<all_fns.len() {
+        if smt_proved_rows.contains(row_idx) && !untracked_rows.contains(row_idx) {
+            callee_sound->add(row_idx)
+        }
+    }
+    var changed: bool = true
+    for changed {
+        changed = false
+        var to_drop = List<usize>.new()
+        for row_idx in 0..<all_fns.len() {
+            if !callee_sound.contains(row_idx) {
+                continue
+            }
+            let cs: ?List<usize> = callees_of.get(row_idx)
+            if cs != null {
+                for callee_row in cs {
+                    if callee_row != row_idx && !callee_sound.contains(callee_row) {
+                        to_drop->push(row_idx)
+                        break
+                    }
+                }
+            }
+        }
+        for dr in to_drop {
+            callee_sound->remove(dr)
+            changed = true
+        }
+    }
+
+    // K4 fixed point: a function with `requires`/struct-invariants is `entry_closed` iff it is
+    // strictly private (not pub/exported/main), has at least one caller, AND every caller in the
+    // package is ALSO `entry_closed` (so no open external boundary can bypass its preconditions).
+    var entry_closed = Set<usize>.new()
+    for row_idx in 0..<all_fns.len() {
+        if callee_sound.contains(row_idx) {
+            entry_closed->add(row_idx)
+        }
+    }
+    var k4_changed: bool = true
+    for k4_changed {
+        k4_changed = false
+        var to_drop = List<usize>.new()
+        for row_idx in 0..<all_fns.len() {
+            if !entry_closed.contains(row_idx) {
+                continue
+            }
+            let reqs: String = unit.fn_requires_summary(bound, row_idx)
+            if reqs.len() == 0 {
+                continue
+            }
+            let f: checked::Function = all_fns[row_idx]
+            if f.loc == null {
+                to_drop->push(row_idx)
+                continue
+            }
+            let ffile: String = String.over(unit.module.text(f.file)).clone()
+            let lines_opt: ?List<String> = file_lines.get(ffile)
+            let bare_name: String = String.over(unit.module.text(f.name)).clone()
+            var is_external: bool = f.exported != null || bare_name == "main" || lines_opt == null
+            if !is_external && lines_opt != null {
+                is_external = is_public_fn_line(lines_opt, f.loc.line)
+            }
+            if is_external {
+                to_drop->push(row_idx)
+                continue
+            }
+            let cs: ?List<usize> = callers_of.get(row_idx)
+            if cs == null || cs.len() == 0 {
+                to_drop->push(row_idx)
+                continue
+            }
+            for caller_row in cs {
+                if !entry_closed.contains(caller_row) {
+                    to_drop->push(row_idx)
+                    break
+                }
+            }
+        }
+        for dr in to_drop {
+            entry_closed->remove(dr)
+            k4_changed = true
+        }
+    }
 
     for row_idx, f in all_fns {
-        if !smt_proved_rows.contains(row_idx) || f.in_std || f.loc == null {
+        if !entry_closed.contains(row_idx) || f.in_std || f.loc == null {
             continue
         }
         let ffile: String = String.over(unit.module.text(f.file)).clone()
         let sha_opt: ?String = digests.get(ffile)
-        let lines_opt: ?List<String> = file_lines.get(ffile)
         let dpath_opt: ?String = disk_paths.get(ffile)
-        if sha_opt == null || lines_opt == null || dpath_opt == null {
+        if sha_opt == null || dpath_opt == null {
             continue
         }
         var fn_name: String = String.over(unit.module.text(f.name)).clone()
@@ -168,33 +267,13 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
             let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
             fn_name = "${ow}.${fn_name}"
         }
-
-        let reqs: String = unit.fn_requires_summary(bound, row_idx)
-        var eligible: bool = reqs.len() == 0
-        if !eligible && f.exported == null && !is_public_fn_line(lines_opt, f.loc.line) {
-            // Private helper with preconditions: eligible iff every caller in the package is SMT-proved.
-            let cs: ?List<usize> = callers_of.get(row_idx)
-            var all_callers_proved: bool = true
-            if cs != null {
-                for caller_row in cs {
-                    if !smt_proved_rows.contains(caller_row) {
-                        all_callers_proved = false
-                        break
-                    }
-                }
-            }
-            eligible = all_callers_proved
-        }
-
-        if eligible {
-            out->push(
-                CertEntry{
-                    file: dpath_opt.clone(),
-                    fn_name: own fn_name,
-                    file_sha256: sha_opt.clone(),
-                },
-            )
-        }
+        out->push(
+            CertEntry{
+                file: dpath_opt.clone(),
+                fn_name: own fn_name,
+                file_sha256: sha_opt.clone(),
+            },
+        )
     }
     return out
 }
@@ -206,7 +285,7 @@ pub fn write_proof_cert(
     out_path: String,
     io: std::Io,
 ) !std::IoError {
-    var text = "kprove-cert-v2\n"
+    var text = "kprove-cert-v3\n"
     text->append("@meta\tkova_version\t${KPROVE_KOVA_VERSION}\n")
     text->append("@meta\ttarget\t${host_target_tag()}\n")
     text->append("@meta\tsolver\t${cfg.solver.label()}\n")

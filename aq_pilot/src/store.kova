@@ -113,25 +113,12 @@ fn read_opt_text(st: mut sqlite::Stmt, col: i32) ?String {
     return st->col_text(col)
 }
 
-fn (s: mut AqStore)->begin_tx() !StoreError {
-    let r: !sqlite::SqlError = s.db->begin()
+fn (s: mut AqStore)->begin_tx() sqlite::TxToken!StoreError {
+    let r: sqlite::TxToken!sqlite::SqlError = s.db->begin_tx()
     if r.error != null {
         return map_sql_err(r.error)
     }
-}
-
-fn (s: mut AqStore)->commit_tx() !StoreError {
-    let r: !sqlite::SqlError = s.db->commit()
-    if r.error != null {
-        return map_sql_err(r.error)
-    }
-}
-
-fn (s: mut AqStore)->rollback_silent() {
-    let rb: !sqlite::SqlError = s.db->rollback()
-    if rb.error != null {
-        return
-    }
+    return r
 }
 
 pub fn (s: mut AqStore)->create_project(id: String, name: String, now_ms: u64) !StoreError {
@@ -289,7 +276,7 @@ pub fn (s: mut AqStore)->create_step_attempt(
     waits_for: ?String,
     now_ms: u64,
 ) !StoreError {
-    try s->begin_tx()
+    let tx: sqlite::TxToken = try s->begin_tx()
     let res: !StoreError = s->create_step_attempt_tx(
         id,
         run_id,
@@ -306,10 +293,14 @@ pub fn (s: mut AqStore)->create_step_attempt(
         now_ms,
     )
     if res.error != null {
-        s->rollback_silent()
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
         return res.error
     }
-    try s->commit_tx()
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
 }
 
 pub fn (s: mut AqStore)->enqueue_step_wake(

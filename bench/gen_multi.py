@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Generate symmetric 20-module (~2,800 LOC, 100 tests) projects in Kova and Rust."""
+import argparse
 import os
 import shutil
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-KOVA_DIR = os.path.join(ROOT, "multi_kova")
-RUST_DIR = os.path.join(ROOT, "multi_rust")
+DEFAULT_OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 N_MODS = 20
 
@@ -16,11 +15,12 @@ def reset_dir(path: str) -> None:
     os.makedirs(path, exist_ok=True)
 
 
-def gen_kova() -> None:
-    reset_dir(KOVA_DIR)
-    os.makedirs(os.path.join(KOVA_DIR, "src"), exist_ok=True)
+def gen_kova(out_dir: str) -> str:
+    kova_dir = os.path.join(out_dir, "multi_kova")
+    reset_dir(kova_dir)
+    os.makedirs(os.path.join(kova_dir, "src"), exist_ok=True)
     pub_list = ", ".join(f'"m{i:02d}"' for i in range(1, N_MODS + 1))
-    with open(os.path.join(KOVA_DIR, "kova.toml"), "w") as f:
+    with open(os.path.join(kova_dir, "kova.toml"), "w") as f:
         f.write(
             f'name = "multi_kova"\n'
             f'version = "0.1.0"\n'
@@ -28,7 +28,7 @@ def gen_kova() -> None:
         )
 
     for i in range(1, N_MODS + 1):
-        mdir = os.path.join(KOVA_DIR, "src", f"m{i:02d}")
+        mdir = os.path.join(kova_dir, "src", f"m{i:02d}")
         os.makedirs(mdir, exist_ok=True)
         deps = [j for j in range(max(1, i - 3), i)]
         imports = ["import std"] + [f"import multi_kova::m{d:02d}" for d in deps]
@@ -219,14 +219,16 @@ fn main(io: std::Io) !std::IoError {{
     try stdout::print("multi_kova=${{res}}\\n", io)
 }}
 """
-    with open(os.path.join(KOVA_DIR, "src", "main.kova"), "w") as f:
+    with open(os.path.join(kova_dir, "src", "main.kova"), "w") as f:
         f.write(main_code)
+    return kova_dir
 
 
-def gen_rust() -> None:
-    reset_dir(RUST_DIR)
-    os.makedirs(os.path.join(RUST_DIR, "src"), exist_ok=True)
-    with open(os.path.join(RUST_DIR, "Cargo.toml"), "w") as f:
+def gen_rust(out_dir: str) -> str:
+    rust_dir = os.path.join(out_dir, "multi_rust")
+    reset_dir(rust_dir)
+    os.makedirs(os.path.join(rust_dir, "src"), exist_ok=True)
+    with open(os.path.join(rust_dir, "Cargo.toml"), "w") as f:
         f.write(
             '[package]\n'
             'name = "multi_rust"\n'
@@ -430,7 +432,7 @@ mod tests {{
     }}
 }}
 """
-        with open(os.path.join(RUST_DIR, "src", f"m{i:02d}.rs"), "w") as f:
+        with open(os.path.join(rust_dir, "src", f"m{i:02d}.rs"), "w") as f:
             f.write(code)
 
     mods = "\n".join(f"pub mod m{i:02d};" for i in range(1, N_MODS + 1))
@@ -451,11 +453,27 @@ fn main() {{
     println!("multi_rust={{}}", res);
 }}
 """
-    with open(os.path.join(RUST_DIR, "src", "main.rs"), "w") as f:
+    with open(os.path.join(rust_dir, "src", "main.rs"), "w") as f:
         f.write(main_code)
+    return rust_dir
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Generate symmetric 20-module benchmark projects in Kova and Rust."
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=DEFAULT_OUT_DIR,
+        help="Destination directory for multi_kova and multi_rust (default: bench directory)",
+    )
+    args = parser.parse_args()
+    out_dir = os.path.abspath(args.out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    kova_dir = gen_kova(out_dir)
+    rust_dir = gen_rust(out_dir)
+    print(f"Generated {kova_dir} and {rust_dir} ({N_MODS} modules, {N_MODS * 5} tests each)")
 
 
 if __name__ == "__main__":
-    gen_kova()
-    gen_rust()
-    print(f"Generated {KOVA_DIR} and {RUST_DIR} ({N_MODS} modules, {N_MODS * 5} tests each)")
+    main()

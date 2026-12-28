@@ -35,10 +35,76 @@ fn (unit: LoadedUnit).collect_user_fns() Map<String, usize> {
         if ffile != unit.target_file {
             continue
         }
-        let name: String = String.over(unit.module.text(f.name)).clone()
-        out->put(own name, row_idx)
+        // R2-006: qualify methods by receiver type so same-named methods on distinct types never collide.
+        var qname: String = String.over(unit.module.text(f.name)).clone()
+        if f.owner != null {
+            let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+            qname = "${ow}.${qname}"
+        }
+        out->put(own qname, row_idx)
     }
     return out
+}
+
+/// Checks whether every constant and helper referenced by `old_fc`/`new_fc` has identical,
+/// resolved semantics in both units (R2-007). Returns `false` if anything changed or is unresolved,
+/// forcing the full SMT refinement check rather than taking the textual fast path.
+fn (old_bound: BoundContracts).contract_deps_semantically_unchanged(
+    old_fc: ?FnContracts,
+    new_bound: BoundContracts,
+    new_fc: ?FnContracts,
+) bool {
+    var idents = Set<String>.new()
+    if old_fc != null {
+        for c in old_fc.requires {
+            old_bound.arena.collect_contract_idents(c.expr, mut idents)
+        }
+        for c in old_fc.ensures {
+            old_bound.arena.collect_contract_idents(c.expr, mut idents)
+        }
+    }
+    if new_fc != null {
+        for c in new_fc.requires {
+            new_bound.arena.collect_contract_idents(c.expr, mut idents)
+        }
+        for c in new_fc.ensures {
+            new_bound.arena.collect_contract_idents(c.expr, mut idents)
+        }
+    }
+    for nm in idents.items() {
+        let oc: ?ConstInfo = old_bound.const_vals.get(nm)
+        let nc: ?ConstInfo = new_bound.const_vals.get(nm)
+        if oc != null || nc != null {
+            if oc == null || nc == null {
+                return false
+            }
+            if oc.kind == 255 || nc.kind == 255 || oc.kind != nc.kind || oc.smt != nc.smt {
+                return false
+            }
+        }
+    }
+    // Also check if any pure helper predicate was referenced in the contracts (bodies might differ).
+    var helpers = Set<String>.new()
+    if old_fc != null {
+        for c in old_fc.requires {
+            old_bound.arena.collect_contract_helper_names(c.expr, mut helpers)
+        }
+        for c in old_fc.ensures {
+            old_bound.arena.collect_contract_helper_names(c.expr, mut helpers)
+        }
+    }
+    if new_fc != null {
+        for c in new_fc.requires {
+            new_bound.arena.collect_contract_helper_names(c.expr, mut helpers)
+        }
+        for c in new_fc.ensures {
+            new_bound.arena.collect_contract_helper_names(c.expr, mut helpers)
+        }
+    }
+    if helpers.len() > 0 {
+        return false
+    }
+    return true
 }
 
 fn clauses_text(clauses: []ContractClause) List<String> {
@@ -143,12 +209,12 @@ pub fn (old_unit: LoadedUnit).diff_units(
             new_ens_txt = clauses_text(new_fc.ensures)
         }
 
-        if lists_equal(old_req_txt, new_req_txt) && lists_equal(old_ens_txt, new_ens_txt) {
+        if !old_unit.signatures_compatible(old_row, new_unit, new_row) {
             reports->push(
                 FnDiffReport{
                     fn_name: own name,
-                    status: DiffStatus.Unchanged,
-                    reason: "contracts unchanged",
+                    status: DiffStatus.SignatureChanged,
+                    reason: "function signature changed; manual contract review required",
                     old_requires: own old_req_txt,
                     new_requires: own new_req_txt,
                     old_ensures: own old_ens_txt,
@@ -159,12 +225,16 @@ pub fn (old_unit: LoadedUnit).diff_units(
             continue
         }
 
-        if !old_unit.signatures_compatible(old_row, new_unit, new_row) {
+        if (
+            lists_equal(old_req_txt, new_req_txt)
+            && lists_equal(old_ens_txt, new_ens_txt)
+            && old_bound.contract_deps_semantically_unchanged(old_fc, new_bound, new_fc)
+        ) {
             reports->push(
                 FnDiffReport{
                     fn_name: own name,
-                    status: DiffStatus.SignatureChanged,
-                    reason: "function signature changed; manual contract review required",
+                    status: DiffStatus.Unchanged,
+                    reason: "contracts unchanged",
                     old_requires: own old_req_txt,
                     new_requires: own new_req_txt,
                     old_ensures: own old_ens_txt,

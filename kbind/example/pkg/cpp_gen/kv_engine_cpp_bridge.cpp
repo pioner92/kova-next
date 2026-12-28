@@ -5,10 +5,22 @@
 #include <cstring>
 #include <exception>
 #include <new>
+#include <stdexcept>
 #include <string>
+#if __cplusplus >= 201703L
+#include <string_view>
+#endif
 #include <vector>
 
 namespace {
+template <typename CppT, typename CT>
+struct MutRefBridge {
+    CT *ptr;
+    CppT val;
+    explicit MutRefBridge(CT *p) : ptr(p), val(static_cast<CppT>(*p)) {}
+    ~MutRefBridge() { *ptr = static_cast<CT>(val); }
+};
+
 uint8_t *copy_to_c_str(const std::string &s, size_t *out_len) {
     uint8_t *buf = new uint8_t[s.size() + 1];
     if (!s.empty()) {
@@ -191,7 +203,7 @@ int32_t kv_engine_cpp_kv_engine_mode(const kv_engine_cpp_KvEngine *self, int32_t
 int32_t kv_engine_cpp_kv_engine_fill_ratio(const kv_engine_cpp_KvEngine *self, size_t capacity, double *out_val, uint8_t **out_err) {
     if (out_err) *out_err = nullptr;
     try {
-        *out_val = static_cast<double>(reinterpret_cast<const kv::KvEngine *>(self)->fill_ratio(capacity));
+        *out_val = static_cast<double>(reinterpret_cast<const kv::KvEngine *>(self)->fill_ratio(static_cast<size_t>(capacity)));
         return 0;
     } catch (const std::exception &e) {
         set_err(out_err, e.what());
@@ -219,7 +231,7 @@ int32_t kv_engine_cpp_fn_fnv1a_cpp(const uint8_t *data_ptr, size_t data_len, uin
 int32_t kv_engine_cpp_fn_checked_div_cpp(int64_t a, int64_t b, int64_t *out_val, uint8_t **out_err) {
     if (out_err) *out_err = nullptr;
     try {
-        *out_val = static_cast<int64_t>(kv::checked_div_cpp(a, b));
+        *out_val = static_cast<int64_t>(kv::checked_div_cpp(static_cast<int64_t>(a), static_cast<int64_t>(b)));
         return 0;
     } catch (const std::exception &e) {
         set_err(out_err, e.what());
