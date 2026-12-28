@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 7;
+pub const EXPECTED_ABI_VERSION: u32 = 8;
 
 mod ffi {
     use std::ffi::c_char;
@@ -343,6 +343,55 @@ mod ffi {
             busy_ms: u64,
             until_ms: u64,
         ) -> u64;
+
+        pub fn aq_bridge_http_constant_time_eq(
+            a: *const u8,
+            a_len: usize,
+            b: *const u8,
+            b_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_http_extract_bearer_token_span(
+            auth_val: *const u8,
+            auth_val_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_http_extract_cookie_value_span(
+            cookie_header: *const u8,
+            cookie_header_len: usize,
+            name: *const u8,
+            name_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_http_is_session_active(now_ms: u64, expires_at_ms: u64) -> bool;
+        pub fn aq_bridge_http_is_bootstrap_active(now_ms: u64, expires_at_ms: u64) -> bool;
+
+        pub fn aq_bridge_path_validate_relative_cwd(cwd: *const u8, cwd_len: usize) -> u8;
+        pub fn aq_bridge_path_validate_git_branch(
+            branch: *const u8,
+            branch_len: usize,
+            out_bad_byte: *mut u8,
+            out_bad_byte_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_path_is_safe_workspace_rel(rel: *const u8, rel_len: usize) -> bool;
+
+        pub fn aq_bridge_utf8_incomplete_tail_len(bs: *const u8, bs_len: usize) -> usize;
+        pub fn aq_bridge_is_combining_accent_cp(cp: u32) -> bool;
+        pub fn aq_bridge_fold_ascii_lower_into(
+            src: *const u8,
+            src_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
+
+        pub fn aq_bridge_trouble_kind_flags(tag: u8) -> u8;
+        pub fn aq_bridge_validate_parent_assignment(
+            is_self: bool,
+            in_ancestors: bool,
+            task_kind_tag: u8,
+            parent_kind_tag: u8,
+        ) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -1920,6 +1969,231 @@ pub fn day_activity_idle_until(state: DayActivityState, until_ms: u64) -> u64 {
             state.busy_ms,
             until_ms,
         )
+    }
+}
+
+/// Constant-time equality over equal-length byte slices (`http_wire::constant_time_eq`).
+pub fn http_constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_http_constant_time_eq(a.as_ptr(), a.len(), b.as_ptr(), b.len()) }
+}
+
+/// Zero-copy `Authorization: Bearer <token>` extractor (`http_wire::extract_bearer_token_span`).
+pub fn http_extract_bearer_token(auth_val: &str) -> Option<&str> {
+    let b = auth_val.as_bytes();
+    let mut span = [0usize; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_http_extract_bearer_token_span(
+            b.as_ptr(),
+            b.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    auth_val.get(span[0]..span[1])
+}
+
+/// Zero-copy `Cookie:` header key lookup (`http_wire::extract_cookie_value_span`).
+pub fn http_extract_cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    let hb = cookie_header.as_bytes();
+    let nb = name.as_bytes();
+    let mut span = [0usize; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_http_extract_cookie_value_span(
+            hb.as_ptr(),
+            hb.len(),
+            nb.as_ptr(),
+            nb.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    cookie_header.get(span[0]..span[1])
+}
+
+/// Exact session expiry check (`now_ms < expires_at_ms`).
+pub fn http_is_session_active(now_ms: u64, expires_at_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_http_is_session_active(now_ms, expires_at_ms) }
+}
+
+/// Exact bootstrap code expiry check (`now_ms <= expires_at_ms`).
+pub fn http_is_bootstrap_active(now_ms: u64, expires_at_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_http_is_bootstrap_active(now_ms, expires_at_ms) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CwdVerdict {
+    OkRoot = 0,
+    OkRelative = 1,
+    ErrNotRelative = 2,
+    ErrTraversal = 3,
+}
+
+/// Relative CWD validation (`path_guard::validate_relative_cwd_bytes`).
+pub fn path_validate_relative_cwd(cwd: &str) -> CwdVerdict {
+    let b = cwd.as_bytes();
+    match unsafe { ffi::aq_bridge_path_validate_relative_cwd(b.as_ptr(), b.len()) } {
+        0 => CwdVerdict::OkRoot,
+        1 => CwdVerdict::OkRelative,
+        2 => CwdVerdict::ErrNotRelative,
+        _ => CwdVerdict::ErrTraversal,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchVerdict {
+    Ok,
+    Empty,
+    AtOnly,
+    LeadingDash,
+    EdgeSlash,
+    TrailingDot,
+    InvalidSeq,
+    ForbiddenChar(u8),
+    EmptyComponent,
+    DotComponent,
+    LockComponent,
+}
+
+/// Git branch name validation (`path_guard::validate_git_branch_name_bytes`).
+pub fn path_validate_git_branch(branch: &str) -> BranchVerdict {
+    let b = branch.as_bytes();
+    let mut bad = [0u8; 1];
+    match unsafe {
+        ffi::aq_bridge_path_validate_git_branch(b.as_ptr(), b.len(), bad.as_mut_ptr(), bad.len())
+    } {
+        0 => BranchVerdict::Ok,
+        1 => BranchVerdict::Empty,
+        2 => BranchVerdict::AtOnly,
+        3 => BranchVerdict::LeadingDash,
+        4 => BranchVerdict::EdgeSlash,
+        5 => BranchVerdict::TrailingDot,
+        6 => BranchVerdict::InvalidSeq,
+        7 => BranchVerdict::ForbiddenChar(bad[0]),
+        8 => BranchVerdict::EmptyComponent,
+        9 => BranchVerdict::DotComponent,
+        _ => BranchVerdict::LockComponent,
+    }
+}
+
+/// Reusable workspace-relative lexical safety predicate (`path_guard::is_safe_workspace_rel_path`).
+pub fn path_is_safe_workspace_rel(rel: &str) -> bool {
+    let b = rel.as_bytes();
+    unsafe { ffi::aq_bridge_path_is_safe_workspace_rel(b.as_ptr(), b.len()) }
+}
+
+/// Trailing incomplete UTF-8 lead sequence length (`0..=3`, `text_scan::utf8_incomplete_tail_len`).
+pub fn utf8_incomplete_tail_len(bs: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_utf8_incomplete_tail_len(bs.as_ptr(), bs.len()) }
+}
+
+/// Combining-diacritical accent code point check (`text_scan::is_combining_accent_cp`).
+pub fn is_combining_accent_cp(cp: u32) -> bool {
+    unsafe { ffi::aq_bridge_is_combining_accent_cp(cp) }
+}
+
+/// Zero-allocation ASCII lowercase fold into `out` (`text_scan::fold_ascii_lower_into`).
+pub fn fold_ascii_lower_into(src: &[u8], out: &mut [u8]) -> usize {
+    unsafe {
+        ffi::aq_bridge_fold_ascii_lower_into(src.as_ptr(), src.len(), out.as_mut_ptr(), out.len())
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TroubleKindTag {
+    Stopped = 0,
+    NotStarted = 1,
+    TooOften = 2,
+    NotMerged = 3,
+    NotReviewed = 4,
+    Locked = 5,
+    Aside = 6,
+    Waits = 7,
+    Review = 8,
+    Answer = 9,
+    TurnHeld = 10,
+    TakenBack = 11,
+    NeedsWord = 12,
+    Consent = 13,
+    Circle = 14,
+    Limit = 15,
+    SetTime = 16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TroubleFlags {
+    pub is_asked: bool,
+    pub is_news: bool,
+    pub is_urgent: bool,
+}
+
+/// EP-7 / EP-8 / EP-11 `TroubleKind` flags (`is_asked`, `is_news`, `is_urgent`).
+pub fn trouble_kind_flags(kind: TroubleKindTag) -> TroubleFlags {
+    let bits = unsafe { ffi::aq_bridge_trouble_kind_flags(kind as u8) };
+    TroubleFlags {
+        is_asked: (bits & 1) != 0,
+        is_news: (bits & 2) != 0,
+        is_urgent: (bits & 4) != 0,
+    }
+}
+
+pub fn raw_trouble_kind_flags_tag(tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_trouble_kind_flags(tag) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogTaskKind {
+    Epic = 0,
+    Task = 1,
+    Subtask = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentAssignVerdict {
+    Ok = 0,
+    SelfParent = 1,
+    Cycle = 2,
+    EpicCannotHaveParent = 3,
+    TaskOnlyUnderEpic = 4,
+    SubtaskCannotUnderSubtask = 5,
+}
+
+/// Backlog task parent assignment hierarchy & cycle rules.
+pub fn validate_parent_assignment(
+    is_self: bool,
+    in_ancestors: bool,
+    task_kind: BacklogTaskKind,
+    parent_kind: BacklogTaskKind,
+) -> ParentAssignVerdict {
+    match unsafe {
+        ffi::aq_bridge_validate_parent_assignment(
+            is_self,
+            in_ancestors,
+            task_kind as u8,
+            parent_kind as u8,
+        )
+    } {
+        0 => ParentAssignVerdict::Ok,
+        1 => ParentAssignVerdict::SelfParent,
+        2 => ParentAssignVerdict::Cycle,
+        3 => ParentAssignVerdict::EpicCannotHaveParent,
+        4 => ParentAssignVerdict::TaskOnlyUnderEpic,
+        _ => ParentAssignVerdict::SubtaskCannotUnderSubtask,
+    }
+}
+
+pub fn raw_validate_parent_assignment_tags(task_kind_tag: u8, parent_kind_tag: u8) -> u8 {
+    unsafe {
+        ffi::aq_bridge_validate_parent_assignment(false, false, task_kind_tag, parent_kind_tag)
     }
 }
 

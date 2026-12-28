@@ -9,9 +9,10 @@ import aq_core
 import civil_time
 import http_wire
 import json_guard
+import path_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 7
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 8
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -1471,6 +1472,243 @@ export c fn aq_bridge_day_activity_idle_until(
     until_ms: u64,
 ) u64 {
     return aq_core::day_activity_idle_until(has_first_start, first_start_ms, busy_ms, until_ms)
+}
+
+/// Constant-time equality over byte slices (`http_wire::constant_time_eq`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+export c fn aq_bridge_http_constant_time_eq(a: []u8, b: []u8) bool {
+    return http_wire::constant_time_eq(a, b)
+}
+
+/// Zero-allocation `Authorization: Bearer <token>` span extractor (`out_span[0..2] = [lo, hi)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_span.len() < 2 || auth_val.len() <= 7) ==> !result
+export c fn aq_bridge_http_extract_bearer_token_span(auth_val: []u8, out_span: mut []usize) bool {
+    if out_span.len() < 2 {
+        return false
+    }
+    let sp: ?http_wire::ByteSpan = http_wire::extract_bearer_token_span(auth_val)
+    if sp == null {
+        return false
+    }
+    out_span[0] = sp.lo
+    out_span[1] = sp.hi
+    return true
+}
+
+/// Zero-allocation `Cookie:` header key lookup (`out_span[0..2] = [lo, hi)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_span.len() < 2 || cookie_header.len() == 0 || name.len() == 0) ==> !result
+export c fn aq_bridge_http_extract_cookie_value_span(
+    cookie_header: []u8,
+    name: []u8,
+    out_span: mut []usize,
+) bool {
+    if out_span.len() < 2 {
+        return false
+    }
+    let sp: ?http_wire::ByteSpan = http_wire::extract_cookie_value_span(cookie_header, name)
+    if sp == null {
+        return false
+    }
+    out_span[0] = sp.lo
+    out_span[1] = sp.hi
+    return true
+}
+
+/// Exact session expiry check (`now_ms < expires_at_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> now_ms < expires_at_ms
+export c fn aq_bridge_http_is_session_active(now_ms: u64, expires_at_ms: u64) bool {
+    return http_wire::is_session_active(now_ms, expires_at_ms)
+}
+
+/// Exact bootstrap code expiry check (`now_ms <= expires_at_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> now_ms <= expires_at_ms
+export c fn aq_bridge_http_is_bootstrap_active(now_ms: u64, expires_at_ms: u64) bool {
+    return http_wire::is_bootstrap_active(now_ms, expires_at_ms)
+}
+
+/// Relative CWD validation (`0=OkRoot, 1=OkRelative, 2=ErrNotRelative, 3=ErrTraversal`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures cwd.len() == 0 ==> result == 0
+export c fn aq_bridge_path_validate_relative_cwd(cwd: []u8) u8 {
+    match path_guard::validate_relative_cwd_bytes(cwd) {
+        path_guard::CwdVerdict.OkRoot => return 0
+        path_guard::CwdVerdict.OkRelative => return 1
+        path_guard::CwdVerdict.ErrNotRelative => return 2
+        path_guard::CwdVerdict.ErrTraversal => return 3
+    }
+}
+
+/// Git branch name validation (`0..=10` matching `BranchVerdict`; writes offending byte on `7`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 10
+//@ ensures branch.len() == 0 ==> result == 1
+export c fn aq_bridge_path_validate_git_branch(branch: []u8, out_bad_byte: mut []u8) u8 {
+    let res: path_guard::BranchCheckResult = path_guard::validate_git_branch_name_bytes(branch)
+    if out_bad_byte.len() >= 1 {
+        out_bad_byte[0] = res.bad_byte
+    }
+    match res.verdict {
+        path_guard::BranchVerdict.Ok => return 0
+        path_guard::BranchVerdict.Empty => return 1
+        path_guard::BranchVerdict.AtOnly => return 2
+        path_guard::BranchVerdict.LeadingDash => return 3
+        path_guard::BranchVerdict.EdgeSlash => return 4
+        path_guard::BranchVerdict.TrailingDot => return 5
+        path_guard::BranchVerdict.InvalidSeq => return 6
+        path_guard::BranchVerdict.ForbiddenChar => return 7
+        path_guard::BranchVerdict.EmptyComponent => return 8
+        path_guard::BranchVerdict.DotComponent => return 9
+        path_guard::BranchVerdict.LockComponent => return 10
+    }
+}
+
+/// Reusable workspace-relative lexical path safety check (`path_guard::is_safe_workspace_rel_path`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_path_is_safe_workspace_rel(rel: []u8) bool {
+    return path_guard::is_safe_workspace_rel_path(rel)
+}
+
+/// Trailing incomplete UTF-8 lead sequence length (`0..=3`, `text_scan::utf8_incomplete_tail_len`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 && result <= bs.len()
+export c fn aq_bridge_utf8_incomplete_tail_len(bs: []u8) usize {
+    return text_scan::utf8_incomplete_tail_len(bs)
+}
+
+/// Combining-diacritical accent code point check (`text_scan::is_combining_accent_cp`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_combining_accent_cp(cp: u32) bool {
+    return text_scan::is_combining_accent_cp(cp)
+}
+
+/// Zero-allocation ASCII lowercase fold into `out` (`text_scan::fold_ascii_lower_into`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out.len() < src.len() ==> result == 0
+//@ ensures out.len() >= src.len() ==> result == src.len()
+export c fn aq_bridge_fold_ascii_lower_into(src: []u8, out: mut []u8) usize {
+    return text_scan::fold_ascii_lower_into(src, mut out)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 16 ==> result == null
+//@ ensures tag <= 16 ==> result != null
+fn decode_trouble_kind(tag: u8) ?aq_core::TroubleKind {
+    match tag {
+        0 => return aq_core::TroubleKind.Stopped
+        1 => return aq_core::TroubleKind.NotStarted
+        2 => return aq_core::TroubleKind.TooOften
+        3 => return aq_core::TroubleKind.NotMerged
+        4 => return aq_core::TroubleKind.NotReviewed
+        5 => return aq_core::TroubleKind.Locked
+        6 => return aq_core::TroubleKind.Aside
+        7 => return aq_core::TroubleKind.Waits
+        8 => return aq_core::TroubleKind.Review
+        9 => return aq_core::TroubleKind.Answer
+        10 => return aq_core::TroubleKind.TurnHeld
+        11 => return aq_core::TroubleKind.TakenBack
+        12 => return aq_core::TroubleKind.NeedsWord
+        13 => return aq_core::TroubleKind.Consent
+        14 => return aq_core::TroubleKind.Circle
+        15 => return aq_core::TroubleKind.Limit
+        16 => return aq_core::TroubleKind.SetTime
+        _ => return null
+    }
+}
+
+/// EP-7 / EP-8 / EP-11 `TroubleKind` flags bitmask:
+/// bit 0 (`1`) = `is_asked`, bit 1 (`2`) = `is_news`, bit 2 (`4`) = `is_urgent`, `255` = invalid tag.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 16 ==> result == AQ_BRIDGE_INVALID_TAG
+//@ ensures tag <= 16 ==> result <= 6
+export c fn aq_bridge_trouble_kind_flags(tag: u8) u8 {
+    let k: ?aq_core::TroubleKind = decode_trouble_kind(tag)
+    if k == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    var flags: u8 = 0
+    if k.is_asked() {
+        flags = flags | 1
+    }
+    if k.is_news() {
+        flags = flags | 2
+    }
+    if k.is_urgent() {
+        flags = flags | 4
+    }
+    return flags
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 2 ==> result == null
+//@ ensures tag <= 2 ==> result != null
+fn decode_backlog_task_kind(tag: u8) ?aq_core::BacklogTaskKind {
+    match tag {
+        0 => return aq_core::BacklogTaskKind.Epic
+        1 => return aq_core::BacklogTaskKind.Task
+        2 => return aq_core::BacklogTaskKind.Subtask
+        _ => return null
+    }
+}
+
+/// Backlog task parent assignment hierarchy & cycle rules:
+/// `0=Ok, 1=SelfParent, 2=Cycle, 3=EpicCannotHaveParent, 4=TaskOnlyUnderEpic, 5=SubtaskCannotUnderSubtask, 255=Invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (task_kind_tag > 2 || parent_kind_tag > 2) ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_validate_parent_assignment(
+    is_self: bool,
+    in_ancestors: bool,
+    task_kind_tag: u8,
+    parent_kind_tag: u8,
+) u8 {
+    let tk: ?aq_core::BacklogTaskKind = decode_backlog_task_kind(task_kind_tag)
+    let pk: ?aq_core::BacklogTaskKind = decode_backlog_task_kind(parent_kind_tag)
+    if tk == null || pk == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match aq_core::validate_parent_assignment_rule(is_self, in_ancestors, tk, pk) {
+        aq_core::ParentAssignVerdict.Ok => return 0
+        aq_core::ParentAssignVerdict.SelfParent => return 1
+        aq_core::ParentAssignVerdict.Cycle => return 2
+        aq_core::ParentAssignVerdict.EpicCannotHaveParent => return 3
+        aq_core::ParentAssignVerdict.TaskOnlyUnderEpic => return 4
+        aq_core::ParentAssignVerdict.SubtaskCannotUnderSubtask => return 5
+    }
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

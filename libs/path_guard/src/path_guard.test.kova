@@ -1,0 +1,62 @@
+import std::testing
+
+test "path_guard validate_relative_cwd, git branch hygiene, and workspace containment" {
+    // 1. Relative CWD validation
+    testing::expect(validate_relative_cwd_bytes("".bytes()) == CwdVerdict.OkRoot)
+    testing::expect(validate_relative_cwd_bytes(" . ".bytes()) == CwdVerdict.OkRoot)
+    testing::expect(validate_relative_cwd_bytes("apps/web".bytes()) == CwdVerdict.OkRelative)
+    testing::expect(validate_relative_cwd_bytes("./apps/web/".bytes()) == CwdVerdict.OkRelative)
+    testing::expect(validate_relative_cwd_bytes("/etc".bytes()) == CwdVerdict.ErrNotRelative)
+    testing::expect(validate_relative_cwd_bytes("\\win".bytes()) == CwdVerdict.ErrNotRelative)
+    testing::expect(validate_relative_cwd_bytes("C:\\foo".bytes()) == CwdVerdict.ErrNotRelative)
+    testing::expect(validate_relative_cwd_bytes("../secret".bytes()) == CwdVerdict.ErrTraversal)
+    testing::expect(validate_relative_cwd_bytes("a/../../b".bytes()) == CwdVerdict.ErrTraversal)
+    testing::expect(validate_relative_cwd_bytes("a\\..\\b".bytes()) == CwdVerdict.ErrTraversal)
+    testing::expect(validate_relative_cwd_bytes("a/..b/c".bytes()) == CwdVerdict.OkRelative)
+
+    // 2. Git branch name validation (check-ref-format)
+    testing::expect(
+        validate_git_branch_name_bytes("feat/kova-bridge".bytes()).verdict == BranchVerdict.Ok,
+    )
+    testing::expect(validate_git_branch_name_bytes("".bytes()).verdict == BranchVerdict.Empty)
+    testing::expect(validate_git_branch_name_bytes("@".bytes()).verdict == BranchVerdict.AtOnly)
+    testing::expect(
+        validate_git_branch_name_bytes("-bad".bytes()).verdict == BranchVerdict.LeadingDash,
+    )
+    testing::expect(
+        validate_git_branch_name_bytes("/bad".bytes()).verdict == BranchVerdict.EdgeSlash,
+    )
+    testing::expect(
+        validate_git_branch_name_bytes("bad/".bytes()).verdict == BranchVerdict.EdgeSlash,
+    )
+    testing::expect(
+        validate_git_branch_name_bytes("bad.".bytes()).verdict == BranchVerdict.TrailingDot,
+    )
+    testing::expect(
+        validate_git_branch_name_bytes("a..b".bytes()).verdict == BranchVerdict.InvalidSeq,
+    )
+    testing::expect(
+        validate_git_branch_name_bytes("a@{0}".bytes()).verdict == BranchVerdict.InvalidSeq,
+    )
+    testing::expect(
+        validate_git_branch_name_bytes("a//b".bytes()).verdict == BranchVerdict.InvalidSeq,
+    )
+    let fc: BranchCheckResult = validate_git_branch_name_bytes("a~b".bytes())
+    testing::expect(fc.verdict == BranchVerdict.ForbiddenChar && fc.bad_byte == 126)
+    testing::expect(
+        validate_git_branch_name_bytes("a/.hidden".bytes()).verdict == BranchVerdict.DotComponent,
+    )
+    testing::expect(
+        validate_git_branch_name_bytes("a/ref.lock".bytes()).verdict == BranchVerdict.LockComponent,
+    )
+
+    // 3. Workspace-relative lexical safety (rejects NUL, absolute, `..`, `.git`)
+    testing::expect(is_safe_workspace_rel_path("src/main.rs".bytes()))
+    testing::expect(is_safe_workspace_rel_path("".bytes()))
+    testing::expect(!is_safe_workspace_rel_path("/abs".bytes()))
+    testing::expect(!is_safe_workspace_rel_path("C:/abs".bytes()))
+    testing::expect(!is_safe_workspace_rel_path("src/../secret".bytes()))
+    testing::expect(!is_safe_workspace_rel_path(".git/config".bytes()))
+    testing::expect(!is_safe_workspace_rel_path("sub/.GIT/HEAD".bytes()))
+    testing::expect(is_safe_workspace_rel_path(".github/workflows/ci.yml".bytes()))
+}

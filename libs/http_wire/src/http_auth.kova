@@ -1,0 +1,170 @@
+//! Verified zero-allocation HTTP authentication primitives (`crates/engine/src/auth.rs`):
+//!   - Constant-time byte-slice comparison (`constant_time_eq`) with Z3+cvc5 exact equivalence proof
+//!   - Zero-allocation `Authorization: Bearer <token>` byte-span extraction
+//!   - Zero-allocation `Cookie:` header key lookup
+//!   - Exact session (`<`) and bootstrap (`<=`) expiry boundaries
+
+import std
+
+/// Non-empty `[lo, hi)` byte span inside an input header slice.
+pub struct ByteSpan implements std::Equality {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+/// Constant-time equality over equal-length byte slices (accumulates XOR across every byte without
+/// early exit so secret token comparisons never leak prefix length via timing).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+//@ ensures result <==> (a.len() == b.len() && (forall i in 0..<a.len(): a[i] == b[i]))
+pub fn constant_time_eq(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var diff: u8 = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant (diff == 0) <==> (forall j in 0..<i: a[j] == b[j])
+    //@ decreases n - i
+    for i < n {
+        diff = diff | (a[i] ^ b[i])
+        i += 1
+    }
+    return diff == 0
+}
+
+/// Extracts the trimmed non-empty token span after `"Bearer "` or `"bearer "` in an `Authorization`
+/// header value (`crates/engine/src/auth.rs::extract_header_token`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures auth_val.len() <= 7 ==> result == null
+//@ ensures result != null ==> (result.lo >= 7 && result.lo < result.hi && result.hi <= auth_val.len())
+pub fn extract_bearer_token_span(auth_val: []u8) ?ByteSpan {
+    let n: usize = auth_val.len()
+    if n <= 7 {
+        return null
+    }
+    let b0: u8 = auth_val[0]
+    if (
+        (b0 != 66 && b0 != 98)
+        || auth_val[1] != 101
+        || auth_val[2] != 97
+        || auth_val[3] != 114
+        || auth_val[4] != 101
+        || auth_val[5] != 114
+        || auth_val[6] != 32
+    ) {
+        return null
+    }
+    var lo: usize = 7
+    //@ invariant 7 <= lo && lo <= n
+    //@ decreases n - lo
+    for lo < n && is_ascii_trim_ws(auth_val[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && is_ascii_trim_ws(auth_val[hi - 1]) {
+        hi -= 1
+    }
+    if lo >= hi {
+        return null
+    }
+    return ByteSpan{ lo: lo, hi: hi }
+}
+
+/// Extracts the trimmed non-empty value span for cookie `name` from one `Cookie:` header string
+/// (`crates/engine/src/auth.rs::extract_cookie`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (cookie_header.len() == 0 || name.len() == 0) ==> result == null
+//@ ensures result != null ==> (result.lo < result.hi && result.hi <= cookie_header.len())
+pub fn extract_cookie_value_span(cookie_header: []u8, name: []u8) ?ByteSpan {
+    let n: usize = cookie_header.len()
+    if n == 0 || name.len() == 0 {
+        return null
+    }
+    var pos: usize = 0
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        // Find end of current `;`-delimited cookie pair.
+        var semi: usize = pos
+        //@ invariant pos <= semi && semi <= n
+        //@ decreases n - semi
+        for semi < n && cookie_header[semi] != 59 {
+            semi += 1
+        }
+        // Trim whitespace around pair `[pos, semi)`.
+        var p_lo: usize = pos
+        //@ invariant pos <= p_lo && p_lo <= semi
+        //@ decreases semi - p_lo
+        for p_lo < semi && is_ascii_trim_ws(cookie_header[p_lo]) {
+            p_lo += 1
+        }
+        var p_hi: usize = semi
+        //@ invariant p_lo <= p_hi && p_hi <= semi
+        //@ decreases p_hi - p_lo
+        for p_hi > p_lo && is_ascii_trim_ws(cookie_header[p_hi - 1]) {
+            p_hi -= 1
+        }
+        // Find first `=` inside `[p_lo, p_hi)`.
+        var eq: usize = p_lo
+        //@ invariant p_lo <= eq && eq <= p_hi
+        //@ decreases p_hi - eq
+        for eq < p_hi && cookie_header[eq] != 61 {
+            eq += 1
+        }
+        if eq < p_hi {
+            // Trim key `[p_lo, eq)`.
+            var k_hi: usize = eq
+            //@ invariant p_lo <= k_hi && k_hi <= eq
+            //@ decreases k_hi - p_lo
+            for k_hi > p_lo && is_ascii_trim_ws(cookie_header[k_hi - 1]) {
+                k_hi -= 1
+            }
+            if eq_slice_range(cookie_header, p_lo, k_hi, name) {
+                // Trim value `[eq + 1, p_hi)`.
+                var v_lo: usize = eq + 1
+                //@ invariant eq + 1 <= v_lo && v_lo <= p_hi
+                //@ decreases p_hi - v_lo
+                for v_lo < p_hi && is_ascii_trim_ws(cookie_header[v_lo]) {
+                    v_lo += 1
+                }
+                if v_lo < p_hi {
+                    return ByteSpan{ lo: v_lo, hi: p_hi }
+                }
+            }
+        }
+        if semi < n {
+            pos = semi + 1
+        } else {
+            pos = n
+        }
+    }
+    return null
+}
+
+/// Session expiry boundary (`now_ms < expires_at_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> now_ms < expires_at_ms
+pub fn is_session_active(now_ms: u64, expires_at_ms: u64) bool {
+    return now_ms < expires_at_ms
+}
+
+/// Bootstrap code expiry boundary (`now_ms <= expires_at_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> now_ms <= expires_at_ms
+pub fn is_bootstrap_active(now_ms: u64, expires_at_ms: u64) bool {
+    return now_ms <= expires_at_ms
+}

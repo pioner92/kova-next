@@ -215,4 +215,32 @@ test "http_wire loopback host, bound-port host/origin, CSRF middleware, framing,
     testing::expect(classify_sse_line("id: 42".bytes()) == SseLineKind.Id)
     testing::expect(classify_sse_line("retry: 1000".bytes()) == SseLineKind.Retry)
     testing::expect(classify_sse_line("foo: bar".bytes()) == SseLineKind.Unknown)
+
+    // 5. Auth primitives (constant_time_eq, Bearer token span, Cookie lookup, expiry boundaries)
+    testing::expect(constant_time_eq("secret-123".bytes(), "secret-123".bytes()))
+    testing::expect(!constant_time_eq("secret-123".bytes(), "secret-124".bytes()))
+    testing::expect(!constant_time_eq("secret-123".bytes(), "secret-12".bytes()))
+    testing::expect(constant_time_eq("".bytes(), "".bytes()))
+
+    let b1: ?ByteSpan = extract_bearer_token_span("Bearer  tok_abc  ".bytes())
+    testing::expect(b1 != null && b1.lo == 8 && b1.hi == 15)
+    let b2: ?ByteSpan = extract_bearer_token_span("bearer xyz".bytes())
+    testing::expect(b2 != null && b2.lo == 7 && b2.hi == 10)
+    testing::expect(extract_bearer_token_span("Bearer   ".bytes()) == null)
+    testing::expect(extract_bearer_token_span("Basic abc".bytes()) == null)
+
+    let c1: ?ByteSpan = extract_cookie_value_span(
+        "other=1; aq_session_43120 = sess_tok ; trailing=2".bytes(),
+        "aq_session_43120".bytes(),
+    )
+    testing::expect(c1 != null && c1.lo == 28 && c1.hi == 36)
+    testing::expect(
+        extract_cookie_value_span("aq_session_43120=   ; x=1".bytes(), "aq_session_43120".bytes())
+        == null,
+    )
+    testing::expect(
+        extract_cookie_value_span("aq_session_1=abc".bytes(), "aq_session_2".bytes()) == null,
+    )
+    testing::expect(is_session_active(999, 1000) && !is_session_active(1000, 1000))
+    testing::expect(is_bootstrap_active(1000, 1000) && !is_bootstrap_active(1001, 1000))
 }

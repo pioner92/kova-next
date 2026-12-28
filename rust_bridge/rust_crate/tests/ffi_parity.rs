@@ -841,3 +841,137 @@ fn http_wire_and_batch5_abi_v7() {
     assert_eq!(st.busy_ms, 400);
     assert_eq!(day_activity_idle_until(st, st.last_end_ms), 100);
 }
+
+#[test]
+fn abi_v8_http_auth_path_guard_and_batch6() {
+    use aq_kova_bridge::*;
+    // 1. http_wire auth primitives
+    assert!(http_constant_time_eq(b"tok-1234", b"tok-1234"));
+    assert!(!http_constant_time_eq(b"tok-1234", b"tok-1235"));
+    assert!(!http_constant_time_eq(b"tok-1234", b"tok-123"));
+    assert_eq!(
+        http_extract_bearer_token("Bearer   secret-1  "),
+        Some("secret-1")
+    );
+    assert_eq!(http_extract_bearer_token("bearer tok"), Some("tok"));
+    assert_eq!(http_extract_bearer_token("Basic abc"), None);
+    assert_eq!(http_extract_bearer_token("Bearer   "), None);
+    assert_eq!(
+        http_extract_cookie_value("theme=dark; aq_session = sess_42 ; path=/", "aq_session"),
+        Some("sess_42")
+    );
+    assert_eq!(
+        http_extract_cookie_value("aq_session=; other=1", "aq_session"),
+        None
+    );
+    assert!(http_is_session_active(99, 100));
+    assert!(!http_is_session_active(100, 100));
+    assert!(http_is_bootstrap_active(100, 100));
+    assert!(!http_is_bootstrap_active(101, 100));
+
+    // 2. libs/path_guard
+    assert_eq!(path_validate_relative_cwd("  "), CwdVerdict::OkRoot);
+    assert_eq!(path_validate_relative_cwd("."), CwdVerdict::OkRoot);
+    assert_eq!(
+        path_validate_relative_cwd("apps/web"),
+        CwdVerdict::OkRelative
+    );
+    assert_eq!(
+        path_validate_relative_cwd("/etc/passwd"),
+        CwdVerdict::ErrNotRelative
+    );
+    assert_eq!(
+        path_validate_relative_cwd("C:\\Windows"),
+        CwdVerdict::ErrNotRelative
+    );
+    assert_eq!(
+        path_validate_relative_cwd("apps/../secrets"),
+        CwdVerdict::ErrTraversal
+    );
+
+    assert_eq!(path_validate_git_branch("feat/kova-6"), BranchVerdict::Ok);
+    assert_eq!(path_validate_git_branch(""), BranchVerdict::Empty);
+    assert_eq!(path_validate_git_branch("@"), BranchVerdict::AtOnly);
+    assert_eq!(path_validate_git_branch("-bad"), BranchVerdict::LeadingDash);
+    assert_eq!(path_validate_git_branch("/bad"), BranchVerdict::EdgeSlash);
+    assert_eq!(path_validate_git_branch("bad."), BranchVerdict::TrailingDot);
+    assert_eq!(path_validate_git_branch("a..b"), BranchVerdict::InvalidSeq);
+    assert_eq!(
+        path_validate_git_branch("feat:1"),
+        BranchVerdict::ForbiddenChar(b':')
+    );
+    assert_eq!(
+        path_validate_git_branch("a/.hidden"),
+        BranchVerdict::DotComponent
+    );
+    assert_eq!(
+        path_validate_git_branch("a/b.lock"),
+        BranchVerdict::LockComponent
+    );
+
+    assert!(path_is_safe_workspace_rel("crates/core/src/lib.rs"));
+    assert!(!path_is_safe_workspace_rel(".git/config"));
+    assert!(!path_is_safe_workspace_rel("sub/.GiT/HEAD"));
+    assert!(!path_is_safe_workspace_rel("../escape"));
+    assert!(!path_is_safe_workspace_rel("foo\0bar"));
+
+    // 3. libs/text_scan + aq_pilot/core Batch Kova-6
+    assert_eq!(utf8_incomplete_tail_len(b"hello"), 0);
+    assert_eq!(utf8_incomplete_tail_len(&[b'a', 0xC3]), 1);
+    assert_eq!(utf8_incomplete_tail_len(&[b'a', 0xE2, 0x82]), 2);
+    assert_eq!(utf8_incomplete_tail_len(&[b'a', 0xF0, 0x9F, 0x98]), 3);
+    assert_eq!(utf8_incomplete_tail_len("é".as_bytes()), 0);
+    assert!(is_combining_accent_cp(0x0301));
+    assert!(!is_combining_accent_cp('a' as u32));
+    let mut folded = [0u8; 16];
+    let n = fold_ascii_lower_into(b"AbC-123!", &mut folded);
+    assert_eq!(&folded[..n], b"abc-123!");
+
+    let ans = trouble_kind_flags(TroubleKindTag::Answer);
+    assert!(ans.is_asked && !ans.is_news && !ans.is_urgent);
+    let stopped = trouble_kind_flags(TroubleKindTag::Stopped);
+    assert!(!stopped.is_asked && stopped.is_news && stopped.is_urgent);
+    let set_time = trouble_kind_flags(TroubleKindTag::SetTime);
+    assert!(!set_time.is_asked && !set_time.is_news && !set_time.is_urgent);
+    assert_eq!(raw_trouble_kind_flags_tag(17), 255);
+
+    assert_eq!(
+        validate_parent_assignment(true, false, BacklogTaskKind::Task, BacklogTaskKind::Epic),
+        ParentAssignVerdict::SelfParent
+    );
+    assert_eq!(
+        validate_parent_assignment(false, true, BacklogTaskKind::Task, BacklogTaskKind::Epic),
+        ParentAssignVerdict::Cycle
+    );
+    assert_eq!(
+        validate_parent_assignment(false, false, BacklogTaskKind::Epic, BacklogTaskKind::Epic),
+        ParentAssignVerdict::EpicCannotHaveParent
+    );
+    assert_eq!(
+        validate_parent_assignment(false, false, BacklogTaskKind::Task, BacklogTaskKind::Epic),
+        ParentAssignVerdict::Ok
+    );
+    assert_eq!(
+        validate_parent_assignment(false, false, BacklogTaskKind::Task, BacklogTaskKind::Task),
+        ParentAssignVerdict::TaskOnlyUnderEpic
+    );
+    assert_eq!(
+        validate_parent_assignment(
+            false,
+            false,
+            BacklogTaskKind::Subtask,
+            BacklogTaskKind::Subtask
+        ),
+        ParentAssignVerdict::SubtaskCannotUnderSubtask
+    );
+    assert_eq!(
+        validate_parent_assignment(
+            false,
+            false,
+            BacklogTaskKind::Subtask,
+            BacklogTaskKind::Task
+        ),
+        ParentAssignVerdict::Ok
+    );
+    assert_eq!(raw_validate_parent_assignment_tags(3, 0), 255);
+}

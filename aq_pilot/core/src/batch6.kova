@@ -1,0 +1,119 @@
+//! Verified Batch Kova-6 domain policies:
+//!   - `epics/trouble.rs`: `TroubleKind::{is_asked, is_news, is_urgent}` (EP-7, EP-8, EP-11)
+//!   - `backlog/rules.rs`: `validate_parent_assignment` hierarchy & cycle rules
+
+import std
+
+/// Exact variants of `crates/core/src/epics/trouble.rs::TroubleKind`.
+pub enum TroubleKind implements std::Equality {
+    Stopped,
+    NotStarted,
+    TooOften,
+    NotMerged,
+    NotReviewed,
+    Locked,
+    Aside,
+    Waits,
+    Review,
+    Answer,
+    TurnHeld,
+    TakenBack,
+    NeedsWord,
+    Consent,
+    Circle,
+    Limit,
+    SetTime,
+}
+
+/// The person has the question already, and nobody else can answer it (EP-7).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (k == TroubleKind.Answer || k == TroubleKind.Consent)
+pub fn (k: TroubleKind).is_asked() bool {
+    return k == TroubleKind.Answer || k == TroubleKind.Consent
+}
+
+/// Whether whoever ordered the run learns something from it: a set time needs nobody (EP-8).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures k.is_asked() ==> !result
+//@ ensures k == TroubleKind.SetTime ==> !result
+//@ ensures result <==> (!k.is_asked() && k != TroubleKind.SetTime)
+pub fn (k: TroubleKind).is_news() bool {
+    return !k.is_asked() && k != TroubleKind.SetTime
+}
+
+/// Something went wrong, so it is told while the others still go on (EP-11).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> k.is_news()
+//@ ensures result ==> !k.is_asked()
+pub fn (k: TroubleKind).is_urgent() bool {
+    match k {
+        TroubleKind.Stopped,
+        TroubleKind.NotStarted,
+        TroubleKind.TooOften,
+        TroubleKind.NotMerged,
+        TroubleKind.NotReviewed,
+        TroubleKind.TurnHeld => return true
+        _ => return false
+    }
+}
+
+/// Exact variants of `crates/core/src/backlog/types.rs::TaskKind`.
+pub enum BacklogTaskKind implements std::Equality {
+    Epic,
+    Task,
+    Subtask,
+}
+
+/// Verdict for `crates/core/src/backlog/rules.rs::validate_parent_assignment`.
+pub enum ParentAssignVerdict implements std::Equality {
+    Ok,
+    SelfParent,
+    Cycle,
+    EpicCannotHaveParent,
+    TaskOnlyUnderEpic,
+    SubtaskCannotUnderSubtask,
+}
+
+/// Validates task parent assignment rules (self-parent, ancestor cycle, and kind hierarchy).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_self ==> result == ParentAssignVerdict.SelfParent
+//@ ensures (!is_self && in_ancestors) ==> result == ParentAssignVerdict.Cycle
+//@ ensures (!is_self && !in_ancestors && task_kind == BacklogTaskKind.Epic) ==> result == ParentAssignVerdict.EpicCannotHaveParent
+//@ ensures (!is_self && !in_ancestors && task_kind == BacklogTaskKind.Task && parent_kind == BacklogTaskKind.Epic) ==> result == ParentAssignVerdict.Ok
+//@ ensures (!is_self && !in_ancestors && task_kind == BacklogTaskKind.Subtask && parent_kind == BacklogTaskKind.Subtask) ==> result == ParentAssignVerdict.SubtaskCannotUnderSubtask
+pub fn validate_parent_assignment_rule(
+    is_self: bool,
+    in_ancestors: bool,
+    task_kind: BacklogTaskKind,
+    parent_kind: BacklogTaskKind,
+) ParentAssignVerdict {
+    if is_self {
+        return ParentAssignVerdict.SelfParent
+    }
+    if in_ancestors {
+        return ParentAssignVerdict.Cycle
+    }
+    match task_kind {
+        BacklogTaskKind.Epic => return ParentAssignVerdict.EpicCannotHaveParent
+        BacklogTaskKind.Task => {
+            if parent_kind == BacklogTaskKind.Epic {
+                return ParentAssignVerdict.Ok
+            }
+            return ParentAssignVerdict.TaskOnlyUnderEpic
+        }
+        BacklogTaskKind.Subtask => {
+            if parent_kind == BacklogTaskKind.Subtask {
+                return ParentAssignVerdict.SubtaskCannotUnderSubtask
+            }
+            return ParentAssignVerdict.Ok
+        }
+    }
+}

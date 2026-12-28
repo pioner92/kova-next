@@ -1,0 +1,301 @@
+//! Verified zero-allocation path traversal defense, relative CWD validation, and Git branch ref
+//! hygiene (`check-ref-format`).
+//!
+//! Mirrors `crates/core/src/ops/commands.rs::validate_relative_cwd`,
+//! `crates/core/src/backlog/rules.rs::validate_git_branch_name`, and reusable workspace-relative
+//! path containment checks with full Z3+cvc5 panic-freedom & security proofs.
+
+import std
+
+/// Verdict for `validate_relative_cwd_check` (`crates/core/src/ops/commands.rs`).
+pub enum CwdVerdict implements std::Equality {
+    /// Empty or `"."` — resolves to workspace root `"."`.
+    OkRoot,
+    /// Valid relative subdirectory path (zero traversal segments).
+    OkRelative,
+    /// Rejected: starts with `/`, `\`, or a Windows drive prefix like `C:`.
+    ErrNotRelative,
+    /// Rejected: contains a `..` path traversal segment.
+    ErrTraversal,
+}
+
+/// Exact verdict for `validate_git_branch_name_bytes` (`crates/core/src/backlog/rules.rs`).
+pub enum BranchVerdict implements std::Equality {
+    Ok,
+    Empty,
+    AtOnly,
+    LeadingDash,
+    EdgeSlash,
+    TrailingDot,
+    InvalidSeq,
+    ForbiddenChar,
+    EmptyComponent,
+    DotComponent,
+    LockComponent,
+}
+
+/// Result of branch validation including the exact offending ASCII byte on `ForbiddenChar`.
+pub struct BranchCheckResult implements std::Equality {
+    pub verdict: BranchVerdict,
+    pub bad_byte: u8,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12)
+fn is_pg_ws(b: u8) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn is_pg_alpha(b: u8) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= bs.len()
+fn pg_trim_lo(bs: []u8) usize {
+    let n: usize = bs.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && is_pg_ws(bs[lo]) {
+        lo += 1
+    }
+    return lo
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= bs.len()
+//@ ensures lo <= result && result <= bs.len()
+fn pg_trim_hi(bs: []u8, lo: usize) usize {
+    var hi: usize = bs.len()
+    //@ invariant lo <= hi && hi <= bs.len()
+    //@ decreases hi - lo
+    for hi > lo && is_pg_ws(bs[hi - 1]) {
+        hi -= 1
+    }
+    return hi
+}
+
+/// Returns `true` iff `bs[lo..<hi]` starts with a Windows drive prefix (`[A-Za-z]:`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > bs.len() || hi - lo < 2) ==> !result
+pub fn is_windows_drive_range(bs: []u8, lo: usize, hi: usize) bool {
+    if lo > hi || hi > bs.len() || hi - lo < 2 {
+        return false
+    }
+    return is_pg_alpha(bs[lo]) && bs[lo + 1] == 58
+}
+
+/// Validates that `cwd` is a safe relative directory path with no absolute prefix or `..` traversal
+/// segments (`crates/core/src/ops/commands.rs::validate_relative_cwd`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cwd.len() == 0 ==> result == CwdVerdict.OkRoot
+pub fn validate_relative_cwd_bytes(cwd: []u8) CwdVerdict {
+    let lo: usize = pg_trim_lo(cwd)
+    let hi: usize = pg_trim_hi(cwd, lo)
+    let len: usize = hi - lo
+    if len == 0 || (len == 1 && cwd[lo] == 46) {
+        return CwdVerdict.OkRoot
+    }
+    if cwd[lo] == 47 || cwd[lo] == 92 || is_windows_drive_range(cwd, lo, hi) {
+        return CwdVerdict.ErrNotRelative
+    }
+    // Check every `/` or `\` separated segment for exact `".."`.
+    var pos: usize = lo
+    //@ invariant lo <= pos && pos <= hi
+    //@ decreases hi - pos
+    for pos < hi {
+        var seg_end: usize = pos
+        //@ invariant pos <= seg_end && seg_end <= hi
+        //@ decreases hi - seg_end
+        for seg_end < hi && cwd[seg_end] != 47 && cwd[seg_end] != 92 {
+            seg_end += 1
+        }
+        if seg_end - pos == 2 && cwd[pos] == 46 && cwd[pos + 1] == 46 {
+            return CwdVerdict.ErrTraversal
+        }
+        if seg_end < hi {
+            pos = seg_end + 1
+        } else {
+            pos = hi
+        }
+    }
+    return CwdVerdict.OkRelative
+}
+
+/// Returns `true` iff `b` is forbidden anywhere in a Git branch name (`check-ref-format`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn is_forbidden_branch_byte(b: u8) bool {
+    return (
+        b <= 32
+        || b == 127
+        || b == 126
+        || b == 94
+        || b == 58
+        || b == 63
+        || b == 42
+        || b == 91
+        || b == 92
+    )
+}
+
+/// Validates a Git branch name with exact 1:1 error parity against
+/// `crates/core/src/backlog/rules.rs::validate_git_branch_name`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures branch.len() == 0 ==> result.verdict == BranchVerdict.Empty
+//@ ensures (branch.len() == 1 && branch[0] == 64) ==> result.verdict == BranchVerdict.AtOnly
+//@ ensures (branch.len() > 0 && branch[0] == 45) ==> result.verdict == BranchVerdict.LeadingDash
+pub fn validate_git_branch_name_bytes(branch: []u8) BranchCheckResult {
+    let n: usize = branch.len()
+    if n == 0 {
+        return BranchCheckResult{ verdict: BranchVerdict.Empty, bad_byte: 0 }
+    }
+    if n == 1 && branch[0] == 64 {
+        return BranchCheckResult{ verdict: BranchVerdict.AtOnly, bad_byte: 0 }
+    }
+    if branch[0] == 45 {
+        return BranchCheckResult{ verdict: BranchVerdict.LeadingDash, bad_byte: 0 }
+    }
+    if branch[0] == 47 || branch[n - 1] == 47 {
+        return BranchCheckResult{ verdict: BranchVerdict.EdgeSlash, bad_byte: 0 }
+    }
+    if branch[n - 1] == 46 {
+        return BranchCheckResult{ verdict: BranchVerdict.TrailingDot, bad_byte: 0 }
+    }
+    // Check forbidden 2-byte sequences: `..`, `@{`, `//`.
+    if n >= 2 {
+        let limit: usize = n - 1
+        var i: usize = 0
+        //@ invariant i <= limit
+        //@ decreases limit - i
+        for i < limit {
+            let b0: u8 = branch[i]
+            let b1: u8 = branch[i + 1]
+            if (b0 == 46 && b1 == 46) || (b0 == 64 && b1 == 123) || (b0 == 47 && b1 == 47) {
+                return BranchCheckResult{ verdict: BranchVerdict.InvalidSeq, bad_byte: 0 }
+            }
+            i += 1
+        }
+    }
+    // Check forbidden individual ASCII bytes (control, space, ~ ^ : ? * [ \).
+    var ci: usize = 0
+    //@ invariant ci <= n
+    //@ decreases n - ci
+    for ci < n {
+        let b: u8 = branch[ci]
+        if is_forbidden_branch_byte(b) {
+            return BranchCheckResult{ verdict: BranchVerdict.ForbiddenChar, bad_byte: b }
+        }
+        ci += 1
+    }
+    // Check every `/`-separated component: non-empty, not starting with `.`, not ending with `.lock`.
+    var pos: usize = 0
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        var end: usize = pos
+        //@ invariant pos <= end && end <= n
+        //@ decreases n - end
+        for end < n && branch[end] != 47 {
+            end += 1
+        }
+        let clen: usize = end - pos
+        if clen == 0 {
+            return BranchCheckResult{ verdict: BranchVerdict.EmptyComponent, bad_byte: 0 }
+        }
+        if branch[pos] == 46 {
+            return BranchCheckResult{ verdict: BranchVerdict.DotComponent, bad_byte: 0 }
+        }
+        if (
+            clen >= 5
+            && branch[end - 5] == 46
+            && branch[end - 4] == 108
+            && branch[end - 3] == 111
+            && branch[end - 2] == 99
+            && branch[end - 1] == 107
+        ) {
+            return BranchCheckResult{ verdict: BranchVerdict.LockComponent, bad_byte: 0 }
+        }
+        if end < n {
+            pos = end + 1
+        } else {
+            pos = n
+        }
+    }
+    return BranchCheckResult{ verdict: BranchVerdict.Ok, bad_byte: 0 }
+}
+
+/// Reusable workspace-relative lexical safety predicate: rejects NUL bytes, absolute paths (`/`,
+/// `\`, Windows drive), `..` traversal, and any case-insensitive `.git` path component.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (rel.len() > 0 && (rel[0] == 47 || rel[0] == 92 || rel[0] == 0)) ==> !result
+pub fn is_safe_workspace_rel_path(rel: []u8) bool {
+    let n: usize = rel.len()
+    if n == 0 {
+        return true
+    }
+    if rel[0] == 47 || rel[0] == 92 || rel[0] == 0 || is_windows_drive_range(rel, 0, n) {
+        return false
+    }
+    // Reject any embedded NUL byte.
+    var ni: usize = 0
+    //@ invariant ni <= n
+    //@ decreases n - ni
+    for ni < n {
+        if rel[ni] == 0 {
+            return false
+        }
+        ni += 1
+    }
+    // Check every `/` or `\` separated segment for `..` or case-insensitive `.git`.
+    var pos: usize = 0
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        var end: usize = pos
+        //@ invariant pos <= end && end <= n
+        //@ decreases n - end
+        for end < n && rel[end] != 47 && rel[end] != 92 {
+            end += 1
+        }
+        let slen: usize = end - pos
+        if slen == 2 && rel[pos] == 46 && rel[pos + 1] == 46 {
+            return false
+        }
+        if (
+            slen == 4
+            && rel[pos] == 46
+            && (rel[pos + 1] | 32) == 103
+            && (rel[pos + 2] | 32) == 105
+            && (rel[pos + 3] | 32) == 116
+        ) {
+            return false
+        }
+        if end < n {
+            pos = end + 1
+        } else {
+            pos = n
+        }
+    }
+    return true
+}
