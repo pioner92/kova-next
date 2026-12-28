@@ -1,0 +1,320 @@
+//! Experiment 2 (Kova): Apple Silicon M3 Max 128-byte cache-line locality & hierarchy.
+//!
+//! 1) `aos-soa`: Compares scanning a hot `u64` counter inside a 128-byte struct
+//!    (1 full M3 Max cache line per element, 32 MiB total -> spills 16 MiB L2)
+//!    and a Z3-proved 128-byte-strided flat array (`scan_aos_flat`) against a
+//!    Structure-of-Arrays hot `[]u64` array (`scan_soa_scalar` and `scan_soa_4way`,
+//!    16 elements per 128B cache line, 2 MiB total -> fits inside 16 MiB P-core L2).
+//! 2) `latency`: Z3-proved pointer-chasing latency staircase at 128-byte stride from
+//!    4 KiB to 64 MiB using a deterministic Sattolo single-cycle permutation,
+//!    exposing M3 Max P-core L1D (128 KiB), L2 (16 MiB), and SLC/RAM knees.
+
+import std
+import std::stdout
+import std::time
+
+pub struct Record128 {
+    pub hot: u64,
+    pub c1: u64,
+    pub c2: u64,
+    pub c3: u64,
+    pub c4: u64,
+    pub c5: u64,
+    pub c6: u64,
+    pub c7: u64,
+    pub c8: u64,
+    pub c9: u64,
+    pub c10: u64,
+    pub c11: u64,
+    pub c12: u64,
+    pub c13: u64,
+    pub c14: u64,
+    pub c15: u64,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn scan_aos_struct(records: []Record128) u64 {
+    let n: usize = records.len()
+    var acc: u64 = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        acc +%= records[i].hot
+        i += 1
+    }
+    return acc
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn scan_aos_128b_proved(words: []u64) u64 {
+    let n: usize = words.len()
+    let whole: usize = n - (n % 16)
+    var acc: u64 = 0
+    var i: usize = 0
+    //@ invariant i <= whole
+    //@ invariant whole <= n
+    //@ invariant (i % 16) == 0
+    //@ invariant (whole % 16) == 0
+    //@ decreases whole - i
+    for i < whole {
+        acc +%= words[i]
+        i += 16
+    }
+    return acc
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn scan_soa_scalar(hots: []u64) u64 {
+    let n: usize = hots.len()
+    var acc: u64 = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        acc +%= hots[i]
+        i += 1
+    }
+    return acc
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn scan_soa_4way(hots: []u64) u64 {
+    let n: usize = hots.len()
+    let whole4: usize = n - (n % 4)
+    var a0: u64 = 0
+    var a1: u64 = 0
+    var a2: u64 = 0
+    var a3: u64 = 0
+    var i: usize = 0
+    //@ invariant i <= whole4
+    //@ invariant whole4 <= n
+    //@ invariant (i % 4) == 0
+    //@ invariant (whole4 % 4) == 0
+    //@ decreases whole4 - i
+    for i < whole4 {
+        a0 +%= hots[i]
+        a1 +%= hots[i + 1]
+        a2 +%= hots[i + 2]
+        a3 +%= hots[i + 3]
+        i += 4
+    }
+    var acc: u64 = (a0 +% a1) +% (a2 +% a3)
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        acc +%= hots[i]
+        i += 1
+    }
+    return acc
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn pointer_chase_proved(table: []u64, steps: usize) u64 {
+    let n: usize = table.len()
+    if n == 0 {
+        return 0
+    }
+    var idx: usize = 0
+    var s: usize = 0
+    //@ invariant s <= steps
+    //@ invariant idx < n
+    //@ decreases steps - s
+    for s < steps {
+        let nxt: usize = usize(table[idx])
+        if nxt >= n {
+            break
+        }
+        idx = nxt
+        s += 1
+    }
+    return u64(idx)
+}
+
+fn build_sattolo_cycle(num_lines: usize, stride_u64: usize) List<u64> {
+    var perm = List<usize>.new()
+    perm->reserve(num_lines)
+    for i in 0..<num_lines {
+        perm->push(i)
+    }
+    var state: u64 = 0x9E3779B97F4A7C15
+    var i: usize = num_lines
+    for i > 1 {
+        i -= 1
+        state ^= state >> 12
+        state ^= state << 25
+        state ^= state >> 27
+        let r: u64 = state *% 0x2545F4914F6CDD1D
+        let j: usize = usize(r % u64(i))
+        let tmp: usize = perm[i]
+        perm[i] = perm[j]
+        perm[j] = tmp
+    }
+    let total_u64: usize = num_lines * stride_u64
+    var table = List<u64>.new()
+    table->reserve(total_u64)
+    for _ in 0..<total_u64 {
+        table->push(0)
+    }
+    for k in 0..<num_lines {
+        let cur: usize = perm[k]
+        let nxt: usize = perm[(k + 1) % num_lines]
+        table[cur * stride_u64] = u64(nxt * stride_u64)
+    }
+    return table
+}
+
+fn run_aos_soa(io: std::Io) !std::IoError {
+    let n: usize = 262144
+    let passes: usize = 40
+    var aos = List<Record128>.new()
+    var aos_flat = List<u64>.new()
+    var soa = List<u64>.new()
+    aos->reserve(n)
+    aos_flat->reserve(n * 16)
+    soa->reserve(n)
+    var s: u64 = 0x9E3779B97F4A7C15
+    for i in 0..<n {
+        s ^= s >> 12
+        s ^= s << 25
+        s ^= s >> 27
+        let v: u64 = s *% 0x2545F4914F6CDD1D
+        let iv: u64 = u64(i)
+        aos->push(
+            Record128{
+                hot: v,
+                c1: iv,
+                c2: iv +% 1,
+                c3: iv +% 2,
+                c4: iv +% 3,
+                c5: iv +% 4,
+                c6: iv +% 5,
+                c7: iv +% 6,
+                c8: iv +% 7,
+                c9: iv +% 8,
+                c10: iv +% 9,
+                c11: iv +% 10,
+                c12: iv +% 11,
+                c13: iv +% 12,
+                c14: iv +% 13,
+                c15: iv +% 14,
+            },
+        )
+        aos_flat->push(v)
+        for pad in 0..<15 {
+            aos_flat->push(iv +% u64(pad))
+        }
+        soa->push(v)
+    }
+
+    let warm: u64 = (
+        scan_aos_struct(aos)
+        +% scan_aos_128b_proved(aos_flat)
+        +% scan_soa_scalar(soa)
+        +% scan_soa_4way(soa)
+    )
+
+    let t0: std::Instant = time::monotonic(io)
+    var acc_aos_struct: u64 = 0
+    for p in 0..<passes {
+        acc_aos_struct +%= scan_aos_struct(aos) +% u64(p)
+    }
+    let dt_aos_struct_ns: i64 = (time::monotonic(io) - t0) / 1ns
+
+    let t1: std::Instant = time::monotonic(io)
+    var acc_aos_flat: u64 = 0
+    for p in 0..<passes {
+        acc_aos_flat +%= scan_aos_128b_proved(aos_flat) +% u64(p)
+    }
+    let dt_aos_flat_ns: i64 = (time::monotonic(io) - t1) / 1ns
+
+    let t2: std::Instant = time::monotonic(io)
+    var acc_soa_scalar: u64 = 0
+    for p in 0..<passes {
+        acc_soa_scalar +%= scan_soa_scalar(soa) +% u64(p)
+    }
+    let dt_soa_scalar_ns: i64 = (time::monotonic(io) - t2) / 1ns
+
+    let t3: std::Instant = time::monotonic(io)
+    var acc_soa_4way: u64 = 0
+    for p in 0..<passes {
+        acc_soa_4way +%= scan_soa_4way(soa) +% u64(p)
+    }
+    let dt_soa_4way_ns: i64 = (time::monotonic(io) - t3) / 1ns
+
+    if (
+        acc_aos_struct != acc_aos_flat
+        || acc_aos_struct != acc_soa_scalar
+        || acc_aos_struct != acc_soa_4way
+        || warm == 0
+    ) {
+        try stdout::print(
+            "ERROR: checksum mismatch aos=${acc_aos_struct} flat=${acc_aos_flat} soa=${acc_soa_scalar}\n",
+            io,
+        )
+        return
+    }
+    try stdout::print(
+        "aos_soa\tn=${n}\tpasses=${passes}\trecord_bytes=128\taos_struct_ns=${dt_aos_struct_ns}\taos_128b_proved_ns=${dt_aos_flat_ns}\tsoa_scalar_ns=${dt_soa_scalar_ns}\tsoa_4way_ns=${dt_soa_4way_ns}\tchecksum=${acc_aos_struct}\n",
+        io,
+    )
+}
+
+fn run_latency(io: std::Io) !std::IoError {
+    let sizes_kib: [14]usize = [
+        4,
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        8192,
+        16384,
+        32768,
+        65536,
+    ]
+    let stride_u64: usize = 16
+    let steps: usize = 4000000
+    try stdout::print("size_kib\tnum_lines_128b\tsteps\telapsed_ns\tsink\n", io)
+    for kib in sizes_kib {
+        let bytes: usize = kib * 1024
+        let num_lines: usize = bytes / 128
+        let table: List<u64> = build_sattolo_cycle(num_lines, stride_u64)
+        let w: u64 = pointer_chase_proved(table, 200000)
+        let t0: std::Instant = time::monotonic(io)
+        let sink: u64 = pointer_chase_proved(table, steps) +% (w & 1)
+        let dt_ns: i64 = (time::monotonic(io) - t0) / 1ns
+        try stdout::print("${kib}\t${num_lines}\t${steps}\t${dt_ns}\t${sink}\n", io)
+    }
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 2 {
+        try stdout::print("usage: cache_locality <aos-soa|latency>\n", io)
+        return
+    }
+    let mode: String = args[1]
+    if mode == "aos-soa" {
+        try run_aos_soa(io)
+        return
+    }
+    if mode == "latency" {
+        try run_latency(io)
+        return
+    }
+    try stdout::print("unknown mode: ${mode}\n", io)
+}

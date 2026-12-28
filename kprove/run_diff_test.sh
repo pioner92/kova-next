@@ -1,19 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <file.kova>"
+SEED_ARG=""
+SKIP_SMT=0
+SRC=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --seed=*|--replay=*)
+      SEED_ARG="$1"
+      shift
+      ;;
+    --skip-smt)
+      SKIP_SMT=1
+      shift
+      ;;
+    *)
+      SRC="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$SRC" ]]; then
+  echo "usage: $0 [--seed=<u64>|--replay=<u64>] [--skip-smt] <file.kova>"
   exit 2
 fi
 
-SRC="$1"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KPROVE="${KPROVE:-$ROOT/kprove/kova-out/release/kprove}"
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/kprove_diff_XXXXXX")"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-echo "=== 1. Formal SMT proof ($SRC) ==="
-"$KPROVE" "$SRC"
+if [[ "$SKIP_SMT" -eq 0 ]]; then
+  echo "=== 1. Formal SMT proof ($SRC) ==="
+  "$KPROVE" "$SRC"
+fi
 
 mkdir -p "$TMPDIR/src"
 cat > "$TMPDIR/kova.toml" << 'EOF'
@@ -22,8 +43,12 @@ version = "0.1.0"
 EOF
 cp "$SRC" "$TMPDIR/src/subject.kova"
 
-echo "=== 2. Generating property tests from //@ contracts ==="
-EMIT_OUT="$("$KPROVE" --emit-tests="$TMPDIR/src/subject_prop.test.kova" "$TMPDIR/src/subject.kova")"
+echo "=== 2. Generating property tests from //@ contracts ${SEED_ARG:+($SEED_ARG)} ==="
+if [[ -n "$SEED_ARG" ]]; then
+  EMIT_OUT="$("$KPROVE" --emit-tests="$TMPDIR/src/subject_prop.test.kova" "$SEED_ARG" "$TMPDIR/src/subject.kova")"
+else
+  EMIT_OUT="$("$KPROVE" --emit-tests="$TMPDIR/src/subject_prop.test.kova" "$TMPDIR/src/subject.kova")"
+fi
 echo "$EMIT_OUT"
 
 # R3-025: Fail closed if 0 tests or 0 assertions were emitted, or if any assertion was untranslated.

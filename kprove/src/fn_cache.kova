@@ -21,7 +21,7 @@ import std::fs
 import kova_compiler::checked
 import kova_compiler::lexer
 
-pub const FN_CACHE_SCHEMA: String = "kprove-fn-v3"
+pub const FN_CACHE_SCHEMA: String = "kprove-fn-v4"
 
 pub struct UnitTypeFingerprints {
     pub types_digest: String,
@@ -223,6 +223,15 @@ fn (unit: LoadedUnit).fn_contract_fingerprint(bound: BoundContracts, fn_row: usi
         for c in fcs.consumes {
             out->append("|CON:${c.raw}")
         }
+        if fcs.is_lemma != null {
+            out->append("|LEMMA")
+        }
+        for g in fcs.ghost_ops {
+            out->append("|GHOST:${g.raw}")
+        }
+        for u in fcs.lemma_uses {
+            out->append("|USE:${u.raw}")
+        }
     }
     return out
 }
@@ -395,6 +404,27 @@ pub fn (unit: LoadedUnit).fn_modular_key(
         }
         if fcs_opt.equivalent != null {
             helper_names->add(fcs_opt.equivalent.text_arg.clone())
+        }
+        for g in fcs_opt.ghost_ops {
+            bound.arena.collect_contract_helper_names(g.expr, mut helper_names)
+        }
+        let ffile_lu: String = String.over(unit.module.text(f.file)).clone()
+        let fmod_lu: String
+        if f.module != null {
+            fmod_lu = String.over(unit.module.text(f.module)).clone()
+        } else {
+            fmod_lu = unit.file_module_name(ffile_lu)
+        }
+        for u in fcs_opt.lemma_uses {
+            bound.arena.collect_contract_helper_names(u.expr, mut helper_names)
+            let lrow: ?usize = unit.resolve_lemma_row(bound, fmod_lu, u.text_arg)
+            if lrow == null {
+                return null
+            }
+            if lrow != fn_row && !callee_rows.contains(lrow) {
+                callee_rows->add(lrow)
+                callee_sigs->push(unit.fn_contract_fingerprint(bound, lrow))
+            }
         }
     }
     for kv in bound.by_struct.entries() {
@@ -798,6 +828,13 @@ pub fn (unit: LoadedUnit).compute_affected_rows(
         }
         if fcs.equivalent != null {
             refs->add(fcs.equivalent.text_arg.clone())
+        }
+        for u in fcs.lemma_uses {
+            refs->add(u.text_arg.clone())
+            bound.arena.collect_contract_helper_names(u.expr, mut refs)
+        }
+        for g in fcs.ghost_ops {
+            bound.arena.collect_contract_helper_names(g.expr, mut refs)
         }
         for nm in refs.items() {
             if changed_names.contains(nm) {

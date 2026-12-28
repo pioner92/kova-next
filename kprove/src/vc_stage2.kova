@@ -1565,8 +1565,10 @@ fn (ctx: mut VerifierCtx)->merge_live_branches(
         return
     }
     if live_branches.len() == 1 {
-        env.path_cond = live_branches[0].path_cond.clone()
-        env.locals = live_branches[0].clone_env().locals
+        let single: SymEnv = live_branches[0].clone_env()
+        env.path_cond = own single.path_cond
+        env.locals = own single.locals
+        env.ghosts = own single.ghosts
         env.terminated = false
         return
     }
@@ -1596,8 +1598,29 @@ fn (ctx: mut VerifierCtx)->merge_live_branches(
         let merged_v: Sval = ctx->merge_svals(path_conds, vals)
         merged_locals->put(loc_id, own merged_v)
     }
+    // Stage 5A: Merge ghost variables present in all live branches using the same ite join!
+    var merged_ghosts = Map<String, Sval>.new()
+    for gkv in live_branches[0].ghosts.entries() {
+        var all_g: bool = true
+        for br in live_branches {
+            if !br.ghosts.contains(gkv.key) {
+                all_g = false
+                break
+            }
+        }
+        if !all_g {
+            continue
+        }
+        var gvals = List<Sval>.new()
+        for br in live_branches {
+            gvals->push(br.ghosts.at(gkv.key).clone_val())
+        }
+        let mg: Sval = ctx->merge_svals(path_conds, gvals)
+        merged_ghosts->put(gkv.key.clone(), own mg)
+    }
     env.path_cond = own merged_path_sym
     env.locals = own merged_locals
+    env.ghosts = own merged_ghosts
     env.terminated = false
 }
 
@@ -2047,6 +2070,35 @@ fn (ctx: mut VerifierCtx)->exec_loop(
         }
     }
 
+    // Stage 5A: Havoc any ghost variable updated inside this loop body!
+    let loop_fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
+    var g_end_ln: u32 = loop_line + 1
+    if body_end != null {
+        g_end_ln = body_end.line
+    }
+    let mod_ghosts: List<String> = collect_ghost_sets_in_range(loop_fcs_opt, loop_line, g_end_ln)
+    for gname in mod_ghosts {
+        let prev_g: ?Sval = ind_env.ghosts.get(gname)
+        if prev_g != null {
+            match prev_g {
+                Sval.Int => {
+                    let sym: String = ctx->fresh("loop_ghost_${gname}")
+                    ctx.decls->push("(declare-const ${sym} Int)")
+                    ind_env.ghosts->put(
+                        gname.clone(),
+                        Sval.Int{ smt: own sym, kind: IntKind.Isize },
+                    )
+                }
+                Sval.Bool => {
+                    let sym: String = ctx->fresh("loop_ghost_${gname}")
+                    ctx.decls->push("(declare-const ${sym} Bool)")
+                    ind_env.ghosts->put(gname.clone(), Sval.Bool{ smt: own sym })
+                }
+                _ => {}
+            }
+        }
+    }
+
     // 3. Assume all invariants on the arbitrary state
     let ind_scope: Map<String, Sval> = unit.build_local_name_scope(body, ind_env)
     var all_inv_smt: String = "true"
@@ -2338,6 +2390,39 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
     body_env.path_cond = smt_and(body_env.path_cond, c_bounds)
     if rng.counter != null {
         body_env.locals->put(rng.counter, Sval.Int{ smt: c_sym.clone(), kind: ik })
+    }
+
+    // Stage 5A: Havoc any ghost variable updated inside this range loop body!
+    let rng_fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
+    var rg_end_ln: u32 = loop_line + 1
+    if rng.body_end != null {
+        rg_end_ln = rng.body_end.line
+    }
+    let rng_mod_ghosts: List<String> = collect_ghost_sets_in_range(
+        rng_fcs_opt,
+        loop_line,
+        rg_end_ln,
+    )
+    for gname in rng_mod_ghosts {
+        let prev_g: ?Sval = body_env.ghosts.get(gname)
+        if prev_g != null {
+            match prev_g {
+                Sval.Int => {
+                    let sym: String = ctx->fresh("loop_ghost_${gname}")
+                    ctx.decls->push("(declare-const ${sym} Int)")
+                    body_env.ghosts->put(
+                        gname.clone(),
+                        Sval.Int{ smt: own sym, kind: IntKind.Isize },
+                    )
+                }
+                Sval.Bool => {
+                    let sym: String = ctx->fresh("loop_ghost_${gname}")
+                    ctx.decls->push("(declare-const ${sym} Bool)")
+                    body_env.ghosts->put(gname.clone(), Sval.Bool{ smt: own sym })
+                }
+                _ => {}
+            }
+        }
     }
 
     let ind_scope: Map<String, Sval> = unit.build_local_name_scope(body, body_env)
@@ -2903,7 +2988,7 @@ fn (ctx: mut VerifierCtx)->check_equivalent_clause(
     ctx.in_equiv_ref = true
 
     var ref_entry_params = Map<String, Sval>.new()
-    var ref_env = SymEnv{ path_cond: "true", terminated: false, locals: Map<u32, Sval>.new() }
+    var ref_env = SymEnv{ path_cond: "true", terminated: false, locals: Map<u32, Sval>.new(), .. }
     for pi in 0..<ref_fn.params {
         let loc: checked::Local = unit.module.bodies.local(ref_body, pi)
         let pname: String = String.over(unit.module.text(loc.name)).clone()

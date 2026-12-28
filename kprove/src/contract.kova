@@ -18,6 +18,10 @@ pub enum ClauseKind implements std::Equality {
     MustConsume,
     Consumes,
     Modifies,
+    Lemma,
+    GhostLet,
+    GhostSet,
+    LemmaUse,
 }
 
 pub enum CbinOp implements std::Equality {
@@ -216,6 +220,9 @@ pub struct FnContracts {
     pub no_panic: ?ContractClause = null,
     pub effects: ?ContractClause = null,
     pub equivalent: ?ContractClause = null,
+    pub is_lemma: ?ContractClause = null,
+    pub ghost_ops: List<ContractClause> = List<ContractClause>.new(),
+    pub lemma_uses: List<ContractClause> = List<ContractClause>.new(),
     pub consumes: List<ContractClause> = List<ContractClause>.new(),
     pub modifies: List<ContractClause> = List<ContractClause>.new(),
 }
@@ -259,6 +266,7 @@ enum TokKind implements std::Equality {
     Or,
     And,
     Eq,
+    Assign,
     Ne,
     Lt,
     Le,
@@ -354,6 +362,11 @@ fn lex_contract(src: String) LexResult {
         if b == '=' && i + 1 < bs.len() && bs[i + 1] == '=' {
             out->push(Tok{ kind: TokKind.Eq, text: "==", pos: i })
             i += 2
+            continue
+        }
+        if b == '=' {
+            out->push(Tok{ kind: TokKind.Assign, text: "=", pos: i })
+            i += 1
             continue
         }
         if b == '!' && i + 1 < bs.len() && bs[i + 1] == '=' {
@@ -1028,6 +1041,106 @@ pub fn parse_clause_line(
             ..
         }
     }
+    if kw == "lemma" {
+        if lex.tokens.len() != 2 || lex.tokens[1].kind != TokKind.Eof {
+            return ParseClauseErr{ msg: "`//@ lemma` takes no arguments" }
+        }
+        return ContractClause{ kind: ClauseKind.Lemma, line: line, col: col, raw: body.clone(), .. }
+    }
+    if kw == "ghost" {
+        // Syntax:
+        //   //@ ghost let <name> = <cexpr>
+        //   //@ ghost <name> = <cexpr>
+        if lex.tokens.len() < 5 {
+            return ParseClauseErr{
+                msg: "`//@ ghost` expects `ghost let <name> = <expr>` or `ghost <name> = <expr>`",
+            }
+        }
+        var is_let: bool = false
+        var name_idx: usize = 1
+        if lex.tokens[1].kind == TokKind.Ident && lex.tokens[1].text == "let" {
+            is_let = true
+            name_idx = 2
+        }
+        if name_idx + 2 >= lex.tokens.len() || lex.tokens[name_idx].kind != TokKind.Ident {
+            return ParseClauseErr{ msg: "expected ghost variable name after `//@ ghost`" }
+        }
+        let gname: String = lex.tokens[name_idx].text.clone()
+        if (
+            gname == "result"
+            || gname == "true"
+            || gname == "false"
+            || gname == "null"
+            || gname == "old"
+            || gname == "forall"
+            || gname == "exists"
+            || gname == "let"
+        ) {
+            return ParseClauseErr{
+                msg: "reserved identifier `${gname}` cannot be used as a ghost variable name",
+            }
+        }
+        if lex.tokens[name_idx + 1].kind != TokKind.Assign {
+            return ParseClauseErr{ msg: "expected `=` after ghost variable `${gname}`" }
+        }
+        var parser = Cparser{ tokens: own lex.tokens, pos: name_idx + 2, .. }
+        let expr_id: usize = parser->parse_expr(mut arena)
+        if parser.err != null {
+            return ParseClauseErr{ msg: parser.err.clone() }
+        }
+        if parser.peek().kind != TokKind.Eof {
+            return ParseClauseErr{
+                msg: "unexpected trailing token `${parser.peek().text}` in `//@ ghost`",
+            }
+        }
+        let gkind: ClauseKind
+        if is_let {
+            gkind = ClauseKind.GhostLet
+        } else {
+            gkind = ClauseKind.GhostSet
+        }
+        return ContractClause{
+            kind: gkind,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            expr: expr_id,
+            text_arg: own gname,
+            ..
+        }
+    }
+    if kw == "use" {
+        // Syntax: //@ use <lemma_name>(arg1, arg2, ...)
+        var parser = Cparser{ tokens: own lex.tokens, pos: 1, .. }
+        let call_id: usize = parser->parse_expr(mut arena)
+        if parser.err != null {
+            return ParseClauseErr{ msg: parser.err.clone() }
+        }
+        if parser.peek().kind != TokKind.Eof {
+            return ParseClauseErr{
+                msg: "unexpected trailing token `${parser.peek().text}` in `//@ use`",
+            }
+        }
+        let cnode: Cexpr = arena.nodes[call_id]
+        match cnode {
+            Cexpr.FnCall => {
+                return ContractClause{
+                    kind: ClauseKind.LemmaUse,
+                    line: line,
+                    col: col,
+                    raw: body.clone(),
+                    expr: call_id,
+                    text_arg: cnode.name.clone(),
+                    ..
+                }
+            }
+            _ => {
+                return ParseClauseErr{
+                    msg: "`//@ use` expects a lemma call, e.g. `//@ use lemma_name(a, b)`",
+                }
+            }
+        }
+    }
     if kw == "effects" {
         var effs = List<String>.new()
         var ti: usize = 1
@@ -1247,6 +1360,7 @@ fn (unit: LoadedUnit).bind_file_contracts(
             ClauseKind.NoPanic,
             ClauseKind.Effects,
             ClauseKind.Equivalent,
+            ClauseKind.Lemma,
             ClauseKind.Consumes,
             ClauseKind.Modifies => {
                 var target_idx: ?usize = null
@@ -1341,6 +1455,17 @@ fn (unit: LoadedUnit).bind_file_contracts(
                                 }
                             } else {
                                 entry.equivalent = own clause
+                            }
+                        }
+                        ClauseKind.Lemma => {
+                            if entry.is_lemma != null {
+                                if report_errors {
+                                    errors->push(
+                                        "${display_path}:${c.line}:${c.col}: duplicate `//@ lemma` annotation on function",
+                                    )
+                                }
+                            } else {
+                                entry.is_lemma = own clause
                             }
                         }
                         ClauseKind.Consumes => entry.consumes->push(own clause)
@@ -1479,6 +1604,70 @@ fn (unit: LoadedUnit).bind_file_contracts(
                 let entry: ?mut FnContracts = mut by_fn->get(row)
                 if entry != null {
                     entry.decreases->push(own clause)
+                }
+            }
+            ClauseKind.GhostLet, ClauseKind.GhostSet => {
+                if arena.expr_uses_result(clause.expr) {
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `result` is not allowed inside `//@ ghost`",
+                        )
+                    }
+                    continue
+                }
+                var owner_idx: ?usize = null
+                for fi in 0..<fn_rows.len() {
+                    if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
+                        owner_idx = fi
+                        break
+                    }
+                }
+                if owner_idx == null {
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `//@ ghost` must appear inside a function body",
+                        )
+                    }
+                    continue
+                }
+                let row: usize = fn_rows[owner_idx]
+                let entry: ?mut FnContracts = mut by_fn->get(row)
+                if entry != null {
+                    var cl: ContractClause = own clause
+                    cl.brace_depth = compute_brace_depth_at(file_lexed.tokens, c.start)
+                    entry.ghost_ops->push(own cl)
+                }
+            }
+            ClauseKind.LemmaUse => {
+                if arena.expr_uses_result(clause.expr) {
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `result` is not allowed inside `//@ use`",
+                        )
+                    }
+                    continue
+                }
+                var owner_idx: ?usize = null
+                for fi in 0..<fn_rows.len() {
+                    if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
+                        owner_idx = fi
+                        break
+                    }
+                }
+                if owner_idx == null {
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `//@ use` must appear inside a function body",
+                        )
+                    }
+                    continue
+                }
+                let row: usize = fn_rows[owner_idx]
+                let entry: ?mut FnContracts = mut by_fn->get(row)
+                if entry != null {
+                    var cl: ContractClause = own clause
+                    cl.brace_depth = compute_brace_depth_at(file_lexed.tokens, c.start)
+                    entry.lemma_uses->push(own cl)
                 }
             }
             ClauseKind.Assert => {

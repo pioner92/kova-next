@@ -147,6 +147,7 @@ struct SymEnv {
     path_cond: String,
     terminated: bool,
     locals: Map<u32, Sval>,
+    ghosts: Map<String, Sval> = Map<String, Sval>.new(),
 }
 
 fn (e: SymEnv).clone_env() SymEnv {
@@ -154,7 +155,16 @@ fn (e: SymEnv).clone_env() SymEnv {
     for kv in e.locals.entries() {
         locs->put(kv.key, kv.value.clone_val())
     }
-    return SymEnv{ path_cond: e.path_cond.clone(), terminated: e.terminated, locals: own locs }
+    var ghs = Map<String, Sval>.new()
+    for kv in e.ghosts.entries() {
+        ghs->put(kv.key.clone(), kv.value.clone_val())
+    }
+    return SymEnv{
+        path_cond: e.path_cond.clone(),
+        terminated: e.terminated,
+        locals: own locs,
+        ghosts: own ghs,
+    }
 }
 
 struct VcItem {
@@ -180,6 +190,8 @@ struct VerifierCtx {
     vcs: List<VcItem> = List<VcItem>.new(),
     next_id: usize = 0,
     consumed_asserts: Set<usize> = Set<usize>.new(),
+    consumed_ghosts: Set<usize> = Set<usize>.new(),
+    consumed_uses: Set<usize> = Set<usize>.new(),
     consumed_invariants: Set<usize> = Set<usize>.new(),
     consumed_decreases: Set<usize> = Set<usize>.new(),
     loop_stack: List<LoopFrame> = List<LoopFrame>.new(),
@@ -1498,6 +1510,9 @@ fn (unit: LoadedUnit).build_local_name_scope(body: checked::Body, env: SymEnv) M
             scope->put(own name, val.clone_val())
         }
     }
+    for kv in env.ghosts.entries() {
+        scope->put(kv.key.clone(), kv.value.clone_val())
+    }
     return scope
 }
 
@@ -1584,6 +1599,303 @@ fn stmt_start_line(bodies: checked::Bodies, s: checked::Stmt) ?u32 {
     }
 }
 
+fn (ctx: mut VerifierCtx)->exec_ghost_clause(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    body: checked::Body,
+    clause: ContractClause,
+    env: mut SymEnv,
+) {
+    let gname: String = clause.text_arg.clone()
+    let scope: Map<String, Sval> = unit.build_local_name_scope(body, env)
+    if clause.kind == ClauseKind.GhostLet {
+        if scope.contains(gname) {
+            ctx->abort(
+                VerdictKind.Error,
+                clause.line,
+                clause.col,
+                "`//@ ghost let ${gname}` shadows an existing variable or ghost in scope",
+            )
+            return
+        }
+    } else {
+        if !env.ghosts.contains(gname) {
+            ctx->abort(
+                VerdictKind.Error,
+                clause.line,
+                clause.col,
+                "`//@ ghost ${gname} = ...`: undeclared ghost variable (declare with `//@ ghost let ${gname} = ...` first)",
+            )
+            return
+        }
+    }
+    let saved_def: bool = ctx.check_contract_definedness
+    let saved_guard: String = ctx.contract_guard.clone()
+    let saved_qdefs: List<String> = ctx.quant_def_conds.clone()
+    ctx.check_contract_definedness = true
+    ctx.contract_guard = env.path_cond.clone()
+    ctx.quant_def_conds = List<String>.new()
+    let raw_v: Cval = ctx->eval_contract_expr(
+        unit,
+        contracts,
+        clause.expr,
+        scope,
+        null,
+        clause.line,
+        clause.col,
+    )
+    let val_v: Cval = ctx->unwrap_contract_val(raw_v, clause.line, clause.col)
+    ctx.check_contract_definedness = saved_def
+    ctx.contract_guard = own saved_guard
+    ctx.quant_def_conds = own saved_qdefs
+    if ctx.fail_kind != null {
+        return
+    }
+    let new_sv: Sval
+    match val_v {
+        Cval.Int => {
+            let sym: String = ctx->bind_int("ghost_${gname}", val_v.smt)
+            new_sv = Sval.Int{ smt: own sym, kind: IntKind.Isize }
+        }
+        Cval.Bool => {
+            let sym: String = ctx->bind_bool("ghost_${gname}", val_v.smt)
+            new_sv = Sval.Bool{ smt: own sym }
+        }
+        _ => {
+            ctx->abort(
+                VerdictKind.Error,
+                clause.line,
+                clause.col,
+                "`//@ ghost ${gname}` currently supports mathematical `Int` and `bool` expressions",
+            )
+            return
+        }
+    }
+    if clause.kind == ClauseKind.GhostSet {
+        let prev_g: ?Sval = env.ghosts.get(gname)
+        if prev_g != null {
+            var type_ok: bool = false
+            match prev_g {
+                Sval.Int => {
+                    match new_sv {
+                        Sval.Int => type_ok = true
+                        _ => {}
+                    }
+                }
+                Sval.Bool => {
+                    match new_sv {
+                        Sval.Bool => type_ok = true
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if !type_ok {
+                ctx->abort(
+                    VerdictKind.Error,
+                    clause.line,
+                    clause.col,
+                    "type mismatch updating ghost variable `${gname}`",
+                )
+                return
+            }
+        }
+    }
+    env.ghosts->put(own gname, own new_sv)
+}
+
+fn (ctx: mut VerifierCtx)->exec_lemma_use_clause(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    body: checked::Body,
+    clause: ContractClause,
+    env: mut SymEnv,
+) {
+    let lname: String = clause.text_arg.clone()
+    let lrow_opt: ?usize = unit.resolve_lemma_row(contracts, ctx.cur_contract_module, lname)
+    if lrow_opt == null {
+        ctx->abort(
+            VerdictKind.Error,
+            clause.line,
+            clause.col,
+            "`//@ use ${lname}(...)`: no unique `//@ lemma` function `${lname}` found in module `${ctx.cur_contract_module}`",
+        )
+        return
+    }
+    let lrow: usize = lrow_opt
+    if lrow == ctx.cur_fn_row || unit.lemma_has_cycle(contracts, lrow) {
+        ctx->abort(
+            VerdictKind.Error,
+            clause.line,
+            clause.col,
+            "`//@ use ${lname}(...)`: circular lemma dependency is forbidden",
+        )
+        return
+    }
+    let lf: checked::Function = unit.module.function_rows()[lrow]
+    let lbody: checked::Body = unit.module.bodies.body(lf.body)
+    let cnode: Cexpr = contracts.arena.nodes[clause.expr]
+    var arg_start: usize = 0
+    var arg_count: usize = 0
+    match cnode {
+        Cexpr.FnCall => {
+            arg_start = cnode.arg_start
+            arg_count = cnode.arg_count
+        }
+        _ => {
+            ctx->abort(VerdictKind.Error, clause.line, clause.col, "malformed `//@ use` call")
+            return
+        }
+    }
+    if arg_count != usize(lf.params) {
+        ctx->abort(
+            VerdictKind.Error,
+            clause.line,
+            clause.col,
+            "`//@ use ${lname}` expects ${lf.params} argument(s), got ${arg_count}",
+        )
+        return
+    }
+    let scope: Map<String, Sval> = unit.build_local_name_scope(body, env)
+    var lemma_scope = Map<String, Sval>.new()
+    let saved_def: bool = ctx.check_contract_definedness
+    let saved_guard: String = ctx.contract_guard.clone()
+    let saved_qdefs: List<String> = ctx.quant_def_conds.clone()
+    ctx.check_contract_definedness = true
+    ctx.contract_guard = env.path_cond.clone()
+    ctx.quant_def_conds = List<String>.new()
+    for pi in 0..<lf.params {
+        let ploc: checked::Local = unit.module.bodies.local(lbody, pi)
+        if ploc.by_ref && !ploc.read_only {
+            ctx.check_contract_definedness = saved_def
+            ctx.contract_guard = own saved_guard
+            ctx.quant_def_conds = own saved_qdefs
+            ctx->abort(
+                VerdictKind.Error,
+                clause.line,
+                clause.col,
+                "`//@ lemma ${lname}` cannot take `mut` parameters",
+            )
+            return
+        }
+        let pname: String = String.over(unit.module.text(ploc.name)).clone()
+        let pty: Ktype = unit.classify_type(ploc.type)
+        let aid: usize = contracts.arena.arg_pool[arg_start + usize(pi)]
+        let av: Cval = ctx->eval_contract_expr(
+            unit,
+            contracts,
+            aid,
+            scope,
+            null,
+            clause.line,
+            clause.col,
+        )
+        if ctx.fail_kind != null {
+            ctx.check_contract_definedness = saved_def
+            ctx.contract_guard = own saved_guard
+            ctx.quant_def_conds = own saved_qdefs
+            return
+        }
+        let sv: ?Sval = ctx->cval_to_param_sval_checked(
+            unit,
+            contracts,
+            av,
+            pty,
+            lname,
+            pi,
+            clause.line,
+            clause.col,
+        )
+        if ctx.fail_kind != null {
+            ctx.check_contract_definedness = saved_def
+            ctx.contract_guard = own saved_guard
+            ctx.quant_def_conds = own saved_qdefs
+            return
+        }
+        if sv == null {
+            ctx.check_contract_definedness = saved_def
+            ctx.contract_guard = own saved_guard
+            ctx.quant_def_conds = own saved_qdefs
+            ctx->abort(
+                VerdictKind.Error,
+                clause.line,
+                clause.col,
+                "argument #${pi} type mismatch in `//@ use ${lname}`",
+            )
+            return
+        }
+        lemma_scope->put(own pname, own sv)
+    }
+    ctx.check_contract_definedness = saved_def
+    ctx.contract_guard = own saved_guard
+    ctx.quant_def_conds = own saved_qdefs
+
+    let lfcs: ?FnContracts = contracts.by_fn.get(lrow)
+    if lfcs == null {
+        return
+    }
+    let saved_cfile: String = ctx.cur_contract_file.clone()
+    let saved_cmod: String = ctx.cur_contract_module.clone()
+    let lfile: String = String.over(unit.module.text(lf.file)).clone()
+    let lmod: String
+    if lf.module != null {
+        lmod = String.over(unit.module.text(lf.module)).clone()
+    } else {
+        lmod = unit.file_module_name(lfile)
+    }
+    ctx.cur_contract_file = own lfile
+    ctx.cur_contract_module = own lmod
+    for req in lfcs.requires {
+        let req_smt: ?String = ctx->eval_contract_bool_checked(
+            unit,
+            contracts,
+            req.expr,
+            lemma_scope,
+            null,
+            env.path_cond.clone(),
+            clause.line,
+            clause.col,
+        )
+        if req_smt == null {
+            ctx.cur_contract_file = own saved_cfile
+            ctx.cur_contract_module = own saved_cmod
+            return
+        }
+        ctx->push_vc(
+            "lemma-requires",
+            clause.line,
+            clause.col,
+            "lemma `${lname}` requires: ${req.raw}",
+            env.path_cond,
+            req_smt,
+        )
+    }
+    let saved_def_e: bool = ctx.check_contract_definedness
+    ctx.check_contract_definedness = false
+    for ens in lfcs.ensures {
+        let ens_smt: ?String = ctx->eval_contract_bool(
+            unit,
+            contracts,
+            ens.expr,
+            lemma_scope,
+            null,
+            clause.line,
+            clause.col,
+        )
+        if ens_smt == null {
+            ctx.check_contract_definedness = saved_def_e
+            ctx.cur_contract_file = own saved_cfile
+            ctx.cur_contract_module = own saved_cmod
+            return
+        }
+        ctx.facts->push("(=> ${env.path_cond} ${ens_smt})")
+        env.path_cond = smt_and(env.path_cond, ens_smt)
+    }
+    ctx.check_contract_definedness = saved_def_e
+    ctx.cur_contract_file = own saved_cfile
+    ctx.cur_contract_module = own saved_cmod
+}
+
 fn (ctx: mut VerifierCtx)->check_asserts_up_to(
     unit: LoadedUnit,
     contracts: BoundContracts,
@@ -1599,18 +1911,65 @@ fn (ctx: mut VerifierCtx)->check_asserts_up_to(
     if fcs == null {
         return
     }
-    for i, clause in fcs.asserts {
-        if ctx.consumed_asserts.contains(i) {
-            continue
+    // Stage 5A: Execute `//@ assert`, `//@ ghost let/set`, and `//@ use <lemma>` in exact
+    // unified source `(line, col)` order at the exact lexical `cur_block_depth`!
+    var done: bool = false
+    for !done && ctx.fail_kind == null {
+        var best_kind: u8 = 0
+        var best_idx: usize = 0
+        var best_line: u32 = u32.MAX
+        var best_col: u32 = u32.MAX
+        for i, clause in fcs.asserts {
+            if (
+                !ctx.consumed_asserts.contains(i)
+                && clause.brace_depth == ctx.cur_block_depth
+                && clause.line >= min_line
+                && clause.line <= max_line
+            ) {
+                if clause.line < best_line || (clause.line == best_line && clause.col < best_col) {
+                    best_kind = 1
+                    best_idx = i
+                    best_line = clause.line
+                    best_col = clause.col
+                }
+            }
         }
-        // R3-009: Match asserts strictly to their checked lexical brace depth AND line span!
-        if (
-            clause.brace_depth == ctx.cur_block_depth
-            && clause.line >= min_line
-            && clause.line <= max_line
-        ) {
-            ctx.consumed_asserts->add(i)
+        for i, clause in fcs.ghost_ops {
+            if (
+                !ctx.consumed_ghosts.contains(i)
+                && clause.brace_depth == ctx.cur_block_depth
+                && clause.line >= min_line
+                && clause.line <= max_line
+            ) {
+                if clause.line < best_line || (clause.line == best_line && clause.col < best_col) {
+                    best_kind = 2
+                    best_idx = i
+                    best_line = clause.line
+                    best_col = clause.col
+                }
+            }
+        }
+        for i, clause in fcs.lemma_uses {
+            if (
+                !ctx.consumed_uses.contains(i)
+                && clause.brace_depth == ctx.cur_block_depth
+                && clause.line >= min_line
+                && clause.line <= max_line
+            ) {
+                if clause.line < best_line || (clause.line == best_line && clause.col < best_col) {
+                    best_kind = 3
+                    best_idx = i
+                    best_line = clause.line
+                    best_col = clause.col
+                }
+            }
+        }
+        if best_kind == 0 {
+            done = true
+        } else if best_kind == 1 {
+            ctx.consumed_asserts->add(best_idx)
             if !env.terminated {
+                let clause: ContractClause = fcs.asserts[best_idx]
                 let scope: Map<String, Sval> = unit.build_local_name_scope(body, env)
                 let cond: ?String = ctx->eval_contract_bool_checked(
                     unit,
@@ -1627,6 +1986,16 @@ fn (ctx: mut VerifierCtx)->check_asserts_up_to(
                 }
                 ctx->push_vc("assert", clause.line, clause.col, clause.raw, env.path_cond, cond)
                 env.path_cond = smt_and(env.path_cond, cond)
+            }
+        } else if best_kind == 2 {
+            ctx.consumed_ghosts->add(best_idx)
+            if !env.terminated {
+                ctx->exec_ghost_clause(unit, contracts, body, fcs.ghost_ops[best_idx], mut env)
+            }
+        } else {
+            ctx.consumed_uses->add(best_idx)
+            if !env.terminated {
+                ctx->exec_lemma_use_clause(unit, contracts, body, fcs.lemma_uses[best_idx], mut env)
             }
         }
     }
@@ -4215,6 +4584,9 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                         exit_params->put(own pname, pv.clone_val())
                     }
                 }
+                for gkv in env.ghosts.entries() {
+                    exit_params->put(gkv.key.clone(), gkv.value.clone_val())
+                }
                 let fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                 if fcs_opt != null {
                     for ens in fcs_opt.ensures {
@@ -4630,7 +5002,80 @@ pub fn (unit: LoadedUnit).verify_function(
     }
     var entry_params = Map<String, Sval>.new()
     var entry_param_list = List<Sval>.new()
-    var env = SymEnv{ path_cond: "true", terminated: false, locals: Map<u32, Sval>.new() }
+    // Stage 5A: Validate `//@ lemma` purity/acyclicity and run Typed CFG VIR lowering & validation!
+    if fcs_opt != null && fcs_opt.is_lemma != null {
+        if unit.lemma_has_cycle(contracts, fn_row) {
+            return FnVerdict{
+                fn_name: own fn_name,
+                file: unit.path.clone(),
+                line: fcs_opt.is_lemma.line,
+                col: fcs_opt.is_lemma.col,
+                kind: VerdictKind.Error,
+                vc_kind: "lemma-cycle",
+                condition: "lemma dependency graph must be acyclic",
+                detail: "circular `//@ use` lemma dependency detected",
+                vcs_checked: 0,
+                model: List<CounterexampleItem>.new(),
+                smt_script: "",
+                ..
+            }
+        }
+        let eff_iss: ?StaticIssue = unit.check_fn_effects(fn_row, ["pure"])
+        if eff_iss != null {
+            return FnVerdict{
+                fn_name: own fn_name,
+                file: unit.path.clone(),
+                line: eff_iss.line,
+                col: eff_iss.col,
+                kind: VerdictKind.Refuted,
+                vc_kind: "lemma-effects",
+                condition: "lemma must be pure (zero I/O or C effects)",
+                detail: eff_iss.detail.clone(),
+                vcs_checked: 1,
+                model: List<CounterexampleItem>.new(),
+                smt_script: "",
+                ..
+            }
+        }
+        for lpi in 0..<f.params {
+            let lploc: checked::Local = unit.module.bodies.local(body, lpi)
+            if lploc.by_ref && !lploc.read_only {
+                return FnVerdict{
+                    fn_name: own fn_name,
+                    file: unit.path.clone(),
+                    line: fcs_opt.is_lemma.line,
+                    col: fcs_opt.is_lemma.col,
+                    kind: VerdictKind.Error,
+                    vc_kind: "lemma-mut-param",
+                    condition: "lemma cannot take `mut` parameters",
+                    detail: "`//@ lemma` functions must be pure and non-mutating",
+                    vcs_checked: 0,
+                    model: List<CounterexampleItem>.new(),
+                    smt_script: "",
+                    ..
+                }
+            }
+        }
+    }
+    let vir_fn: VirFunction = unit.lower_fn_to_vir(contracts, fn_row)
+    if vir_fn.validation_errors.len() > 0 {
+        return FnVerdict{
+            fn_name: own fn_name,
+            file: unit.path.clone(),
+            line: fn_line,
+            col: fn_col,
+            kind: VerdictKind.Error,
+            vc_kind: "vir-validation",
+            condition: "CFG/VIR lowering and lexical proof-statement attachment",
+            detail: vir_fn.validation_errors[0].clone(),
+            vcs_checked: 0,
+            model: List<CounterexampleItem>.new(),
+            smt_script: "",
+            ..
+        }
+    }
+
+    var env = SymEnv{ path_cond: "true", terminated: false, locals: Map<u32, Sval>.new(), .. }
     var has_struct_inv_assumptions: bool = false
 
     for pi in 0..<f.params {
@@ -4923,11 +5368,15 @@ pub fn (unit: LoadedUnit).verify_function(
             }
             if fcs_opt != null {
                 for ens in fcs_opt.ensures {
+                    var merged_exit: Map<String, Sval> = clone_sval_map(exit_params)
+                    for gkv in env.ghosts.entries() {
+                        merged_exit->put(gkv.key.clone(), gkv.value.clone_val())
+                    }
                     let ens_smt: ?String = ctx->eval_contract_bool_checked(
                         unit,
                         contracts,
                         ens.expr,
-                        exit_params,
+                        merged_exit,
                         null,
                         env.path_cond.clone(),
                         ens.line,
@@ -4962,6 +5411,32 @@ pub fn (unit: LoadedUnit).verify_function(
                     c.line,
                     c.col,
                     "unplaced `//@ assert` could not be bound to any statement",
+                )
+                break
+            }
+        }
+    }
+    if ctx.fail_kind == null && fcs_opt != null {
+        for gi, c in fcs_opt.ghost_ops {
+            if !ctx.consumed_ghosts.contains(gi) {
+                ctx->abort(
+                    VerdictKind.Error,
+                    c.line,
+                    c.col,
+                    "unplaced `//@ ghost` could not be bound to any statement",
+                )
+                break
+            }
+        }
+    }
+    if ctx.fail_kind == null && fcs_opt != null {
+        for ui, c in fcs_opt.lemma_uses {
+            if !ctx.consumed_uses.contains(ui) {
+                ctx->abort(
+                    VerdictKind.Error,
+                    c.line,
+                    c.col,
+                    "unplaced `//@ use` could not be bound to any statement",
                 )
                 break
             }

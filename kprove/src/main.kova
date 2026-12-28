@@ -5,6 +5,25 @@ import std::stdout
 import std::time
 import kova_compiler::checked
 
+fn parse_u64_simple(s: String) ?u64 {
+    let bs: []u8 = s.bytes()
+    if bs.len() == 0 {
+        return null
+    }
+    var v: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' {
+            return null
+        }
+        let d: u64 = u64(b - '0')
+        if v > (u64.MAX - d) / 10 {
+            return null
+        }
+        v = v * 10 + d
+    }
+    return v
+}
+
 fn parse_u32_simple(s: String) ?u32 {
     let bs: []u8 = s.bytes()
     if bs.len() == 0 {
@@ -654,6 +673,8 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var timeout_sec: u32 = 5
     var use_cache: bool = true
     var dump_smt: bool = false
+    var dump_vir: bool = false
+    var prop_seed: u64 = 0x9e3779b97f4a7c15
     var json_mode: bool = false
     var diff_mode: bool = false
     var mutate_mode: bool = false
@@ -686,6 +707,25 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             use_cache = false
         } else if a == "--dump-smt" {
             dump_smt = true
+        } else if a == "--dump-vir" {
+            dump_vir = true
+        } else if a.starts_with("--seed=") {
+            let parsed_s: ?u64 = parse_u64_simple(a.trim_prefix("--seed="))
+            if parsed_s == null || parsed_s == 0 {
+                try stdout::print("ERROR invalid --seed value (expected positive u64): ${a}\n", io)
+                return 4
+            }
+            prop_seed = parsed_s
+        } else if a.starts_with("--replay=") {
+            let parsed_r: ?u64 = parse_u64_simple(a.trim_prefix("--replay="))
+            if parsed_r == null || parsed_r == 0 {
+                try stdout::print(
+                    "ERROR invalid --replay value (expected positive u64): ${a}\n",
+                    io,
+                )
+                return 4
+            }
+            prop_seed = parsed_r
         } else if a == "--json" {
             json_mode = true
         } else if a == "--audit-callers" {
@@ -740,9 +780,58 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         i += 1
     }
     let cfg: SmtConfig = init_smt_config(timeout_sec, use_cache, solver, io)
+    if dump_vir {
+        if files.len() == 0 && !package_mode {
+            try stdout::print("usage: kprove --dump-vir [--package] <file.kova|dir>...\n", io)
+            return 4
+        }
+        if package_mode && files.len() == 0 {
+            files->push(".")
+        }
+        for target in files {
+            let loaded: LoadResult
+            if package_mode {
+                loaded = load_package(target, io)
+            } else {
+                loaded = load_file(target, io)
+            }
+            match loaded {
+                LoadResult.Err => {
+                    try stdout::print("ERROR ${target}: ${loaded.message}\n", io)
+                    return 4
+                }
+                LoadResult.Ok => {
+                    let unit: LoadedUnit = own loaded.unit
+                    let bound: BoundContracts = unit.bind_contracts()
+                    if bound.errors.len() > 0 {
+                        for err in bound.errors {
+                            try stdout::print("ERROR ${err}\n", io)
+                        }
+                        return 4
+                    }
+                    let all_fns: []checked::Function = unit.module.function_rows()
+                    for row_idx, f in all_fns {
+                        if f.in_std || f.loc == null {
+                            continue
+                        }
+                        let ffile: String = String.over(unit.module.text(f.file)).clone()
+                        if !unit.is_root_file(ffile) {
+                            continue
+                        }
+                        let vf: VirFunction = unit.lower_fn_to_vir(bound, row_idx)
+                        try stdout::print(vf.format_dump(), io)
+                    }
+                }
+            }
+        }
+        return 0
+    }
     if emit_tests_path != null {
         if files.len() != 1 {
-            try stdout::print("usage: kprove --emit-tests=<out.test.kova> <file.kova>\n", io)
+            try stdout::print(
+                "usage: kprove --emit-tests=<out.test.kova> [--seed=<u64>|--replay=<u64>] <file.kova>\n",
+                io,
+            )
             return 4
         }
         let loaded: LoadResult = load_file(files[0], io)
@@ -763,10 +852,11 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 let rep: EmitTestsReport = try unit.emit_differential_tests(
                     bound,
                     emit_tests_path,
+                    prop_seed,
                     io,
                 )
                 try stdout::print(
-                    "EMITTED ${rep.generated} differential property tests to ${emit_tests_path} (assertions=${rep.translated_assertions} untranslated=${rep.untranslated_assertions} skipped_fns=${rep.skipped_fns})\n",
+                    "EMITTED ${rep.generated} differential property tests to ${emit_tests_path} (seed=${prop_seed} assertions=${rep.translated_assertions} untranslated=${rep.untranslated_assertions} skipped_fns=${rep.skipped_fns})\n",
                     io,
                 )
                 for sk in rep.skipped_details {

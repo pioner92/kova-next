@@ -1,0 +1,1018 @@
+//! Stage 5A: Explicit Typed CFG Verification IR (`VirFunction` / `VirBlock` / `VirInstr` / `VirTerm`),
+//! lexical proof-statement attachment (`//@ assert`, `//@ ghost`, `//@ use`), CFG-derived loop
+//! mutation summaries (locals + ghost variables), and lemma DAG acyclicity verification.
+
+import kova_compiler::checked
+
+pub struct VirLocal {
+    pub id: u32,
+    pub name: String,
+    pub ty_name: String,
+    pub is_param: bool,
+    pub is_mut: bool,
+}
+
+pub enum VirInstr {
+    LocalInit {
+        local: u32,
+        line: u32,
+    },
+    Assign {
+        local: u32,
+        is_field: bool,
+        is_elem: bool,
+        has_op: bool,
+        line: u32,
+    },
+    Call {
+        callee_name: String,
+        callee_row: ?usize,
+        mut_count: usize,
+        line: u32,
+    },
+    Eval {
+        line: u32,
+    },
+    Assert {
+        clause_idx: usize,
+        line: u32,
+        raw: String,
+    },
+    GhostLet {
+        clause_idx: usize,
+        name: String,
+        line: u32,
+        raw: String,
+    },
+    GhostSet {
+        clause_idx: usize,
+        name: String,
+        line: u32,
+        raw: String,
+    },
+    LemmaUse {
+        clause_idx: usize,
+        lemma_name: String,
+        line: u32,
+        raw: String,
+    },
+}
+
+pub enum VirTerm {
+    Goto {
+        target: usize,
+    },
+    Branch {
+        then_bb: usize,
+        else_bb: usize,
+    },
+    Switch {
+        arm_bbs: List<usize>,
+        null_bb: ?usize,
+    },
+    LoopHeader {
+        body_bb: usize,
+        exit_bb: usize,
+        is_range: bool,
+        mod_locals: List<u32>,
+        mod_ghosts: List<String>,
+    },
+    Break {
+        target_bb: usize,
+    },
+    Continue {
+        header_bb: usize,
+    },
+    Return {
+        has_val: bool,
+        line: u32,
+    },
+    Panic {
+        line: u32,
+    },
+    Fallthrough,
+}
+
+pub struct VirBlock {
+    pub id: usize,
+    pub label: String,
+    pub depth: u32,
+    pub min_line: u32,
+    pub max_line: u32,
+    pub instrs: List<VirInstr> = List<VirInstr>.new(),
+    pub term: VirTerm = VirTerm.Fallthrough,
+}
+
+pub struct VirFunction {
+    pub fn_row: usize,
+    pub name: String,
+    pub file: String,
+    pub module_name: String,
+    pub is_lemma: bool,
+    pub locals: List<VirLocal>,
+    pub ret_type: String,
+    pub entry_bb: usize,
+    pub blocks: List<VirBlock>,
+    pub attached_asserts: Set<usize>,
+    pub attached_ghosts: Set<usize>,
+    pub attached_uses: Set<usize>,
+    pub loop_mod_ghosts: Map<u32, List<String>>,
+    pub validation_errors: List<String>,
+}
+
+struct VirBuilder {
+    blocks: List<VirBlock> = List<VirBlock>.new(),
+    attached_asserts: Set<usize> = Set<usize>.new(),
+    attached_ghosts: Set<usize> = Set<usize>.new(),
+    attached_uses: Set<usize> = Set<usize>.new(),
+    loop_headers: List<usize> = List<usize>.new(),
+    loop_exits: List<usize> = List<usize>.new(),
+    loop_mod_ghosts: Map<u32, List<String>> = Map<u32, List<String>>.new(),
+}
+
+fn (b: mut VirBuilder)->new_block(label: String, depth: u32, min_line: u32, max_line: u32) usize {
+    let id: usize = b.blocks.len()
+    b.blocks->push(
+        VirBlock{
+            id: id,
+            label: label.clone(),
+            depth: depth,
+            min_line: min_line,
+            max_line: max_line,
+            ..
+        },
+    )
+    return id
+}
+
+fn (b: mut VirBuilder)->attach_proof_stmts(
+    bb: usize,
+    fcs: ?FnContracts,
+    depth: u32,
+    min_line: u32,
+    max_line: u32,
+) {
+    if fcs == null {
+        return
+    }
+    // Emit Assert, GhostLet, GhostSet, and LemmaUse strictly in source line order!
+    var done: bool = false
+    for !done {
+        var best_kind: u8 = 0
+        var best_idx: usize = 0
+        var best_line: u32 = u32.MAX
+        var best_col: u32 = u32.MAX
+        for ai, c in fcs.asserts {
+            if (
+                !b.attached_asserts.contains(ai)
+                && c.brace_depth == depth
+                && c.line >= min_line
+                && c.line <= max_line
+            ) {
+                if c.line < best_line || (c.line == best_line && c.col < best_col) {
+                    best_kind = 1
+                    best_idx = ai
+                    best_line = c.line
+                    best_col = c.col
+                }
+            }
+        }
+        for gi, c in fcs.ghost_ops {
+            if (
+                !b.attached_ghosts.contains(gi)
+                && c.brace_depth == depth
+                && c.line >= min_line
+                && c.line <= max_line
+            ) {
+                if c.line < best_line || (c.line == best_line && c.col < best_col) {
+                    best_kind = 2
+                    best_idx = gi
+                    best_line = c.line
+                    best_col = c.col
+                }
+            }
+        }
+        for ui, c in fcs.lemma_uses {
+            if (
+                !b.attached_uses.contains(ui)
+                && c.brace_depth == depth
+                && c.line >= min_line
+                && c.line <= max_line
+            ) {
+                if c.line < best_line || (c.line == best_line && c.col < best_col) {
+                    best_kind = 3
+                    best_idx = ui
+                    best_line = c.line
+                    best_col = c.col
+                }
+            }
+        }
+        if best_kind == 0 {
+            done = true
+        } else if best_kind == 1 {
+            b.attached_asserts->add(best_idx)
+            let cl: ContractClause = fcs.asserts[best_idx]
+            b.blocks[bb].instrs->push(
+                VirInstr.Assert{ clause_idx: best_idx, line: cl.line, raw: cl.raw.clone() },
+            )
+        } else if best_kind == 2 {
+            b.attached_ghosts->add(best_idx)
+            let cl: ContractClause = fcs.ghost_ops[best_idx]
+            if cl.kind == ClauseKind.GhostLet {
+                b.blocks[bb].instrs->push(
+                    VirInstr.GhostLet{
+                        clause_idx: best_idx,
+                        name: cl.text_arg.clone(),
+                        line: cl.line,
+                        raw: cl.raw.clone(),
+                    },
+                )
+            } else {
+                b.blocks[bb].instrs->push(
+                    VirInstr.GhostSet{
+                        clause_idx: best_idx,
+                        name: cl.text_arg.clone(),
+                        line: cl.line,
+                        raw: cl.raw.clone(),
+                    },
+                )
+            }
+        } else {
+            b.attached_uses->add(best_idx)
+            let cl: ContractClause = fcs.lemma_uses[best_idx]
+            b.blocks[bb].instrs->push(
+                VirInstr.LemmaUse{
+                    clause_idx: best_idx,
+                    lemma_name: cl.text_arg.clone(),
+                    line: cl.line,
+                    raw: cl.raw.clone(),
+                },
+            )
+        }
+    }
+}
+
+fn collect_ghost_sets_in_range(fcs: ?FnContracts, min_line: u32, max_line: u32) List<String> {
+    var out = List<String>.new()
+    var seen = Set<String>.new()
+    if fcs == null {
+        return out
+    }
+    for g in fcs.ghost_ops {
+        if g.kind == ClauseKind.GhostSet && g.line >= min_line && g.line <= max_line {
+            if !seen.contains(g.text_arg) {
+                seen->add(g.text_arg.clone())
+                out->push(g.text_arg.clone())
+            }
+        }
+    }
+    return out
+}
+
+fn (b: mut VirBuilder)->lower_stmts(
+    unit: LoadedUnit,
+    fcs: ?FnContracts,
+    fn_file: String,
+    stmts: checked::Run<checked::Stmt>,
+    cur_bb: usize,
+    depth: u32,
+    min_line: u32,
+    end_line: ?u32,
+) usize {
+    var bb: usize = cur_bb
+    var cursor: u32 = min_line
+    let list: []checked::Stmt = unit.module.bodies.stmt_run(stmts)
+    for s in list {
+        var sline: ?u32 = stmt_start_line(unit.module.bodies, s)
+        match s {
+            checked::Stmt.Loop => {
+                if s.cond == null {
+                    var max_scan: u32 = cursor + 10
+                    if sline != null && sline > max_scan {
+                        max_scan = sline + 1
+                    }
+                    if s.body_end != null {
+                        max_scan = s.body_end.line
+                    }
+                    sline = unit.find_for_line(cursor, max_scan)
+                }
+            }
+            _ => {}
+        }
+        if sline != null && sline >= cursor {
+            b->attach_proof_stmts(bb, fcs, depth, cursor, sline)
+            cursor = sline
+        }
+        match s {
+            checked::Stmt.Local => {
+                b.blocks[bb].instrs->push(VirInstr.LocalInit{ local: s.local, line: cursor })
+            }
+            checked::Stmt.Assign => {
+                var is_f: bool = false
+                var is_e: bool = false
+                if s.assign.path.count == 1 {
+                    let stp: checked::PathStep = unit.module.bodies.step_run(s.assign.path)[0]
+                    match stp {
+                        checked::PathStep.Field => is_f = true
+                        checked::PathStep.Item => is_e = true
+                        _ => {}
+                    }
+                }
+                b.blocks[bb].instrs->push(
+                    VirInstr.Assign{
+                        local: s.assign.local,
+                        is_field: is_f,
+                        is_elem: is_e,
+                        has_op: s.assign.op != null,
+                        line: s.assign.loc.line,
+                    },
+                )
+            }
+            checked::Stmt.Call => {
+                let cal: CalleeKind = unit.resolve_call(s.call.func)
+                var cname: String = "<indirect>"
+                var crow: ?usize = null
+                match cal {
+                    CalleeKind.UserFn => {
+                        cname = cal.name.clone()
+                        crow = cal.row_index
+                    }
+                    CalleeKind.SliceLen => cname = "std::len"
+                    CalleeKind.SimdFilled => cname = "std::simd::filled"
+                    CalleeKind.SimdLoad => cname = "std::simd::load"
+                    CalleeKind.SimdLoadPadded => cname = "std::simd::load_padded"
+                    CalleeKind.SimdSum => cname = "std::simd::sum"
+                    _ => {}
+                }
+                var wm = Set<u32>.new()
+                var em = Set<u32>.new()
+                unit.collect_call_mut_targets(s.call, mut wm, mut em)
+                b.blocks[bb].instrs->push(
+                    VirInstr.Call{
+                        callee_name: own cname,
+                        callee_row: crow,
+                        mut_count: wm.len() + em.len(),
+                        line: cursor,
+                    },
+                )
+            }
+            checked::Stmt.Eval => b.blocks[bb].instrs->push(VirInstr.Eval{ line: cursor })
+            checked::Stmt.Ret => {
+                b.blocks[bb].term = VirTerm.Return{ has_val: s.value != null, line: s.loc.line }
+                return bb
+            }
+            checked::Stmt.Panic => {
+                b.blocks[bb].term = VirTerm.Panic{ line: s.loc.line }
+                return bb
+            }
+            checked::Stmt.Break => {
+                var tgt: usize = bb
+                if b.loop_exits.len() > 0 {
+                    tgt = b.loop_exits[b.loop_exits.len() - 1]
+                }
+                b.blocks[bb].term = VirTerm.Break{ target_bb: tgt }
+                return bb
+            }
+            checked::Stmt.Continue => {
+                var hdr: usize = bb
+                if b.loop_headers.len() > 0 {
+                    hdr = b.loop_headers[b.loop_headers.len() - 1]
+                }
+                b.blocks[bb].term = VirTerm.Continue{ header_bb: hdr }
+                return bb
+            }
+            checked::Stmt.Block => {
+                var bmin: u32 = cursor
+                var bend: ?u32 = null
+                var bd: u32 = depth + 1
+                if s.end != null {
+                    bend = s.end.line
+                    let sp: ?BraceSpan = unit.file_brace_span(fn_file, s.end.line, s.end.col)
+                    if sp != null {
+                        bmin = sp.open_line
+                        bend = sp.close_line
+                        bd = sp.depth
+                    }
+                }
+                let inner_bb: usize = b->new_block("block", bd, bmin, bend ?? bmin)
+                b.blocks[bb].term = VirTerm.Goto{ target: inner_bb }
+                let after_inner: usize = b->lower_stmts(
+                    unit,
+                    fcs,
+                    fn_file,
+                    s.stmts,
+                    inner_bb,
+                    bd,
+                    bmin,
+                    bend,
+                )
+                let cont_bb: usize = b->new_block(
+                    "after_block",
+                    depth,
+                    bend ?? cursor,
+                    end_line ?? cursor,
+                )
+                match b.blocks[after_inner].term {
+                    VirTerm.Fallthrough => {
+                        b.blocks[after_inner].term = VirTerm.Goto{ target: cont_bb }
+                    }
+                    _ => {}
+                }
+                bb = cont_bb
+            }
+            checked::Stmt.If => {
+                let conds: []checked::ExprId = unit.module.bodies.item_run(s.conds)
+                let blocks: []checked::Block = unit.module.bodies.block_run(s.blocks)
+                let join_bb: usize = b->new_block("if_join", depth, cursor, end_line ?? cursor)
+                var cur_branch_bb: usize = bb
+                var cur_min: u32 = cursor
+                for ci in 0..<conds.len() {
+                    let blk: checked::Block = blocks[ci]
+                    var bmin: u32 = cur_min
+                    var bend: ?u32 = null
+                    var bd: u32 = depth + 1
+                    if blk.end != null {
+                        bend = blk.end.line
+                        let sp: ?BraceSpan = unit.file_brace_span(
+                            fn_file,
+                            blk.end.line,
+                            blk.end.col,
+                        )
+                        if sp != null {
+                            bmin = sp.open_line
+                            bend = sp.close_line
+                            bd = sp.depth
+                        }
+                    }
+                    let then_bb: usize = b->new_block("if_then_${ci}", bd, bmin, bend ?? bmin)
+                    let else_bb: usize = b->new_block(
+                        "if_else_${ci}",
+                        depth,
+                        bend ?? cur_min,
+                        end_line ?? cur_min,
+                    )
+                    b.blocks[cur_branch_bb].term = VirTerm.Branch{
+                        then_bb: then_bb,
+                        else_bb: else_bb,
+                    }
+                    let then_end: usize = b->lower_stmts(
+                        unit,
+                        fcs,
+                        fn_file,
+                        blk.stmts,
+                        then_bb,
+                        bd,
+                        bmin,
+                        bend,
+                    )
+                    match b.blocks[then_end].term {
+                        VirTerm.Fallthrough => {
+                            b.blocks[then_end].term = VirTerm.Goto{ target: join_bb }
+                        }
+                        _ => {}
+                    }
+                    if bend != null {
+                        cur_min = bend
+                    }
+                    cur_branch_bb = else_bb
+                }
+                if blocks.len() > conds.len() {
+                    let eblk: checked::Block = blocks[conds.len()]
+                    var emin: u32 = cur_min
+                    var eend: ?u32 = null
+                    var ed: u32 = depth + 1
+                    if eblk.end != null {
+                        eend = eblk.end.line
+                        let sp: ?BraceSpan = unit.file_brace_span(
+                            fn_file,
+                            eblk.end.line,
+                            eblk.end.col,
+                        )
+                        if sp != null {
+                            emin = sp.open_line
+                            eend = sp.close_line
+                            ed = sp.depth
+                        }
+                    }
+                    let else_body: usize = b->new_block("else_body", ed, emin, eend ?? emin)
+                    b.blocks[cur_branch_bb].term = VirTerm.Goto{ target: else_body }
+                    let else_end: usize = b->lower_stmts(
+                        unit,
+                        fcs,
+                        fn_file,
+                        eblk.stmts,
+                        else_body,
+                        ed,
+                        emin,
+                        eend,
+                    )
+                    match b.blocks[else_end].term {
+                        VirTerm.Fallthrough => {
+                            b.blocks[else_end].term = VirTerm.Goto{ target: join_bb }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    b.blocks[cur_branch_bb].term = VirTerm.Goto{ target: join_bb }
+                }
+                bb = join_bb
+            }
+            checked::Stmt.Match => {
+                let join_bb: usize = b->new_block("match_join", depth, cursor, end_line ?? cursor)
+                var arm_bbs = List<usize>.new()
+                var null_bb: ?usize = null
+                if s.match_.null_block != null {
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    var nmin: u32 = cursor
+                    var nend: ?u32 = null
+                    var nd: u32 = depth + 2
+                    if nb.end != null {
+                        nend = nb.end.line
+                        let sp: ?BraceSpan = unit.file_brace_span(fn_file, nb.end.line, nb.end.col)
+                        if sp != null {
+                            nmin = sp.open_line
+                            nend = sp.close_line
+                            nd = sp.depth
+                        }
+                    }
+                    let nbb: usize = b->new_block("match_null", nd, nmin, nend ?? nmin)
+                    null_bb = nbb
+                    let n_out: usize = b->lower_stmts(
+                        unit,
+                        fcs,
+                        fn_file,
+                        nb.stmts,
+                        nbb,
+                        nd,
+                        nmin,
+                        nend,
+                    )
+                    match b.blocks[n_out].term {
+                        VirTerm.Fallthrough => {
+                            b.blocks[n_out].term = VirTerm.Goto{ target: join_bb }
+                        }
+                        _ => {}
+                    }
+                }
+                var cur_min: u32 = cursor
+                let mblocks: []checked::Block = unit.module.bodies.block_run(s.match_.blocks)
+                for ai, ablk in mblocks {
+                    var amin: u32 = cur_min
+                    var aend: ?u32 = null
+                    var ad: u32 = depth + 2
+                    if ablk.end != null {
+                        aend = ablk.end.line
+                        let sp: ?BraceSpan = unit.file_brace_span(
+                            fn_file,
+                            ablk.end.line,
+                            ablk.end.col,
+                        )
+                        if sp != null {
+                            amin = sp.open_line
+                            aend = sp.close_line
+                            ad = sp.depth
+                        }
+                    }
+                    let abb: usize = b->new_block("match_arm_${ai}", ad, amin, aend ?? amin)
+                    arm_bbs->push(abb)
+                    let a_out: usize = b->lower_stmts(
+                        unit,
+                        fcs,
+                        fn_file,
+                        ablk.stmts,
+                        abb,
+                        ad,
+                        amin,
+                        aend,
+                    )
+                    match b.blocks[a_out].term {
+                        VirTerm.Fallthrough => {
+                            b.blocks[a_out].term = VirTerm.Goto{ target: join_bb }
+                        }
+                        _ => {}
+                    }
+                    if aend != null {
+                        cur_min = aend
+                    }
+                }
+                b.blocks[bb].term = VirTerm.Switch{ arm_bbs: own arm_bbs, null_bb: null_bb }
+                bb = join_bb
+            }
+            checked::Stmt.Loop => {
+                var bmin: u32 = cursor + 1
+                var bend: ?u32 = null
+                var bd: u32 = depth + 1
+                if s.body_end != null {
+                    bend = s.body_end.line
+                    let sp: ?BraceSpan = unit.file_brace_span(
+                        fn_file,
+                        s.body_end.line,
+                        s.body_end.col,
+                    )
+                    if sp != null {
+                        bmin = sp.open_line
+                        bend = sp.close_line
+                        bd = sp.depth
+                    }
+                }
+                var wm = Set<u32>.new()
+                var em = Set<u32>.new()
+                if s.cond != null {
+                    unit.collect_expr_mut_targets(s.cond, mut wm, mut em)
+                }
+                unit.collect_modified_locals(s.body, mut wm, mut em)
+                var mlocs = List<u32>.new()
+                for m in wm.items() {
+                    mlocs->push(m)
+                }
+                for m in em.items() {
+                    if !wm.contains(m) {
+                        mlocs->push(m)
+                    }
+                }
+                let mghosts: List<String> = collect_ghost_sets_in_range(fcs, bmin, bend ?? bmin)
+                b.loop_mod_ghosts->put(cursor, mghosts.clone())
+                let hdr_bb: usize = b->new_block("loop_hdr", depth, cursor, cursor)
+                let body_bb: usize = b->new_block("loop_body", bd, bmin, bend ?? bmin)
+                let exit_bb: usize = b->new_block(
+                    "loop_exit",
+                    depth,
+                    bend ?? cursor,
+                    end_line ?? cursor,
+                )
+                b.blocks[bb].term = VirTerm.Goto{ target: hdr_bb }
+                b.blocks[hdr_bb].term = VirTerm.LoopHeader{
+                    body_bb: body_bb,
+                    exit_bb: exit_bb,
+                    is_range: false,
+                    mod_locals: own mlocs,
+                    mod_ghosts: own mghosts,
+                }
+                b.loop_headers->push(hdr_bb)
+                b.loop_exits->push(exit_bb)
+                let body_end_bb: usize = b->lower_stmts(
+                    unit,
+                    fcs,
+                    fn_file,
+                    s.body,
+                    body_bb,
+                    bd,
+                    bmin,
+                    bend,
+                )
+                b.loop_headers->pop()
+                b.loop_exits->pop()
+                match b.blocks[body_end_bb].term {
+                    VirTerm.Fallthrough => {
+                        b.blocks[body_end_bb].term = VirTerm.Goto{ target: hdr_bb }
+                    }
+                    _ => {}
+                }
+                bb = exit_bb
+            }
+            checked::Stmt.Range => {
+                var bmin: u32 = cursor + 1
+                var bend: ?u32 = null
+                var bd: u32 = depth + 1
+                if s.range.body_end != null {
+                    bend = s.range.body_end.line
+                    let sp: ?BraceSpan = unit.file_brace_span(
+                        fn_file,
+                        s.range.body_end.line,
+                        s.range.body_end.col,
+                    )
+                    if sp != null {
+                        bmin = sp.open_line
+                        bend = sp.close_line
+                        bd = sp.depth
+                    }
+                }
+                var wm = Set<u32>.new()
+                var em = Set<u32>.new()
+                unit.collect_modified_locals(s.range.body, mut wm, mut em)
+                var mlocs = List<u32>.new()
+                for m in wm.items() {
+                    mlocs->push(m)
+                }
+                for m in em.items() {
+                    if !wm.contains(m) {
+                        mlocs->push(m)
+                    }
+                }
+                let mghosts: List<String> = collect_ghost_sets_in_range(fcs, bmin, bend ?? bmin)
+                b.loop_mod_ghosts->put(cursor, mghosts.clone())
+                let hdr_bb: usize = b->new_block("range_hdr", depth, cursor, cursor)
+                let body_bb: usize = b->new_block("range_body", bd, bmin, bend ?? bmin)
+                let exit_bb: usize = b->new_block(
+                    "range_exit",
+                    depth,
+                    bend ?? cursor,
+                    end_line ?? cursor,
+                )
+                b.blocks[bb].term = VirTerm.Goto{ target: hdr_bb }
+                b.blocks[hdr_bb].term = VirTerm.LoopHeader{
+                    body_bb: body_bb,
+                    exit_bb: exit_bb,
+                    is_range: true,
+                    mod_locals: own mlocs,
+                    mod_ghosts: own mghosts,
+                }
+                b.loop_headers->push(hdr_bb)
+                b.loop_exits->push(exit_bb)
+                let body_end_bb: usize = b->lower_stmts(
+                    unit,
+                    fcs,
+                    fn_file,
+                    s.range.body,
+                    body_bb,
+                    bd,
+                    bmin,
+                    bend,
+                )
+                b.loop_headers->pop()
+                b.loop_exits->pop()
+                match b.blocks[body_end_bb].term {
+                    VirTerm.Fallthrough => {
+                        b.blocks[body_end_bb].term = VirTerm.Goto{ target: hdr_bb }
+                    }
+                    _ => {}
+                }
+                bb = exit_bb
+            }
+            _ => {}
+        }
+        let eline: ?u32 = stmt_end_line(unit.module.bodies, s)
+        if eline != null && eline >= cursor {
+            cursor = eline + 1
+        }
+    }
+    if end_line != null && end_line >= cursor {
+        b->attach_proof_stmts(bb, fcs, depth, cursor, end_line)
+    }
+    return bb
+}
+
+pub fn (unit: LoadedUnit).lower_fn_to_vir(bound: BoundContracts, fn_row: usize) VirFunction {
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    let fn_file: String = String.over(unit.module.text(f.file)).clone()
+    let fn_mod: String
+    if f.module != null {
+        fn_mod = String.over(unit.module.text(f.module)).clone()
+    } else {
+        fn_mod = unit.file_module_name(fn_file)
+    }
+    var fn_name: String = String.over(unit.module.text(f.name)).clone()
+    if f.owner != null {
+        let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+        fn_name = "${ow}.${fn_name}"
+    }
+    let fcs: ?FnContracts = bound.by_fn.get(fn_row)
+    let is_lemma: bool = fcs != null && fcs.is_lemma != null
+    var locals = List<VirLocal>.new()
+    for li in 0..<body.locals.count {
+        let loc: checked::Local = unit.module.bodies.local(body, li)
+        locals->push(
+            VirLocal{
+                id: li,
+                name: String.over(unit.module.text(loc.name)).clone(),
+                ty_name: unit.type_name(loc.type),
+                is_param: li < f.params,
+                is_mut: loc.by_ref && !loc.read_only,
+            },
+        )
+    }
+    var ret_name: String = "void"
+    if f.ret != null && f.ret != checked::VOID {
+        ret_name = unit.type_name(f.ret)
+    }
+    var fn_line: u32 = 1
+    if f.loc != null {
+        fn_line = f.loc.line
+    }
+    var end_ln: ?u32 = null
+    var init_depth: u32 = 1
+    if body.end != null {
+        end_ln = body.end.line
+        let sp: ?BraceSpan = unit.file_brace_span(fn_file, body.end.line, body.end.col)
+        if sp != null {
+            init_depth = sp.depth
+        }
+    }
+    var b = VirBuilder{ .. }
+    let entry_bb: usize = b->new_block("entry", init_depth, fn_line, end_ln ?? fn_line)
+    b->lower_stmts(unit, fcs, fn_file, body.stmts, entry_bb, init_depth, fn_line, end_ln)
+
+    var v_errs = List<String>.new()
+    // Structural CFG validation: every block target must be in bounds, and every proof statement
+    // in `fcs` must be attached to an explicit basic block!
+    let nblocks: usize = b.blocks.len()
+    for blk in b.blocks {
+        match blk.term {
+            VirTerm.Goto => {
+                if blk.term.target >= nblocks {
+                    v_errs->push("invalid goto target bb${blk.term.target}")
+                }
+            }
+            VirTerm.Branch => {
+                if blk.term.then_bb >= nblocks || blk.term.else_bb >= nblocks {
+                    v_errs->push("invalid branch target in bb${blk.id}")
+                }
+            }
+            VirTerm.LoopHeader => {
+                if blk.term.body_bb >= nblocks || blk.term.exit_bb >= nblocks {
+                    v_errs->push("invalid loop target in bb${blk.id}")
+                }
+            }
+            _ => {}
+        }
+    }
+    if fcs != null {
+        for ai, c in fcs.asserts {
+            if !b.attached_asserts.contains(ai) {
+                v_errs->push(
+                    "unplaced `//@ assert` at line ${c.line} could not be bound to any VIR block",
+                )
+            }
+        }
+        for gi, c in fcs.ghost_ops {
+            if !b.attached_ghosts.contains(gi) {
+                v_errs->push(
+                    "unplaced `//@ ghost` at line ${c.line} could not be bound to any VIR block",
+                )
+            }
+        }
+        for ui, c in fcs.lemma_uses {
+            if !b.attached_uses.contains(ui) {
+                v_errs->push(
+                    "unplaced `//@ use` at line ${c.line} could not be bound to any VIR block",
+                )
+            }
+        }
+    }
+
+    return VirFunction{
+        fn_row: fn_row,
+        name: own fn_name,
+        file: own fn_file,
+        module_name: own fn_mod,
+        is_lemma: is_lemma,
+        locals: own locals,
+        ret_type: own ret_name,
+        entry_bb: entry_bb,
+        blocks: own b.blocks,
+        attached_asserts: own b.attached_asserts,
+        attached_ghosts: own b.attached_ghosts,
+        attached_uses: own b.attached_uses,
+        loop_mod_ghosts: own b.loop_mod_ghosts,
+        validation_errors: own v_errs,
+    }
+}
+
+pub fn (unit: LoadedUnit).resolve_lemma_row(
+    bound: BoundContracts,
+    caller_module: String,
+    lemma_name: String,
+) ?usize {
+    let all_fns: []checked::Function = unit.module.function_rows()
+    var found: ?usize = null
+    var matches: usize = 0
+    for ri, cand in all_fns {
+        if cand.in_std || cand.generic || cand.owner != null || cand.loc == null {
+            continue
+        }
+        if String.over(unit.module.text(cand.name)) != lemma_name {
+            continue
+        }
+        let cfile: String = String.over(unit.module.text(cand.file)).clone()
+        let cmod: String
+        if cand.module != null {
+            cmod = String.over(unit.module.text(cand.module)).clone()
+        } else {
+            cmod = unit.file_module_name(cfile)
+        }
+        if cmod != caller_module {
+            continue
+        }
+        let fcs: ?FnContracts = bound.by_fn.get(ri)
+        if fcs == null || fcs.is_lemma == null {
+            continue
+        }
+        found = ri
+        matches += 1
+    }
+    if matches == 1 {
+        return found
+    }
+    return null
+}
+
+/// Checks that `//@ use` dependencies among `//@ lemma` functions form a strict DAG
+/// (forbids circular lemma proofs `A -> use B -> use A` and self-use `A -> use A`).
+pub fn (unit: LoadedUnit).lemma_has_cycle(bound: BoundContracts, start_row: usize) bool {
+    let all_fns: []checked::Function = unit.module.function_rows()
+    var visited = Set<usize>.new()
+    var work = List<usize>.new()
+    work->push(start_row)
+    for work.len() > 0 {
+        let cur: usize = work->pop() ?? 0
+        let fcs: ?FnContracts = bound.by_fn.get(cur)
+        if fcs == null {
+            continue
+        }
+        let cf: checked::Function = all_fns[cur]
+        let cfile: String = String.over(unit.module.text(cf.file)).clone()
+        let cmod: String
+        if cf.module != null {
+            cmod = String.over(unit.module.text(cf.module)).clone()
+        } else {
+            cmod = unit.file_module_name(cfile)
+        }
+        for u in fcs.lemma_uses {
+            let tgt: ?usize = unit.resolve_lemma_row(bound, cmod, u.text_arg)
+            if tgt == null {
+                continue
+            }
+            if tgt == start_row {
+                return true
+            }
+            if !visited.contains(tgt) {
+                visited->add(tgt)
+                work->push(tgt)
+            }
+        }
+    }
+    return false
+}
+
+pub fn (vf: VirFunction).format_dump() String {
+    var tag: String = "fn"
+    if vf.is_lemma {
+        tag = "lemma"
+    }
+    var out = "VIR ${tag} ${vf.name} (file=${vf.file}, module=${vf.module_name}, ret=${vf.ret_type}, blocks=${vf.blocks.len()})\n"
+    for loc in vf.locals {
+        var kind_s: String = "local"
+        if loc.is_param {
+            if loc.is_mut {
+                kind_s = "param mut"
+            } else {
+                kind_s = "param"
+            }
+        }
+        out->append("  %${loc.id} (${kind_s} ${loc.name}: ${loc.ty_name})\n")
+    }
+    for blk in vf.blocks {
+        out->append(
+            "  bb${blk.id} [${blk.label}, depth=${blk.depth}, lines=${blk.min_line}..${blk.max_line}]:\n",
+        )
+        for ins in blk.instrs {
+            match ins {
+                VirInstr.LocalInit => out->append("    local_init %${ins.local} @L${ins.line}\n")
+                VirInstr.Assign => {
+                    out->append(
+                        "    assign %${ins.local} (field=${ins.is_field}, elem=${ins.is_elem}, op=${ins.has_op}) @L${ins.line}\n",
+                    )
+                }
+                VirInstr.Call => {
+                    out->append(
+                        "    call ${ins.callee_name} (muts=${ins.mut_count}) @L${ins.line}\n",
+                    )
+                }
+                VirInstr.Eval => out->append("    eval @L${ins.line}\n")
+                VirInstr.Assert => {
+                    out->append("    assert [${ins.clause_idx}] `${ins.raw}` @L${ins.line}\n")
+                }
+                VirInstr.GhostLet => {
+                    out->append("    ghost_let ${ins.name} `${ins.raw}` @L${ins.line}\n")
+                }
+                VirInstr.GhostSet => {
+                    out->append("    ghost_set ${ins.name} `${ins.raw}` @L${ins.line}\n")
+                }
+                VirInstr.LemmaUse => {
+                    out->append("    use_lemma ${ins.lemma_name} `${ins.raw}` @L${ins.line}\n")
+                }
+            }
+        }
+        match blk.term {
+            VirTerm.Goto => out->append("    -> goto bb${blk.term.target}\n")
+            VirTerm.Branch => {
+                out->append("    -> branch then=bb${blk.term.then_bb} else=bb${blk.term.else_bb}\n")
+            }
+            VirTerm.Switch => out->append("    -> switch arms=${blk.term.arm_bbs.len()}\n")
+            VirTerm.LoopHeader => {
+                out->append(
+                    "    -> loop_hdr body=bb${blk.term.body_bb} exit=bb${blk.term.exit_bb} mod_locals=${blk.term.mod_locals.len()} mod_ghosts=${blk.term.mod_ghosts.len()}\n",
+                )
+            }
+            VirTerm.Break => out->append("    -> break bb${blk.term.target_bb}\n")
+            VirTerm.Continue => out->append("    -> continue bb${blk.term.header_bb}\n")
+            VirTerm.Return => {
+                out->append("    -> return (val=${blk.term.has_val}) @L${blk.term.line}\n")
+            }
+            VirTerm.Panic => out->append("    -> panic @L${blk.term.line}\n")
+            VirTerm.Fallthrough => out->append("    -> fallthrough\n")
+        }
+    }
+    return out
+}
