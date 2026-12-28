@@ -468,6 +468,7 @@ n_active, checkout_kb, outputs_kb, kova_kb, kprove_kb, total_kb = [int(x) for x 
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump({
         "phase": phase,
+        "scope": "proof+test only",
         "measured_while_active": True,
         "active_worktrees_present": n_active,
         "checkout": checkout_kb,
@@ -475,6 +476,56 @@ with open(out_path, "w", encoding="utf-8") as f:
         "kova_cache": kova_kb,
         "kprove_cache": kprove_kb,
         "peak_total": total_kb,
+    }, f, indent=2)
+PY
+}
+
+# R5-012: Sample real physical disk usage (du -sk) AFTER every parallel worker has built its
+# own local release binary (`kova build --release` -> `aq_pilot/kova-out/release/aq_pilot`),
+# while all N worktrees, per-worker release outputs, and shared caches remain active on disk.
+sample_release_output_disk() {
+  local phase="$1"
+  local out_json="$2"
+  local xdg_dir="$3"
+  local kprove_dir="$4"
+  local checkout_kb="$5"
+  shift 5
+  local wts=("$@")
+  local wt rel_dirs=()
+  for wt in "${wts[@]}"; do
+    if [[ ! -d "$wt" ]]; then
+      echo "ERROR: release disk sample [$phase] expected active worktree at $wt" >&2
+      exit 1
+    fi
+    if [[ ! -x "$wt/aq_pilot/kova-out/release/aq_pilot" ]]; then
+      echo "ERROR: release disk sample [$phase] missing per-worker release binary $wt/aq_pilot/kova-out/release/aq_pilot" >&2
+      exit 1
+    fi
+    rel_dirs+=("$wt/aq_pilot/kova-out")
+  done
+  local wt_total_kb local_rel_kb kova_kb kprove_kb total_kb
+  wt_total_kb="$(du -sk "${wts[@]}" | awk '{s+=$1} END {print s+0}')"
+  local_rel_kb="$(du -sk "${rel_dirs[@]}" | awk '{s+=$1} END {print s+0}')"
+  kova_kb="$(du -sk "$xdg_dir" | awk '{print $1}')"
+  kprove_kb="$(du -sk "$kprove_dir" | awk '{print $1}')"
+  total_kb=$((wt_total_kb + kova_kb + kprove_kb))
+  python3 - "$phase" "$out_json" "${#wts[@]}" "$checkout_kb" "$local_rel_kb" "$kova_kb" "$kprove_kb" "$total_kb" <<'PY'
+import json, sys
+phase, out_path = sys.argv[1], sys.argv[2]
+n_active, checkout_kb, local_rel_kb, kova_kb, kprove_kb, total_kb = [int(x) for x in sys.argv[3:9]]
+if local_rel_kb <= 0:
+    raise SystemExit(f"ERROR: expected non-zero local_release_outputs_kib after per-worker release builds, got {local_rel_kb}")
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump({
+        "phase": phase,
+        "scope": "proof+test+local_release_outputs",
+        "measured_while_active": True,
+        "active_worktrees_present": n_active,
+        "worktrees_checkout_kib": checkout_kb,
+        "local_release_outputs_kib": local_rel_kb,
+        "shared_kova_cache_kib": kova_kb,
+        "shared_kprove_cache_kib": kprove_kb,
+        "total_allocated_kib": total_kb,
     }, f, indent=2)
 PY
 }
@@ -510,6 +561,9 @@ run_parallel_workers() {
         ;;
       kova_test_pilot)
         run_measured_cmd "$rec" "$log" "$wt/aq_pilot" "$KOVA_BIN" test &
+        ;;
+      kova_build_pilot_release)
+        run_measured_cmd "$rec" "$log" "$wt/aq_pilot" "$KOVA_BIN" build --release &
         ;;
       *)
         echo "ERROR: unknown mode '$mode'" >&2
@@ -774,9 +828,15 @@ PY
       "$MANIFESTS_DIR/pilot_integration_r${r}.json"
   done
 
-  # B6. Real peak physical disk sampling WHILE ALL N worktrees + outputs + caches are active
-  #     (BEFORE any cleanup/deletion!).
+  # B6. Real peak physical disk sampling for proof+test only WHILE ALL N worktrees + caches
+  #     are active (BEFORE any cleanup/deletion!).
   sample_active_disk "after_pilot_integration" "$DISK_SAMPLES_DIR/03_pilot_integration.json" \
+    "$XDG_DIR" "$KPROVE_DIR" "$CHECKOUT_KB" "${WTS[@]}"
+
+  # B7. R5-012: Per-worker `kova build --release` on the divergent worktrees so real per-worker
+  #     `aq_pilot/kova-out/release/aq_pilot` binaries are materialized and measured honestly.
+  run_parallel_workers "N=${N} parallel pilot release build" "$LOGS_DIR/pilot_rel" kova_build_pilot_release "${WTS[@]}"
+  sample_release_output_disk "after_parallel_release_builds" "$DISK_SAMPLES_DIR/04_parallel_release_outputs.json" \
     "$XDG_DIR" "$KPROVE_DIR" "$CHECKOUT_KB" "${WTS[@]}"
 
   # Aggregate this series into JSON before cleaning up worktrees.
@@ -846,10 +906,28 @@ def kprove_stats(pattern):
         "fn_cache_hits": fn_hits,
     }
 
-disk_samples = [json.load(open(p)) for p in sorted(glob.glob(f"{disk_samples_dir}/*.json"))]
-if not disk_samples or not all(s.get("measured_while_active") and s.get("active_worktrees_present") == N for s in disk_samples):
-    raise SystemExit(f"ERROR: missing valid active-phase disk samples for N={N}")
-peak_sample = max(disk_samples, key=lambda s: int(s["peak_total"]))
+proof_test_disk_samples = [
+    json.load(open(p))
+    for p in sorted(glob.glob(f"{disk_samples_dir}/0[123]_*.json"))
+]
+if not proof_test_disk_samples or not all(
+    s.get("measured_while_active") and s.get("active_worktrees_present") == N
+    for s in proof_test_disk_samples
+):
+    raise SystemExit(f"ERROR: missing valid active-phase proof+test disk samples for N={N}")
+peak_sample = max(proof_test_disk_samples, key=lambda s: int(s["peak_total"]))
+
+rel_disk_path = f"{disk_samples_dir}/04_parallel_release_outputs.json"
+if not os.path.isfile(rel_disk_path):
+    raise SystemExit(f"ERROR: missing release-outputs disk sample {rel_disk_path} for N={N}")
+release_disk = json.load(open(rel_disk_path))
+if (
+    not release_disk.get("measured_while_active")
+    or release_disk.get("active_worktrees_present") != N
+    or int(release_disk.get("local_release_outputs_kib", 0)) <= 0
+):
+    raise SystemExit(f"ERROR: invalid release-outputs disk sample for N={N}: {release_disk}")
+disk_samples = proof_test_disk_samples + [release_disk]
 
 def load_manifests(pattern, expected_reps):
     items = [json.load(open(p)) for p in sorted(glob.glob(pattern))]
@@ -887,10 +965,12 @@ data = {
     "inc_kprove_full_r1": summarize_receipts(f"{logs_dir}/inc_full_r1/w*.json"),
     "pilot_integration": summarize_receipts(f"{logs_dir}/pilot_int_r*/w*.json"),
     "pilot_integration_test_manifest": pilot_test_manifest,
+    "parallel_pilot_release": summarize_receipts(f"{logs_dir}/pilot_rel/w*.json"),
     "soundness_all_workers_ok": True,
     "negative_control_refuted_ok": True,
     "disk_peak_phase": peak_sample["phase"],
     "disk_kib": {
+        "scope": "proof+test only",
         "measured_while_active": True,
         "active_worktrees_present": N,
         "checkout": peak_sample["checkout"],
@@ -898,6 +978,16 @@ data = {
         "kova_cache": peak_sample["kova_cache"],
         "kprove_cache": peak_sample["kprove_cache"],
         "peak_total": peak_sample["peak_total"],
+    },
+    "disk_with_release_outputs_kib": {
+        "scope": "proof+test+local_release_outputs",
+        "measured_while_active": True,
+        "active_worktrees_present": N,
+        "worktrees_checkout_kib": release_disk["worktrees_checkout_kib"],
+        "local_release_outputs_kib": release_disk["local_release_outputs_kib"],
+        "shared_kova_cache_kib": release_disk["shared_kova_cache_kib"],
+        "shared_kprove_cache_kib": release_disk["shared_kprove_cache_kib"],
+        "total_allocated_kib": release_disk["total_allocated_kib"],
     },
     "disk_samples_kib": disk_samples,
 }
@@ -910,7 +1000,9 @@ print(
     f"changed_proof(--affected) P95={data['inc_kprove_affected']['p95_ms']}ms | "
     f"pilot_int P95={data['pilot_integration']['p95_ms']}ms "
     f"(exec={pilot_test_manifest['total_executed']}) | "
-    f"peak_disk={peak_sample['peak_total']/1024:.1f} MiB @{peak_sample['phase']} "
+    f"disk(proof+test)={peak_sample['peak_total']/1024:.1f} MiB | "
+    f"disk(+release_out)={release_disk['total_allocated_kib']/1024:.1f} MiB "
+    f"(local_out={release_disk['local_release_outputs_kib']} KiB) "
     f"(all {N} workers oracle=PASS, neg=PASS)"
 )
 PY
@@ -1094,7 +1186,7 @@ check_budget("changed_proof_hi_p95", f"Changed proof (--affected) @ {s_hi['n']} 
 check_budget("cold_core_release_p95", "Cold core release build P95", cold_core["p95_ms"], 200.0, "ms")
 check_budget("warm_pilot_release_p95", "Warm pilot release build P95", warm_pilot_rel["p95_ms"], 1000.0, "ms")
 check_budget("full_pilot_integration_hi_p95", f"Full pilot integration @ {s_hi['n']} wt P95", s_hi["pilot_integration"]["p95_ms"], 5000.0, "ms")
-check_budget("total_disk_hi_mib", f"Peak active physical disk (all caches + artifacts @ {s_hi['n']} wt)", round(s_hi["disk_kib"]["peak_total"] / 1024.0, 1), 5120.0, "MiB")
+check_budget("total_disk_hi_mib", f"Peak active physical disk (worktrees + local release outputs + caches @ {s_hi['n']} wt)", round(s_hi["disk_with_release_outputs_kib"]["total_allocated_kib"] / 1024.0, 1), 5120.0, "MiB")
 if not skip_runtime:
     check_budget("runtime_geomean_vs_rust", "Runtime geomean vs Rust -O3 (kova_proved cert-v4)", runtime["geomean_vs_rust"], 1.10, "x")
 
@@ -1144,7 +1236,7 @@ lines += [
     "",
     "## 2. Worktree Scaling Matrix (Per-Agent P50 / P95 / P99)",
     "",
-    "| N | Cold `kprove` wall (solver / waits) | Incr `kova test` P50 / P95 / P99 (exec) | Warm `kprove` P50 / P95 | Changed `--affected` P50 / P95 / P99 | Full pilot integration P50 / P95 (exec) | Peak Active Disk (`wt` + `out` + `kova` + `kprove`) | Peak RSS | Oracle / Neg |",
+    "| N | Cold `kprove` wall (solver / waits) | Incr `kova test` P50 / P95 / P99 (exec) | Warm `kprove` P50 / P95 | Changed `--affected` P50 / P95 / P99 | Full pilot integration P50 / P95 (exec) | Peak Active Disk [proof+test only] (`wt` + `out` + `kova` + `kprove`) | Peak RSS | Oracle / Neg |",
     "|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
 ]
 for s in series:
@@ -1156,6 +1248,7 @@ for s in series:
         s["inc_core_test"]["peak_rss_mib"],
         s["inc_kprove_affected"]["peak_rss_mib"],
         s["pilot_integration"]["peak_rss_mib"],
+        s["parallel_pilot_release"]["peak_rss_mib"],
     )
     inc_exec = s["inc_core_test_manifest"]["total_executed"]
     pil_exec = s["pilot_integration_test_manifest"]["total_executed"]
@@ -1166,6 +1259,27 @@ for s in series:
         f"| {s['inc_kprove_affected']['p50_ms']} / **{s['inc_kprove_affected']['p95_ms']}** / {s['inc_kprove_affected']['p99_ms']} ms "
         f"| {s['pilot_integration']['p50_ms']} / **{s['pilot_integration']['p95_ms']}** ms (`{pil_exec}`) "
         f"| {disk_str} | {peak_rss:.1f} MiB | PASS / PASS |"
+    )
+
+lines += [
+    "",
+    "### 2.1 Active Physical Disk Including Per-Worker Release Outputs (`kova build --release`, R5-012)",
+    "",
+    "The matrix above measures `proof+test only` disk (where `kova test` stores cached test artifacts in the shared Kova cache, leaving `out=0.0 MiB` inside worktrees). To account honestly for per-worker release binaries, each divergent worktree additionally runs `kova build --release` in parallel (`aq_pilot/kova-out/release/aq_pilot`) and is measured via `du -sk` while all N worktrees remain active:",
+    "",
+    "| N | Parallel `kova build --release` P50 / P95 | `worktrees_checkout_kib` | `local_release_outputs_kib` | `shared_kova_cache_kib` | `shared_kprove_cache_kib` | `total_allocated_kib` (Total MiB) |",
+    "|---:|---:|---:|---:|---:|---:|---:|",
+]
+for s in series:
+    dr = s["disk_with_release_outputs_kib"]
+    pr = s["parallel_pilot_release"]
+    lines.append(
+        f"| **{s['n']}** | {pr['p50_ms']} / **{pr['p95_ms']}** ms "
+        f"| {dr['worktrees_checkout_kib']} KiB ({dr['worktrees_checkout_kib']/1024:.1f} MiB) "
+        f"| **{dr['local_release_outputs_kib']} KiB** ({dr['local_release_outputs_kib']/1024:.2f} MiB) "
+        f"| {dr['shared_kova_cache_kib']} KiB ({dr['shared_kova_cache_kib']/1024:.1f} MiB) "
+        f"| {dr['shared_kprove_cache_kib']} KiB ({dr['shared_kprove_cache_kib']/1024:.1f} MiB) "
+        f"| **{dr['total_allocated_kib']} KiB ({dr['total_allocated_kib']/1024:.1f} MiB)** |"
     )
 
 lines += [

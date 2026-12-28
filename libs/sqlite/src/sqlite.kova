@@ -355,9 +355,137 @@ fn starts_with_raw_tx_control(bytes: []u8) bool {
     return is_raw_tx_keyword(bytes, start, i)
 }
 
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn is_kw_end(bytes: []u8, start: usize, end: usize) bool {
+    if end < start || end > bytes.len() {
+        return false
+    }
+    if end - start != 3 {
+        return false
+    }
+    return (
+        ascii_upper(bytes[start]) == 'E'
+        && ascii_upper(bytes[start + 1]) == 'N'
+        && ascii_upper(bytes[start + 2]) == 'D'
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn is_kw_begin(bytes: []u8, start: usize, end: usize) bool {
+    if end < start || end > bytes.len() {
+        return false
+    }
+    if end - start != 5 {
+        return false
+    }
+    return (
+        ascii_upper(bytes[start]) == 'B'
+        && ascii_upper(bytes[start + 1]) == 'E'
+        && ascii_upper(bytes[start + 2]) == 'G'
+        && ascii_upper(bytes[start + 3]) == 'I'
+        && ascii_upper(bytes[start + 4]) == 'N'
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn is_kw_create(bytes: []u8, start: usize, end: usize) bool {
+    if end < start || end > bytes.len() {
+        return false
+    }
+    if end - start != 6 {
+        return false
+    }
+    return (
+        ascii_upper(bytes[start]) == 'C'
+        && ascii_upper(bytes[start + 1]) == 'R'
+        && ascii_upper(bytes[start + 2]) == 'E'
+        && ascii_upper(bytes[start + 3]) == 'A'
+        && ascii_upper(bytes[start + 4]) == 'T'
+        && ascii_upper(bytes[start + 5]) == 'E'
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn is_kw_temp(bytes: []u8, start: usize, end: usize) bool {
+    if end < start || end > bytes.len() {
+        return false
+    }
+    let len: usize = end - start
+    if len == 4 {
+        return (
+            ascii_upper(bytes[start]) == 'T'
+            && ascii_upper(bytes[start + 1]) == 'E'
+            && ascii_upper(bytes[start + 2]) == 'M'
+            && ascii_upper(bytes[start + 3]) == 'P'
+        )
+    }
+    if len == 9 {
+        return (
+            ascii_upper(bytes[start]) == 'T'
+            && ascii_upper(bytes[start + 1]) == 'E'
+            && ascii_upper(bytes[start + 2]) == 'M'
+            && ascii_upper(bytes[start + 3]) == 'P'
+            && ascii_upper(bytes[start + 4]) == 'O'
+            && ascii_upper(bytes[start + 5]) == 'R'
+            && ascii_upper(bytes[start + 6]) == 'A'
+            && ascii_upper(bytes[start + 7]) == 'R'
+            && ascii_upper(bytes[start + 8]) == 'Y'
+        )
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn is_kw_trigger(bytes: []u8, start: usize, end: usize) bool {
+    if end < start || end > bytes.len() {
+        return false
+    }
+    if end - start != 7 {
+        return false
+    }
+    return (
+        ascii_upper(bytes[start]) == 'T'
+        && ascii_upper(bytes[start + 1]) == 'R'
+        && ascii_upper(bytes[start + 2]) == 'I'
+        && ascii_upper(bytes[start + 3]) == 'G'
+        && ascii_upper(bytes[start + 4]) == 'G'
+        && ascii_upper(bytes[start + 5]) == 'E'
+        && ascii_upper(bytes[start + 6]) == 'R'
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn is_kw_case(bytes: []u8, start: usize, end: usize) bool {
+    if end < start || end > bytes.len() {
+        return false
+    }
+    if end - start != 4 {
+        return false
+    }
+    return (
+        ascii_upper(bytes[start]) == 'C'
+        && ascii_upper(bytes[start + 1]) == 'A'
+        && ascii_upper(bytes[start + 2]) == 'S'
+        && ascii_upper(bytes[start + 3]) == 'E'
+    )
+}
+
 /// Checks whether ANY statement in a potentially multi-statement SQL script starts with a raw
 /// transaction-control keyword (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`),
-/// properly skipping SQL comments, string literals, and quoted identifiers.
+/// properly skipping SQL comments, string literals, quoted identifiers, and
+/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END` bodies (including nested `CASE ... END`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -365,6 +493,11 @@ fn contains_raw_tx_control(bytes: []u8) bool {
     let n: usize = bytes.len()
     var i: usize = 0
     var at_stmt_start: bool = true
+    // Trigger header state: 0 = none, 1 = saw CREATE, 2 = saw CREATE TEMP|TEMPORARY,
+    // 3 = saw CREATE [TEMP|TEMPORARY] TRIGGER (waiting for BEGIN).
+    var trigger_hdr: u8 = 0
+    var in_trigger_body: bool = false
+    var case_depth: usize = 0
     //@ invariant i <= n
     //@ decreases n - i
     for i < n {
@@ -388,15 +521,25 @@ fn contains_raw_tx_control(bytes: []u8) bool {
         if b == 59 {
             i += 1
             at_stmt_start = true
+            case_depth = 0
+            if !in_trigger_body {
+                trigger_hdr = 0
+            }
             continue
         }
         if b == 39 || b == 34 || b == 96 {
             at_stmt_start = false
+            if trigger_hdr == 1 || trigger_hdr == 2 {
+                trigger_hdr = 0
+            }
             i = skip_quoted(bytes, i + 1, b)
             continue
         }
         if b == 91 {
             at_stmt_start = false
+            if trigger_hdr == 1 || trigger_hdr == 2 {
+                trigger_hdr = 0
+            }
             i = skip_bracket_ident(bytes, i + 1)
             continue
         }
@@ -408,13 +551,71 @@ fn contains_raw_tx_control(bytes: []u8) bool {
             for i < n && is_sql_ident_char(bytes[i]) {
                 i += 1
             }
-            if at_stmt_start && is_raw_tx_keyword(bytes, start, i) {
-                return true
+            if in_trigger_body {
+                if at_stmt_start {
+                    if is_kw_end(bytes, start, i) {
+                        if case_depth > 0 {
+                            case_depth -= 1
+                        } else {
+                            in_trigger_body = false
+                        }
+                        at_stmt_start = false
+                    } else if is_raw_tx_keyword(bytes, start, i) {
+                        return true
+                    } else {
+                        at_stmt_start = false
+                    }
+                } else {
+                    if is_kw_case(bytes, start, i) {
+                        if case_depth < n {
+                            case_depth += 1
+                        }
+                    } else if is_kw_end(bytes, start, i) {
+                        if case_depth > 0 {
+                            case_depth -= 1
+                        }
+                    }
+                }
+            } else if at_stmt_start {
+                if is_raw_tx_keyword(bytes, start, i) {
+                    return true
+                }
+                if is_kw_create(bytes, start, i) {
+                    trigger_hdr = 1
+                } else {
+                    trigger_hdr = 0
+                }
+                at_stmt_start = false
+            } else {
+                if trigger_hdr == 1 {
+                    if is_kw_temp(bytes, start, i) {
+                        trigger_hdr = 2
+                    } else if is_kw_trigger(bytes, start, i) {
+                        trigger_hdr = 3
+                    } else {
+                        trigger_hdr = 0
+                    }
+                } else if trigger_hdr == 2 {
+                    if is_kw_trigger(bytes, start, i) {
+                        trigger_hdr = 3
+                    } else {
+                        trigger_hdr = 0
+                    }
+                } else if trigger_hdr == 3 {
+                    if is_kw_begin(bytes, start, i) {
+                        in_trigger_body = true
+                        trigger_hdr = 0
+                        case_depth = 0
+                        at_stmt_start = true
+                    }
+                }
             }
-            at_stmt_start = false
             continue
         }
         at_stmt_start = false
+        if trigger_hdr == 1 || trigger_hdr == 2 {
+            trigger_hdr = 0
+        }
         i += 1
     }
     return false
@@ -496,6 +697,7 @@ pub fn (db: mut Db)->set_busy_timeout(ms: i32) !SqlError {
         db->record_db_error()
         return map_sqlite_error(rc, SqlError.Unknown)
     }
+    c::ksql_diag_clear(db.diag)
 }
 
 //@ effects c
@@ -561,9 +763,14 @@ fn (db: mut Db)->capture_primary_error() String {
     if db.last_tx_err.len() > 0 && db.last_tx_err != "not an error" {
         return db.last_tx_err.clone()
     }
-    let raw_msg: String = db->raw_error_message()
-    if raw_msg.len() > 0 && raw_msg != "not an error" {
-        return raw_msg
+    if db.raw != null {
+        let ec: i32 = c::ksql_errcode(db.raw)
+        if ec != c::SQLITE_OK && ec != c::SQLITE_ROW && ec != c::SQLITE_DONE {
+            let raw_msg: String = db->raw_error_message()
+            if raw_msg.len() > 0 && raw_msg != "not an error" {
+                return raw_msg
+            }
+        }
     }
     return ""
 }
@@ -597,6 +804,13 @@ pub fn (db: mut Db)->exec(sql: String) !SqlError {
     if db.raw == null {
         return SqlError.Closed
     }
+    if c::ksql_tx_cb_check_aborted_db(db.diag, db.raw) {
+        db->sync_tx_state()
+        db->record_custom_error(
+            "transaction was rolled back; refusing execution in autocommit mode",
+        )
+        return SqlError.NoActiveTransaction
+    }
     db->clear_errors()
     let bytes: []u8 = sql.bytes()
     if has_embedded_nul(bytes) {
@@ -619,6 +833,9 @@ pub fn (db: mut Db)->exec(sql: String) !SqlError {
         db->record_db_error()
     }
     let now_in_tx: bool = db->sync_tx_state()
+    if !now_in_tx && c::ksql_diag_tx_cb_active(db.diag) {
+        c::ksql_diag_tx_cb_mark_aborted(db.diag)
+    }
     if was_in_tx != now_in_tx && db.tx_gen == prev_gen {
         db.tx_gen += 1
     }
@@ -632,6 +849,11 @@ pub fn (db: mut Db)->exec(sql: String) !SqlError {
 pub fn (db: mut Db)->prepare(sql: String) Stmt!SqlError {
     if db.raw == null {
         return SqlError.Closed
+    }
+    if c::ksql_tx_cb_check_aborted_db(db.diag, db.raw) {
+        db->sync_tx_state()
+        db->record_custom_error("transaction was rolled back; refusing prepare in autocommit mode")
+        return SqlError.NoActiveTransaction
     }
     db->clear_errors()
     let bytes: []u8 = sql.bytes()
@@ -711,18 +933,21 @@ pub fn (db: mut Db)->last_error_message() String {
     if db.raw == null {
         return "database closed"
     }
-    let raw_msg: String = db->raw_error_message()
-    if raw_msg.len() > 0 && raw_msg != "not an error" {
-        return raw_msg
-    }
-    if db.last_tx_err.len() > 0 && db.last_tx_err != "not an error" {
-        return db.last_tx_err.clone()
-    }
     let diag_msg: String = db->diag_error_message()
     if diag_msg.len() > 0 && diag_msg != "not an error" {
         return diag_msg
     }
-    return raw_msg
+    let ec: i32 = c::ksql_errcode(db.raw)
+    if ec != c::SQLITE_OK && ec != c::SQLITE_ROW && ec != c::SQLITE_DONE {
+        let raw_msg: String = db->raw_error_message()
+        if raw_msg.len() > 0 && raw_msg != "not an error" {
+            return raw_msg
+        }
+    }
+    if db.diag == null && db.last_tx_err.len() > 0 && db.last_tx_err != "not an error" {
+        return db.last_tx_err.clone()
+    }
+    return "not an error"
 }
 
 //@ effects c
@@ -773,7 +998,13 @@ pub fn (db: mut Db)->begin() !SqlError {
     if db.raw == null {
         return SqlError.Closed
     }
+    if c::ksql_tx_cb_check_aborted_db(db.diag, db.raw) {
+        db->sync_tx_state()
+        db->record_custom_error("transaction was rolled back inside transaction callback")
+        return SqlError.NoActiveTransaction
+    }
     if db->sync_tx_state() {
+        db->record_custom_error("transaction already active")
         return SqlError.TransactionActive
     }
     db->clear_errors()
@@ -800,7 +1031,13 @@ pub fn (db: mut Db)->commit() !SqlError {
     if db.raw == null {
         return SqlError.Closed
     }
+    if c::ksql_tx_cb_check_aborted_db(db.diag, db.raw) {
+        db->sync_tx_state()
+        db->record_custom_error("transaction was rolled back; no active transaction to commit")
+        return SqlError.NoActiveTransaction
+    }
     if !db->sync_tx_state() {
+        db->record_custom_error("no active transaction to commit")
         return SqlError.NoActiveTransaction
     }
     let rc: i32 = c::ksql_exec(db.raw, "COMMIT;")
@@ -809,6 +1046,7 @@ pub fn (db: mut Db)->commit() !SqlError {
         db->sync_tx_state()
         return map_sqlite_error(rc, SqlError.ExecFailed)
     }
+    db->clear_errors()
     db->sync_tx_state()
 }
 
@@ -818,7 +1056,13 @@ pub fn (db: mut Db)->rollback() !SqlError {
     if db.raw == null {
         return SqlError.Closed
     }
+    if c::ksql_tx_cb_check_aborted_db(db.diag, db.raw) {
+        db->sync_tx_state()
+        db->record_custom_error("transaction was already rolled back")
+        return SqlError.NoActiveTransaction
+    }
     if !db->sync_tx_state() {
+        db->record_custom_error("no active transaction to roll back")
         return SqlError.NoActiveTransaction
     }
     let primary_msg: String = db->capture_primary_error()
@@ -867,9 +1111,11 @@ pub fn (db: mut Db)->commit_tx(tx: TxToken) !SqlError {
         || tx.tx_gen == 0
         || tx.tx_gen != db.tx_gen
     ) {
+        db->record_custom_error("invalid or stale transaction token")
         return SqlError.InvalidToken
     }
     if !active {
+        db->record_custom_error("no active transaction to commit")
         return SqlError.NoActiveTransaction
     }
     let com: !SqlError = db->commit()
@@ -902,9 +1148,11 @@ pub fn (db: mut Db)->rollback_tx(tx: TxToken) !SqlError {
         || tx.tx_gen == 0
         || tx.tx_gen != db.tx_gen
     ) {
+        db->record_custom_error("invalid or stale transaction token")
         return SqlError.InvalidToken
     }
     if !active {
+        db->record_custom_error("no active transaction to roll back")
         return SqlError.NoActiveTransaction
     }
     try db->rollback()
@@ -912,10 +1160,18 @@ pub fn (db: mut Db)->rollback_tx(tx: TxToken) !SqlError {
 
 /// Runs `body` inside an immediate transaction: commits on success, automatically rolls back on error
 /// (including deferred constraint failures during `COMMIT`), preserving primary and rollback diagnostics.
+/// If SQLite auto-rolls back the transaction mid-callback (e.g., `ON CONFLICT ROLLBACK`), all subsequent
+/// SQL execution inside the callback fails closed with `SqlError.NoActiveTransaction` instead of running
+/// in autocommit mode.
 //@ effects c
+#c(thread_bound)
 pub fn (db: mut Db)->transaction(body: fn(mut Db) !SqlError) !SqlError {
     try db->begin()
+    c::ksql_diag_tx_cb_enter(db.diag)
     let res: !SqlError = body(mut db)
+    let cb_aborted: bool = c::ksql_tx_cb_check_aborted_db(db.diag, db.raw)
+    c::ksql_diag_tx_cb_leave(db.diag)
+    db->sync_tx_state()
     if res.error != null {
         let primary_msg: String = db->capture_primary_error()
         var rb_msg: String = ""
@@ -927,6 +1183,14 @@ pub fn (db: mut Db)->transaction(body: fn(mut Db) !SqlError) !SqlError {
         }
         db->store_tx_diagnostics(primary_msg, rb_msg)
         return res.error
+    }
+    if cb_aborted {
+        var primary_msg: String = db->capture_primary_error()
+        if primary_msg.len() == 0 {
+            primary_msg = "transaction was rolled back inside transaction callback"
+        }
+        db->store_tx_diagnostics(primary_msg, "")
+        return SqlError.NoActiveTransaction
     }
     let com: !SqlError = db->commit()
     if com.error != null {
@@ -1002,6 +1266,7 @@ pub fn (st: mut Stmt)->bind_i64(index: i32, value: i64) !SqlError {
         c::ksql_diag_capture_stmt(st.diag, st.raw)
         return map_sqlite_error(rc, SqlError.BindFailed)
     }
+    c::ksql_diag_clear(st.diag)
 }
 
 //@ effects c
@@ -1019,6 +1284,7 @@ pub fn (st: mut Stmt)->bind_f64(index: i32, value: f64) !SqlError {
         c::ksql_diag_capture_stmt(st.diag, st.raw)
         return map_sqlite_error(rc, SqlError.BindFailed)
     }
+    c::ksql_diag_clear(st.diag)
 }
 
 //@ effects c
@@ -1036,6 +1302,7 @@ pub fn (st: mut Stmt)->bind_null(index: i32) !SqlError {
         c::ksql_diag_capture_stmt(st.diag, st.raw)
         return map_sqlite_error(rc, SqlError.BindFailed)
     }
+    c::ksql_diag_clear(st.diag)
 }
 
 //@ effects c
@@ -1058,6 +1325,7 @@ pub fn (st: mut Stmt)->bind_text(index: i32, value: String) !SqlError {
         c::ksql_diag_capture_stmt(st.diag, st.raw)
         return map_sqlite_error(rc, SqlError.BindFailed)
     }
+    c::ksql_diag_clear(st.diag)
 }
 
 //@ effects c
@@ -1079,6 +1347,7 @@ pub fn (st: mut Stmt)->bind_blob(index: i32, value: []u8) !SqlError {
         c::ksql_diag_capture_stmt(st.diag, st.raw)
         return map_sqlite_error(rc, SqlError.BindFailed)
     }
+    c::ksql_diag_clear(st.diag)
 }
 
 //@ effects c
@@ -1087,8 +1356,16 @@ pub fn (st: mut Stmt)->step() StepStatus!SqlError {
     if st.raw == null {
         return SqlError.Closed
     }
+    if c::ksql_tx_cb_check_aborted_stmt(st.diag, st.raw) {
+        c::ksql_diag_set_cstr(
+            st.diag,
+            "transaction was rolled back; refusing statement step in autocommit mode",
+        )
+        return SqlError.NoActiveTransaction
+    }
     c::ksql_diag_clear(st.diag)
     let rc: i32 = c::sqlite3_step(st.raw)
+    c::ksql_tx_cb_check_aborted_stmt(st.diag, st.raw)
     if rc == c::SQLITE_ROW {
         st.last_step_err = c::SQLITE_OK
         return StepStatus.Row
@@ -1107,14 +1384,22 @@ pub fn (st: mut Stmt)->step() StepStatus!SqlError {
 /// `sqlite3_clear_bindings`'s error only when `reset` had no new error).
 /// Suppresses only the exact error code already returned by the immediately preceding `step()`.
 //@ effects c
-#c(never_blocks)
+#c(thread_bound)
 pub fn (st: mut Stmt)->reset() !SqlError {
     if st.raw == null {
         return SqlError.Closed
     }
+    if c::ksql_tx_cb_check_aborted_stmt(st.diag, st.raw) {
+        c::ksql_diag_set_cstr(
+            st.diag,
+            "transaction was rolled back; refusing statement reset in autocommit mode",
+        )
+        return SqlError.NoActiveTransaction
+    }
     let prev_step_err: i32 = st.last_step_err
     st.last_step_err = c::SQLITE_OK
     let reset_rc: i32 = c::sqlite3_reset(st.raw)
+    c::ksql_tx_cb_check_aborted_stmt(st.diag, st.raw)
     let unsurfaced_reset_err: bool = (
         reset_rc != c::SQLITE_OK && (prev_step_err == c::SQLITE_OK || reset_rc != prev_step_err)
     )
@@ -1129,6 +1414,7 @@ pub fn (st: mut Stmt)->reset() !SqlError {
         c::ksql_diag_capture_stmt(st.diag, st.raw)
         return map_sqlite_error(clear_rc, SqlError.Unknown)
     }
+    c::ksql_diag_clear(st.diag)
 }
 
 //@ effects c
@@ -1203,7 +1489,7 @@ pub fn (st: mut Stmt)->col_blob(col: i32) List<u8> {
 }
 
 //@ effects c
-#c(never_blocks)
+#c(thread_bound)
 fn (st: mut Stmt)->cleanup() {
     if st.raw != null {
         c::ksql_stmt_finalize(st.raw, st.diag)

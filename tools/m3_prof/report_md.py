@@ -235,7 +235,7 @@ def render_markdown_report(data: dict[str, Any]) -> str:
     lines.append("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in e3["rows"]:
         lines.append(
-            f"| `{r['n_loads']}` | `{r['kprove_ms']:.1f}` | `{r['stock_checked_ms']:.1f}` | `{r['proved_nocert_ms']:.1f}` | **`{r['proved_cert_v4_ms']:.1f}`** | `{r['ratio_proved_cert_over_stock_checked']:.2f}x` | `{r['stock_single_block_ms']:.1f}` | `{r['proved_single_block_ms']:.1f}` | **`{r['ratio_single_block_proved_over_stock']:.2f}x`** | `+{r['isolated_patch_delta_ms']:.1f}` |"
+            f"| `{r['n_loads']}` | `{r['kprove_ms']:.1f}` | `{r['stock_checked_ms']:.1f}` | `{r['proved_nocert_ms']:.1f}` | **`{r['proved_cert_v4_ms']:.1f}`** | `{r['ratio_proved_cert_over_stock_checked']:.2f}x` | `{r['stock_single_block_ms']:.1f}` | `{r['proved_single_block_ms']:.1f}` | **`{r['ratio_single_block_proved_over_stock']:.2f}x`** | `{r['isolated_patch_delta_ms']:+.1f}` |"
         )
     lines.append("")
     lines.append("### 4.1 Empirical Scaling Exponents (`alpha = log(t2/t1) / log(N2/N1)`)")
@@ -248,15 +248,24 @@ def render_markdown_report(data: dict[str, Any]) -> str:
         )
     lines.append("")
     ov = e3["overall_exponent_256_to_2048"]
-    lines.append(
-        f"- **Overall `N = 256 -> 2048` single-block scaling:** Stock Kova `alpha = {ov['stock_single_block']}` (sub-linear/linear) vs `kova_proved` `alpha = {ov['proved_single_block']}` (isolated patch delta `alpha = {ov['isolated_patch_delta']}` — **super-quadratic** as `g.inst_rows()` overflows 128 KiB L1D during the `O(B^2)` scan!)."
-    )
-    lines.append(
-        "- **Why unchecked single-block matters:** Without proof elision (`kova_proved` No-Cert), bounds-check branches split each load into its own small basic block (`O(1)` length), so `kova_proved` matches stock `kova` (`~1.00x`). Once proof elision merges all `N` loads into ONE basic block, `kova_proved` is actually *faster* than checked stock Kova at `N <= 1024` (fewer panic blocks), but crosses over and blows up sharply at `N = 2048`."
-    )
-    lines.append(
-        "- **Actionable 2-line compiler fix (for a future `kova_fork` patch):** In `select_memory.kova`, add `if seen == total { break }` inside both `for j in (from_k + 1)..<block_end` loops (or precompute per-value use lists once during `s.scan()`). Because MIR emits `Mul` and `PtrAdd` immediately after `i + off`, early exit eliminates the quadratic tail scan completely."
-    )
+    last_r = e3["rows"][-1]
+    if e3["verdict"] == "LINEAR_OR_NEGLIGIBLE":
+        lines.append(
+            f"- **Overall `N = 256 -> 2048` single-block scaling:** Stock Kova `alpha = {ov['stock_single_block']}` vs `kova_proved` `alpha = {ov['proved_single_block']}` — **strictly linear/sub-linear** with negligible isolated patch delta (`{last_r['isolated_patch_delta_ms']:+.1f} ms` at `N = {last_r['n_loads']}`, ratio `{last_r['ratio_single_block_proved_over_stock']:.2f}x`)."
+        )
+        lines.append(
+            f"- **Why `select_memory.kova` scales cleanly now:** `val_only_feeds_vec_ptr` and `defer_vec_addr_arith` use `O(1)` `s.sole(v)` for single-use values and a bounded 64-instruction forward scan with immediate `seen == total` early exit for multi-use values. At `N = {last_r['n_loads']}`, `kova_proved` + `cert-v4` compiles in **`{last_r['proved_cert_v4_ms']:.1f} ms`** (`{last_r['ratio_proved_cert_over_stock_checked']:.2f}x` faster than checked stock Kova's `{last_r['stock_checked_ms']:.1f} ms`, down from `807.3 ms` pre-fix)."
+        )
+    else:
+        lines.append(
+            f"- **Overall `N = 256 -> 2048` single-block scaling:** Stock Kova `alpha = {ov['stock_single_block']}` (sub-linear/linear) vs `kova_proved` `alpha = {ov['proved_single_block']}` (isolated patch delta `alpha = {ov['isolated_patch_delta']}` — **super-quadratic** as `g.inst_rows()` overflows 128 KiB L1D during the `O(B^2)` scan!)."
+        )
+        lines.append(
+            "- **Why unchecked single-block matters:** Without proof elision (`kova_proved` No-Cert), bounds-check branches split each load into its own small basic block (`O(1)` length), so `kova_proved` matches stock `kova` (`~1.00x`). Once proof elision merges all `N` loads into ONE basic block, `kova_proved` is actually *faster* than checked stock Kova at `N <= 1024` (fewer panic blocks), but crosses over and blows up sharply at `N = 2048`."
+        )
+        lines.append(
+            "- **Actionable 2-line compiler fix (for a future `kova_fork` patch):** In `select_memory.kova`, add `if seen == total { break }` inside both `for j in (from_k + 1)..<block_end` loops (or precompute per-value use lists once during `s.scan()`). Because MIR emits `Mul` and `PtrAdd` immediately after `i + off`, early exit eliminates the quadratic tail scan completely."
+        )
     lines.append("")
 
     # Section 5: Experiment 4

@@ -74,7 +74,7 @@ echo "$SAN_OUT"
 if [[ "$SAN_RC" -ne 0 ]]; then
   exit "$SAN_RC"
 fi
-SAN_PASSED="$(echo "$SAN_OUT" | sed -n 's/.*\([0-9][0-9]*\) passed.*/\1/p' | tail -1)"
+SAN_PASSED="$(echo "$SAN_OUT" | awk '/ passed/ { for (i=1; i<NF; i++) if ($(i+1) ~ /^passed/ && $i ~ /^[0-9]+$/) v=$i } END { print v }')"
 if [[ -z "$SAN_PASSED" || "$SAN_PASSED" -lt "$EXPECTED_MIN" ]]; then
   echo "ERROR: R3-025 gate failed — expected >= $EXPECTED_MIN passed sanitize tests, got '${SAN_PASSED:-0}'" >&2
   exit 1
@@ -89,7 +89,7 @@ echo "$REL_OUT"
 if [[ "$REL_RC" -ne 0 ]]; then
   exit "$REL_RC"
 fi
-REL_PASSED="$(echo "$REL_OUT" | sed -n 's/.*\([0-9][0-9]*\) passed.*/\1/p' | tail -1)"
+REL_PASSED="$(echo "$REL_OUT" | awk '/ passed/ { for (i=1; i<NF; i++) if ($(i+1) ~ /^passed/ && $i ~ /^[0-9]+$/) v=$i } END { print v }')"
 if [[ -z "$REL_PASSED" || "$REL_PASSED" -lt "$EXPECTED_MIN" ]]; then
   echo "ERROR: R3-025 gate failed — expected >= $EXPECTED_MIN passed release tests, got '${REL_PASSED:-0}'" >&2
   exit 1

@@ -1,0 +1,154 @@
+# Kova Verified Systems Stack (`lang`)
+
+A fast, formally verified, Apple Silicon M3 Max-tuned systems engineering stack combining the **Kova `0.3.1`** compiler with SMT contract verification (`kprove`), proof-gated check elision (`kova_proved`), C++/Rust FFI bridges (`kbind`, `rust_bridge`), conservative Test Impact Analysis (`kova-tia.py`), cached Quint protocol checking (`quint-cached.sh`), and ARM64 microarchitecture profiling (`m3_prof`), all unified behind a single developer & agent gate (`scripts/lang-gate.sh`).
+
+---
+
+## Architecture Overview
+
+```text
+                        scripts/lang-gate.sh
+           (--fast Tier 0  |  --pr Tier 1  |  --deep Tier 2)
+                                  │
+    ┌─────────────────────────────┼──────────────────────────────┐
+    ▼                             ▼                              ▼
+Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
+• kova 0.3.1 test/build    • kprove (Z3 5.5 + cvc5 1.5)   • kova_proved (Stage 4 fork)
+• scripts/kova-tia.py        --package, --affected,         per-fn check elision + M3 Max
+  (conservative TIA)         --solver=both, --audit-callers NEON mla & base-offset folding
+                           • kprove-cert-v4 SHA-256 certs • tools/m3_prof/m3_prof.py
+                           • scripts/quint-cached.sh        ARM64 disasm & zero-alloc audit
+                             (Tier 2 protocol invariants) • rust_bridge/ (C-ABI -> Cargo)
+                                                          • kbind/kbind.py (C++ -> Kova)
+```
+
+- **Tier 0 (`--fast`)** keeps the inner edit-test loop at **0 ms SMT overhead** by default (`kova-tia.py --run` or `kova test`), with opt-in `--with-proof` for warm incremental `kprove --affected`.
+- **Tier 1 (`--pr`)** runs ASan/UBSan sanitized tests, `kprove --package --audit-callers`, and cached Quint manifest checks (`specs/quint-manifest.tsv`).
+- **Tier 2 (`--deep`)** runs sanitized + release tests, dual-solver `kprove --solver=both --emit-proof-cert`, proof-gated `kova_proved build --release` (for packages with `fn main` or `export c`), optional `m3_prof.py audit` zero-allocation verification on the built Mach-O binary/dylib, and Quint manifest verification.
+
+---
+
+## Repository Map
+
+| Path | Description |
+|---|---|
+| [scripts/lang-gate.sh](scripts/lang-gate.sh) | Unified Tier 0 / Tier 1 / Tier 2 developer & agent verification CLI ([test_lang_gate.sh](scripts/test_lang_gate.sh)) |
+| [scripts/kova-tia.py](scripts/kova-tia.py) | Conservative Test Impact Analysis (TIA) for Kova packages ([test_kova_tia.sh](scripts/test_kova_tia.sh)) |
+| [scripts/quint-cached.sh](scripts/quint-cached.sh) | Content-addressed Quint model-checking runner with manifest enforcement ([test_quint_cached.sh](scripts/test_quint_cached.sh)) |
+| [kprove/](kprove/) | Formal SMT verifier (`Z3` + `cvc5`), VIR dumper, caller/FFI auditor, mutation testing, property-test generator, and `kprove-cert-v4` emitter |
+| [kova_fork/](kova_fork/) | Reproducible Kova `0.3.1` fork (`kova_proved`) adding per-function SHA-256 proof-gated check elision and Apple M3 Max ARM64 NEON optimizations |
+| [kbind/](kbind/) | `kbind.py`: C++ header -> C ABI -> Kova safe wrapper generator with SHA-256 build caching and `--sanitize` / `--strict` modes |
+| [rust_bridge/](rust_bridge/) | Zero-copy C-ABI static/dynamic library (`kova_ffi`) + Cargo crate (`rust_crate` / `aq_kova_bridge`) with transitive Kova dep & `PATH` watching ([test_b3_watch.sh](rust_bridge/test_b3_watch.sh)) |
+| [aq_pilot/](aq_pilot/) | AgentsQuarters vertical-slice pilot: Z3+cvc5-proved pure domain core ([aq_pilot/core/](aq_pilot/core/)) + SQLite3 WAL + `yyjson` + loopback HTTP/1.1 ([PILOT-REPORT.md](aq_pilot/PILOT-REPORT.md)) |
+| [libs/](libs/) | Safe native C wrappers: `libs/sqlite` (SQLite3 + linear `TxToken`) and `libs/yyjson` (vendored MIT `yyjson 0.13.0`) |
+| [tools/m3_prof/](tools/m3_prof/) | Apple Silicon M3 Max profiler (`m3_prof.py`): `sysctl` topology, `otool -tV` inner-loop profiler, zero-alloc binary audit, and hardware benchmarks |
+| [specs/](specs/) | Tier 2 Quint protocol specs (`aq_report_gate.qnt`) and gate manifest ([quint-manifest.tsv](specs/quint-manifest.tsv)) |
+| [corpus/](corpus/) | Positive & negative `kprove` verification test corpus (Stages 1–4) |
+| [bench/](bench/) | Benchmarks & CI gates: [worktree_scale.sh](bench/worktree_scale.sh), [aq_hybrid_pilot.sh](bench/aq_hybrid_pilot.sh), and reports under [bench/results/](bench/results/) |
+| [docs/](docs/) | Contract reference ([contracts.md](docs/contracts.md)) and trust/TCB model ([trust.md](docs/trust.md)) |
+
+---
+
+## Quickstart Commands
+
+### 1. Unified Gate (`scripts/lang-gate.sh`)
+
+```bash
+# Tier 0: Daily inner loop (0 ms SMT overhead)
+./scripts/lang-gate.sh --fast --package aq_pilot/core
+./scripts/lang-gate.sh --fast --package aq_pilot/core --changed src/report_gate.kova
+./scripts/lang-gate.sh --fast --package aq_pilot/core --changed-from-git HEAD --with-proof
+
+# Tier 1: Pre-commit / PR gate (ASan/UBSan + kprove caller audit + Quint manifest)
+./scripts/lang-gate.sh --pr --package aq_pilot/core
+./scripts/lang-gate.sh --pr --package aq_pilot/core --json
+
+# Tier 2: Pre-merge certification gate (sanitize + release + Z3/cvc5 cert + kova_proved + m3_prof audit + Quint)
+./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi \
+  --audit-fn aq_bridge_dot_u32_simd \
+  --audit-fn aq_bridge_may_report
+
+# Inspect planned commands without executing
+./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi --dry-run
+```
+
+### 2. Formal Verifier (`kprove`)
+
+```bash
+KPROVE=./kprove/kova-out/release/kprove
+
+# Dual-solver package verification with caller audit, coverage summary, and cache stats
+"$KPROVE" --package --solver=both --audit-callers --summary --stats aq_pilot/core
+
+# Inspect Verification IR (VIR) before SMT lowering
+"$KPROVE" --dump-vir --package aq_pilot/core
+
+# Specification mutation testing (verify contracts actually kill semantic mutations)
+"$KPROVE" --mutate --fn=RunSpend.budget_reached aq_pilot/core/src/send_guard.kova
+
+# Seeded / replayable differential property-test generation
+"$KPROVE" --emit-tests=/tmp/gen_props.test.kova --seed=42 aq_pilot/core/src/send_guard.kova
+"$KPROVE" --emit-tests=/tmp/gen_props.test.kova --replay=42 aq_pilot/core/src/send_guard.kova
+
+# Emit a tamper-evident SHA-256 proof certificate for kova_proved
+"$KPROVE" --package --solver=both --audit-callers --emit-proof-cert=/tmp/bridge.kproof rust_bridge/kova_ffi
+KOVA_PROVED_CERT=/tmp/bridge.kproof ./kova_fork/src_work/kova-out/release/kova_proved build --release rust_bridge/kova_ffi
+```
+
+### 3. C++ Bridge Generator (`kbind`)
+
+```bash
+# Generate and build a Kova safe wrapper + C-ABI bridge from a C++20 header
+python3 kbind/kbind.py \
+  --header kbind/example/cpp/kv_engine.hpp \
+  --cpp-src kbind/example/cpp/kv_engine.cpp \
+  --name kv_engine \
+  --out-dir /tmp/kv_engine_pkg \
+  --build --strict
+```
+
+### 4. Apple Silicon M3 Max Profiler (`m3_prof`)
+
+```bash
+# Hardware topology (P/E cores, 128B cache line, L1/L2 sizes, ARM64 ISA features)
+python3 tools/m3_prof/m3_prof.py topo
+
+# Static ARM64 disassembly & zero-allocation audit on compiled Mach-O artifacts
+python3 tools/m3_prof/m3_prof.py audit path/to/libaq_bridge.dylib \
+  --fn aq_bridge_dot_u32_simd \
+  --fn aq_bridge_may_report
+
+# Inspect inner-loop instructions, fused MLA density, panic guards, and 128B cache-line footprint
+python3 tools/m3_prof/m3_prof.py inspect path/to/libaq_bridge.dylib --fn aq_bridge_dot_u32_simd
+```
+
+---
+
+## Measured Apple M3 Max Results
+
+Measured on **Apple M3 Max** (10 P-cores + 4 E-cores, 128-byte cache line, 128 KiB L1D / 16 MiB L2 per P-core cluster, macOS ARM64):
+
+| Dimension | Metric | Measured Result | Budget / Reference | Report |
+|---|---|---:|---|---|
+| **Inner Loop (1 wt)** | Edit -> affected `aq_core` tests P95 | **29.8 ms** | `<= 100 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
+| **Parallel Agents (10 wt)** | 10 divergent `aq_core` edits P95 / agent | **56.3 ms** | `<= 250 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
+| **Incremental Proof** | Warm `kprove` P95 (1 wt) / `--affected` @ 10 wt P95 | **27.3 ms** / **86.3 ms** | `<= 150 ms` / `<= 1000 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
+| **Release Builds** | Cold `kova_ffi` P95 / Warm `aq_pilot` P95 | **129.3 ms** / **444.7 ms** | `<= 200 ms` / `<= 1000 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
+| **Multi-Worktree Disk** | 10 active worktrees (`proof+test` + caches) | **82.2 MiB** (+~5.5 MiB local release bins) | `<= 5120 MiB` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
+| **Runtime vs Rust `-O3`** | 3-workload geomean (`kova_proved` `cert-v4`) | **0.965x** (`dot` `0.939x`, `sum` `0.972x`, `tightloop` `0.985x`) | `<= 1.10x` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md), [STAGE4-REPORT.md](bench/results/STAGE4-REPORT.md) |
+| **ARM64 Inner Loop** | `dot_simd` (`kova_proved` `cert-v4` vs stock) | **17 insts / 68 B (1 L128)**, 4 `mla.4s`, **0 guards** | Down from 88 insts / 31 guards | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
+| **Zero-Alloc Audit** | Static `otool -tV` audit of `//@ no_alloc` hot fns | **14 / 14 PASS** (`0` allocator calls) | `aq_pilot` + `libaq_bridge.dylib` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
+| **128B Cache Locality** | SoA vs 128B AoS / 128B vs 64B atomic stride | **8.38x–19.82x** / **1.68x–1.80x** | Empirical M3 Max `hw.cachelinesize=128` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
+| **AQ Production Oracle** | `aq_kova_bridge` vs real `aq-core` (`Z3+cvc5`) | **1,951 / 1,951 PASS (`0` divergences)** | `13/13` verified certs, feature-OFF rollback PASS | [AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) |
+
+---
+
+## Documentation & Reports
+
+- [docs/contracts.md](docs/contracts.md) — `//@` contract syntax, invariants, frame clauses, `no_alloc`, and solver semantics
+- [docs/trust.md](docs/trust.md) — Trusted Computing Base (TCB), proof certificate verification (`kprove-cert-v4`), and soundness boundaries
+- [aq_pilot/PILOT-REPORT.md](aq_pilot/PILOT-REPORT.md) — AgentsQuarters vertical-slice port (`aq_pilot/core`, SQLite WAL, `yyjson`, HTTP/1.1)
+- [bench/results/STAGE4-REPORT.md](bench/results/STAGE4-REPORT.md) — Proof-gated check elision & Apple M3 Max NEON backend ensemble
+- [bench/results/WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) — Parallel git worktree scaling (1–10 agents) & performance budget gate
+- [bench/results/M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) — M3 Max hardware topology, ARM64 disassembly, cache hierarchy, and allocation audit
+- [bench/results/AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) — Isolated AgentsQuarters hybrid Rust + Kova differential oracle & workflow latency study

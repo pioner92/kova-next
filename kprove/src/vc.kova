@@ -197,6 +197,7 @@ struct VerifierCtx {
     loop_stack: List<LoopFrame> = List<LoopFrame>.new(),
     ret_paths: List<RetPath> = List<RetPath>.new(),
     entry_scope: Map<String, Sval> = Map<String, Sval>.new(),
+    has_entry_scope: bool = false,
     quant_binders: Map<String, Sval> = Map<String, Sval>.new(),
     in_old: bool = false,
     quant_depth: usize = 0,
@@ -451,7 +452,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 ctx->abort(VerdictKind.Error, line, col, "nested `old(...)` is not allowed")
                 return Cval.Err
             }
-            if ctx.entry_scope.len() == 0 {
+            if !ctx.has_entry_scope {
                 ctx->abort(VerdictKind.Error, line, col, "`old(...)` is not in scope here")
                 return Cval.Err
             }
@@ -1871,8 +1872,28 @@ fn (ctx: mut VerifierCtx)->exec_lemma_use_clause(
         )
     }
     let saved_def_e: bool = ctx.check_contract_definedness
+    let saved_entry_l: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+    let saved_has_entry_l: bool = ctx.has_entry_scope
     ctx.check_contract_definedness = false
+    // R6-WIP-01: Instantiate `old(...)` inside lemma postconditions against the lemma's own
+    // formal->actual parameter mapping (not the caller's entry scope).
+    ctx.entry_scope = clone_sval_map(lemma_scope)
+    ctx.has_entry_scope = true
     for ens in lfcs.ensures {
+        if contracts.arena.expr_uses_result(ens.expr) {
+            ctx.entry_scope = own saved_entry_l
+            ctx.has_entry_scope = saved_has_entry_l
+            ctx.check_contract_definedness = saved_def_e
+            ctx.cur_contract_file = own saved_cfile
+            ctx.cur_contract_module = own saved_cmod
+            ctx->abort(
+                VerdictKind.Error,
+                clause.line,
+                clause.col,
+                "`//@ lemma ${lname}` postcondition references `result`, which is disallowed for lemmas",
+            )
+            return
+        }
         let ens_smt: ?String = ctx->eval_contract_bool(
             unit,
             contracts,
@@ -1883,6 +1904,8 @@ fn (ctx: mut VerifierCtx)->exec_lemma_use_clause(
             clause.col,
         )
         if ens_smt == null {
+            ctx.entry_scope = own saved_entry_l
+            ctx.has_entry_scope = saved_has_entry_l
             ctx.check_contract_definedness = saved_def_e
             ctx.cur_contract_file = own saved_cfile
             ctx.cur_contract_module = own saved_cmod
@@ -1891,6 +1914,8 @@ fn (ctx: mut VerifierCtx)->exec_lemma_use_clause(
         ctx.facts->push("(=> ${env.path_cond} ${ens_smt})")
         env.path_cond = smt_and(env.path_cond, ens_smt)
     }
+    ctx.entry_scope = own saved_entry_l
+    ctx.has_entry_scope = saved_has_entry_l
     ctx.check_contract_definedness = saved_def_e
     ctx.cur_contract_file = own saved_cfile
     ctx.cur_contract_module = own saved_cmod
@@ -4099,9 +4124,12 @@ fn (ctx: mut VerifierCtx)->exec_stmts(
             _ => {}
         }
         let prev_cursor: u32 = cursor_line
-        if sline != null && sline >= cursor_line {
+        // R3-009: Single-line `//@` comments on `sline` always appear AFTER statement `s` on that
+        // line; only check clauses strictly preceding `sline` before executing `s`, and bind
+        // trailing inline clauses on `eline` right after `s` completes!
+        if sline != null && sline > cursor_line {
             if !ctx.in_equiv_ref {
-                ctx->check_asserts_up_to(unit, contracts, body, mut env, cursor_line, sline)
+                ctx->check_asserts_up_to(unit, contracts, body, mut env, cursor_line, sline - 1)
                 if ctx.fail_kind != null {
                     return
                 }
@@ -4112,8 +4140,17 @@ fn (ctx: mut VerifierCtx)->exec_stmts(
             continue
         }
         ctx->exec_stmt(unit, contracts, entry_params, body, s, prev_cursor, cursor_line, mut env)
+        if ctx.fail_kind != null {
+            return
+        }
         let eline: ?u32 = stmt_end_line(unit.module.bodies, s)
         if eline != null && eline >= cursor_line {
+            if !env.terminated && !ctx.in_equiv_ref {
+                ctx->check_asserts_up_to(unit, contracts, body, mut env, cursor_line, eline)
+                if ctx.fail_kind != null {
+                    return
+                }
+            }
             cursor_line = eline + 1
         }
     }
@@ -5056,6 +5093,26 @@ pub fn (unit: LoadedUnit).verify_function(
                 }
             }
         }
+        // R6-WIP-01: Lemma `ensures` are instantiated via `//@ use lem(args...)` without a
+        // return binding, so `result` is explicitly forbidden in `//@ lemma` postconditions.
+        for lens in fcs_opt.ensures {
+            if contracts.arena.expr_uses_result(lens.expr) {
+                return FnVerdict{
+                    fn_name: own fn_name,
+                    file: unit.path.clone(),
+                    line: lens.line,
+                    col: lens.col,
+                    kind: VerdictKind.Error,
+                    vc_kind: "lemma-result",
+                    condition: "lemma postcondition must not reference `result`",
+                    detail: "`//@ lemma` ensures cannot reference `result`; express the fact in terms of lemma parameters",
+                    vcs_checked: 0,
+                    model: List<CounterexampleItem>.new(),
+                    smt_script: "",
+                    ..
+                }
+            }
+        }
     }
     let vir_fn: VirFunction = unit.lower_fn_to_vir(contracts, fn_row)
     if vir_fn.validation_errors.len() > 0 {
@@ -5209,6 +5266,7 @@ pub fn (unit: LoadedUnit).verify_function(
         }
     }
     ctx.entry_scope = clone_sval_map(entry_params)
+    ctx.has_entry_scope = false
 
     if ctx.fail_kind != null {
         if ctx.fail_kind == VerdictKind.Unsupported && static_eff_ok {
@@ -5334,6 +5392,8 @@ pub fn (unit: LoadedUnit).verify_function(
     }
 
     if ctx.fail_kind == null {
+        // R5-008: Entry state is now in scope for body/ensures even when the function has 0 params!
+        ctx.has_entry_scope = true
         var end_ln: ?u32 = null
         if body.end != null {
             end_ln = body.end.line

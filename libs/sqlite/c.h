@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <sqlite3.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -7,15 +8,91 @@
 typedef struct KsqlDiag {
     uint64_t refcount;
     char *last_err;
+    uint32_t tx_callback_depth;
+    bool tx_callback_aborted;
 } KsqlDiag;
+
+static inline bool ksql_is_error_code(int rc) {
+    return rc != SQLITE_OK && rc != SQLITE_ROW && rc != SQLITE_DONE;
+}
+
+static inline int ksql_errcode(sqlite3 *db) {
+    if (db == NULL) {
+        return SQLITE_OK;
+    }
+    return sqlite3_errcode(db);
+}
 
 static inline KsqlDiag *ksql_diag_new(void) {
     KsqlDiag *d = (KsqlDiag *)calloc(1, sizeof(KsqlDiag));
     if (d != NULL) {
         d->refcount = 1;
         d->last_err = NULL;
+        d->tx_callback_depth = 0;
+        d->tx_callback_aborted = false;
     }
     return d;
+}
+
+static inline void ksql_diag_tx_cb_enter(KsqlDiag *d) {
+    if (d != NULL) {
+        d->tx_callback_depth += 1;
+        if (d->tx_callback_depth == 1) {
+            d->tx_callback_aborted = false;
+        }
+    }
+}
+
+static inline void ksql_diag_tx_cb_leave(KsqlDiag *d) {
+    if (d != NULL) {
+        if (d->tx_callback_depth > 0) {
+            d->tx_callback_depth -= 1;
+        }
+        if (d->tx_callback_depth == 0) {
+            d->tx_callback_aborted = false;
+        }
+    }
+}
+
+static inline bool ksql_diag_tx_cb_active(KsqlDiag *d) {
+    return d != NULL && d->tx_callback_depth > 0;
+}
+
+static inline void ksql_diag_tx_cb_mark_aborted(KsqlDiag *d) {
+    if (d != NULL && d->tx_callback_depth > 0) {
+        d->tx_callback_aborted = true;
+    }
+}
+
+static inline bool ksql_tx_cb_check_aborted_db(KsqlDiag *d, sqlite3 *db) {
+    if (d == NULL || d->tx_callback_depth == 0) {
+        return false;
+    }
+    if (d->tx_callback_aborted) {
+        return true;
+    }
+    if (db != NULL && sqlite3_get_autocommit(db) != 0) {
+        d->tx_callback_aborted = true;
+        return true;
+    }
+    return false;
+}
+
+static inline bool ksql_tx_cb_check_aborted_stmt(KsqlDiag *d, sqlite3_stmt *stmt) {
+    if (d == NULL || d->tx_callback_depth == 0) {
+        return false;
+    }
+    if (d->tx_callback_aborted) {
+        return true;
+    }
+    if (stmt != NULL) {
+        sqlite3 *db = sqlite3_db_handle(stmt);
+        if (db != NULL && sqlite3_get_autocommit(db) != 0) {
+            d->tx_callback_aborted = true;
+            return true;
+        }
+    }
+    return false;
 }
 
 static inline KsqlDiag *ksql_diag_retain(KsqlDiag *d) {
@@ -76,6 +153,9 @@ static inline void ksql_diag_capture_db(KsqlDiag *d, sqlite3 *db) {
     if (d == NULL || db == NULL) {
         return;
     }
+    if (!ksql_is_error_code(sqlite3_errcode(db))) {
+        return;
+    }
     const char *msg = sqlite3_errmsg(db);
     ksql_diag_set_cstr(d, msg);
 }
@@ -101,13 +181,17 @@ static inline int ksql_stmt_finalize(sqlite3_stmt *stmt, KsqlDiag *d) {
     if (stmt == NULL) {
         return SQLITE_OK;
     }
-    if (d != NULL && d->last_err == NULL) {
-        sqlite3 *db = sqlite3_db_handle(stmt);
-        if (db != NULL && sqlite3_errcode(db) != SQLITE_OK) {
+    sqlite3 *db = sqlite3_db_handle(stmt);
+    if (d != NULL && d->last_err == NULL && db != NULL) {
+        if (ksql_is_error_code(sqlite3_errcode(db))) {
             ksql_diag_capture_db(d, db);
         }
     }
-    return sqlite3_finalize(stmt);
+    int rc = sqlite3_finalize(stmt);
+    if (d != NULL && d->last_err == NULL && db != NULL && ksql_is_error_code(rc)) {
+        ksql_diag_capture_db(d, db);
+    }
+    return rc;
 }
 
 static inline int ksql_open_v2(const char *filename, sqlite3 **out_db, int flags) {

@@ -19,6 +19,41 @@ fn (unit: LoadedUnit).enum_variant_names(type_raw: u64) List<String> {
     return out
 }
 
+fn hex_nibble(n: u8) String {
+    let digits: String = "0123456789abcdef"
+    let idx: usize = usize(n & 0x0f)
+    return digits[idx..<(idx + 1)].clone()
+}
+
+// R5-007: Canonical Kova string literal serializer preserving all control chars, quotes,
+// backslashes, interpolation `$`, and UTF-8 bytes faithfully across emit round-trips.
+fn escape_kova_string_lit(s: String) String {
+    var escaped = "\""
+    let bs: []u8 = s.bytes()
+    for i in 0..<bs.len() {
+        let b: u8 = bs[i]
+        if b == '"' {
+            escaped->append("\\\"")
+        } else if b == '\\' {
+            escaped->append("\\\\")
+        } else if b == '$' {
+            escaped->append("\\$")
+        } else if b == '\n' {
+            escaped->append("\\n")
+        } else if b == '\r' {
+            escaped->append("\\r")
+        } else if b == '\t' {
+            escaped->append("\\t")
+        } else if b < 0x20 || b == 0x7f {
+            escaped->append("\\x${hex_nibble(b >> 4)}${hex_nibble(b & 0x0f)}")
+        } else {
+            escaped->append(s[i..<(i + 1)])
+        }
+    }
+    escaped->append("\"")
+    return escaped
+}
+
 fn (a: Carena).cexpr_to_kova_scoped(
     id: usize,
     use_result_ident: String,
@@ -34,21 +69,7 @@ fn (a: Carena).cexpr_to_kova_scoped(
             }
             return "false"
         }
-        Cexpr.StrLit => {
-            var escaped = "\""
-            let bs: []u8 = node.value.bytes()
-            for i in 0..<bs.len() {
-                if bs[i] == '"' {
-                    escaped->append("\\\"")
-                } else if bs[i] == '\\' {
-                    escaped->append("\\\\")
-                } else {
-                    escaped->append(node.value[i..<(i + 1)])
-                }
-            }
-            escaped->append("\"")
-            return escaped
-        }
+        Cexpr.StrLit => return escape_kova_string_lit(node.value)
         Cexpr.NullLit => return "null"
         Cexpr.Result => return use_result_ident.clone()
         Cexpr.Ident => {
@@ -216,17 +237,218 @@ pub struct EmitTestsReport {
     pub skipped_details: List<String> = List<String>.new(),
 }
 
-fn (k: IntKind).can_widen_to_i64() bool {
+struct MathInterval {
+    lo: i64,
+    hi: i64,
+}
+
+fn (k: IntKind).int_kind_i64_interval() ?MathInterval {
     match k {
-        IntKind.U8, IntKind.U16, IntKind.U32, IntKind.I8, IntKind.I16, IntKind.I32 => return true
-        _ => return false
+        IntKind.U8 => return MathInterval{ lo: 0, hi: 255 }
+        IntKind.U16 => return MathInterval{ lo: 0, hi: 65535 }
+        IntKind.U32 => return MathInterval{ lo: 0, hi: 4294967295 }
+        IntKind.I8 => return MathInterval{ lo: -128, hi: 127 }
+        IntKind.I16 => return MathInterval{ lo: -32768, hi: 32767 }
+        IntKind.I32 => return MathInterval{ lo: -2147483648, hi: 2147483647 }
+        _ => return null
     }
 }
 
-fn (k: IntKind).can_mul_widen_to_i64() bool {
-    match k {
-        IntKind.U8, IntKind.U16, IntKind.I8, IntKind.I16 => return true
-        _ => return false
+fn parse_i64_nonneg(s: String) ?i64 {
+    let bs: []u8 = s.bytes()
+    if bs.len() == 0 || bs.len() > 19 {
+        return null
+    }
+    var acc: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' {
+            return null
+        }
+        let d: u64 = u64(b - '0')
+        if acc > (u64(i64.MAX) - d) / 10 {
+            return null
+        }
+        acc = acc * 10 + d
+    }
+    return i64(acc)
+}
+
+fn checked_add_i64(a: i64, b: i64) ?i64 {
+    if b > 0 && a > i64.MAX - b {
+        return null
+    }
+    if b < 0 && a < i64.MIN - b {
+        return null
+    }
+    return a + b
+}
+
+fn checked_sub_i64(a: i64, b: i64) ?i64 {
+    if b < 0 && a > i64.MAX + b {
+        return null
+    }
+    if b > 0 && a < i64.MIN + b {
+        return null
+    }
+    return a - b
+}
+
+fn checked_mul_i64(a: i64, b: i64) ?i64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a == i64.MIN || b == i64.MIN {
+        if (a == i64.MIN && b == 1) || (b == i64.MIN && a == 1) {
+            return i64.MIN
+        }
+        return null
+    }
+    let ua: u64
+    if a < 0 {
+        ua = u64(-a)
+    } else {
+        ua = u64(a)
+    }
+    let ub: u64
+    if b < 0 {
+        ub = u64(-b)
+    } else {
+        ub = u64(b)
+    }
+    let neg: bool = (a < 0) != (b < 0)
+    let lim: u64 = u64(i64.MAX)
+    if ua > lim / ub {
+        return null
+    }
+    let prod: i64 = i64(ua * ub)
+    if neg {
+        return -prod
+    }
+    return prod
+}
+
+// R4-016: Exact whole-tree `i64` interval verifier so multi-factor products (e.g. 5x `u16`)
+// that exceed `i64` are conservatively marked `untranslated` instead of panicking in generated tests.
+fn (a: Carena).eval_math_i64_interval(
+    id: usize,
+    int_types: Map<String, IntKind>,
+    use_result_ident: String,
+) ?MathInterval {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.IntLit => {
+            let v: ?i64 = parse_i64_nonneg(node.text)
+            if v == null {
+                return null
+            }
+            return MathInterval{ lo: v, hi: v }
+        }
+        Cexpr.TypeBound => {
+            let ik: ?IntKind = IntKind.from_name(node.type_name)
+            if ik == null {
+                return null
+            }
+            let iv: ?MathInterval = ik.int_kind_i64_interval()
+            if iv == null {
+                return null
+            }
+            if node.is_max {
+                return MathInterval{ lo: iv.hi, hi: iv.hi }
+            }
+            return MathInterval{ lo: iv.lo, hi: iv.lo }
+        }
+        Cexpr.Result => {
+            let ik: ?IntKind = int_types.get(use_result_ident)
+            if ik == null {
+                return null
+            }
+            return ik.int_kind_i64_interval()
+        }
+        Cexpr.Ident => {
+            let ik: ?IntKind = int_types.get(node.name)
+            if ik == null {
+                return null
+            }
+            return ik.int_kind_i64_interval()
+        }
+        Cexpr.Unary => {
+            if node.op != CunOp.Neg {
+                return null
+            }
+            let iv: ?MathInterval = a.eval_math_i64_interval(
+                node.operand,
+                int_types,
+                use_result_ident,
+            )
+            if iv == null || iv.lo == i64.MIN || iv.hi == i64.MIN {
+                return null
+            }
+            return MathInterval{ lo: -iv.hi, hi: -iv.lo }
+        }
+        Cexpr.Binary => {
+            let lv: ?MathInterval = a.eval_math_i64_interval(node.lhs, int_types, use_result_ident)
+            let rv: ?MathInterval = a.eval_math_i64_interval(node.rhs, int_types, use_result_ident)
+            if lv == null || rv == null {
+                return null
+            }
+            match node.op {
+                CbinOp.Add => {
+                    let lo: ?i64 = checked_add_i64(lv.lo, rv.lo)
+                    let hi: ?i64 = checked_add_i64(lv.hi, rv.hi)
+                    if lo == null || hi == null {
+                        return null
+                    }
+                    return MathInterval{ lo: lo, hi: hi }
+                }
+                CbinOp.Sub => {
+                    let lo: ?i64 = checked_sub_i64(lv.lo, rv.hi)
+                    let hi: ?i64 = checked_sub_i64(lv.hi, rv.lo)
+                    if lo == null || hi == null {
+                        return null
+                    }
+                    return MathInterval{ lo: lo, hi: hi }
+                }
+                CbinOp.Mul => {
+                    let p1: ?i64 = checked_mul_i64(lv.lo, rv.lo)
+                    let p2: ?i64 = checked_mul_i64(lv.lo, rv.hi)
+                    let p3: ?i64 = checked_mul_i64(lv.hi, rv.lo)
+                    let p4: ?i64 = checked_mul_i64(lv.hi, rv.hi)
+                    if p1 == null || p2 == null || p3 == null || p4 == null {
+                        return null
+                    }
+                    var lo: i64 = p1
+                    var hi: i64 = p1
+                    for c in [_]i64([p2, p3, p4]) {
+                        if c < lo {
+                            lo = c
+                        }
+                        if c > hi {
+                            hi = c
+                        }
+                    }
+                    return MathInterval{ lo: lo, hi: hi }
+                }
+                CbinOp.Div, CbinOp.Rem => {
+                    if lv.lo == i64.MIN && rv.lo <= -1 && rv.hi >= -1 {
+                        return null
+                    }
+                    // Conservative magnitude bound (|lhs| <= max(|lo|, |hi|))
+                    var m: i64 = lv.hi
+                    if lv.lo == i64.MIN {
+                        return null
+                    }
+                    if -lv.lo > m {
+                        m = -lv.lo
+                    }
+                    if m < 0 {
+                        m = -m
+                    }
+                    return MathInterval{ lo: -m, hi: m }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
     }
 }
 
@@ -248,56 +470,8 @@ fn (a: Carena).expr_math_widening_safe(
     id: usize,
     int_types: Map<String, IntKind>,
     use_result_ident: String,
-    in_mul: bool,
 ) bool {
-    let node: Cexpr = a.nodes[id]
-    match node {
-        Cexpr.IntLit => return true
-        Cexpr.TypeBound => {
-            let ik: ?IntKind = IntKind.from_name(node.type_name)
-            if ik == null {
-                return false
-            }
-            if in_mul {
-                return ik.can_mul_widen_to_i64()
-            }
-            return ik.can_widen_to_i64()
-        }
-        Cexpr.Result => {
-            let ik: ?IntKind = int_types.get(use_result_ident)
-            if ik == null {
-                return false
-            }
-            if in_mul {
-                return ik.can_mul_widen_to_i64()
-            }
-            return ik.can_widen_to_i64()
-        }
-        Cexpr.Ident => {
-            let ik: ?IntKind = int_types.get(node.name)
-            if ik == null {
-                return false
-            }
-            if in_mul {
-                return ik.can_mul_widen_to_i64()
-            }
-            return ik.can_widen_to_i64()
-        }
-        Cexpr.Len => return false
-        Cexpr.Index => return false
-        Cexpr.Field => return false
-        Cexpr.Unary => {
-            return a.expr_math_widening_safe(node.operand, int_types, use_result_ident, in_mul)
-        }
-        Cexpr.Binary => {
-            let child_mul: bool = in_mul || node.op == CbinOp.Mul
-            return (
-                a.expr_math_widening_safe(node.lhs, int_types, use_result_ident, child_mul)
-                && a.expr_math_widening_safe(node.rhs, int_types, use_result_ident, child_mul)
-            )
-        }
-        _ => return false
-    }
+    return a.eval_math_i64_interval(id, int_types, use_result_ident) != null
 }
 
 // R4-016: Render a mathematical integer subexpression in exact widened `i64` arithmetic so
@@ -416,13 +590,8 @@ fn (a: Carena).cexpr_to_kova_typed(
                 CbinOp.Eq, CbinOp.Ne, CbinOp.Lt, CbinOp.Le, CbinOp.Gt, CbinOp.Ge => {
                     if a.expr_has_math_op(node.lhs) || a.expr_has_math_op(node.rhs) {
                         if (
-                            !a.expr_math_widening_safe(node.lhs, int_types, use_result_ident, false)
-                            || !a.expr_math_widening_safe(
-                                node.rhs,
-                                int_types,
-                                use_result_ident,
-                                false,
-                            )
+                            !a.expr_math_widening_safe(node.lhs, int_types, use_result_ident)
+                            || !a.expr_math_widening_safe(node.rhs, int_types, use_result_ident)
                         ) {
                             return null
                         }
@@ -479,7 +648,7 @@ fn (a: Carena).cexpr_to_kova_typed(
                     }
                 }
                 CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
-                    if !a.expr_math_widening_safe(id, int_types, use_result_ident, false) {
+                    if !a.expr_math_widening_safe(id, int_types, use_result_ident) {
                         return null
                     }
                     return a.cexpr_to_kova_i64(id, use_result_ident, struct_fields, struct_prefix)
@@ -1243,7 +1412,6 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         out->append("        if __ev == 2 {\n")
         // Deterministic native shrinking loop (Stage 5B): shrink every integer, string,
         // optional, and slice parameter toward minimal counterexample!
-        out->append("            var __shrink_steps: usize = 0\n")
         var has_shrinkable: bool = false
         for pi in 0..<param_names.len() {
             let pty: Ktype = param_types[pi]
@@ -1256,6 +1424,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
         }
         if has_shrinkable {
+            out->append("            var __shrink_steps: usize = 0\n")
             out->append("            for _ in 0..<64 {\n")
             out->append("                var __shrunk_round: bool = false\n")
             for pi in 0..<param_names.len() {
@@ -1381,6 +1550,8 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 "                if !__shrunk_round {\n                    break\n                }\n",
             )
             out->append("            }\n")
+        } else {
+            out->append("            let __shrink_steps: usize = 0\n")
         }
         var cex_fmt = ""
         for pi in 0..<param_names.len() {

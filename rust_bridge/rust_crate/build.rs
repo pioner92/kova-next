@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 #[cfg(unix)]
@@ -9,6 +10,14 @@ use std::time::UNIX_EPOCH;
 const EXPECTED_ABI_DEFINE: &str = "#define AQ_BRIDGE_ABI_VERSION UINT32_C(2)";
 const SUPPORTED_TARGET: &str = "aarch64-apple-darwin";
 
+struct ResolvedBinary {
+    raw: PathBuf,
+    canon: PathBuf,
+    symlink_target: String,
+    raw_sha256: String,
+    canon_sha256: String,
+}
+
 fn validate_target(target: &str, host: &str) {
     if target != SUPPORTED_TARGET || host != target {
         panic!(
@@ -17,8 +26,266 @@ fn validate_target(target: &str, host: &str) {
     }
 }
 
-fn watch_dir_recursive(dir: &Path) {
-    println!("cargo:rerun-if-changed={}", dir.display());
+fn emit_watch(path: &Path, emitted: &mut HashSet<PathBuf>) {
+    if emitted.insert(path.to_path_buf()) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return Some(inner.to_string());
+    }
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn split_outside_quotes(s: &str, delim: u8) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut brace_depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                _ if b == delim && brace_depth == 0 => {
+                    parts.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn split_first_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'=' => return Some((&s[..i], &s[i + 1..])),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn brace_delta_outside_quotes(s: &str) -> isize {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut delta = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'{' => delta += 1,
+                b'}' => delta -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    delta
+}
+
+/// Parses local `{ path = "..." }` dependencies from `[deps]`, `[deps.<name>]`,
+/// `[dependencies]`, or `[dependencies.<name>]` sections in a `kova.toml` manifest.
+fn parse_local_path_deps(toml_text: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        DepsTable,
+        DepSubtable,
+    }
+
+    let mut section = Section::Other;
+    let mut paths = Vec::new();
+    let mut lines = toml_text.lines();
+
+    while let Some(raw_line) = lines.next() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let h = header.trim();
+            if h.starts_with('[') && h.ends_with(']') {
+                section = Section::Other;
+            } else if h == "deps" || h == "dependencies" {
+                section = Section::DepsTable;
+            } else if h.starts_with("deps.") || h.starts_with("dependencies.") {
+                section = Section::DepSubtable;
+            } else {
+                section = Section::Other;
+            }
+            continue;
+        }
+
+        if section == Section::Other {
+            continue;
+        }
+
+        let mut stmt = trimmed.to_string();
+        let mut depth = brace_delta_outside_quotes(&stmt);
+        while depth > 0 {
+            let Some(next_raw) = lines.next() else {
+                break;
+            };
+            let next_clean = strip_toml_comment(next_raw).trim();
+            if !next_clean.is_empty() {
+                stmt.push(' ');
+                stmt.push_str(next_clean);
+                depth += brace_delta_outside_quotes(next_clean);
+            }
+        }
+
+        let Some((lhs, rhs)) = split_first_eq_outside_quotes(&stmt) else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim();
+
+        match section {
+            Section::DepsTable => {
+                if let Some(inner) = val.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+                    for entry in split_outside_quotes(inner, b',') {
+                        if let Some((ek, ev)) = split_first_eq_outside_quotes(entry) {
+                            if ek.trim() == "path" {
+                                if let Some(p) = parse_toml_string(ev) {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
+                } else if key.ends_with(".path") {
+                    if let Some(p) = parse_toml_string(val) {
+                        paths.push(p);
+                    }
+                }
+            }
+            Section::DepSubtable => {
+                if key == "path" {
+                    if let Some(p) = parse_toml_string(val) {
+                        paths.push(p);
+                    }
+                }
+            }
+            Section::Other => {}
+        }
+    }
+
+    paths
+}
+
+fn watch_src_recursive(dir: &Path, emitted: &mut HashSet<PathBuf>) {
+    emit_watch(dir, emitted);
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -31,30 +298,140 @@ fn watch_dir_recursive(dir: &Path) {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with('.'));
             if !hidden {
-                watch_dir_recursive(&p);
+                watch_src_recursive(&p, emitted);
             }
         } else if p.is_file() {
             let ext = p.extension().and_then(|s| s.to_str());
             let name = p.file_name().and_then(|s| s.to_str());
-            if ext == Some("kova") || name == Some("c.h") || ext == Some("h") {
-                println!("cargo:rerun-if-changed={}", p.display());
+            if matches!(ext, Some("kova") | Some("h") | Some("c")) || name == Some("c.h") {
+                emit_watch(&p, emitted);
             }
         }
     }
 }
 
-fn watch_kova_tree(dir: &Path) {
-    // Watch the package root directory so creating or deleting `kova.toml` or `c.h` invalidates Cargo.
-    println!("cargo:rerun-if-changed={}", dir.display());
-    for root_file in ["kova.toml", "c.h"] {
-        let p = dir.join(root_file);
+fn watch_kova_package_graph(
+    pkg_dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    emitted: &mut HashSet<PathBuf>,
+) {
+    let canon = match fs::canonicalize(pkg_dir) {
+        Ok(c) => c,
+        Err(_) => {
+            emit_watch(pkg_dir, emitted);
+            return;
+        }
+    };
+    if !visited.insert(canon.clone()) {
+        return;
+    }
+
+    // Watch package root dir so adding/removing kova.toml, kova.lock, c.h, or src/ invalidates Cargo.
+    emit_watch(&canon, emitted);
+    for root_file in ["kova.toml", "kova.lock", "c.h"] {
+        let p = canon.join(root_file);
         if p.is_file() {
-            println!("cargo:rerun-if-changed={}", p.display());
+            emit_watch(&p, emitted);
         }
     }
-    let src_dir = dir.join("src");
+    let src_dir = canon.join("src");
     if src_dir.is_dir() {
-        watch_dir_recursive(&src_dir);
+        watch_src_recursive(&src_dir, emitted);
+    }
+
+    let manifest_path = canon.join("kova.toml");
+    let Ok(toml_text) = fs::read_to_string(&manifest_path) else {
+        return;
+    };
+    let mut dep_dirs: Vec<PathBuf> = parse_local_path_deps(&toml_text)
+        .into_iter()
+        .map(|rel| canon.join(rel))
+        .collect();
+    dep_dirs.sort();
+    for dep_dir in dep_dirs {
+        watch_kova_package_graph(&dep_dir, visited, emitted);
+    }
+}
+
+fn sha256_bytes(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut buf = Vec::with_capacity(data.len() + 72);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    while (buf.len() % 64) != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in buf.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(val);
+        }
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+fn sha256_file(p: &Path) -> String {
+    match fs::read(p) {
+        Ok(bytes) => sha256_bytes(&bytes),
+        Err(_) => "missing".to_string(),
     }
 }
 
@@ -75,21 +452,6 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
-fn resolve_binary_path(bin: &str) -> Option<PathBuf> {
-    let p = Path::new(bin);
-    if p.is_absolute() || p.components().count() > 1 {
-        return is_executable_file(p).then(|| p.to_path_buf());
-    }
-    let path_os = env::var_os("PATH")?;
-    for entry in env::split_paths(&path_os) {
-        let cand = entry.join(bin);
-        if is_executable_file(&cand) {
-            return Some(cand);
-        }
-    }
-    None
-}
-
 fn file_identity_meta(p: &Path) -> String {
     match fs::metadata(p) {
         Ok(meta) => {
@@ -105,23 +467,103 @@ fn file_identity_meta(p: &Path) -> String {
     }
 }
 
-fn watch_resolved_binary(bin: &str) -> Option<(PathBuf, PathBuf)> {
-    let raw = resolve_binary_path(bin)?;
+fn watch_resolved_binary(bin: &str, emitted: &mut HashSet<PathBuf>) -> Option<ResolvedBinary> {
+    let p = Path::new(bin);
+    let raw = if p.is_absolute() || p.components().count() > 1 {
+        if !is_executable_file(p) {
+            return None;
+        }
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            env::current_dir().ok()?.join(p)
+        };
+        if fs::read_link(&abs).is_ok() {
+            if let Some(parent) = abs.parent() {
+                if parent.is_dir() {
+                    let parent_canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                    emit_watch(&parent_canon, emitted);
+                }
+            }
+        }
+        abs
+    } else {
+        let path_os = env::var_os("PATH")?;
+        let cwd = env::current_dir().ok();
+        let mut prefix_dirs = Vec::new();
+        let mut found = None;
+        for entry in env::split_paths(&path_os) {
+            let dir = if entry.as_os_str().is_empty() {
+                match &cwd {
+                    Some(c) => c.clone(),
+                    None => continue,
+                }
+            } else if entry.is_absolute() {
+                entry
+            } else {
+                match &cwd {
+                    Some(c) => c.join(entry),
+                    None => continue,
+                }
+            };
+            if dir.is_dir() {
+                prefix_dirs.push(dir.clone());
+            }
+            let cand = dir.join(bin);
+            if is_executable_file(&cand) {
+                found = Some(cand);
+                break;
+            }
+        }
+        let resolved = found?;
+        // R3-015: Watch every existing PATH directory preceding (and including) the winning
+        // directory so dropping a new shadowing wrapper earlier in PATH re-runs build.rs even
+        // when the PATH string itself does not change.
+        for dir in prefix_dirs {
+            let dir_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            emit_watch(&dir_canon, emitted);
+            if dir != dir_canon && dir.is_absolute() {
+                emit_watch(&dir, emitted);
+            }
+        }
+        resolved
+    };
+
     if raw.is_absolute() && raw.is_file() {
-        println!("cargo:rerun-if-changed={}", raw.display());
+        emit_watch(&raw, emitted);
     }
     let canon = fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
     if canon != raw && canon.is_absolute() && canon.is_file() {
-        println!("cargo:rerun-if-changed={}", canon.display());
+        emit_watch(&canon, emitted);
     }
-    Some((raw, canon))
+    let symlink_target = fs::read_link(&raw)
+        .map(|t| t.display().to_string())
+        .unwrap_or_else(|_| "none".to_string());
+    let raw_sha256 = sha256_file(&raw);
+    let canon_sha256 = if canon == raw {
+        raw_sha256.clone()
+    } else {
+        sha256_file(&canon)
+    };
+    Some(ResolvedBinary {
+        raw,
+        canon,
+        symlink_target,
+        raw_sha256,
+        canon_sha256,
+    })
 }
 
 fn query_binary_version(bin: &Path, label: &str) -> String {
     let out = Command::new(bin)
         .arg("--version")
         .output()
-        .unwrap_or_else(|e| panic!("failed to execute `{label} --version` at `{}`: {e}", bin.display()));
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to execute `{label} --version` at `{}`: {e}",
+                bin.display()
+            )
+        });
     if !out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -172,17 +614,14 @@ fn main() {
         .join("../kova_ffi")
         .canonicalize()
         .expect("locate rust_bridge/kova_ffi");
-    let aq_core_dir = manifest_dir
-        .join("../../aq_pilot/core")
-        .canonicalize()
-        .expect("locate aq_pilot/core");
     let lang_root = manifest_dir
         .join("../..")
         .canonicalize()
         .expect("locate lang root");
 
-    watch_kova_tree(&kova_ffi_dir);
-    watch_kova_tree(&aq_core_dir);
+    let mut visited_pkgs = HashSet::new();
+    let mut emitted_watches = HashSet::new();
+    watch_kova_package_graph(&kova_ffi_dir, &mut visited_pkgs, &mut emitted_watches);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let kova_out_dir = out_dir.join("kova_lib");
@@ -201,7 +640,11 @@ fn main() {
             .display()
             .to_string()
     });
-    let resolved_kprove = watch_resolved_binary(&kprove_bin);
+    let resolved_kprove = if run_verify {
+        watch_resolved_binary(&kprove_bin, &mut emitted_watches)
+    } else {
+        None
+    };
 
     let kova_bin = if use_proved {
         env::var("KOVA_PROVED_BIN").unwrap_or_else(|_| {
@@ -213,36 +656,40 @@ fn main() {
     } else {
         env::var("KOVA_BIN").unwrap_or_else(|_| "kova".to_string())
     };
-    let (kova_raw, kova_canon) = watch_resolved_binary(&kova_bin).unwrap_or_else(|| {
+    let kova = watch_resolved_binary(&kova_bin, &mut emitted_watches).unwrap_or_else(|| {
         panic!("could not locate executable `{kova_bin}` (check PATH / KOVA_BIN / KOVA_PROVED_BIN)")
     });
-    let kova_version = query_binary_version(&kova_raw, &kova_bin);
+    let kova_version = query_binary_version(&kova.raw, &kova_bin);
 
     let kprove_stamp = if run_verify {
-        let (kp_raw, kp_canon) = resolved_kprove.clone().unwrap_or_else(|| {
+        let kp = resolved_kprove.as_ref().unwrap_or_else(|| {
             panic!("could not locate executable kprove `{kprove_bin}` (check PATH / KPROVE_BIN)")
         });
         format!(
-            "raw={};canon={};meta={}",
-            kp_raw.display(),
-            kp_canon.display(),
-            file_identity_meta(&kp_canon)
+            "raw={};symlink={};canon={};raw_sha256={};canon_sha256={};meta={}",
+            kp.raw.display(),
+            kp.symlink_target,
+            kp.canon.display(),
+            kp.raw_sha256,
+            kp.canon_sha256,
+            file_identity_meta(&kp.canon)
         )
     } else {
         "inactive".to_string()
     };
 
     let toolchain_stamp = format!(
-        "target={target}\nprofile={profile}\nuse_proved={use_proved}\nrun_verify={run_verify}\nkova_input={kova_bin}\nkova_raw={}\nkova_canonical={}\nkova_version={kova_version}\nkova_meta={}\nkprove={kprove_stamp}\n",
-        kova_raw.display(),
-        kova_canon.display(),
-        file_identity_meta(&kova_canon),
+        "target={target}\nprofile={profile}\nuse_proved={use_proved}\nrun_verify={run_verify}\nkova_input={kova_bin}\nkova_raw={}\nkova_symlink_target={}\nkova_canonical={}\nkova_raw_sha256={}\nkova_canonical_sha256={}\nkova_version={kova_version}\nkova_meta={}\nkprove={kprove_stamp}\n",
+        kova.raw.display(),
+        kova.symlink_target,
+        kova.canon.display(),
+        kova.raw_sha256,
+        kova.canon_sha256,
+        file_identity_meta(&kova.canon),
     );
     let stamp_path = out_dir.join("toolchain.stamp");
     let prev_stamp = fs::read_to_string(&stamp_path).ok();
     if prev_stamp.as_deref() != Some(toolchain_stamp.as_str()) {
-        // Toolchain identity changed (e.g. PATH resolution switched compiler binary or version).
-        // Remove stale generated artifacts so the fresh build + ABI check cannot see leftovers.
         for stale in [
             kova_out_dir.join("aq_bridge.h"),
             kova_out_dir.join("libaq_bridge.a"),
@@ -254,9 +701,9 @@ fn main() {
     }
 
     if run_verify {
-        let (kp_raw, _) = resolved_kprove.expect("validated kprove binary");
+        let kp = resolved_kprove.expect("validated kprove binary");
         let solver = env::var("AQ_KOVA_SOLVER").unwrap_or_else(|_| "z3".to_string());
-        let mut cmd = Command::new(&kp_raw);
+        let mut cmd = Command::new(&kp.raw);
         cmd.arg("--package")
             .arg("--audit-callers")
             .arg(format!("--solver={solver}"));
@@ -266,7 +713,7 @@ fn main() {
         cmd.arg(&kova_ffi_dir);
 
         let output = cmd.output().unwrap_or_else(|e| {
-            panic!("failed to execute kprove at `{}`: {e}", kp_raw.display());
+            panic!("failed to execute kprove at `{}`: {e}", kp.raw.display());
         });
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -280,7 +727,7 @@ fn main() {
         }
     }
 
-    let mut build_cmd = Command::new(&kova_raw);
+    let mut build_cmd = Command::new(&kova.raw);
     build_cmd.current_dir(&kova_ffi_dir).arg("build");
     if is_release {
         build_cmd.arg("--release");
@@ -296,14 +743,14 @@ fn main() {
     let build_out = build_cmd.output().unwrap_or_else(|e| {
         panic!(
             "failed to execute `{} build` in `{}`: {e}",
-            kova_raw.display(),
+            kova.raw.display(),
             kova_ffi_dir.display()
         );
     });
     if !build_out.status.success() {
         let stdout = String::from_utf8_lossy(&build_out.stdout);
         let stderr = String::from_utf8_lossy(&build_out.stderr);
-        panic!("`{} build` failed:\n{stdout}\n{stderr}", kova_raw.display());
+        panic!("`{} build` failed:\n{stdout}\n{stderr}", kova.raw.display());
     }
     if use_proved && env_truthy("KOVA_PROVED_LOG") {
         let stderr = String::from_utf8_lossy(&build_out.stderr);

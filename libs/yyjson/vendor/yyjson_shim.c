@@ -240,6 +240,91 @@ void kyyj_mut_free(yyjson_mut_doc *doc) {
     }
 }
 
+static bool kyyj_mut_add_val(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    yyjson_mut_val *val
+) {
+    if (doc == NULL || val == NULL) {
+        return false;
+    }
+    yyjson_mut_val *root = yyjson_mut_doc_get_root(doc);
+    if (root == NULL || !yyjson_mut_is_obj(root)) {
+        return false;
+    }
+    yyjson_mut_val *k = yyjson_mut_strncpy(doc, kyyj_safe_bytes(key, key_len), key_len);
+    if (k == NULL) {
+        return false;
+    }
+    return yyjson_mut_obj_add(root, k, val);
+}
+
+bool kyyj_mut_add_str(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *val,
+    size_t val_len
+) {
+    if (doc == NULL) {
+        return false;
+    }
+    yyjson_mut_val *v = yyjson_mut_strncpy(doc, kyyj_safe_bytes(val, val_len), val_len);
+    return kyyj_mut_add_val(doc, key, key_len, v);
+}
+
+bool kyyj_mut_add_i64(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    int64_t val
+) {
+    if (doc == NULL) {
+        return false;
+    }
+    yyjson_mut_val *v = yyjson_mut_sint(doc, val);
+    return kyyj_mut_add_val(doc, key, key_len, v);
+}
+
+bool kyyj_mut_add_u64(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    uint64_t val
+) {
+    if (doc == NULL) {
+        return false;
+    }
+    yyjson_mut_val *v = yyjson_mut_uint(doc, val);
+    return kyyj_mut_add_val(doc, key, key_len, v);
+}
+
+bool kyyj_mut_add_bool(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    bool val
+) {
+    if (doc == NULL) {
+        return false;
+    }
+    yyjson_mut_val *v = yyjson_mut_bool(doc, val);
+    return kyyj_mut_add_val(doc, key, key_len, v);
+}
+
+bool kyyj_mut_add_null(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len
+) {
+    if (doc == NULL) {
+        return false;
+    }
+    yyjson_mut_val *v = yyjson_mut_null(doc);
+    return kyyj_mut_add_val(doc, key, key_len, v);
+}
+
 static bool kyyj_mut_put_val(
     yyjson_mut_doc *doc,
     const uint8_t *key,

@@ -256,6 +256,7 @@ pub enum Ktype implements std::Equality {
     },
     Simd {
         lanes: u8,
+        elem_name: String,
     },
     Void,
     Unsupported {
@@ -407,7 +408,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         return Ktype.Void
     }
     if ty.is_vector() && ty.lane_count() > 0 {
-        return Ktype.Simd{ lanes: ty.lane_count() }
+        return Ktype.Simd{ lanes: ty.lane_count(), elem_name: u.type_name(ty) }
     }
     let elem_ty: ?checked::Type = u.slice_elem(ty)
     if elem_ty != null {
@@ -482,6 +483,116 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         }
     }
     return Ktype.Unsupported{ name: u.type_name(ty) }
+}
+
+// R6-002: Cross-unit canonical type signature (independent of compiler-local `type_raw` IDs).
+// Captures exact primitive/SIMD lane element type, container structure, and struct/enum
+// nominal+field/variant shape so reordering unrelated declarations never causes false diffs
+// while semantic changes (e.g. `u32x4` -> `i32x4` or struct field changes) are always caught.
+pub fn (u: LoadedUnit).canonical_type_sig(ty: checked::Type) String {
+    return u.canonical_type_sig_rec(ty, 0)
+}
+
+fn (u: LoadedUnit).canonical_type_sig_rec(ty: checked::Type, depth: usize) String {
+    if depth > 8 {
+        return "depth:${u.type_name(ty)}"
+    }
+    if ty == checked::TYPE_U8 {
+        return "u8"
+    }
+    if ty == checked::TYPE_U16 {
+        return "u16"
+    }
+    if ty == checked::TYPE_U32 {
+        return "u32"
+    }
+    if ty == checked::TYPE_U64 {
+        return "u64"
+    }
+    if ty == checked::USIZE {
+        return "usize"
+    }
+    if ty == checked::TYPE_I8 {
+        return "i8"
+    }
+    if ty == checked::TYPE_I16 {
+        return "i16"
+    }
+    if ty == checked::TYPE_I32 {
+        return "i32"
+    }
+    if ty == checked::TYPE_I64 {
+        return "i64"
+    }
+    if ty == checked::ISIZE {
+        return "isize"
+    }
+    if ty == checked::BOOL {
+        return "bool"
+    }
+    if ty == checked::STRING {
+        return "String"
+    }
+    if ty == checked::VOID {
+        return "void"
+    }
+    if ty.is_vector() && ty.lane_count() > 0 {
+        return "simd:${u.type_name(ty)}:${ty.lane_count()}"
+    }
+    let elem_ty: ?checked::Type = u.slice_elem(ty)
+    if elem_ty != null {
+        return "slice<${u.canonical_type_sig_rec(elem_ty, depth + 1)}>"
+    }
+    if ty.is_union() {
+        return "res<${u.canonical_type_sig_rec(ty.union_value(), depth + 1)}!${u.canonical_type_sig_rec(ty.union_error(), depth + 1)}>"
+    }
+    if ty.is_optional() {
+        return "opt${ty.depth()}<${u.canonical_type_sig_rec(ty.item(), depth + 1)}>"
+    }
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl != null && !decl.generic && decl.interface_ == null && decl.c_record == null {
+        let dname: String = short_type_name(String.over(u.module.text(decl.name)).clone())
+        if decl.variants != null {
+            var out = "enum:${dname}{"
+            let vars: []checked::Variant = u.module.variant_run(decl.variants)
+            for vi, v in vars {
+                if vi > 0 {
+                    out->append("|")
+                }
+                out->append(String.over(u.module.text(v.name)))
+                if v.fields.count > 0 {
+                    out->append("(")
+                    let vfs: []checked::Field = u.module.field_run(v.fields)
+                    for fi, fld in vfs {
+                        if fi > 0 {
+                            out->append(",")
+                        }
+                        out->append(String.over(u.module.text(fld.name)))
+                        out->append(":")
+                        out->append(u.canonical_type_sig_rec(fld.type, depth + 1))
+                    }
+                    out->append(")")
+                }
+            }
+            out->append("}")
+            return out
+        }
+        if decl.slice == null && decl.list == null && decl.array == null && decl.fields.count > 0 {
+            var out = "struct:${dname}{"
+            let fields: []checked::Field = u.module.field_run(decl.fields)
+            for fi, fld in fields {
+                if fi > 0 {
+                    out->append(",")
+                }
+                out->append(String.over(u.module.text(fld.name)))
+                out->append(":")
+                out->append(u.canonical_type_sig_rec(fld.type, depth + 1))
+            }
+            out->append("}")
+            return out
+        }
+    }
+    return "raw:${u.type_name(ty)}"
 }
 
 fn (u: LoadedUnit).is_supported_field_type(ty: checked::Type) bool {

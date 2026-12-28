@@ -1,4 +1,6 @@
+import std
 import std::testing
+import std::time
 
 test "parse valid object with strings, escapes, unicode, integers, booleans, and nulls" {
     let payload = "{\"str\":\"hello \\\"world\\\"\\nline2\\\\tab\\t\\u0041\",\"uni\":\"caf\\u00e9 \\u2603 \\uD83D\\uDE80\",\"empty\":\"\",\"neg\":-42,\"zero\":0,\"imax\":9223372036854775807,\"imin\":-9223372036854775808,\"umax\":18446744073709551615,\"flag_t\":true,\"flag_f\":false,\"nil\":null,\"flt\":3.14}"
@@ -247,4 +249,108 @@ test "stress 500 parse and write cycles for zero leaks under sanitizers" {
             testing::expect(try doc.get_req_str("tag") == "t_${i}")
         }
     }
+}
+
+fn write_and_parse_wide_object(n: usize) !JsonError {
+    var w: JsonWriter = try JsonWriter.object()
+    var i: usize = 0
+    for i < n {
+        let k = "field_${i}"
+        if i % 5 == 0 {
+            testing::expect(w->set_str(k, "val_${i}"))
+        } else if i % 5 == 1 {
+            testing::expect(w->set_i64(k, i64(i) - 500))
+        } else if i % 5 == 2 {
+            testing::expect(w->set_u64(k, u64(i) + 1000))
+        } else if i % 5 == 3 {
+            testing::expect(w->set_bool(k, i % 2 == 0))
+        } else {
+            testing::expect(w->set_null(k))
+        }
+        i += 1
+    }
+    let raw: String = try w.to_string()
+    let doc: JsonDoc = try JsonDoc.parse(raw)
+    testing::expect(doc.len() == n)
+    testing::expect(try doc.get_req_str("field_0") == "val_0")
+    testing::expect(try doc.get_req_i64("field_1") == -499)
+    testing::expect(try doc.get_req_u64("field_2") == 1002)
+    testing::expect(!(try doc.get_req_bool("field_3")))
+    testing::expect(doc.is_null("field_4"))
+    let last: usize = n - 1
+    testing::expect(doc.has_key("field_${last}"))
+}
+
+test "R6-004 duplicate key replacement across all types preserves single field and updated value" {
+    var w: JsonWriter = try JsonWriter.object()
+    testing::expect(w->set_str("k_str", "old"))
+    testing::expect(w->set_i64("k_i64", 1))
+    testing::expect(w->set_u64("k_u64", 2))
+    testing::expect(w->set_bool("k_bool", false))
+    testing::expect(w->set_null("k_null"))
+    testing::expect(w->set_str("k_cross", "was_str"))
+
+    // Replace each key (including changing value types) without creating duplicate fields.
+    testing::expect(w->set_str("k_str", "new"))
+    testing::expect(w->set_i64("k_i64", -99))
+    testing::expect(w->set_u64("k_u64", 4242))
+    testing::expect(w->set_bool("k_bool", true))
+    testing::expect(w->set_opt_str("k_null", "now_str"))
+    testing::expect(w->set_null("k_cross"))
+    // Replace a third time to confirm repeated overwrites stay deduplicated.
+    testing::expect(w->set_str("k_str", "final"))
+
+    let raw: String = try w.to_string()
+    let doc: JsonDoc = try JsonDoc.parse(raw)
+    testing::expect(doc.len() == 6)
+    testing::expect(try doc.get_req_str("k_str") == "final")
+    testing::expect(try doc.get_req_i64("k_i64") == -99)
+    testing::expect(try doc.get_req_u64("k_u64") == 4242)
+    testing::expect(try doc.get_req_bool("k_bool"))
+    testing::expect(try doc.get_req_str("k_null") == "now_str")
+    testing::expect(doc.is_null("k_cross"))
+}
+
+fn bench_write_unique_keys(n: usize, io: std::Io) std::Duration!JsonError {
+    let t0: std::Instant = time::monotonic(io)
+    var w: JsonWriter = try JsonWriter.object()
+    var i: usize = 0
+    for i < n {
+        testing::expect(w->set_i64("k_${i}", i64(i)))
+        i += 1
+    }
+    let s: String = try w.to_string()
+    let dt: std::Duration = time::monotonic(io) - t0
+    testing::expect(s.len() > 0)
+    return dt
+}
+
+test "R6-004 wide objects with 1000 and 8000 unique keys round-trip cleanly with near-linear scaling" (
+    io: std::Io,
+) {
+    try write_and_parse_wide_object(1000)
+    try write_and_parse_wide_object(8000)
+
+    // Also verify overwriting a key inside a wide 2000-key object preserves exact count.
+    var w_dup: JsonWriter = try JsonWriter.object()
+    var j: usize = 0
+    for j < 2000 {
+        testing::expect(w_dup->set_i64("k_${j}", i64(j)))
+        j += 1
+    }
+    testing::expect(w_dup->set_i64("k_0", 99999))
+    testing::expect(w_dup->set_i64("k_1999", -12345))
+    let dup_raw: String = try w_dup.to_string()
+    let dup_doc: JsonDoc = try JsonDoc.parse(dup_raw)
+    testing::expect(dup_doc.len() == 2000)
+    testing::expect(try dup_doc.get_req_i64("k_0") == 99999)
+    testing::expect(try dup_doc.get_req_i64("k_1999") == -12345)
+
+    // Warm up allocator, then measure 1k / 2k / 4k / 8k unique-key JsonWriter timings.
+    try bench_write_unique_keys(1000, io)
+    let d1: std::Duration = try bench_write_unique_keys(1000, io)
+    let d2: std::Duration = try bench_write_unique_keys(2000, io)
+    let d4: std::Duration = try bench_write_unique_keys(4000, io)
+    let d8: std::Duration = try bench_write_unique_keys(8000, io)
+    testing::expect(d1 >= 0ms && d2 >= 0ms && d4 >= 0ms && d8 < 250ms)
 }

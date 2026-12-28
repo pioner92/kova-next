@@ -6,6 +6,7 @@ import std::ptr
 
 pub struct JsonWriter implements std::Cleanup {
     raw: ?Ptr<c::yyjson_mut_doc>,
+    seen_keys: Set<String>,
 }
 
 /// Creates a new mutable JSON document rooted at an empty JSON object.
@@ -16,7 +17,7 @@ pub fn JsonWriter.object() JsonWriter!JsonError {
     if raw == null {
         return JsonError.OutOfMemory
     }
-    return JsonWriter{ raw: raw }
+    return JsonWriter{ raw: raw, seen_keys: Set<String>.new() }
 }
 
 //@ effects c
@@ -32,7 +33,14 @@ pub fn (w: mut JsonWriter)->set_str(key: String, val: String) bool {
     }
     let k: []u8 = key.bytes()
     let v: []u8 = val.bytes()
-    return c::kyyj_mut_set_str(w.raw, k, k.len(), v, v.len())
+    if w.seen_keys.contains(key) {
+        return c::kyyj_mut_set_str(w.raw, k, k.len(), v, v.len())
+    }
+    let ok: bool = c::kyyj_mut_add_str(w.raw, k, k.len(), v, v.len())
+    if ok {
+        w.seen_keys->add(key.clone())
+    }
+    return ok
 }
 
 /// Sets `key` to `val` if non-null, or to JSON `null` when `val == null`.
@@ -51,7 +59,14 @@ pub fn (w: mut JsonWriter)->set_i64(key: String, val: i64) bool {
         return false
     }
     let k: []u8 = key.bytes()
-    return c::kyyj_mut_set_i64(w.raw, k, k.len(), val)
+    if w.seen_keys.contains(key) {
+        return c::kyyj_mut_set_i64(w.raw, k, k.len(), val)
+    }
+    let ok: bool = c::kyyj_mut_add_i64(w.raw, k, k.len(), val)
+    if ok {
+        w.seen_keys->add(key.clone())
+    }
+    return ok
 }
 
 //@ effects c
@@ -61,7 +76,14 @@ pub fn (w: mut JsonWriter)->set_u64(key: String, val: u64) bool {
         return false
     }
     let k: []u8 = key.bytes()
-    return c::kyyj_mut_set_u64(w.raw, k, k.len(), val)
+    if w.seen_keys.contains(key) {
+        return c::kyyj_mut_set_u64(w.raw, k, k.len(), val)
+    }
+    let ok: bool = c::kyyj_mut_add_u64(w.raw, k, k.len(), val)
+    if ok {
+        w.seen_keys->add(key.clone())
+    }
+    return ok
 }
 
 //@ effects c
@@ -71,7 +93,14 @@ pub fn (w: mut JsonWriter)->set_bool(key: String, val: bool) bool {
         return false
     }
     let k: []u8 = key.bytes()
-    return c::kyyj_mut_set_bool(w.raw, k, k.len(), val)
+    if w.seen_keys.contains(key) {
+        return c::kyyj_mut_set_bool(w.raw, k, k.len(), val)
+    }
+    let ok: bool = c::kyyj_mut_add_bool(w.raw, k, k.len(), val)
+    if ok {
+        w.seen_keys->add(key.clone())
+    }
+    return ok
 }
 
 //@ effects c
@@ -81,7 +110,14 @@ pub fn (w: mut JsonWriter)->set_null(key: String) bool {
         return false
     }
     let k: []u8 = key.bytes()
-    return c::kyyj_mut_set_null(w.raw, k, k.len())
+    if w.seen_keys.contains(key) {
+        return c::kyyj_mut_set_null(w.raw, k, k.len())
+    }
+    let ok: bool = c::kyyj_mut_add_null(w.raw, k, k.len())
+    if ok {
+        w.seen_keys->add(key.clone())
+    }
+    return ok
 }
 
 /// Serializes the JSON object to a compact UTF-8 `String` and frees the temporary C buffer.
@@ -109,6 +145,7 @@ pub fn (w: mut JsonWriter)->close() {
         c::kyyj_mut_free(w.raw)
         w.raw = null
     }
+    w.seen_keys = Set<String>.new()
 }
 
 //@ effects c

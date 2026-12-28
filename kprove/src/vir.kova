@@ -299,8 +299,8 @@ fn (b: mut VirBuilder)->lower_stmts(
             }
             _ => {}
         }
-        if sline != null && sline >= cursor {
-            b->attach_proof_stmts(bb, fcs, depth, cursor, sline)
+        if sline != null && sline > cursor {
+            b->attach_proof_stmts(bb, fcs, depth, cursor, sline - 1)
             cursor = sline
         }
         match s {
@@ -743,6 +743,10 @@ fn (b: mut VirBuilder)->lower_stmts(
         }
         let eline: ?u32 = stmt_end_line(unit.module.bodies, s)
         if eline != null && eline >= cursor {
+            match b.blocks[bb].term {
+                VirTerm.Fallthrough => b->attach_proof_stmts(bb, fcs, depth, cursor, eline)
+                _ => {}
+            }
             cursor = eline + 1
         }
     }
@@ -1012,6 +1016,12 @@ pub fn (vf: VirFunction).format_dump() String {
             }
             VirTerm.Panic => out->append("    -> panic @L${blk.term.line}\n")
             VirTerm.Fallthrough => out->append("    -> fallthrough\n")
+        }
+    }
+    if vf.validation_errors.len() > 0 {
+        out->append("  VALIDATION ERRORS (${vf.validation_errors.len()}):\n")
+        for verr in vf.validation_errors {
+            out->append("    - ${verr}\n")
         }
     }
     return out

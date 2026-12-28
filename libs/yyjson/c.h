@@ -70,6 +70,41 @@ yyjson_mut_doc *kyyj_mut_new_object(void);
 
 void kyyj_mut_free(yyjson_mut_doc *doc);
 
+bool kyyj_mut_add_str(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    const uint8_t *val,
+    size_t val_len
+);
+
+bool kyyj_mut_add_i64(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    int64_t val
+);
+
+bool kyyj_mut_add_u64(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    uint64_t val
+);
+
+bool kyyj_mut_add_bool(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len,
+    bool val
+);
+
+bool kyyj_mut_add_null(
+    yyjson_mut_doc *doc,
+    const uint8_t *key,
+    size_t key_len
+);
+
 bool kyyj_mut_set_str(
     yyjson_mut_doc *doc,
     const uint8_t *key,

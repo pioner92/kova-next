@@ -668,6 +668,30 @@ fn run_diff(
     return rc
 }
 
+fn emit_cli_error(
+    json_mode: bool,
+    diff_mode: bool,
+    mutate_mode: bool,
+    msg: String,
+    io: std::Io,
+) u8!std::IoError {
+    if json_mode {
+        var mode: String = "verify"
+        if diff_mode {
+            mode = "diff"
+        } else if mutate_mode {
+            mode = "mutate"
+        }
+        try stdout::print(
+            "{\"mode\":\"${mode}\",\"status\":\"error\",\"exit_code\":4,\"error\":\"${json_escape(msg)}\",\"errors\":[\"${json_escape(msg)}\"]}\n",
+            io,
+        )
+    } else {
+        try stdout::print("ERROR ${msg}\n", io)
+    }
+    return 4
+}
+
 fn main(args: []String, io: std::Io) u8!std::IoError {
     let t_total_start: std::Instant = time::monotonic(io)
     var timeout_sec: u32 = 5
@@ -678,6 +702,16 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var json_mode: bool = false
     var diff_mode: bool = false
     var mutate_mode: bool = false
+    // R4-021: Pre-scan CLI mode flags so ANY flag parsing error emits valid JSON under `--json`.
+    for ai in 1..<args.len() {
+        if args[ai] == "--json" {
+            json_mode = true
+        } else if args[ai] == "--mutate" {
+            mutate_mode = true
+        } else if ai == 1 && args[ai] == "diff" {
+            diff_mode = true
+        }
+    }
     var max_mutants: usize = 0
     var fn_filter: ?String = null
     var package_mode: bool = false
@@ -699,8 +733,13 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         if a.starts_with("--timeout=") {
             let parsed: ?u32 = parse_u32_simple(a.trim_prefix("--timeout="))
             if parsed == null || parsed == 0 {
-                try stdout::print("ERROR invalid --timeout value: ${a}\n", io)
-                return 4
+                return try emit_cli_error(
+                    json_mode,
+                    diff_mode,
+                    mutate_mode,
+                    "invalid --timeout value: ${a}",
+                    io,
+                )
             }
             timeout_sec = parsed
         } else if a == "--no-cache" {
@@ -712,18 +751,25 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         } else if a.starts_with("--seed=") {
             let parsed_s: ?u64 = parse_u64_simple(a.trim_prefix("--seed="))
             if parsed_s == null || parsed_s == 0 {
-                try stdout::print("ERROR invalid --seed value (expected positive u64): ${a}\n", io)
-                return 4
+                return try emit_cli_error(
+                    json_mode,
+                    diff_mode,
+                    mutate_mode,
+                    "invalid --seed value (expected positive u64): ${a}",
+                    io,
+                )
             }
             prop_seed = parsed_s
         } else if a.starts_with("--replay=") {
             let parsed_r: ?u64 = parse_u64_simple(a.trim_prefix("--replay="))
             if parsed_r == null || parsed_r == 0 {
-                try stdout::print(
-                    "ERROR invalid --replay value (expected positive u64): ${a}\n",
+                return try emit_cli_error(
+                    json_mode,
+                    diff_mode,
+                    mutate_mode,
+                    "invalid --replay value (expected positive u64): ${a}",
                     io,
                 )
-                return 4
             }
             prop_seed = parsed_r
         } else if a == "--json" {
@@ -751,8 +797,13 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         } else if a.starts_with("--max-mutants=") {
             let parsed_m: ?u32 = parse_u32_simple(a.trim_prefix("--max-mutants="))
             if parsed_m == null {
-                try stdout::print("ERROR invalid --max-mutants value: ${a}\n", io)
-                return 4
+                return try emit_cli_error(
+                    json_mode,
+                    diff_mode,
+                    mutate_mode,
+                    "invalid --max-mutants value: ${a}",
+                    io,
+                )
             }
             max_mutants = usize(parsed_m)
         } else if a.starts_with("--solver=") {
@@ -764,11 +815,13 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             } else if sname == "both" {
                 solver = SolverKind.Both
             } else {
-                try stdout::print(
-                    "ERROR invalid --solver value `${sname}` (expected z3, cvc5, or both)\n",
+                return try emit_cli_error(
+                    json_mode,
+                    diff_mode,
+                    mutate_mode,
+                    "invalid --solver value `${sname}` (expected z3, cvc5, or both)",
                     io,
                 )
-                return 4
             }
         } else if a.starts_with("--emit-tests=") {
             emit_tests_path = a.trim_prefix("--emit-tests=").clone()
@@ -782,12 +835,18 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     let cfg: SmtConfig = init_smt_config(timeout_sec, use_cache, solver, io)
     if dump_vir {
         if files.len() == 0 && !package_mode {
-            try stdout::print("usage: kprove --dump-vir [--package] <file.kova|dir>...\n", io)
-            return 4
+            return try emit_cli_error(
+                json_mode,
+                false,
+                false,
+                "usage: kprove --dump-vir [--package] <file.kova|dir>...",
+                io,
+            )
         }
         if package_mode && files.len() == 0 {
             files->push(".")
         }
+        var vir_err_count: usize = 0
         for target in files {
             let loaded: LoadResult
             if package_mode {
@@ -797,8 +856,13 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             }
             match loaded {
                 LoadResult.Err => {
-                    try stdout::print("ERROR ${target}: ${loaded.message}\n", io)
-                    return 4
+                    return try emit_cli_error(
+                        json_mode,
+                        false,
+                        false,
+                        "${target}: ${loaded.message}",
+                        io,
+                    )
                 }
                 LoadResult.Ok => {
                     let unit: LoadedUnit = own loaded.unit
@@ -820,9 +884,17 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                         }
                         let vf: VirFunction = unit.lower_fn_to_vir(bound, row_idx)
                         try stdout::print(vf.format_dump(), io)
+                        // R6-WIP-02: Surface VIR validation errors and exit non-zero!
+                        for verr in vf.validation_errors {
+                            vir_err_count += 1
+                            try stdout::print("ERROR ${vf.file} in ${vf.name}: ${verr}\n", io)
+                        }
                     }
                 }
             }
+        }
+        if vir_err_count > 0 {
+            return 4
         }
         return 0
     }
@@ -904,11 +976,13 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         return try run_mutate(files[0], cfg, json_mode, max_mutants, fn_filter, io)
     }
     if !package_mode && files.len() == 0 {
-        try stdout::print(
-            "usage: kprove [--package [dir]] [--solver=z3|cvc5|both] [--summary] [--timeout=5] [--no-cache] [--json] [--dump-smt] [--audit-callers] [--emit-proof-cert=out.kproof] <file.kova>...\n",
+        return try emit_cli_error(
+            json_mode,
+            false,
+            false,
+            "usage: kprove [--package [dir]] [--solver=z3|cvc5|both] [--summary] [--timeout=5] [--no-cache] [--json] [--dump-smt] [--dump-vir] [--audit-callers] [--emit-proof-cert=out.kproof] <file.kova>...",
             io,
         )
-        return 4
     }
     var overall: u8 = 0
     var has_hard_failure: bool = false

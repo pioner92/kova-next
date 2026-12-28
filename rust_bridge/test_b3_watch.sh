@@ -257,4 +257,212 @@ if ! grep -Fq "kova_canonical=${WRAP_A_REAL}" "$STAMP_PATH" || ! grep -Fq "[wrap
 fi
 echo "PASS [R3-015]: PATH compiler switches (wrapper-a -> cached -> wrapper-b -> wrapper-a) triggered exact rebuilds, updated toolchain.stamp, and produced identical headers"
 
-echo "=== ALL B3, F2 & R3-015 REGRESSION TESTS PASSED ==="
+echo "=== 6. Verifying R3-015 residual: new higher-priority shadowing wrapper dropped into existing earlier PATH dir (same PATH string!) ==="
+DIR_HI="$TMPD/r3_015_dir_hi"
+DIR_LO="$TMPD/r3_015_dir_lo"
+SHADOW_CALLS_HI="$TMPD/r3_015_shadow_hi.log"
+SHADOW_CALLS_LO="$TMPD/r3_015_shadow_lo.log"
+mkdir -p "$DIR_HI" "$DIR_LO"
+: > "$SHADOW_CALLS_HI"
+: > "$SHADOW_CALLS_LO"
+
+make_transparent_wrapper() {
+  local dir="$1"
+  local calls_log="$2"
+  cat > "$dir/kova" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$calls_log"
+exec "$KOVA_REAL" "\$@"
+EOF
+  chmod +x "$dir/kova"
+}
+
+# Initially ONLY dir_lo/kova exists; dir_hi is an existing empty directory earlier in PATH.
+make_transparent_wrapper "$DIR_LO" "$SHADOW_CALLS_LO"
+FIXED_PATH="${DIR_HI}:${DIR_LO}:${PATH}"
+DIR_HI_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$DIR_HI")"
+DIR_LO_KOVA_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$DIR_LO/kova")"
+
+# 6a. Build once with PATH=dir_hi:dir_lo:... -> resolves to dir_lo/kova and watches dir_hi.
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$FIXED_PATH" cargo test --offline --no-run)
+LO_COUNT_1="$(wc -l < "$SHADOW_CALLS_LO" | tr -d ' ')"
+if (( LO_COUNT_1 < 2 )); then
+  echo "FAIL [R3-015-shadow]: expected dir_lo/kova to be invoked, got ${LO_COUNT_1} calls" >&2
+  exit 1
+fi
+STAMP_PATH="$(find_stamp)"
+if ! grep -Fq "kova_canonical=${DIR_LO_KOVA_REAL}" "$STAMP_PATH"; then
+  echo "FAIL [R3-015-shadow]: toolchain.stamp did not record dir_lo/kova:" >&2
+  cat "$STAMP_PATH" >&2
+  exit 1
+fi
+if ! grep -Fq "kova_symlink_target=" "$STAMP_PATH" || ! grep -Fq "kova_raw_sha256=" "$STAMP_PATH"; then
+  echo "FAIL [R3-015-shadow]: toolchain.stamp missing symlink_target or sha256 fields:" >&2
+  cat "$STAMP_PATH" >&2
+  exit 1
+fi
+BUILD_OUT_LOG="$(find "$CRATE_DIR/target/debug/build" -name "output" -path "*/aq_kova_bridge-*/output" | head -n 1)"
+if ! grep -Fqx "cargo:rerun-if-changed=${DIR_HI_REAL}" "$BUILD_OUT_LOG"; then
+  echo "FAIL [R3-015-shadow]: build.rs did not emit rerun-if-changed for earlier PATH dir ${DIR_HI_REAL}" >&2
+  cat "$BUILD_OUT_LOG" >&2
+  exit 1
+fi
+
+# 6b. Repeat with identical PATH and unchanged dirs -> MUST stay Fresh!
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$FIXED_PATH" cargo test --offline --no-run)
+LO_COUNT_2="$(wc -l < "$SHADOW_CALLS_LO" | tr -d ' ')"
+if [[ "$LO_COUNT_2" != "$LO_COUNT_1" ]]; then
+  echo "FAIL [R3-015-shadow]: no-op rerun unexpectedly re-invoked dir_lo/kova (${LO_COUNT_1} -> ${LO_COUNT_2})" >&2
+  exit 1
+fi
+
+# 6c. Drop a new transparent delegating wrapper into dir_hi/kova WITHOUT changing PATH string!
+sleep 1
+make_transparent_wrapper "$DIR_HI" "$SHADOW_CALLS_HI"
+DIR_HI_KOVA_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$DIR_HI/kova")"
+
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$FIXED_PATH" cargo test --offline --no-run)
+HI_COUNT_1="$(wc -l < "$SHADOW_CALLS_HI" | tr -d ' ')"
+if (( HI_COUNT_1 < 2 )); then
+  echo "FAIL [R3-015-shadow]: dropping shadowing wrapper in dir_hi/kova (same PATH!) did NOT trigger build.rs rebuild (hi_calls=${HI_COUNT_1})!" >&2
+  exit 1
+fi
+if ! grep -Fq "kova_canonical=${DIR_HI_KOVA_REAL}" "$STAMP_PATH"; then
+  echo "FAIL [R3-015-shadow]: toolchain.stamp did not update to dir_hi/kova after shadowing wrapper appeared:" >&2
+  cat "$STAMP_PATH" >&2
+  exit 1
+fi
+
+# 6d. Subsequent no-op rerun with same PATH -> MUST stay Fresh!
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$FIXED_PATH" cargo test --offline --no-run)
+HI_COUNT_2="$(wc -l < "$SHADOW_CALLS_HI" | tr -d ' ')"
+if [[ "$HI_COUNT_2" != "$HI_COUNT_1" ]]; then
+  echo "FAIL [R3-015-shadow]: post-shadow no-op rerun unexpectedly re-invoked dir_hi/kova (${HI_COUNT_1} -> ${HI_COUNT_2})" >&2
+  exit 1
+fi
+echo "PASS [R3-015-shadow]: dropping higher-priority wrapper into earlier PATH dir (unchanged PATH string) re-ran build.rs, updated toolchain.stamp, and subsequent no-op stayed Fresh"
+
+echo "=== 7. Verifying R5-004: transitive Kova path dependencies (kova_ffi -> aq_core -> extra_dep) ==="
+R5_ROOT="$TMPD/r5_004"
+mkdir -p "$R5_ROOT/rust_bridge" "$R5_ROOT/aq_pilot" "$R5_ROOT/extra_dep/src"
+cp -R "$BRIDGE_ROOT/kova_ffi" "$R5_ROOT/rust_bridge/kova_ffi"
+cp -R "$LANG_ROOT/aq_pilot/core" "$R5_ROOT/aq_pilot/core"
+mkdir -p "$R5_ROOT/rust_bridge/rust_crate"
+cp "$BRIDGE_ROOT/rust_crate/Cargo.toml" "$R5_ROOT/rust_bridge/rust_crate/"
+cp "$BRIDGE_ROOT/rust_crate/build.rs" "$R5_ROOT/rust_bridge/rust_crate/"
+if [[ -f "$BRIDGE_ROOT/rust_crate/Cargo.lock" ]]; then
+  cp "$BRIDGE_ROOT/rust_crate/Cargo.lock" "$R5_ROOT/rust_bridge/rust_crate/"
+fi
+cp -R "$BRIDGE_ROOT/rust_crate/src" "$R5_ROOT/rust_bridge/rust_crate/src"
+cp -R "$BRIDGE_ROOT/rust_crate/tests" "$R5_ROOT/rust_bridge/rust_crate/tests"
+
+# Create 3rd local Kova package (extra_dep) as a transitive dependency of aq_pilot/core.
+cat > "$R5_ROOT/extra_dep/kova.toml" <<'EOF'
+name = "extra_dep"
+version = "0.1.0"
+EOF
+cat > "$R5_ROOT/extra_dep/src/val.kova" <<'EOF'
+pub fn magic_value() u32 {
+    return 9
+}
+EOF
+
+# Wire aq_pilot/core -> extra_dep -> kova_ffi -> Rust test probe.
+cat >> "$R5_ROOT/aq_pilot/core/kova.toml" <<'EOF'
+
+[deps]
+extra_dep = { path = "../../extra_dep" }
+EOF
+cat > "$R5_ROOT/aq_pilot/core/src/extra_hook.kova" <<'EOF'
+import extra_dep
+
+pub fn transitive_extra_value() u32 {
+    return extra_dep::magic_value()
+}
+EOF
+cat > "$R5_ROOT/rust_bridge/kova_ffi/src/extra_export.kova" <<'EOF'
+import aq_core
+
+export c fn aq_bridge_extra_value() u32 {
+    return aq_core::transitive_extra_value()
+}
+EOF
+cat > "$R5_ROOT/rust_bridge/rust_crate/tests/extra_dep_probe.rs" <<'EOF'
+extern crate aq_kova_bridge;
+
+extern "C" {
+    fn aq_bridge_extra_value() -> u32;
+}
+
+#[test]
+fn reads_expected_transitive_value() {
+    assert_eq!(
+        aq_kova_bridge::abi_version(),
+        aq_kova_bridge::EXPECTED_ABI_VERSION
+    );
+    let expected: u32 = std::env::var("EXPECTED_EXTRA_VAL")
+        .expect("EXPECTED_EXTRA_VAL")
+        .parse()
+        .expect("parse u32");
+    let got = unsafe { aq_bridge_extra_value() };
+    assert_eq!(got, expected, "transitive extra_dep value mismatch");
+}
+EOF
+
+R5_CRATE="$R5_ROOT/rust_bridge/rust_crate"
+R5_WRAP_DIR="$TMPD/r5_004_wrap"
+R5_CALLS="$TMPD/r5_004_kova_calls.log"
+mkdir -p "$R5_WRAP_DIR"
+: > "$R5_CALLS"
+make_transparent_wrapper "$R5_WRAP_DIR" "$R5_CALLS"
+R5_PATH="${R5_WRAP_DIR}:${PATH}"
+
+# 7a. Initial build & test reading value 9 from transitive extra_dep.
+(cd "$R5_CRATE" && env -u KOVA_BIN PATH="$R5_PATH" EXPECTED_EXTRA_VAL=9 cargo test --offline --test extra_dep_probe)
+R5_CALLS_1="$(wc -l < "$R5_CALLS" | tr -d ' ')"
+if (( R5_CALLS_1 < 2 )); then
+  echo "FAIL [R5-004]: expected initial kova invocation, got ${R5_CALLS_1}" >&2
+  exit 1
+fi
+EXTRA_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$R5_ROOT/extra_dep")"
+R5_OUT_LOG="$(find "$R5_CRATE/target/debug/build" -name "output" -path "*/aq_kova_bridge-*/output" | head -n 1)"
+for expected_watch in \
+  "cargo:rerun-if-changed=${EXTRA_REAL}" \
+  "cargo:rerun-if-changed=${EXTRA_REAL}/kova.toml" \
+  "cargo:rerun-if-changed=${EXTRA_REAL}/src" \
+  "cargo:rerun-if-changed=${EXTRA_REAL}/src/val.kova"; do
+  if ! grep -Fqx "$expected_watch" "$R5_OUT_LOG"; then
+    echo "FAIL [R5-004]: missing transitive watch directive: $expected_watch" >&2
+    cat "$R5_OUT_LOG" >&2
+    exit 1
+  fi
+done
+
+# 7b. Mutate ONLY extra_dep/src/val.kova from 9 -> 11; incremental Cargo test MUST rebuild & return 11!
+sleep 1
+cat > "$R5_ROOT/extra_dep/src/val.kova" <<'EOF'
+pub fn magic_value() u32 {
+    return 11
+}
+EOF
+(cd "$R5_CRATE" && env -u KOVA_BIN PATH="$R5_PATH" EXPECTED_EXTRA_VAL=11 cargo test --offline --test extra_dep_probe)
+R5_CALLS_2="$(wc -l < "$R5_CALLS" | tr -d ' ')"
+if (( R5_CALLS_2 <= R5_CALLS_1 )); then
+  echo "FAIL [R5-004]: mutating transitive extra_dep did NOT trigger build.rs rebuild (${R5_CALLS_1} -> ${R5_CALLS_2})!" >&2
+  exit 1
+fi
+
+# 7c. Verify incremental result matches a fresh clean build.
+(cd "$R5_CRATE" && env -u KOVA_BIN PATH="$R5_PATH" CARGO_TARGET_DIR="$TMPD/r5_004_clean_target" EXPECTED_EXTRA_VAL=11 cargo test --offline --test extra_dep_probe)
+R5_CALLS_3="$(wc -l < "$R5_CALLS" | tr -d ' ')"
+
+# 7d. Subsequent no-op incremental run MUST stay Fresh (0 additional kova calls)!
+(cd "$R5_CRATE" && env -u KOVA_BIN PATH="$R5_PATH" EXPECTED_EXTRA_VAL=11 cargo test --offline --test extra_dep_probe)
+R5_CALLS_4="$(wc -l < "$R5_CALLS" | tr -d ' ')"
+if [[ "$R5_CALLS_4" != "$R5_CALLS_3" ]]; then
+  echo "FAIL [R5-004]: subsequent no-op incremental run did NOT stay Fresh (${R5_CALLS_3} -> ${R5_CALLS_4})!" >&2
+  exit 1
+fi
+echo "PASS [R5-004]: transitive Kova path dependency (extra_dep: 9 -> 11) triggered exact incremental rebuild matching clean build, and subsequent no-op stayed Fresh"
+
+echo "=== ALL B3, F2, R3-015 & R5-004 REGRESSION TESTS PASSED ==="

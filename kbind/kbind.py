@@ -313,6 +313,21 @@ def sanitize_kova_param(raw_name: str, idx: int, used: set[str], extra_reserved:
     return alloc_unique_name(base, used)
 
 
+def alloc_kova_callable_name(
+    raw_name: str,
+    used: set[str],
+    reserved: set[str],
+    disambig_prefix: str = "cpp_",
+) -> str:
+    """Allocates a deterministic Kova method/function name avoiding synthetic and keyword collisions."""
+    base = to_snake(raw_name)
+    if not base or not base[0].isalpha():
+        base = f"{disambig_prefix}{base}" if base else f"{disambig_prefix}fn"
+    elif base in KOVA_KEYWORDS or base in reserved:
+        base = f"{disambig_prefix}{base}"
+    return alloc_unique_name(base, used)
+
+
 def clean_qual_type(qt: str) -> str:
     s = qt.strip()
     s = re.sub(r"\s+", " ", s)
@@ -405,6 +420,69 @@ def parse_method_qualifiers(fn_qual_type: str) -> tuple[bool, bool, str]:
 def extract_return_type_str(fn_qual_type: str) -> str:
     ret_str, _ = split_fn_qual_type(fn_qual_type)
     return ret_str
+
+
+def extract_fn_params_str(fn_qual_type: str) -> str:
+    """Extracts the parameter list substring inside the outer `(...)` of a Clang function qualType."""
+    open_idx = fn_qual_type.find("(")
+    if open_idx < 0:
+        return ""
+    depth = 0
+    for i in range(open_idx, len(fn_qual_type)):
+        ch = fn_qual_type[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return fn_qual_type[open_idx + 1 : i].strip()
+    return ""
+
+
+def _params_str_has_variadic_ellipsis(params_str: str) -> bool:
+    """Checks whether a function parameter list has a top-level variadic `...`."""
+    if not params_str:
+        return False
+    top: list[str] = []
+    p_depth = 0
+    a_depth = 0
+    for ch in params_str:
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            if p_depth > 0:
+                p_depth -= 1
+        elif ch == "<":
+            a_depth += 1
+        elif ch == ">":
+            if a_depth > 0:
+                a_depth -= 1
+        elif p_depth == 0 and a_depth == 0:
+            top.append(ch)
+    top_s = "".join(top).strip()
+    return top_s == "..." or top_s.endswith("...")
+
+
+def is_variadic_decl(node: dict[str, Any]) -> bool:
+    """Detects variadic C/C++ declarations from Clang AST metadata and function type (R5-003)."""
+    if node.get("variadic") is True:
+        return True
+    type_obj = node.get("type", {})
+    if isinstance(type_obj, dict):
+        for key in ("qualType", "desugaredQualType"):
+            qt = type_obj.get(key)
+            if isinstance(qt, str) and _params_str_has_variadic_ellipsis(extract_fn_params_str(qt)):
+                return True
+    return False
+
+
+def is_deleted_decl(node: dict[str, Any]) -> bool:
+    """Detects explicitly or implicitly deleted C++ declarations from Clang AST JSON (R5-011)."""
+    return bool(
+        node.get("deleted")
+        or node.get("explicitlyDeleted")
+        or node.get("explicitlyDefaulted") == "deleted"
+    )
 
 
 def format_cpp_sig(qual_name: str, fqt: str, is_ctor: bool = False) -> str:
@@ -804,6 +882,7 @@ def probe_cpp_semantics(
     for ci, cpp_qual in enumerate(raw_classes):
         lines.append(f"using c{ci}_dest = KBool<std::is_destructible<{cpp_qual}>::value>;")
         lines.append(f"using c{ci}_nt = KBool<std::is_nothrow_destructible<{cpp_qual}>::value>;")
+        lines.append(f"using c{ci}_abs = KBool<std::is_abstract<{cpp_qual}>::value>;")
 
     lines.append("} // namespace __kbind_probe")
     probe_src = "\n".join(lines) + "\n"
@@ -856,6 +935,7 @@ def probe_cpp_semantics(
         class_results[cpp_qual] = {
             "destructible": bool(alias_vals.get(f"c{ci}_dest", False)),
             "nothrow_destructible": bool(alias_vals.get(f"c{ci}_nt", False)),
+            "is_abstract": bool(alias_vals.get(f"c{ci}_abs", False)),
         }
 
     return enum_results, class_results
@@ -1017,14 +1097,16 @@ def parse_cpp_header(
     raw_enum_decls: list[tuple[list[str], str, str, list[str]]] = []  # (ns, short, cpp_qual, vnames)
     raw_class_decls: list[tuple[list[str], str, str, dict[str, Any]]] = []  # (ns, short, cpp_qual, node)
 
-    def walk_types(nodes: list[dict[str, Any]], ns: list[str], cur_file: Optional[str]) -> None:
+    def walk_types(nodes: list[dict[str, Any]], ns: list[str], cur_file: Optional[str]) -> Optional[str]:
         f = cur_file
         for n in nodes:
             f = resolve_node_file(n, f)
             kind = n.get("kind")
             if kind == "NamespaceDecl":
                 name = n.get("name", "")
-                walk_types(n.get("inner", []), ns + ([name] if name else []), f)
+                f = walk_types(n.get("inner", []), ns + ([name] if name else []), f)
+            elif kind == "LinkageSpecDecl":
+                f = walk_types(n.get("inner", []), ns, f)
             elif kind == "EnumDecl" and is_target_file(f):
                 ename = n.get("name")
                 if not ename:
@@ -1049,6 +1131,7 @@ def parse_cpp_header(
                     continue
                 cpp_qual = "::".join(ns + [cname])
                 raw_class_decls.append((list(ns), cname, cpp_qual, n))
+        return f
 
     walk_types(ast.get("inner", []), [], None)
 
@@ -1153,11 +1236,12 @@ def parse_cpp_header(
         else:
             enums_by_short[ename] = en
 
-    # Pre-assign unique names and validate destructors for classes (R3-022, R4-012)
+    # Pre-assign unique names and validate destructors/abstractness for classes (R3-022, R4-012, R5-011)
     class_meta_by_qual: dict[str, tuple[str, str, str]] = {}  # cpp_qual -> (kova_name, c_handle_suffix, c_stem)
+    class_is_abstract: dict[str, bool] = {}
     rejected_classes: set[str] = set()
 
-    for ns, cname, cpp_qual, _node in raw_class_decls:
+    for ns, cname, cpp_qual, node in raw_class_decls:
         ctr = class_traits[cpp_qual]
         if not ctr["destructible"]:
             rejected_classes.add(cpp_qual)
@@ -1179,6 +1263,11 @@ def parse_cpp_header(
                 )
             )
             continue
+
+        def_data = node.get("definitionData")
+        ast_abstract = bool(isinstance(def_data, dict) and def_data.get("isAbstract"))
+        has_pure_member = any(m.get("pure") is True for m in node.get("inner", []))
+        class_is_abstract[cpp_qual] = bool(ctr.get("is_abstract") or ast_abstract or has_pure_member)
 
         collides = short_counts.get(cname, 0) > 1
         if collides and ns:
@@ -1240,16 +1329,27 @@ def parse_cpp_header(
                 idx += 1
         return params, None
 
-    used_free_fn_names: set[str] = set()
+    synthetic_free_fn_names: set[str] = {
+        "take_cpp_string",
+        "take_cpp_bytes",
+        "take_cpp_err",
+    }
+    used_free_fn_names: set[str] = set(synthetic_free_fn_names)
+    synthetic_enum_method_names: set[str] = {"to_c_tag", "from_c_tag"}
+    used_enum_method_names: dict[str, set[str]] = {
+        en.name: set(synthetic_enum_method_names) for en in api.enums
+    }
 
-    def walk_decls(nodes: list[dict[str, Any]], ns: list[str], cur_file: Optional[str]) -> None:
+    def walk_decls(nodes: list[dict[str, Any]], ns: list[str], cur_file: Optional[str]) -> Optional[str]:
         f = cur_file
         for n in nodes:
             f = resolve_node_file(n, f)
             kind = n.get("kind")
             if kind == "NamespaceDecl":
                 name = n.get("name", "")
-                walk_decls(n.get("inner", []), ns + ([name] if name else []), f)
+                f = walk_decls(n.get("inner", []), ns + ([name] if name else []), f)
+            elif kind == "LinkageSpecDecl":
+                f = walk_decls(n.get("inner", []), ns, f)
             elif kind == "ClassTemplateDecl" and is_target_file(f):
                 tname = n.get("name", "<anonymous>")
                 qual = "::".join(ns + [tname])
@@ -1280,6 +1380,7 @@ def parse_cpp_header(
                 if cpp_qual in rejected_classes:
                     continue
                 kova_name, c_handle_suffix, c_stem = class_meta_by_qual[cpp_qual]
+                is_abstract = class_is_abstract.get(cpp_qual, False)
                 cls = ClassInfo(
                     name=kova_name,
                     cpp_short=cname,
@@ -1288,13 +1389,12 @@ def parse_cpp_header(
                     c_stem=c_stem,
                 )
                 access = "public" if n.get("tagUsed") == "struct" else "private"
-                used_method_names: set[str] = set()
                 for m in n.get("inner", []):
                     mk = m.get("kind")
                     if mk == "AccessSpecDecl":
                         access = m.get("access", access)
                         continue
-                    if access != "public" or m.get("isImplicit") or m.get("deleted"):
+                    if access != "public" or m.get("isImplicit"):
                         continue
                     if mk == "FunctionTemplateDecl":
                         tname = m.get("name", "<anonymous>")
@@ -1309,6 +1409,33 @@ def parse_cpp_header(
                     if mk == "CXXConstructorDecl":
                         fqt = m.get("type", {}).get("qualType", "")
                         csig = format_cpp_sig(cpp_qual, fqt, is_ctor=True)
+                        if is_deleted_decl(m):
+                            api.skipped.append(
+                                SkippedRecord(
+                                    kind="constructor",
+                                    cpp_signature=csig,
+                                    reason="deleted declaration",
+                                )
+                            )
+                            continue
+                        if is_abstract:
+                            api.skipped.append(
+                                SkippedRecord(
+                                    kind="constructor",
+                                    cpp_signature=csig,
+                                    reason="abstract class cannot be instantiated",
+                                )
+                            )
+                            continue
+                        if is_variadic_decl(m):
+                            api.skipped.append(
+                                SkippedRecord(
+                                    kind="constructor",
+                                    cpp_signature=csig,
+                                    reason="variadic C++ declaration unsupported",
+                                )
+                            )
+                            continue
                         params, perr = parse_params(m, ns, is_ctor=True)
                         if params is None:
                             api.skipped.append(
@@ -1350,12 +1477,30 @@ def parse_cpp_header(
                         is_static = m.get("storageClass") == "static"
                         mkind = "static_method" if is_static else "method"
                         msig = format_cpp_sig(f"{cpp_qual}::{mname}", fqt)
+                        if is_deleted_decl(m):
+                            api.skipped.append(
+                                SkippedRecord(
+                                    kind=mkind,
+                                    cpp_signature=msig,
+                                    reason="deleted declaration",
+                                )
+                            )
+                            continue
                         if mname.startswith("operator"):
                             api.skipped.append(
                                 SkippedRecord(
                                     kind=mkind,
                                     cpp_signature=msig,
                                     reason="C++ operator overload not supported",
+                                )
+                            )
+                            continue
+                        if is_variadic_decl(m):
+                            api.skipped.append(
+                                SkippedRecord(
+                                    kind=mkind,
+                                    cpp_signature=msig,
+                                    reason="variadic C++ declaration unsupported",
                                 )
                             )
                             continue
@@ -1408,11 +1553,10 @@ def parse_cpp_header(
                                 )
                             )
                             continue
-                        kname = alloc_unique_name(to_snake(mname), used_method_names)
                         cls.methods.append(
                             MethodInfo(
                                 cpp_name=mname,
-                                kova_name=kname,
+                                kova_name="",
                                 is_ctor=False,
                                 is_const=is_const,
                                 is_static=is_static,
@@ -1422,6 +1566,13 @@ def parse_cpp_header(
                                 cpp_signature=msig,
                             )
                         )
+                # Reserve synthetic class members (`cleanup`, `raw` field, and all constructors) before naming user methods (R5-010)
+                synthetic_class_methods: set[str] = {"cleanup", "raw"} | {c.kova_name for c in cls.ctors}
+                used_method_names: set[str] = set(synthetic_class_methods)
+                for meth in cls.methods:
+                    meth.kova_name = alloc_kova_callable_name(
+                        meth.cpp_name, used_method_names, synthetic_class_methods
+                    )
                 if cls.ctors or cls.methods:
                     api.classes.append(cls)
             elif kind == "FunctionDecl" and is_target_file(f):
@@ -1435,12 +1586,30 @@ def parse_cpp_header(
                 fqt = type_obj.get("qualType", "")
                 dfqt = type_obj.get("desugaredQualType")
                 fsig = format_cpp_sig(cpp_qual, fqt)
+                if is_deleted_decl(n):
+                    api.skipped.append(
+                        SkippedRecord(
+                            kind="function",
+                            cpp_signature=fsig,
+                            reason="deleted declaration",
+                        )
+                    )
+                    continue
                 if fname.startswith("operator"):
                     api.skipped.append(
                         SkippedRecord(
                             kind="function",
                             cpp_signature=fsig,
                             reason="C++ operator overload not supported",
+                        )
+                    )
+                    continue
+                if is_variadic_decl(n):
+                    api.skipped.append(
+                        SkippedRecord(
+                            kind="function",
+                            cpp_signature=fsig,
+                            reason="variadic C++ declaration unsupported",
                         )
                     )
                     continue
@@ -1473,7 +1642,13 @@ def parse_cpp_header(
                         )
                     )
                     continue
-                kname = alloc_unique_name(to_snake(fname), used_free_fn_names)
+                if params and params[0].ty.kind == "enum":
+                    enum_used = used_enum_method_names.setdefault(
+                        params[0].ty.kova_type, set(synthetic_enum_method_names)
+                    )
+                    kname = alloc_kova_callable_name(fname, enum_used, synthetic_enum_method_names)
+                else:
+                    kname = alloc_kova_callable_name(fname, used_free_fn_names, synthetic_free_fn_names)
                 api.functions.append(
                     FreeFnInfo(
                         cpp_name=fname,
@@ -1484,6 +1659,7 @@ def parse_cpp_header(
                         cpp_signature=fsig,
                     )
                 )
+        return f
 
     walk_decls(ast.get("inner", []), [], None)
     return api
@@ -1885,6 +2061,9 @@ def generate_bridge_files(
             module_visible_names.add(al.kova_const_name)
     for cls in api.classes:
         module_visible_names.add(cls.name)
+    for fn in api.functions:
+        if not (fn.params and fn.params[0].ty.kind == "enum"):
+            module_visible_names.add(fn.kova_name)
 
     # Enums (R3-014, R3-019, R4-008, R4-011)
     for en in api.enums:
@@ -2136,18 +2315,36 @@ def generate_bridge_files(
                 take_fn = "take_cpp_string" if ret.kind == "string" else "take_cpp_bytes"
                 kova_lines.append(f"    return {take_fn}({ptr_var}, {len_var})")
 
-    # Classes
+    # Reserve all synthetic C ABI symbol names before assigning user method/function symbols (R5-010)
+    used_c_symbols: set[str] = {f"{prefix}_free_buf"}
+    class_handle_c_map: list[str] = []
+    class_destroy_c_map: list[str] = []
+    class_ctor_c_map: list[list[str]] = []
     for cls in api.classes:
-        handle_c = f"{prefix}_{cls.c_handle_suffix}"
+        handle_c = alloc_unique_name(f"{prefix}_{cls.c_handle_suffix}", used_c_symbols)
+        destroy_c = alloc_unique_name(f"{prefix}_{cls.c_stem}_destroy", used_c_symbols)
+        class_handle_c_map.append(handle_c)
+        class_destroy_c_map.append(destroy_c)
+    for cls in api.classes:
+        ctor_syms: list[str] = []
+        for ctor in cls.ctors:
+            ctor_syms.append(alloc_unique_name(f"{prefix}_{cls.c_stem}_{ctor.kova_name}", used_c_symbols))
+        class_ctor_c_map.append(ctor_syms)
+
+    # Classes
+    for cls_idx, cls in enumerate(api.classes):
+        handle_c = class_handle_c_map[cls_idx]
+        destroy_c = class_destroy_c_map[cls_idx]
+        ctor_c_syms = class_ctor_c_map[cls_idx]
         cls_stem = cls.c_stem
         h_lines.append(f"typedef struct {handle_c} {handle_c};")
-        h_lines.append(f"void {prefix}_{cls_stem}_destroy({handle_c} *kbind_self);")
+        h_lines.append(f"void {destroy_c}({handle_c} *kbind_self);")
 
         cpp_lines.append(
             f'static_assert(std::is_nothrow_destructible<{cls.cpp_qual}>::value, '
             f'"kbind requires non-throwing destructor for RAII cleanup");'
         )
-        cpp_lines.append(f"void {prefix}_{cls_stem}_destroy({handle_c} *kbind_self) {{")
+        cpp_lines.append(f"void {destroy_c}({handle_c} *kbind_self) {{")
         cpp_lines.append("    try {")
         cpp_lines.append(f"        delete reinterpret_cast<{cls.cpp_qual} *>(kbind_self);")
         cpp_lines.append("    } catch (...) {")
@@ -2164,15 +2361,15 @@ def generate_bridge_files(
         kova_lines.append("#c(thread_bound)")
         kova_lines.append(f"fn (self: mut {cls.name})->cleanup() {{")
         kova_lines.append("    if self.raw != null {")
-        kova_lines.append(f"        c::{prefix}_{cls_stem}_destroy(self.raw)")
+        kova_lines.append(f"        c::{destroy_c}(self.raw)")
         kova_lines.append("        self.raw = null")
         kova_lines.append("    }")
         kova_lines.append("}")
         kova_lines.append("")
 
         # Constructors
-        for ctor in cls.ctors:
-            c_fn = f"{prefix}_{cls_stem}_{ctor.kova_name}"
+        for ctor_idx, ctor in enumerate(cls.ctors):
+            c_fn = ctor_c_syms[ctor_idx]
             mapped_records.append(
                 MappedRecord(
                     kind="constructor",
@@ -2217,7 +2414,12 @@ def generate_bridge_files(
         # Methods
         for meth in cls.methods:
             m_kova = meth.kova_name
-            c_fn = f"{prefix}_{cls_stem}_{m_kova}"
+            pref_c = f"{prefix}_{cls_stem}_{m_kova}"
+            if pref_c in used_c_symbols:
+                c_fn = alloc_unique_name(f"{prefix}_{cls_stem}_m_{m_kova}", used_c_symbols)
+            else:
+                used_c_symbols.add(pref_c)
+                c_fn = pref_c
             mapped_records.append(
                 MappedRecord(
                     kind="static_method" if meth.is_static else "method",
@@ -2293,7 +2495,7 @@ def generate_bridge_files(
     # Free functions
     for fn in api.functions:
         f_kova = fn.kova_name
-        c_fn = f"{prefix}_fn_{f_kova}"
+        c_fn = alloc_unique_name(f"{prefix}_fn_{f_kova}", used_c_symbols)
         attached_enum = bool(fn.params and fn.params[0].ty.kind == "enum")
         mapped_kova_name = (
             f"{fn.params[0].ty.kova_type}.{f_kova}" if attached_enum else f_kova

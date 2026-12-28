@@ -1,6 +1,7 @@
 import std
 import std::fs
 import std::testing
+import std::time
 
 test "sqlite in-memory CRUD, foreign keys, blobs, and nulls" {
     var db: Db = try Db.open_memory()
@@ -618,4 +619,339 @@ test "R4-014 Db.prepare enforces single-statement contract and rejects embedded 
     var chk: Stmt = try db->prepare("SELECT COUNT(*) FROM guard_t;")
     testing::expect(try chk->step() == StepStatus.Row)
     testing::expect(chk->col_i64(0) == 0)
+}
+
+fn (db: mut Db)->tx_on_conflict_rb_exec_fallback() !SqlError {
+    try db->exec("INSERT INTO items(v) VALUES ('before-conflict');")
+    let conflict: !SqlError = db->exec("INSERT INTO uniq_rb(code) VALUES ('dup');")
+    testing::expect(conflict.error == SqlError.Constraint)
+    // Transaction was auto-rolled back by ON CONFLICT ROLLBACK.
+    // Fallback exec MUST fail closed with NoActiveTransaction without writing in autocommit.
+    let fb: !SqlError = db->exec("INSERT INTO items(v) VALUES ('fallback-exec');")
+    testing::expect(fb.error == SqlError.NoActiveTransaction)
+    if fb.error != null {
+        return fb.error
+    }
+}
+
+fn (db: mut Db)->tx_on_conflict_rb_swallow_all() !SqlError {
+    try db->exec("INSERT INTO items(v) VALUES ('before-swallow');")
+    let conflict: !SqlError = db->exec("INSERT INTO uniq_rb(code) VALUES ('dup');")
+    testing::expect(conflict.error == SqlError.Constraint)
+    let fb: !SqlError = db->exec("INSERT INTO items(v) VALUES ('swallowed-fallback');")
+    testing::expect(fb.error == SqlError.NoActiveTransaction)
+    // Even if the callback swallows all errors and returns Ok, Db.transaction must still fail closed.
+}
+
+fn (db: mut Db)->tx_insert_or_rollback_exec_fallback() !SqlError {
+    try db->exec("INSERT INTO items(v) VALUES ('before-insert-or-rb');")
+    let conflict: !SqlError = db->exec("INSERT OR ROLLBACK INTO uniq_plain(id) VALUES (1);")
+    testing::expect(conflict.error == SqlError.Constraint)
+    try db->exec("INSERT INTO items(v) VALUES ('fallback-insert-or-rb');")
+}
+
+fn (db: mut Db)->tx_on_conflict_rb_stmt_fallback() !SqlError {
+    var fallback: Stmt = try db->prepare("INSERT INTO items(v) VALUES ('stmt-fallback');")
+    var bad_stmt: Stmt = try db->prepare("INSERT INTO uniq_rb(code) VALUES ('dup');")
+    try db->exec("INSERT INTO items(v) VALUES ('before-stmt-rb');")
+    let conflict: StepStatus!SqlError = bad_stmt->step()
+    testing::expect(conflict.error == SqlError.Constraint)
+    // Previously prepared statement MUST fail closed on step() and reset(), and prepare()/begin() too.
+    let step_fb: StepStatus!SqlError = fallback->step()
+    testing::expect(step_fb.error == SqlError.NoActiveTransaction)
+    let reset_fb: !SqlError = fallback->reset()
+    testing::expect(reset_fb.error == SqlError.NoActiveTransaction)
+    let prep_fb: Stmt!SqlError = db->prepare("INSERT INTO items(v) VALUES ('prep-fb');")
+    testing::expect(prep_fb.error == SqlError.NoActiveTransaction)
+    let begin_fb: !SqlError = db->begin()
+    testing::expect(begin_fb.error == SqlError.NoActiveTransaction)
+    if step_fb.error != null {
+        return step_fb.error
+    }
+}
+
+fn (db: mut Db)->tx_on_conflict_abort_fallback_ok() !SqlError {
+    try db->exec("INSERT INTO items(v) VALUES ('abort-initial');")
+    let conflict: !SqlError = db->exec("INSERT INTO uniq_abort(code) VALUES ('dup');")
+    testing::expect(conflict.error == SqlError.Constraint)
+    // ON CONFLICT ABORT keeps the transaction alive, so fallback continues and commits cleanly.
+    testing::expect(db->in_transaction())
+    try db->exec("INSERT INTO items(v) VALUES ('abort-fallback-exec');")
+    var st: Stmt = try db->prepare("INSERT INTO items(v) VALUES ('abort-fallback-stmt');")
+    testing::expect(try st->step() == StepStatus.Done)
+}
+
+fn (db: mut Db)->tx_recovery_insert() !SqlError {
+    try db->exec("INSERT INTO items(v) VALUES ('recovered-tx');")
+}
+
+test "R6-001 Db.transaction fails closed on mid-callback auto-rollback without autocommit writes" {
+    var db: Db = try Db.open_memory()
+    try db->exec(
+        "CREATE TABLE items (v TEXT NOT NULL); CREATE TABLE uniq_rb (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE ON CONFLICT ROLLBACK); CREATE TABLE uniq_plain (id INTEGER PRIMARY KEY); CREATE TABLE uniq_abort (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE ON CONFLICT ABORT);",
+    )
+    try db->exec("INSERT INTO uniq_rb(code) VALUES ('dup');")
+    try db->exec("INSERT INTO uniq_plain(id) VALUES (1);")
+    try db->exec("INSERT INTO uniq_abort(code) VALUES ('dup');")
+
+    // Case 1: ON CONFLICT ROLLBACK + fallback exec -> NoActiveTransaction, 0 rows committed.
+    let r1: !SqlError = db->transaction(Db.tx_on_conflict_rb_exec_fallback)
+    testing::expect(r1.error == SqlError.NoActiveTransaction)
+    testing::expect(!db->in_transaction())
+    testing::expect(db->last_error_message().contains("rolled back"))
+    var cnt: Stmt = try db->prepare("SELECT COUNT(*) FROM items;")
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 0)
+    try cnt->reset()
+
+    // Case 1b: Callback swallows errors after ON CONFLICT ROLLBACK -> still NoActiveTransaction, 0 rows.
+    let r1b: !SqlError = db->transaction(Db.tx_on_conflict_rb_swallow_all)
+    testing::expect(r1b.error == SqlError.NoActiveTransaction)
+    testing::expect(!db->in_transaction())
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 0)
+    try cnt->reset()
+
+    // Case 2: INSERT OR ROLLBACK + fallback exec -> NoActiveTransaction, 0 rows committed.
+    let r2: !SqlError = db->transaction(Db.tx_insert_or_rollback_exec_fallback)
+    testing::expect(r2.error == SqlError.NoActiveTransaction)
+    testing::expect(!db->in_transaction())
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 0)
+    try cnt->reset()
+
+    // Case 3: ON CONFLICT ROLLBACK via Stmt.step + previously prepared Stmt.step/reset fallback -> NoActiveTransaction, 0 rows.
+    let r3: !SqlError = db->transaction(Db.tx_on_conflict_rb_stmt_fallback)
+    testing::expect(r3.error == SqlError.NoActiveTransaction)
+    testing::expect(!db->in_transaction())
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 0)
+    try cnt->reset()
+
+    // Case 4: Positive control — ON CONFLICT ABORT keeps tx alive and commits all rows.
+    try db->transaction(Db.tx_on_conflict_abort_fallback_ok)
+    testing::expect(!db->in_transaction())
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 3)
+    try cnt->reset()
+
+    // Case 5: Standalone exec and subsequent transaction work cleanly after failed callback.
+    let r5: !SqlError = db->transaction(Db.tx_on_conflict_rb_exec_fallback)
+    testing::expect(r5.error == SqlError.NoActiveTransaction)
+    try db->exec("INSERT INTO items(v) VALUES ('standalone-after');")
+    try db->transaction(Db.tx_recovery_insert)
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 5)
+    try cnt->reset()
+}
+
+fn (db: mut Db)->tx_v105_trigger_migration() !SqlError {
+    try db->exec(
+        "CREATE TABLE agent_command_limits (\n             agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE\n         ) WITHOUT ROWID;\n         INSERT INTO agent_command_limits SELECT DISTINCT agent_id FROM agent_command_pins;\n         CREATE TRIGGER limit_on_pin AFTER INSERT ON agent_command_pins\n         BEGIN\n             INSERT OR IGNORE INTO agent_command_limits VALUES (NEW.agent_id);\n         END;\n         INSERT INTO schema_migrations (version, applied_at_ms)\n             SELECT MAX(version) + 1, 0 FROM schema_migrations;",
+    )
+}
+
+fn (db: mut Db)->tx_case_and_temp_triggers() !SqlError {
+    try db->exec(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, score INTEGER NOT NULL);\n         CREATE TABLE audit (event_id INTEGER NOT NULL, bucket TEXT NOT NULL);\n         CREATE TEMP TRIGGER audit_score AFTER INSERT ON events\n         WHEN CASE WHEN NEW.score >= 0 THEN 1 ELSE 0 END = 1\n         BEGIN\n             INSERT INTO audit(event_id, bucket) VALUES (\n                 NEW.id,\n                 CASE\n                     WHEN NEW.score >= 90 THEN 'high'\n                     ELSE CASE WHEN NEW.score >= 50 THEN 'mid' ELSE 'low' END\n                 END\n             );\n         END;\n         CREATE TEMPORARY TRIGGER audit_zero AFTER INSERT ON events\n         WHEN NEW.score = 0\n         BEGIN\n             INSERT INTO audit(event_id, bucket) VALUES (NEW.id, 'zero');\n         END;",
+    )
+}
+
+test "R5-002 raw-tx scanner allows CREATE TRIGGER BEGIN...END migrations and CASE...END while rejecting raw tx control" {
+    var db: Db = try Db.open_memory()
+    try db->exec(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL); INSERT INTO schema_migrations(version, applied_at_ms) VALUES (104, 0); CREATE TABLE agents (id TEXT PRIMARY KEY); CREATE TABLE agent_command_pins (agent_id TEXT NOT NULL REFERENCES agents(id), cmd TEXT NOT NULL);",
+    )
+    try db->exec("INSERT INTO agents(id) VALUES ('agent-1'), ('agent-2');")
+    try db->exec("INSERT INTO agent_command_pins(agent_id, cmd) VALUES ('agent-1', 'git');")
+
+    // Exact v105 migration batch with CREATE TRIGGER ... BEGIN ... END; inside Db.transaction.
+    try db->transaction(Db.tx_v105_trigger_migration)
+
+    var ver_q: Stmt = try db->prepare("SELECT MAX(version) FROM schema_migrations;")
+    testing::expect(try ver_q->step() == StepStatus.Row)
+    testing::expect(ver_q->col_i64(0) == 105)
+    try ver_q->reset()
+
+    // Trigger side-effect: inserting a pin for agent-2 must automatically populate agent_command_limits.
+    try db->exec("INSERT INTO agent_command_pins(agent_id, cmd) VALUES ('agent-2', 'cargo');")
+    var lim_q: Stmt = try db->prepare(
+        "SELECT COUNT(*) FROM agent_command_limits WHERE agent_id IN ('agent-1', 'agent-2');",
+    )
+    testing::expect(try lim_q->step() == StepStatus.Row)
+    testing::expect(lim_q->col_i64(0) == 2)
+    try lim_q->reset()
+
+    // Nested CASE ... END inside CREATE TEMP / TEMPORARY TRIGGER bodies and WHEN clauses.
+    try db->transaction(Db.tx_case_and_temp_triggers)
+    try db->exec("INSERT INTO events(id, score) VALUES (1, 95), (2, 60), (3, 0);")
+    var aud_q: Stmt = try db->prepare(
+        "SELECT event_id, bucket FROM audit ORDER BY event_id, bucket;",
+    )
+    testing::expect(try aud_q->step() == StepStatus.Row)
+    testing::expect(aud_q->col_i64(0) == 1 && aud_q->col_text(1) == "high")
+    testing::expect(try aud_q->step() == StepStatus.Row)
+    testing::expect(aud_q->col_i64(0) == 2 && aud_q->col_text(1) == "mid")
+    testing::expect(try aud_q->step() == StepStatus.Row)
+    testing::expect(aud_q->col_i64(0) == 3 && aud_q->col_text(1) == "low")
+    testing::expect(try aud_q->step() == StepStatus.Row)
+    testing::expect(aud_q->col_i64(0) == 3 && aud_q->col_text(1) == "zero")
+    testing::expect(try aud_q->step() == StepStatus.Done)
+
+    // Negative controls: raw tx control after trigger END, inside trigger body, or after fake header MUST be rejected.
+    testing::expect(
+        db->exec(
+            "CREATE TRIGGER bad1 AFTER INSERT ON events BEGIN INSERT INTO audit VALUES (NEW.id, 'x'); END; COMMIT;",
+        ).error
+        == SqlError.InvalidSql,
+    )
+    testing::expect(
+        db->exec(
+            "CREATE TRIGGER bad2 AFTER INSERT ON events BEGIN INSERT INTO audit VALUES (NEW.id, 'x'); END; ROLLBACK;",
+        ).error
+        == SqlError.InvalidSql,
+    )
+    testing::expect(
+        db->exec(
+            "CREATE TRIGGER bad3 AFTER INSERT ON events BEGIN INSERT INTO audit VALUES (NEW.id, 'x'); END; END;",
+        ).error
+        == SqlError.InvalidSql,
+    )
+    testing::expect(
+        db->exec(
+            "CREATE TRIGGER bad4 AFTER INSERT ON events BEGIN SELECT CASE WHEN 1 THEN 1 ELSE 0 END; END; COMMIT;",
+        ).error
+        == SqlError.InvalidSql,
+    )
+    testing::expect(
+        db->exec("CREATE TRIGGER bad5 AFTER INSERT ON events BEGIN COMMIT; END;").error
+        == SqlError.InvalidSql,
+    )
+    testing::expect(
+        db->exec("CREATE TRIGGER bad6 AFTER INSERT ON events BEGIN BEGIN; END;").error
+        == SqlError.InvalidSql,
+    )
+    testing::expect(db->exec("CREATE TRIGGER fake; BEGIN;").error == SqlError.InvalidSql)
+    testing::expect(db->exec("CREATE TABLE dummy(x INT); BEGIN;").error == SqlError.InvalidSql)
+}
+
+fn run_r5_009_busy_reset_and_finalize(db_path: String, io: std::Io) !SqlError {
+    var db1: Db = try Db.open(db_path)
+    try db1->exec("PRAGMA journal_mode = DELETE;")
+    try db1->set_busy_timeout(80)
+    try db1->exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);")
+    try db1->exec("INSERT INTO items(val) VALUES ('seed');")
+
+    var db2: Db = try Db.open_internal(db_path, false)
+    try db2->set_busy_timeout(0)
+
+    // Hold SHARED reader lock on db2.
+    var reader: Stmt = try db2->prepare("SELECT id FROM items;")
+    testing::expect(try reader->step() == StepStatus.Row)
+
+    // Step INSERT ... RETURNING id on db1, then reset() under contention with 80ms busy_timeout.
+    var ins: Stmt = try db1->prepare("INSERT INTO items(val) VALUES (?1) RETURNING id;")
+    try ins->bind_text(1, "contended-reset")
+    testing::expect(try ins->step() == StepStatus.Row)
+
+    let t0: std::Instant = time::monotonic(io)
+    let reset_res: !SqlError = ins->reset()
+    let elapsed: std::Duration = time::monotonic(io) - t0
+    testing::expect(reset_res.error == SqlError.Busy)
+    testing::expect(elapsed >= 40ms)
+
+    // Also exercise Stmt.cleanup (ksql_stmt_finalize) under contention with busy_timeout.
+    try db1->set_busy_timeout(40)
+    if true {
+        var ins2: Stmt = try db1->prepare("INSERT INTO items(val) VALUES (?1) RETURNING id;")
+        try ins2->bind_text(1, "contended-finalize")
+        testing::expect(try ins2->step() == StepStatus.Row)
+    }
+
+    try reader->reset()
+
+    var cnt: Stmt = try db1->prepare("SELECT COUNT(*) FROM items;")
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 1)
+    try cnt->reset()
+    try db2->close()
+    try db1->close()
+}
+
+test "R5-009 Stmt.reset and Stmt.cleanup handle busy_timeout lock contention without never_blocks" (
+    io: std::Io,
+) {
+    let tmp_dir: String = try fs::mkdtemp(io)
+    let db_path: String = "${tmp_dir}/kova_sqlite_r5_009.db"
+    let res: !SqlError = run_r5_009_busy_reset_and_finalize(db_path, io)
+
+    let c1: !std::IoError = fs::remove(db_path, io)
+    let c2: !std::IoError = fs::remove("${db_path}-journal", io)
+    let c3: !std::IoError = fs::remove("${db_path}-wal", io)
+    let c4: !std::IoError = fs::remove("${db_path}-shm", io)
+    let c5: !std::IoError = fs::remove(tmp_dir, io)
+    if (
+        c1.error != null
+        || c2.error != null
+        || c3.error != null
+        || c4.error != null
+        || c5.error != null
+    ) {}
+    testing::expect(res.error == null)
+}
+
+test "R4-010 residual Db.last_error_message reports validation errors instead of stale SQLITE_ROW" {
+    var db: Db = try Db.open_memory()
+    var sel: Stmt = try db->prepare("SELECT ?1;")
+    try sel->bind_i64(1, 7)
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(sel->col_i64(0) == 7)
+
+    // Right after SQLITE_ROW with no failure, last_error_message must not leak "another row available".
+    testing::expect(db->last_error_message() == "not an error")
+
+    // Invalid bind index (0) after SQLITE_ROW must report "invalid bind", never "another row available".
+    testing::expect(sel->bind_i64(0, 1).error == SqlError.InvalidIndex)
+    let m_i64: String = db->last_error_message()
+    testing::expect(m_i64.contains("invalid bind"))
+    testing::expect(!m_i64.contains("another row available"))
+
+    // Resetting clears the diagnostic cleanly.
+    try sel->reset()
+    testing::expect(db->last_error_message() == "not an error")
+
+    // Repeat for other bind types and Db-level validation errors right after SQLITE_ROW.
+    try sel->bind_i64(1, 9)
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(sel->bind_f64(0, 1.5).error == SqlError.InvalidIndex)
+    testing::expect(db->last_error_message().contains("invalid bind"))
+
+    testing::expect(sel->bind_null(0).error == SqlError.InvalidIndex)
+    testing::expect(db->last_error_message().contains("invalid bind"))
+
+    testing::expect(sel->bind_text(0, "bad").error == SqlError.InvalidIndex)
+    testing::expect(db->last_error_message().contains("invalid bind"))
+
+    let empty_blob: [1]u8 = [0]
+    testing::expect(sel->bind_blob(0, empty_blob[0..]).error == SqlError.InvalidIndex)
+    testing::expect(db->last_error_message().contains("invalid bind"))
+
+    // Db validation errors after SQLITE_ROW also record accurate diagnostics.
+    try sel->reset()
+    try sel->bind_i64(1, 11)
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(db->commit().error == SqlError.NoActiveTransaction)
+    let m_com: String = db->last_error_message()
+    testing::expect(m_com.contains("no active transaction"))
+    testing::expect(!m_com.contains("another row available"))
+
+    testing::expect(db->rollback().error == SqlError.NoActiveTransaction)
+    testing::expect(db->last_error_message().contains("no active transaction"))
+
+    // Dropping a Stmt positioned at SQLITE_ROW must not pollute KsqlDiag with "another row available".
+    if true {
+        var tmp_sel: Stmt = try db->prepare("SELECT 123;")
+        testing::expect(try tmp_sel->step() == StepStatus.Row)
+    }
+    testing::expect(db->last_error_message() == "not an error")
 }

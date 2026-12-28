@@ -550,6 +550,21 @@ pub fn (cfg: SmtConfig).measure_cache_bytes(io: std::Io) u64 {
     return total
 }
 
+fn count_cache_subdir_files(dir_path: String, io: std::Io) usize {
+    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir_path, io)
+    if entries.error != null || entries == null {
+        return 0
+    }
+    var count: usize = 0
+    for de in entries {
+        if de.kind != fs::Kind.File || de.name.contains(".tmp.") {
+            continue
+        }
+        count += 1
+    }
+    return count
+}
+
 pub fn (cfg: SmtConfig).prune_cache_if_needed(io: std::Io) u64 {
     if cfg.cache_dir == null {
         return 0
@@ -562,28 +577,34 @@ pub fn (cfg: SmtConfig).prune_cache_if_needed(io: std::Io) u64 {
         return cfg.measure_cache_bytes(io)
     }
     let cap_bytes: u64 = cfg.cache_max_mib * 1024 * 1024
-    // B4 partial: Bound GC work! If real allocated size is well below 75% of byte cap AND
-    // total file cap is generous (> 256) and a recent GC stamp exists, avoid redundant full scans.
+    // B4: Enforce BOTH byte cap AND file-count cap independently! Fast directory entry count
+    // (zero `stat()` calls) ensures `KPROVE_CACHE_MAX_FILES` is never bypassed when byte usage
+    // is still below `KPROVE_CACHE_MIB`.
     let force_gc_env: ?String = env::get("KPROVE_CACHE_FORCE_GC", io)
     let force_gc: bool = force_gc_env != null && force_gc_env == "1"
-    if (
-        !force_gc
-        && real_total_opt != null
-        && cfg.cache_max_mib > 4
-        && cfg.cache_max_files > 256
-        && real_total_opt < (cap_bytes * 3) / 4
-    ) {
-        let stamp_path: String = "${cfg.cache_dir}/.gc_stamp"
-        let st: ?fs::Stat!std::IoError = fs::stat(stamp_path, io)
-        if st.error == null && st != null {
-            return real_total_opt
-        }
+    var fast_file_count: usize = 0
+    var fast_over_files: bool = false
+    if cfg.cache_max_files > 0 {
+        fast_file_count = (
+            count_cache_subdir_files("${cfg.cache_dir}/verdicts", io)
+            + count_cache_subdir_files("${cfg.cache_dir}/fn_verdicts", io)
+        )
+        fast_over_files = fast_file_count > cfg.cache_max_files
+    }
+    let fast_over_bytes: bool = (
+        cfg.cache_max_mib > 0 && real_total_opt != null && real_total_opt > cap_bytes
+    )
+    if !force_gc && !fast_over_files && !fast_over_bytes && real_total_opt != null {
+        return real_total_opt
     }
 
-    // Bounded scan cap (2x max_files or 16384) keeps GC strictly bounded even on huge dirs.
+    // Bounded scan cap covers all observed files so eviction reaches target cleanly.
     var scan_cap: usize = 16384
     if cfg.cache_max_files > 0 && cfg.cache_max_files * 2 > scan_cap {
         scan_cap = cfg.cache_max_files * 2
+    }
+    if fast_file_count + 64 > scan_cap {
+        scan_cap = fast_file_count + 64
     }
     var entries = List<CacheEntryStat>.new()
     var scanned_bytes: u64 = scan_cache_subdir_bounded(

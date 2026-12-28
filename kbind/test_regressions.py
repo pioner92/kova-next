@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive regression test suite for kbind hardening (R1/R2/R3/R4).
+"""Comprehensive regression test suite for kbind hardening (R1/R2/R3/R4/R5).
 
 Covers:
   - F1:     C++ std::string embedded NUL, empty string, Unicode, and error paths
@@ -26,6 +26,10 @@ Covers:
   - R4-013: Source parameter names colliding with synthetic ABI/Kova locals are hygienically isolated
   - R4-022: Prebuilt archive colliding with bridge archive fails closed on cold & warm builds
   - R4-023: Renaming --name cleans stale owned .kova files and protects unowned user sources
+  - R5-003: Variadic C++ declarations explicitly skipped instead of silently binding fixed overloads
+  - R5-010: Synthetic kbind C ABI and Kova names reserved before user methods/functions
+  - R5-011: Deleted declarations (explicitlyDeleted) and abstract classes rejected safely
+  - A2-ext: LinkageSpecDecl (extern "C" / extern "C++") walked, mapped, and enforced under --strict
 """
 
 from __future__ import annotations
@@ -2539,6 +2543,564 @@ test "R4-023 renamed package compiles without duplicate CppError and keeps user 
         assert (pkg_dir / "src" / "alpha.kova").is_file()
 
 
+def test_r5_003_variadic_declarations_rejected() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r5_003_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        report_path = base / "report.json"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "var_api.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace varapi {
+
+int pick(int x);
+int pick(int x, ...);
+int pick_any(...);
+
+class Picker {
+public:
+    explicit Picker(int base);
+    Picker(int base, int extra, ...);
+    ~Picker() noexcept = default;
+
+    int pick(int x) const;
+    int pick(int x, ...) const;
+    static int static_pick(int x, ...);
+
+private:
+    int base_;
+};
+
+} // namespace varapi
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "var_api.cpp").write_text(
+            """#include "var_api.hpp"
+
+namespace varapi {
+
+int pick(int x) { return 11 + (x * 0); }
+int pick(int x, ...) { (void)x; return 22; }
+int pick_any(...) { return 33; }
+
+Picker::Picker(int base) : base_(base) {}
+Picker::Picker(int base, int extra, ...) : base_(base + extra + 1000) {}
+
+int Picker::pick(int x) const { return base_ + 11 + (x * 0); }
+int Picker::pick(int x, ...) const { (void)x; return base_ + 22; }
+int Picker::static_pick(int x, ...) { (void)x; return 44; }
+
+} // namespace varapi
+""",
+            encoding="utf-8",
+        )
+
+        # --strict MUST fail and report all variadic declarations as skipped
+        strict_res = run_kbind(
+            [
+                "--header", str(cpp_dir / "var_api.hpp"),
+                "--name", "var_api",
+                "--out-dir", str(pkg_dir),
+                "--cpp-src", str(cpp_dir / "var_api.cpp"),
+                "--report", str(report_path),
+                "--strict",
+            ],
+            check=False,
+        )
+        assert strict_res.returncode == 2, f"Expected --strict exit 2 for variadic decls: {strict_res.stderr}"
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["summary"]["skipped_count"] == 5, report
+        for item in report["skipped"]:
+            assert item["reason"] == "variadic C++ declaration unsupported", item
+            assert "..." in item["cpp_signature"], item
+
+        mapped_names = [item["kova_name"] for item in report["mapped"]]
+        assert mapped_names == ["Picker.new", "Picker.pick", "pick"], mapped_names
+
+        # --strict with --ignore-skipped "..." passes cleanly
+        strict_ign = run_kbind([
+            "--header", str(cpp_dir / "var_api.hpp"),
+            "--name", "var_api",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "var_api.cpp"),
+            "--strict",
+            "--ignore-skipped", "...",
+        ])
+        assert strict_ign.returncode == 0
+
+        # Non-strict build compiles and links ONLY the fixed overloads
+        build_args = [
+            "--header", str(cpp_dir / "var_api.hpp"),
+            "--name", "var_api",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "var_api.cpp"),
+            "--build",
+        ]
+        run_kbind(build_args)
+        run_kbind(build_args + ["--sanitize"])
+
+        kova_src = (pkg_dir / "src" / "var_api.kova").read_text(encoding="utf-8")
+        assert "pick_2" not in kova_src, kova_src
+        assert "new_2" not in kova_src, kova_src
+        assert "pick_any" not in kova_src, kova_src
+        assert "static_pick" not in kova_src, kova_src
+
+        (pkg_dir / "src" / "var_api.test.kova").write_text(
+            """import std::testing
+
+test "R5-003 fixed sibling overloads work cleanly while variadic overloads are skipped" {
+    testing::expect(try pick(5) == 11)
+    let p: Picker = try Picker.new(100)
+    testing::expect(try p.pick(5) == 111)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+        if KPROVE.is_file():
+            run_cmd([str(KPROVE), "--audit-callers", str(pkg_dir / "src" / "var_api.kova")])
+
+
+def test_r5_010_synthetic_name_collision_reservation() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r5_010_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        report_path = base / "report.json"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "synth_collide.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace scol {
+
+enum class Direction : int32_t {
+    North = 1,
+    South = 2,
+    East = 3,
+};
+
+class Resource {
+public:
+    explicit Resource(int32_t id);
+    Resource(int32_t id, int32_t extra);
+    ~Resource() noexcept;
+
+    int32_t destroy();
+    int32_t cleanup();
+    int32_t New() const;
+    int32_t raw() const;
+
+private:
+    int32_t id_;
+};
+
+class Fn {
+public:
+    Fn();
+    ~Fn() noexcept = default;
+    int32_t ping() const;
+};
+
+int32_t to_c_tag(Direction d);
+int32_t from_c_tag(Direction d);
+int32_t take_cpp_err(int32_t x);
+int32_t match(int32_t x);
+int32_t ping();
+int64_t dtor_count();
+
+} // namespace scol
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "synth_collide.cpp").write_text(
+            """#include "synth_collide.hpp"
+
+namespace scol {
+
+static int64_t g_dtors = 0;
+
+Resource::Resource(int32_t id) : id_(id) {}
+Resource::Resource(int32_t id, int32_t extra) : id_(id + extra) {}
+Resource::~Resource() noexcept { ++g_dtors; }
+
+int32_t Resource::destroy() { return id_ * 10; }
+int32_t Resource::cleanup() { return id_ + 5; }
+int32_t Resource::New() const { return id_ + 1; }
+int32_t Resource::raw() const { return id_ + 2; }
+
+Fn::Fn() = default;
+int32_t Fn::ping() const { return 101; }
+
+int32_t to_c_tag(Direction d) { return static_cast<int32_t>(d) * 100; }
+int32_t from_c_tag(Direction d) { return static_cast<int32_t>(d) * 1000; }
+int32_t take_cpp_err(int32_t x) { return x + 10; }
+int32_t match(int32_t x) { return x * 2; }
+int32_t ping() { return 202; }
+int64_t dtor_count() { return g_dtors; }
+
+} // namespace scol
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "synth_collide.hpp"),
+            "--name", "synth_collide",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "synth_collide.cpp"),
+            "--report", str(report_path),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["summary"]["skipped_count"] == 0, report
+
+        # Verify synthetic destructor C symbol is distinct from user method `destroy()` C symbol
+        c_header = (pkg_dir / "c.h").read_text(encoding="utf-8")
+        assert "void synth_collide_cpp_resource_destroy(" in c_header, c_header
+        assert "int32_t synth_collide_cpp_resource_m_destroy(" in c_header, c_header
+
+        (pkg_dir / "src" / "synth_collide.test.kova").write_text(
+            """import std::testing
+
+//@ effects c
+#c(thread_bound)
+fn exercise_resource() i32!CppError {
+    var r: Resource = try Resource.new(7)
+    let d: i32 = try r->destroy()
+    let cl: i32 = try r->cpp_cleanup()
+    let nw: i32 = try r.cpp_new()
+    let rw: i32 = try r.cpp_raw()
+    return d + cl + nw + rw
+}
+
+test "R5-010 user destroy, cleanup, new, raw, enum to_c_tag/from_c_tag, and RAII destructor all coexist cleanly" {
+    let before: i64 = try dtor_count()
+    let total: i32 = try exercise_resource()
+    // destroy() = 70, cleanup() = 12, New() = 8, raw() = 9 -> 99
+    testing::expect(total == 99)
+    // Leaving exercise_resource() must have invoked the real C++ RAII ~Resource() destructor
+    testing::expect(try dtor_count() == before + 1)
+
+    // Second constructor overload still works cleanly
+    var r2: Resource = try Resource.new_2(3, 4)
+    testing::expect(try r2->destroy() == 70)
+
+    // Synthetic enum tag helpers AND colliding user free functions both work
+    testing::expect(Direction.South.to_c_tag() == 2)
+    testing::expect(try Direction.from_c_tag(3) == Direction.East)
+    testing::expect(try Direction.South.cpp_to_c_tag() == 200)
+    testing::expect(try Direction.East.cpp_from_c_tag() == 3000)
+
+    // Module-level synthetic helper & keyword collisions disambiguated cleanly
+    testing::expect(try cpp_take_cpp_err(9) == 19)
+    testing::expect(try cpp_match(4) == 8)
+
+    // Class `Fn::ping` and free `ping()` have non-colliding C ABI symbols
+    let f: Fn = try Fn.new()
+    testing::expect(try f.ping() == 101)
+    testing::expect(try ping() == 202)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+        if KPROVE.is_file():
+            run_cmd([str(KPROVE), "--audit-callers", str(pkg_dir / "src" / "synth_collide.kova")])
+
+
+def test_r5_011_deleted_declarations_and_abstract_classes() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r5_011_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        report_path = base / "report.json"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "del_abs.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace delabs {
+
+class Sensor {
+public:
+    explicit Sensor(int32_t base);
+    Sensor(double) = delete;
+    ~Sensor() noexcept = default;
+
+    int32_t level() const;
+    int32_t level(int32_t) const = delete;
+    static int32_t calibrate(int32_t) = delete;
+
+private:
+    int32_t base_;
+};
+
+int32_t free_ok(int32_t x);
+int32_t free_deleted(int32_t x) = delete;
+
+class AbstractOp {
+public:
+    AbstractOp();
+    virtual ~AbstractOp() noexcept = default;
+    virtual int32_t eval() const = 0;
+    static int32_t base_version();
+};
+
+class StillAbstractOp : public AbstractOp {
+public:
+    StillAbstractOp();
+    int32_t extra() const;
+};
+
+class ConcreteOp : public AbstractOp {
+public:
+    explicit ConcreteOp(int32_t v);
+    int32_t eval() const override;
+
+private:
+    int32_t v_;
+};
+
+} // namespace delabs
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "del_abs.cpp").write_text(
+            """#include "del_abs.hpp"
+
+namespace delabs {
+
+Sensor::Sensor(int32_t base) : base_(base) {}
+int32_t Sensor::level() const { return base_; }
+
+int32_t free_ok(int32_t x) { return x * 3; }
+
+AbstractOp::AbstractOp() = default;
+int32_t AbstractOp::base_version() { return 77; }
+
+StillAbstractOp::StillAbstractOp() = default;
+int32_t StillAbstractOp::extra() const { return 5; }
+
+ConcreteOp::ConcreteOp(int32_t v) : v_(v) {}
+int32_t ConcreteOp::eval() const { return v_ * 3; }
+
+} // namespace delabs
+""",
+            encoding="utf-8",
+        )
+
+        # --strict MUST report all deleted declarations and abstract class constructors
+        strict_res = run_kbind(
+            [
+                "--header", str(cpp_dir / "del_abs.hpp"),
+                "--name", "del_abs",
+                "--out-dir", str(pkg_dir),
+                "--cpp-src", str(cpp_dir / "del_abs.cpp"),
+                "--report", str(report_path),
+                "--strict",
+            ],
+            check=False,
+        )
+        assert strict_res.returncode == 2, f"Expected --strict exit 2: {strict_res.stderr}"
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        skipped = {item["cpp_signature"]: item["reason"] for item in report["skipped"]}
+        assert any("Sensor(double)" in s and r == "deleted declaration" for s, r in skipped.items()), skipped
+        assert any("Sensor::level(int32_t)" in s and r == "deleted declaration" for s, r in skipped.items()), skipped
+        assert any("Sensor::calibrate" in s and r == "deleted declaration" for s, r in skipped.items()), skipped
+        assert any("free_deleted" in s and r == "deleted declaration" for s, r in skipped.items()), skipped
+        assert any("AbstractOp()" in s and "abstract" in r for s, r in skipped.items()), skipped
+        assert any("StillAbstractOp()" in s and "abstract" in r for s, r in skipped.items()), skipped
+        assert len(skipped) == 6, skipped
+
+        # Non-strict build MUST compile, link, and pass Kova check/test cleanly
+        build_args = [
+            "--header", str(cpp_dir / "del_abs.hpp"),
+            "--name", "del_abs",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "del_abs.cpp"),
+            "--build",
+        ]
+        run_kbind(build_args)
+        run_kbind(build_args + ["--sanitize"])
+
+        bridge_cpp = (pkg_dir / "cpp_gen" / "del_abs_cpp_bridge.cpp").read_text(encoding="utf-8")
+        assert "new delabs::AbstractOp(" not in bridge_cpp, bridge_cpp
+        assert "new delabs::StillAbstractOp(" not in bridge_cpp, bridge_cpp
+        assert "free_deleted" not in bridge_cpp, bridge_cpp
+        assert "calibrate" not in bridge_cpp, bridge_cpp
+
+        (pkg_dir / "src" / "del_abs.test.kova").write_text(
+            """import std::testing
+
+test "R5-011 deleted overloads and abstract constructors are skipped while concrete siblings work" {
+    let s: Sensor = try Sensor.new(42)
+    testing::expect(try s.level() == 42)
+    testing::expect(try free_ok(5) == 15)
+
+    // Non-instantiating static method on abstract base still works
+    testing::expect(try AbstractOp.base_version() == 77)
+
+    // Concrete subclass of abstract base instantiates and dispatches cleanly
+    let op: ConcreteOp = try ConcreteOp.new(14)
+    testing::expect(try op.eval() == 42)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+        if KPROVE.is_file():
+            run_cmd([str(KPROVE), "--audit-callers", str(pkg_dir / "src" / "del_abs.kova")])
+
+
+def test_a2_linkage_spec_extern_c() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_a2_extc_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_ok = base / "pkg_ok"
+        pkg_bad = base / "pkg_bad"
+        report_ok_path = base / "report_ok.json"
+        report_bad_path = base / "report_bad.json"
+        cpp_dir.mkdir()
+
+        # 1. Valid header mixing extern "C" block, single extern "C", namespaced extern "C"/"C++", and normal C++
+        (cpp_dir / "extc_ok.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+extern "C" {
+enum ExternFlag {
+    FlagOff = 0,
+    FlagOn = 1,
+};
+
+int32_t c_count(int32_t x);
+int32_t c_flag_val(ExternFlag f);
+}
+
+extern "C" int32_t c_single(int32_t x);
+
+namespace extns {
+extern "C" {
+int32_t ns_c_add(int32_t a, int32_t b);
+}
+extern "C++" {
+int32_t ns_cpp_mul(int32_t a, int32_t b);
+}
+} // namespace extns
+
+int32_t cpp_total(int32_t x);
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "extc_ok.cpp").write_text(
+            """#include "extc_ok.hpp"
+
+extern "C" {
+int32_t c_count(int32_t x) { return x + 10; }
+int32_t c_flag_val(ExternFlag f) { return (f == FlagOn) ? 100 : 0; }
+}
+
+extern "C" int32_t c_single(int32_t x) { return x + 20; }
+
+namespace extns {
+extern "C" int32_t ns_c_add(int32_t a, int32_t b) { return a + b; }
+int32_t ns_cpp_mul(int32_t a, int32_t b) { return a * b; }
+} // namespace extns
+
+int32_t cpp_total(int32_t x) { return x * 5; }
+""",
+            encoding="utf-8",
+        )
+
+        ok_args = [
+            "--header", str(cpp_dir / "extc_ok.hpp"),
+            "--name", "extc_ok",
+            "--out-dir", str(pkg_ok),
+            "--cpp-src", str(cpp_dir / "extc_ok.cpp"),
+            "--report", str(report_ok_path),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(ok_args)
+        run_kbind(ok_args + ["--sanitize"])
+
+        report_ok = json.loads(report_ok_path.read_text(encoding="utf-8"))
+        assert report_ok["summary"]["skipped_count"] == 0, report_ok
+        mapped_ok = [item["kova_name"] for item in report_ok["mapped"]]
+        assert mapped_ok == [
+            "ExternFlag",
+            "c_count",
+            "ExternFlag.c_flag_val",
+            "c_single",
+            "ns_c_add",
+            "ns_cpp_mul",
+            "cpp_total",
+        ], mapped_ok
+
+        (pkg_ok / "src" / "extc_ok.test.kova").write_text(
+            """import std::testing
+
+test "A2 LinkageSpecDecl extern C and C++ declarations both map and execute accurately" {
+    testing::expect(try c_count(5) == 15)
+    testing::expect(try ExternFlag.FlagOff.c_flag_val() == 0)
+    testing::expect(try ExternFlag.FlagOn.c_flag_val() == 100)
+    testing::expect(try c_single(5) == 25)
+    testing::expect(try ns_c_add(7, 8) == 15)
+    testing::expect(try ns_cpp_mul(6, 7) == 42)
+    testing::expect(try cpp_total(9) == 45)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_ok, sanitize=True, release=True)
+        if KPROVE.is_file():
+            run_cmd([str(KPROVE), "--audit-callers", str(pkg_ok / "src" / "extc_ok.kova")])
+
+        # 2. Unsupported declarations inside extern "C" MUST be caught and rejected by --strict
+        (cpp_dir / "extc_bad.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+extern "C" {
+int32_t c_good(int32_t x);
+int32_t c_bad_ptr(int32_t *p);
+int32_t c_bad_var(int32_t x, ...);
+}
+""",
+            encoding="utf-8",
+        )
+        bad_strict = run_kbind(
+            [
+                "--header", str(cpp_dir / "extc_bad.hpp"),
+                "--name", "extc_bad",
+                "--out-dir", str(pkg_bad),
+                "--report", str(report_bad_path),
+                "--strict",
+            ],
+            check=False,
+        )
+        assert bad_strict.returncode == 2, f"Expected --strict exit 2 for unsupported extern C decls: {bad_strict.stderr}"
+        report_bad = json.loads(report_bad_path.read_text(encoding="utf-8"))
+        skipped_bad = {item["cpp_signature"]: item["reason"] for item in report_bad["skipped"]}
+        assert any("c_bad_ptr" in s and "pointer" in r for s, r in skipped_bad.items()), skipped_bad
+        assert any("c_bad_var" in s and "variadic" in r for s, r in skipped_bad.items()), skipped_bad
+        assert [item["kova_name"] for item in report_bad["mapped"]] == ["c_good"], report_bad
+
+
 TESTS = [
     ("F1", test_f1_std_string_embedded_nul_empty_unicode),
     ("R2-014", test_r2_014_non_const_ref_mutations_and_rejection),
@@ -2564,6 +3126,10 @@ TESTS = [
     ("R4-013", test_r4_013_source_param_name_hygiene),
     ("R4-022", test_r4_022_prebuilt_bridge_name_collision),
     ("R4-023", test_r4_023_rename_package_name_cleans_stale_kova),
+    ("R5-003", test_r5_003_variadic_declarations_rejected),
+    ("R5-010", test_r5_010_synthetic_name_collision_reservation),
+    ("R5-011", test_r5_011_deleted_declarations_and_abstract_classes),
+    ("A2-extern-C", test_a2_linkage_spec_extern_c),
 ]
 
 

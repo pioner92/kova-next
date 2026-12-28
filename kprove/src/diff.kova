@@ -270,19 +270,21 @@ fn (unit: LoadedUnit).signatures_compatible(
         if l1.by_ref != l2.by_ref || l1.read_only != l2.read_only {
             return false
         }
-        if unit.classify_type(l1.type) != new_unit.classify_type(l2.type) {
+        // R6-002: Compare canonical cross-unit type signatures (independent of local `type_raw`
+        // IDs and sensitive to SIMD lane element types such as `u32x4` vs `i32x4`).
+        if unit.canonical_type_sig(l1.type) != new_unit.canonical_type_sig(l2.type) {
             return false
         }
     }
-    var r1: Ktype = Ktype.Void
+    var r1_sig: String = "void"
     if f1.ret != null {
-        r1 = unit.classify_type(f1.ret)
+        r1_sig = unit.canonical_type_sig(f1.ret)
     }
-    var r2: Ktype = Ktype.Void
+    var r2_sig: String = "void"
     if f2.ret != null {
-        r2 = new_unit.classify_type(f2.ret)
+        r2_sig = new_unit.canonical_type_sig(f2.ret)
     }
-    return r1 == r2
+    return r1_sig == r2_sig
 }
 
 fn (ctx: mut VerifierCtx)->make_diff_param_sval(
@@ -596,6 +598,7 @@ pub fn (old_unit: LoadedUnit).diff_units(
             }
         }
         ctx.entry_scope = clone_sval_map(entry_scope)
+        ctx.has_entry_scope = false
         var res_val: ?Sval = null
         if f.ret != null && f.ret != checked::VOID {
             let rty: Ktype = old_unit.classify_type(f.ret)
@@ -703,6 +706,7 @@ pub fn (old_unit: LoadedUnit).diff_units(
                 }
             }
         }
+        ctx.has_entry_scope = true
         var old_ens_smt: String = diff_modifies_frame_smt(old_fc, entry_scope, post_scope)
         ctx.cur_contract_file = old_f_file.clone()
         ctx.cur_contract_module = old_f_mod.clone()
