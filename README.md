@@ -1,158 +1,254 @@
-# Kova Verified Systems Stack (`lang`)
+# Kova Next
 
-A fast, formally verified, Apple Silicon M3 Max-tuned systems engineering stack combining the **Kova `0.3.1`** compiler with SMT contract verification (`kprove`), proof-gated check elision (`kova_proved`), C++/Rust FFI bridges (`kbind`, `rust_bridge`), conservative Test Impact Analysis (`kova-tia.py`), cached Quint protocol checking (`quint-cached.sh`), and ARM64 microarchitecture profiling (`m3_prof`), all unified behind a single developer & agent gate (`scripts/lang-gate.sh`).
+**A lightweight native systems language stack with an optional, progressively stricter verification workflow.**
 
----
+Kova Next builds on [Kova 0.3.1](https://github.com/kovalang-org/kova/tree/cf2205dfa6ee722a60715d16f8f12e27d02f36a3). The aim is to retain Kova's small native artifacts and short edit/build/test loop, then add formal verification, proof-aware native optimization and practical interop for teams of agents working in parallel Git worktrees.
 
-## Architecture Overview
+> **Private experimental preview.** This is an independent project based on Kova, not an official upstream release. The language extensions, verifier and bridges are actively being developed. The benchmarks below are scoped to specified workloads and hardware, not production guarantees.
 
-```text
-                        scripts/lang-gate.sh
-           (--fast Tier 0  |  --pr Tier 1  |  --deep Tier 2)
-                                  │
-    ┌─────────────────────────────┼──────────────────────────────┐
-    ▼                             ▼                              ▼
-Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
-• kova 0.3.1 test/build    • kprove (Z3 5.5 + cvc5 1.5)   • kova_proved (Stage 4 fork)
-• scripts/kova-tia.py        --package, --affected,         per-fn check elision + M3 Max
-  (conservative TIA)         --solver=both, --audit-callers NEON mla & base-offset folding
-                           • kprove-cert-v4 SHA-256 certs • tools/m3_prof/m3_prof.py
-                           • scripts/quint-cached.sh        ARM64 disasm & zero-alloc audit
-                             (Tier 2 protocol invariants) • rust_bridge/ (C-ABI -> Cargo)
-                                                          • kbind/kbind.py (C++ -> Kova)
+## Why Kova Next?
+
+Large native projects can create a separate, gigabyte-sized build directory in each agent's worktree. Kova Next explores a different workflow: iterate on small native modules, reuse content-addressed compiler/test/proof caches where correct, and run expensive proof and integration checks when they are needed. It is designed to work alongside existing Rust and C++ projects rather than require an immediate rewrite.
+
+The goal is not to trade correctness for speed. Fast tests, deterministic replay, contracts, a conservative proof boundary and explicit checks on cache invalidation are complementary tools.
+
+## What's included
+
+| Area | Upstream Kova 0.3.1 | Kova Next additions |
+|---|---|---|
+| Core language & development loop | Native compiler and linker, single-owner memory model, no GC, cached builds/tests, built-in standard library, deterministic `testing::World` | Unified [developer gate](scripts/lang-gate.sh) and conservative [test impact analysis](scripts/kova-tia.py) for change-scoped checks; worktree budget and cache regressions |
+| Formal verification | Language safety checks and ordinary/simulated tests | [`kprove`](kprove/): contract verification with Z3/cvc5, pre/postconditions, invariants, frame clauses, call/FFI auditing, incremental proof cache and affected-function checks |
+| Verification IR | Native compiler's existing internal representation | Typed executable Verification IR (VIR): control flow and operands, ghost state, lemma use, semantic dump, direct symbolic execution; the Stage 6 implementation removes the former second traversal of the checked statement tree |
+| Test confidence | Native test runner and seeded simulation | Property-test generation with seed/replay/shrinking, mutation tests, differential tests, and cached [Quint](https://quint-lang.org/) protocol checks |
+| Native optimization | Checks-on native backend and SIMD | [Reproducible `kova_proved` fork](kova_fork/): proof-certificate-gated check elision for supported cases and additional ARM64/M3 Max optimization work; optional hardware [profiling](tools/m3_prof/) |
+| Interop | First-class C headers and exported C functions | [C++ bridge generation](kbind/) and [Rust bridge](rust_bridge/) building C-ABI libraries through Cargo, with incremental input tracking |
+| Example applications & libraries | Existing JSON, HTTP, files, SIMD and other standard modules | Verified reusable packages ([`libs/`](libs/): `civil_time`, `json_guard`, `text_scan`, `http_wire`, `path_guard`, `dag_guard`, plus `sqlite` and `yyjson` wrappers), standalone native [`aq_cli`](aq_cli/), [AgentsQuarters pilot](aq_pilot/), and ABI v11 differential integration experiments |
+
+Kova already supplies a fast development loop, ownership semantics, C interop, a substantial standard library and deterministic simulation. Kova Next does **not** claim credit for creating those upstream capabilities. The new tools are built on them. UI/framework development and complete AgentsQuarters migration are future work, not features of this preview.
+
+### Three verification tiers
+
+- **Fast** — affected tests or ordinary Kova tests; does not invoke an SMT solver unless `--with-proof` is requested.
+- **PR** — sanitized tests, package proof with caller auditing, and optional Quint manifest checks.
+- **Deep** — sanitized and release tests, dual-solver proof/certificate generation, proof-aware build and optional native audit; protocol checks where configured.
+
+See [contracts](docs/contracts.md), [trust boundaries](docs/trust.md) and the [engineering reference](README-STACK.md) for precise support and examples. A proof result has a defined scope; unsupported, unknown and refuted are not successful proof results. FFI and compiler/runtime assumptions remain part of the trusted computing base.
+
+## Measured results
+
+All results below are **local measurements on Apple M3 Max, macOS ARM64**, not promised latencies. Benchmark data has its own date, revision and workload. The standalone edit/test/verification loop is intentionally distinguished from full Rust integration and whole-application builds.
+
+### Rust vs Kova Next development workflow — fresh matched benchmark
+
+A bounded fresh run on **Dec 28, 2026** used the current Kova Next `kova_proved` fork (Kova 0.3.1 `cf2205dfa6ee`, source patch at `adb8a59`) and Rust/Cargo 1.97.1, on equivalent generated 20-module applications with 100 unit tests. The existing fork binary's version and SHA-256 were recorded; its compiler source matched the committed patch reapplied to the pinned upstream tree. No proof certificate or SMT step was enabled. This measures the native developer loop, not the additional cost of formal verification.
+
+**Single-worktree results** (means of 3 runs, wall time and measured peak RSS of each invocation; concurrent machine activity, not a controlled performance SLA):
+
+| Workflow | Kova Next time | Rust time | Kova Next peak RSS | Rust peak RSS |
+|---|---:|---:|---:|---:|
+| Cold release build | **57.0 ms** | 660.1 ms | **54.7 MiB** | 155.6 MiB |
+| Fresh edit + incremental release build | **57.7 ms** | 257.1 ms | **55.1 MiB** | 130.7 MiB |
+| Fresh edit + all 100 tests | **28.9 ms** | 632.9 ms | **56.8 MiB** | 138.5 MiB |
+| Fresh edit + selected module's 5 tests | **29.4 ms** | 656.5 ms | **55.3 MiB** | 138.6 MiB |
+| No-op test invocation | **18.5 ms** | 36.5 ms | 47.9 MiB | **20.9 MiB** |
+
+| Retained output, single worktree | Kova Next | Rust |
+|---|---:|---:|
+| Stripped release binary | **246.3 KiB** | 398.7 KiB |
+| Allocated build/cache output after release phase | **0.28 MiB** | 11.31 MiB |
+| Allocated build/cache output after release and complete test suite | **0.28 MiB** | 22.49 MiB |
+
+The cold build uses fresh output, `kova build --release --no-cache` versus `cargo clean` + `cargo build --release` (`CARGO_INCREMENTAL=0` for the cold release only). Warm release edits and developer test iterations explicitly use `CARGO_INCREMENTAL=1` for Rust. Equivalent one-line semantic changes and matching generated release program outputs were verified after cold and warm builds. Each language passed all **100/100 tests** in the independent complete test control. The corrected incremental harness verified 5 fresh tests / 95 cached for an affected project edit, 2 fresh / 3 cached for the selected module, and 0 fresh / 100 cached on Kova's no-op path; Cargo re-runs the requested tests. Therefore these are comparable **developer workflows with each tool's normal cache behavior**, not a comparison of forcing 100 identical test bodies to re-execute on every edit.
+
+In this fixture the cold release build took about 11.6× less wall time, the warm release edit 4.5× less, and the affected all-tests edit 21.9× less. The no-op Rust invocation used less peak RSS than the fork; this is included rather than hidden. The disk values count `du -sk` allocated cache + local `kova-out` versus a dedicated Cargo `target/` retained through the stated phase; they exclude source checkouts and installed toolchains.
+
+[Raw fresh samples, validation, exact compiler SHA and methodology](bench/results/DX-NEXT-RUST-2026-12-28-raw.json). The matched fixture is generated by [`bench/gen_multi.py`](bench/gen_multi.py); the incremental run used [`bench/run.sh --incremental-only`](bench/run.sh) with `BENCH_INC_RUNS=3`, `BENCH_INC_WARMUP=1` and `CARGO_INCREMENTAL=1`, with `kova` resolving to the verified fork and isolated temporary caches. Cold and warm release-only tests used the same generator, preformatted the generated Kova sources outside the timer, and measured three repetitions with one warmup. The raw samples record the wall-clock and peak RSS for every invocation.
+
+### Six simultaneous Git worktrees — fresh release build + tests
+
+The same current Next fork and Rust/Cargo versions were also tested in **six real, disposable Git worktrees**. Both implementations used the same generated 20-module / 100-test fixture in each worktree; each agent received a distinct one-line semantic edit. Every worker performed a normal release build and then the test command. Rust had explicit `CARGO_INCREMENTAL=1` for both release builds and tests, separate target directories, and offline Cargo (the workload has no external dependencies). Kova used a single shared compiler/test cache; no certificates or proofs. The three phases were fresh cold caches/targets, no-change re-run and a second unique per-worker semantic edit.
+
+**One measured wave per language per phase**, six simultaneous workers. All values below are ms:
+
+| Phase | Kova Next total wave (worker median / max) | Rust total wave (worker median / max) | Kova Next worker median build / test | Rust worker median build / test |
+|---|---:|---:|---:|---:|
+| Cold, six distinct initial edits | **383.3** (380.9 / 382.7) | 5,143.3 (4,348.1 / 5,142.2) | **202.4 / 178.0** | 2,087.1 / 2,260.3 |
+| Warm no-change | **95.5** (93.5 / 94.8) | 125.8 (122.0 / 124.6) | 65.1 / **27.7** | **58.2** / 62.7 |
+| Warm, six new divergent edits | **110.0** (107.0 / 109.2) | 2,910.9 (2,114.5 / 2,909.6) | **64.7 / 41.4** | 445.9 / 1,669.1 |
+
+| Phase | Kova Next aggregate child CPU time | Rust aggregate child CPU time | Kova Next sampled peak sum RSS | Rust sampled peak sum RSS |
+|---|---:|---:|---:|---:|
+| Cold | **1.278 s** | 17.463 s | **712.4 MiB** | 1,213.2 MiB |
+| Warm no-change | 0.469 s | **0.336 s** | 323.6 MiB | **177.7 MiB** |
+| Warm divergent edits | **0.543 s** | 6.545 s | **234.7 MiB** | 1,193.0 MiB |
+
+| Allocated build/cache output across six worktrees | Kova Next | Rust |
+|---|---:|---:|
+| After cold wave (release + tests) | **1.85 MiB** | 107.87 MiB |
+| After warm divergent edit wave (release + tests) | **1.85 MiB** | 173.63 MiB |
+
+Kova's retained output consisted of six 252 KiB release-output directories plus a single 384 KiB shared compiler/test cache. Rust used six separate incremental `target/` directories plus a private 56 KiB Cargo home. These are `du -sk` allocated output/cache figures; checkout source, shared Git metadata, installed tools and the setup-only cache are excluded. They are not measurements of the whole AgentsQuarters application.
+
+**Validation:** each of the six Kova and Rust release binaries returned matching values on its corresponding variant. Cold outputs were six distinct values, warm no-change outputs stayed identical to their corresponding cold outputs, and every new divergent edit produced a different value. Cold tests: both executed 600/600. No-change: Kova 0 freshly executed / 600 cached, Rust 600 executed. Edit: Kova 30 freshly executed / 570 cached (exactly 5 fresh per worker), Rust 600 executed. All returned successful exit codes; no production files were modified.
+
+In this one observed shared-host run, Rust took about 13.4× as long for the cold wave and 26.5× as long for the warm divergent-edit wave. Kova's no-change invocation used more sampled RSS and CPU than Rust, and its median no-op build was slightly slower. These numbers include each tool's normal caching behavior rather than forcing identical fresh execution of every test. They are not generalized scaling promises or latency percentiles: with six workers in one wave, the table reports median and max rather than P95.
+
+CPU time is the sum of each worker's measured child CPU seconds for release + test, not the sum of worker wall times. RSS is the **sampled simultaneous sum** from a single `ps -axo pgid=,rss=` snapshot over the six worker process groups (shared pages may be counted in multiple processes), not the sum of each process's individual peak. Sampling aimed at 15 ms; actual intervals varied (the short Kova warm/no-op phases had only 2–3 samples, so their observed peaks are lower-bound estimates). The machine was shared with a simulator and other background work; the six-wave run started after the heavy iOS build finished. Raw worker rows, timing samples, RSS sampling counts/gaps, disk components and scope are saved in the [same fresh benchmark artifact](bench/results/DX-NEXT-RUST-2026-12-28-raw.json). The total sampled benchmark scratch footprint was 225.3 MiB, under a 2 GiB limit.
+
+### Earlier native baseline (historical context)
+
+The earlier [Stage 0 report](bench/results/STAGE0-REPORT.md) (commit [`4375d0b`](https://github.com/pioner92/kova-next/commit/4375d0bac924688efa838db1bee7ce9473680cf4)) used the **upstream stock Kova** compiler, not today's Next fork or Direct VIR. It recorded 58.3 vs 627.6 ms median cold release and a separate eight-worktree synthetic comparison: 0.23 vs 3.92 s for test commands, 0.38 vs 95.98 MiB of build/cache output; adding release builds retained 2.34 vs 103.92 MiB. These historical figures predate the hardened cache-freshness checks and are indicative only, especially test execution counts. The historical shared Cargo target result is excluded because parallel worktrees with distinct edits can invalidate it. See [the archived raw data](bench/results/compile_cold.json), [edit/test samples](bench/results/edit_test.json), [binary sizes](bench/results/binary_sizes.txt) and [disk worktree results](bench/results/worktrees.txt). Do not combine old stock Kova and current fork results as a single measurement.
+
+### Agent worktree & native pilot
+
+From the [worktree report](bench/results/WORKTREE-SCALE-REPORT.md), including five repetitions and divergent pilot edits:
+
+| Workload | Recorded P95 |
+|---|---:|
+| Edit → affected core tests, 1 worktree | 29.8 ms |
+| Edit → affected core tests, 10 parallel worktrees, per agent | 56.3 ms |
+| Warm proof, 1 worktree | 27.3 ms |
+| Affected proof, 10 parallel worktrees, per agent | 86.3 ms |
+| Cold release bridge build (static/dynamic library + header), single tree | 129.3 ms |
+| Warm release pilot build after one-line edit, single tree | 444.7 ms |
+| Full pilot integration tests, 10 worktrees, per agent | 3,280 ms |
+
+The test/proof worktree scenario reported **82.2 MiB** of peak active disk at 10 worktrees (checkout + shared compiler/proof caches; local release outputs were 0 MiB in that workload). This does **not** measure ten concurrent production release builds or all Rust `target/` directories. Release build figures above were measured separately. See the [raw data](bench/results/worktree-scale-raw.json) for scope and accounting.
+
+The same report compares three small native kernels with Rust `-O3`:
+
+| Kernel | Kova Next proved build | Rust -O3 | Kova/Rust runtime |
+|---|---:|---:|---:|
+| SIMD dot | 11.23 ms | 11.96 ms | 0.939× |
+| SIMD sum | 9.10 ms | 9.36 ms | 0.972× |
+| Tight loop | 146.73 ms | 149.03 ms | 0.985× |
+
+Geometric mean: **0.965×** runtime for those three workloads. These are not a full-application comparison. The [ARM64 profiling report](bench/results/M3-MAX-PROFILE-REPORT.md) contains additional instruction-count and locality experiments.
+
+The [hybrid pilot report](bench/results/AQ-HYBRID-PILOT-REPORT.md) records a ~59.8 ms standalone Kova edit/test/affected-proof loop for one policy module and ~13.1 s when a Cargo integration/relink is involved. Its ~22.2 s Rust baseline is the full integration suite with incremental compilation explicitly disabled (`CARGO_INCREMENTAL=0`) and a different workload scope, not a like-for-like developer-loop or incremental compiler benchmark. The current benchmark script separates Cargo incremental developer runs from non-incremental CI runs; updated matching results have not been generated here. Its historical differential results cover pilot cases, not the whole production app. Re-run the oracle against the intended reference and actual checkout before making migration decisions.
+
+### Stage 6: Direct VIR, within Kova Next
+
+This is **not** an upstream Kova versus Kova Next benchmark. It is a maintainer-provided A/B measurement from the pre-Direct-VIR Next revision `5076129` to the Direct-VIR revision `adb8a59`, supplemented by its committed follow-up evidence in [LANG-PLAN.md](LANG-PLAN.md). It evaluates verifier costs, not the runtime speed of programs compiled by upstream Kova.
+
+| Metric | Before | Direct VIR | Change |
+|---|---:|---:|---:|
+| Cold build of verifier (initial median of 3) | 8,179.7 ms | 7,600.4 ms | −7.1% |
+| Cold build of verifier (follow-up, 5 runs) | 7,103.8 ms | 6,642.9 ms | −6.5% |
+| Cold Z3 proof, AQ core (45 functions / 654 VCs) | 580.8 ms | 526.6 ms | −9.3% |
+| Cold Z3+cvc5, same package | 1,199.4 ms | 1,160.7 ms | −3.2% |
+| Warm function-cache proof (median of 5) | 45.5 ms | 41.5 ms | −8.8% |
+| JSONL core cold Z3 | 97.4 ms | 99.5 ms | +2.1% |
+| Rust bridge cold dual-solver (13 functions / 208 VCs) | 511.8 ms | 506.4 ms | −1.1% |
+| Stage 1 corpus (66 files) | 3,834.7 ms | 3,471.2 ms | −9.5% |
+| Stage 2 corpus (70 files) | 4,284.9 ms | 3,840.1 ms | −10.4% |
+| Dump VIR (median of 5) | 20.1 ms | 17.3 ms | −13.6% |
+| Verifier release binary | 24,814.8 KiB | 24,830.5 KiB | +0.06% |
+| Peak RSS while cold-building the verifier itself (initial trial) | 1,135.0 MiB | 1,331.8 MiB | +17.3% |
+| Peak RSS while cold-building the verifier itself (follow-up, 15 pairs, median) | 1,298 MiB | 1,319 MiB | +1.6% |
+
+The ordinary upstream check/test path still has no mandatory SMT invocation. The initial A/B results include a minor JSONL slowdown and an early higher-memory compiler-build measurement. The follow-up in the committed [Stage 6 A/B record](LANG-PLAN.md) used 15 alternating cold build pairs: median compiler peak RSS changed by **+1.6%** (mean +0.34%, observed variation ±90 MiB). The initial +17.3% result did not persist across those repetitions. The final five-run build result is listed separately above. These results still do not establish that all workloads become faster or use less memory.
+
+The same Stage 6 follow-up reports the following **Next-vs-Next** development measurements on `aq_pilot` / `aq_pilot/core`. They are not matched Rust measurements:
+
+| Development workflow | Before Direct VIR | With Direct VIR |
+|---|---:|---:|
+| Cold native release build, stock compiler | 2,876.0 ms | 2,879.2 ms |
+| Warm native release build, stock compiler | 385.0 ms | 379.8 ms |
+| Cold / warm native test, stock compiler | 1,609.4 / 867.5 ms | 1,530.5 / 872.2 ms |
+| Leaf edit → build → test → affected proof | 468.6 ms | 451.4 ms |
+| Contract edit with five callers → build → test → affected proof | 523.2 ms | 509.9 ms |
+| 8-worktree cold / warm proof waves, wall time | 733.6 / 36.2 ms | 670.7 / 35.0 ms |
+| 8 divergent edits: test + affected proof + release build, cold wave | 3,700 ms | 3,539 ms |
+| Same divergent workflow, median peak RSS | 862.6 MiB | 806.0 MiB |
+| Physical disk: 8 checkouts + 8 release outputs + shared compiler/proof caches | 79.18 MiB | 79.17 MiB |
+
+This last disk accounting includes 4,672 KiB of release outputs and the checkout/caches, unlike the older Stage 0 artifact-only figure and the 10-worktree proof/test-only report. Do not divide it by the older Rust synthetic-workload target size to claim a disk-reduction ratio.
+
+## Quick start for testers
+
+### Prerequisites
+
+The preview path below has been tested on **Apple Silicon macOS** with:
+
+- Kova **0.3.1**, commit `cf2205dfa6ee` (see [upstream](https://github.com/kovalang-org/kova/tree/cf2205dfa6ee722a60715d16f8f12e27d02f36a3)); use the pinned version, not an arbitrary newer release.
+- Apple Command Line Tools/Clang, Python 3 and Git.
+- Z3 **5.5.0** and cvc5 **1.5.0** on `PATH` for dual-solver verification.
+- Rust/Cargo for the Rust bridge; Quint and Node.js for the optional protocol-checking gate.
+
+Upstream supports additional platforms, but the committed C-reader archive and tested proof-aware fork build here are **macOS ARM64**. Other targets need appropriate matching host archives, toolchain setup and their own validation. A fresh setup may need network access to fetch the pinned compiler package.
+
+### 1. Run a small native package
+
+After accepting your private repository invitation:
+
+```sh
+git clone https://github.com/pioner92/kova-next.git
+cd kova-next
+kova --version
+kova test --release --no-cache aq_pilot/core
+./scripts/lang-gate.sh --fast --package aq_pilot/core
 ```
 
-- **Tier 0 (`--fast`)** keeps the inner edit-test loop at **0 ms SMT overhead** by default (`kova-tia.py --run` or `kova test`), with opt-in `--with-proof` for warm incremental `kprove --affected`.
-- **Tier 1 (`--pr`)** runs ASan/UBSan sanitized tests, `kprove --package --audit-callers`, and cached Quint manifest checks (`specs/quint-manifest.tsv`).
-- **Tier 2 (`--deep`)** runs sanitized + release tests, dual-solver `kprove --solver=both --emit-proof-cert`, proof-gated `kova_proved build --release` (for packages with `fn main` or `export c`), optional `m3_prof.py audit` zero-allocation verification on the built Mach-O binary/dylib, and Quint manifest verification.
+On the preview's source revision, the six core tests and the fast gate passed in a separate clean checkout with an isolated cache. Start here without building the proof-aware fork. The core suite is deliberately small; it does not exercise every runtime feature.
 
----
+### 2. Build and run the formal verifier
 
-## Repository Map
+From the repository root:
 
-| Path | Description |
-|---|---|
-| [scripts/lang-gate.sh](scripts/lang-gate.sh) | Unified Tier 0 / Tier 1 / Tier 2 developer & agent verification CLI ([test_lang_gate.sh](scripts/test_lang_gate.sh)) |
-| [scripts/kova-tia.py](scripts/kova-tia.py) | Conservative Test Impact Analysis (TIA) for Kova packages ([test_kova_tia.sh](scripts/test_kova_tia.sh)) |
-| [scripts/quint-cached.sh](scripts/quint-cached.sh) | Content-addressed Quint model-checking runner with manifest enforcement ([test_quint_cached.sh](scripts/test_quint_cached.sh)) |
-| [kprove/](kprove/) | Formal SMT verifier (`Z3` + `cvc5`), VIR dumper, caller/FFI auditor, mutation testing, property-test generator, and `kprove-cert-v4` emitter |
-| [kova_fork/](kova_fork/) | Reproducible Kova `0.3.1` fork (`kova_proved`) adding per-function SHA-256 proof-gated check elision and Apple M3 Max ARM64 NEON optimizations |
-| [kbind/](kbind/) | `kbind.py`: C++ header -> C ABI -> Kova safe wrapper generator with SHA-256 build caching and `--sanitize` / `--strict` modes |
-| [rust_bridge/](rust_bridge/) | Zero-copy C-ABI static/dynamic library (`kova_ffi`) + Cargo crate (`rust_crate` / `aq_kova_bridge`) with transitive Kova dep & `PATH` watching ([test_b3_watch.sh](rust_bridge/test_b3_watch.sh)) |
-| [aq_pilot/](aq_pilot/) | AgentsQuarters vertical-slice pilot: Z3+cvc5-proved pure domain core ([aq_pilot/core/](aq_pilot/core/)) + SQLite3 WAL + `yyjson` + loopback HTTP/1.1 ([PILOT-REPORT.md](aq_pilot/PILOT-REPORT.md)) |
-| [aq_cli/](aq_cli/) | Standalone native Kova `aq_cli` binary (`status`, `stop`, `pair`, `ext`, `remote` over `0600 control.sock` + `engine.lock` + `libs/yyjson`; `36/36` Z3+cvc5 proved, `450.5 KiB` vs Rust `1.74 MiB`, `3.96x` smaller & faster on live `AF_UNIX` RPC) |
-| [libs/](libs/) | Verified reusable libraries (`libs/civil_time`, `libs/json_guard`, `libs/text_scan`, `libs/http_wire`, `libs/path_guard`, `libs/dag_guard` — `152/152` Z3+cvc5 proved) + safe native C wrappers (`libs/sqlite` with linear `TxToken`, `libs/yyjson` MIT `0.13.0`) |
-| [tools/m3_prof/](tools/m3_prof/) | Apple Silicon M3 Max profiler (`m3_prof.py`): `sysctl` topology, `otool -tV` inner-loop profiler, zero-alloc binary audit, and hardware benchmarks |
-| [specs/](specs/) | Tier 2 Quint protocol specs (`aq_report_gate.qnt`) and gate manifest ([quint-manifest.tsv](specs/quint-manifest.tsv)) |
-| [corpus/](corpus/) | Positive & negative `kprove` verification test corpus (Stages 1–4) |
-| [bench/](bench/) | Benchmarks & CI gates: [worktree_scale.sh](bench/worktree_scale.sh), [aq_hybrid_pilot.sh](bench/aq_hybrid_pilot.sh), [stage6_vir_ab.py](bench/stage6_vir_ab.py), [stage6_vir_full_gate.py](bench/stage6_vir_full_gate.py), and reports under [bench/results/](bench/results/) |
-| [docs/](docs/) | Contract reference ([contracts.md](docs/contracts.md)) and trust/TCB model ([trust.md](docs/trust.md)) |
+```sh
+export CPATH="$PWD/vendor/cread/macos-arm64"
+export LIBRARY_PATH="$PWD/vendor/cread/macos-arm64"
 
----
+kova build --release kprove
 
-## Quickstart Commands
+KPROVE=./kprove/kova-out/release/kprove
+"$KPROVE" --package --solver=both --no-cache aq_pilot/core
+"$KPROVE" --dump-vir --package aq_pilot/core
+```
 
-### 1. Unified Gate (`scripts/lang-gate.sh`)
+The build pins the compiler's library dependency in [`kprove/kova.toml`](kprove/kova.toml). The first proof command was verified in the same isolated checkout: **45/45 SMT-proved functions, 654 VCs, zero refuted/unknown/unsupported/error results**, no cached verdicts, 31 certified functions. The result is scoped to the contracts and package tested.
 
-```bash
-# Tier 0: Daily inner loop (0 ms SMT overhead)
-./scripts/lang-gate.sh --fast --package aq_pilot/core
-./scripts/lang-gate.sh --fast --package aq_pilot/core --changed src/report_gate.kova
-./scripts/lang-gate.sh --fast --package aq_pilot/core --changed-from-git HEAD --with-proof
+### 3. Explore the proof-aware compiler and gates (optional)
 
-# Tier 1: Pre-commit / PR gate (ASan/UBSan + kprove caller audit + Quint manifest)
-./scripts/lang-gate.sh --pr --package aq_pilot/core
-./scripts/lang-gate.sh --pr --package aq_pilot/core --json
+When the pinned compiler package is available in Kova's dependency cache:
 
-# Tier 2: Pre-merge certification gate (sanitize + release + Z3/cvc5 cert + kova_proved + m3_prof audit + Quint)
-./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi \
-  --audit-fn aq_bridge_dot_u32_simd \
-  --audit-fn aq_bridge_may_report
-
-# Inspect planned commands without executing
+```sh
+./kova_fork/build_fork.sh
+./scripts/lang-gate.sh --pr --package aq_pilot/core --no-quint --dry-run
 ./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi --dry-run
 ```
 
-### 2. Formal Verifier (`kprove`)
+The fork script checks the exact compiler/runtime identity and applies the committed patch. It prepares its generated `kova_fork/src_work/` tree; use it in your own test checkout, not a directory with uncommitted compiler work. Remove `--dry-run` when you have the prerequisites for the selected tier. See the [detailed reference](README-STACK.md) before using proof certificates or benchmarking against Rust.
 
-```bash
-KPROVE=./kprove/kova-out/release/kprove
+For further checks after building `kprove`:
 
-# Dual-solver package verification with caller audit, coverage summary, and cache stats
-"$KPROVE" --package --solver=both --audit-callers --summary --stats aq_pilot/core
-
-# Inspect Verification IR (VIR) before SMT lowering
-"$KPROVE" --dump-vir --package aq_pilot/core
-
-# Specification mutation testing (verify contracts actually kill semantic mutations)
-"$KPROVE" --mutate --fn=RunSpend.budget_reached aq_pilot/core/src/send_guard.kova
-
-# Seeded / replayable differential property-test generation
-"$KPROVE" --emit-tests=/tmp/gen_props.test.kova --seed=42 aq_pilot/core/src/send_guard.kova
-"$KPROVE" --emit-tests=/tmp/gen_props.test.kova --replay=42 aq_pilot/core/src/send_guard.kova
-
-# Emit a tamper-evident SHA-256 proof certificate for kova_proved
-"$KPROVE" --package --solver=both --audit-callers --emit-proof-cert=/tmp/bridge.kproof rust_bridge/kova_ffi
-KOVA_PROVED_CERT=/tmp/bridge.kproof ./kova_fork/src_work/kova-out/release/kova_proved build --release rust_bridge/kova_ffi
+```sh
+./kprove/run_corpus.sh --no-cache
+./kprove/run_stage2_corpus.sh --no-cache
+./kprove/test_r5_r6_soundness.sh
+./kprove/test_stage5_vir_ghost.sh
 ```
 
-### 3. C++ Bridge Generator (`kbind`)
+These are existing regression scripts, not a guarantee of total language correctness. The Stage 6 maintainer report records 136/136 expected no-cache corpus outcomes and the Direct-VIR regression suites; the quickstart smoke described above was independently re-run, not the complete suites.
 
-```bash
-# Generate and build a Kova safe wrapper + C-ABI bridge from a C++20 header
-python3 kbind/kbind.py \
-  --header kbind/example/cpp/kv_engine.hpp \
-  --cpp-src kbind/example/cpp/kv_engine.cpp \
-  --name kv_engine \
-  --out-dir /tmp/kv_engine_pkg \
-  --build --strict
-```
+## Repository map
 
-### 4. Apple Silicon M3 Max Profiler (`m3_prof`)
+- [`kprove/`](kprove/) — contracts, verification IR, SMT, proof caches and generated tests.
+- [`kova_fork/`](kova_fork/) — patch, reproducible proof-aware compiler build and native regression checks.
+- [`kbind/`](kbind/) and [`rust_bridge/`](rust_bridge/) — native interop.
+- [`libs/`](libs/) and [`aq_pilot/`](aq_pilot/) — optional library wrappers and small vertical slice.
+- [`scripts/`](scripts/) and [`specs/`](specs/) — developer gates, impact analysis and protocol specifications.
+- [`corpus/`](corpus/) — positive/negative verifier fixtures.
+- [`bench/`](bench/) and [`tools/m3_prof/`](tools/m3_prof/) — reproducible measurement tools and recorded results.
+- [`docs/contracts.md`](docs/contracts.md), [`docs/trust.md`](docs/trust.md), [`README-STACK.md`](README-STACK.md) — technical reference and engineering history.
 
-```bash
-# Hardware topology (P/E cores, 128B cache line, L1/L2 sizes, ARM64 ISA features)
-python3 tools/m3_prof/m3_prof.py topo
+## Help us test
 
-# Static ARM64 disassembly & zero-allocation audit on compiled Mach-O artifacts
-python3 tools/m3_prof/m3_prof.py audit path/to/libaq_bridge.dylib \
-  --fn aq_bridge_dot_u32_simd \
-  --fn aq_bridge_may_report
+Use the repository's private issues to report unexpected compiler behavior, incorrect proof outcomes, integration regressions or performance differences. Include the commit, Kova/tool versions, target, exact command, a minimal standalone example, expected and actual behavior, and whether caches were cold or warm. If sharing a benchmark, include the workload, hardware, number of repetitions and which artifacts are counted. Do not include production data or secrets.
 
-# Inspect inner-loop instructions, fused MLA density, panic guards, and 128B cache-line footprint
-python3 tools/m3_prof/m3_prof.py inspect path/to/libaq_bridge.dylib --fn aq_bridge_dot_u32_simd
-```
+## Origin and attribution
 
----
+Kova Next is based on independent upstream [Kova](https://github.com/kovalang-org/kova) by the Kova contributors, pinned at [`cf2205dfa6ee722a60715d16f8f12e27d02f36a3`](https://github.com/kovalang-org/kova/tree/cf2205dfa6ee722a60715d16f8f12e27d02f36a3). Upstream Kova is Apache-2.0 WITH LLVM-exception. The local fork patches and extensions are separate from the original project.
 
-## Measured Apple M3 Max Results
-
-Measured on **Apple M3 Max** (10 P-cores + 4 E-cores, 128-byte cache line, 128 KiB L1D / 16 MiB L2 per P-core cluster, macOS ARM64):
-
-| Dimension | Metric | Measured Result | Budget / Reference | Report |
-|---|---|---:|---|---|
-| **Inner Loop (1 wt)** | Edit -> affected `aq_core` tests P95 | **29.8 ms** | `<= 100 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
-| **Parallel Agents (10 wt)** | 10 divergent `aq_core` edits P95 / agent | **56.3 ms** | `<= 250 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
-| **Incremental Proof** | Warm `kprove` P95 (1 wt) / `--affected` @ 10 wt P95 | **27.3 ms** / **86.3 ms** | `<= 150 ms` / `<= 1000 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
-| **Release Builds** | Cold `kova_ffi` P95 / Warm `aq_pilot` P95 | **129.3 ms** / **444.7 ms** | `<= 200 ms` / `<= 1000 ms` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
-| **Multi-Worktree Disk** | 10 active worktrees (`proof+test` + caches) | **82.2 MiB** (+~5.5 MiB local release bins) | `<= 5120 MiB` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) |
-| **Runtime vs Rust `-O3`** | 3-workload geomean (`kova_proved` `cert-v4`) | **0.965x** (`dot` `0.939x`, `sum` `0.972x`, `tightloop` `0.985x`) | `<= 1.10x` (PASS) | [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md), [STAGE4-REPORT.md](bench/results/STAGE4-REPORT.md) |
-| **ARM64 Inner Loop** | `dot_simd` (`kova_proved` `cert-v4` vs stock) | **17 insts / 68 B (1 L128)**, 4 `mla.4s`, **0 guards** | Down from 88 insts / 31 guards | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
-| **Zero-Alloc Audit** | Static `otool -tV` audit of `//@ no_alloc` hot fns | **14 / 14 PASS** (`0` allocator calls) | `aq_pilot` + `libaq_bridge.dylib` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
-| **128B Cache Locality** | SoA vs 128B AoS / 128B vs 64B atomic stride | **8.38x–19.82x** / **1.68x–1.80x** | Empirical M3 Max `hw.cachelinesize=128` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
-| **AQ Production Bridge (ABI v11)** | `aq_kova_bridge` (`146` live `aq-core` + `aq-engine` fns across Batches Kova-1..9 + 6 `libs/*`) | **924/924 `aq-core` + `aq-engine` middleware/auth PASS (`0` divergences)**; **`435/435` multi-pkg certs** (`0` `.a` bloat via `ld64 -dead_strip`, `159/159` `.dylib` exports) | `slugify_key` **0.30x**, `http_wire` **0.35x**, `word_search::fold` **0.37x**, `normalize_live_status` **0.41x**, `provider_word` **0.42x**, `civil_date` **0.53x**, `is_same_name` **0.65x**, `utf16_byte_offset` **0.84x**, `git_branch` **0.86x**, `decimal_canon` **0.94x**, NEON `is_about_model` **0.99x**, `dag_bfs_csr` **1.01x** vs Rust `-O3`; feature-OFF rollback PASS (`906/906`) | [AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) |
-| **Standalone Native `aq_cli`** | Native Kova `aq_cli` (`kova_proved`) vs Rust `aq-cli` (`-O3`) on live `AF_UNIX` | **450.5 KiB vs 1,782.6 KiB (`0.25x` / `3.96x` smaller)**; warm 1-file build **389.5 ms vs 1,262.5 ms (`3.24x` faster)**; live `AF_UNIX` `status` **4.39 ms vs 5.03 ms (`0.87x`)**, `remote status` **4.35 ms vs 5.19 ms (`0.84x`)** | `36/36` Z3+cvc5 proved (`564` VCs, `audit=0`), `9/9` san/rel unit + `23/23` live `AF_UNIX` integration tests PASS, byte-for-byte CLI parity with Rust `aq-cli` | [aq_cli/](aq_cli/) |
-| **Direct VIR Engine (Stage 6)** | `kprove` cold-build RSS (15-pair ABBA) & 64-branch `else if` A/B vs `5076129` | **1,298 -> 1,319 MiB (+1.6% med, +0.34% mean)**; 64-br **+0.35% wall / 0.00% SMT B / 3 decls** | Supersedes early single-run `+17.3%` RSS blip; bit-exact Mach-O/`__text` parity (no unintended artifact drift) | [stage6-vir-ab-full.json](bench/results/stage6-vir-ab-full.json), [stage6-vir-elseif-ab.json](bench/results/stage6-vir-elseif-ab.json) |
-
----
-
-## Documentation & Reports
-
-- [docs/contracts.md](docs/contracts.md) — `//@` contract syntax, invariants, frame clauses, `no_alloc`, and solver semantics
-- [docs/trust.md](docs/trust.md) — Trusted Computing Base (TCB), proof certificate verification (`kprove-cert-v4`), and soundness boundaries
-- [aq_pilot/PILOT-REPORT.md](aq_pilot/PILOT-REPORT.md) — AgentsQuarters vertical-slice port (`aq_pilot/core`, SQLite WAL, `yyjson`, HTTP/1.1)
-- [bench/results/STAGE4-REPORT.md](bench/results/STAGE4-REPORT.md) — Proof-gated check elision & Apple M3 Max NEON backend ensemble
-- [bench/results/WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) — Parallel git worktree scaling (1–10 agents) & performance budget gate
-- [bench/results/M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) — M3 Max hardware topology, ARM64 disassembly, cache hierarchy, and allocation audit
-- [bench/results/AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) — Isolated AgentsQuarters hybrid Rust + Kova differential oracle & workflow latency study
-- [bench/stage6_vir_ab.py](bench/stage6_vir_ab.py) & [bench/stage6_vir_full_gate.py](bench/stage6_vir_full_gate.py) — Reproducible Stage 6 Direct VIR A/B harnesses and raw JSON outputs ([stage6-vir-ab-full.json](bench/results/stage6-vir-ab-full.json), [stage6-vir-elseif-ab.json](bench/results/stage6-vir-elseif-ab.json))
+See [third-party attribution and exact license texts](THIRD_PARTY_NOTICES.md) for upstream Kova, the bundled C-reader archive (Aro, Zig, LLVM compiler support and musl notices), and yyjson. Their existing terms are preserved. No new license is assigned here to the independent Kova Next additions; this repository is a private testing preview.
