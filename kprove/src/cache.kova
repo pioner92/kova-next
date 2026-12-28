@@ -246,6 +246,31 @@ pub fn (cfg: SmtConfig).cache_lookup(key: String, script: String, io: std::Io) ?
     return null
 }
 
+fn write_temp_file_nofsync(tmp: String, payload: []u8, io: std::Io) bool {
+    var w: fs::FileWriter!std::IoError = fs::FileWriter.open(tmp, fs::IfExists.Truncate, io)
+    if w.error != null {
+        return false
+    }
+    let wr: !std::IoError = w->write(payload, io)
+    return wr.error == null
+}
+
+/// POSIX-atomic cache write (temp file + rename, without per-file F_FULLFSYNC).
+/// Ephemeral content-addressed cache entries are regenerable on crash; avoiding fsync
+/// eliminates ~10 ms/file APFS metadata stalls across parallel worktrees.
+pub fn write_cache_file_atomic(path: String, payload: []u8, io: std::Io) {
+    let pid: u32 = process::pid(io)
+    let tmp: String = "${path}.tmp.${pid}"
+    if !write_temp_file_nofsync(tmp, payload, io) {
+        if fs::remove(tmp, io).error != null {}
+        return
+    }
+    let rn: !std::IoError = fs::rename(tmp, path, io)
+    if rn.error != null {
+        if fs::remove(tmp, io).error != null {}
+    }
+}
+
 pub fn (cfg: SmtConfig).cache_store(key: String, res: SmtResult, io: std::Io) {
     if !cfg.use_cache || cfg.cache_dir == null {
         return
@@ -264,19 +289,36 @@ pub fn (cfg: SmtConfig).cache_store(key: String, res: SmtResult, io: std::Io) {
             payload->append("M:${item.name}=${item.value}\n")
         }
     }
-    var draft: fs::Draft!std::IoError = fs::Draft.open(path, io)
-    if draft.error != null {
+    write_cache_file_atomic(path, payload.bytes(), io)
+}
+
+pub fn (cfg: SmtConfig).batch_cache_lookup(
+    batch_key: String,
+    expected_count: usize,
+    io: std::Io,
+) bool {
+    if !cfg.use_cache || cfg.cache_dir == null {
+        return false
+    }
+    let path: String = "${cfg.cache_dir}/verdicts/b_${batch_key}.v1"
+    var reader: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if reader.error != null {
+        return false
+    }
+    let data: String!std::IoError = reader->read_all(64, io)
+    if data.error != null {
+        return false
+    }
+    return data.trim() == "BATCH_PROVED:${expected_count}"
+}
+
+pub fn (cfg: SmtConfig).batch_cache_store(batch_key: String, count: usize, io: std::Io) {
+    if !cfg.use_cache || cfg.cache_dir == null {
         return
     }
-    let wr: !std::IoError = draft->write(payload.bytes(), io)
-    if wr.error != null {
-        (own draft).discard()
-        return
-    }
-    let fin: !std::IoError = (own draft).finish(io)
-    if fin.error != null {
-        return
-    }
+    let path: String = "${cfg.cache_dir}/verdicts/b_${batch_key}.v1"
+    let payload: String = "BATCH_PROVED:${count}\n"
+    write_cache_file_atomic(path, payload.bytes(), io)
 }
 
 // Acquire one of `cfg.z3_slots` advisory file locks (daemonless machine-wide pool)
@@ -384,7 +426,7 @@ fn scan_cache_subdir(dir_path: String, out: mut List<CacheEntryStat>, io: std::I
         return 0
     }
     for de in entries {
-        if de.kind != fs::Kind.File {
+        if de.kind != fs::Kind.File || de.name.contains(".tmp.") {
             continue
         }
         let full: String = "${dir_path}/${de.name}"

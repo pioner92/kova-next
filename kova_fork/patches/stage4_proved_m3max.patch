@@ -642,7 +642,7 @@
  }
 --- a/src/proved_cert.kova	1970-01-01 01:00:00
 +++ b/src/proved_cert.kova	2026-12-28 11:51:04
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,310 @@
 +//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 verifier.
 +//!
 +//! Reads `KOVA_PROVED_CERT` (`kprove-cert-v3`), verifies each listed source file's live SHA-256
@@ -687,6 +687,8 @@
 +    pub digest: String = "",
 +    pub log: bool = false,
 +    pub cwd: String = "",
++    // Canonicalized package root directories derived from verified `@dep .../kova.toml` entries.
++    pub pkg_roots: List<String> = List<String>.new(),
 +    // Keys are "<real_path>::<fn_name>" for functions whose file SHA-256 matched disk bytes.
 +    pub verified: Set<String> = Set<String>.new(),
 +    // Keys whose certificate SHA-256 mismatched live disk bytes (logged when KOVA_PROVED_LOG=1).
@@ -776,6 +778,8 @@
 +        cwd = rp_cwd.clone()
 +    }
 +
++    var pkg_roots = List<String>.new()
++    var seen_roots = Set<String>.new()
 +    var verified = Set<String>.new()
 +    var stale = Set<String>.new()
 +    var live_hashes = Map<String, String>.new()
@@ -854,6 +858,13 @@
 +                }
 +                return null
 +            }
++            if dep_real.ends_with("/kova.toml") && dep_real.len() > 10 {
++                let root: String = dep_real[0..<(dep_real.len() - 10)].clone()
++                if !seen_roots.contains(root) {
++                    seen_roots->add(root.clone())
++                    pkg_roots->push(own root)
++                }
++            }
 +            continue
 +        }
 +        let raw_file: String = parts[0].clone()
@@ -899,6 +910,7 @@
 +        digest: hex::encode(cert_digest[0..]),
 +        log: log,
 +        cwd: own cwd,
++        pkg_roots: own pkg_roots,
 +        verified: own verified,
 +        stale: own stale,
 +    }
@@ -928,6 +940,16 @@
 +    let norm: String = path::clean(full)
 +    if norm != full && cert.verified.contains("${norm}::${fn_name}") {
 +        return true
++    }
++    // Also match relative source paths against verified `@dep .../kova.toml` package roots
++    // so `kova_proved build /path/to/pkg` works from any working directory.
++    if !ffile.starts_with("/") {
++        for root in cert.pkg_roots {
++            let cand: String = path::clean("${root}/${ffile}")
++            if cert.verified.contains("${cand}::${fn_name}") {
++                return true
++            }
++        }
 +    }
 +    return false
 +}

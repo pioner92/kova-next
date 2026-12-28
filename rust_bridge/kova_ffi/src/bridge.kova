@@ -7,7 +7,7 @@
 
 import aq_core
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 1
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 2
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -26,9 +26,60 @@ export c fn aq_bridge_abi_version() u32 {
 //@ no_alloc
 //@ no_panic
 //@ effects pure
+//@ ensures tag > 6 ==> result == null
+//@ ensures tag <= 6 ==> result != null
+//@ ensures (result == TeamRunState.Completed) <==> (tag == 4)
+//@ ensures (result == TeamRunState.Cancelled) <==> (tag == 5)
+fn decode_team_run_state(tag: u8) ?aq_core::TeamRunState {
+    match tag {
+        0 => return aq_core::TeamRunState.Running
+        1 => return aq_core::TeamRunState.AwaitingInput
+        2 => return aq_core::TeamRunState.AwaitingFinalization
+        3 => return aq_core::TeamRunState.Blocked
+        4 => return aq_core::TeamRunState.Completed
+        5 => return aq_core::TeamRunState.Cancelled
+        6 => return aq_core::TeamRunState.UnknownAfterRestart
+        _ => return null
+    }
+}
+
+/// TeamRunState::is_terminal exported to C/Rust with zero caller preconditions.
+/// Invalid `state_tag > 6` safely returns `false`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 4 || state_tag == 5)
+export c fn aq_bridge_team_run_is_terminal(state_tag: u8) bool {
+    let st: ?aq_core::TeamRunState = decode_team_run_state(state_tag)
+    if st == null {
+        return false
+    }
+    return st.is_terminal()
+}
+
+/// StepAttemptState::has_ended exported to C/Rust with zero caller preconditions.
+/// Invalid `state_tag > 8` safely returns `false`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 4 || state_tag == 5 || state_tag == 7)
+export c fn aq_bridge_step_attempt_has_ended(state_tag: u8) bool {
+    let st: ?aq_core::StepAttemptState = decode_attempt_state(state_tag)
+    if st == null {
+        return false
+    }
+    return st.has_ended()
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
 //@ ensures tag > 8 ==> result == null
 //@ ensures tag <= 8 ==> result != null
 //@ ensures (result == StepAttemptState.Running) <==> (tag == 1)
+//@ ensures (result == StepAttemptState.Completed) <==> (tag == 4)
+//@ ensures (result == StepAttemptState.Skipped) <==> (tag == 5)
+//@ ensures (result == StepAttemptState.CancelledNotDelivered) <==> (tag == 7)
 fn decode_attempt_state(tag: u8) ?aq_core::StepAttemptState {
     match tag {
         0 => return aq_core::StepAttemptState.Entering

@@ -1,6 +1,6 @@
 # План: язык на базе Kova с контрактами и (при необходимости) мостом к C++
 
-Дата: 2026-12-28. Статус: **этапы 0–4 + фазы A, B, C, D + спринт инкрементальности + харденинг по результатам независимых ревью R1 и R2 (все 9 P0 + 25 P1/P2 закрыты с регрессионными тестами) завершены**. Корпус `kprove`: **136/136** (`0` ложных доказательств, `--no-cache`, + 16/16 R1/R2 soundness-тестов на Z3 5.5.0 + cvc5 1.5.0); схемы подняты до `kprove-smt-v3` / `kprove-fn-v2` / `kprove-cert-v3` / `quint-cache-v2`; `aq_pilot/core` 45/45 `PROVED` на **Z3 + cvc5** (`certified=31` со строгим замыканием K3/K4); `rust_bridge` (`10/10` Z3+cvc5, `verified=10 rejected_or_stale=0` на `kprove-cert-v3`); `libs/sqlite` 7/7 `--sanitize`; `kbind` 8/8 регрессионных наборов; `quint-cached.sh --manifest` зелёный.
+Дата: 2026-12-28. Статус: **этапы 0–4 + фазы A, B, C, D + спринт инкрементальности + харденинг R1/R2 (все 9 P0 + 25 P1/P2) + этап 4A (`B6` 9/9 performance budgets PASS) + этап 4B (`A1` изолированный гибридный пилот AgentsQuarters: 1 951/1 951 oracle-кейсов, 0 расхождений) завершены**. Корпус `kprove`: **136/136** (`0` ложных доказательств, `--no-cache`, + 16/16 R1/R2 soundness-тестов на Z3 5.5.0 + cvc5 1.5.0); схемы `kprove-smt-v3` / `kprove-fn-v2` / `kprove-cert-v3` / `quint-cache-v2`; батчевый инкрементальный SMT + zero-fsync атомарный кеш (`12.50 с -> 670 мс` холодный `aq_pilot/core`, `18.6×` ускорение); `aq_pilot/core` 45/45 `PROVED` на **Z3 + cvc5** (`certified=31` со строгим замыканием K3/K4); `rust_bridge` ABI v2 (`13/13` Z3+cvc5, `verified=13 rejected_or_stale=0` на `kprove-cert-v3`); `libs/sqlite` 7/7 `--sanitize`; `kbind` 8/8 регрессионных наборов; `quint-cached.sh --manifest` зелёный.
 Главная целевая платформа: **Apple Silicon** (M3 Max: 10 P-ядер + 4 E-ядра, NEON 128 бит, без SVE/SME, линия кеша 128 байт).
 Проект отдельный от AgentsQuarters: код живёт в `~/Documents/lang`.
 
@@ -216,11 +216,34 @@ lang/
     - `S1–S3` (`libs/sqlite/`): состояние транзакции по `sqlite3_get_autocommit` с сохранением ошибок rollback, привязка `TxToken` к `(db_id, tx_gen)` (`SqlError.InvalidToken`), точное чтение `TEXT` с встроенным `NUL` по `sqlite3_column_bytes` (`7/7` `--sanitize`/`--release`);
     - `R2-013` (`aq_pilot/src/store*.kova`): все многошаговые транзакции переведены на линейный `TxToken` (`//@ must_consume`, 0 нарушений в `kprove`, `14/14` `--sanitize`/`--release`);
     - `kbind` (`kbind/kbind.py`, `kbind/test_regressions.py` **8/8 PASS**): `take_cpp_string` через `ptr + out_len` (`F1`), `mut` in/out для C++ `T&` и отказ для неподдерживаемых ссылок (`R2-014`), разделение реальных C++-имён и C-ABI перегрузок (`R2-015`), уникальные `.o` по хешу пути (`B1`), depfiles `clang++ -MMD -MF` (`B2`), manifest управляемых prebuilt-библиотек `dylib <-> .a` (`R2-017`), детерминированные архивы `libtool -static -D` (`R2-020`) и отчёт `mapped/skipped` + `--strict` (`A2`).
-  - **Этап 4 (следующий шаг — гибридный пилот в AQ):** честный A/B бенчмарк с `exit != 0` при `OVER` (`B6`) и пилотное подключение через feature-флаг с dual-execution против боевого Rust oracle (`A1`, точечный паритет `A5`/`A6`/`A7` только для переносимых модулей). Боевая SQLite (`A3`, `R2-008..R2-012`), HTTP/SSE/IPC (`A4`), `serde` (`A8`), structured errors (`A9`), `needs_input` UI (`R2-016`), desktop/cross (`F2`) и C++ CAS (`B5`) осознанно остаются в Rust.
+  - **Этап 4A (`B6` — строгий multi-worktree Performance Budgets CI Gate, [bench/worktree_scale.sh](bench/worktree_scale.sh), [WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md)) — ЗАВЕРШЁН (9/9 бюджетов PASS, `exit 0`):**
+    - Ускорение холодного `kprove` в **`18.6×`** (`12.50 с -> 670 мс` на `aq_pilot/core`, 45 функций / 580 VC): батчевый однопроцессный инкрементальный SMT `(push 1)/(pop 1)` (`precheck_vcs_batched` с сохранением префикса `R2-001`, поддержкой `z3`/`cvc5`/`both` и fallback на одиночный `check_vc` при любом non-`unsat`) + атомарная запись кеша через `FileWriter` + POSIX `rename` (без APFS `F_FULLFSYNC` на каждый файл) + кеш батч-вердиктов (`b_*.v1`).
+    - Исправлен out-of-directory матчинг путей в `kova_proved` (`pkg_roots` из верифицированных `@dep .../kova.toml`) — `kova_proved build --release /path/to/pkg` снимает доказанные проверки из любого рабочего каталога.
+    - Замеры на `1 / 2 / 6 / 8 / 10` параллельных worktree (`--reps=5`, дивергентные правки по всем 5 модулям `aq_pilot/core`, ненулевая постусловие выполненных тестов, 100% оракул `cached == --no-cache`, негативный контроль опровержения, физический APFS `du -sk`, `exit != 0` при любом `OVER`):
+      - Edit -> affected core tests P95 (1 wt): **`26.8 мс`** (`<= 100 мс`) — **PASS**
+      - Warm proof P95 (1 wt): **`23.1 мс`** (`<= 150 мс`) — **PASS**
+      - 10 параллельных дивергентных правок core P95/агент: **`44.8 мс`** (`<= 250 мс`) — **PASS**
+      - Changed proof (`--affected`) @ 10 wt P95: **`61.25 мс`** (`<= 1 000 мс`) — **PASS** (холодный параллельный `kprove` @ 10 wt: **`0.83 с`**, `56` запусков Z3, `5 328` single-flight ожиданий)
+      - Cold core release build P95 (`rust_bridge/kova_ffi`): **`125.53 мс`** (`<= 200 мс`) — **PASS**
+      - Warm pilot release build P95 (`aq_pilot`): **`389.11 мс`** (`<= 1 000 мс`) — **PASS**
+      - Full pilot integration @ 10 wt P95 (`aq_pilot` 14 тестов): **`2 623.39 мс`** (`<= 5 000 мс`) — **PASS**
+      - Полный физический диск @ 10 wt (`du -sk`): **`80.6 МиБ`** (`<= 5 120 МиБ`, в **`63.5×`** ниже лимита) — **PASS**
+      - Runtime geomean vs Rust `-O3` (`kova_proved cert-v3`): **`0.992×`** (`<= 1.10×`: `dot_simd` `1.115×`, `sum_simd` `0.863×`, `tightloop` `1.015×`, битовый паритет PASS) — **PASS**.
+  - **Этап 4B (`A1` — изолированный гибридный пилот AgentsQuarters + `rust_bridge` ABI v2, [bench/aq_hybrid_pilot.sh](bench/aq_hybrid_pilot.sh), [AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md)) — ЗАВЕРШЁН (0 расхождений):**
+    - `rust_bridge` поднят до `AQ_BRIDGE_ABI_VERSION = 2` (добавлены `aq_bridge_team_run_is_terminal` и `aq_bridge_step_attempt_has_ended`, `13/13` Z3+cvc5, `208` VC за `524 мс` холодно, `0` audit-замечаний, `verified=13 rejected_or_stale=0`).
+    - Изолированное подключение `--features kova-bridge` в detached `git worktree` боевого `AgentsRoomCustom` (автоочистка `trap`, основной репозиторий не затронут):
+      - **Feature OFF (rollback):** `cargo test -p aq-core --test all` прошёл за `27.53 с` без влияния на продовый путь;
+      - **Feature ON (live dual-execution + oracle):** все продовые тесты `aq-core --test all` + **1 951/1 951** differential oracle-кейсов (`is_terminal`, `has_ended`, `may_report` 972, `authorize_action` 936, `RunLimits::validate` 21 Unicode/fences) — **`0` расхождений** как под стоковой Kova debug, так и под release `AQ_KOVA_PROVED=1 AQ_KOVA_SOLVER=both` (`verified=13 rejected_or_stale=0`);
+      - **Честный A/B-итог (R1 раздел 7.5):** правка `report_gate.kova` внутри Kova (`kova test` `25.3 мс` + `kprove --affected` `34.4 мс`) = **`59.8 мс`** (**`371.8×` быстрее** инкрементального цикла Rust `aq-core` `22 232.6 мс` + Z3/cvc5-доказательство); правка Rust в гибриде не трогает `build.rs` (`22 383.8 мс`, `1.01×` от baseline); но перелинковка Cargo после правки Kova всё равно платит цену линковщика Rust (`13 078.4 мс`) и сохраняет базовый `target/debug` `aq-core` (`398.9 МиБ`; при прогоне обеих конфигураций feature OFF+ON в одном `target/debug` он вырос до `689.8 МиБ`). Выигрыш по скорости и диску раскрывается, когда агенты итерируются внутри Kova-пакетов, а интеграционный Cargo-линк гоняется перед слиянием.
+    - Боевая SQLite (`A3`, `R2-008..R2-012`), HTTP/SSE/IPC (`A4`), `serde` (`A8`), structured errors (`A9`), `needs_input` UI (`R2-016`), desktop/cross (`F2`) и C++ CAS (`B5`) осознанно остаются в Rust.
 
-### Этап 5. Собственный компилятор
+### Этап 5. Следующая эволюция архитектуры (по итогам архитектурного аудита Kova + Blood + Rattle)
 
-Не планируется.
+Приоритетные направления следующего этапа без форка базового компилятора (сохраняем быстрый native backend, встроенный линкер и общий кеш worktree):
+1. **Явный типизированный Verification IR (CFG/VIR) + `//@ lemma` / `//@ ghost` в `kprove`** (линия Rattle): разделение реализации, спецификации и переиспользуемых доказательств, более простая и доказуемо корректная обработка сложных циклов и ветвлений.
+2. **Shrinking + детерминированный replay в `--emit-tests` и Test Impact Analysis (TIA)** (линия Blood): минимизация контрпримеров property-тестов и выбор минимального подмножества тестов по графу зависимостей.
+3. **Аппаратный профилировщик под Apple Silicon M3 Max**: замеры аллокаций, копирований, кэш-промахов и ветвлений для точечной оптимизации горячих циклов и SIMD-ядер.
+4. **Собственный компилятор с нуля** по-прежнему не планируется.
 
 ## 6. Работа нескольких агентов
 

@@ -3,8 +3,9 @@ use std::time::Instant;
 
 use aq_kova_bridge::{
     abi_version, authorize_action, budget_reached, dot_u32_simd, may_report, raw_authorize_tags,
-    raw_may_report_tag, shown_cents, validate_command_prefix, AgentAction, AgentKind,
-    AuthDenyReason, RunSpend, StepAttemptState, EXPECTED_ABI_VERSION,
+    raw_may_report_tag, raw_step_attempt_has_ended_tag, raw_team_run_is_terminal_tag, shown_cents,
+    step_attempt_has_ended, team_run_is_terminal, validate_command_prefix, AgentAction, AgentKind,
+    AuthDenyReason, RunSpend, StepAttemptState, TeamRunState, EXPECTED_ABI_VERSION,
 };
 
 fn rust_ref_dot_u32(a: &[u32], b: &[u32]) -> u64 {
@@ -19,6 +20,43 @@ fn rust_ref_dot_u32(a: &[u32], b: &[u32]) -> u64 {
 #[test]
 fn abi_version_matches() {
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+}
+
+#[test]
+fn state_classifiers_match_all_variants_and_invalid_tags() {
+    let run_states = [
+        (TeamRunState::Running, false),
+        (TeamRunState::AwaitingInput, false),
+        (TeamRunState::AwaitingFinalization, false),
+        (TeamRunState::Blocked, false),
+        (TeamRunState::Completed, true),
+        (TeamRunState::Cancelled, true),
+        (TeamRunState::UnknownAfterRestart, false),
+    ];
+    for (st, exp) in run_states {
+        assert_eq!(team_run_is_terminal(st), exp);
+    }
+    for bad in [7u8, 8, 42, 255] {
+        assert!(!raw_team_run_is_terminal_tag(bad));
+    }
+
+    let step_states = [
+        (StepAttemptState::Entering, false),
+        (StepAttemptState::Running, false),
+        (StepAttemptState::Checking, false),
+        (StepAttemptState::Waiting, false),
+        (StepAttemptState::Completed, true),
+        (StepAttemptState::Skipped, true),
+        (StepAttemptState::Failed, false),
+        (StepAttemptState::CancelledNotDelivered, true),
+        (StepAttemptState::UnknownAfterRestart, false),
+    ];
+    for (st, exp) in step_states {
+        assert_eq!(step_attempt_has_ended(st), exp);
+    }
+    for bad in [9u8, 42, 255] {
+        assert!(!raw_step_attempt_has_ended_tag(bad));
+    }
 }
 
 #[test]

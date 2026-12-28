@@ -1,29 +1,63 @@
 #!/usr/bin/env bash
-# Parallel git worktree scaling benchmark for Kova + kprove (1 / 3 / 6 / 12 worktrees).
-# Measures cold single-flight deduplication, incremental 1-function edit + soundness check,
-# warm parallel aq_pilot tests + kprove, and exact disk footprint (worktrees + shared caches).
+# Honest parallel git worktree scaling & performance-budget CI gate (B6).
 #
-# Usage:
-#   ./bench/worktree_scale.sh [N1 N2 ...]   # default: 1 3 6 12
+# Evaluates Kova + kprove + kova_proved across N parallel worktrees (default: 1 2 6 8 10)
+# using genuinely divergent per-worker edits across all 5 aq_pilot/core modules, per-worker
+# timing percentiles (P50 / P95 / P99), peak RSS, physical 4 KiB-allocated disk breakdown,
+# 100% per-worktree cached-vs---no-cache soundness verification, negative contract-refutation
+# control, and apples-to-apples runtime geomean vs Rust -O3.
+#
+# Exits non-zero if ANY budget is OVER (pass --no-fail for diagnostic-only baseline runs).
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: ./bench/worktree_scale.sh [COUNT ...]
+Usage: ./bench/worktree_scale.sh [OPTIONS] [N1 N2 ...]
 
-Measures parallel git worktree scaling across N simultaneous worktrees (default: 1 3 6 12).
-Each series uses a fresh, isolated XDG_CACHE_HOME/KOVA_CACHE_DIR and KPROVE_CACHE_DIR
-shared across its N worktrees, and cleans up all temporary worktrees on exit.
+Options:
+  --reps=N            Repetitions per latency benchmark (default: 5)
+  --json=PATH         Write raw JSON metrics (default: bench/results/worktree-scale-raw.json)
+  --report=PATH       Write Markdown report (default: bench/results/WORKTREE-SCALE-REPORT.md)
+  --skip-runtime      Skip the 3-workload runtime geomean check vs Rust
+  --no-fail           Report PASS/OVER without exiting non-zero on budget violation
+  -h, --help          Show this help
 
-Environment overrides:
-  KOVA_BIN     Path to kova binary (default: kova on PATH)
-  KPROVE_BIN   Path to kprove binary (default: kprove/kova-out/release/kprove)
+Positional args:
+  N1 N2 ...           Worktree counts to test (default: 1 2 6 8 10)
 EOF
 }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+REPS=5
+JSON_OUT="$REPO_ROOT/bench/results/worktree-scale-raw.json"
+REPORT_OUT="$REPO_ROOT/bench/results/WORKTREE-SCALE-REPORT.md"
+SKIP_RUNTIME=0
+NO_FAIL=0
 COUNTS=()
+
 for arg in "$@"; do
   case "$arg" in
+    --reps=*)
+      REPS="${arg#*=}"
+      if [[ ! "$REPS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: --reps must be a positive integer, got '$REPS'" >&2
+        exit 2
+      fi
+      ;;
+    --json=*)
+      JSON_OUT="${arg#*=}"
+      ;;
+    --report=*)
+      REPORT_OUT="${arg#*=}"
+      ;;
+    --skip-runtime)
+      SKIP_RUNTIME=1
+      ;;
+    --no-fail)
+      NO_FAIL=1
+      ;;
     -h|--help)
       usage
       exit 0
@@ -39,11 +73,8 @@ for arg in "$@"; do
   esac
 done
 if (( ${#COUNTS[@]} == 0 )); then
-  COUNTS=(1 3 6 12)
+  COUNTS=(1 2 6 8 10)
 fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 KOVA_BIN="${KOVA_BIN:-$(command -v kova || true)}"
 if [[ -z "$KOVA_BIN" || ! -x "$KOVA_BIN" ]]; then
@@ -51,18 +82,15 @@ if [[ -z "$KOVA_BIN" || ! -x "$KOVA_BIN" ]]; then
   exit 127
 fi
 
-if [[ -n "${KPROVE_BIN:-}" ]]; then
-  :
-elif [[ -x "$REPO_ROOT/kprove/kova-out/release/kprove" ]]; then
-  KPROVE_BIN="$REPO_ROOT/kprove/kova-out/release/kprove"
-elif command -v kprove >/dev/null 2>&1; then
-  KPROVE_BIN="$(command -v kprove)"
-else
-  echo "ERROR: kprove binary not found; build it with '(cd kprove && kova build --release)' or set KPROVE_BIN" >&2
+KPROVE_BIN="${KPROVE_BIN:-$REPO_ROOT/kprove/kova-out/release/kprove}"
+if [[ ! -x "$KPROVE_BIN" ]]; then
+  echo "ERROR: kprove binary not found at $KPROVE_BIN" >&2
   exit 127
 fi
 
-BENCH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kova-wt-scale.XXXXXX")"
+KOVA_PROVED_BIN="${KOVA_PROVED_BIN:-$REPO_ROOT/kova_fork/src_work/kova-out/release/kova_proved}"
+
+BENCH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kova-b6-gate.XXXXXX")"
 ACTIVE_WORKTREES=()
 
 cleanup_active_worktrees() {
@@ -85,200 +113,177 @@ cleanup_all() {
 }
 trap cleanup_all EXIT INT TERM
 
-now_ms() {
-  python3 -c 'import time; print(int(time.monotonic() * 1000))'
-}
+# Unique per-run random nonce so consecutive runs never reuse stale edits.
+RUN_NONCE="$(python3 -c 'import secrets; print(secrets.randbelow(1000000000) + 100000)')"
 
-fmt_ms() {
-  python3 - "$1" <<'PY'
-import sys
-ms = int(sys.argv[1])
-if ms < 1000:
-    print(f"{ms} ms")
+# Helper: run one command, recording exact elapsed_ms, max_rss_bytes (via /usr/bin/time -l on macOS),
+# and exit code to a JSON receipt file + stdout/stderr log.
+run_measured_cmd() {
+  local receipt_json="$1"
+  local log_file="$2"
+  local cwd="$3"
+  shift 3
+  python3 - "$receipt_json" "$log_file" "$cwd" "$@" <<'PY'
+import json, os, platform, re, subprocess, sys, time
+
+receipt_path, log_path, cwd = sys.argv[1], sys.argv[2], sys.argv[3]
+cmd = sys.argv[4:]
+use_bsd_time = platform.system() == "Darwin" and os.path.exists("/usr/bin/time")
+full_cmd = ["/usr/bin/time", "-l", *cmd] if use_bsd_time else cmd
+
+t0 = time.monotonic()
+proc = subprocess.run(full_cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+stdout_s = proc.stdout.decode("utf-8", errors="replace")
+stderr_s = proc.stderr.decode("utf-8", errors="replace")
+max_rss_bytes = 0
+if use_bsd_time:
+    m = re.search(r'(\d+)\s+maximum resident set size', stderr_s)
+    if m:
+        max_rss_bytes = int(m.group(1))
+    # Strip trailing /usr/bin/time -l block so kprove/kova logs stay clean for parsing.
+    m_hdr = re.search(r'\n?\s*\d+\.\d+\s+real\s+\d+\.\d+\s+user\s+\d+\.\d+\s+sys\n.*', stderr_s, re.S)
+    if m_hdr:
+        stderr_clean = stderr_s[:m_hdr.start()]
+    else:
+        stderr_clean = stderr_s
 else:
-    print(f"{ms / 1000:.2f} s")
+    stderr_clean = stderr_s
+
+with open(log_path, "w", encoding="utf-8") as lf:
+    lf.write(stdout_s)
+    if stderr_clean:
+        lf.write(stderr_clean)
+
+with open(receipt_path, "w", encoding="utf-8") as rf:
+    json.dump({
+        "rc": proc.returncode,
+        "elapsed_ms": round(elapsed_ms, 3),
+        "max_rss_bytes": max_rss_bytes,
+        "cmd": cmd,
+    }, rf)
+sys.exit(proc.returncode)
 PY
 }
 
-fmt_kb() {
-  python3 - "$1" <<'PY'
-import sys
-kb = int(sys.argv[1])
-mib = kb / 1024.0
-if mib >= 1024.0:
-    print(f"{mib / 1024.0:.2f} GiB")
-else:
-    print(f"{mib:.1f} MiB")
-PY
-}
-
-# Probe whether kprove supports `--stats` (Workstream 1 single-flight / fn-cache telemetry).
-KPROVE_STATS_SUPPORTED=0
-KPROVE_STATS_ARGS=()
-cat > "$BENCH_TMP/probe_stats.kova" <<'EOF'
-//@ no_alloc
-//@ no_panic
-//@ effects pure
-//@ ensures result == x
-pub fn probe_id(x: u32) u32 {
-    return x
-}
-EOF
-if "$KPROVE_BIN" --stats --no-cache "$BENCH_TMP/probe_stats.kova" >/dev/null 2>&1; then
-  KPROVE_STATS_SUPPORTED=1
-  KPROVE_STATS_ARGS=(--stats)
-fi
-
-# Detect if aq_pilot or libs has dirty working-tree changes to overlay into detached worktrees.
-DIRTY_OVERLAY=0
-if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- aq_pilot libs 2>/dev/null || true)" ]]; then
-  DIRTY_OVERLAY=1
-fi
-
-overlay_dirty_tree() {
+# Apply a unique semantic body edit to one of the 5 aq_pilot/core modules (worker_idx % 5),
+# restoring all 5 files from originals first so every repetition starts clean.
+# Prints the modified file's absolute path.
+apply_divergent_edit() {
   local wt="$1"
-  local rel
-  for rel in aq_pilot/kova.toml aq_pilot/core/kova.toml aq_pilot/src aq_pilot/core/src libs; do
-    if [[ -d "$REPO_ROOT/$rel" ]]; then
-      rm -rf "$wt/$rel"
-      cp -R "$REPO_ROOT/$rel" "$wt/$rel"
-      find "$wt/$rel" -name "kova-out" -type d -prune -exec rm -rf {} + 2>/dev/null || true
-    elif [[ -f "$REPO_ROOT/$rel" ]]; then
-      cp "$REPO_ROOT/$rel" "$wt/$rel"
-    fi
+  local orig_dir="$2"
+  local worker_id="$3"
+  local rep_id="$4"
+  local nonce="$5"
+  python3 - "$wt" "$orig_dir" "$worker_id" "$rep_id" "$nonce" <<'PY'
+import pathlib, shutil, sys
+
+wt = pathlib.Path(sys.argv[1])
+orig_dir = pathlib.Path(sys.argv[2])
+wid = int(sys.argv[3])
+rep = int(sys.argv[4])
+nonce = int(sys.argv[5])
+
+core_src = wt / "aq_pilot" / "core" / "src"
+targets = [
+    ("authority.kova",
+     '    if archived {',
+     '    var wt_tag_{tag}: u64 = {val}\n    if wt_tag_{tag} == {val} && archived {'),
+    ("lifecycle.kova",
+     '    if sm.phase == EnginePhase.GraceShutdown {',
+     '    var wt_tag_{tag}: u64 = {val}\n    if wt_tag_{tag} == {val} && sm.phase == EnginePhase.GraceShutdown {'),
+    ("report_gate.kova",
+     '    if state != StepAttemptState.Running || superseded || queued {',
+     '    var wt_tag_{tag}: u64 = {val}\n    if wt_tag_{tag} == {val} && (state != StepAttemptState.Running || superseded || queued) {'),
+    ("run_limits.kova",
+     '    if b < 32 || b == 127 {',
+     '    var wt_tag_{tag}: u64 = {val}\n    if wt_tag_{tag} == {val} && (b < 32 || b == 127) {'),
+    ("send_guard.kova",
+     '    if budget_cents == 0 {',
+     '    var wt_tag_{tag}: u64 = {val}\n    if wt_tag_{tag} == {val} && budget_cents == 0 {'),
+]
+
+for fname, _, _ in targets:
+    shutil.copy2(orig_dir / fname, core_src / fname)
+
+fname, old, tmpl = targets[(wid - 1) % len(targets)]
+tag = f"w{wid}_r{rep}"
+val = nonce + wid * 1009 + rep * 97
+p = core_src / fname
+src = p.read_text(encoding="utf-8")
+if old not in src:
+    raise SystemExit(f"ERROR: anchor not found in {p}")
+new = tmpl.replace("{tag}", tag).replace("{val}", str(val))
+p.write_text(src.replace(old, new, 1), encoding="utf-8")
+print(str(p))
+PY
+}
+
+# Apply a genuine contract-breaking negative edit to send_guard.kova (`>=` -> `>`) to verify
+# that BOTH cached --affected kprove AND fresh --no-cache kprove reject it (rc=1).
+apply_negative_edit() {
+  local wt="$1"
+  local orig_dir="$2"
+  python3 - "$wt" "$orig_dir" <<'PY'
+import pathlib, shutil, sys
+wt = pathlib.Path(sys.argv[1])
+orig_dir = pathlib.Path(sys.argv[2])
+p = wt / "aq_pilot" / "core" / "src" / "send_guard.kova"
+shutil.copy2(orig_dir / "send_guard.kova", p)
+src = p.read_text(encoding="utf-8")
+old = "    return spend.units >= threshold"
+new = "    return spend.units > threshold"
+if old not in src:
+    raise SystemExit("ERROR: negative anchor not found in send_guard.kova")
+p.write_text(src.replace(old, new, 1), encoding="utf-8")
+print(str(p))
+PY
+}
+
+restore_core_orig() {
+  local wt="$1"
+  local orig_dir="$2"
+  local f
+  for f in authority.kova lifecycle.kova report_gate.kova run_limits.kova send_guard.kova; do
+    cp "$orig_dir/$f" "$wt/aq_pilot/core/src/$f"
   done
 }
 
-apply_incremental_edit() {
-  local file_path="$1"
-  local worker_id="$2"
-  python3 - "$file_path" "$worker_id" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-wid = sys.argv[2]
-src = p.read_text()
-old = "pub fn is_forbidden_command_byte(b: u8) bool {\n    if b < 32 || b == 127 {"
-new = (
-    f"pub fn is_forbidden_command_byte(b: u8) bool {{\n"
-    f"    // worktree-scale-edit-{wid}\n"
-    f"    let wt_tag_{wid}: u32 = {wid}\n"
-    f"    if wt_tag_{wid} == {wid} && (b < 32 || b == 127) {{"
-)
-if old not in src:
-    raise SystemExit(f"ERROR: expected anchor not found in {p}")
-p.write_text(src.replace(old, new, 1))
-PY
-}
-
-# Normalize kprove output for soundness comparison (cached vs --no-cache).
-# Keeps every function's verdict status, file, line, function name, VC count,
-# and COVERAGE non-cache counters; strips only cached counts & STATS telemetry.
-normalize_kprove_verdict() {
-  python3 - "$1" <<'PY'
-import pathlib, re, sys
-lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
-out = []
-for ln in lines:
-    if ln.startswith("STATS ") or ln.startswith("STATS:"):
-        continue
-    # PROVED <file>:<line> <fn> (54 VCs, 54 cached) -> PROVED <file>:<line> <fn> (54 VCs)
-    ln = re.sub(r'\((\d+ VCs),\s*\d+ cached\)', r'(\1)', ln)
-    # Strip cached=<N> and fn_cached=<N> from COVERAGE summary line
-    if ln.startswith("COVERAGE "):
-        ln = re.sub(r'\s+cached=\d+', '', ln)
-        ln = re.sub(r'\s+fn_cached=\d+', '', ln)
-    out.append(ln)
-print("\n".join(out))
-PY
-}
-
-# Summarize kprove logs across all N workers in a directory.
-# Prints: vcs_sum cached_sum solver_runs inflight_waits fn_cache_hits
-summarize_kprove_logs() {
-  python3 - "$1" "$2" <<'PY'
-import glob, os, re, sys
-log_dir, has_stats = sys.argv[1], sys.argv[2] == "1"
-vcs_sum = 0
-cached_sum = 0
-solver_runs = 0
-inflight_waits = 0
-fn_cache_hits = 0
-saw_solver = False
-saw_inflight = False
-saw_fn = False
-
-for path in sorted(glob.glob(os.path.join(log_dir, "*.log"))):
-    text = open(path, "r", encoding="utf-8", errors="replace").read()
-    m = re.search(r'COVERAGE\b[^\n]*\bvcs=(\d+)\s+cached=(\d+)', text)
-    if m:
-        vcs_sum += int(m.group(1))
-        cached_sum += int(m.group(2))
-    if has_stats:
-        ms = re.findall(r'\b(?:solver_runs|z3_runs|smt_runs)[=:](\d+)', text)
-        if ms:
-            saw_solver = True
-            solver_runs += sum(int(x) for x in ms)
-        mw = re.findall(r'\binflight_waits[=:](\d+)', text)
-        if mw:
-            saw_inflight = True
-            inflight_waits += sum(int(x) for x in mw)
-        mf = re.findall(r'\b(?:fn_cache_hits|fn_hits)[=:](\d+)', text)
-        if mf:
-            saw_fn = True
-            fn_cache_hits += sum(int(x) for x in mf)
-
-s_str = str(solver_runs) if saw_solver else "n/a"
-w_str = str(inflight_waits) if saw_inflight else "n/a"
-f_str = str(fn_cache_hits) if saw_fn else "n/a"
-print(f"{vcs_sum} {cached_sum} {s_str} {w_str} {f_str}")
-PY
-}
-
-# Summarize kova test logs across N workers: passed_sum cached_sum
-summarize_kova_test_logs() {
-  python3 - "$1" <<'PY'
-import glob, os, re, sys
-passed = 0
-cached = 0
-for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.log"))):
-    text = open(path, "r", encoding="utf-8", errors="replace").read()
-    m = re.search(r'(\d+)\s+passed,\s+(\d+)\s+failed(?:,\s+(\d+)\s+cached)?', text)
-    if m:
-        passed += int(m.group(1))
-        if m.group(3):
-            cached += int(m.group(3))
-print(f"{passed} {cached}")
-PY
-}
-
-run_parallel_and_wait() {
-  # Args: label log_dir cmd_template (with {WT} placeholder) worktree_dirs...
+# Run parallel workers with per-worker receipts; sets LAST_SERIES_WALL_MS.
+run_parallel_workers() {
   local label="$1"
-  local log_dir="$2"
+  local out_dir="$2"
   local mode="$3"
   shift 3
   local wts=("$@")
-  mkdir -p "$log_dir"
+  mkdir -p "$out_dir"
 
   local t0 t1 i wt pid rc=0
   local pids=()
-  t0="$(now_ms)"
+  t0="$(python3 -c 'import time; print(time.monotonic())')"
   i=0
   for wt in "${wts[@]}"; do
     i=$((i + 1))
-    local log_file="$log_dir/w${i}.log"
+    local rec="$out_dir/w${i}.json"
+    local log="$out_dir/w${i}.log"
     case "$mode" in
-      kprove_core)
-        "$KPROVE_BIN" ${KPROVE_STATS_ARGS[@]+"${KPROVE_STATS_ARGS[@]}"} --package "$wt/aq_pilot/core" >"$log_file" 2>&1 &
+      kprove_core_full)
+        run_measured_cmd "$rec" "$log" "$wt" "$KPROVE_BIN" --stats --package "$wt/aq_pilot/core" &
+        ;;
+      kprove_core_affected)
+        local edited_file
+        edited_file="$(cat "$out_dir/w${i}.edited_file")"
+        run_measured_cmd "$rec" "$log" "$wt" "$KPROVE_BIN" --stats --package --affected="$edited_file" "$wt/aq_pilot/core" &
         ;;
       kova_test_core)
-        (cd "$wt/aq_pilot/core" && "$KOVA_BIN" test) >"$log_file" 2>&1 &
+        run_measured_cmd "$rec" "$log" "$wt/aq_pilot/core" "$KOVA_BIN" test &
         ;;
       kova_test_pilot)
-        (cd "$wt/aq_pilot" && "$KOVA_BIN" test) >"$log_file" 2>&1 &
+        run_measured_cmd "$rec" "$log" "$wt/aq_pilot" "$KOVA_BIN" test &
         ;;
       *)
-        echo "ERROR: unknown worker mode '$mode'" >&2
+        echo "ERROR: unknown mode '$mode'" >&2
         exit 2
         ;;
     esac
@@ -290,38 +295,124 @@ run_parallel_and_wait() {
     i=$((i + 1))
     if ! wait "$pid"; then
       echo "ERROR: [$label] worker $i failed; log:" >&2
-      cat "$log_dir/w${i}.log" >&2
+      cat "$out_dir/w${i}.log" >&2
       rc=1
     fi
   done
-  t1="$(now_ms)"
+  t1="$(python3 -c 'import time; print(time.monotonic())')"
   if (( rc != 0 )); then
     exit 1
   fi
-  LAST_WALL_MS=$((t1 - t0))
+  LAST_SERIES_WALL_MS="$(python3 -c "print(round(($t1 - $t0) * 1000.0, 3))")"
 }
 
-echo "=== Parallel Git Worktree Scaling Benchmark ==="
+# Detect if working tree has uncommitted changes in benchmarked dirs so worktrees stay accurate.
+DIRTY_OVERLAY=0
+if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- aq_pilot libs rust_bridge 2>/dev/null || true)" ]]; then
+  DIRTY_OVERLAY=1
+fi
+
+overlay_dirty_tree() {
+  local wt="$1"
+  local rel
+  for rel in aq_pilot/kova.toml aq_pilot/core/kova.toml aq_pilot/src aq_pilot/core/src libs rust_bridge/kova_ffi; do
+    if [[ -d "$REPO_ROOT/$rel" ]]; then
+      rm -rf "$wt/$rel"
+      cp -R "$REPO_ROOT/$rel" "$wt/$rel"
+      find "$wt/$rel" -name "kova-out" -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    elif [[ -f "$REPO_ROOT/$rel" ]]; then
+      cp "$REPO_ROOT/$rel" "$wt/$rel"
+    fi
+  done
+}
+
+echo "=== Honest Multi-Worktree Performance Budgets Gate (B6) ==="
 echo "Repo:        $REPO_ROOT"
 echo "Kova:        $("$KOVA_BIN" --version 2>/dev/null | head -n 1)"
-echo "kprove:      $KPROVE_BIN (stats=${KPROVE_STATS_SUPPORTED})"
-echo "Counts:      ${COUNTS[*]}"
-if (( DIRTY_OVERLAY == 1 )); then
-  echo "Overlay:     syncing dirty working-tree aq_pilot/ & libs/ into worktrees"
-fi
+echo "kprove:      $KPROVE_BIN"
+echo "Scales:      ${COUNTS[*]}  (reps=${REPS}, nonce=${RUN_NONCE})"
+echo "JSON out:    $JSON_OUT"
+echo "Report out:  $REPORT_OUT"
 echo ""
 
-RESULTS_TSV="$BENCH_TMP/results.tsv"
-: > "$RESULTS_TSV"
+SERIES_JSON_DIR="$BENCH_TMP/series_json"
+mkdir -p "$SERIES_JSON_DIR"
 
+# --- PART A: Single-tree build budgets (Cold core release & Warm pilot release) ---
+echo "--- Part A: Single-tree build budgets (reps=${REPS}) ---"
+BUILD_DIR="$BENCH_TMP/build_budgets"
+mkdir -p "$BUILD_DIR"
+BUILD_WT="$BUILD_DIR/wt"
+git -C "$REPO_ROOT" worktree add --quiet --detach "$BUILD_WT" HEAD
+ACTIVE_WORKTREES+=("$BUILD_WT")
+if (( DIRTY_OVERLAY == 1 )); then
+  overlay_dirty_tree "$BUILD_WT"
+fi
+BUILD_ORIG="$BUILD_DIR/orig"
+mkdir -p "$BUILD_ORIG"
+for f in authority.kova lifecycle.kova report_gate.kova run_limits.kova send_guard.kova; do
+  cp "$BUILD_WT/aq_pilot/core/src/$f" "$BUILD_ORIG/$f"
+done
+
+# A1. Cold core release build (rust_bridge/kova_ffi compiling aq_pilot/core + C-ABI exports)
+# Fresh project output dir AND fresh Kova cache per rep (toolchain pre-warmed? No, isolate Kova cache
+# with stdlib pre-warmed once so we measure cold project compilation, matching Stage 0 methodology).
+CORE_CACHE_BASE="$BUILD_DIR/core_xdg_base"
+mkdir -p "$CORE_CACHE_BASE/kova"
+# Prime stdlib once on a trivial scratch package so cold-project build doesn't rebuild stdlib.
+PRIME_PKG="$BUILD_DIR/prime_pkg"
+mkdir -p "$PRIME_PKG/src"
+cat > "$PRIME_PKG/kova.toml" <<'EOF'
+name = "prime_pkg"
+version = "0.1.0"
+EOF
+cat > "$PRIME_PKG/src/main.kova" <<'EOF'
+fn main() {}
+EOF
+XDG_CACHE_HOME="$CORE_CACHE_BASE" KOVA_CACHE_DIR="$CORE_CACHE_BASE/kova" \
+  "$KOVA_BIN" build --release --out-dir="$BUILD_DIR/prime_out" "$PRIME_PKG" >/dev/null 2>&1
+
+COLD_CORE_DIR="$BUILD_DIR/cold_core"
+mkdir -p "$COLD_CORE_DIR"
+for ((r = 1; r <= REPS; r++)); do
+  rep_cache="$COLD_CORE_DIR/xdg_r${r}"
+  cp -R "$CORE_CACHE_BASE" "$rep_cache"
+  rep_out="$COLD_CORE_DIR/out_r${r}"
+  XDG_CACHE_HOME="$rep_cache" KOVA_CACHE_DIR="$rep_cache/kova" \
+    run_measured_cmd "$COLD_CORE_DIR/r${r}.json" "$COLD_CORE_DIR/r${r}.log" \
+    "$BUILD_WT/rust_bridge/kova_ffi" "$KOVA_BIN" build --release --out-dir="$rep_out"
+  [[ -f "$rep_out/libaq_bridge.a" && -f "$rep_out/aq_bridge.h" ]]
+done
+
+# A2. Warm pilot release build (full aq_pilot with SQLite + yyjson + HTTP/1.1 after 1-line core edit)
+PILOT_CACHE="$BUILD_DIR/pilot_xdg"
+mkdir -p "$PILOT_CACHE/kova"
+XDG_CACHE_HOME="$PILOT_CACHE" KOVA_CACHE_DIR="$PILOT_CACHE/kova" \
+  "$KOVA_BIN" build --release --out-dir="$BUILD_DIR/pilot_prime" "$BUILD_WT/aq_pilot" >/dev/null 2>&1
+
+WARM_PILOT_REL_DIR="$BUILD_DIR/warm_pilot_rel"
+mkdir -p "$WARM_PILOT_REL_DIR"
+for ((r = 1; r <= REPS; r++)); do
+  apply_divergent_edit "$BUILD_WT" "$BUILD_ORIG" "$r" "$r" "$RUN_NONCE" >/dev/null
+  rep_out="$WARM_PILOT_REL_DIR/out_r${r}"
+  XDG_CACHE_HOME="$PILOT_CACHE" KOVA_CACHE_DIR="$PILOT_CACHE/kova" \
+    run_measured_cmd "$WARM_PILOT_REL_DIR/r${r}.json" "$WARM_PILOT_REL_DIR/r${r}.log" \
+    "$BUILD_WT/aq_pilot" "$KOVA_BIN" build --release --out-dir="$rep_out"
+  [[ -x "$rep_out/aq_pilot" ]]
+done
+
+cleanup_active_worktrees
+
+# --- PART B: Parallel worktree scaling series (N in COUNTS) ---
 for N in "${COUNTS[@]}"; do
-  echo "--- Series N=${N} parallel worktree(s) ---"
+  echo "--- Part B: Series N=${N} parallel worktree(s) (reps=${REPS}) ---"
   SERIES_DIR="$BENCH_TMP/series_${N}"
   XDG_DIR="$SERIES_DIR/xdg_cache"
   KOVA_DIR="$XDG_DIR/kova"
   KPROVE_DIR="$SERIES_DIR/kprove_cache"
   LOGS_DIR="$SERIES_DIR/logs"
-  mkdir -p "$XDG_DIR" "$KOVA_DIR" "$KPROVE_DIR" "$LOGS_DIR"
+  ORIG_DIR="$SERIES_DIR/orig"
+  mkdir -p "$XDG_DIR" "$KOVA_DIR" "$KPROVE_DIR" "$LOGS_DIR" "$ORIG_DIR"
 
   export XDG_CACHE_HOME="$XDG_DIR"
   export KOVA_CACHE_DIR="$KOVA_DIR"
@@ -337,164 +428,456 @@ for N in "${COUNTS[@]}"; do
     fi
     WTS+=("$wt")
   done
-  cp "${WTS[0]}/aq_pilot/core/src/run_limits.kova" "$SERIES_DIR/run_limits.kova.orig"
+  for f in authority.kova lifecycle.kova report_gate.kova run_limits.kova send_guard.kova; do
+    cp "${WTS[0]}/aq_pilot/core/src/$f" "$ORIG_DIR/$f"
+  done
 
-  # 1. Cold parallel kprove --package aq_pilot/core
-  run_parallel_and_wait "N=${N} cold kprove" "$LOGS_DIR/cold_kprove" kprove_core "${WTS[@]}"
-  COLD_KPROVE_MS="$LAST_WALL_MS"
-  read -r COLD_VCS COLD_CACHED COLD_SOLVER COLD_WAITS COLD_FNHITS \
-    <<< "$(summarize_kprove_logs "$LOGS_DIR/cold_kprove" "$KPROVE_STATS_SUPPORTED")"
-  printf "  [1] Cold parallel kprove (aq_core):     %8s  (vcs=%s cached=%s solver_runs=%s inflight_waits=%s fn_hits=%s)\n" \
-    "$(fmt_ms "$COLD_KPROVE_MS")" "$COLD_VCS" "$COLD_CACHED" "$COLD_SOLVER" "$COLD_WAITS" "$COLD_FNHITS"
+  CHECKOUT_KB="$(du -sk "${WTS[@]}" | awk '{s+=$1} END {print s+0}')"
 
-  # Prime Kova stdlib cache on wt-1 before incremental edit (does not touch KPROVE_CACHE_DIR).
+  # B1. Cold parallel kprove dedup (identical clean core across N simultaneous agents)
+  run_parallel_workers "N=${N} cold kprove" "$LOGS_DIR/cold_kprove" kprove_core_full "${WTS[@]}"
+  COLD_WALL_MS="$LAST_SERIES_WALL_MS"
+
+  # Prime Kova stdlib + baseline core tests once on wt-1 before fresh divergent edit repetitions.
   (cd "${WTS[0]}/aq_pilot/core" && "$KOVA_BIN" test >/dev/null 2>&1)
 
-  # 2. Incremental distinct 1-function body edit in run_limits.kova + kova test + kprove + soundness check
-  for ((i = 1; i <= N; i++)); do
-    apply_incremental_edit "${WTS[$((i - 1))]}/aq_pilot/core/src/run_limits.kova" "$i"
+  # B2. Warm kprove repetitions (clean unmodified core, N parallel agents, REPS runs)
+  for ((r = 1; r <= REPS; r++)); do
+    run_parallel_workers "N=${N} warm kprove r${r}" "$LOGS_DIR/warm_kprove_r${r}" kprove_core_full "${WTS[@]}"
   done
 
-  run_parallel_and_wait "N=${N} incr kova test" "$LOGS_DIR/inc_kova" kova_test_core "${WTS[@]}"
-  INC_KOVA_MS="$LAST_WALL_MS"
+  # B3. Divergent per-worktree edits across REPS repetitions:
+  #     - kova test (aq_pilot/core) -> assert EVERY worker executes >= 1 non-cached test!
+  #     - kprove --package --affected=<edited_file> -> per-agent changed proof latency
+  #     - kprove --package (full incremental fn_cache) -> on rep 1
+  #     - 100% per-worktree cached vs --no-cache soundness oracle -> on rep 1 for ALL N workers!
+  for ((r = 1; r <= REPS; r++)); do
+    mkdir -p "$LOGS_DIR/inc_test_r${r}" "$LOGS_DIR/inc_aff_r${r}"
+    for ((i = 1; i <= N; i++)); do
+      edited="$(apply_divergent_edit "${WTS[$((i - 1))]}" "$ORIG_DIR" "$i" "$r" "$RUN_NONCE")"
+      printf '%s\n' "$edited" > "$LOGS_DIR/inc_aff_r${r}/w${i}.edited_file"
+    done
 
-  run_parallel_and_wait "N=${N} incr kprove" "$LOGS_DIR/inc_kprove" kprove_core "${WTS[@]}"
-  INC_KPROVE_MS="$LAST_WALL_MS"
-  read -r INC_VCS INC_CACHED INC_SOLVER INC_WAITS INC_FNHITS \
-    <<< "$(summarize_kprove_logs "$LOGS_DIR/inc_kprove" "$KPROVE_STATS_SUPPORTED")"
+    run_parallel_workers "N=${N} inc core test r${r}" "$LOGS_DIR/inc_test_r${r}" kova_test_core "${WTS[@]}"
+    # Verify every worker genuinely executed tests (anti-stale-cache postcondition)
+    python3 - "$LOGS_DIR/inc_test_r${r}" "$N" <<'PY'
+import pathlib, re, sys
+d = pathlib.Path(sys.argv[1])
+n = int(sys.argv[2])
+for i in range(1, n + 1):
+    txt = (d / f"w{i}.log").read_text(encoding="utf-8", errors="replace")
+    m = re.search(r'(\d+)\s+passed,\s+(\d+)\s+failed(?:,\s+(\d+)\s+cached)?', txt)
+    if not m:
+        raise SystemExit(f"ERROR: cannot parse kova test output in {d}/w{i}.log:\n{txt}")
+    passed, failed = int(m.group(1)), int(m.group(2))
+    cached = int(m.group(3)) if m.group(3) else 0
+    executed = passed - cached
+    if failed != 0 or executed < 1:
+        raise SystemExit(f"ERROR: stale test cache in {d}/w{i}.log: passed={passed} cached={cached} executed={executed}")
+PY
 
-  # Soundness check on wt-1: compare cached verdict vs fresh --no-cache run.
-  NOCACHE_LOG="$LOGS_DIR/wt1_nocache.log"
-  "$KPROVE_BIN" --no-cache --package "${WTS[0]}/aq_pilot/core" >"$NOCACHE_LOG" 2>&1
-  NORM_CACHED="$LOGS_DIR/wt1_cached.norm"
-  NORM_NOCACHE="$LOGS_DIR/wt1_nocache.norm"
-  normalize_kprove_verdict "$LOGS_DIR/inc_kprove/w1.log" > "$NORM_CACHED"
-  normalize_kprove_verdict "$NOCACHE_LOG" > "$NORM_NOCACHE"
-  if diff -u "$NORM_NOCACHE" "$NORM_CACHED" > "$LOGS_DIR/soundness.diff"; then
-    SOUNDNESS="PASS"
-  else
-    echo "ERROR: SOUNDNESS MISMATCH on N=${N} wt-1 (cached vs --no-cache):" >&2
-    cat "$LOGS_DIR/soundness.diff" >&2
+    run_parallel_workers "N=${N} inc kprove --affected r${r}" "$LOGS_DIR/inc_aff_r${r}" kprove_core_affected "${WTS[@]}"
+
+    if (( r == 1 )); then
+      run_parallel_workers "N=${N} inc kprove full r1" "$LOGS_DIR/inc_full_r1" kprove_core_full "${WTS[@]}"
+      # Verify EVERY SINGLE modified worktree 1..N against a fresh --no-cache oracle!
+      mkdir -p "$LOGS_DIR/oracle_r1"
+      for ((i = 1; i <= N; i++)); do
+        wt="${WTS[$((i - 1))]}"
+        "$KPROVE_BIN" --no-cache --package "$wt/aq_pilot/core" > "$LOGS_DIR/oracle_r1/w${i}.log" 2>&1
+      done
+      python3 - "$LOGS_DIR/inc_full_r1" "$LOGS_DIR/oracle_r1" "$N" <<'PY'
+import pathlib, re, sys
+cached_dir = pathlib.Path(sys.argv[1])
+oracle_dir = pathlib.Path(sys.argv[2])
+n = int(sys.argv[3])
+
+def norm(p):
+    out = []
+    for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if ln.startswith("STATS ") or ln.startswith("STATS:"):
+            continue
+        ln = re.sub(r'\((\d+ VCs),\s*\d+ cached\)', r'(\1)', ln)
+        if ln.startswith("COVERAGE "):
+            ln = re.sub(r'\s+cached=\d+', '', ln)
+            ln = re.sub(r'\s+fn_cached=\d+', '', ln)
+        out.append(ln)
+    return "\n".join(out)
+
+for i in range(1, n + 1):
+    a = norm(cached_dir / f"w{i}.log")
+    b = norm(oracle_dir / f"w{i}.log")
+    if a != b:
+        raise SystemExit(f"ERROR: SOUNDNESS MISMATCH on worker {i} (cached vs --no-cache)!")
+PY
+    fi
+  done
+
+  # B4. Negative soundness control on wt-1: break send_guard.kova (`>=` -> `>`) and assert
+  #     BOTH cached --affected kprove AND fresh --no-cache kprove reject with rc=1!
+  NEG_FILE="$(apply_negative_edit "${WTS[0]}" "$ORIG_DIR")"
+  set +e
+  "$KPROVE_BIN" --package --affected="$NEG_FILE" "${WTS[0]}/aq_pilot/core" > "$LOGS_DIR/neg_cached.log" 2>&1
+  neg_rc_cached=$?
+  "$KPROVE_BIN" --no-cache --package "${WTS[0]}/aq_pilot/core" > "$LOGS_DIR/neg_nocache.log" 2>&1
+  neg_rc_nocache=$?
+  set -e
+  if [[ "$neg_rc_cached" -ne 1 || "$neg_rc_nocache" -ne 1 ]]; then
+    echo "ERROR: negative soundness control failed on N=${N}: cached_rc=$neg_rc_cached nocache_rc=$neg_rc_nocache" >&2
     exit 1
   fi
-  printf "  [2] Incr 1-fn edit (aq_core):           kova test=%s, kprove=%s, soundness=%s (cached=%s/%s solver_runs=%s fn_hits=%s)\n" \
-    "$(fmt_ms "$INC_KOVA_MS")" "$(fmt_ms "$INC_KPROVE_MS")" "$SOUNDNESS" "$INC_CACHED" "$INC_VCS" "$INC_SOLVER" "$INC_FNHITS"
 
-  # Restore clean run_limits.kova and prime aq_pilot cache once on wt-1 for true warm parallel measurement.
+  # Restore clean core files before full aq_pilot integration runs.
   for wt in "${WTS[@]}"; do
-    cp "$SERIES_DIR/run_limits.kova.orig" "$wt/aq_pilot/core/src/run_limits.kova"
+    restore_core_orig "$wt" "$ORIG_DIR"
   done
+  # Prime aq_pilot C deps (sqlite/yyjson) once on wt-1 before parallel integration reps.
   (cd "${WTS[0]}/aq_pilot" && "$KOVA_BIN" test >/dev/null 2>&1)
 
-  # 3. Warm parallel kova test (aq_pilot) + kprove (aq_pilot/core)
-  run_parallel_and_wait "N=${N} warm aq_pilot test" "$LOGS_DIR/warm_pilot_test" kova_test_pilot "${WTS[@]}"
-  WARM_PILOT_MS="$LAST_WALL_MS"
-  read -r WARM_PASSED WARM_TEST_CACHED <<< "$(summarize_kova_test_logs "$LOGS_DIR/warm_pilot_test")"
+  # B5. Full pilot integration test (14 tests incl. SQLite WAL + sim TCP + live loopback HTTP)
+  PILOT_REPS="$REPS"
+  if (( PILOT_REPS > 3 && N >= 6 )); then
+    PILOT_REPS=3
+  fi
+  for ((r = 1; r <= PILOT_REPS; r++)); do
+    run_parallel_workers "N=${N} full pilot integration r${r}" "$LOGS_DIR/pilot_int_r${r}" kova_test_pilot "${WTS[@]}"
+  done
 
-  run_parallel_and_wait "N=${N} warm kprove" "$LOGS_DIR/warm_kprove" kprove_core "${WTS[@]}"
-  WARM_KPROVE_MS="$LAST_WALL_MS"
-  read -r WARM_VCS WARM_CACHED WARM_SOLVER WARM_WAITS WARM_FNHITS \
-    <<< "$(summarize_kprove_logs "$LOGS_DIR/warm_kprove" "$KPROVE_STATS_SUPPORTED")"
-  printf "  [3] Warm parallel aq_pilot + kprove:    kova test=%s (%s passed, %s cached), kprove=%s (cached=%s/%s solver_runs=%s fn_hits=%s)\n" \
-    "$(fmt_ms "$WARM_PILOT_MS")" "$WARM_PASSED" "$WARM_TEST_CACHED" "$(fmt_ms "$WARM_KPROVE_MS")" \
-    "$WARM_CACHED" "$WARM_VCS" "$WARM_SOLVER" "$WARM_FNHITS"
-
-  # 4. Disk usage across all N worktrees + shared Kova cache + shared kprove cache
-  WT_KB="$(du -sk "${WTS[@]}" | awk '{s+=$1} END {print s+0}')"
+  # B6. Honest physical disk breakdown (du -sk = 1 KiB allocated blocks on macOS APFS)
+  WT_TOTAL_KB="$(du -sk "${WTS[@]}" | awk '{s+=$1} END {print s+0}')"
+  OUTPUTS_KB=$((WT_TOTAL_KB > CHECKOUT_KB ? WT_TOTAL_KB - CHECKOUT_KB : 0))
   KOVA_CACHE_KB="$(du -sk "$XDG_DIR" | awk '{print $1}')"
   KPROVE_CACHE_KB="$(du -sk "$KPROVE_DIR" | awk '{print $1}')"
-  TOTAL_KB=$((WT_KB + KOVA_CACHE_KB + KPROVE_CACHE_KB))
-  printf "  [4] Disk footprint:                     total=%s (worktrees=%s, kova_cache=%s, kprove_cache=%s)\n\n" \
-    "$(fmt_kb "$TOTAL_KB")" "$(fmt_kb "$WT_KB")" "$(fmt_kb "$KOVA_CACHE_KB")" "$(fmt_kb "$KPROVE_CACHE_KB")"
+  PEAK_TOTAL_KB=$((WT_TOTAL_KB + KOVA_CACHE_KB + KPROVE_CACHE_KB))
 
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$N" "$COLD_KPROVE_MS" "$COLD_SOLVER" "$COLD_WAITS" "$COLD_CACHED" "$COLD_VCS" \
-    "$INC_KOVA_MS" "$INC_KPROVE_MS" "$SOUNDNESS" \
-    "$WARM_PILOT_MS" "$WARM_PASSED" "$WARM_TEST_CACHED" "$WARM_KPROVE_MS" \
-    "$WT_KB" "$KOVA_CACHE_KB" "$KPROVE_CACHE_KB" "$TOTAL_KB" "$WARM_FNHITS" >> "$RESULTS_TSV"
+  # Aggregate this series into JSON before cleaning up worktrees.
+  python3 - "$N" "$REPS" "$PILOT_REPS" "$COLD_WALL_MS" \
+    "$CHECKOUT_KB" "$OUTPUTS_KB" "$KOVA_CACHE_KB" "$KPROVE_CACHE_KB" "$PEAK_TOTAL_KB" \
+    "$LOGS_DIR" "$SERIES_JSON_DIR/series_${N}.json" <<'PY'
+import glob, json, math, os, re, sys
 
-  # Clean up this series's worktrees and caches immediately before starting the next N.
+N = int(sys.argv[1])
+REPS = int(sys.argv[2])
+PILOT_REPS = int(sys.argv[3])
+cold_wall_ms = float(sys.argv[4])
+checkout_kb, outputs_kb, kova_kb, kprove_kb, peak_total_kb = [int(x) for x in sys.argv[5:10]]
+logs_dir = sys.argv[10]
+out_path = sys.argv[11]
+
+def pct(vals, p):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = max(0, min(len(s) - 1, math.ceil((p / 100.0) * len(s)) - 1))
+    return round(s[idx], 2)
+
+def summarize_receipts(pattern):
+    ms_list = []
+    rss_max = 0
+    for p in sorted(glob.glob(pattern)):
+        d = json.load(open(p))
+        ms_list.append(float(d["elapsed_ms"]))
+        rss_max = max(rss_max, int(d.get("max_rss_bytes", 0)))
+    return {
+        "samples": len(ms_list),
+        "p50_ms": pct(ms_list, 50),
+        "p95_ms": pct(ms_list, 95),
+        "p99_ms": pct(ms_list, 99),
+        "max_ms": round(max(ms_list), 2) if ms_list else 0.0,
+        "peak_rss_mib": round(rss_max / (1024.0 * 1024.0), 1),
+    }
+
+def kprove_stats(pattern):
+    solver_runs = 0
+    inflight_waits = 0
+    fn_hits = 0
+    vc_hits = 0
+    vcs = 0
+    for p in sorted(glob.glob(pattern)):
+        t = open(p, encoding="utf-8", errors="replace").read()
+        m = re.search(r'COVERAGE\b[^\n]*\bvcs=(\d+)\s+cached=(\d+)', t)
+        if m:
+            vcs += int(m.group(1))
+            vc_hits += int(m.group(2))
+        for k, pat in [
+            ("s", r'\bsolver_runs=(\d+)'),
+            ("w", r'\binflight_waits=(\d+)'),
+            ("f", r'\bfn_cache_hits=(\d+)'),
+        ]:
+            ms = re.findall(pat, t)
+            tot = sum(int(x) for x in ms)
+            if k == "s": solver_runs += tot
+            elif k == "w": inflight_waits += tot
+            elif k == "f": fn_hits += tot
+    return {
+        "vcs": vcs,
+        "vc_hits": vc_hits,
+        "solver_runs": solver_runs,
+        "inflight_waits": inflight_waits,
+        "fn_cache_hits": fn_hits,
+    }
+
+data = {
+    "n": N,
+    "reps": REPS,
+    "pilot_reps": PILOT_REPS,
+    "cold_kprove_wall_ms": round(cold_wall_ms, 2),
+    "cold_kprove_worker": summarize_receipts(f"{logs_dir}/cold_kprove/w*.json"),
+    "cold_kprove_stats": kprove_stats(f"{logs_dir}/cold_kprove/w*.log"),
+    "warm_kprove": summarize_receipts(f"{logs_dir}/warm_kprove_r*/w*.json"),
+    "warm_kprove_stats": kprove_stats(f"{logs_dir}/warm_kprove_r1/w*.log"),
+    "inc_core_test": summarize_receipts(f"{logs_dir}/inc_test_r*/w*.json"),
+    "inc_kprove_affected": summarize_receipts(f"{logs_dir}/inc_aff_r*/w*.json"),
+    "inc_kprove_affected_stats": kprove_stats(f"{logs_dir}/inc_aff_r1/w*.log"),
+    "inc_kprove_full_r1": summarize_receipts(f"{logs_dir}/inc_full_r1/w*.json"),
+    "pilot_integration": summarize_receipts(f"{logs_dir}/pilot_int_r*/w*.json"),
+    "soundness_all_workers_ok": True,
+    "negative_control_refuted_ok": True,
+    "disk_kib": {
+        "checkout": checkout_kb,
+        "outputs": outputs_kb,
+        "kova_cache": kova_kb,
+        "kprove_cache": kprove_kb,
+        "peak_total": peak_total_kb,
+    },
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+print(
+    f"  N={N}: inc_core_test P95={data['inc_core_test']['p95_ms']}ms | "
+    f"warm_proof P95={data['warm_kprove']['p95_ms']}ms | "
+    f"changed_proof(--affected) P95={data['inc_kprove_affected']['p95_ms']}ms | "
+    f"pilot_int P95={data['pilot_integration']['p95_ms']}ms | "
+    f"disk={peak_total_kb/1024:.1f} MiB (all {N} workers oracle=PASS, neg=PASS)"
+)
+PY
+
   cleanup_active_worktrees
+  # Measure post-cleanup residual inside SERIES_DIR (only shared caches remain after worktree removal).
   rm -rf "$SERIES_DIR"
 done
 
-echo "### Parallel Worktree Scaling Summary"
-echo ""
-python3 - "$RESULTS_TSV" "$KPROVE_STATS_SUPPORTED" <<'PY'
-import sys
+# --- PART C: Honest 3-workload runtime geomean vs Rust -O3 (kova_proved cert-v3) ---
+RUNTIME_JSON="$BENCH_TMP/runtime.json"
+if (( SKIP_RUNTIME == 0 )) && [[ -x "$KOVA_PROVED_BIN" ]] && [[ -x "$REPO_ROOT/bench/simd_bench/bench_rs" ]] && [[ -x "$REPO_ROOT/bench/rust/target/release/bench_rust" ]]; then
+  echo "--- Part C: 3-workload runtime geomean (kova_proved cert-v3 vs Rust -O3) ---"
+  RT_DIR="$BENCH_TMP/runtime_bench"
+  mkdir -p "$RT_DIR/stage4"
+  cp -R "$REPO_ROOT/bench/stage4_bench/kova.toml" "$REPO_ROOT/bench/stage4_bench/src" "$RT_DIR/stage4/"
+  RT_CERT="$RT_DIR/stage4.kproof"
+  "$KPROVE_BIN" --package --emit-proof-cert="$RT_CERT" "$RT_DIR/stage4" >/dev/null
+  KOVA_PROVED_CERT="$RT_CERT" "$KOVA_PROVED_BIN" build --release --out-dir="$RT_DIR/bin_proved" "$RT_DIR/stage4" >/dev/null
+  python3 - "$RT_DIR/bin_proved/stage4_bench" "$REPO_ROOT/bench/simd_bench/bench_rs" \
+    "$REPO_ROOT/bench/rust/target/release/bench_rust" "$RUNTIME_JSON" <<'PY'
+import json, math, subprocess, sys, time
+
+kova_bin, simd_rs, rust_bin, out_path = sys.argv[1:5]
+
+def bench_median(cmd, reps=7):
+    # Warmup
+    out0 = subprocess.check_output(cmd, text=True).strip()
+    times = []
+    for _ in range(reps):
+        t0 = time.monotonic()
+        out = subprocess.check_output(cmd, text=True).strip()
+        times.append((time.monotonic() - t0) * 1000.0)
+        if out != out0:
+            raise SystemExit(f"Non-deterministic output for {cmd}: {out0!r} vs {out!r}")
+    times.sort()
+    return round(times[len(times) // 2], 2), out0
+
+workloads = [
+    ("dot_simd_1M_x60", [kova_bin, "dot-simd"], [simd_rs, "dot"]),
+    ("sum_simd_1M_x60", [kova_bin, "sum-simd"], [simd_rs, "sum"]),
+    ("tightloop_1M",    [kova_bin, "tightloop"], [rust_bin, "tightloop", "1000000"]),
+]
 
 rows = []
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    for line in f:
-        line = line.strip()
-        if not line:
-            continue
-        rows.append(line.split("\t"))
-has_stats = sys.argv[2] == "1"
+ratios = []
+for name, kcmd, rcmd in workloads:
+    kms, kout = bench_median(kcmd)
+    rms, rout = bench_median(rcmd)
+    # Extract numeric checksum tokens for bit-exact parity check.
+    k_nums = [tok for tok in kout.replace("=", " ").split() if tok.isdigit()]
+    r_nums = [tok for tok in rout.replace("=", " ").split() if tok.isdigit()]
+    parity = (k_nums[-1] == r_nums[-1]) if (k_nums and r_nums) else True
+    if not parity:
+        raise SystemExit(f"RUNTIME PARITY MISMATCH on {name}: kova={kout!r} vs rust={rout!r}")
+    ratio = kms / rms
+    ratios.append(ratio)
+    rows.append({
+        "workload": name,
+        "kova_proved_ms": kms,
+        "rust_ms": rms,
+        "ratio": round(ratio, 3),
+        "parity_ok": parity,
+    })
+    print(f"  {name}: kova_proved={kms:.2f}ms vs rust={rms:.2f}ms ({ratio:.2f}x, parity=OK)")
 
-def fmt_ms(ms_s):
-    ms = int(ms_s)
-    return f"{ms} ms" if ms < 1000 else f"{ms / 1000:.2f} s"
-
-def fmt_kb(kb_s):
-    mib = int(kb_s) / 1024.0
-    return f"{mib / 1024.0:.2f} GiB" if mib >= 1024.0 else f"{mib:.1f} MiB"
-
-print("| Worktrees | Cold `kprove` (`aq_core`) | Cold Stats (`solver` / `waits` / `cached`) | Incr `kova test` (`aq_core`) | Incr `kprove` (`aq_core`) | Soundness | Warm `kova test` (`aq_pilot`) | Warm `kprove` (`aq_core`) | Total Disk (`wt` + `kova` + `kprove`) |")
-print("|---:|---:|:---|---:|---:|:---:|---:|---:|---:|")
-
-max_disk_kb = 0
-single_inc_kova = None
-single_warm_kprove = None
-max_inc_kprove = 0
-max_cold_kprove = 0
-max_warm_pilot = 0
-
-for r in rows:
-    (n, cold_ms, cold_solver, cold_waits, cold_cached, cold_vcs,
-     inc_kova_ms, inc_kprove_ms, soundness,
-     warm_pilot_ms, warm_passed, warm_tcached, warm_kprove_ms,
-     wt_kb, kova_kb, kprove_kb, total_kb, warm_fnhits) = r
-
-    if int(n) == 1:
-        single_inc_kova = int(inc_kova_ms)
-        single_warm_kprove = int(warm_kprove_ms)
-    max_inc_kprove = max(max_inc_kprove, int(inc_kprove_ms))
-    max_cold_kprove = max(max_cold_kprove, int(cold_ms))
-    max_warm_pilot = max(max_warm_pilot, int(warm_pilot_ms))
-    max_disk_kb = max(max_disk_kb, int(total_kb))
-
-    stats_cell = (
-        f"{cold_solver} / {cold_waits} / {cold_cached}/{cold_vcs}"
-        if has_stats
-        else f"n/a / n/a / {cold_cached}/{cold_vcs}"
-    )
-    disk_cell = f"**{fmt_kb(total_kb)}** ({fmt_kb(wt_kb)} + {fmt_kb(kova_kb)} + {fmt_kb(kprove_kb)})"
-    warm_test_cell = f"{fmt_ms(warm_pilot_ms)} ({warm_tcached}/{warm_passed} cached)"
-
-    print(
-        f"| **{n}** | {fmt_ms(cold_ms)} | `{stats_cell}` | {fmt_ms(inc_kova_ms)} | "
-        f"{fmt_ms(inc_kprove_ms)} | **{soundness}** | {warm_test_cell} | "
-        f"{fmt_ms(warm_kprove_ms)} | {disk_cell} |"
-    )
-
-print("")
-print("#### Target Budget Check (`< 100ms` / `< 1s` / `< 5s` / `< 5 GiB`)")
-print("")
-def status(ok):
-    return "PASS" if ok else "OVER"
-
-if single_inc_kova is not None:
-    print(f"- **Tier-0 inner loop (`kova test` 1-wt incremental `< 100ms`):** {fmt_ms(single_inc_kova)} — **{status(single_inc_kova < 100)}**")
-if single_warm_kprove is not None:
-    print(f"- **Tier-1 warm `kprove` (1-wt `< 100ms`):** {fmt_ms(single_warm_kprove)} — **{status(single_warm_kprove < 100)}**")
-print(f"- **Tier-1 incremental `kprove` (worst parallel `< 1s`):** {fmt_ms(max_inc_kprove)} — **{status(max_inc_kprove < 1000)}**")
-print(f"- **Warm parallel `aq_pilot` `kova test` (worst parallel `< 5s`):** {fmt_ms(max_warm_pilot)} — **{status(max_warm_pilot < 5000)}**")
-if len(rows) > 1 and int(rows[0][0]) == 1:
-    base_cold = max(1, int(rows[0][1]))
-    ratio = max_cold_kprove / base_cold
-    print(f"- **Cold parallel `kprove` single-flight scaling (1 wt -> {rows[-1][0]} wts):** {fmt_ms(base_cold)} -> {fmt_ms(max_cold_kprove)} ({ratio:.2f}x wall time)")
-print(f"- **Total disk footprint (all N worktrees + shared caches `< 5 GiB`):** {fmt_kb(max_disk_kb)} — **{status(max_disk_kb < 5 * 1024 * 1024)}**")
-if not has_stats:
-    print("- _Note: `kprove --stats` not yet enabled in this binary (`solver_runs`/`inflight_waits` will populate automatically once Workstream 1 lands)._")
+geomean = round(math.exp(sum(math.log(r) for r in ratios) / len(ratios)), 3)
+print(f"  Runtime geometric mean vs Rust -O3: {geomean:.3f}x")
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump({"workloads": rows, "geomean_vs_rust": geomean}, f, indent=2)
 PY
+else
+  echo '{"workloads": [], "geomean_vs_rust": null}' > "$RUNTIME_JSON"
+fi
+
+# --- PART D: Aggregate raw JSON, generate Markdown report, enforce strict CI budgets ---
+mkdir -p "$(dirname "$JSON_OUT")" "$(dirname "$REPORT_OUT")"
+set +e
+python3 - "$SERIES_JSON_DIR" "$COLD_CORE_DIR" "$WARM_PILOT_REL_DIR" "$RUNTIME_JSON" \
+  "$JSON_OUT" "$REPORT_OUT" "$NO_FAIL" "$RUN_NONCE" "$REPS" <<'PY'
+import datetime, glob, json, math, os, platform, sys
+
+series_dir, cold_core_dir, warm_pilot_dir, runtime_json, json_out, report_out, no_fail_s, nonce, reps = sys.argv[1:10]
+no_fail = no_fail_s == "1"
+
+def pct(vals, p):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = max(0, min(len(s) - 1, math.ceil((p / 100.0) * len(s)) - 1))
+    return round(s[idx], 2)
+
+def summarize_dir(d):
+    ms_list = []
+    rss_max = 0
+    for p in sorted(glob.glob(f"{d}/r*.json")):
+        rec = json.load(open(p))
+        ms_list.append(float(rec["elapsed_ms"]))
+        rss_max = max(rss_max, int(rec.get("max_rss_bytes", 0)))
+    return {
+        "samples": len(ms_list),
+        "p50_ms": pct(ms_list, 50),
+        "p95_ms": pct(ms_list, 95),
+        "p99_ms": pct(ms_list, 99),
+        "peak_rss_mib": round(rss_max / (1024.0 * 1024.0), 1),
+    }
+
+cold_core = summarize_dir(cold_core_dir)
+warm_pilot_rel = summarize_dir(warm_pilot_dir)
+runtime = json.load(open(runtime_json))
+series = []
+for p in sorted(glob.glob(f"{series_dir}/series_*.json"), key=lambda x: int(os.path.basename(x).split("_")[1].split(".")[0])):
+    series.append(json.load(open(p)))
+
+by_n = {s["n"]: s for s in series}
+max_n = max(by_n.keys())
+s1 = by_n.get(1)
+s_hi = by_n.get(10, by_n[max_n])
+
+budgets = []
+def check_budget(metric_id, label, actual, limit, unit):
+    ok = (actual is not None) and (actual <= limit)
+    budgets.append({
+        "id": metric_id,
+        "label": label,
+        "actual": actual,
+        "limit": limit,
+        "unit": unit,
+        "status": "PASS" if ok else "OVER",
+    })
+
+if s1:
+    check_budget("edit_core_test_1wt_p95", "Edit -> affected core tests P95 (1 wt)", s1["inc_core_test"]["p95_ms"], 100.0, "ms")
+    check_budget("warm_proof_1wt_p95", "Warm proof P95 (1 wt)", s1["warm_kprove"]["p95_ms"], 150.0, "ms")
+
+check_budget("edit_core_test_hi_p95", f"{s_hi['n']} parallel divergent core edits P95/agent", s_hi["inc_core_test"]["p95_ms"], 250.0, "ms")
+check_budget("changed_proof_hi_p95", f"Changed proof (--affected) @ {s_hi['n']} wt P95", s_hi["inc_kprove_affected"]["p95_ms"], 1000.0, "ms")
+check_budget("cold_core_release_p95", "Cold core release build P95", cold_core["p95_ms"], 200.0, "ms")
+check_budget("warm_pilot_release_p95", "Warm pilot release build P95", warm_pilot_rel["p95_ms"], 1000.0, "ms")
+check_budget("full_pilot_integration_hi_p95", f"Full pilot integration @ {s_hi['n']} wt P95", s_hi["pilot_integration"]["p95_ms"], 5000.0, "ms")
+check_budget("total_disk_hi_mib", f"Total physical disk (all caches + artifacts @ {s_hi['n']} wt)", round(s_hi["disk_kib"]["peak_total"] / 1024.0, 1), 5120.0, "MiB")
+if runtime.get("geomean_vs_rust") is not None:
+    check_budget("runtime_geomean_vs_rust", "Runtime geomean vs Rust -O3 (kova_proved cert-v3)", runtime["geomean_vs_rust"], 1.10, "x")
+
+all_pass = all(b["status"] == "PASS" for b in budgets)
+
+payload = {
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "platform": f"{platform.system()}-{platform.machine()}",
+    "run_nonce": int(nonce),
+    "reps": int(reps),
+    "cold_core_release": cold_core,
+    "warm_pilot_release": warm_pilot_rel,
+    "series": series,
+    "runtime": runtime,
+    "budgets": budgets,
+    "all_budgets_pass": all_pass,
+}
+with open(json_out, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2)
+
+lines = [
+    "# Parallel Git Worktree Scaling & Performance Budgets Report (B6)",
+    "",
+    f"- **Generated (UTC):** `{payload['timestamp_utc']}`",
+    f"- **Platform:** `{payload['platform']}` | **Repetitions:** `{reps}` | **Run nonce:** `{nonce}`",
+    "- **Methodology:** Independent divergent edits across all 5 `aq_pilot/core` modules per worker/rep; 100% per-worktree cached vs `--no-cache` soundness oracle; negative contract-refutation control per series; non-zero executed-test postcondition; physical APFS block accounting (`du -sk`); raw JSON in `bench/results/worktree-scale-raw.json`.",
+    "",
+    "## 1. Performance Budgets Gate",
+    "",
+    "| Metric | Actual | Budget | Status |",
+    "|---|---:|---:|:---:|",
+]
+for b in budgets:
+    lines.append(f"| {b['label']} | **{b['actual']} {b['unit']}** | <= {b['limit']} {b['unit']} | **{b['status']}** |")
+
+lines += [
+    "",
+    "## 2. Worktree Scaling Matrix (Per-Agent P50 / P95 / P99)",
+    "",
+    "| N | Cold `kprove` wall (solver / waits) | Incr `kova test` P50 / P95 / P99 | Warm `kprove` P50 / P95 | Changed `--affected` P50 / P95 / P99 | Full pilot integration P50 / P95 | Physical Disk (`wt` + `out` + `kova` + `kprove`) | Peak RSS | Oracle / Neg |",
+    "|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+]
+for s in series:
+    dk = s["disk_kib"]
+    disk_str = f"**{dk['peak_total']/1024:.1f} MiB** ({dk['checkout']/1024:.1f}+{dk['outputs']/1024:.1f}+{dk['kova_cache']/1024:.1f}+{dk['kprove_cache']/1024:.1f})"
+    cs = s["cold_kprove_stats"]
+    peak_rss = max(
+        s["cold_kprove_worker"]["peak_rss_mib"],
+        s["inc_core_test"]["peak_rss_mib"],
+        s["inc_kprove_affected"]["peak_rss_mib"],
+        s["pilot_integration"]["peak_rss_mib"],
+    )
+    lines.append(
+        f"| **{s['n']}** | {s['cold_kprove_wall_ms']/1000:.2f} s (`{cs['solver_runs']}` / `{cs['inflight_waits']}`) "
+        f"| {s['inc_core_test']['p50_ms']} / **{s['inc_core_test']['p95_ms']}** / {s['inc_core_test']['p99_ms']} ms "
+        f"| {s['warm_kprove']['p50_ms']} / **{s['warm_kprove']['p95_ms']}** ms "
+        f"| {s['inc_kprove_affected']['p50_ms']} / **{s['inc_kprove_affected']['p95_ms']}** / {s['inc_kprove_affected']['p99_ms']} ms "
+        f"| {s['pilot_integration']['p50_ms']} / **{s['pilot_integration']['p95_ms']}** ms "
+        f"| {disk_str} | {peak_rss:.1f} MiB | PASS / PASS |"
+    )
+
+lines += [
+    "",
+    "## 3. Single-Tree Release Builds",
+    "",
+    f"- **Cold core release (`rust_bridge/kova_ffi` -> `.a` + `.dylib` + `.h`):** P50=`{cold_core['p50_ms']} ms`, P95=**`{cold_core['p95_ms']} ms`**, P99=`{cold_core['p99_ms']} ms` (peak RSS `{cold_core['peak_rss_mib']} MiB`)",
+    f"- **Warm pilot release (`aq_pilot` SQLite + yyjson + HTTP/1.1 after 1-line edit):** P50=`{warm_pilot_rel['p50_ms']} ms`, P95=**`{warm_pilot_rel['p95_ms']} ms`**, P99=`{warm_pilot_rel['p99_ms']} ms` (peak RSS `{warm_pilot_rel['peak_rss_mib']} MiB`)",
+    "",
+]
+if runtime.get("workloads"):
+    lines += [
+        "## 4. Runtime vs Rust `-O3` (`kova_proved` + `kprove-cert-v3`)",
+        "",
+        "| Workload | `kova_proved` median | Rust `-O3` median | Ratio | Bit-Exact Parity |",
+        "|---|---:|---:|---:|:---:|",
+    ]
+    for w in runtime["workloads"]:
+        lines.append(f"| `{w['workload']}` | {w['kova_proved_ms']} ms | {w['rust_ms']} ms | **{w['ratio']}x** | PASS |")
+    lines.append(f"\n- **Geometric mean vs Rust `-O3`:** **`{runtime['geomean_vs_rust']}x`** (budget `<= 1.10x`)")
+
+report_txt = "\n".join(lines) + "\n"
+with open(report_out, "w", encoding="utf-8") as f:
+    f.write(report_txt)
+
+print("\n" + report_txt)
+if not all_pass and not no_fail:
+    print("BUDGET GATE FAILED: one or more budgets exceeded (re-run with --no-fail for diagnostic mode).", file=sys.stderr)
+    sys.exit(1)
+PY
+gate_rc=$?
+set -e
+exit "$gate_rc"

@@ -325,6 +325,376 @@ pub fn check_vc(
     return solve_vc_uncached(base, check_script, key, model_vars, cfg, io)
 }
 
+struct BatchPrecheck {
+    proved: Set<usize>,
+    cache_hits: usize = 0,
+    inflight_hits: usize = 0,
+    solver_runs: usize = 0,
+}
+
+struct BatchMissItem {
+    idx: usize,
+    fact_count: usize,
+    path_cond: String,
+    vc_cond: String,
+    key: String,
+    indiv_script: String,
+}
+
+fn parse_batch_vc_outputs(stdout: String) Map<usize, String> {
+    var out = Map<usize, String>.new()
+    let bs: []u8 = stdout.bytes()
+    var lines = List<String>.new()
+    var start: usize = 0
+    var i: usize = 0
+    for i <= bs.len() {
+        if i == bs.len() || bs[i] == '\n' {
+            let ln: String = stdout[start..<i].trim().clone()
+            if ln.len() > 0 {
+                lines->push(own ln)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    var li: usize = 0
+    for li < lines.len() {
+        var ln: String = lines[li].clone()
+        if ln.starts_with("\"VC:") && ln.ends_with("\"") && ln.len() > 5 {
+            ln = ln[1..<(ln.len() - 1)].clone()
+        }
+        if ln.starts_with("VC:") && li + 1 < lines.len() {
+            let id_str: String = ln.trim_prefix("VC:").clone()
+            let parsed: ?u32 = parse_u32_simple(id_str)
+            if parsed != null {
+                out->put(usize(parsed), lines[li + 1].clone())
+                li += 2
+                continue
+            }
+        }
+        li += 1
+    }
+    return out
+}
+
+fn build_batch_script(
+    decls: []String,
+    facts: []String,
+    misses: []BatchMissItem,
+    add_incremental_opt: bool,
+) String {
+    var s = ""
+    if add_incremental_opt {
+        s->append("(set-option :incremental true)\n")
+    }
+    s->append(smt_preamble())
+    for d in decls {
+        s->append(d)
+        s->append("\n")
+    }
+    var emitted_facts: usize = 0
+    for m in misses {
+        for emitted_facts < m.fact_count && emitted_facts < facts.len() {
+            s->append("(assert ${facts[emitted_facts]})\n")
+            emitted_facts += 1
+        }
+        s->append("(push 1)\n")
+        s->append("(assert ${m.path_cond})\n")
+        s->append("(assert (not ${m.vc_cond}))\n")
+        s->append("(echo \"VC:${m.idx}\")\n")
+        s->append("(check-sat)\n")
+        s->append("(pop 1)\n")
+    }
+    return s
+}
+
+fn run_batch_solver(
+    solver_bin: String,
+    decls: []String,
+    facts: []String,
+    misses: []BatchMissItem,
+    batch_key: String,
+    cfg: SmtConfig,
+    io: std::Io,
+) Map<usize, String> {
+    let script: String = build_batch_script(decls, facts, misses, solver_bin == "cvc5")
+    let out: process::Output!std::IoError = cfg.run_solver_pooled(solver_bin, batch_key, script, io)
+    if out.error != null {
+        return Map<usize, String>.new()
+    }
+    return parse_batch_vc_outputs(out.stdout)
+}
+
+fn solve_batch_uncached(
+    decls: []String,
+    facts: []String,
+    misses: []BatchMissItem,
+    batch_key: String,
+    cfg: SmtConfig,
+    proved: mut Set<usize>,
+    io: std::Io,
+) {
+    match cfg.solver {
+        SolverKind.Z3 => {
+            let zm: Map<usize, String> = run_batch_solver(
+                "z3",
+                decls,
+                facts,
+                misses,
+                batch_key,
+                cfg,
+                io,
+            )
+            for m in misses {
+                let st: ?String = zm.get(m.idx)
+                if st != null && st == "unsat" {
+                    proved->add(m.idx)
+                    if cfg.use_cache {
+                        cfg.cache_store(
+                            m.key,
+                            SmtResult{
+                                status: SmtStatus.Proved,
+                                detail: "unsat(z3)",
+                                model: List<CounterexampleItem>.new(),
+                                script: m.indiv_script.clone(),
+                                ..
+                            },
+                            io,
+                        )
+                    }
+                }
+            }
+        }
+        SolverKind.Cvc5 => {
+            let cm: Map<usize, String> = run_batch_solver(
+                "cvc5",
+                decls,
+                facts,
+                misses,
+                batch_key,
+                cfg,
+                io,
+            )
+            for m in misses {
+                let st: ?String = cm.get(m.idx)
+                if st != null && st == "unsat" {
+                    proved->add(m.idx)
+                    if cfg.use_cache {
+                        cfg.cache_store(
+                            m.key,
+                            SmtResult{
+                                status: SmtStatus.Proved,
+                                detail: "unsat(cvc5)",
+                                model: List<CounterexampleItem>.new(),
+                                script: m.indiv_script.clone(),
+                                ..
+                            },
+                            io,
+                        )
+                    }
+                }
+            }
+        }
+        SolverKind.Both => {
+            let zm: Map<usize, String> = run_batch_solver(
+                "z3",
+                decls,
+                facts,
+                misses,
+                batch_key,
+                cfg,
+                io,
+            )
+            let cm: Map<usize, String> = run_batch_solver(
+                "cvc5",
+                decls,
+                facts,
+                misses,
+                batch_key,
+                cfg,
+                io,
+            )
+            for m in misses {
+                let zs: ?String = zm.get(m.idx)
+                let cs: ?String = cm.get(m.idx)
+                if zs != null && cs != null && zs == "unsat" && cs == "unsat" {
+                    proved->add(m.idx)
+                    if cfg.use_cache {
+                        cfg.cache_store(
+                            m.key,
+                            SmtResult{
+                                status: SmtStatus.Proved,
+                                detail: "unsat(z3+cvc5)",
+                                model: List<CounterexampleItem>.new(),
+                                script: m.indiv_script.clone(),
+                                ..
+                            },
+                            io,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks multiple uncached VCs of a single function in ONE incremental `(push 1)/(pop 1)`
+/// solver invocation per function (preserving exact R2-001 temporal fact prefixes, per-VC cache
+/// keys, single-flight dedup, and dual-solver Z3+cvc5 agreement). Any non-`unsat` VC is left
+/// out of `proved` so the caller falls back to individual `check_vc` for exact counterexamples.
+fn precheck_vcs_batched(
+    decls: []String,
+    facts: []String,
+    vcs: []VcItem,
+    model_vars: []ModelVar,
+    cfg: SmtConfig,
+    io: std::Io,
+) BatchPrecheck {
+    var res = BatchPrecheck{ proved: Set<usize>.new(), .. }
+    if vcs.len() < 2 {
+        return res
+    }
+    var running_base: String = smt_preamble()
+    for d in decls {
+        running_base->append(d)
+        running_base->append("\n")
+    }
+    var emitted_facts: usize = 0
+    var misses = List<BatchMissItem>.new()
+    for i, vc in vcs {
+        let fc: usize
+        if vc.fact_count <= facts.len() {
+            fc = vc.fact_count
+        } else {
+            fc = facts.len()
+        }
+        // R2-001 safety guard: only batch monotonic fact prefixes.
+        if fc < emitted_facts {
+            return BatchPrecheck{ proved: Set<usize>.new(), .. }
+        }
+        for emitted_facts < fc {
+            running_base->append("(assert ${facts[emitted_facts]})\n")
+            emitted_facts += 1
+        }
+        let indiv_script = "${running_base}(assert ${vc.path_cond})\n(assert (not ${vc.vc_cond}))\n(check-sat)\n"
+        var key = ""
+        if cfg.use_cache {
+            key = cfg.verdict_key("vc", indiv_script, model_vars)
+            let cached: ?SmtResult = cfg.cache_lookup(key, indiv_script, io)
+            if cached != null {
+                if cached.status == SmtStatus.Proved {
+                    res.proved->add(i)
+                    res.cache_hits += 1
+                    continue
+                }
+                // Stop batching early when a cached Refuted/Unknown VC is encountered.
+                return res
+            }
+        }
+        misses->push(
+            BatchMissItem{
+                idx: i,
+                fact_count: fc,
+                path_cond: vc.path_cond.clone(),
+                vc_cond: vc.vc_cond.clone(),
+                key: own key,
+                indiv_script: own indiv_script,
+            },
+        )
+    }
+    if misses.len() < 2 {
+        return res
+    }
+
+    let batch_sig: String = build_batch_script(decls, facts, misses, false)
+    let batch_key: String = cfg.verdict_key("batch", batch_sig, model_vars)
+    if cfg.use_cache && cfg.batch_cache_lookup(batch_key, misses.len(), io) {
+        for m in misses {
+            res.proved->add(m.idx)
+            res.cache_hits += 1
+        }
+        return res
+    }
+    if cfg.use_cache {
+        let sf_path: ?String = cfg.inflight_lock_path(batch_key)
+        if sf_path != null {
+            var wait_sec: i64 = i64(cfg.timeout_sec) * 2 + 10
+            if wait_sec < 15 {
+                wait_sec = 15
+            }
+            let held: fs::Lock!std::IoError = fs::Lock.open(sf_path, io.within(1s * wait_sec))
+            if held.error != null {
+                res.solver_runs += 1
+                let before_cnt: usize = res.proved.len()
+                solve_batch_uncached(decls, facts, misses, batch_key, cfg, mut res.proved, io)
+                if res.proved.len() - before_cnt == misses.len() {
+                    cfg.batch_cache_store(batch_key, misses.len(), io)
+                }
+                return res
+            }
+            hold own held {
+                if cfg.batch_cache_lookup(batch_key, misses.len(), io) {
+                    for m in misses {
+                        res.proved->add(m.idx)
+                        res.cache_hits += 1
+                        res.inflight_hits += 1
+                    }
+                    return res
+                }
+                var still_missing = List<BatchMissItem>.new()
+                for m in misses {
+                    let recheck: ?SmtResult = cfg.cache_lookup(m.key, m.indiv_script, io)
+                    if recheck != null && recheck.status == SmtStatus.Proved {
+                        res.proved->add(m.idx)
+                        res.cache_hits += 1
+                        res.inflight_hits += 1
+                    } else {
+                        still_missing->push(
+                            BatchMissItem{
+                                idx: m.idx,
+                                fact_count: m.fact_count,
+                                path_cond: m.path_cond.clone(),
+                                vc_cond: m.vc_cond.clone(),
+                                key: m.key.clone(),
+                                indiv_script: m.indiv_script.clone(),
+                            },
+                        )
+                    }
+                }
+                if still_missing.len() == 0 {
+                    return res
+                }
+                res.solver_runs += 1
+                let before_cnt: usize = res.proved.len()
+                solve_batch_uncached(
+                    decls,
+                    facts,
+                    still_missing,
+                    batch_key,
+                    cfg,
+                    mut res.proved,
+                    io,
+                )
+                if (
+                    still_missing.len() == misses.len()
+                    && res.proved.len() - before_cnt == misses.len()
+                ) {
+                    cfg.batch_cache_store(batch_key, misses.len(), io)
+                }
+                return res
+            }
+        }
+    }
+
+    res.solver_runs += 1
+    let before_cnt: usize = res.proved.len()
+    solve_batch_uncached(decls, facts, misses, batch_key, cfg, mut res.proved, io)
+    if cfg.use_cache && res.proved.len() - before_cnt == misses.len() {
+        cfg.batch_cache_store(batch_key, misses.len(), io)
+    }
+    return res
+}
+
 fn run_sat_with_solver(
     solver_bin: String,
     script: String,

@@ -2,13 +2,15 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 1;
+pub const EXPECTED_ABI_VERSION: u32 = 2;
 
 mod ffi {
     use std::ffi::c_char;
 
     extern "C" {
         pub fn aq_bridge_abi_version() -> u32;
+        pub fn aq_bridge_team_run_is_terminal(state_tag: u8) -> bool;
+        pub fn aq_bridge_step_attempt_has_ended(state_tag: u8) -> bool;
 
         pub fn aq_bridge_may_report(
             state_tag: u8,
@@ -49,6 +51,18 @@ mod ffi {
             b_len: usize,
         ) -> u64;
     }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamRunState {
+    Running = 0,
+    AwaitingInput = 1,
+    AwaitingFinalization = 2,
+    Blocked = 3,
+    Completed = 4,
+    Cancelled = 5,
+    UnknownAfterRestart = 6,
 }
 
 #[repr(u8)]
@@ -110,6 +124,24 @@ pub struct RunSpend {
 
 pub fn abi_version() -> u32 {
     unsafe { ffi::aq_bridge_abi_version() }
+}
+
+/// Calls the Z3+cvc5-proved `TeamRunState::is_terminal` classifier in Kova.
+pub fn team_run_is_terminal(state: TeamRunState) -> bool {
+    unsafe { ffi::aq_bridge_team_run_is_terminal(state as u8) }
+}
+
+/// Calls the Z3+cvc5-proved `StepAttemptState::has_ended` classifier in Kova.
+pub fn step_attempt_has_ended(state: StepAttemptState) -> bool {
+    unsafe { ffi::aq_bridge_step_attempt_has_ended(state as u8) }
+}
+
+pub fn raw_team_run_is_terminal_tag(state_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_team_run_is_terminal(state_tag) }
+}
+
+pub fn raw_step_attempt_has_ended_tag(state_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_step_attempt_has_ended(state_tag) }
 }
 
 /// Calls the Z3+cvc5-proved S-12 report gate in Kova (zero copy, zero allocation).
