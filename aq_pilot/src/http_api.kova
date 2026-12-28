@@ -1,0 +1,339 @@
+//! HTTP/1.1 JSON API dispatch wiring `yyjson` + Z3-proved `aq_core` + SQLite WAL `AqStore`.
+
+import aq_core
+import yyjson
+import std
+
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub host: String,
+    pub has_origin: bool,
+    pub content_length: u64,
+    pub body: String,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+fn finalize_writer(status: u16, w: yyjson::JsonWriter) HttpResponse {
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return HttpResponse{ status: 500, body: """{"ok":false,"error":"json_encode_failed"}""" }
+    }
+    return HttpResponse{ status: status, body: own encoded }
+}
+
+pub fn json_error(status: u16, code: String) HttpResponse {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return HttpResponse{ status: status, body: """{"ok":false,"error":"internal_error"}""" }
+    }
+    w->set_bool("ok", false)
+    w->set_str("error", code)
+    return finalize_writer(status, w)
+}
+
+fn (err: StoreError).to_http_response() HttpResponse {
+    match err {
+        StoreError.NotFound => return json_error(404, "not_found")
+        StoreError.Forbidden => return json_error(403, "forbidden")
+        StoreError.Conflict => return json_error(409, "conflict")
+        StoreError.InvalidInput => return json_error(400, "invalid_input")
+        StoreError.Constraint => return json_error(409, "constraint_violation")
+        StoreError.RateLimited => return json_error(429, "rate_limited")
+        StoreError.Sql => return json_error(500, "store_error")
+    }
+}
+
+fn action_name(a: ?aq_core::AgentAction) String {
+    if a == null {
+        return "none"
+    }
+    match a {
+        aq_core::AgentAction.DelegateTask => return "delegate_task"
+        aq_core::AgentAction.SpawnWorker => return "spawn_worker"
+        aq_core::AgentAction.SetUpAgents => return "set_up_agents"
+        aq_core::AgentAction.DeleteTeam => return "delete_team"
+        aq_core::AgentAction.ChangeSettings => return "change_settings"
+        aq_core::AgentAction.KeepColumns => return "keep_columns"
+        aq_core::AgentAction.ReviewLessons => return "review_lessons"
+        aq_core::AgentAction.GuideUser => return "guide_user"
+        aq_core::AgentAction.RecoverAgent => return "recover_agent"
+        aq_core::AgentAction.EndWorkerSession => return "end_worker_session"
+        aq_core::AgentAction.RelayQuestion => return "relay_question"
+        aq_core::AgentAction.CrossProjectRead => return "cross_project_read"
+        aq_core::AgentAction.ReadProjectSummary => return "read_project_summary"
+    }
+}
+
+fn deny_reason_name(r: aq_core::AuthDenyReason) String {
+    match r {
+        aq_core::AuthDenyReason.Allowed => return "allowed"
+        aq_core::AuthDenyReason.Archived => return "archived"
+        aq_core::AuthDenyReason.CrossProjectDenied => return "cross_project_denied"
+        aq_core::AuthDenyReason.NeedsProject => return "needs_project"
+        aq_core::AuthDenyReason.InsufficientKind => return "insufficient_kind"
+    }
+}
+
+fn attempt_state_name(st: aq_core::StepAttemptState) String {
+    match st {
+        aq_core::StepAttemptState.Entering => return "entering"
+        aq_core::StepAttemptState.Running => return "running"
+        aq_core::StepAttemptState.Checking => return "checking"
+        aq_core::StepAttemptState.Waiting => return "waiting"
+        aq_core::StepAttemptState.Completed => return "completed"
+        aq_core::StepAttemptState.Skipped => return "skipped"
+        aq_core::StepAttemptState.Failed => return "failed"
+        aq_core::StepAttemptState.CancelledNotDelivered => return "cancelled_not_delivered"
+        aq_core::StepAttemptState.UnknownAfterRestart => return "unknown_after_restart"
+    }
+}
+
+fn opt_str_field(doc: yyjson::JsonDoc, key: String) ?String!yyjson::JsonError {
+    if !doc.has_key(key) || doc.is_null(key) {
+        return null
+    }
+    return try doc.get_req_str(key)
+}
+
+fn opt_bool_field(doc: yyjson::JsonDoc, key: String, fallback: bool) bool!yyjson::JsonError {
+    if !doc.has_key(key) || doc.is_null(key) {
+        return fallback
+    }
+    return try doc.get_req_bool(key)
+}
+
+fn handle_health() HttpResponse {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return json_error(500, "json_encode_failed")
+    }
+    w->set_bool("ok", true)
+    w->set_str("service", "aq_pilot")
+    return finalize_writer(200, w)
+}
+
+fn (s: mut AqStore)->handle_authorize(body: String) HttpResponse {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc.error != null {
+        return json_error(400, "invalid_json")
+    }
+    let tool_name: String!yyjson::JsonError = doc.get_req_str("tool_name")
+    if tool_name.error != null {
+        return json_error(400, "missing_tool_name")
+    }
+    let target_proj: ?String!yyjson::JsonError = opt_str_field(doc, "target_project_id")
+    if target_proj.error != null {
+        return json_error(400, "invalid_target_project_id")
+    }
+    let agent_id: ?String!yyjson::JsonError = opt_str_field(doc, "agent_id")
+    if agent_id.error != null {
+        return json_error(400, "invalid_agent_id")
+    }
+    let agent_kind_s: ?String!yyjson::JsonError = opt_str_field(doc, "agent_kind")
+    if agent_kind_s.error != null {
+        return json_error(400, "invalid_agent_kind")
+    }
+
+    let action: ?aq_core::AgentAction = aq_core::action_behind_tool(tool_name)
+    let dec: aq_core::AuthDecision
+    if agent_id != null {
+        let store_dec: aq_core::AuthDecision!StoreError = s->authorize_agent_tool(
+            agent_id,
+            tool_name,
+            target_proj,
+        )
+        if store_dec.error != null {
+            return store_dec.error.to_http_response()
+        }
+        dec = store_dec
+    } else if agent_kind_s != null {
+        let kind: ?aq_core::AgentKind = aq_core::parse_agent_kind(agent_kind_s)
+        if kind == null {
+            return json_error(400, "invalid_agent_kind")
+        }
+        let actor_proj: ?String!yyjson::JsonError = opt_str_field(doc, "actor_project_id")
+        if actor_proj.error != null {
+            return json_error(400, "invalid_actor_project_id")
+        }
+        let archived: bool!yyjson::JsonError = opt_bool_field(doc, "archived", false)
+        if archived.error != null {
+            return json_error(400, "invalid_archived")
+        }
+        if action == null {
+            if archived {
+                dec = aq_core::AuthDecision{
+                    allowed: false,
+                    code: aq_core::AuthDenyReason.Archived,
+                }
+            } else {
+                dec = aq_core::AuthDecision{ allowed: true, code: aq_core::AuthDenyReason.Allowed }
+            }
+        } else {
+            dec = kind.authorize_action(actor_proj, archived, action, target_proj)
+        }
+    } else {
+        return json_error(400, "missing_agent")
+    }
+
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return json_error(500, "json_encode_failed")
+    }
+    w->set_bool("ok", true)
+    w->set_bool("allowed", dec.allowed)
+    w->set_str("action", action_name(action))
+    w->set_str("reason", deny_reason_name(dec.code))
+    return finalize_writer(200, w)
+}
+
+fn (s: mut AqStore)->handle_report(body: String) HttpResponse {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc.error != null {
+        return json_error(400, "invalid_json")
+    }
+    let attempt_id: String!yyjson::JsonError = doc.get_req_str("attempt_id")
+    let caller_agent_id: String!yyjson::JsonError = doc.get_req_str("caller_agent_id")
+    let caller_exec_id: String!yyjson::JsonError = doc.get_req_str("caller_exec_id")
+    let summary: String!yyjson::JsonError = doc.get_req_str("summary")
+    let needs_input: bool!yyjson::JsonError = opt_bool_field(doc, "needs_input", false)
+    let now_ms: u64!yyjson::JsonError = doc.get_req_u64("now_ms")
+    if (
+        attempt_id.error != null
+        || caller_agent_id.error != null
+        || caller_exec_id.error != null
+        || summary.error != null
+        || needs_input.error != null
+        || now_ms.error != null
+    ) {
+        return json_error(400, "invalid_report_fields")
+    }
+
+    let res: ReportOutcome!StoreError = s->report_team_step(
+        attempt_id,
+        caller_agent_id,
+        caller_exec_id,
+        summary,
+        needs_input,
+        now_ms,
+    )
+    if res.error != null {
+        return res.error.to_http_response()
+    }
+
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return json_error(500, "json_encode_failed")
+    }
+    w->set_bool("ok", true)
+    w->set_str("attempt_id", res.attempt_id)
+    w->set_str("state", attempt_state_name(res.new_state))
+    w->set_u64("report_revision", u64(res.report_revision))
+    return finalize_writer(200, w)
+}
+
+fn (s: mut AqStore)->handle_message(body: String) HttpResponse {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc.error != null {
+        return json_error(400, "invalid_json")
+    }
+    let message_id: String!yyjson::JsonError = doc.get_req_str("message_id")
+    let run_id: String!yyjson::JsonError = doc.get_req_str("run_id")
+    let from_node: String!yyjson::JsonError = doc.get_req_str("from_node")
+    let to_node: String!yyjson::JsonError = doc.get_req_str("to_node")
+    let msg_body: String!yyjson::JsonError = doc.get_req_str("body")
+    let now_ms: u64!yyjson::JsonError = doc.get_req_u64("now_ms")
+    if (
+        message_id.error != null
+        || run_id.error != null
+        || from_node.error != null
+        || to_node.error != null
+        || msg_body.error != null
+        || now_ms.error != null
+    ) {
+        return json_error(400, "invalid_message_fields")
+    }
+
+    let res: !StoreError = s->send_team_message(
+        message_id,
+        run_id,
+        from_node,
+        to_node,
+        msg_body,
+        now_ms,
+    )
+    if res.error != null {
+        return res.error.to_http_response()
+    }
+
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return json_error(500, "json_encode_failed")
+    }
+    w->set_bool("ok", true)
+    w->set_str("message_id", message_id)
+    return finalize_writer(200, w)
+}
+
+/// Applies Z3-proved security gates (`Host`, `Origin`, body size) BEFORE route dispatch.
+pub fn (s: mut AqStore)->dispatch_http_request(req: HttpRequest) HttpResponse {
+    let host_ok: bool = is_loopback_host(req.host)
+    let mutating: bool = is_mutating_method(req.method)
+    let sec: u16 = check_request_security(
+        host_ok,
+        req.has_origin,
+        mutating,
+        req.content_length,
+        MAX_HTTP_BODY_BYTES,
+    )
+    if sec != 200 {
+        if !host_ok {
+            return json_error(403, "forbidden_host")
+        }
+        if !is_allowed_origin(req.has_origin, mutating) {
+            return json_error(403, "forbidden_origin")
+        }
+        return json_error(413, "payload_too_large")
+    }
+    if !check_body_size(u64(req.body.len()), MAX_HTTP_BODY_BYTES) {
+        return json_error(413, "payload_too_large")
+    }
+
+    let route_path: String
+    let q_cut: ?std::Cut = req.path.cut("?")
+    if q_cut != null {
+        route_path = q_cut.before
+    } else {
+        route_path = req.path
+    }
+
+    if route_path == "/v1/health" {
+        if req.method != "GET" {
+            return json_error(405, "method_not_allowed")
+        }
+        return handle_health()
+    }
+    if route_path == "/v1/authorize" {
+        if req.method != "POST" {
+            return json_error(405, "method_not_allowed")
+        }
+        return s->handle_authorize(req.body)
+    }
+    if route_path == "/v1/report" {
+        if req.method != "POST" {
+            return json_error(405, "method_not_allowed")
+        }
+        return s->handle_report(req.body)
+    }
+    if route_path == "/v1/message" {
+        if req.method != "POST" {
+            return json_error(405, "method_not_allowed")
+        }
+        return s->handle_message(req.body)
+    }
+    return json_error(404, "not_found")
+}

@@ -116,12 +116,33 @@ fn read_wal_db(db_path: String) !SqlError {
     testing::expect(sel->col_text(0) == "hello-from-kova-sqlite")
 }
 
+fn (db: mut Db)->insert_with_linear_tx(sql: String, do_commit: bool) !SqlError {
+    let tx: TxToken = try db->begin_tx()
+    let ins: !SqlError = db->exec(sql)
+    if ins.error != null {
+        try db->rollback_tx(tx)
+        return ins.error
+    }
+    if do_commit {
+        try db->commit_tx(tx)
+    } else {
+        try db->rollback_tx(tx)
+    }
+}
+
+test "sqlite linear TxToken commit and rollback" {
+    var db: Db = try Db.open_memory()
+    try db->exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL);")
+    try db->insert_with_linear_tx("INSERT INTO kv(k, v) VALUES ('a', 1);", true)
+    try db->insert_with_linear_tx("INSERT INTO kv(k, v) VALUES ('b', 2);", false)
+    var sel: Stmt = try db->prepare("SELECT COUNT(*) FROM kv;")
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(sel->col_i64(0) == 1)
+}
+
 test "sqlite on-disk WAL mode persists across reopen" (io: std::Io) {
-    let db_path = "/tmp/kova_sqlite_wal_test.db"
-    let r1: !std::IoError = fs::remove(db_path, io)
-    let r2: !std::IoError = fs::remove("${db_path}-wal", io)
-    let r3: !std::IoError = fs::remove("${db_path}-shm", io)
-    if r1.error != null || r2.error != null || r3.error != null {}
+    let tmp_dir: String = try fs::mkdtemp(io)
+    let db_path: String = "${tmp_dir}/kova_sqlite_wal_test.db"
 
     try write_wal_db(db_path)
     try read_wal_db(db_path)
@@ -129,5 +150,6 @@ test "sqlite on-disk WAL mode persists across reopen" (io: std::Io) {
     let c1: !std::IoError = fs::remove(db_path, io)
     let c2: !std::IoError = fs::remove("${db_path}-wal", io)
     let c3: !std::IoError = fs::remove("${db_path}-shm", io)
-    if c1.error != null || c2.error != null || c3.error != null {}
+    let c4: !std::IoError = fs::remove(tmp_dir, io)
+    if c1.error != null || c2.error != null || c3.error != null || c4.error != null {}
 }

@@ -1,0 +1,250 @@
+import std::testing
+
+test "parse valid object with strings, escapes, unicode, integers, booleans, and nulls" {
+    let payload = "{\"str\":\"hello \\\"world\\\"\\nline2\\\\tab\\t\\u0041\",\"uni\":\"caf\\u00e9 \\u2603 \\uD83D\\uDE80\",\"empty\":\"\",\"neg\":-42,\"zero\":0,\"imax\":9223372036854775807,\"imin\":-9223372036854775808,\"umax\":18446744073709551615,\"flag_t\":true,\"flag_f\":false,\"nil\":null,\"flt\":3.14}"
+    let doc: JsonDoc = try JsonDoc.parse(payload)
+    testing::expect(doc.is_open())
+    testing::expect(doc.len() == 12)
+
+    // Strings and escapes
+    testing::expect(doc.has_key("str"))
+    testing::expect(!doc.is_null("str"))
+    testing::expect(doc.get_str("str") == "hello \"world\"\nline2\\tab\tA")
+    testing::expect(try doc.get_req_str("str") == "hello \"world\"\nline2\\tab\tA")
+    testing::expect(try doc.get_req_str("uni") == "café ☃ 🚀")
+    testing::expect(doc.get_str("empty") == "")
+    testing::expect(try doc.get_req_str("empty") == "")
+
+    // Signed and unsigned integers
+    testing::expect(doc.get_i64("neg") == -42)
+    testing::expect(try doc.get_req_i64("neg") == -42)
+    testing::expect(doc.get_u64("neg") == null)
+    testing::expect(doc.get_req_u64("neg").error == JsonError.TypeMismatch)
+
+    testing::expect(doc.get_i64("zero") == 0)
+    testing::expect(doc.get_u64("zero") == 0)
+
+    testing::expect(doc.get_i64("imax") == i64.MAX)
+    testing::expect(try doc.get_req_i64("imax") == i64.MAX)
+    testing::expect(doc.get_u64("imax") == u64(i64.MAX))
+
+    testing::expect(doc.get_i64("imin") == i64.MIN)
+    testing::expect(try doc.get_req_i64("imin") == i64.MIN)
+    testing::expect(doc.get_u64("imin") == null)
+
+    // u64.MAX overflows i64 cleanly without wrapping
+    testing::expect(doc.get_u64("umax") == u64.MAX)
+    testing::expect(try doc.get_req_u64("umax") == u64.MAX)
+    testing::expect(doc.get_i64("umax") == null)
+    testing::expect(doc.get_req_i64("umax").error == JsonError.TypeMismatch)
+
+    // Booleans
+    testing::expect(doc.get_bool("flag_t") == true)
+    testing::expect(try doc.get_req_bool("flag_t"))
+    testing::expect(doc.get_bool("flag_f") == false)
+    testing::expect(!(try doc.get_req_bool("flag_f")))
+
+    // Nulls and missing keys
+    testing::expect(doc.has_key("nil"))
+    testing::expect(doc.is_null("nil"))
+    testing::expect(doc.get_str("nil") == null)
+    testing::expect(doc.get_i64("nil") == null)
+    testing::expect(doc.get_u64("nil") == null)
+    testing::expect(doc.get_bool("nil") == null)
+    testing::expect(doc.get_req_str("nil").error == JsonError.TypeMismatch)
+    testing::expect(doc.get_req_i64("nil").error == JsonError.TypeMismatch)
+    testing::expect(doc.get_req_bool("nil").error == JsonError.TypeMismatch)
+
+    testing::expect(!doc.has_key("missing"))
+    testing::expect(!doc.is_null("missing"))
+    testing::expect(doc.get_str("missing") == null)
+    testing::expect(doc.get_i64("missing") == null)
+    testing::expect(doc.get_u64("missing") == null)
+    testing::expect(doc.get_bool("missing") == null)
+    testing::expect(doc.get_req_str("missing").error == JsonError.MissingKey)
+    testing::expect(doc.get_req_i64("missing").error == JsonError.MissingKey)
+    testing::expect(doc.get_req_bool("missing").error == JsonError.MissingKey)
+
+    // Wrong types (float is neither i64 nor u64; int is not str/bool)
+    testing::expect(doc.get_i64("flt") == null)
+    testing::expect(doc.get_u64("flt") == null)
+    testing::expect(doc.get_req_str("neg").error == JsonError.TypeMismatch)
+    testing::expect(doc.get_req_i64("str").error == JsonError.TypeMismatch)
+    testing::expect(doc.get_req_bool("str").error == JsonError.TypeMismatch)
+    testing::expect(doc.get_req_i64("flag_t").error == JsonError.TypeMismatch)
+}
+
+test "parse errors: malformed, empty, whitespace, and non-object roots" {
+    let r_empty: JsonDoc!JsonError = JsonDoc.parse("")
+    testing::expect(r_empty.error == JsonError.EmptyInput)
+
+    let r_ws: JsonDoc!JsonError = JsonDoc.parse("   \n\t  ")
+    testing::expect(r_ws.error == JsonError.EmptyInput)
+
+    let r_bad1: JsonDoc!JsonError = JsonDoc.parse("{bad}")
+    testing::expect(r_bad1.error == JsonError.InvalidJson)
+
+    let r_bad2: JsonDoc!JsonError = JsonDoc.parse("{\"a\":1,}")
+    testing::expect(r_bad2.error == JsonError.InvalidJson)
+
+    let r_bad3: JsonDoc!JsonError = JsonDoc.parse("{\"a\":1} trailing")
+    testing::expect(r_bad3.error == JsonError.InvalidJson)
+
+    let r_arr: JsonDoc!JsonError = JsonDoc.parse("[1, 2, 3]")
+    testing::expect(r_arr.error == JsonError.NotAnObject)
+
+    let r_num: JsonDoc!JsonError = JsonDoc.parse("42")
+    testing::expect(r_num.error == JsonError.NotAnObject)
+
+    let r_str: JsonDoc!JsonError = JsonDoc.parse("\"hello\"")
+    testing::expect(r_str.error == JsonError.NotAnObject)
+
+    let r_bool: JsonDoc!JsonError = JsonDoc.parse("true")
+    testing::expect(r_bool.error == JsonError.NotAnObject)
+
+    let r_null: JsonDoc!JsonError = JsonDoc.parse("null")
+    testing::expect(r_null.error == JsonError.NotAnObject)
+}
+
+test "writer builds all types, escapes special chars, overwrites keys, and round-trips" {
+    var w: JsonWriter = try JsonWriter.object()
+    testing::expect(w.is_open())
+
+    let special = "quote \" slash \\ newline \n tab \t unicode café 🚀"
+    let opt_some: ?String = "present"
+    let opt_none: ?String = null
+
+    testing::expect(w->set_str("msg", special))
+    testing::expect(w->set_str("empty", ""))
+    testing::expect(w->set_opt_str("opt_some", opt_some))
+    testing::expect(w->set_opt_str("opt_none", opt_none))
+    testing::expect(w->set_i64("neg", -9876543210))
+    testing::expect(w->set_i64("imin", i64.MIN))
+    testing::expect(w->set_i64("imax", i64.MAX))
+    testing::expect(w->set_u64("umax", u64.MAX))
+    testing::expect(w->set_bool("ok", true))
+    testing::expect(w->set_bool("bad", false))
+    testing::expect(w->set_null("nothing"))
+
+    // Overwriting an existing key replaces it instead of duplicating
+    testing::expect(w->set_str("replace_me", "first"))
+    testing::expect(w->set_str("replace_me", "second"))
+
+    let raw: String = try w.to_string()
+    testing::expect(raw.contains("\\\""))
+    testing::expect(raw.contains("\\\\"))
+    testing::expect(raw.contains("\\n"))
+
+    let doc: JsonDoc = try JsonDoc.parse(raw)
+    testing::expect(doc.len() == 12)
+    testing::expect(try doc.get_req_str("msg") == special)
+    testing::expect(try doc.get_req_str("empty") == "")
+    testing::expect(try doc.get_req_str("opt_some") == "present")
+    testing::expect(doc.has_key("opt_none") && doc.is_null("opt_none"))
+    testing::expect(try doc.get_req_i64("neg") == -9876543210)
+    testing::expect(try doc.get_req_i64("imin") == i64.MIN)
+    testing::expect(try doc.get_req_i64("imax") == i64.MAX)
+    testing::expect(try doc.get_req_u64("umax") == u64.MAX)
+    testing::expect(try doc.get_req_bool("ok"))
+    testing::expect(!(try doc.get_req_bool("bad")))
+    testing::expect(doc.is_null("nothing"))
+    testing::expect(try doc.get_req_str("replace_me") == "second")
+}
+
+test "writer dynamic temporary keys and values do not dangle" {
+    var w: JsonWriter = try JsonWriter.object()
+    for i in 0..<16 {
+        let k = "key_${i}"
+        let v = "val_${i * 10}"
+        testing::expect(w->set_str(k, v))
+    }
+    let out: String = try w.to_string()
+    let doc: JsonDoc = try JsonDoc.parse(out)
+    testing::expect(doc.len() == 16)
+    testing::expect(try doc.get_req_str("key_0") == "val_0")
+    testing::expect(try doc.get_req_str("key_15") == "val_150")
+}
+
+test "explicit close idempotency, closed error handling, and RAII scope cleanup" {
+    var doc: JsonDoc = try JsonDoc.parse("{\"k\":\"v\"}")
+    testing::expect(doc.is_open())
+    testing::expect(try doc.get_req_str("k") == "v")
+
+    doc->close()
+    testing::expect(!doc.is_open())
+    // Double close must be safe and idempotent
+    doc->close()
+    testing::expect(!doc.is_open())
+
+    testing::expect(doc.len() == 0)
+    testing::expect(!doc.has_key("k"))
+    testing::expect(!doc.is_null("k"))
+    testing::expect(doc.get_str("k") == null)
+    testing::expect(doc.get_i64("k") == null)
+    testing::expect(doc.get_u64("k") == null)
+    testing::expect(doc.get_bool("k") == null)
+    testing::expect(doc.get_req_str("k").error == JsonError.Closed)
+    testing::expect(doc.get_req_i64("k").error == JsonError.Closed)
+    testing::expect(doc.get_req_u64("k").error == JsonError.Closed)
+    testing::expect(doc.get_req_bool("k").error == JsonError.Closed)
+
+    var w: JsonWriter = try JsonWriter.object()
+    testing::expect(w.is_open())
+    testing::expect(w->set_str("a", "b"))
+    w->close()
+    testing::expect(!w.is_open())
+    w->close()
+    testing::expect(!w->set_str("a", "c"))
+    testing::expect(!w->set_i64("n", 1))
+    testing::expect(!w->set_u64("u", 1))
+    testing::expect(!w->set_bool("b", true))
+    testing::expect(!w->set_null("x"))
+    testing::expect(w.to_string().error == JsonError.Closed)
+}
+
+test "pure error mapping helpers match contract" {
+    testing::expect(map_read_error(2) == JsonError.OutOfMemory)
+    testing::expect(map_read_error(3) == JsonError.EmptyInput)
+    testing::expect(map_read_error(15) == JsonError.NestingTooDeep)
+    testing::expect(map_read_error(100) == JsonError.NotAnObject)
+    testing::expect(map_read_error(6) == JsonError.InvalidJson)
+
+    testing::expect(map_write_error(2) == JsonError.OutOfMemory)
+    testing::expect(map_write_error(3) == JsonError.WriteFailed)
+
+    testing::expect(map_lookup_error(1) == JsonError.MissingKey)
+    testing::expect(map_lookup_error(2) == JsonError.TypeMismatch)
+    testing::expect(map_lookup_error(3) == JsonError.Closed)
+    testing::expect(is_valid_lookup_status(0))
+    testing::expect(is_valid_lookup_status(3))
+    testing::expect(!is_valid_lookup_status(-1))
+    testing::expect(!is_valid_lookup_status(4))
+}
+
+test "stress 500 parse and write cycles for zero leaks under sanitizers" {
+    for i in 0..<500 {
+        var w: JsonWriter = try JsonWriter.object()
+        let msg = "item \"${i}\"\\line\nend"
+        testing::expect(w->set_str("msg", msg))
+        testing::expect(w->set_i64("seq", i64(i) - 250))
+        testing::expect(w->set_u64("uid", u64(i) + 1000000))
+        testing::expect(w->set_bool("even", i % 2 == 0))
+        if i % 3 == 0 {
+            testing::expect(w->set_opt_str("tag", null))
+        } else {
+            testing::expect(w->set_opt_str("tag", "t_${i}"))
+        }
+        let encoded: String = try w.to_string()
+
+        let doc: JsonDoc = try JsonDoc.parse(encoded)
+        testing::expect(try doc.get_req_str("msg") == msg)
+        testing::expect(try doc.get_req_i64("seq") == i64(i) - 250)
+        testing::expect(try doc.get_req_u64("uid") == u64(i) + 1000000)
+        testing::expect(try doc.get_req_bool("even") == (i % 2 == 0))
+        if i % 3 == 0 {
+            testing::expect(doc.is_null("tag"))
+        } else {
+            testing::expect(try doc.get_req_str("tag") == "t_${i}")
+        }
+    }
+}

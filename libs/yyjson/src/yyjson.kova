@@ -1,0 +1,255 @@
+//! Fast, memory-safe Kova bindings to MIT-licensed `yyjson` via `import c`, RAII handles, and `kprove` contracts.
+
+import c
+import std
+import std::ptr
+
+pub enum JsonError implements std::Error, std::Equality {
+    EmptyInput,
+    InvalidJson,
+    NestingTooDeep,
+    NotAnObject,
+    MissingKey,
+    TypeMismatch,
+    OutOfMemory,
+    Closed,
+    WriteFailed,
+}
+
+// --- Pure helpers formally verifiable by `kprove` ---
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (code == 2 ==> result == JsonError.OutOfMemory) && (code == 3 ==> result == JsonError.EmptyInput) && (code == 15 ==> result == JsonError.NestingTooDeep) && (code == 100 ==> result == JsonError.NotAnObject)
+pub fn map_read_error(code: u32) JsonError {
+    if code == 2 {
+        return JsonError.OutOfMemory
+    }
+    if code == 3 {
+        return JsonError.EmptyInput
+    }
+    if code == 15 {
+        return JsonError.NestingTooDeep
+    }
+    if code == 100 {
+        return JsonError.NotAnObject
+    }
+    return JsonError.InvalidJson
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (code == 2 ==> result == JsonError.OutOfMemory) && (code != 2 ==> result == JsonError.WriteFailed)
+pub fn map_write_error(code: u32) JsonError {
+    if code == 2 {
+        return JsonError.OutOfMemory
+    }
+    return JsonError.WriteFailed
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires status >= 1 && status <= 3
+//@ ensures (status == 1 ==> result == JsonError.MissingKey) && (status == 2 ==> result == JsonError.TypeMismatch) && (status == 3 ==> result == JsonError.Closed)
+fn map_known_lookup_error(status: i32) JsonError {
+    if status == 1 {
+        return JsonError.MissingKey
+    }
+    if status == 3 {
+        return JsonError.Closed
+    }
+    return JsonError.TypeMismatch
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (status == 1 ==> result == JsonError.MissingKey) && (status == 2 ==> result == JsonError.TypeMismatch) && (status == 3 ==> result == JsonError.Closed)
+pub fn map_lookup_error(status: i32) JsonError {
+    if status >= 1 && status <= 3 {
+        return map_known_lookup_error(status)
+    }
+    return JsonError.TypeMismatch
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (status >= 0 && status <= 3)
+pub fn is_valid_lookup_status(status: i32) bool {
+    return status >= 0 && status <= 3
+}
+
+// --- Single-owner RAII parsed JSON object handle ---
+
+pub struct JsonDoc implements std::Cleanup {
+    raw: ?Ptr<c::yyjson_doc>,
+}
+
+/// Parses a UTF-8 JSON document whose root value is a JSON object.
+//@ effects c
+#c(never_blocks)
+pub fn JsonDoc.parse(input: String) JsonDoc!JsonError {
+    let bytes: []u8 = input.bytes()
+    if bytes.len() == 0 {
+        return JsonError.EmptyInput
+    }
+    var err_code: u32 = 0
+    let raw: ?Ptr<c::yyjson_doc> = c::kyyj_parse_object(bytes, bytes.len(), mut err_code)
+    if raw == null {
+        return map_read_error(err_code)
+    }
+    return JsonDoc{ raw: raw }
+}
+
+//@ effects c
+pub fn (doc: JsonDoc).is_open() bool {
+    return doc.raw != null
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: JsonDoc).len() usize {
+    if doc.raw == null {
+        return 0
+    }
+    return c::kyyj_obj_size(doc.raw)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: JsonDoc).has_key(key: String) bool {
+    if doc.raw == null {
+        return false
+    }
+    let k: []u8 = key.bytes()
+    return c::kyyj_has_key(doc.raw, k, k.len())
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: JsonDoc).is_null(key: String) bool {
+    if doc.raw == null {
+        return false
+    }
+    let k: []u8 = key.bytes()
+    return c::kyyj_is_null(doc.raw, k, k.len())
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: JsonDoc).get_req_str(key: String) String!JsonError {
+    if doc.raw == null {
+        return JsonError.Closed
+    }
+    let k: []u8 = key.bytes()
+    var p: ?Ptr<u8> = null
+    var n: usize = 0
+    let status: i32 = c::kyyj_get_str(doc.raw, k, k.len(), mut p, mut n)
+    if status != c::KYYJ_OK {
+        return map_lookup_error(status)
+    }
+    if n == 0 || p == null {
+        return ""
+    }
+    let out: List<u8> = ptr::read_bytes(p, n)
+    return String.from(own out)
+}
+
+//@ effects c
+pub fn (doc: JsonDoc).get_str(key: String) ?String {
+    let res: String!JsonError = doc.get_req_str(key)
+    if res.error != null {
+        return null
+    }
+    return res
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: JsonDoc).get_req_i64(key: String) i64!JsonError {
+    if doc.raw == null {
+        return JsonError.Closed
+    }
+    let k: []u8 = key.bytes()
+    var val: i64 = 0
+    let status: i32 = c::kyyj_get_i64(doc.raw, k, k.len(), mut val)
+    if status != c::KYYJ_OK {
+        return map_lookup_error(status)
+    }
+    return val
+}
+
+//@ effects c
+pub fn (doc: JsonDoc).get_i64(key: String) ?i64 {
+    let res: i64!JsonError = doc.get_req_i64(key)
+    if res.error != null {
+        return null
+    }
+    return res
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: JsonDoc).get_req_u64(key: String) u64!JsonError {
+    if doc.raw == null {
+        return JsonError.Closed
+    }
+    let k: []u8 = key.bytes()
+    var val: u64 = 0
+    let status: i32 = c::kyyj_get_u64(doc.raw, k, k.len(), mut val)
+    if status != c::KYYJ_OK {
+        return map_lookup_error(status)
+    }
+    return val
+}
+
+//@ effects c
+pub fn (doc: JsonDoc).get_u64(key: String) ?u64 {
+    let res: u64!JsonError = doc.get_req_u64(key)
+    if res.error != null {
+        return null
+    }
+    return res
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: JsonDoc).get_req_bool(key: String) bool!JsonError {
+    if doc.raw == null {
+        return JsonError.Closed
+    }
+    let k: []u8 = key.bytes()
+    var val: bool = false
+    let status: i32 = c::kyyj_get_bool(doc.raw, k, k.len(), mut val)
+    if status != c::KYYJ_OK {
+        return map_lookup_error(status)
+    }
+    return val
+}
+
+//@ effects c
+pub fn (doc: JsonDoc).get_bool(key: String) ?bool {
+    let res: bool!JsonError = doc.get_req_bool(key)
+    if res.error != null {
+        return null
+    }
+    return res
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (doc: mut JsonDoc)->close() {
+    if doc.raw != null {
+        c::kyyj_doc_free(doc.raw)
+        doc.raw = null
+    }
+}
+
+//@ effects c
+fn (doc: mut JsonDoc)->cleanup() {
+    doc->close()
+}

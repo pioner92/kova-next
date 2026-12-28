@@ -190,15 +190,22 @@ pub fn (unit: LoadedUnit).audit_callers(
     verdicts_by_row: Map<usize, VerdictKind>,
 ) List<BoundaryFinding> {
     var findings = List<BoundaryFinding>.new()
-    let lines: List<String> = split_lines(unit.text)
     let all_fns: []checked::Function = unit.module.function_rows()
+    var file_lines = Map<String, List<String>>.new()
+    var disk_paths = Map<String, String>.new()
+    for rf in unit.root_files {
+        file_lines->put(rf.src_name.clone(), split_lines(rf.text))
+        disk_paths->put(rf.src_name.clone(), rf.disk_path.clone())
+    }
 
     for row_idx, f in all_fns {
         if f.in_std || f.loc == null {
             continue
         }
         let ffile: String = String.over(unit.module.text(f.file)).clone()
-        if ffile != unit.target_file {
+        let lines_opt: ?List<String> = file_lines.get(ffile)
+        let dpath_opt: ?String = disk_paths.get(ffile)
+        if lines_opt == null || dpath_opt == null {
             continue
         }
         var fn_name: String = String.over(unit.module.text(f.name)).clone()
@@ -208,13 +215,13 @@ pub fn (unit: LoadedUnit).audit_callers(
         }
         let reqs: String = unit.fn_requires_summary(bound, row_idx)
 
-        // 1. Flag FFI (`export c fn`) and public entry points with preconditions that external Rust/C callers must uphold
+        // 1. Flag FFI (`export c fn`) and public entry points with preconditions that external callers must uphold
         if reqs.len() > 0 {
             if f.exported != null {
                 findings->push(
                     BoundaryFinding{
                         kind: "ffi-boundary-requires",
-                        file: unit.path.clone(),
+                        file: dpath_opt.clone(),
                         line: f.loc.line,
                         col: f.loc.col,
                         caller: "<external-ffi>",
@@ -222,13 +229,13 @@ pub fn (unit: LoadedUnit).audit_callers(
                         detail: "exported C/Rust FFI boundary relies on unproved caller obligations: ${reqs}",
                     },
                 )
-            } else if usize(f.loc.line) > 0 && usize(f.loc.line) <= lines.len() {
-                let src_ln: String = lines[usize(f.loc.line) - 1].trim()
+            } else if usize(f.loc.line) > 0 && usize(f.loc.line) <= lines_opt.len() {
+                let src_ln: String = lines_opt[usize(f.loc.line) - 1].trim()
                 if src_ln.starts_with("pub fn ") || src_ln.starts_with("pub fn(") {
                     findings->push(
                         BoundaryFinding{
                             kind: "pub-boundary-requires",
-                            file: unit.path.clone(),
+                            file: dpath_opt.clone(),
                             line: f.loc.line,
                             col: f.loc.col,
                             caller: "<external-caller>",
@@ -253,7 +260,7 @@ pub fn (unit: LoadedUnit).audit_callers(
                     findings->push(
                         BoundaryFinding{
                             kind: "unverified-caller",
-                            file: unit.path.clone(),
+                            file: dpath_opt.clone(),
                             line: site.line,
                             col: site.col,
                             caller: fn_name.clone(),

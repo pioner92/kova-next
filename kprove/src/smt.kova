@@ -116,6 +116,78 @@ pub struct ModelVar {
     pub smt_expr: String,
 }
 
+fn run_vc_with_solver(
+    solver_bin: String,
+    base: String,
+    check_script: String,
+    key: String,
+    model_vars: []ModelVar,
+    want_model: bool,
+    cfg: SmtConfig,
+    io: std::Io,
+) SmtResult {
+    let out: process::Output!std::IoError = cfg.run_solver_pooled(solver_bin, key, check_script, io)
+    if out.error != null {
+        return SmtResult{
+            status: SmtStatus.Unknown,
+            detail: "${solver_bin} execution failed or timed out: ${out.error}",
+            model: List<CounterexampleItem>.new(),
+            script: check_script.clone(),
+            ..
+        }
+    }
+    let first_line: String = first_nonempty_line(out.stdout)
+    if first_line == "unsat" {
+        return SmtResult{
+            status: SmtStatus.Proved,
+            detail: "unsat(${solver_bin})",
+            model: List<CounterexampleItem>.new(),
+            script: check_script.clone(),
+            ..
+        }
+    }
+    if first_line == "sat" {
+        var model = List<CounterexampleItem>.new()
+        if want_model && model_vars.len() > 0 {
+            var model_script = "${base}(check-sat)\n"
+            for mv in model_vars {
+                model_script->append("(echo \"KV:${mv.display}\")\n")
+                model_script->append("(get-value (${mv.smt_expr}))\n")
+            }
+            let mout: process::Output!std::IoError = cfg.run_solver_pooled(
+                solver_bin,
+                key,
+                model_script,
+                io,
+            )
+            if mout.error == null {
+                model = parse_get_value_output(mout.stdout)
+            }
+        }
+        return SmtResult{
+            status: SmtStatus.Refuted,
+            detail: "sat(${solver_bin})",
+            model: own model,
+            script: check_script.clone(),
+            ..
+        }
+    }
+    var detail: String = first_line.clone()
+    if detail.len() == 0 {
+        detail = out.stderr.trim().clone()
+    }
+    if detail.len() == 0 {
+        detail = "unknown (empty ${solver_bin} response)"
+    }
+    return SmtResult{
+        status: SmtStatus.Unknown,
+        detail: own detail,
+        model: List<CounterexampleItem>.new(),
+        script: check_script.clone(),
+        ..
+    }
+}
+
 pub fn check_vc(
     decls: []String,
     facts: []String,
@@ -143,63 +215,122 @@ pub fn check_vc(
         return cached
     }
 
-    let out: process::Output!std::IoError = cfg.run_z3_pooled(key, check_script, io)
+    let res: SmtResult
+    match cfg.solver {
+        SolverKind.Z3 => {
+            res = run_vc_with_solver("z3", base, check_script, key, model_vars, true, cfg, io)
+        }
+        SolverKind.Cvc5 => {
+            res = run_vc_with_solver("cvc5", base, check_script, key, model_vars, true, cfg, io)
+        }
+        SolverKind.Both => {
+            let rz: SmtResult = run_vc_with_solver(
+                "z3",
+                base,
+                check_script,
+                key,
+                model_vars,
+                true,
+                cfg,
+                io,
+            )
+            let rc: SmtResult = run_vc_with_solver(
+                "cvc5",
+                base,
+                check_script,
+                key,
+                model_vars,
+                rz.model.len() == 0,
+                cfg,
+                io,
+            )
+            if rz.status == SmtStatus.Proved && rc.status == SmtStatus.Proved {
+                res = SmtResult{
+                    status: SmtStatus.Proved,
+                    detail: "unsat(z3+cvc5)",
+                    model: List<CounterexampleItem>.new(),
+                    script: check_script.clone(),
+                    ..
+                }
+            } else if rz.status == SmtStatus.Refuted && rc.status == SmtStatus.Refuted {
+                var model: List<CounterexampleItem> = own rz.model
+                if model.len() == 0 {
+                    model = own rc.model
+                }
+                res = SmtResult{
+                    status: SmtStatus.Refuted,
+                    detail: "sat(z3+cvc5)",
+                    model: own model,
+                    script: check_script.clone(),
+                    ..
+                }
+            } else if (
+                (rz.status == SmtStatus.Proved && rc.status == SmtStatus.Refuted)
+                || (rz.status == SmtStatus.Refuted && rc.status == SmtStatus.Proved)
+            ) {
+                res = SmtResult{
+                    status: SmtStatus.Unknown,
+                    detail: "SOLVER_DISAGREEMENT: z3=${rz.detail}, cvc5=${rc.detail}",
+                    model: List<CounterexampleItem>.new(),
+                    script: check_script.clone(),
+                    ..
+                }
+            } else {
+                res = SmtResult{
+                    status: SmtStatus.Unknown,
+                    detail: "dual-solver incomplete: z3=${rz.detail}, cvc5=${rc.detail}",
+                    model: List<CounterexampleItem>.new(),
+                    script: check_script.clone(),
+                    ..
+                }
+            }
+        }
+    }
+    cfg.cache_store(key, res, io)
+    return res
+}
+
+fn run_sat_with_solver(
+    solver_bin: String,
+    script: String,
+    key: String,
+    cfg: SmtConfig,
+    io: std::Io,
+) SmtResult {
+    let out: process::Output!std::IoError = cfg.run_solver_pooled(solver_bin, key, script, io)
     if out.error != null {
         return SmtResult{
             status: SmtStatus.Unknown,
-            detail: "z3 execution failed or timed out: ${out.error}",
+            detail: "${solver_bin} execution failed or timed out: ${out.error}",
             model: List<CounterexampleItem>.new(),
-            script: own check_script,
+            script: script.clone(),
             ..
         }
     }
     let first_line: String = first_nonempty_line(out.stdout)
-    if first_line == "unsat" {
-        let res = SmtResult{
-            status: SmtStatus.Proved,
-            detail: "unsat",
-            model: List<CounterexampleItem>.new(),
-            script: own check_script,
-            ..
-        }
-        cfg.cache_store(key, res, io)
-        return res
-    }
     if first_line == "sat" {
-        var model = List<CounterexampleItem>.new()
-        if model_vars.len() > 0 {
-            var model_script = "${base}(check-sat)\n"
-            for mv in model_vars {
-                model_script->append("(echo \"KV:${mv.display}\")\n")
-                model_script->append("(get-value (${mv.smt_expr}))\n")
-            }
-            let mout: process::Output!std::IoError = cfg.run_z3_pooled(key, model_script, io)
-            if mout.error == null {
-                model = parse_get_value_output(mout.stdout)
-            }
-        }
-        let res = SmtResult{
-            status: SmtStatus.Refuted,
-            detail: "sat",
-            model: own model,
-            script: own check_script,
+        return SmtResult{
+            status: SmtStatus.Proved,
+            detail: "sat(${solver_bin})",
+            model: List<CounterexampleItem>.new(),
+            script: script.clone(),
             ..
         }
-        cfg.cache_store(key, res, io)
-        return res
     }
-    var detail: String = first_line.clone()
-    if detail.len() == 0 {
-        detail = out.stderr.trim().clone()
-    }
-    if detail.len() == 0 {
-        detail = "unknown (empty solver response)"
+    if first_line == "unsat" {
+        return SmtResult{
+            status: SmtStatus.Refuted,
+            detail: "unsat (contradictory preconditions, ${solver_bin})",
+            model: List<CounterexampleItem>.new(),
+            script: script.clone(),
+            ..
+        }
     }
     return SmtResult{
         status: SmtStatus.Unknown,
-        detail: own detail,
+        detail: "unexpected ${solver_bin} response: ${first_line}",
         model: List<CounterexampleItem>.new(),
-        script: own check_script,
+        script: script.clone(),
         ..
     }
 }
@@ -219,46 +350,42 @@ pub fn check_satisfiable(decls: []String, facts: []String, cfg: SmtConfig, io: s
     if cached != null {
         return cached
     }
-    let out: process::Output!std::IoError = cfg.run_z3_pooled(key, script, io)
-    if out.error != null {
-        return SmtResult{
-            status: SmtStatus.Unknown,
-            detail: "z3 execution failed or timed out: ${out.error}",
-            model: List<CounterexampleItem>.new(),
-            script: own script,
-            ..
+    let res: SmtResult
+    match cfg.solver {
+        SolverKind.Z3 => res = run_sat_with_solver("z3", script, key, cfg, io)
+        SolverKind.Cvc5 => res = run_sat_with_solver("cvc5", script, key, cfg, io)
+        SolverKind.Both => {
+            let rz: SmtResult = run_sat_with_solver("z3", script, key, cfg, io)
+            let rc: SmtResult = run_sat_with_solver("cvc5", script, key, cfg, io)
+            if rz.status == SmtStatus.Proved && rc.status == SmtStatus.Proved {
+                res = SmtResult{
+                    status: SmtStatus.Proved,
+                    detail: "sat(z3+cvc5)",
+                    model: List<CounterexampleItem>.new(),
+                    script: script.clone(),
+                    ..
+                }
+            } else if rz.status == SmtStatus.Refuted && rc.status == SmtStatus.Refuted {
+                res = SmtResult{
+                    status: SmtStatus.Refuted,
+                    detail: "unsat (contradictory preconditions, z3+cvc5)",
+                    model: List<CounterexampleItem>.new(),
+                    script: script.clone(),
+                    ..
+                }
+            } else {
+                res = SmtResult{
+                    status: SmtStatus.Unknown,
+                    detail: "dual-solver vacuity incomplete: z3=${rz.detail}, cvc5=${rc.detail}",
+                    model: List<CounterexampleItem>.new(),
+                    script: script.clone(),
+                    ..
+                }
+            }
         }
     }
-    let first_line: String = first_nonempty_line(out.stdout)
-    if first_line == "sat" {
-        let res = SmtResult{
-            status: SmtStatus.Proved,
-            detail: "sat",
-            model: List<CounterexampleItem>.new(),
-            script: own script,
-            ..
-        }
-        cfg.cache_store(key, res, io)
-        return res
-    }
-    if first_line == "unsat" {
-        let res = SmtResult{
-            status: SmtStatus.Refuted,
-            detail: "unsat (contradictory preconditions)",
-            model: List<CounterexampleItem>.new(),
-            script: own script,
-            ..
-        }
-        cfg.cache_store(key, res, io)
-        return res
-    }
-    return SmtResult{
-        status: SmtStatus.Unknown,
-        detail: "unexpected z3 response: ${first_line}",
-        model: List<CounterexampleItem>.new(),
-        script: own script,
-        ..
-    }
+    cfg.cache_store(key, res, io)
+    return res
 }
 
 fn first_nonempty_line(s: String) String {
@@ -293,7 +420,11 @@ fn parse_get_value_output(stdout: String) List<CounterexampleItem> {
     }
     var li: usize = 0
     for li < lines.len() {
-        let ln: String = lines[li]
+        var ln: String = lines[li].clone()
+        // cvc5 quotes `(echo "KV:...")` output as `"KV:..."`; z3 prints unquoted `KV:...`.
+        if ln.starts_with("\"KV:") && ln.ends_with("\"") && ln.len() > 5 {
+            ln = ln[1..<(ln.len() - 1)].clone()
+        }
         if ln.starts_with("KV:") {
             let name: String = ln.trim_prefix("KV:").clone()
             if li + 1 < lines.len() {

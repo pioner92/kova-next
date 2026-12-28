@@ -182,6 +182,8 @@ struct VerifierCtx {
     quant_depth: usize = 0,
     slice_range_axioms: Set<String> = Set<String>.new(),
     in_equiv_ref: bool = false,
+    in_contract_helper: bool = false,
+    contract_call_depth: usize = 0,
     fail_kind: ?VerdictKind = null,
     fail_line: u32 = 0,
     fail_col: u32 = 0,
@@ -225,6 +227,9 @@ fn (ctx: mut VerifierCtx)->push_vc(
     path_cond: String,
     vc_cond: String,
 ) {
+    if ctx.in_contract_helper {
+        return
+    }
     ctx.vcs->push(
         VcItem{
             vc_kind: vc_kind.clone(),
@@ -306,6 +311,7 @@ enum Cval {
 }
 
 fn (ctx: mut VerifierCtx)->eval_contract_expr(
+    unit: LoadedUnit,
     contracts: BoundContracts,
     expr_id: usize,
     scope: Map<String, Sval>,
@@ -335,19 +341,27 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
             let old_s: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
             ctx.in_old = true
-            let res: Cval = ctx->eval_contract_expr(contracts, node.inner, old_s, null, line, col)
+            let res: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.inner,
+                old_s,
+                null,
+                line,
+                col,
+            )
             ctx.in_old = false
             return res
         }
         Cexpr.Quant => {
             let lo_v: Cval = (
                 ctx
-                ->eval_contract_expr(contracts, node.lo, scope, result_val, line, col)
+                ->eval_contract_expr(unit, contracts, node.lo, scope, result_val, line, col)
                 .unwrap_opt()
             )
             let hi_v: Cval = (
                 ctx
-                ->eval_contract_expr(contracts, node.hi, scope, result_val, line, col)
+                ->eval_contract_expr(unit, contracts, node.hi, scope, result_val, line, col)
                 .unwrap_opt()
             )
             if ctx.fail_kind != null {
@@ -385,7 +399,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             ctx.quant_depth += 1
             let body_v: Cval = (
                 ctx
-                ->eval_contract_expr(contracts, node.body, qscope, result_val, line, col)
+                ->eval_contract_expr(unit, contracts, node.body, qscope, result_val, line, col)
                 .unwrap_opt()
             )
             ctx.quant_depth -= 1
@@ -463,7 +477,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
         Cexpr.Unary => {
             let inner: Cval = (
                 ctx
-                ->eval_contract_expr(contracts, node.operand, scope, result_val, line, col)
+                ->eval_contract_expr(unit, contracts, node.operand, scope, result_val, line, col)
                 .unwrap_opt()
             )
             if ctx.fail_kind != null {
@@ -503,7 +517,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
         Cexpr.Len => {
             let target: Cval = (
                 ctx
-                ->eval_contract_expr(contracts, node.target, scope, result_val, line, col)
+                ->eval_contract_expr(unit, contracts, node.target, scope, result_val, line, col)
                 .unwrap_opt()
             )
             if ctx.fail_kind != null {
@@ -542,6 +556,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 _ => {}
             }
             let raw_target: Cval = ctx->eval_contract_expr(
+                unit,
                 contracts,
                 node.target,
                 scope,
@@ -605,6 +620,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
         }
         Cexpr.Index => {
             let target: Cval = ctx->eval_contract_expr(
+                unit,
                 contracts,
                 node.target,
                 scope,
@@ -614,7 +630,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             )
             let idx: Cval = (
                 ctx
-                ->eval_contract_expr(contracts, node.index, scope, result_val, line, col)
+                ->eval_contract_expr(unit, contracts, node.index, scope, result_val, line, col)
                 .unwrap_opt()
             )
             if ctx.fail_kind != null {
@@ -665,8 +681,69 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 }
             }
         }
+        Cexpr.FnCall => {
+            var arg_vals = List<Cval>.new()
+            for ai in 0..<node.arg_count {
+                let aid: usize = contracts.arena.arg_pool[node.arg_start + ai]
+                let av: Cval = ctx->eval_contract_expr(
+                    unit,
+                    contracts,
+                    aid,
+                    scope,
+                    result_val,
+                    line,
+                    col,
+                )
+                if ctx.fail_kind != null {
+                    return Cval.Err
+                }
+                arg_vals->push(own av)
+            }
+            return ctx->eval_contract_call(unit, contracts, null, node.name, arg_vals, line, col)
+        }
+        Cexpr.MethodCall => {
+            let recv_v: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.target,
+                scope,
+                result_val,
+                line,
+                col,
+            )
+            if ctx.fail_kind != null {
+                return Cval.Err
+            }
+            var arg_vals = List<Cval>.new()
+            for ai in 0..<node.arg_count {
+                let aid: usize = contracts.arena.arg_pool[node.arg_start + ai]
+                let av: Cval = ctx->eval_contract_expr(
+                    unit,
+                    contracts,
+                    aid,
+                    scope,
+                    result_val,
+                    line,
+                    col,
+                )
+                if ctx.fail_kind != null {
+                    return Cval.Err
+                }
+                arg_vals->push(own av)
+            }
+            return ctx->eval_contract_call(
+                unit,
+                contracts,
+                recv_v,
+                node.method,
+                arg_vals,
+                line,
+                col,
+            )
+        }
         Cexpr.Binary => {
             let lv: Cval = ctx->eval_contract_expr(
+                unit,
                 contracts,
                 node.lhs,
                 scope,
@@ -675,6 +752,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 col,
             )
             let rv: Cval = ctx->eval_contract_expr(
+                unit,
                 contracts,
                 node.rhs,
                 scope,
@@ -1089,6 +1167,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
 }
 
 fn (ctx: mut VerifierCtx)->eval_contract_bool(
+    unit: LoadedUnit,
     contracts: BoundContracts,
     expr_id: usize,
     scope: Map<String, Sval>,
@@ -1096,7 +1175,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_bool(
     line: u32,
     col: u32,
 ) ?String {
-    let cv: Cval = ctx->eval_contract_expr(contracts, expr_id, scope, result_val, line, col)
+    let cv: Cval = ctx->eval_contract_expr(unit, contracts, expr_id, scope, result_val, line, col)
     if ctx.fail_kind != null {
         return null
     }
@@ -1228,6 +1307,7 @@ fn (ctx: mut VerifierCtx)->check_asserts_up_to(
             if !env.terminated {
                 let scope: Map<String, Sval> = unit.build_local_name_scope(body, env)
                 let cond: ?String = ctx->eval_contract_bool(
+                    unit,
                     contracts,
                     clause.expr,
                     scope,
@@ -1870,6 +1950,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                             mut_arg_names->push(pname.clone())
                             mut_arg_types->push(own pty)
                             ctx->check_sval_struct_invariants(
+                                unit,
                                 contracts,
                                 cur_v,
                                 env.path_cond,
@@ -1893,7 +1974,14 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     if ctx.fail_kind != null {
                         return Sval.Void
                     }
-                    ctx->check_sval_struct_invariants(contracts, arg_val, env.path_cond, line, col)
+                    ctx->check_sval_struct_invariants(
+                        unit,
+                        contracts,
+                        arg_val,
+                        env.path_cond,
+                        line,
+                        col,
+                    )
                     callee_old_scope->put(own pname, own arg_val)
                 }
             }
@@ -1902,6 +1990,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
             if fcs_opt != null {
                 for req in fcs_opt.requires {
                     let req_smt: ?String = ctx->eval_contract_bool(
+                        unit,
                         contracts,
                         req.expr,
                         callee_old_scope,
@@ -2121,9 +2210,16 @@ fn (ctx: mut VerifierCtx)->eval_call(
 
             if fcs_opt != null {
                 let saved_entry: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+                ctx->assume_modifies_frame(
+                    fcs_opt,
+                    callee_old_scope,
+                    callee_exit_scope,
+                    env.path_cond,
+                )
                 ctx.entry_scope = own callee_old_scope
                 for ens in fcs_opt.ensures {
                     let ens_smt: ?String = ctx->eval_contract_bool(
+                        unit,
                         contracts,
                         ens.expr,
                         callee_exit_scope,
@@ -3000,6 +3096,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         fields: own fvals,
                     }
                     ctx->check_struct_invariants(
+                        unit,
                         contracts,
                         ty.name,
                         sv,
@@ -3134,7 +3231,15 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         type_raw: ty.type_raw,
                         fields: own fvals,
                     }
-                    ctx->check_struct_invariants(contracts, ty.name, sv, env.path_cond, line, col)
+                    ctx->check_struct_invariants(
+                        unit,
+                        contracts,
+                        ty.name,
+                        sv,
+                        env.path_cond,
+                        line,
+                        col,
+                    )
                     return sv
                 }
                 _ => {
@@ -3595,6 +3700,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
             if !ctx.in_equiv_ref {
                 if ret_val != null {
                     ctx->check_sval_struct_invariants(
+                        unit,
                         contracts,
                         ret_val,
                         env.path_cond,
@@ -3613,6 +3719,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                             match pv {
                                 Sval.Struct => {
                                     ctx->check_struct_invariants(
+                                        unit,
                                         contracts,
                                         pv.type_name,
                                         pv,
@@ -3631,6 +3738,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 if fcs_opt != null {
                     for ens in fcs_opt.ensures {
                         let ens_smt: ?String = ctx->eval_contract_bool(
+                            unit,
                             contracts,
                             ens.expr,
                             exit_params,
@@ -3650,6 +3758,13 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                             ens_smt,
                         )
                     }
+                    ctx->check_modifies_frame(
+                        fcs_opt,
+                        exit_params,
+                        env.path_cond,
+                        s.loc.line,
+                        s.loc.col,
+                    )
                 }
             }
             env.terminated = true
@@ -3856,8 +3971,33 @@ pub fn (unit: LoadedUnit).verify_function(
             }
         }
     }
+    let lin_iss: ?StaticIssue = unit.check_fn_must_consume(contracts, fn_row)
+    if lin_iss != null {
+        return FnVerdict{
+            fn_name: own fn_name,
+            file: unit.path.clone(),
+            line: lin_iss.line,
+            col: lin_iss.col,
+            kind: VerdictKind.Refuted,
+            vc_kind: lin_iss.vc_kind.clone(),
+            condition: lin_iss.condition.clone(),
+            detail: lin_iss.detail.clone(),
+            vcs_checked: 1,
+            model: List<CounterexampleItem>.new(),
+            smt_script: "",
+            ..
+        }
+    }
 
-    let static_eff_ok: bool = static_only_effects_ok(fcs_opt)
+    let static_eff_ok: bool = (
+        static_only_effects_ok(fcs_opt)
+        || (
+            fcs_opt != null
+            && fcs_opt.consumes.len() > 0
+            && fcs_opt.requires.len() == 0
+            && fcs_opt.ensures.len() == 0
+        )
+    )
     let body: checked::Body = unit.module.bodies.body(f.body)
     if f.generic {
         if static_eff_ok {
@@ -4125,8 +4265,13 @@ pub fn (unit: LoadedUnit).verify_function(
     }
 
     if fcs_opt != null {
+        ctx->validate_modifies_clauses(unit, fcs_opt, fn_row, body)
         for req in fcs_opt.requires {
+            if ctx.fail_kind != null {
+                break
+            }
             let req_smt: ?String = ctx->eval_contract_bool(
+                unit,
                 contracts,
                 req.expr,
                 entry_params,
@@ -4209,6 +4354,7 @@ pub fn (unit: LoadedUnit).verify_function(
                         match pv {
                             Sval.Struct => {
                                 ctx->check_struct_invariants(
+                                    unit,
                                     contracts,
                                     pv.type_name,
                                     pv,
@@ -4226,6 +4372,7 @@ pub fn (unit: LoadedUnit).verify_function(
             if fcs_opt != null {
                 for ens in fcs_opt.ensures {
                     let ens_smt: ?String = ctx->eval_contract_bool(
+                        unit,
                         contracts,
                         ens.expr,
                         exit_params,
@@ -4245,6 +4392,7 @@ pub fn (unit: LoadedUnit).verify_function(
                         ens_smt,
                     )
                 }
+                ctx->check_modifies_frame(fcs_opt, exit_params, env.path_cond, end_ln ?? fn_line, 1)
             }
         }
     }

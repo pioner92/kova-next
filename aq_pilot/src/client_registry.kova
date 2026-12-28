@@ -1,0 +1,129 @@
+//! Client ID & heartbeat registry driving `aq_core::LifecycleState`.
+//!
+//! Prevents duplicate connects from inflating `connected_clients`, makes unknown
+//! disconnects safe no-ops, refreshes client liveness via heartbeats, and evicts
+//! silent clients past `heartbeat_timeout_ms` before ticking the lifecycle machine.
+
+import aq_core
+
+/// Pure underflow-safe staleness predicate verified by `kprove`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures now_ms < last_seen_ms ==> !result
+//@ ensures now_ms >= last_seen_ms ==> (result <==> (now_ms - last_seen_ms >= timeout_ms))
+pub fn is_client_stale(last_seen_ms: u64, now_ms: u64, timeout_ms: u64) bool {
+    if now_ms < last_seen_ms {
+        return false
+    }
+    return now_ms - last_seen_ms >= timeout_ms
+}
+
+fn no_change_transition(sm: aq_core::LifecycleState) aq_core::LifecycleTransition {
+    return aq_core::LifecycleTransition{
+        previous_phase: sm.phase,
+        phase: sm.phase,
+        changed: false,
+        should_exit: sm.phase == aq_core::EnginePhase.Stopping,
+        waiting_reason: sm.waiting_reason,
+        grace_deadline_ms: sm.grace_deadline_ms,
+    }
+}
+
+pub struct ClientRegistry {
+    clients: Map<String, u64>,
+    pub heartbeat_timeout_ms: u64,
+}
+
+pub fn ClientRegistry.new(heartbeat_timeout_ms: u64) ClientRegistry {
+    return ClientRegistry{
+        clients: Map<String, u64>.new(),
+        heartbeat_timeout_ms: heartbeat_timeout_ms,
+    }
+}
+
+pub fn ClientRegistry.default() ClientRegistry {
+    return ClientRegistry.new(aq_core::CLIENT_SILENCE_MS)
+}
+
+pub fn (reg: ClientRegistry).connected_count() usize {
+    return reg.clients.len()
+}
+
+pub fn (reg: ClientRegistry).is_connected(id: String) bool {
+    return reg.clients.contains(id)
+}
+
+/// Registers a client connection.
+/// If `id` is already connected, refreshes `last_seen_ms` without double-incrementing
+/// `sm.connected_clients`. Otherwise inserts and invokes `sm->on_client_connect()`.
+pub fn (reg: mut ClientRegistry)->connect(
+    id: String,
+    now_ms: u64,
+    sm: mut aq_core::LifecycleState,
+) aq_core::LifecycleTransition {
+    if reg.clients.contains(id) {
+        reg.clients->put(id.clone(), now_ms)
+        return no_change_transition(sm)
+    }
+    if sm.connected_clients == u32.MAX {
+        return no_change_transition(sm)
+    }
+    reg.clients->put(id.clone(), now_ms)
+    return sm->on_client_connect()
+}
+
+/// Refreshes `last_seen_ms` if `id` is currently connected. Returns true iff known.
+pub fn (reg: mut ClientRegistry)->heartbeat(id: String, now_ms: u64) bool {
+    if !reg.clients.contains(id) {
+        return false
+    }
+    reg.clients->put(id.clone(), now_ms)
+    return true
+}
+
+/// Removes `id` and invokes `sm->on_client_disconnect(now_ms)`. Unknown `id` is a safe no-op.
+pub fn (reg: mut ClientRegistry)->disconnect(
+    id: String,
+    now_ms: u64,
+    sm: mut aq_core::LifecycleState,
+) aq_core::LifecycleTransition {
+    let removed: ?u64 = reg.clients->remove(id)
+    if removed == null {
+        return no_change_transition(sm)
+    }
+    if sm.connected_clients == 0 {
+        return no_change_transition(sm)
+    }
+    return sm->on_client_disconnect(now_ms)
+}
+
+/// Evicts any client whose `now_ms - last_seen_ms >= heartbeat_timeout_ms`, notifying
+/// `sm->on_client_disconnect(now_ms)` for each evicted client, then drives `sm->on_tick(now_ms)`.
+pub fn (reg: mut ClientRegistry)->sweep_stale(
+    now_ms: u64,
+    sm: mut aq_core::LifecycleState,
+) aq_core::LifecycleTransition {
+    let previous: aq_core::EnginePhase = sm.phase
+    var expired: List<String> = List<String>.new()
+    for entry in reg.clients.entries() {
+        if is_client_stale(entry.value, now_ms, reg.heartbeat_timeout_ms) {
+            expired->push(entry.key.clone())
+        }
+    }
+    for cid in expired {
+        let removed: ?u64 = reg.clients->remove(cid)
+        if removed != null && sm.connected_clients > 0 {
+            sm->on_client_disconnect(now_ms)
+        }
+    }
+    let tick: aq_core::LifecycleTransition = sm->on_tick(now_ms)
+    return aq_core::LifecycleTransition{
+        previous_phase: previous,
+        phase: tick.phase,
+        changed: tick.phase != previous,
+        should_exit: tick.should_exit,
+        waiting_reason: tick.waiting_reason,
+        grace_deadline_ms: tick.grace_deadline_ms,
+    }
+}

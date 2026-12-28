@@ -751,7 +751,7 @@ fn (ctx: mut VerifierCtx)->make_fresh_struct(
         fields->push(StructFieldVal{ name: fi.name.clone(), val: own fval })
     }
     let sv = Sval.Struct{ type_name: type_name.clone(), type_raw: type_raw, fields: own fields }
-    ctx->assume_struct_invariants(contracts, type_name, sv, assume_cond)
+    ctx->assume_struct_invariants(unit, contracts, type_name, sv, assume_cond)
     return sv
 }
 
@@ -770,6 +770,7 @@ fn (sv: Sval).build_struct_inv_scope() Map<String, Sval> {
 }
 
 fn (ctx: mut VerifierCtx)->assume_struct_invariants(
+    unit: LoadedUnit,
     contracts: BoundContracts,
     type_name: String,
     sv: Sval,
@@ -782,6 +783,7 @@ fn (ctx: mut VerifierCtx)->assume_struct_invariants(
     let scope: Map<String, Sval> = sv.build_struct_inv_scope()
     for inv in sc.invariants {
         let smt: ?String = ctx->eval_contract_bool(
+            unit,
             contracts,
             inv.expr,
             scope,
@@ -801,6 +803,7 @@ fn (ctx: mut VerifierCtx)->assume_struct_invariants(
 }
 
 fn (ctx: mut VerifierCtx)->check_struct_invariants(
+    unit: LoadedUnit,
     contracts: BoundContracts,
     type_name: String,
     sv: Sval,
@@ -815,6 +818,7 @@ fn (ctx: mut VerifierCtx)->check_struct_invariants(
     let scope: Map<String, Sval> = sv.build_struct_inv_scope()
     for inv in sc.invariants {
         let smt: ?String = ctx->eval_contract_bool(
+            unit,
             contracts,
             inv.expr,
             scope,
@@ -868,7 +872,7 @@ fn (ctx: mut VerifierCtx)->eval_bitwise_binop(
         _ => bv_op = "bvxor"
     }
     let w: u8 = ik.bits()
-    let raw_u: String = "(bv2int (${bv_op} ((_ int2bv ${w}) ${l_smt}) ((_ int2bv ${w}) ${r_smt})))"
+    let raw_u: String = "(bv2nat (${bv_op} ((_ int2bv ${w}) ${l_smt}) ((_ int2bv ${w}) ${r_smt})))"
     let expr: String
     if ik.is_signed() {
         let half: String = ik.int_half_smt()
@@ -897,7 +901,7 @@ fn (ctx: mut VerifierCtx)->eval_bitnot(inner: Sval, res_ty: Ktype, line: u32, co
         _ => return Sval.Void
     }
     let w: u8 = ik.bits()
-    let raw_u: String = "(bv2int (bvnot ((_ int2bv ${w}) ${x_smt})))"
+    let raw_u: String = "(bv2nat (bvnot ((_ int2bv ${w}) ${x_smt})))"
     let expr: String
     if ik.is_signed() {
         let half: String = ik.int_half_smt()
@@ -1711,11 +1715,13 @@ fn (ctx: mut VerifierCtx)->collect_loop_clauses(
 }
 
 fn (ctx: mut VerifierCtx)->eval_decreases_int(
+    unit: LoadedUnit,
     contracts: BoundContracts,
     clause: ContractClause,
     scope: Map<String, Sval>,
 ) ?String {
     let cv: Cval = ctx->eval_contract_expr(
+        unit,
         contracts,
         clause.expr,
         scope,
@@ -1788,6 +1794,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
     let entry_scope: Map<String, Sval> = unit.build_local_name_scope(body, env)
     for inv in loop_invs {
         let inv_smt: ?String = ctx->eval_contract_bool(
+            unit,
             contracts,
             inv.expr,
             entry_scope,
@@ -1835,6 +1842,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
     var all_inv_smt: String = "true"
     for inv in loop_invs {
         let inv_smt: ?String = ctx->eval_contract_bool(
+            unit,
             contracts,
             inv.expr,
             ind_scope,
@@ -1868,7 +1876,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
     // 5. Check decreases >= 0 on entering iteration body
     var body_env: SymEnv = ind_env.clone_env()
     body_env.path_cond = smt_and(ind_env.path_cond, cond_smt)
-    let dec_before: ?String = ctx->eval_decreases_int(contracts, dec_clause, ind_scope)
+    let dec_before: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, ind_scope)
     if dec_before == null {
         return
     }
@@ -1924,6 +1932,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
         let end_scope: Map<String, Sval> = unit.build_local_name_scope(body, body_env)
         for inv in loop_invs {
             let inv_after: ?String = ctx->eval_contract_bool(
+                unit,
                 contracts,
                 inv.expr,
                 end_scope,
@@ -1943,7 +1952,7 @@ fn (ctx: mut VerifierCtx)->exec_loop(
                 inv_after,
             )
         }
-        let dec_after: ?String = ctx->eval_decreases_int(contracts, dec_clause, end_scope)
+        let dec_after: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, end_scope)
         if dec_after == null {
             return
         }
@@ -2052,6 +2061,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
     let entry_scope: Map<String, Sval> = unit.build_local_name_scope(body, entry_env)
     for inv in loop_invs {
         let inv_smt: ?String = ctx->eval_contract_bool(
+            unit,
             contracts,
             inv.expr,
             entry_scope,
@@ -2114,6 +2124,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
     let ind_scope: Map<String, Sval> = unit.build_local_name_scope(body, body_env)
     for inv in loop_invs {
         let inv_smt: ?String = ctx->eval_contract_bool(
+            unit,
             contracts,
             inv.expr,
             ind_scope,
@@ -2139,7 +2150,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
     if loop_decs.len() == 1 {
         has_dec = true
         dec_clause = loop_decs[0].clone()
-        let db: ?String = ctx->eval_decreases_int(contracts, dec_clause, ind_scope)
+        let db: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, ind_scope)
         if db == null {
             return
         }
@@ -2207,6 +2218,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             let step_scope: Map<String, Sval> = unit.build_local_name_scope(body, step_env)
             for inv in loop_invs {
                 let inv_after: ?String = ctx->eval_contract_bool(
+                    unit,
                     contracts,
                     inv.expr,
                     step_scope,
@@ -2227,7 +2239,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
                 )
             }
             if has_dec {
-                let da: ?String = ctx->eval_decreases_int(contracts, dec_clause, step_scope)
+                let da: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, step_scope)
                 if da == null {
                     return
                 }
@@ -2253,6 +2265,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             let step_scope: Map<String, Sval> = unit.build_local_name_scope(body, step_env)
             for inv in loop_invs {
                 let inv_after: ?String = ctx->eval_contract_bool(
+                    unit,
                     contracts,
                     inv.expr,
                     step_scope,
@@ -2273,7 +2286,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
                 )
             }
             if has_dec {
-                let da: ?String = ctx->eval_decreases_int(contracts, dec_clause, step_scope)
+                let da: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, step_scope)
                 if da == null {
                     return
                 }
@@ -2314,6 +2327,7 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             let exit_scope: Map<String, Sval> = unit.build_local_name_scope(body, norm_exit)
             for inv in loop_invs {
                 let inv_exit: ?String = ctx->eval_contract_bool(
+                    unit,
                     contracts,
                     inv.expr,
                     exit_scope,
@@ -2398,6 +2412,7 @@ fn (ctx: mut VerifierCtx)->exec_continue(
     let scope: Map<String, Sval> = unit.build_local_name_scope(body, check_env)
     for inv in invs {
         let inv_after: ?String = ctx->eval_contract_bool(
+            unit,
             contracts,
             inv.expr,
             scope,
@@ -2418,7 +2433,7 @@ fn (ctx: mut VerifierCtx)->exec_continue(
         )
     }
     if has_dec {
-        let da: ?String = ctx->eval_decreases_int(contracts, dec_clause, scope)
+        let da: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, scope)
         if da == null {
             return
         }

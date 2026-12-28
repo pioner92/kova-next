@@ -1,0 +1,359 @@
+//! Contract strength mutation auditor (`kprove --mutate`, Phase A.4).
+//!
+//! For every baseline-PROVED function with `//@ ensures` or `//@ assert` clauses, generates
+//! single-point source mutants inside the function body (in-memory, zero temp files on disk)
+//! and re-verifies with `kprove`. Any mutant that still PROVES exposes a weak contract!
+
+import std
+import std::stdout
+import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+
+struct MutantSpec {
+    fn_name: String,
+    fn_line: u32,
+    line: u32,
+    col: u32,
+    start: usize,
+    end: usize,
+    orig: String,
+    repl: String,
+}
+
+fn is_operand_prev(tag: lexer::Tag) bool {
+    match tag {
+        lexer::Tag.Ident,
+        lexer::Tag.Int,
+        lexer::Tag.Float,
+        lexer::Tag.String,
+        lexer::Tag.Char,
+        lexer::Tag.KwTrue,
+        lexer::Tag.KwFalse,
+        lexer::Tag.KwNull,
+        lexer::Tag.Rparen,
+        lexer::Tag.Rbracket => return true
+        _ => return false
+    }
+}
+
+fn mutation_replacement(tag: lexer::Tag, prev_tag: ?lexer::Tag) ?String {
+    match tag {
+        lexer::Tag.LessEqual => return "<"
+        lexer::Tag.Less => return "<="
+        lexer::Tag.GreaterEqual => return ">"
+        lexer::Tag.Greater => return ">="
+        lexer::Tag.EqualEqual => return "!="
+        lexer::Tag.BangEqual => return "=="
+        lexer::Tag.AmpAmp => return "||"
+        lexer::Tag.PipePipe => return "&&"
+        lexer::Tag.Plus => return "-"
+        lexer::Tag.Minus => {
+            if prev_tag != null && is_operand_prev(prev_tag) {
+                return "+"
+            }
+            return null
+        }
+        lexer::Tag.KwTrue => return "false"
+        lexer::Tag.KwFalse => return "true"
+        _ => return null
+    }
+}
+
+fn collect_fn_mutants(
+    src_text: String,
+    fn_name: String,
+    fn_start_line: u32,
+    fn_end_line: u32,
+    out: mut List<MutantSpec>,
+) {
+    var src_lines = diag::Source.init("mutate", src_text.clone())
+    src_lines->find_lines()
+    let lexed: lexer::Lexed = lexer::tokenize(src_text)
+
+    // Locate the opening `{` of this function body on or after `fn_start_line`.
+    var body_open_idx: ?usize = null
+    for ti, tok in lexed.tokens {
+        let lc: diag::LineCol = src_lines.line_col(tok.start)
+        if lc.line < fn_start_line {
+            continue
+        }
+        if lc.line > fn_end_line {
+            break
+        }
+        if tok.tag == lexer::Tag.Lbrace {
+            body_open_idx = ti
+            break
+        }
+    }
+    if body_open_idx == null {
+        return
+    }
+
+    var depth: i32 = 0
+    for ti in body_open_idx..<lexed.tokens.len() {
+        let tok: lexer::Token = lexed.tokens[ti]
+        let lc: diag::LineCol = src_lines.line_col(tok.start)
+        if lc.line > fn_end_line {
+            break
+        }
+        if tok.tag == lexer::Tag.Lbrace {
+            depth += 1
+            continue
+        }
+        if tok.tag == lexer::Tag.Rbrace {
+            depth -= 1
+            if depth <= 0 {
+                break
+            }
+            continue
+        }
+        if depth <= 0 {
+            continue
+        }
+        var prev_tag: ?lexer::Tag = null
+        if ti > 0 {
+            prev_tag = lexed.tokens[ti - 1].tag
+        }
+        let repl: ?String = mutation_replacement(tok.tag, prev_tag)
+        if repl != null {
+            let s_idx: usize = usize(tok.start)
+            let e_idx: usize = usize(tok.end)
+            out->push(
+                MutantSpec{
+                    fn_name: fn_name.clone(),
+                    fn_line: fn_start_line,
+                    line: lc.line,
+                    col: lc.col,
+                    start: s_idx,
+                    end: e_idx,
+                    orig: src_text[s_idx..<e_idx].clone(),
+                    repl: own repl,
+                },
+            )
+        }
+    }
+}
+
+fn apply_mutant_text(src_text: String, m: MutantSpec) String {
+    var out = ""
+    out->append(src_text[0..<m.start])
+    out->append(m.repl)
+    out->append(src_text[m.end..])
+    return out
+}
+
+fn (unit: LoadedUnit).find_fn_row_by_name_line(target_name: String, target_line: u32) ?usize {
+    let all_fns: []checked::Function = unit.module.function_rows()
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let ffile: String = String.over(unit.module.text(f.file)).clone()
+        if !unit.is_root_file(ffile) {
+            continue
+        }
+        var fname: String = String.over(unit.module.text(f.name)).clone()
+        if f.owner != null {
+            let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+            fname = "${ow}.${fname}"
+        }
+        if fname == target_name && f.loc.line == target_line {
+            return row_idx
+        }
+    }
+    return null
+}
+
+pub fn run_mutate(
+    file_path: String,
+    cfg: SmtConfig,
+    json_mode: bool,
+    max_mutants: usize,
+    fn_filter: ?String,
+    io: std::Io,
+) u8!std::IoError {
+    let base_loaded: LoadResult = load_file(file_path, io)
+    let base_unit: LoadedUnit
+    match base_loaded {
+        LoadResult.Err => {
+            if json_mode {
+                try stdout::print(
+                    "{\"mode\":\"mutate\",\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"detail\":\"${json_escape(base_loaded.message)}\"}\n",
+                    io,
+                )
+            } else {
+                try stdout::print("ERROR ${file_path}: ${base_loaded.message}\n", io)
+            }
+            return 4
+        }
+        LoadResult.Ok => base_unit = own base_loaded.unit
+    }
+    let base_bound: BoundContracts = base_unit.bind_contracts()
+    if base_bound.errors.len() > 0 {
+        for err in base_bound.errors {
+            try stdout::print("ERROR ${err}\n", io)
+        }
+        return 4
+    }
+
+    // Step 1: Collect baseline-PROVED functions that carry `//@ ensures` or `//@ assert`.
+    var mutants = List<MutantSpec>.new()
+    var target_fns: usize = 0
+    let all_fns: []checked::Function = base_unit.module.function_rows()
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let ffile: String = String.over(base_unit.module.text(f.file)).clone()
+        if !base_unit.is_root_file(ffile) {
+            continue
+        }
+        let fcs: ?FnContracts = base_bound.by_fn.get(row_idx)
+        if fcs == null || (fcs.ensures.len() == 0 && fcs.asserts.len() == 0) {
+            continue
+        }
+        if fn_filter != null {
+            var cand_name: String = String.over(base_unit.module.text(f.name)).clone()
+            if f.owner != null {
+                let ow: String = short_type_name(
+                    String.over(base_unit.module.text(f.owner)).clone(),
+                )
+                cand_name = "${ow}.${cand_name}"
+            }
+            if cand_name != fn_filter && String.over(base_unit.module.text(f.name)) != fn_filter {
+                continue
+            }
+        }
+        let base_v: FnVerdict = base_unit.verify_function(base_bound, row_idx, cfg, io)
+        if base_v.kind != VerdictKind.Proved || base_v.vc_kind != "ok" {
+            if !json_mode {
+                try stdout::print(
+                    "SKIP ${file_path}:${f.loc.line} ${base_v.fn_name}: baseline verdict is ${base_v.kind.label()} (must be PROVED first)\n",
+                    io,
+                )
+            }
+            continue
+        }
+        target_fns += 1
+        let body: checked::Body = base_unit.module.bodies.body(f.body)
+        var end_line: u32 = f.loc.line
+        if body.end != null {
+            end_line = body.end.line
+        }
+        collect_fn_mutants(base_unit.text, base_v.fn_name, f.loc.line, end_line, mut mutants)
+    }
+
+    var mut_cfg: SmtConfig = SmtConfig{
+        timeout_sec: cfg.timeout_sec,
+        use_cache: cfg.use_cache,
+        cache_dir: cfg.cache_dir.clone(),
+        z3_version: cfg.z3_version.clone(),
+        cvc5_version: cfg.cvc5_version.clone(),
+        solver: cfg.solver,
+        z3_slots: cfg.z3_slots,
+    }
+    if mut_cfg.timeout_sec > 2 {
+        mut_cfg.timeout_sec = 2
+    }
+
+    var killed: usize = 0
+    var survived: usize = 0
+    var inconclusive: usize = 0
+    var invalid: usize = 0
+    var json_mutants = List<String>.new()
+
+    var limit: usize = mutants.len()
+    if max_mutants > 0 && max_mutants < limit {
+        limit = max_mutants
+    }
+
+    for mi in 0..<limit {
+        let m: MutantSpec = mutants[mi]
+        let msrc: String = apply_mutant_text(base_unit.text, m)
+        let mloaded: LoadResult = load_file_with_override(file_path, msrc, io)
+        let munit: LoadedUnit
+        match mloaded {
+            LoadResult.Err => {
+                invalid += 1
+                continue
+            }
+            LoadResult.Ok => munit = own mloaded.unit
+        }
+        let mbound: BoundContracts = munit.bind_contracts()
+        if mbound.errors.len() > 0 {
+            invalid += 1
+            continue
+        }
+        let mrow: ?usize = munit.find_fn_row_by_name_line(m.fn_name, m.fn_line)
+        if mrow == null {
+            invalid += 1
+            continue
+        }
+        let mv: FnVerdict = munit.verify_function(mbound, mrow, mut_cfg, io)
+        let status_label: String
+        if mv.kind == VerdictKind.Refuted {
+            killed += 1
+            status_label = "killed"
+            if !json_mode {
+                try stdout::print(
+                    "MUTANT KILLED   ${file_path}:${m.line}:${m.col} ${m.fn_name} (`${m.orig}` -> `${m.repl}`) [${mv.vc_kind}]\n",
+                    io,
+                )
+            }
+        } else if mv.kind == VerdictKind.Proved {
+            survived += 1
+            status_label = "survived"
+            if !json_mode {
+                try stdout::print(
+                    "MUTANT SURVIVED ${file_path}:${m.line}:${m.col} ${m.fn_name} (`${m.orig}` -> `${m.repl}`) [weak contract!]\n",
+                    io,
+                )
+            }
+        } else {
+            inconclusive += 1
+            status_label = "inconclusive"
+            if !json_mode {
+                try stdout::print(
+                    "MUTANT INCONCLUSIVE ${file_path}:${m.line}:${m.col} ${m.fn_name} (`${m.orig}` -> `${m.repl}`) [${mv.kind.label()}: ${mv.detail}]\n",
+                    io,
+                )
+            }
+        }
+        if json_mode {
+            json_mutants->push(
+                "{\"function\":\"${json_escape(m.fn_name)}\",\"line\":${m.line},\"col\":${m.col},\"orig\":\"${json_escape(m.orig)}\",\"repl\":\"${json_escape(m.repl)}\",\"status\":\"${status_label}\",\"vc_kind\":\"${json_escape(mv.vc_kind)}\"}",
+            )
+        }
+    }
+
+    let valid_total: usize = killed + survived + inconclusive
+    var pct: usize = 100
+    if valid_total > 0 {
+        pct = (killed * 100) / valid_total
+    }
+    var rc: u8 = 0
+    if survived > 0 {
+        rc = 6
+    } else if inconclusive > 0 {
+        rc = 2
+    }
+
+    if json_mode {
+        var out = "{\"mode\":\"mutate\",\"file\":\"${json_escape(file_path)}\",\"functions\":${target_fns},\"killed\":${killed},\"survived\":${survived},\"inconclusive\":${inconclusive},\"invalid_skipped\":${invalid},\"score_pct\":${pct},\"exit_code\":${rc},\"mutants\":["
+        for idx, item in json_mutants {
+            if idx > 0 {
+                out->append(",")
+            }
+            out->append(item)
+        }
+        out->append("]}\n")
+        try stdout::print(out, io)
+    } else {
+        try stdout::print(
+            "MUTATION SUMMARY ${file_path}: ${target_fns} fn(s), killed ${killed}/${valid_total} (${pct}%), survived ${survived}, inconclusive ${inconclusive}, invalid_skipped ${invalid}\n",
+            io,
+        )
+    }
+    return rc
+}

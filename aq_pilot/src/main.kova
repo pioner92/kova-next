@@ -1,11 +1,13 @@
-//! AgentsQuarters Kova vertical-slice runner & microbenchmark.
+//! AgentsQuarters Kova vertical-slice runner & end-to-end loopback HTTP/1.1 benchmark.
 //!
 //! Exercises:
-//! 1. Z3-proved pure policies (`aq_core`: S-12 `may_report`, AG-233 `authorize_action`,
-//!    S-40 `validate_command_prefix`, EN-51 `LifecycleState`, `SendLimits`, US-75 `RunSpend`).
+//! 1. Z3-proved pure policies (`aq_core` + `http_security`).
 //! 2. Real SQLite3 transactional persistence (`AqStore` via `libs/sqlite`, WAL + FK).
+//! 3. Live loopback TCP HTTP/1.1 mini-engine (`std::net` + `yyjson` + `aq_core` + SQLite WAL).
 
 import std
+import std::fs
+import std::net
 import std::stdout
 import std::time
 import aq_core
@@ -74,7 +76,200 @@ fn run_store_benchmark(tx_count: u32) i64!StoreError {
     return try s->journal_count()
 }
 
+struct HttpBenchStats {
+    auth_ok: u32,
+    report_ok: u32,
+    msg_ok: u32,
+    auth_us: i64,
+    report_us: i64,
+    msg_us: i64,
+    total_us: i64,
+}
+
+fn run_http_bench_client(
+    port: u16,
+    n_auth: u32,
+    n_report: u32,
+    n_msg: u32,
+    io: std::Io,
+) HttpBenchStats!std::IoError {
+    let host = "127.0.0.1:${port}"
+    let t_start: std::Instant = time::monotonic(io)
+
+    var auth_ok: u32 = 0
+    var i: u32 = 0
+    for i < n_auth {
+        let body: String
+        if i % 2 == 0 {
+            body = """{"agent_id":"ag-coord","tool_name":"agents_end_session","target_project_id":"proj-1"}"""
+        } else {
+            body = """{"agent_id":"ag-worker","tool_name":"task_delegate","target_project_id":"proj-1"}"""
+        }
+        let r: ClientHttpResponse = try send_loopback_http(
+            port,
+            "POST",
+            "/v1/authorize",
+            host,
+            null,
+            body,
+            io,
+        )
+        if r.status == 200 {
+            auth_ok += 1
+        }
+        i += 1
+    }
+    let t_auth: std::Instant = time::monotonic(io)
+
+    var report_ok: u32 = 0
+    i = 0
+    for i < n_report {
+        let ts: u64 = 50000 + u64(i)
+        let body = """{"attempt_id":"att-h-${i}","caller_agent_id":"ag-r-${i}","caller_exec_id":"exec-h-${i}","summary":"step ${i} ok","needs_input":false,"now_ms":${ts}}"""
+        let r: ClientHttpResponse = try send_loopback_http(
+            port,
+            "POST",
+            "/v1/report",
+            host,
+            null,
+            body,
+            io,
+        )
+        if r.status == 200 {
+            report_ok += 1
+        }
+        i += 1
+    }
+    let t_report: std::Instant = time::monotonic(io)
+
+    var msg_ok: u32 = 0
+    i = 0
+    for i < n_msg {
+        let ts: u64 = 1000000 + u64(i) * 100000
+        let body = """{"message_id":"msg-h-${i}","run_id":"run-1","from_node":"node-a","to_node":"node-b","body":"bench msg ${i}","now_ms":${ts}}"""
+        let r: ClientHttpResponse = try send_loopback_http(
+            port,
+            "POST",
+            "/v1/message",
+            host,
+            null,
+            body,
+            io,
+        )
+        if r.status == 200 {
+            msg_ok += 1
+        }
+        i += 1
+    }
+    let t_end: std::Instant = time::monotonic(io)
+
+    return HttpBenchStats{
+        auth_ok: auth_ok,
+        report_ok: report_ok,
+        msg_ok: msg_ok,
+        auth_us: (t_auth - t_start) / 1us,
+        report_us: (t_report - t_auth) / 1us,
+        msg_us: (t_end - t_report) / 1us,
+        total_us: (t_end - t_start) / 1us,
+    }
+}
+
+fn setup_http_bench_store(db_path: String, n_report: u32) AqStore!StoreError {
+    var s: AqStore = try AqStore.open(db_path)
+    try s->create_project("proj-1", "AgentsQuarters", 1000)
+    try s->create_agent("ag-coord", "proj-1", "project_orchestrator", "Chief", null, 1000)
+    try s->create_agent("ag-worker", "proj-1", "worker", "Worker", null, 1000)
+    try s->create_team_run("run-1", "proj-1", "HTTP Bench", 500, 1000)
+    var i: u32 = 0
+    for i < n_report {
+        let ag = "ag-r-${i}"
+        let ex = "exec-h-${i}"
+        let att = "att-h-${i}"
+        try s->create_agent(ag, "proj-1", "worker", "Bench Worker", null, 1000)
+        try s->start_execution(ex, ag, 1100)
+        try s->create_step_attempt(
+            att,
+            "run-1",
+            "step-${i}",
+            "lane-1",
+            "entry-${i}",
+            "main",
+            1,
+            1,
+            ag,
+            ex,
+            "running",
+            null,
+            1100,
+        )
+        i += 1
+    }
+    return s
+}
+
+fn run_http_benchmark(io: std::Io) u8!std::IoError {
+    let n_auth: u32 = 500
+    let n_report: u32 = 200
+    let n_msg: u32 = 200
+    let total_reqs: u32 = n_auth + n_report + n_msg
+    let dir: String = try fs::mkdtemp(io)
+    let db_path = "${dir}/http_bench.db"
+
+    var store: AqStore!StoreError = setup_http_bench_store(db_path, n_report)
+    if store.error != null {
+        try stdout::print("ERROR: http benchmark store setup failed\n", io)
+        try fs::remove_tree(dir, io)
+        return 1
+    }
+    var listener: net::Listener = try bind_loopback(0, io)
+    let port: u16 = listener.port()
+
+    let stats: HttpBenchStats
+    var served: u32 = 0
+    taskgroup (io) {
+        stats = try spawn run_http_bench_client(port, n_auth, n_report, n_msg, io)
+        served = try store->serve_n_requests(mut listener, total_reqs, io)
+    }
+
+    let jcount: i64!StoreError = store->journal_count()
+    let closed: !StoreError = store->close()
+    try fs::remove_tree(dir, io)
+    if (
+        closed.error != null
+        || jcount.error != null
+        || served != total_reqs
+        || stats.auth_ok != n_auth
+        || stats.report_ok != n_report
+        || stats.msg_ok != n_msg
+        || jcount != i64(n_report)
+    ) {
+        try stdout::print("ERROR: http benchmark verification mismatch\n", io)
+        return 1
+    }
+
+    let safe_total_us: i64
+    if stats.total_us > 0 {
+        safe_total_us = stats.total_us
+    } else {
+        safe_total_us = 1
+    }
+    let total_rps: i64 = (i64(total_reqs) * 1000000) / safe_total_us
+    let total_us_req: i64 = safe_total_us / i64(total_reqs)
+    let auth_us_req: i64 = stats.auth_us / i64(n_auth)
+    let report_us_req: i64 = stats.report_us / i64(n_report)
+    let msg_us_req: i64 = stats.msg_us / i64(n_msg)
+
+    try stdout::print(
+        "http_bench ok: ${total_reqs} reqs over 127.0.0.1:${port} (WAL) in ${safe_total_us}us | ${total_rps} req/s (${total_us_req} us/req) | authorize=${n_auth} (${auth_us_req} us/req), report=${n_report} (${report_us_req} us/req), message=${n_msg} (${msg_us_req} us/req)\n",
+        io,
+    )
+    return 0
+}
+
 fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() > 1 && args[1] == "--http-bench" {
+        return try run_http_benchmark(io)
+    }
     let ok_str: String
     if args.len() > 1 {
         ok_str = args[1]
@@ -105,5 +300,5 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         "aq_pilot ok: pure_checks=${acc} (${pure_iters}x3 in ${pure_dur}) | sqlite_tx=${jcount} reports in ${store_dur}\n",
         io,
     )
-    return 0
+    return try run_http_benchmark(io)
 }

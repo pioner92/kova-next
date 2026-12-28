@@ -13,11 +13,87 @@ import std::crypto
 import std::fs
 import std::hex
 import kova_compiler::checked
+import kova_compiler::host
+import kova_compiler::target
+
+pub const KPROVE_KOVA_VERSION: String = "0.3.1"
 
 pub struct CertEntry {
     pub file: String,
     pub fn_name: String,
     pub file_sha256: String,
+}
+
+pub struct CertDep {
+    pub file: String,
+    pub file_sha256: String,
+}
+
+pub fn host_target_tag() String {
+    let t: target::Target = host::running_target()
+    if t == target::MACOS_ARM64 {
+        return "macos-arm64"
+    }
+    if t == target::LINUX_ARM64 {
+        return "linux-arm64"
+    }
+    if t == target::LINUX_X86_64 {
+        return "linux-x86_64"
+    }
+    if t == target::WINDOWS_X86_64 {
+        return "windows-x86_64"
+    }
+    if t == target::WINDOWS_ARM64 {
+        return "windows-arm64"
+    }
+    return "unknown"
+}
+
+fn read_disk_sha256(file_path: String, io: std::Io) ?String {
+    var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
+    if reader.error != null {
+        return null
+    }
+    let data: String!std::IoError = reader->read_all(32 * 1024 * 1024, io)
+    if data.error != null {
+        return null
+    }
+    let d: [32]u8 = crypto::sha256(data.bytes())
+    return hex::encode(d[0..])
+}
+
+pub fn (unit: LoadedUnit).collect_cert_deps(io: std::Io) List<CertDep> {
+    var out = List<CertDep>.new()
+    var seen = Set<String>.new()
+    for rf in unit.root_files {
+        if !seen.contains(rf.disk_path) {
+            seen->add(rf.disk_path.clone())
+            if rf.disk_path.ends_with(".kova") {
+                let d: [32]u8 = crypto::sha256(rf.text.bytes())
+                out->push(CertDep{ file: rf.disk_path.clone(), file_sha256: hex::encode(d[0..]) })
+            } else {
+                let dh: ?String = read_disk_sha256(rf.disk_path, io)
+                if dh != null {
+                    out->push(CertDep{ file: rf.disk_path.clone(), file_sha256: own dh })
+                }
+            }
+        }
+    }
+    for ef in unit.extra_files {
+        if ef.disk_path.len() > 0 && !seen.contains(ef.disk_path) {
+            seen->add(ef.disk_path.clone())
+            if ef.disk_path.ends_with(".kova") {
+                let d: [32]u8 = crypto::sha256(ef.text.bytes())
+                out->push(CertDep{ file: ef.disk_path.clone(), file_sha256: hex::encode(d[0..]) })
+            } else {
+                let dh: ?String = read_disk_sha256(ef.disk_path, io)
+                if dh != null {
+                    out->push(CertDep{ file: ef.disk_path.clone(), file_sha256: own dh })
+                }
+            }
+        }
+    }
+    return out
 }
 
 fn is_public_fn_line(lines: []String, line_1based: u32) bool {
@@ -38,19 +114,16 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
     smt_proved_rows: Set<usize>,
 ) List<CertEntry> {
     var out = List<CertEntry>.new()
-    let digest: [32]u8 = crypto::sha256(unit.text.bytes())
-    let file_sha256: String = hex::encode(digest[0..])
-    let lines: List<String> = split_lines(unit.text)
     let all_fns: []checked::Function = unit.module.function_rows()
 
-    // Collect all callers per callee row in this file so we can verify private helpers with `requires`.
+    // Collect all callers per callee row across all root files in this unit/package.
     var callers_of = Map<usize, List<usize>>.new()
     for row_idx, f in all_fns {
         if f.in_std || f.loc == null {
             continue
         }
         let ffile: String = String.over(unit.module.text(f.file)).clone()
-        if ffile != unit.target_file {
+        if !unit.is_root_file(ffile) {
             continue
         }
         let body: checked::Body = unit.module.bodies.body(f.body)
@@ -68,12 +141,26 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
         }
     }
 
+    // Precompute per-root-file SHA-256 and line slices once.
+    var digests = Map<String, String>.new()
+    var file_lines = Map<String, List<String>>.new()
+    var disk_paths = Map<String, String>.new()
+    for rf in unit.root_files {
+        let d: [32]u8 = crypto::sha256(rf.text.bytes())
+        digests->put(rf.src_name.clone(), hex::encode(d[0..]))
+        file_lines->put(rf.src_name.clone(), split_lines(rf.text))
+        disk_paths->put(rf.src_name.clone(), rf.disk_path.clone())
+    }
+
     for row_idx, f in all_fns {
         if !smt_proved_rows.contains(row_idx) || f.in_std || f.loc == null {
             continue
         }
         let ffile: String = String.over(unit.module.text(f.file)).clone()
-        if ffile != unit.target_file {
+        let sha_opt: ?String = digests.get(ffile)
+        let lines_opt: ?List<String> = file_lines.get(ffile)
+        let dpath_opt: ?String = disk_paths.get(ffile)
+        if sha_opt == null || lines_opt == null || dpath_opt == null {
             continue
         }
         var fn_name: String = String.over(unit.module.text(f.name)).clone()
@@ -84,8 +171,8 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
 
         let reqs: String = unit.fn_requires_summary(bound, row_idx)
         var eligible: bool = reqs.len() == 0
-        if !eligible && f.exported == null && !is_public_fn_line(lines, f.loc.line) {
-            // Private helper with preconditions: eligible iff every caller in this file is also SMT-proved.
+        if !eligible && f.exported == null && !is_public_fn_line(lines_opt, f.loc.line) {
+            // Private helper with preconditions: eligible iff every caller in the package is SMT-proved.
             let cs: ?List<usize> = callers_of.get(row_idx)
             var all_callers_proved: bool = true
             if cs != null {
@@ -102,9 +189,9 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
         if eligible {
             out->push(
                 CertEntry{
-                    file: unit.path.clone(),
+                    file: dpath_opt.clone(),
                     fn_name: own fn_name,
-                    file_sha256: file_sha256.clone(),
+                    file_sha256: sha_opt.clone(),
                 },
             )
         }
@@ -112,8 +199,28 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
     return out
 }
 
-pub fn write_proof_cert(entries: []CertEntry, out_path: String, io: std::Io) !std::IoError {
-    var text = "kprove-cert-v1\n"
+pub fn write_proof_cert(
+    entries: []CertEntry,
+    deps: []CertDep,
+    cfg: SmtConfig,
+    out_path: String,
+    io: std::Io,
+) !std::IoError {
+    var text = "kprove-cert-v2\n"
+    text->append("@meta\tkova_version\t${KPROVE_KOVA_VERSION}\n")
+    text->append("@meta\ttarget\t${host_target_tag()}\n")
+    text->append("@meta\tsolver\t${cfg.solver.label()}\n")
+    text->append("@meta\tz3_version\t${cfg.z3_version}\n")
+    if cfg.solver != SolverKind.Z3 {
+        text->append("@meta\tcvc5_version\t${cfg.cvc5_version}\n")
+    }
+    var seen_deps = Set<String>.new()
+    for dep in deps {
+        if !seen_deps.contains(dep.file) {
+            seen_deps->add(dep.file.clone())
+            text->append("@dep\t${dep.file}\t${dep.file_sha256}\n")
+        }
+    }
     for e in entries {
         text->append("${e.file}\t${e.fn_name}\t${e.file_sha256}\n")
     }

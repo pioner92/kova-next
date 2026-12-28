@@ -1,0 +1,37 @@
+// `try` error propagation exits while `//@ must_consume` resource `tx` is live without rollback.
+
+import std
+
+enum TxErr implements std::Error {
+    WriteFailed,
+}
+
+//@ must_consume
+struct DbTx {
+    id: u64,
+}
+
+fn begin_tx(id: u64) DbTx {
+    return DbTx{ id: id }
+}
+
+//@ consumes tx
+fn (tx: DbTx).commit() u64 {
+    return tx.id
+}
+
+fn fallible_step(ok: bool) bool!TxErr {
+    if !ok {
+        return TxErr.WriteFailed
+    }
+    return true
+}
+
+fn leaky_try_tx(id: u64, ok: bool) u64!TxErr {
+    let tx: DbTx = begin_tx(id)
+    let ok_val: bool = try fallible_step(ok)
+    if !ok_val {
+        return tx.commit()
+    }
+    return tx.commit()
+}

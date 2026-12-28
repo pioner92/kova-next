@@ -1,0 +1,117 @@
+//! Mutable RAII JSON object writer backed by `yyjson_mut_doc`.
+
+import c
+import std
+import std::ptr
+
+pub struct JsonWriter implements std::Cleanup {
+    raw: ?Ptr<c::yyjson_mut_doc>,
+}
+
+/// Creates a new mutable JSON document rooted at an empty JSON object.
+//@ effects c
+#c(never_blocks)
+pub fn JsonWriter.object() JsonWriter!JsonError {
+    let raw: ?Ptr<c::yyjson_mut_doc> = c::kyyj_mut_new_object()
+    if raw == null {
+        return JsonError.OutOfMemory
+    }
+    return JsonWriter{ raw: raw }
+}
+
+//@ effects c
+pub fn (w: JsonWriter).is_open() bool {
+    return w.raw != null
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (w: mut JsonWriter)->set_str(key: String, val: String) bool {
+    if w.raw == null {
+        return false
+    }
+    let k: []u8 = key.bytes()
+    let v: []u8 = val.bytes()
+    return c::kyyj_mut_set_str(w.raw, k, k.len(), v, v.len())
+}
+
+/// Sets `key` to `val` if non-null, or to JSON `null` when `val == null`.
+//@ effects c
+pub fn (w: mut JsonWriter)->set_opt_str(key: String, val: ?String) bool {
+    if val == null {
+        return w->set_null(key)
+    }
+    return w->set_str(key, val)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (w: mut JsonWriter)->set_i64(key: String, val: i64) bool {
+    if w.raw == null {
+        return false
+    }
+    let k: []u8 = key.bytes()
+    return c::kyyj_mut_set_i64(w.raw, k, k.len(), val)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (w: mut JsonWriter)->set_u64(key: String, val: u64) bool {
+    if w.raw == null {
+        return false
+    }
+    let k: []u8 = key.bytes()
+    return c::kyyj_mut_set_u64(w.raw, k, k.len(), val)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (w: mut JsonWriter)->set_bool(key: String, val: bool) bool {
+    if w.raw == null {
+        return false
+    }
+    let k: []u8 = key.bytes()
+    return c::kyyj_mut_set_bool(w.raw, k, k.len(), val)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (w: mut JsonWriter)->set_null(key: String) bool {
+    if w.raw == null {
+        return false
+    }
+    let k: []u8 = key.bytes()
+    return c::kyyj_mut_set_null(w.raw, k, k.len())
+}
+
+/// Serializes the JSON object to a compact UTF-8 `String` and frees the temporary C buffer.
+//@ effects c
+#c(never_blocks)
+pub fn (w: JsonWriter).to_string() String!JsonError {
+    if w.raw == null {
+        return JsonError.Closed
+    }
+    var n: usize = 0
+    var err_code: u32 = 0
+    let raw_str: ?Ptr<u8> = c::kyyj_mut_write(w.raw, mut n, mut err_code)
+    if raw_str == null {
+        return map_write_error(err_code)
+    }
+    let bytes: List<u8> = ptr::read_bytes(raw_str, n)
+    c::kyyj_free_str(raw_str)
+    return String.from(own bytes)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (w: mut JsonWriter)->close() {
+    if w.raw != null {
+        c::kyyj_mut_free(w.raw)
+        w.raw = null
+    }
+}
+
+//@ effects c
+fn (w: mut JsonWriter)->cleanup() {
+    w->close()
+}

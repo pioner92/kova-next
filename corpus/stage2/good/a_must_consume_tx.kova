@@ -1,0 +1,57 @@
+// Linear resource (`//@ must_consume` + `//@ consumes`): every path must commit or rollback `DbTx`.
+
+import std
+
+enum TxErr implements std::Error {
+    IoFail,
+    Denied,
+}
+
+//@ must_consume
+struct DbTx {
+    id: u64,
+    writes: u32,
+}
+
+fn begin_tx(id: u64) DbTx {
+    return DbTx{ id: id, writes: 0 }
+}
+
+//@ consumes tx
+fn (tx: DbTx).commit() u32 {
+    return tx.writes
+}
+
+//@ consumes tx
+fn (tx: DbTx).rollback() u64 {
+    return tx.id
+}
+
+fn (tx: mut DbTx)->try_write(ok: bool) bool!TxErr {
+    if !ok {
+        return TxErr.IoFail
+    }
+    if tx.writes < u32.MAX {
+        tx.writes += 1
+    }
+    return true
+}
+
+// Ownership transfer by returning `DbTx` is valid.
+fn open_ready_tx(id: u64, precheck: bool) DbTx!TxErr {
+    if !precheck {
+        return TxErr.Denied
+    }
+    return begin_tx(id)
+}
+
+// Proper error handling: `try` runs BEFORE `tx` is live; once `tx` is live, errors roll back explicitly.
+fn run_safe_tx(id: u64, precheck: bool, write_ok: bool) u32!TxErr {
+    var tx: DbTx = try open_ready_tx(id, precheck)
+    let wr: bool!TxErr = tx->try_write(write_ok)
+    if wr.error != null {
+        tx.rollback()
+        return wr.error
+    }
+    return tx.commit()
+}

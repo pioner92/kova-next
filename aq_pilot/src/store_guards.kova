@@ -136,7 +136,8 @@ pub fn (s: mut AqStore)->send_team_message(
     try s->commit_tx()
 }
 
-/// US-75: Checks run spend across executions and persists the first budget warning ONCE.
+/// US-75: Checks run spend across executions of agents exclusively bound to `run_id`
+/// and persists the first budget warning ONCE.
 pub fn (s: mut AqStore)->check_run_budget(run_id: String, now_ms: u64) ?String!StoreError {
     var r_st: sqlite::Stmt = try s->prep(
         "SELECT project_id, budget_cents, budget_warning FROM team_runs WHERE id = ?1",
@@ -147,13 +148,19 @@ pub fn (s: mut AqStore)->check_run_budget(run_id: String, now_ms: u64) ?String!S
         return StoreError.NotFound
     }
     let project_id: String = r_st->col_text(0)
-    let budget_cents: u32 = u32(r_st->col_i64(1))
-    if !r_st->col_is_null(2) || budget_cents == 0 {
+    let raw_budget: i64 = r_st->col_i64(1)
+    if !r_st->col_is_null(2) || raw_budget <= 0 {
         return null
+    }
+    let budget_cents: u32
+    if raw_budget > i64(u32.MAX) {
+        budget_cents = u32.MAX
+    } else {
+        budget_cents = u32(raw_budget)
     }
     var spend: aq_core::RunSpend = aq_core::RunSpend.zero()
     var e_st: sqlite::Stmt = try s->prep(
-        "SELECT DISTINCT e.id, e.cost_nano_usd, e.is_partial FROM executions e JOIN team_step_attempts a ON a.agent_id = e.agent_id WHERE a.run_id = ?1",
+        "SELECT DISTINCT e.id, e.cost_nano_usd, e.is_partial FROM executions e JOIN team_run_agents ra ON ra.agent_id = e.agent_id WHERE ra.run_id = ?1",
     )
     try bind_text(mut e_st, 1, run_id)
     for {
@@ -161,14 +168,14 @@ pub fn (s: mut AqStore)->check_run_budget(run_id: String, now_ms: u64) ?String!S
         if status != sqlite::StepStatus.Row {
             break
         }
-        let delta: ?u64
+        let raw_cost: ?i64
         if e_st->col_is_null(1) {
-            delta = null
+            raw_cost = null
         } else {
-            delta = u64(e_st->col_i64(1))
+            raw_cost = e_st->col_i64(1)
         }
         let partial: bool = e_st->col_i64(2) != 0
-        spend->add_turn_units(delta, partial)
+        spend->add_opt_signed_units(raw_cost, partial)
     }
     if !spend.budget_reached(budget_cents) {
         return null
@@ -192,6 +199,10 @@ pub fn (s: mut AqStore)->check_run_budget(run_id: String, now_ms: u64) ?String!S
     if step_r.error != null {
         s->rollback_silent()
         return step_r.error
+    }
+    if s.db->changes() == 0 {
+        try s->commit_tx()
+        return null
     }
     let j_r: !StoreError = s->append_journal("team.budget_warned", project_id, run_id, msg, now_ms)
     if j_r.error != null {

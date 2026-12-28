@@ -4,9 +4,12 @@
 //! - `crates/core/src/send_guard.rs`
 //! - `crates/core/src/teams/types.rs` (`RunSpend`, US-75)
 //!
-//! Note on US-75 precision: Rust uses `u128` trillionths of a dollar (`1e10` per cent).
-//! Kova 0.3.1 / `kprove` currently support up to `u64`, so we accumulate in billionths of a dollar
-//! (`10_000_000` units per cent — max ~$18.4B before saturating, exact to $0.000000001).
+//! Note on US-75 precision: AgentsQuarters Rust accumulates in `u128` picodollars
+//! (`1e-12` USD, `10_000_000_000` units per cent). Kova 0.3.1 / `kprove` currently support
+//! up to `u64`, so we accumulate in `u64` nanodollars (`1e-9` USD, `UNITS_PER_CENT = 10_000_000`
+//! units per cent — max ~$18.4B before saturating, exact to $0.000000001). Because
+//! `u64(u32.MAX) * UNITS_PER_CENT` (~4.29e16) is well below `u64.MAX` (~1.84e19), threshold
+//! multiplication in `budget_reached` never overflows.
 
 import std
 
@@ -41,6 +44,10 @@ pub fn team_send_limits() SendLimits {
 //@ no_panic
 //@ effects pure
 //@ ensures result <= now_ms
+//@ ensures (limits.window_ms >= limits.repeat_ms && now_ms < limits.window_ms) ==> result == 0
+//@ ensures (limits.window_ms >= limits.repeat_ms && now_ms >= limits.window_ms) ==> result == now_ms - limits.window_ms
+//@ ensures (limits.window_ms < limits.repeat_ms && now_ms < limits.repeat_ms) ==> result == 0
+//@ ensures (limits.window_ms < limits.repeat_ms && now_ms >= limits.repeat_ms) ==> result == now_ms - limits.repeat_ms
 pub fn (limits: SendLimits).since(now_ms: u64) u64 {
     let span: u64
     if limits.window_ms >= limits.repeat_ms {
@@ -86,7 +93,7 @@ pub fn (limits: SendLimits).evaluate(
     return SendGuardVerdict.Allowed
 }
 
-/// US-75: Accumulates estimated API spend in billionths of a dollar without overflow.
+/// US-75: Accumulates estimated API spend in nanodollars (`1e-9` USD) without overflow.
 pub struct RunSpend implements std::Equality {
     pub units: u64,
     pub partial: bool,
@@ -100,6 +107,15 @@ pub fn RunSpend.zero() RunSpend {
     return RunSpend{ units: 0, partial: false }
 }
 
+/// Marks spend as a lower bound (`partial = true`) without modifying accumulated units.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures spend.partial && spend.units == old(spend.units)
+pub fn (spend: mut RunSpend)->mark_partial() {
+    spend.partial = true
+}
+
 /// Adds one turn's spend (`delta_units == null` marks spend as partial without adding cost).
 //@ no_alloc
 //@ no_panic
@@ -107,6 +123,10 @@ pub fn RunSpend.zero() RunSpend {
 //@ ensures spend.units >= old(spend.units)
 //@ ensures old(spend.partial) ==> spend.partial
 //@ ensures (delta_units == null || turn_partial) ==> spend.partial
+//@ ensures delta_units == null ==> spend.units == old(spend.units)
+//@ ensures (delta_units != null && !turn_partial) ==> spend.partial == old(spend.partial)
+//@ ensures (delta_units != null && old(spend.units) > u64.MAX - delta_units) ==> spend.units == u64.MAX
+//@ ensures (delta_units != null && old(spend.units) <= u64.MAX - delta_units) ==> spend.units == old(spend.units) + delta_units
 pub fn (spend: mut RunSpend)->add_turn_units(delta_units: ?u64, turn_partial: bool) {
     if delta_units == null {
         spend.partial = true
@@ -122,12 +142,36 @@ pub fn (spend: mut RunSpend)->add_turn_units(delta_units: ?u64, turn_partial: bo
     }
 }
 
+/// Adds one turn's signed cost from storage: `null` or negative never panics and marks `partial = true`.
+/// Matches AgentsQuarters Rust `RunSpend::add_turn` handling of missing/untrusted costs.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures spend.units >= old(spend.units)
+//@ ensures old(spend.partial) ==> spend.partial
+//@ ensures (raw_cost == null || raw_cost < 0) ==> (spend.partial && spend.units == old(spend.units))
+//@ ensures turn_partial ==> spend.partial
+//@ ensures (raw_cost != null && raw_cost >= 0 && !turn_partial) ==> spend.partial == old(spend.partial)
+//@ ensures (raw_cost != null && raw_cost >= 0 && old(spend.units) <= u64.MAX - raw_cost) ==> spend.units == old(spend.units) + raw_cost
+//@ ensures (raw_cost != null && raw_cost >= 0 && old(spend.units) > u64.MAX - raw_cost) ==> spend.units == u64.MAX
+pub fn (spend: mut RunSpend)->add_opt_signed_units(raw_cost: ?i64, turn_partial: bool) {
+    if raw_cost == null {
+        spend.partial = true
+        return
+    }
+    if raw_cost < 0 {
+        spend.partial = true
+        return
+    }
+    spend->add_turn_units(u64(raw_cost), turn_partial)
+}
+
 /// Returns true iff a positive budget (in cents) has been reached.
 /// Note: `budget_cents == 0` disables warnings (matches AgentsQuarters US-75).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures budget_cents == 0 ==> !result
+//@ ensures result <==> (budget_cents > 0 && spend.units >= budget_cents * UNITS_PER_CENT)
 pub fn (spend: RunSpend).budget_reached(budget_cents: u32) bool {
     if budget_cents == 0 {
         return false
@@ -141,6 +185,8 @@ pub fn (spend: RunSpend).budget_reached(budget_cents: u32) bool {
 //@ no_panic
 //@ effects pure
 //@ ensures spend.partial ==> result == spend.units / UNITS_PER_CENT
+//@ ensures (!spend.partial && spend.units <= u64.MAX - (UNITS_PER_CENT / 2)) ==> result == (spend.units + (UNITS_PER_CENT / 2)) / UNITS_PER_CENT
+//@ ensures (!spend.partial && spend.units > u64.MAX - (UNITS_PER_CENT / 2)) ==> result == u64.MAX / UNITS_PER_CENT
 pub fn (spend: RunSpend).shown_cents() u64 {
     if spend.partial {
         return spend.units / UNITS_PER_CENT

@@ -246,6 +246,41 @@ pub fn (db: mut Db)->rollback() !SqlError {
     }
 }
 
+/// Linear transaction token (`//@ must_consume`): statically guarantees every transaction
+/// opened with `db->begin_tx()` is ended via `db->commit_tx(tx)` or `db->rollback_tx(tx)`
+/// on every control-flow path (including early `return` and `try` error exits) at zero Z3 cost.
+//@ must_consume
+pub struct TxToken {
+    active: bool,
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->begin_tx() TxToken!SqlError {
+    try db->begin()
+    return TxToken{ active: true }
+}
+
+//@ effects c
+//@ consumes tx
+#c(thread_bound)
+pub fn (db: mut Db)->commit_tx(tx: TxToken) !SqlError {
+    if !tx.active {
+        return SqlError.NoActiveTransaction
+    }
+    try db->commit()
+}
+
+//@ effects c
+//@ consumes tx
+#c(thread_bound)
+pub fn (db: mut Db)->rollback_tx(tx: TxToken) !SqlError {
+    if !tx.active {
+        return SqlError.NoActiveTransaction
+    }
+    try db->rollback()
+}
+
 /// Runs `body` inside an immediate transaction: commits on success, automatically rolls back on error.
 //@ effects c
 pub fn (db: mut Db)->transaction(body: fn(mut Db) !SqlError) !SqlError {

@@ -1,0 +1,51 @@
+// Phase D.1: `//@ modifies` frame clauses + pure helper predicates in `//@ ensures`.
+
+pub struct SessionState {
+    pub clients: u32,
+    pub active: bool,
+    pub paused: bool,
+    pub retries: u32,
+}
+
+pub fn (s: SessionState).is_busy() bool {
+    return s.active && !s.paused && s.clients > 0
+}
+
+pub fn is_valid_tier(t: u8) bool {
+    return t == 1 || t == 2 || t == 3
+}
+
+//@ requires s.clients < u32.MAX
+//@ modifies s.clients
+//@ ensures s.clients == old(s.clients) + 1
+pub fn (s: mut SessionState)->bump_clients() {
+    s.clients += 1
+}
+
+// Caller relies purely on `//@ modifies s.clients` to prove `paused` and `retries` stay unchanged!
+//@ requires s.clients <= u32.MAX - 2
+//@ modifies s.clients
+//@ ensures s.clients == old(s.clients) + 2
+//@ ensures s.paused == old(s.paused)
+//@ ensures s.retries == old(s.retries)
+pub fn (s: mut SessionState)->double_bump() {
+    s->bump_clients()
+    s->bump_clients()
+}
+
+//@ ensures flag ==> result.is_busy()
+//@ ensures !flag ==> !result.is_busy()
+pub fn make_session(flag: bool) SessionState {
+    if flag {
+        return SessionState{ clients: 1, active: true, paused: false, retries: 0 }
+    }
+    return SessionState{ clients: 0, active: false, paused: false, retries: 0 }
+}
+
+//@ ensures is_valid_tier(result)
+pub fn normalize_tier(raw: u8) u8 {
+    if raw == 1 || raw == 2 || raw == 3 {
+        return raw
+    }
+    return 1
+}

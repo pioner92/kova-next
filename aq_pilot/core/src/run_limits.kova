@@ -6,7 +6,8 @@ import std
 
 pub const MAX_ALLOWED_TOOLS: usize = 64
 pub const MAX_ALLOWED_COMMANDS: usize = 32
-pub const MAX_COMMAND_BYTES: usize = 120
+pub const MAX_COMMAND_PREFIX_CHARS: usize = 120
+pub const MAX_COMMAND_PREFIX_BYTES: usize = 480
 
 pub enum PermissionMode implements std::Equality {
     AcceptEdits,
@@ -128,19 +129,26 @@ pub fn is_forbidden_command_byte(b: u8) bool {
 }
 
 /// Validates a single `allowed_commands` prefix (S-40):
-/// - Non-empty, <= 120 bytes, no leading/trailing ASCII space or tab;
+/// - Non-empty, at most `MAX_COMMAND_PREFIX_CHARS` (120) Unicode scalar values
+///   (matching AgentsQuarters Rust `chars().count() <= 120`) and at most
+///   `MAX_COMMAND_PREFIX_BYTES` (480) UTF-8 bytes;
+/// - No leading or trailing ASCII space (`0x20`) or tab (`0x09`). Note: operates on
+///   zero-alloc UTF-8 `[]u8` without a Unicode whitespace table, so non-ASCII Unicode
+///   whitespace (e.g. U+00A0 NBSP) is outside this ASCII trim check; ASCII control
+///   characters (`< 0x20`, `0x7F`, including `\n`/`\r`) are rejected everywhere;
 /// - Zero control chars or shell metacharacters;
 /// - Rejects `git -...` (flags before git subcommand can run arbitrary programs via `-c` / `-C`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures cmd.len() == 0 ==> !result
-//@ ensures cmd.len() > MAX_COMMAND_BYTES ==> !result
-//@ ensures result ==> (cmd.len() >= 1 && cmd.len() <= MAX_COMMAND_BYTES)
+//@ ensures cmd.len() > MAX_COMMAND_PREFIX_BYTES ==> !result
+//@ ensures result ==> (cmd.len() >= 1 && cmd.len() <= MAX_COMMAND_PREFIX_BYTES)
+//@ ensures result ==> (cmd[0] != 32 && cmd[0] != 9 && cmd[cmd.len() - 1] != 32 && cmd[cmd.len() - 1] != 9)
 //@ ensures result ==> (forall i in 0..<cmd.len(): cmd[i] >= 32 && cmd[i] != 127 && cmd[i] != 59 && cmd[i] != 124 && cmd[i] != 38 && cmd[i] != 36 && cmd[i] != 96)
 pub fn validate_command_prefix(cmd: []u8) bool {
     let n: usize = cmd.len()
-    if n == 0 || n > MAX_COMMAND_BYTES {
+    if n == 0 || n > MAX_COMMAND_PREFIX_BYTES {
         return false
     }
     if cmd[0] == 32 || cmd[0] == 9 || cmd[n - 1] == 32 || cmd[n - 1] == 9 {
@@ -151,14 +159,26 @@ pub fn validate_command_prefix(cmd: []u8) bool {
         return false
     }
     var i: usize = 0
+    var chars: usize = 0
     //@ invariant i <= n
+    //@ invariant chars <= i
+    //@ invariant chars <= MAX_COMMAND_PREFIX_CHARS
     //@ invariant forall j in 0..<i: cmd[j] >= 32 && cmd[j] != 127 && cmd[j] != 59 && cmd[j] != 124 && cmd[j] != 38 && cmd[j] != 36 && cmd[j] != 96
     //@ decreases n - i
     for i < n {
-        if is_forbidden_command_byte(cmd[i]) {
+        let b: u8 = cmd[i]
+        if is_forbidden_command_byte(b) {
             return false
+        }
+        // Count UTF-8 scalar leading bytes: not a continuation byte (`0x80..=0xBF`),
+        // expressed in pure LIA (`b < 128 || b >= 192`, equivalent to `(b & 0xC0) != 0x80`).
+        if b < 128 || b >= 192 {
+            if chars >= MAX_COMMAND_PREFIX_CHARS {
+                return false
+            }
+            chars += 1
         }
         i += 1
     }
-    return true
+    return chars > 0
 }

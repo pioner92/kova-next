@@ -106,6 +106,7 @@ pub struct StructFieldInfo {
 
 pub struct LoadedFileSource {
     pub src_name: String,
+    pub disk_path: String,
     pub text: String,
     pub comments: List<RawComment>,
     pub structs: List<StructLoc>,
@@ -117,9 +118,23 @@ pub struct LoadedUnit {
     pub text: String,
     pub comments: List<RawComment>,
     pub structs: List<StructLoc>,
+    pub root_files: List<LoadedFileSource>,
     pub extra_files: List<LoadedFileSource>,
     pub module: checked::Module,
     pub library: ?tables::Prefix,
+}
+
+pub fn (u: LoadedUnit).root_file_for(src_name: String) ?LoadedFileSource in u {
+    for rf in u.root_files {
+        if rf.src_name == src_name {
+            return rf
+        }
+    }
+    return null
+}
+
+pub fn (u: LoadedUnit).is_root_file(src_name: String) bool {
+    return u.root_file_for(src_name) != null
 }
 
 pub enum LoadResult {
@@ -506,6 +521,85 @@ pub fn (u: LoadedUnit).enum_variant_fields(type_raw: u64) ?List<EnumVariantField
     return out
 }
 
+fn scan_source_consts(src_text: String, out: mut Map<String, ConstInfo>) {
+    let lexed: lexer::Lexed = lexer::tokenize(src_text)
+    var depth: u32 = 0
+    for ti in 0..<lexed.tokens.len() {
+        let tag: lexer::Tag = lexed.tokens[ti].tag
+        if tag == lexer::Tag.Lbrace {
+            depth += 1
+            continue
+        }
+        if tag == lexer::Tag.Rbrace {
+            if depth > 0 {
+                depth -= 1
+            }
+            continue
+        }
+        let tok_txt: String = src_text[usize(lexed.tokens[ti].start)..<usize(lexed.tokens[ti].end)]
+        if (
+            depth == 0
+            && tag == lexer::Tag.Keyword
+            && tok_txt == "const"
+            && ti + 3 < lexed.tokens.len()
+        ) {
+            if lexed.tokens[ti + 1].tag != lexer::Tag.Ident {
+                continue
+            }
+            let nt: lexer::Token = lexed.tokens[ti + 1]
+            let cname: String = src_text[usize(nt.start)..<usize(nt.end)].clone()
+            if out.contains(cname) {
+                continue
+            }
+            var eq_idx: ?usize = null
+            var k: usize = ti + 2
+            for k < lexed.tokens.len() && k < ti + 8 {
+                if lexed.tokens[k].tag == lexer::Tag.Equal {
+                    eq_idx = k
+                    break
+                }
+                if lexed.tokens[k].tag == lexer::Tag.Lbrace {
+                    break
+                }
+                k += 1
+            }
+            if eq_idx == null || eq_idx + 1 >= lexed.tokens.len() {
+                continue
+            }
+            let vt: lexer::Token = lexed.tokens[eq_idx + 1]
+            let vtext: String = src_text[usize(vt.start)..<usize(vt.end)]
+            if vt.tag == lexer::Tag.Int {
+                let vbs: []u8 = vtext.bytes()
+                var ok_dec: bool = vbs.len() > 0
+                for b in vbs {
+                    if b == '_' {
+                        continue
+                    }
+                    if !(b >= '0' && b <= '9') {
+                        ok_dec = false
+                        break
+                    }
+                }
+                if ok_dec {
+                    var digits = ""
+                    for ci in 0..<vbs.len() {
+                        if vbs[ci] != '_' {
+                            digits->append(vtext[ci..<(ci + 1)])
+                        }
+                    }
+                    if digits.len() > 0 {
+                        out->put(own cname, ConstInfo{ kind: 0, smt: own digits })
+                    }
+                }
+            } else if vt.tag == lexer::Tag.KwTrue {
+                out->put(own cname, ConstInfo{ kind: 1, smt: "true" })
+            } else if vt.tag == lexer::Tag.KwFalse {
+                out->put(own cname, ConstInfo{ kind: 1, smt: "false" })
+            }
+        }
+    }
+}
+
 pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
     var out = Map<String, ConstInfo>.new()
     if u.module.image != null {
@@ -532,85 +626,12 @@ pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
             }
         }
     }
-    // Also pick up simple top-level private `const NAME [: Type] = INT_OR_BOOL` from source tokens.
-    let lexed: lexer::Lexed = lexer::tokenize(u.text)
-    var depth: u32 = 0
-    for ti in 0..<lexed.tokens.len() {
-        let tag: lexer::Tag = lexed.tokens[ti].tag
-        if tag == lexer::Tag.Lbrace {
-            depth += 1
-            continue
-        }
-        if tag == lexer::Tag.Rbrace {
-            if depth > 0 {
-                depth -= 1
-            }
-            continue
-        }
-        let tok_txt: String = u.text[usize(lexed.tokens[ti].start)..<usize(lexed.tokens[ti].end)]
-        if (
-            depth == 0
-            && tag == lexer::Tag.Keyword
-            && tok_txt == "const"
-            && ti + 3 < lexed.tokens.len()
-        ) {
-            if lexed.tokens[ti + 1].tag != lexer::Tag.Ident {
-                continue
-            }
-            let nt: lexer::Token = lexed.tokens[ti + 1]
-            let cname: String = u.text[usize(nt.start)..<usize(nt.end)].clone()
-            if out.contains(cname) {
-                continue
-            }
-            var eq_idx: ?usize = null
-            var k: usize = ti + 2
-            for k < lexed.tokens.len() && k < ti + 8 {
-                if lexed.tokens[k].tag == lexer::Tag.Equal {
-                    eq_idx = k
-                    break
-                }
-                if lexed.tokens[k].tag == lexer::Tag.Lbrace {
-                    break
-                }
-                k += 1
-            }
-            if eq_idx == null || eq_idx + 1 >= lexed.tokens.len() {
-                continue
-            }
-            let vt: lexer::Token = lexed.tokens[eq_idx + 1]
-            let vtext: String = u.text[usize(vt.start)..<usize(vt.end)]
-            if vt.tag == lexer::Tag.Int {
-                var clean = ""
-                let vbs: []u8 = vtext.bytes()
-                var ok_dec: bool = vbs.len() > 0
-                for b in vbs {
-                    if b == '_' {
-                        continue
-                    }
-                    if b >= '0' && b <= '9' {
-                        clean->append(vtext[usize(0)..<usize(0)])
-                    } else {
-                        ok_dec = false
-                        break
-                    }
-                }
-                if ok_dec {
-                    var digits = ""
-                    for ci in 0..<vbs.len() {
-                        if vbs[ci] != '_' {
-                            digits->append(vtext[ci..<(ci + 1)])
-                        }
-                    }
-                    if digits.len() > 0 {
-                        out->put(own cname, ConstInfo{ kind: 0, smt: own digits })
-                    }
-                }
-            } else if vt.tag == lexer::Tag.KwTrue {
-                out->put(own cname, ConstInfo{ kind: 1, smt: "true" })
-            } else if vt.tag == lexer::Tag.KwFalse {
-                out->put(own cname, ConstInfo{ kind: 1, smt: "false" })
-            }
-        }
+    // Also pick up simple top-level private `const NAME [: Type] = INT_OR_BOOL` from root and extra files.
+    for rf in u.root_files {
+        scan_source_consts(rf.text, mut out)
+    }
+    for ef in u.extra_files {
+        scan_source_consts(ef.text, mut out)
     }
     return out
 }
@@ -1060,7 +1081,7 @@ fn find_c_header_dir(file_path: String, io: std::Io) ?String {
     return null
 }
 
-fn scan_file_meta(file_label: String, src_text: String) LoadedFileSource {
+fn scan_file_meta(file_label: String, disk_path: String, src_text: String) LoadedFileSource {
     var src_lines = diag::Source.init(file_label.clone(), src_text.clone())
     src_lines->find_lines()
     let lexed: lexer::Lexed = lexer::tokenize(src_text)
@@ -1094,10 +1115,21 @@ fn scan_file_meta(file_label: String, src_text: String) LoadedFileSource {
     }
     return LoadedFileSource{
         src_name: file_label.clone(),
+        disk_path: disk_path.clone(),
         text: src_text.clone(),
         comments: own comments,
         structs: own structs,
     }
+}
+
+fn resolve_pkg_disk_path(pkg_dir: String, rel: String) String {
+    if path::is_absolute(rel) {
+        return rel.clone()
+    }
+    if pkg_dir == "." || pkg_dir.len() == 0 {
+        return rel.clone()
+    }
+    return "${pkg_dir}/${rel}"
 }
 
 fn find_package_root(file_path: String, io: std::Io) ?String {
@@ -1158,27 +1190,25 @@ fn intern_pkg_row(
     return row
 }
 
-pub fn load_file(file_path: String, io: std::Io) LoadResult {
+enum PrefixLoadResult {
+    Ok {
+        prefix: tables::Prefix,
+    },
+    Err {
+        message: String,
+    },
+}
+
+fn open_std_prefix(io: std::Io) PrefixLoadResult {
     let runtime_dir: ?String = find_runtime_dir(io)
     if runtime_dir == null {
-        return LoadResult.Err{
+        return PrefixLoadResult.Err{
             message: "cannot locate kova-runtime (set KOVA_RUNTIME_DIR or put `kova` on PATH)",
         }
     }
-    var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
-    if reader.error != null {
-        return LoadResult.Err{ message: "cannot open `${file_path}`: ${reader.error}" }
-    }
-    let text: String!std::IoError = reader->read_all(16 * 1024 * 1024, io)
-    if text.error != null {
-        return LoadResult.Err{ message: "cannot read `${file_path}`: ${text.error}" }
-    }
-    let src_text: String = own text
-    let target_meta: LoadedFileSource = scan_file_meta(file_path.clone(), src_text.clone())
-
     let inv: std_assets::Inventory!std::IoError = std_assets::inventory(runtime_dir, io)
     if inv.error != null {
-        return LoadResult.Err{
+        return PrefixLoadResult.Err{
             message: "cannot read std inventory from `${runtime_dir}`: ${inv.error}",
         }
     }
@@ -1189,7 +1219,7 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
         io,
     )
     if bytes.error != null {
-        return LoadResult.Err{
+        return PrefixLoadResult.Err{
             message: "cannot read `${runtime_dir}/${std_assets::PREFIX_IMAGE}`: ${bytes.error}",
         }
     }
@@ -1199,161 +1229,27 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
         inv.paths(),
     )
     if opened.error != null {
-        return LoadResult.Err{ message: "cannot decode std-prefix.image" }
+        return PrefixLoadResult.Err{ message: "cannot decode std-prefix.image" }
     }
-    let library: tables::Prefix = own opened
+    return PrefixLoadResult.Ok{ prefix: own opened }
+}
 
-    var sources = List<diag::Source>.new()
-    var extra_files = List<LoadedFileSource>.new()
-    var target_file: String = file_path.clone()
-    var pkg_mode: bool = false
-    var pkg_dir_used: String = "."
-    var request = tables::Request{
-        build_for: machine,
-        purpose: tables::Purpose.Complete,
-        require_std: true,
-        export_facts: true,
-        every: true,
-        emit: true,
-        builds: true,
-        std_modules: library.std_files().modules().clone(),
-        ..
-    }
-
-    // P0-3: If `file_path` belongs to a `kova.toml` package, load sibling files and `[deps]`!
-    let pkg_dir: ?String = find_package_root(file_path, io)
-    if pkg_dir != null {
-        let real_target: String = canonical_path(file_path, io)
-        var selection = diag::DiagnosticList.capturing_lines()
-        var layout = package::Layout.new()
-        let loc_res: package::Local!std::IoError = package::local_files(
-            pkg_dir,
-            package::Programs.None,
-            true,
-            mut layout,
-            mut selection,
-            io,
-        )
-        if loc_res.error == null && loc_res.manifest != null {
-            var local: package::Local = own loc_res
-            var matched_idx: ?usize = null
-            for fi, pf in local.files {
-                let candidate: String
-                if path::is_absolute(pf.read) {
-                    candidate = pf.read.clone()
-                } else {
-                    candidate = "${pkg_dir}/${pf.read}"
-                }
-                if canonical_path(candidate, io) == real_target {
-                    matched_idx = fi
-                    break
-                }
-            }
-            if matched_idx != null {
-                var deps_ok: bool = true
-                if local.manifest != null && local.manifest.requires.len() != 0 {
-                    var pins = package::Pins.new()
-                    let dr: bool!std::IoError = local->add_dependencies(
-                        machine,
-                        mut pins,
-                        mut layout,
-                        mut selection,
-                        io,
-                    )
-                    (own pins).finish(io)
-                    if dr.error != null || !dr {
-                        deps_ok = false
-                    }
-                }
-                if deps_ok {
-                    pkg_mode = true
-                    pkg_dir_used = pkg_dir.clone()
-                    request.packages.test_modules = local.test_modules()
-                    var pkg_rows = List<?u32>.new()
-                    var src_idx: usize = 0
-                    let target_is_test: bool = target::is_test(local.files[matched_idx].path)
-                    for fi, pf in local.files {
-                        let is_target: bool = fi == matched_idx
-                        if !is_target && target::is_test(pf.path) && !target_is_test {
-                            continue
-                        }
-                        if !is_target && target::is_test(pf.path) && pf.package != 0 {
-                            continue
-                        }
-                        let loaded_txt: String!std::IoError = pf.load(pkg_dir, io)
-                        if loaded_txt.error != null {
-                            return LoadResult.Err{
-                                message: "cannot read package file `${pf.path}`: ${loaded_txt.error}",
-                            }
-                        }
-                        let ftxt: String = own loaded_txt
-                        var src = diag::Source.empty()
-                        src.name = pf.path.clone()
-                        src.text = ftxt.clone()
-                        src->find_lines()
-                        src.module = pf.module.clone()
-                        src.root = pf.root
-                        src.partial_module = local.untested.contains(pf.module)
-                        src.partial_package = local.partial()
-                        src.package = intern_pkg_row(
-                            local,
-                            mut request.packages,
-                            mut pkg_rows,
-                            pf.package,
-                        )
-                        if pf.label_len != 0 {
-                            src.package_path = pf.path[pf.label_len..].clone()
-                        }
-                        src.source_index = src_idx
-                        src_idx += 1
-                        sources->push(own src)
-                        if is_target {
-                            target_file = pf.path.clone()
-                        } else {
-                            let ef: LoadedFileSource = scan_file_meta(pf.path.clone(), ftxt)
-                            extra_files->push(own ef)
-                        }
-                    }
-                    if !target_is_test && local.manifest != null {
-                        var anchor = diag::Source.empty()
-                        anchor.name = "__kprove_anchor.test.kova"
-                        anchor.text = "test \"__kprove_anchor\" {}\n"
-                        anchor->find_lines()
-                        anchor.module = local.manifest.name.clone()
-                        anchor.root = true
-                        anchor.package = intern_pkg_row(
-                            local,
-                            mut request.packages,
-                            mut pkg_rows,
-                            0,
-                        )
-                        anchor.source_index = src_idx
-                        sources->push(own anchor)
-                    }
-                }
-            }
-        }
-    }
-
-    let c_dir: ?String
-    if !pkg_mode {
-        c_dir = find_c_header_dir(file_path, io)
-        var s0 = diag::Source.init(file_path.clone(), src_text.clone())
-        s0.source_index = 0
-        if c_dir != null {
-            s0.package = 0
-        }
-        sources->push(own s0)
-        var s1 = diag::Source.init("__kprove_anchor.test.kova", "test \"__kprove_anchor\" {}\n")
-        s1.source_index = 1
-        if c_dir != null {
-            s1.package = 0
-        }
-        sources->push(own s1)
-    } else {
-        c_dir = null
-    }
-
+fn finish_check_sources(
+    path_label: String,
+    target_file: own String,
+    src_text: own String,
+    comments: own List<RawComment>,
+    structs: own List<StructLoc>,
+    root_files: own List<LoadedFileSource>,
+    extra_files: own List<LoadedFileSource>,
+    sources: mut List<diag::Source>,
+    request: mut tables::Request,
+    library: own tables::Prefix,
+    pkg_mode: bool,
+    pkg_dir_used: String,
+    c_dir: ?String,
+    io: std::Io,
+) LoadResult {
     var diags = diag::DiagnosticList{ .. }
     var units: List<tables::Unit>!parser::Error = checker::read_units(mut sources, mut diags)
     if units.error != null {
@@ -1466,16 +1362,356 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
     }
     return LoadResult.Ok{
         unit: LoadedUnit{
-            path: file_path.clone(),
+            path: path_label.clone(),
             target_file: own target_file,
             text: own src_text,
-            comments: own target_meta.comments,
-            structs: own target_meta.structs,
+            comments: own comments,
+            structs: own structs,
+            root_files: own root_files,
             extra_files: own extra_files,
             module: own finished,
             library: own saved_lib,
         },
     }
+}
+
+pub fn load_file(file_path: String, io: std::Io) LoadResult {
+    return load_file_with_override(file_path, null, io)
+}
+
+pub fn load_file_with_override(file_path: String, override_text: ?String, io: std::Io) LoadResult {
+    let src_text: String
+    if override_text != null {
+        src_text = override_text.clone()
+    } else {
+        var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
+        if reader.error != null {
+            return LoadResult.Err{ message: "cannot open `${file_path}`: ${reader.error}" }
+        }
+        let text: String!std::IoError = reader->read_all(16 * 1024 * 1024, io)
+        if text.error != null {
+            return LoadResult.Err{ message: "cannot read `${file_path}`: ${text.error}" }
+        }
+        src_text = own text
+    }
+    let target_meta: LoadedFileSource = scan_file_meta(
+        file_path.clone(),
+        file_path.clone(),
+        src_text.clone(),
+    )
+
+    let opened: PrefixLoadResult = open_std_prefix(io)
+    let library: tables::Prefix
+    match opened {
+        PrefixLoadResult.Err => return LoadResult.Err{ message: own opened.message }
+        PrefixLoadResult.Ok => library = own opened.prefix
+    }
+    let machine: target::Target = host::running_target()
+
+    var sources = List<diag::Source>.new()
+    var root_files = List<LoadedFileSource>.new()
+    var extra_files = List<LoadedFileSource>.new()
+    var target_file: String = file_path.clone()
+    var pkg_mode: bool = false
+    var pkg_dir_used: String = "."
+    var request = tables::Request{
+        build_for: machine,
+        purpose: tables::Purpose.Complete,
+        require_std: true,
+        export_facts: true,
+        every: true,
+        emit: true,
+        builds: true,
+        std_modules: library.std_files().modules().clone(),
+        ..
+    }
+
+    // P0-3: If `file_path` belongs to a `kova.toml` package, load sibling files and `[deps]`!
+    let pkg_dir: ?String = find_package_root(file_path, io)
+    if pkg_dir != null {
+        let real_target: String = canonical_path(file_path, io)
+        var selection = diag::DiagnosticList.capturing_lines()
+        var layout = package::Layout.new()
+        let loc_res: package::Local!std::IoError = package::local_files(
+            pkg_dir,
+            package::Programs.None,
+            true,
+            mut layout,
+            mut selection,
+            io,
+        )
+        if loc_res.error == null && loc_res.manifest != null {
+            var local: package::Local = own loc_res
+            var matched_idx: ?usize = null
+            for fi, pf in local.files {
+                let candidate: String = resolve_pkg_disk_path(pkg_dir, pf.read)
+                if canonical_path(candidate, io) == real_target {
+                    matched_idx = fi
+                    break
+                }
+            }
+            if matched_idx != null {
+                var deps_ok: bool = true
+                if local.manifest != null && local.manifest.requires.len() != 0 {
+                    var pins = package::Pins.new()
+                    let dr: bool!std::IoError = local->add_dependencies(
+                        machine,
+                        mut pins,
+                        mut layout,
+                        mut selection,
+                        io,
+                    )
+                    (own pins).finish(io)
+                    if dr.error != null || !dr {
+                        deps_ok = false
+                    }
+                }
+                if deps_ok {
+                    pkg_mode = true
+                    pkg_dir_used = pkg_dir.clone()
+                    request.packages.test_modules = local.test_modules()
+                    var pkg_rows = List<?u32>.new()
+                    var src_idx: usize = 0
+                    let target_is_test: bool = target::is_test(local.files[matched_idx].path)
+                    for fi, pf in local.files {
+                        let is_target: bool = fi == matched_idx
+                        if !is_target && target::is_test(pf.path) && !target_is_test {
+                            continue
+                        }
+                        if !is_target && target::is_test(pf.path) && pf.package != 0 {
+                            continue
+                        }
+                        let ftxt: String
+                        if is_target && override_text != null {
+                            ftxt = override_text.clone()
+                        } else {
+                            let loaded_txt: String!std::IoError = pf.load(pkg_dir, io)
+                            if loaded_txt.error != null {
+                                return LoadResult.Err{
+                                    message: "cannot read package file `${pf.path}`: ${loaded_txt.error}",
+                                }
+                            }
+                            ftxt = own loaded_txt
+                        }
+                        var src = diag::Source.empty()
+                        src.name = pf.path.clone()
+                        src.text = ftxt.clone()
+                        src->find_lines()
+                        src.module = pf.module.clone()
+                        src.root = pf.root
+                        src.partial_module = local.untested.contains(pf.module)
+                        src.partial_package = local.partial()
+                        src.package = intern_pkg_row(
+                            local,
+                            mut request.packages,
+                            mut pkg_rows,
+                            pf.package,
+                        )
+                        if pf.label_len != 0 {
+                            src.package_path = pf.path[pf.label_len..].clone()
+                        }
+                        src.source_index = src_idx
+                        src_idx += 1
+                        sources->push(own src)
+                        if is_target {
+                            target_file = pf.path.clone()
+                        } else {
+                            let dp: String = resolve_pkg_disk_path(pkg_dir, pf.read)
+                            let ef: LoadedFileSource = scan_file_meta(pf.path.clone(), dp, ftxt)
+                            extra_files->push(own ef)
+                        }
+                    }
+                    if !target_is_test && local.manifest != null {
+                        var anchor = diag::Source.empty()
+                        anchor.name = "__kprove_anchor.test.kova"
+                        anchor.text = "test \"__kprove_anchor\" {}\n"
+                        anchor->find_lines()
+                        anchor.module = local.manifest.name.clone()
+                        anchor.root = true
+                        anchor.package = intern_pkg_row(
+                            local,
+                            mut request.packages,
+                            mut pkg_rows,
+                            0,
+                        )
+                        anchor.source_index = src_idx
+                        sources->push(own anchor)
+                    }
+                }
+            }
+        }
+    }
+
+    let c_dir: ?String
+    if !pkg_mode {
+        c_dir = find_c_header_dir(file_path, io)
+        var s0 = diag::Source.init(file_path.clone(), src_text.clone())
+        s0.source_index = 0
+        if c_dir != null {
+            s0.package = 0
+        }
+        sources->push(own s0)
+        var s1 = diag::Source.init("__kprove_anchor.test.kova", "test \"__kprove_anchor\" {}\n")
+        s1.source_index = 1
+        if c_dir != null {
+            s1.package = 0
+        }
+        sources->push(own s1)
+    } else {
+        c_dir = null
+    }
+    let rf_meta: LoadedFileSource = scan_file_meta(
+        target_file.clone(),
+        file_path.clone(),
+        src_text.clone(),
+    )
+    root_files->push(own rf_meta)
+
+    return finish_check_sources(
+        file_path,
+        own target_file,
+        own src_text,
+        own target_meta.comments,
+        own target_meta.structs,
+        own root_files,
+        own extra_files,
+        mut sources,
+        mut request,
+        own library,
+        pkg_mode,
+        pkg_dir_used,
+        c_dir,
+        io,
+    )
+}
+
+pub fn load_package(pkg_dir: String, io: std::Io) LoadResult {
+    let opened: PrefixLoadResult = open_std_prefix(io)
+    let library: tables::Prefix
+    match opened {
+        PrefixLoadResult.Err => return LoadResult.Err{ message: own opened.message }
+        PrefixLoadResult.Ok => library = own opened.prefix
+    }
+    let machine: target::Target = host::running_target()
+
+    var selection = diag::DiagnosticList.capturing_lines()
+    var layout = package::Layout.new()
+    let loc_res: package::Local!std::IoError = package::local_files(
+        pkg_dir,
+        package::Programs.None,
+        true,
+        mut layout,
+        mut selection,
+        io,
+    )
+    if loc_res.error != null {
+        return LoadResult.Err{ message: "cannot load package `${pkg_dir}`: ${loc_res.error}" }
+    }
+    if loc_res.manifest == null {
+        return LoadResult.Err{ message: "no `kova.toml` manifest found in `${pkg_dir}`" }
+    }
+    var local: package::Local = own loc_res
+    if local.manifest != null && local.manifest.requires.len() != 0 {
+        var pins = package::Pins.new()
+        let dr: bool!std::IoError = local->add_dependencies(
+            machine,
+            mut pins,
+            mut layout,
+            mut selection,
+            io,
+        )
+        (own pins).finish(io)
+        if dr.error != null || !dr {
+            return LoadResult.Err{
+                message: format_diags(selection, "cannot resolve dependencies for `${pkg_dir}`"),
+            }
+        }
+    }
+
+    var request = tables::Request{
+        build_for: machine,
+        purpose: tables::Purpose.Complete,
+        require_std: true,
+        export_facts: true,
+        every: true,
+        emit: true,
+        builds: true,
+        std_modules: library.std_files().modules().clone(),
+        ..
+    }
+    request.packages.test_modules = local.test_modules()
+    var pkg_rows = List<?u32>.new()
+    var sources = List<diag::Source>.new()
+    var root_files = List<LoadedFileSource>.new()
+    var extra_files = List<LoadedFileSource>.new()
+    var src_idx: usize = 0
+    for pf in local.files {
+        if target::is_test(pf.path) {
+            continue
+        }
+        let loaded_txt: String!std::IoError = pf.load(pkg_dir, io)
+        if loaded_txt.error != null {
+            return LoadResult.Err{
+                message: "cannot read package file `${pf.path}`: ${loaded_txt.error}",
+            }
+        }
+        let ftxt: String = own loaded_txt
+        var src = diag::Source.empty()
+        src.name = pf.path.clone()
+        src.text = ftxt.clone()
+        src->find_lines()
+        src.module = pf.module.clone()
+        src.root = pf.root
+        src.partial_module = local.untested.contains(pf.module)
+        src.partial_package = local.partial()
+        src.package = intern_pkg_row(local, mut request.packages, mut pkg_rows, pf.package)
+        if pf.label_len != 0 {
+            src.package_path = pf.path[pf.label_len..].clone()
+        }
+        src.source_index = src_idx
+        src_idx += 1
+        sources->push(own src)
+        let dp: String = resolve_pkg_disk_path(pkg_dir, pf.read)
+        let meta: LoadedFileSource = scan_file_meta(pf.path.clone(), dp, ftxt)
+        if pf.package == 0 {
+            root_files->push(own meta)
+        } else {
+            extra_files->push(own meta)
+        }
+    }
+    if root_files.len() == 0 {
+        return LoadResult.Err{ message: "no non-test `.kova` files found in package `${pkg_dir}`" }
+    }
+    if local.manifest != null {
+        var anchor = diag::Source.empty()
+        anchor.name = "__kprove_anchor.test.kova"
+        anchor.text = "test \"__kprove_anchor\" {}\n"
+        anchor->find_lines()
+        anchor.module = local.manifest.name.clone()
+        anchor.root = true
+        anchor.package = intern_pkg_row(local, mut request.packages, mut pkg_rows, 0)
+        anchor.source_index = src_idx
+        sources->push(own anchor)
+    }
+
+    let first_name: String = root_files[0].src_name.clone()
+    let first_text: String = root_files[0].text.clone()
+    return finish_check_sources(
+        pkg_dir,
+        own first_name,
+        own first_text,
+        List<RawComment>.new(),
+        List<StructLoc>.new(),
+        own root_files,
+        own extra_files,
+        mut sources,
+        mut request,
+        own library,
+        true,
+        pkg_dir,
+        null,
+        io,
+    )
 }
 
 fn format_diags(diags: diag::DiagnosticList, fallback: String) String {

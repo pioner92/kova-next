@@ -1,0 +1,813 @@
+//! Zero-Z3 path-sensitive linear resource analysis for `//@ must_consume` & `//@ consumes <param>` (Phase A.3).
+//!
+//! Ensures every owned value of a `//@ must_consume` struct (e.g., DB transaction handle, lock guard)
+//! is explicitly consumed along EVERY control-flow path — including early `return`, `try` error exits,
+//! branches, loop exits, overwrites, and discarded call results.
+
+import kova_compiler::ast
+import kova_compiler::checked
+
+// Lattice state for a tracked linear local:
+//   0 = Dead (uninitialized or already consumed on all paths)
+//   1 = Live (definitely holds an unconsumed resource)
+//   2 = MaybeLive (live on some incoming control-flow paths, consumed on others)
+const LIN_DEAD: u8 = 0
+const LIN_LIVE: u8 = 1
+const LIN_MAYBE: u8 = 2
+
+struct LinState {
+    states: Map<u32, u8> = Map<u32, u8>.new(),
+    terminated: bool = false,
+}
+
+fn (s: LinState).clone_lin() LinState {
+    var m = Map<u32, u8>.new()
+    for kv in s.states.entries() {
+        m->put(kv.key, kv.value)
+    }
+    return LinState{ states: own m, terminated: s.terminated }
+}
+
+fn (s: LinState).get_state(loc: u32) u8 {
+    let v: ?u8 = s.states.get(loc)
+    if v == null {
+        return LIN_DEAD
+    }
+    return v
+}
+
+fn join_lin_bits(a: u8, b: u8) u8 {
+    if a == b {
+        return a
+    }
+    return LIN_MAYBE
+}
+
+fn (a: LinState).join_lin_states(b: LinState) LinState {
+    if a.terminated && b.terminated {
+        return LinState{ terminated: true, .. }
+    }
+    if a.terminated {
+        return b.clone_lin()
+    }
+    if b.terminated {
+        return a.clone_lin()
+    }
+    var out = Map<u32, u8>.new()
+    for kv in a.states.entries() {
+        let bv: u8 = b.get_state(kv.key)
+        let jv: u8 = join_lin_bits(kv.value, bv)
+        if jv != LIN_DEAD {
+            out->put(kv.key, jv)
+        }
+    }
+    for kv in b.states.entries() {
+        if !out.contains(kv.key) {
+            let av: u8 = a.get_state(kv.key)
+            let jv: u8 = join_lin_bits(av, kv.value)
+            if jv != LIN_DEAD {
+                out->put(kv.key, jv)
+            }
+        }
+    }
+    return LinState{ states: own out, terminated: false }
+}
+
+fn (bound: BoundContracts).has_any_must_consume() bool {
+    for kv in bound.by_struct.entries() {
+        if kv.value.must_consume != null {
+            return true
+        }
+    }
+    return false
+}
+
+fn (unit: LoadedUnit).must_consume_name_depth(
+    bound: BoundContracts,
+    ty: checked::Type,
+    depth: u32,
+) ?String {
+    if depth > 4 {
+        return null
+    }
+    if ty.is_union() {
+        return unit.must_consume_name_depth(bound, ty.union_value(), depth + 1)
+    }
+    if ty.is_optional() {
+        return unit.must_consume_name_depth(bound, ty.item(), depth + 1)
+    }
+    let decl: ?checked::TypeDecl = unit.module.declaration(ty)
+    if decl == null {
+        return null
+    }
+    let sname: String = short_type_name(String.over(unit.module.text(decl.name)).clone())
+    let sc: ?StructContracts = bound.by_struct.get(sname)
+    if sc != null && sc.must_consume != null {
+        return sname
+    }
+    if decl.fields.count > 0 && decl.variants == null && decl.c_record == null {
+        for fld in unit.module.field_run(decl.fields) {
+            let sub: ?String = unit.must_consume_name_depth(bound, fld.type, depth + 1)
+            if sub != null {
+                return sname
+            }
+        }
+    }
+    return null
+}
+
+struct LinCtx {
+    tracked: Map<u32, String> = Map<u32, String>.new(),
+    names: Map<u32, String> = Map<u32, String>.new(),
+    is_fallible: Set<u32> = Set<u32>.new(),
+    is_optional: Set<u32> = Set<u32>.new(),
+    issue: ?StaticIssue = null,
+}
+
+fn (ctx: LinCtx).local_name(loc: u32) String {
+    let found: ?String = ctx.names.get(loc)
+    if found != null {
+        return found.clone()
+    }
+    return "local#${loc}"
+}
+
+fn (ctx: LinCtx).type_label(loc: u32) String {
+    let found: ?String = ctx.tracked.get(loc)
+    if found != null {
+        return found.clone()
+    }
+    return "resource"
+}
+
+fn (ctx: mut LinCtx)->fail(line: u32, col: u32, cond: String, detail: String) {
+    if ctx.issue == null {
+        ctx.issue = StaticIssue{
+            vc_kind: "must-consume",
+            line: line,
+            col: col,
+            condition: cond.clone(),
+            detail: detail.clone(),
+        }
+    }
+}
+
+fn (ctx: mut LinCtx)->check_none_live(st: LinState, line: u32, col: u32, context_msg: String) {
+    if ctx.issue != null {
+        return
+    }
+    for kv in st.states.entries() {
+        if kv.value != LIN_DEAD {
+            let lname: String = ctx.local_name(kv.key)
+            let tname: String = ctx.type_label(kv.key)
+            var qual: String = "unconsumed"
+            if kv.value == LIN_MAYBE {
+                qual = "possibly unconsumed"
+            }
+            ctx->fail(
+                line,
+                col,
+                "`${lname}: ${tname}` must be consumed before ${context_msg}",
+                "${context_msg} drops ${qual} `//@ must_consume` resource `${lname}` of type `${tname}`",
+            )
+            return
+        }
+    }
+}
+
+fn (ctx: mut LinCtx)->consume_local(loc: u32, st: mut LinState, line: u32, col: u32) {
+    if ctx.issue != null || !ctx.tracked.contains(loc) {
+        return
+    }
+    let cur: u8 = st.get_state(loc)
+    if cur == LIN_DEAD {
+        let lname: String = ctx.local_name(loc)
+        let tname: String = ctx.type_label(loc)
+        ctx->fail(
+            line,
+            col,
+            "`${lname}: ${tname}` cannot be consumed twice",
+            "`//@ must_consume` resource `${lname}` of type `${tname}` was already consumed",
+        )
+        return
+    }
+    if cur == LIN_MAYBE {
+        let lname: String = ctx.local_name(loc)
+        let tname: String = ctx.type_label(loc)
+        ctx->fail(
+            line,
+            col,
+            "`${lname}: ${tname}` may already be consumed on another branch",
+            "consuming `//@ must_consume` resource `${lname}` of type `${tname}` after partial consumption may double-consume",
+        )
+        return
+    }
+    st.states->put(loc, LIN_DEAD)
+}
+
+fn (unit: LoadedUnit).extract_direct_local(eid: checked::ExprId) ?u32 {
+    let e: checked::Expr = unit.module.bodies.expr(eid)
+    let k: checked::ExprKind = e.kind
+    match k {
+        checked::ExprKind.Local => return k.local
+        checked::ExprKind.Moved => return k.local
+        checked::ExprKind.Wrap => return unit.extract_direct_local(k.operand)
+        checked::ExprKind.Ok => {
+            if k.operand != null {
+                return unit.extract_direct_local(k.operand)
+            }
+            return null
+        }
+        checked::ExprKind.Payload => return unit.extract_direct_local(k.operand)
+        _ => return null
+    }
+}
+
+fn (unit: LoadedUnit).callee_consumes_param(
+    bound: BoundContracts,
+    call: checked::Call,
+    arg_idx: usize,
+) bool {
+    let callee: CalleeKind = unit.resolve_call(call.func)
+    match callee {
+        CalleeKind.UserFn => {
+            let tf: checked::Function = unit.module.function_rows()[callee.row_index]
+            if arg_idx >= usize(tf.params) {
+                return false
+            }
+            let tbody: checked::Body = unit.module.bodies.body(tf.body)
+            let ploc: checked::Local = unit.module.bodies.local(tbody, u32(arg_idx))
+            if ploc.own_ {
+                return true
+            }
+            let fcs: ?FnContracts = bound.by_fn.get(callee.row_index)
+            if fcs != null && fcs.consumes.len() > 0 {
+                let pname: String = String.over(unit.module.text(ploc.name)).clone()
+                for c in fcs.consumes {
+                    if c.text_arg == pname {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        _ => return false
+    }
+}
+
+fn (unit: LoadedUnit).lin_expr(
+    bound: BoundContracts,
+    ctx: mut LinCtx,
+    eid: checked::ExprId,
+    st: mut LinState,
+    fallback_line: u32,
+) {
+    if ctx.issue != null {
+        return
+    }
+    let e: checked::Expr = unit.module.bodies.expr(eid)
+    var line: u32 = fallback_line
+    var col: u32 = 1
+    if e.origin != null {
+        let lc: checked::Loc = unit.module.bodies.loc(e.origin)
+        line = lc.line
+        col = lc.col
+    }
+    let k: checked::ExprKind = e.kind
+    match k {
+        checked::ExprKind.Moved => ctx->consume_local(k.local, mut st, line, col)
+        checked::ExprKind.Call => unit.lin_call(bound, mut ctx, k.call, mut st, line, false)
+        checked::ExprKind.Try => {
+            unit.lin_expr(bound, mut ctx, k.operand, mut st, k.loc.line)
+            // If `try` takes the error exit, every currently live must_consume resource is leaked!
+            ctx->check_none_live(st, k.loc.line, k.loc.col, "`try` error exit")
+        }
+        checked::ExprKind.StructLit => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                let direct: ?u32 = unit.extract_direct_local(f)
+                if direct != null && ctx.tracked.contains(direct) {
+                    ctx->consume_local(direct, mut st, k.loc.line, k.loc.col)
+                } else {
+                    unit.lin_expr(bound, mut ctx, f, mut st, k.loc.line)
+                }
+            }
+        }
+        checked::ExprKind.Binary => {
+            unit.lin_expr(bound, mut ctx, k.lhs, mut st, k.loc.line)
+            unit.lin_expr(bound, mut ctx, k.rhs, mut st, k.loc.line)
+        }
+        checked::ExprKind.Neg => unit.lin_expr(bound, mut ctx, k.operand, mut st, k.loc.line)
+        checked::ExprKind.Not => unit.lin_expr(bound, mut ctx, k.operand, mut st, line)
+        checked::ExprKind.Convert => unit.lin_expr(bound, mut ctx, k.operand, mut st, k.loc.line)
+        checked::ExprKind.WrapConvert => unit.lin_expr(bound, mut ctx, k.operand, mut st, line)
+        checked::ExprKind.Field => unit.lin_expr(bound, mut ctx, k.object, mut st, line)
+        checked::ExprKind.ListIndex => {
+            unit.lin_expr(bound, mut ctx, k.object, mut st, k.at.loc.line)
+            unit.lin_expr(bound, mut ctx, k.at.index, mut st, k.at.loc.line)
+        }
+        checked::ExprKind.Ok => {
+            if k.operand != null {
+                unit.lin_expr(bound, mut ctx, k.operand, mut st, line)
+            }
+        }
+        checked::ExprKind.Fail => unit.lin_expr(bound, mut ctx, k.operand, mut st, line)
+        checked::ExprKind.Wrap => unit.lin_expr(bound, mut ctx, k.operand, mut st, line)
+        checked::ExprKind.Payload => unit.lin_expr(bound, mut ctx, k.operand, mut st, line)
+        checked::ExprKind.ErrorOf => unit.lin_expr(bound, mut ctx, k.operand, mut st, line)
+        checked::ExprKind.Default => {
+            unit.lin_expr(bound, mut ctx, k.optional, mut st, line)
+            unit.lin_expr(bound, mut ctx, k.alt, mut st, line)
+        }
+        checked::ExprKind.If => {
+            let conds: []checked::ExprId = unit.module.bodies.item_run(k.conds)
+            let blocks: []checked::Block = unit.module.bodies.block_run(k.blocks)
+            for c in conds {
+                unit.lin_expr(bound, mut ctx, c, mut st, line)
+            }
+            var joined: ?LinState = null
+            for b in blocks {
+                var bst: LinState = st.clone_lin()
+                unit.lin_stmts(bound, mut ctx, b.stmts, mut bst, line)
+                if b.value != null {
+                    unit.lin_expr(bound, mut ctx, b.value, mut bst, line)
+                }
+                if joined == null {
+                    joined = own bst
+                } else {
+                    joined = joined.join_lin_states(bst)
+                }
+            }
+            if joined != null {
+                st.* = own joined
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (unit: LoadedUnit).lin_call(
+    bound: BoundContracts,
+    ctx: mut LinCtx,
+    call: checked::Call,
+    st: mut LinState,
+    fallback_line: u32,
+    is_discarded_stmt: bool,
+) {
+    if ctx.issue != null {
+        return
+    }
+    var line: u32 = fallback_line
+    var col: u32 = 1
+    if call.loc != null {
+        let lc: checked::Loc = unit.module.bodies.loc(call.loc)
+        line = lc.line
+        col = lc.col
+    }
+    let args: []checked::ExprId = unit.module.bodies.item_run(call.args)
+    for ai, a in args {
+        if unit.callee_consumes_param(bound, call, ai) {
+            let direct: ?u32 = unit.extract_direct_local(a)
+            if direct != null && ctx.tracked.contains(direct) {
+                ctx->consume_local(direct, mut st, line, col)
+                continue
+            }
+        }
+        unit.lin_expr(bound, mut ctx, a, mut st, line)
+    }
+    if is_discarded_stmt {
+        let callee: CalleeKind = unit.resolve_call(call.func)
+        match callee {
+            CalleeKind.UserFn => {
+                let tf: checked::Function = unit.module.function_rows()[callee.row_index]
+                if tf.ret != null {
+                    let mc: ?String = unit.must_consume_name_depth(bound, tf.ret, 0)
+                    if mc != null {
+                        ctx->fail(
+                            line,
+                            col,
+                            "return value of `${callee.name}` (`${mc}`) must be consumed",
+                            "discarded return value of `//@ must_consume` type `${mc}` from `${callee.name}`",
+                        )
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Detect simple narrowing checks `r.error != null`, `r.error == null`, `x == null`, `x != null`
+// so `if r.error != null { return ... }` knows `r` holds no live resource on the error path.
+struct NarrowHint {
+    local: u32,
+    dead_when_true: bool,
+    dead_when_false: bool,
+}
+
+fn (unit: LoadedUnit).detect_null_narrow(ctx: LinCtx, cond: checked::ExprId) ?NarrowHint {
+    let e: checked::Expr = unit.module.bodies.expr(cond)
+    match e.kind {
+        checked::ExprKind.Binary => {
+            let is_eq: bool = e.kind.op == ast::BinOp.Eq
+            let is_ne: bool = e.kind.op == ast::BinOp.Ne
+            if !is_eq && !is_ne {
+                return null
+            }
+            let le: checked::Expr = unit.module.bodies.expr(e.kind.lhs)
+            let re: checked::Expr = unit.module.bodies.expr(e.kind.rhs)
+            var subj: ?checked::ExprId = null
+            match re.kind {
+                checked::ExprKind.Null => subj = e.kind.lhs
+                _ => {
+                    match le.kind {
+                        checked::ExprKind.Null => subj = e.kind.rhs
+                        _ => {}
+                    }
+                }
+            }
+            if subj == null {
+                return null
+            }
+            let se: checked::Expr = unit.module.bodies.expr(subj)
+            match se.kind {
+                checked::ExprKind.Local => {
+                    if ctx.is_optional.contains(se.kind.local) {
+                        return NarrowHint{
+                            local: se.kind.local,
+                            dead_when_true: is_eq,
+                            dead_when_false: is_ne,
+                        }
+                    }
+                }
+                checked::ExprKind.ErrorOf => {
+                    let inner: ?u32 = unit.extract_direct_local(se.kind.operand)
+                    if inner != null && ctx.is_fallible.contains(inner) {
+                        return NarrowHint{
+                            local: inner,
+                            dead_when_true: is_ne,
+                            dead_when_false: is_eq,
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (unit: LoadedUnit).lin_stmts(
+    bound: BoundContracts,
+    ctx: mut LinCtx,
+    stmts: checked::Run<checked::Stmt>,
+    st: mut LinState,
+    fallback_line: u32,
+) {
+    for s in unit.module.bodies.stmt_run(stmts) {
+        if ctx.issue != null || st.terminated {
+            return
+        }
+        match s {
+            checked::Stmt.Local => {
+                var line: u32 = fallback_line
+                if s.value != null {
+                    let ve: checked::Expr = unit.module.bodies.expr(s.value)
+                    if ve.origin != null {
+                        line = unit.module.bodies.loc(ve.origin).line
+                    }
+                    let direct: ?u32 = unit.extract_direct_local(s.value)
+                    if direct != null && ctx.tracked.contains(direct) {
+                        ctx->consume_local(direct, mut st, line, 1)
+                    } else {
+                        unit.lin_expr(bound, mut ctx, s.value, mut st, line)
+                    }
+                    if ctx.tracked.contains(s.local) {
+                        var is_null_init: bool = false
+                        match ve.kind {
+                            checked::ExprKind.Null => is_null_init = true
+                            _ => {}
+                        }
+                        if !is_null_init {
+                            st.states->put(s.local, LIN_LIVE)
+                        }
+                    }
+                }
+            }
+            checked::Stmt.Assign => {
+                let line: u32 = s.assign.loc.line
+                let col: u32 = s.assign.loc.col
+                let direct: ?u32 = unit.extract_direct_local(s.assign.value)
+                if direct != null && ctx.tracked.contains(direct) {
+                    ctx->consume_local(direct, mut st, line, col)
+                } else {
+                    unit.lin_expr(bound, mut ctx, s.assign.value, mut st, line)
+                }
+                if s.assign.path.count == 0 && ctx.tracked.contains(s.assign.local) {
+                    let prev: u8 = st.get_state(s.assign.local)
+                    if prev != LIN_DEAD {
+                        let lname: String = ctx.local_name(s.assign.local)
+                        let tname: String = ctx.type_label(s.assign.local)
+                        ctx->fail(
+                            line,
+                            col,
+                            "`${lname}: ${tname}` must be consumed before reassignment",
+                            "overwriting live `//@ must_consume` resource `${lname}` of type `${tname}`",
+                        )
+                        return
+                    }
+                    let ve: checked::Expr = unit.module.bodies.expr(s.assign.value)
+                    var is_null_val: bool = false
+                    match ve.kind {
+                        checked::ExprKind.Null => is_null_val = true
+                        _ => {}
+                    }
+                    if !is_null_val {
+                        st.states->put(s.assign.local, LIN_LIVE)
+                    }
+                }
+            }
+            checked::Stmt.Call => unit.lin_call(bound, mut ctx, s.call, mut st, fallback_line, true)
+            checked::Stmt.Eval => {
+                let ve: checked::Expr = unit.module.bodies.expr(s.value)
+                var line: u32 = fallback_line
+                var col: u32 = 1
+                if ve.origin != null {
+                    let lc: checked::Loc = unit.module.bodies.loc(ve.origin)
+                    line = lc.line
+                    col = lc.col
+                }
+                unit.lin_expr(bound, mut ctx, s.value, mut st, line)
+                let mc: ?String = unit.must_consume_name_depth(bound, ve.type, 0)
+                if mc != null {
+                    ctx->fail(
+                        line,
+                        col,
+                        "expression of type `${mc}` must be consumed",
+                        "discarded value of `//@ must_consume` type `${mc}`",
+                    )
+                    return
+                }
+            }
+            checked::Stmt.Ret => {
+                if s.value != null {
+                    let direct: ?u32 = unit.extract_direct_local(s.value)
+                    if direct != null && ctx.tracked.contains(direct) {
+                        ctx->consume_local(direct, mut st, s.loc.line, s.loc.col)
+                    } else {
+                        unit.lin_expr(bound, mut ctx, s.value, mut st, s.loc.line)
+                    }
+                }
+                ctx->check_none_live(st, s.loc.line, s.loc.col, "`return`")
+                st.terminated = true
+            }
+            checked::Stmt.Yield => {
+                let direct: ?u32 = unit.extract_direct_local(s.value)
+                if direct != null && ctx.tracked.contains(direct) {
+                    ctx->consume_local(direct, mut st, s.loc.line, s.loc.col)
+                } else {
+                    unit.lin_expr(bound, mut ctx, s.value, mut st, s.loc.line)
+                }
+            }
+            checked::Stmt.Panic => {
+                ctx->check_none_live(st, s.loc.line, s.loc.col, "`panic`")
+                st.terminated = true
+            }
+            checked::Stmt.Break, checked::Stmt.Continue => st.terminated = true
+            checked::Stmt.Block => unit.lin_stmts(bound, mut ctx, s.stmts, mut st, fallback_line)
+            checked::Stmt.If => {
+                let conds: []checked::ExprId = unit.module.bodies.item_run(s.conds)
+                let blocks: []checked::Block = unit.module.bodies.block_run(s.blocks)
+                let has_else: bool = blocks.len() > conds.len()
+                var fall_st: LinState = st.clone_lin()
+                var joined: ?LinState = null
+                for ci, c in conds {
+                    unit.lin_expr(bound, mut ctx, c, mut fall_st, fallback_line)
+                    var then_st: LinState = fall_st.clone_lin()
+                    let hint: ?NarrowHint = unit.detect_null_narrow(ctx, c)
+                    if hint != null {
+                        if hint.dead_when_true {
+                            then_st.states->put(hint.local, LIN_DEAD)
+                        }
+                        if hint.dead_when_false {
+                            fall_st.states->put(hint.local, LIN_DEAD)
+                        }
+                    }
+                    unit.lin_stmts(bound, mut ctx, blocks[ci].stmts, mut then_st, fallback_line)
+                    if joined == null {
+                        joined = own then_st
+                    } else {
+                        joined = joined.join_lin_states(then_st)
+                    }
+                }
+                if has_else {
+                    var else_st: LinState = fall_st.clone_lin()
+                    unit.lin_stmts(
+                        bound,
+                        mut ctx,
+                        blocks[conds.len()].stmts,
+                        mut else_st,
+                        fallback_line,
+                    )
+                    if joined == null {
+                        joined = own else_st
+                    } else {
+                        joined = joined.join_lin_states(else_st)
+                    }
+                } else {
+                    if joined == null {
+                        joined = own fall_st
+                    } else {
+                        joined = joined.join_lin_states(fall_st)
+                    }
+                }
+                st.* = own joined
+            }
+            checked::Stmt.Match => {
+                unit.lin_expr(bound, mut ctx, s.match_.subject, mut st, fallback_line)
+                var joined: ?LinState = null
+                for b in unit.module.bodies.block_run(s.match_.blocks) {
+                    var bst: LinState = st.clone_lin()
+                    unit.lin_stmts(bound, mut ctx, b.stmts, mut bst, fallback_line)
+                    if joined == null {
+                        joined = own bst
+                    } else {
+                        joined = joined.join_lin_states(bst)
+                    }
+                }
+                if s.match_.null_block != null {
+                    var nst: LinState = st.clone_lin()
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    unit.lin_stmts(bound, mut ctx, nb.stmts, mut nst, fallback_line)
+                    if joined == null {
+                        joined = own nst
+                    } else {
+                        joined = joined.join_lin_states(nst)
+                    }
+                }
+                if joined != null {
+                    st.* = own joined
+                }
+            }
+            checked::Stmt.Loop => {
+                if s.cond != null {
+                    unit.lin_expr(bound, mut ctx, s.cond, mut st, fallback_line)
+                }
+                unit.lin_loop_body(bound, mut ctx, s.body, mut st, fallback_line)
+            }
+            checked::Stmt.Range => {
+                unit.lin_expr(bound, mut ctx, s.range.start, mut st, fallback_line)
+                unit.lin_expr(bound, mut ctx, s.range.end, mut st, fallback_line)
+                unit.lin_loop_body(bound, mut ctx, s.range.body, mut st, fallback_line)
+            }
+            checked::Stmt.Each => {
+                unit.lin_expr(bound, mut ctx, s.each.list, mut st, fallback_line)
+                unit.lin_loop_body(bound, mut ctx, s.each.body, mut st, fallback_line)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (unit: LoadedUnit).lin_loop_body(
+    bound: BoundContracts,
+    ctx: mut LinCtx,
+    body_stmts: checked::Run<checked::Stmt>,
+    st: mut LinState,
+    fallback_line: u32,
+) {
+    let before: LinState = st.clone_lin()
+    var iter_st: LinState = st.clone_lin()
+    unit.lin_stmts(bound, mut ctx, body_stmts, mut iter_st, fallback_line)
+    if ctx.issue != null {
+        return
+    }
+    if !iter_st.terminated {
+        // Any resource newly created inside the loop and still live at iteration end leaks on next iteration.
+        for kv in iter_st.states.entries() {
+            if kv.value != LIN_DEAD && before.get_state(kv.key) == LIN_DEAD {
+                let lname: String = ctx.local_name(kv.key)
+                let tname: String = ctx.type_label(kv.key)
+                ctx->fail(
+                    fallback_line,
+                    1,
+                    "`${lname}: ${tname}` must be consumed within each loop iteration",
+                    "loop iteration ends with unconsumed `//@ must_consume` resource `${lname}` of type `${tname}`",
+                )
+                return
+            }
+        }
+        // Any outer resource consumed in a non-terminating loop body would be double-consumed on iteration 2.
+        for kv in before.states.entries() {
+            if kv.value != LIN_DEAD && iter_st.get_state(kv.key) != kv.value {
+                let lname: String = ctx.local_name(kv.key)
+                let tname: String = ctx.type_label(kv.key)
+                ctx->fail(
+                    fallback_line,
+                    1,
+                    "`${lname}: ${tname}` cannot be consumed across repeated loop iterations",
+                    "loop consumes outer `//@ must_consume` resource `${lname}` without exiting loop",
+                )
+                return
+            }
+        }
+    }
+    st.* = before.join_lin_states(iter_st)
+}
+
+pub fn (unit: LoadedUnit).check_fn_must_consume(bound: BoundContracts, fn_row: usize) ?StaticIssue {
+    let fcs_opt: ?FnContracts = bound.by_fn.get(fn_row)
+    let any_mc: bool = bound.has_any_must_consume()
+    if !any_mc && (fcs_opt == null || fcs_opt.consumes.len() == 0) {
+        return null
+    }
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    var fn_line: u32 = 1
+    var fn_col: u32 = 1
+    if f.loc != null {
+        fn_line = f.loc.line
+        fn_col = f.loc.col
+    }
+    var end_line: u32 = fn_line
+    if body.end != null {
+        end_line = body.end.line
+    }
+
+    var ctx = LinCtx{ .. }
+    var consumed_params = Set<String>.new()
+    if fcs_opt != null {
+        for c in fcs_opt.consumes {
+            consumed_params->add(c.text_arg.clone())
+        }
+    }
+
+    // Register all locals whose type involves a `//@ must_consume` struct.
+    var st = LinState{ .. }
+    var param_names = Set<String>.new()
+    for li in 0..<body.locals.count {
+        let loc: checked::Local = unit.module.bodies.local(body, li)
+        let lname: String = String.over(unit.module.text(loc.name)).clone()
+        if li < f.params {
+            param_names->add(lname.clone())
+        }
+        let mc: ?String = unit.must_consume_name_depth(bound, loc.type, 0)
+        if mc != null {
+            ctx.tracked->put(li, own mc)
+            ctx.names->put(li, lname.clone())
+            if loc.type.is_union() {
+                ctx.is_fallible->add(li)
+            }
+            if loc.type.is_optional() {
+                ctx.is_optional->add(li)
+            }
+            // Owned parameters start live unless explicitly discharged by `//@ consumes <param>`.
+            if li < f.params && loc.own_ && !consumed_params.contains(lname) {
+                st.states->put(li, LIN_LIVE)
+            }
+        }
+    }
+
+    // Validate every `//@ consumes <param>` names a real `must_consume` parameter of this function.
+    if fcs_opt != null {
+        for c in fcs_opt.consumes {
+            if !param_names.contains(c.text_arg) {
+                return StaticIssue{
+                    vc_kind: "must-consume",
+                    line: c.line,
+                    col: c.col,
+                    condition: "`//@ consumes ${c.text_arg}` must name a parameter",
+                    detail: "parameter `${c.text_arg}` does not exist on this function",
+                }
+            }
+            var found_mc: bool = false
+            for pi in 0..<f.params {
+                let ploc: checked::Local = unit.module.bodies.local(body, pi)
+                if String.over(unit.module.text(ploc.name)) == c.text_arg {
+                    if ctx.tracked.contains(pi) {
+                        found_mc = true
+                    }
+                    break
+                }
+            }
+            if !found_mc {
+                return StaticIssue{
+                    vc_kind: "must-consume",
+                    line: c.line,
+                    col: c.col,
+                    condition: "`//@ consumes ${c.text_arg}` must target a `//@ must_consume` type",
+                    detail: "parameter `${c.text_arg}` is not a `//@ must_consume` struct",
+                }
+            }
+        }
+    }
+
+    unit.lin_stmts(bound, mut ctx, body.stmts, mut st, fn_line)
+    if ctx.issue != null {
+        return ctx.issue
+    }
+    if !st.terminated {
+        ctx->check_none_live(st, end_line, fn_col, "function exit")
+    }
+    return ctx.issue
+}

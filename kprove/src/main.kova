@@ -180,26 +180,59 @@ fn (b: BoundaryFinding).format_audit_json() String {
     return "{\"kind\":\"${json_escape(b.kind)}\",\"file\":\"${json_escape(b.file)}\",\"line\":${b.line},\"col\":${b.col},\"caller\":\"${json_escape(b.caller)}\",\"callee\":\"${json_escape(b.callee)}\",\"detail\":\"${json_escape(b.detail)}\"}"
 }
 
-pub fn verify_file(
-    file_path: String,
+pub struct CoverageSummary {
+    smt_proved: usize = 0,
+    static_only: usize = 0,
+    refuted: usize = 0,
+    unknown: usize = 0,
+    unsupported: usize = 0,
+    errors: usize = 0,
+    vcs_total: usize = 0,
+    cache_hits: usize = 0,
+    audit_findings: usize = 0,
+}
+
+fn (s: mut CoverageSummary)->record(v: FnVerdict) {
+    s.vcs_total += v.vcs_checked
+    s.cache_hits += v.cache_hits
+    match v.kind {
+        VerdictKind.Proved => {
+            if v.vc_kind == "ok" {
+                s.smt_proved += 1
+            } else {
+                s.static_only += 1
+            }
+        }
+        VerdictKind.Refuted => s.refuted += 1
+        VerdictKind.Unknown => s.unknown += 1
+        VerdictKind.Unsupported => s.unsupported += 1
+        VerdictKind.Error => s.errors += 1
+    }
+}
+
+pub fn verify_loaded_unit(
+    label: String,
+    loaded: own LoadResult,
     cfg: SmtConfig,
     json_mode: bool,
     dump_smt: bool,
     audit_callers: bool,
     cert_entries: mut List<CertEntry>,
+    cert_deps: mut List<CertDep>,
+    summary: mut CoverageSummary,
     json_items: mut List<String>,
     audit_json_items: mut List<String>,
     io: std::Io,
 ) u8!std::IoError {
-    let loaded: LoadResult = load_file(file_path, io)
     match loaded {
         LoadResult.Err => {
+            summary.errors += 1
             if json_mode {
                 json_items->push(
-                    "{\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"detail\":\"${json_escape(loaded.message)}\"}",
+                    "{\"file\":\"${json_escape(label)}\",\"status\":\"error\",\"detail\":\"${json_escape(loaded.message)}\"}",
                 )
             } else {
-                try stdout::print("ERROR ${file_path}: ${loaded.message}\n", io)
+                try stdout::print("ERROR ${label}: ${loaded.message}\n", io)
             }
             return 4
         }
@@ -207,10 +240,11 @@ pub fn verify_file(
             let unit: LoadedUnit = own loaded.unit
             let bound: BoundContracts = unit.bind_contracts()
             if bound.errors.len() > 0 {
+                summary.errors += bound.errors.len()
                 for err in bound.errors {
                     if json_mode {
                         json_items->push(
-                            "{\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"detail\":\"${json_escape(err)}\"}",
+                            "{\"file\":\"${json_escape(label)}\",\"status\":\"error\",\"detail\":\"${json_escape(err)}\"}",
                         )
                     } else {
                         try stdout::print("ERROR ${err}\n", io)
@@ -226,6 +260,7 @@ pub fn verify_file(
             let struct_verdicts: List<FnVerdict> = unit.check_struct_max_sizes(bound)
             for sv in struct_verdicts {
                 item_count += 1
+                summary->record(sv)
                 worst = worse_code(worst, sv.kind.severity_code())
                 try sv.emit_verdict(json_mode, dump_smt, mut json_items, io)
             }
@@ -236,11 +271,14 @@ pub fn verify_file(
                     continue
                 }
                 let ffile: String = String.over(unit.module.text(f.file)).clone()
-                if ffile != unit.target_file {
+                let rf: ?LoadedFileSource = unit.root_file_for(ffile)
+                if rf == null {
                     continue
                 }
                 item_count += 1
-                let verdict: FnVerdict = unit.verify_function(bound, row_idx, cfg, io)
+                var verdict: FnVerdict = unit.verify_function(bound, row_idx, cfg, io)
+                verdict.file = rf.disk_path.clone()
+                summary->record(verdict)
                 if verdict.kind == VerdictKind.Proved && verdict.vc_kind == "static-effects" {
                     verdicts_by_row->put(row_idx, VerdictKind.Unsupported)
                 } else {
@@ -263,9 +301,15 @@ pub fn verify_file(
                     },
                 )
             }
+            for dep in unit.collect_cert_deps(io) {
+                cert_deps->push(
+                    CertDep{ file: dep.file.clone(), file_sha256: dep.file_sha256.clone() },
+                )
+            }
 
             if audit_callers {
                 let findings: List<BoundaryFinding> = unit.audit_callers(bound, verdicts_by_row)
+                summary.audit_findings += findings.len()
                 for fd in findings {
                     if json_mode {
                         audit_json_items->push(fd.format_audit_json())
@@ -281,11 +325,11 @@ pub fn verify_file(
             if item_count == 0 {
                 if json_mode {
                     json_items->push(
-                        "{\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"detail\":\"no functions or annotated structs found to verify\"}",
+                        "{\"file\":\"${json_escape(label)}\",\"status\":\"error\",\"detail\":\"no functions or annotated structs found to verify\"}",
                     )
                 } else {
                     try stdout::print(
-                        "ERROR ${file_path}: no functions or annotated structs found to verify\n",
+                        "ERROR ${label}: no functions or annotated structs found to verify\n",
                         io,
                     )
                 }
@@ -294,6 +338,66 @@ pub fn verify_file(
             return worst
         }
     }
+}
+
+fn verify_file(
+    file_path: String,
+    cfg: SmtConfig,
+    json_mode: bool,
+    dump_smt: bool,
+    audit_callers: bool,
+    cert_entries: mut List<CertEntry>,
+    cert_deps: mut List<CertDep>,
+    summary: mut CoverageSummary,
+    json_items: mut List<String>,
+    audit_json_items: mut List<String>,
+    io: std::Io,
+) u8!std::IoError {
+    let loaded: LoadResult = load_file(file_path, io)
+    return try verify_loaded_unit(
+        file_path,
+        own loaded,
+        cfg,
+        json_mode,
+        dump_smt,
+        audit_callers,
+        mut cert_entries,
+        mut cert_deps,
+        mut summary,
+        mut json_items,
+        mut audit_json_items,
+        io,
+    )
+}
+
+fn verify_package(
+    pkg_dir: String,
+    cfg: SmtConfig,
+    json_mode: bool,
+    dump_smt: bool,
+    audit_callers: bool,
+    cert_entries: mut List<CertEntry>,
+    cert_deps: mut List<CertDep>,
+    summary: mut CoverageSummary,
+    json_items: mut List<String>,
+    audit_json_items: mut List<String>,
+    io: std::Io,
+) u8!std::IoError {
+    let loaded: LoadResult = load_package(pkg_dir, io)
+    return try verify_loaded_unit(
+        pkg_dir,
+        own loaded,
+        cfg,
+        json_mode,
+        dump_smt,
+        audit_callers,
+        mut cert_entries,
+        mut cert_deps,
+        mut summary,
+        mut json_items,
+        mut audit_json_items,
+        io,
+    )
 }
 
 fn run_diff(
@@ -411,7 +515,13 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var dump_smt: bool = false
     var json_mode: bool = false
     var diff_mode: bool = false
+    var mutate_mode: bool = false
+    var max_mutants: usize = 0
+    var fn_filter: ?String = null
+    var package_mode: bool = false
+    var show_summary: bool = false
     var audit_callers: bool = false
+    var solver: SolverKind = SolverKind.Z3
     var emit_tests_path: ?String = null
     var emit_cert_path: ?String = null
     var files = List<String>.new()
@@ -437,6 +547,36 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             json_mode = true
         } else if a == "--audit-callers" {
             audit_callers = true
+        } else if a == "--package" {
+            package_mode = true
+        } else if a == "--summary" {
+            show_summary = true
+        } else if a == "--mutate" {
+            mutate_mode = true
+        } else if a.starts_with("--fn=") {
+            fn_filter = a.trim_prefix("--fn=").clone()
+        } else if a.starts_with("--max-mutants=") {
+            let parsed_m: ?u32 = parse_u32_simple(a.trim_prefix("--max-mutants="))
+            if parsed_m == null {
+                try stdout::print("ERROR invalid --max-mutants value: ${a}\n", io)
+                return 4
+            }
+            max_mutants = usize(parsed_m)
+        } else if a.starts_with("--solver=") {
+            let sname: String = a.trim_prefix("--solver=")
+            if sname == "z3" {
+                solver = SolverKind.Z3
+            } else if sname == "cvc5" {
+                solver = SolverKind.Cvc5
+            } else if sname == "both" {
+                solver = SolverKind.Both
+            } else {
+                try stdout::print(
+                    "ERROR invalid --solver value `${sname}` (expected z3, cvc5, or both)\n",
+                    io,
+                )
+                return 4
+            }
         } else if a.starts_with("--emit-tests=") {
             emit_tests_path = a.trim_prefix("--emit-tests=").clone()
         } else if a.starts_with("--emit-proof-cert=") {
@@ -446,7 +586,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         }
         i += 1
     }
-    let cfg: SmtConfig = init_smt_config(timeout_sec, use_cache, io)
+    let cfg: SmtConfig = init_smt_config(timeout_sec, use_cache, solver, io)
     if emit_tests_path != null {
         if files.len() != 1 {
             try stdout::print("usage: kprove --emit-tests=<out.test.kova> <file.kova>\n", io)
@@ -486,9 +626,19 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         }
         return try run_diff(files[0], files[1], cfg, json_mode, io)
     }
-    if files.len() == 0 {
+    if mutate_mode {
+        if files.len() != 1 {
+            try stdout::print(
+                "usage: kprove --mutate [--max-mutants=N] [--timeout=2] [--solver=z3|cvc5|both] [--json] <file.kova>\n",
+                io,
+            )
+            return 4
+        }
+        return try run_mutate(files[0], cfg, json_mode, max_mutants, fn_filter, io)
+    }
+    if !package_mode && files.len() == 0 {
         try stdout::print(
-            "usage: kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] [--audit-callers] <file.kova>...\n",
+            "usage: kprove [--package [dir]] [--solver=z3|cvc5|both] [--summary] [--timeout=5] [--no-cache] [--json] [--dump-smt] [--audit-callers] [--emit-proof-cert=out.kproof] <file.kova>...\n",
             io,
         )
         return 4
@@ -496,25 +646,55 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var overall: u8 = 0
     var has_hard_failure: bool = false
     var cert_entries = List<CertEntry>.new()
+    var cert_deps = List<CertDep>.new()
+    var summary = CoverageSummary{ .. }
     var json_items = List<String>.new()
     var audit_json_items = List<String>.new()
-    for f in files {
-        let rc: u8 = try verify_file(
-            f,
-            cfg,
-            json_mode,
-            dump_smt,
-            audit_callers,
-            mut cert_entries,
-            mut json_items,
-            mut audit_json_items,
-            io,
-        )
-        if rc == 1 || rc == 2 || rc == 4 {
-            has_hard_failure = true
+    if package_mode {
+        if files.len() == 0 {
+            files->push(".")
         }
-        overall = worse_code(overall, rc)
+        for pkg_dir in files {
+            let rc: u8 = try verify_package(
+                pkg_dir,
+                cfg,
+                json_mode,
+                dump_smt,
+                audit_callers,
+                mut cert_entries,
+                mut cert_deps,
+                mut summary,
+                mut json_items,
+                mut audit_json_items,
+                io,
+            )
+            if rc == 1 || rc == 2 || rc == 4 {
+                has_hard_failure = true
+            }
+            overall = worse_code(overall, rc)
+        }
+    } else {
+        for f in files {
+            let rc: u8 = try verify_file(
+                f,
+                cfg,
+                json_mode,
+                dump_smt,
+                audit_callers,
+                mut cert_entries,
+                mut cert_deps,
+                mut summary,
+                mut json_items,
+                mut audit_json_items,
+                io,
+            )
+            if rc == 1 || rc == 2 || rc == 4 {
+                has_hard_failure = true
+            }
+            overall = worse_code(overall, rc)
+        }
     }
+    var cert_emitted_count: usize = 0
     if emit_cert_path != null {
         if has_hard_failure {
             if !json_mode {
@@ -525,20 +705,27 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             }
             return overall
         }
-        try write_proof_cert(cert_entries, emit_cert_path, io)
+        try write_proof_cert(cert_entries, cert_deps, cfg, emit_cert_path, io)
+        cert_emitted_count = cert_entries.len()
         if !json_mode {
             try stdout::print(
-                "EMITTED ${cert_entries.len()} proved function certificate(s) to ${emit_cert_path}\n",
+                "EMITTED ${cert_emitted_count} proved function certificate(s) (kprove-cert-v2, ${cert_deps.len()} sealed unit file(s)) to ${emit_cert_path}\n",
                 io,
             )
         }
         // Mixed files (proved hot core + unsupported I/O main) still succeed when emitting certs for proved subset.
         if overall == 3 {
-            return 0
+            overall = 0
         }
     }
+    if !json_mode && (package_mode || show_summary) {
+        try stdout::print(
+            "COVERAGE [kova=${KPROVE_KOVA_VERSION} target=${host_target_tag()} solver=${cfg.solver.label()}]: smt_proved=${summary.smt_proved} static_only=${summary.static_only} refuted=${summary.refuted} unknown=${summary.unknown} unsupported=${summary.unsupported} error=${summary.errors} vcs=${summary.vcs_total} cached=${summary.cache_hits} audit=${summary.audit_findings} certified=${cert_entries.len()}\n",
+            io,
+        )
+    }
     if json_mode {
-        var out = "{\"mode\":\"verify\",\"exit_code\":${overall},\"results\":["
+        var out = "{\"mode\":\"verify\",\"exit_code\":${overall},\"summary\":{\"kova_version\":\"${KPROVE_KOVA_VERSION}\",\"target\":\"${host_target_tag()}\",\"solver\":\"${cfg.solver.label()}\",\"smt_proved\":${summary.smt_proved},\"static_only\":${summary.static_only},\"refuted\":${summary.refuted},\"unknown\":${summary.unknown},\"unsupported\":${summary.unsupported},\"error\":${summary.errors},\"vcs_total\":${summary.vcs_total},\"cache_hits\":${summary.cache_hits},\"audit_findings\":${summary.audit_findings},\"certified\":${cert_entries.len()}},\"results\":["
         for idx, item in json_items {
             if idx > 0 {
                 out->append(",")

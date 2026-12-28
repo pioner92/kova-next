@@ -1,0 +1,251 @@
+//! Minimal loopback-only HTTP/1.1 TCP server built on `std::net`.
+
+import std
+import std::ascii
+import std::net
+
+/// Binds a TCP listener strictly on IPv4 loopback `127.0.0.1:<port>` (pass `0` for ephemeral).
+pub fn bind_loopback(port: u16, io: std::Io) net::Listener!std::IoError {
+    return try net::Listener.open("127.0.0.1:${port}", io)
+}
+
+/// Formats an HTTP/1.1 JSON response (`Connection: close`, never emits `Access-Control-Allow-Origin`).
+pub fn (resp: HttpResponse).format_wire() String {
+    let reason: String = http_status_text(resp.status)
+    var out = ""
+    out->reserve(resp.body.len() + 192)
+    out->append("HTTP/1.1 ${resp.status} ${reason}\r\n")
+    out->append("Content-Type: application/json\r\n")
+    out->append("Content-Length: ${resp.body.len()}\r\n")
+    out->append("Connection: close\r\n")
+    out->append("Cache-Control: no-store\r\n")
+    out->append("X-Content-Type-Options: nosniff\r\n\r\n")
+    out->append(resp.body)
+    return out
+}
+
+struct ParsedHead {
+    method: String = "",
+    path: String = "",
+    host: String = "",
+    has_origin: bool = false,
+    content_length: u64 = 0,
+    early_error: ?HttpResponse = null,
+}
+
+fn ParsedHead.fail(status: u16, code: String) ParsedHead {
+    return ParsedHead{ early_error: json_error(status, code), .. }
+}
+
+fn min_usize(a: usize, b: usize) usize {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn parse_request_head(head_text: String) ParsedHead {
+    let first_cut: ?std::Cut = head_text.cut("\r\n")
+    let req_line: String
+    let rest_headers: String
+    if first_cut != null {
+        req_line = first_cut.before
+        rest_headers = first_cut.after
+    } else {
+        req_line = head_text
+        rest_headers = ""
+    }
+    let sp1: ?std::Cut = req_line.cut(" ")
+    if sp1 == null || sp1.before.len() == 0 {
+        return ParsedHead.fail(400, "malformed_request_line")
+    }
+    let sp2: ?std::Cut = sp1.after.cut(" ")
+    if sp2 == null || sp2.before.len() == 0 || !sp2.after.starts_with("HTTP/1.") {
+        return ParsedHead.fail(400, "malformed_request_line")
+    }
+    let method: String = sp1.before.clone()
+    let path: String = sp2.before.clone()
+
+    var host = ""
+    var seen_host = false
+    var has_origin = false
+    var seen_cl = false
+    var content_len: u64 = 0
+
+    for line in rest_headers.split("\r\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let kv: ?std::Cut = line.cut(":")
+        if kv == null {
+            return ParsedHead.fail(400, "malformed_header")
+        }
+        let name: String = kv.before.trim()
+        let val: String = kv.after.trim()
+        if ascii::equal_ignore_case(name, "host") {
+            if seen_host {
+                return ParsedHead.fail(400, "duplicate_host")
+            }
+            seen_host = true
+            host = val.clone()
+        } else if ascii::equal_ignore_case(name, "origin") {
+            has_origin = true
+        } else if ascii::equal_ignore_case(name, "transfer-encoding") {
+            return ParsedHead.fail(400, "unsupported_transfer_encoding")
+        } else if ascii::equal_ignore_case(name, "content-length") {
+            if seen_cl {
+                return ParsedHead.fail(400, "duplicate_content_length")
+            }
+            seen_cl = true
+            let parsed_cl: ?u64 = parse_content_length(val)
+            if parsed_cl == null {
+                return ParsedHead.fail(400, "invalid_content_length")
+            }
+            content_len = parsed_cl
+        }
+    }
+
+    // Run Z3-proved security gates BEFORE allocating or reading any request body!
+    let host_ok: bool = seen_host && is_loopback_host(host)
+    let mutating: bool = is_mutating_method(method)
+    let sec: u16 = check_request_security(
+        host_ok,
+        has_origin,
+        mutating,
+        content_len,
+        MAX_HTTP_BODY_BYTES,
+    )
+    if sec != 200 {
+        if !host_ok {
+            return ParsedHead.fail(403, "forbidden_host")
+        }
+        if !is_allowed_origin(has_origin, mutating) {
+            return ParsedHead.fail(403, "forbidden_origin")
+        }
+        return ParsedHead.fail(413, "payload_too_large")
+    }
+    return ParsedHead{
+        method: own method,
+        path: own path,
+        host: own host,
+        has_origin: has_origin,
+        content_length: content_len,
+        ..
+    }
+}
+
+fn write_response_best_effort(conn: mut net::Connection, resp: HttpResponse, io: std::Io) {
+    let wire: String = resp.format_wire()
+    let wr: !std::IoError = conn->write(wire, io)
+    if wr.error != null {
+        return
+    }
+}
+
+fn (s: mut AqStore)->handle_connection(conn: mut net::Connection, io: std::Io) {
+    let io_conn: std::Io = io.within(5s)
+    var buf = ""
+    var chunk = [4096]u8.filled(0)
+    var head_end: usize = 0
+
+    for {
+        let idx: ?usize = buf.index_of("\r\n\r\n")
+        if idx != null {
+            head_end = idx
+            break
+        }
+        if buf.len() > MAX_HTTP_HEAD_BYTES {
+            write_response_best_effort(mut conn, json_error(413, "headers_too_large"), io_conn)
+            return
+        }
+        let got: ?[]u8!std::IoError = conn->read(mut chunk, io_conn)
+        if got.error != null || got == null {
+            if buf.len() > 0 {
+                write_response_best_effort(mut conn, json_error(400, "incomplete_headers"), io_conn)
+            }
+            return
+        }
+        buf->append(String.over(got))
+    }
+
+    let head_bytes: []u8 = buf.bytes()
+    let parsed: ParsedHead = parse_request_head(String.over(head_bytes[0..<head_end]).clone())
+    if parsed.early_error != null {
+        write_response_best_effort(mut conn, parsed.early_error, io_conn)
+        return
+    }
+
+    let body_start: usize = head_end + 4
+    let need: usize = usize(parsed.content_length)
+    var body = ""
+    if need > 0 {
+        body->reserve(need)
+        if body_start < head_bytes.len() {
+            let take: usize = min_usize(head_bytes.len() - body_start, need)
+            body->append(String.over(head_bytes[body_start..<(body_start + take)]))
+        }
+        for body.len() < need {
+            let got: ?[]u8!std::IoError = conn->read(mut chunk, io_conn)
+            if got.error != null || got == null {
+                write_response_best_effort(mut conn, json_error(400, "truncated_body"), io_conn)
+                return
+            }
+            let take: usize = min_usize(got.len(), need - body.len())
+            body->append(String.over(got[0..<take]))
+        }
+    }
+
+    let req = HttpRequest{
+        method: own parsed.method,
+        path: own parsed.path,
+        host: own parsed.host,
+        has_origin: parsed.has_origin,
+        content_length: parsed.content_length,
+        body: own body,
+    }
+    let resp: HttpResponse = s->dispatch_http_request(req)
+    write_response_best_effort(mut conn, resp, io_conn)
+}
+
+/// Serves up to `max_requests` sequential HTTP/1.1 connections on `listener`.
+pub fn (s: mut AqStore)->serve_n_requests(
+    listener: mut net::Listener,
+    max_requests: u32,
+    io: std::Io,
+) u32!std::IoError {
+    var served: u32 = 0
+    for served < max_requests {
+        var conn: net::Connection!std::IoError = listener->accept(io)
+        if conn.error == std::IoError.Cancelled {
+            return served
+        }
+        if conn.error != null {
+            return conn.error
+        }
+        s->handle_connection(mut conn, io)
+        served += 1
+    }
+    return served
+}
+
+/// Serves HTTP/1.1 connections on `listener` until `stop` is requested.
+pub fn (s: mut AqStore)->serve_until_stop(
+    listener: mut net::Listener,
+    stop: std::Stop,
+    io: std::Io,
+) u32!std::IoError {
+    let io_accept: std::Io = io.until(stop)
+    var served: u32 = 0
+    for !stop.requested() {
+        var conn: net::Connection!std::IoError = listener->accept(io_accept)
+        if conn.error == std::IoError.Cancelled && stop.requested() {
+            return served
+        }
+        if conn.error != null {
+            return conn.error
+        }
+        s->handle_connection(mut conn, io)
+        served += 1
+    }
+    return served
+}

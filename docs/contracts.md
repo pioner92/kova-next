@@ -1,6 +1,6 @@
-# `kprove` Contract Language & Architecture (Stages 1 & 2+)
+# `kprove` Contract Language & Architecture (Stages 1–4 + Phase A/D)
 
-Version: Stage 2+ (`enum` + `match`, `?T` + `T!E`, `String` + `?String`, `--audit-callers`, `mut` + `old()`, bounded `forall`/`exists`, `--emit-tests` differential `--sanitize` vs `--release`, plus loops, structs & invariants, bitwise ops, static checks, shared Z3 cache & pool, `//@ equivalent`).
+Version: Stage 4+ (`--package`, dual-solver `--solver=z3|cvc5|both`, `//@ must_consume` / `//@ consumes`, `--mutate`, `//@ modifies`, pure helper predicates in contracts, `--emit-proof-cert`, `enum` + `match` incl. data-carrying variants, `?T` + `T!E` incl. `?T` struct fields, `String` + `?String`, `--audit-callers`, `mut` + `old()`, bounded `forall`/`exists`, `--emit-tests`, loops, boundary-checked struct invariants, bitwise ops via standard `bv2nat`, static checks, shared cache & solver pool, `//@ equivalent`).
 Target compiler: Kova `0.3.1` (`commit cf2205dfa6ee`), Apple Silicon (`arm64`) / 64-bit targets.
 
 ## 1. Architectural Decisions (Stage 1.1)
@@ -27,7 +27,7 @@ Target compiler: Kova `0.3.1` (`commit cf2205dfa6ee`), Apple Silicon (`arm64`) /
        - unsigned `>>`: `div(lhs, pow2(rhs))`;
        - signed `>>` (arithmetic shift right): Euclidean `div(lhs, pow2(rhs))` (matches floor division by `2^rhs`, e.g. `-1 >> 1 == -1`, `-7 >> 1 == -4`).
   5. **Narrowing/checked conversion `T(x)` (`Convert`):** In Kova, `T(x)` panics on out-of-range values. `kprove` emits a range VC `min(T) <= x <= max(T)` (except `bool` -> integer, which maps `false -> 0`, `true -> 1` and cannot panic).
-  6. **Bitwise `&`, `|`, `^`, `~` (Stage 2):** Encoded via Z3's exact fixed-width bridge `((_ int2bv W) x)` and `(bv2int ...)` (with signed two's-complement reconstruction for signed widths), plus explicit type-range facts so bitwise operations in hashes (e.g., FNV-1a) and masks verify cleanly without losing `Int` arithmetic reasoning. Complex bit-twiddling queries that exceed the Z3 timeout return `unknown` (exit `2`), never `proved`.
+  6. **Bitwise `&`, `|`, `^`, `~` (Stage 2):** Encoded via standard SMT-LIB fixed-width conversion `((_ int2bv W) x)` and `(bv2nat ...)` (compatible with both Z3 `5.5.0` and cvc5 `1.5.0`, with signed two's-complement reconstruction for signed widths), plus explicit type-range facts so bitwise operations in hashes (e.g., FNV-1a) and masks verify cleanly without losing `Int` arithmetic reasoning. Complex bit-twiddling queries that exceed the solver timeout return `unknown` (exit `2`), never `proved`.
   7. **Arithmetic inside contracts (`//@`):** Evaluated in unbounded mathematical integers (`Int`) so specifications like `//@ requires a + b <= u32.MAX` or `//@ ensures result == a + b` can be written naturally without spurious overflow inside the specification itself. Indexing `xs[i]` inside a contract is well-defined only when `0 <= i < xs.len()`; `kprove` checks contract well-formedness where applicable (Stage 1 checks bounds on contract indexing under preceding `requires` guards).
 
 ---
@@ -36,7 +36,7 @@ Target compiler: Kova `0.3.1` (`commit cf2205dfa6ee`), Apple Silicon (`arm64`) /
 
 Any construct outside this subset produces outcome **`unsupported`** (never silently ignored, never `proved`), except for functions whose *only* contract is a non-`pure` I/O `//@ effects` boundary (which is verified statically over the call graph, and flagged by `--audit-callers` whenever it calls a contracted function).
 
-- **Types:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit), `i8`, `i16`, `i32`, `i64`, `isize` (64-bit), `bool`, `String` (equality, inequality, `.len()`, literals), unit-variant `enum`s (`Enum.Variant` + exhaustive/wildcard `match`), single-level optionals `?T` (`T` in `Int`, `bool`, `String`, `Enum`, plain `struct`), error unions `T!E` (`T` in `void`/`Int`/`bool`/`String`/`Enum`/`struct`, `E` unit `enum`), read-only and `mut` slices `[]T` (`Int`/`bool`) including sub-slicing `xs[lo..<hi]` with exact bounds VCs, 128-bit `std::simd` vectors (`u8x16`/`u16x8`/`u32x4`/`u64x2`/`i8x16`/`i16x8`/`i32x4`/`i64x2`/`f32x4`/`f64x2` — `.filled`, `.load` with exact lane-count bounds VC, `.load_padded`, `.sum`, wrapping `+%`/`-%`/`*%`), `mut` scalar/struct/slice parameters, and plain user-defined `struct`s with `Int`/`bool`/`String`/`Enum` fields (including methods `fn (s: S).m(...)` and `fn (s: mut S)->m(...)`).
+- **Types:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit), `i8`, `i16`, `i32`, `i64`, `isize` (64-bit), `bool`, `String` (equality, inequality, `.len()`, literals), unit and data-carrying tagged `enum`s (`Enum.Variant` / `Enum.Variant{ ... }` + exhaustive/wildcard `match` with payload bindings), single-level optionals `?T` (`T` in `Int`, `bool`, `String`, `Enum`, plain `struct`), error unions `T!E` (`T` in `void`/`Int`/`bool`/`String`/`Enum`/`struct`, `E` unit or data-carrying `enum`), read-only and `mut` slices `[]T` (`Int`/`bool`) including sub-slicing `xs[lo..<hi]` with exact bounds VCs, 128-bit `std::simd` vectors (`u8x16`/`u16x8`/`u32x4`/`u64x2`/`i8x16`/`i16x8`/`i32x4`/`i64x2`/`f32x4`/`f64x2` — `.filled`, `.load` with exact lane-count bounds VC, `.load_padded`, `.sum`, wrapping `+%`/`-%`/`*%`), `mut` scalar/struct/slice parameters, top-level `const` values in contracts, and plain user-defined `struct`s with `Int`/`bool`/`String`/`Enum`/`?T` fields (including methods `fn (s: S).m(...)` and `fn (s: mut S)->m(...)` and boundary-checked `//@ invariant`s).
 - **Statements:**
   - `let x: T = expr` / `let x: T` / `var x: T = expr`
   - Local variable assignment (`x = expr`, compound ops), `mut` parameter updates (`p.* = expr`, `s.field = expr`, `s.field += expr` re-checking struct `//@ invariant`s), and mutable slice element writes (`xs[i] = expr`, `xs[i] += expr` checking bounds and updating SMT `(store arr idx val)`)
@@ -56,7 +56,7 @@ Any construct outside this subset produces outcome **`unsupported`** (never sile
   - Slice `.len()` and `xs[i]`, `String.len()`
   - Modular calls to user functions (including `mut` arguments with aliasing rejection, `old(...)` pre-state binding, post-call havoc + callee `ensures` assumption, and returned struct invariants)
 
-Currently `unsupported` (returns exit `3`): `for x in collection` (`Stmt.Each`), recursion, data-carrying enum variants, nested `??T`, floats, string slicing/concatenation in SMT expressions (static `no_alloc`/`effects` inspect them), slice sub-slicing `xs[a..b]`, generics, function pointers, C/std calls outside `.len()`, and `//@ equivalent` on functions containing loops.
+Currently `unsupported` (returns exit `3`): `for x in collection` (`Stmt.Each`), recursion, nested `??T`, floats, string slicing/concatenation in SMT expressions (static `no_alloc`/`effects`/`must_consume` inspect them), generics, function pointers, C/std calls outside `.len()` / `std::simd`, helper predicates inside quantifiers or with `requires`/loops, and `//@ equivalent` on functions containing loops.
 
 ---
 
@@ -70,16 +70,22 @@ An unattached `//@` comment (not directly above a `fn` declaration, or containin
 
 ```ebnf
 contract_line ::= "//@" ws* clause eol
-clause        ::= "requires"   ws+ expr                       (* above fn *)
-                | "ensures"    ws+ expr                       (* above fn *)
-                | "assert"     ws+ expr                       (* inside fn body *)
-                | "invariant"  ws+ expr                       (* above struct OR before `for` loop *)
-                | "decreases"  ws+ expr                       (* before `for` loop *)
+clause        ::= "requires"     ws+ expr                     (* above fn *)
+                | "ensures"      ws+ expr                     (* above fn *)
+                | "modifies"     ws+ mod_list                 (* above fn: frame clause for mut structs *)
+                | "assert"       ws+ expr                     (* inside fn body *)
+                | "invariant"    ws+ expr                     (* above struct OR before `for` loop *)
+                | "decreases"    ws+ expr                     (* before `for` loop *)
                 | "no_alloc"                                  (* above fn: zero-Z3 static check *)
                 | "no_panic"                                  (* above fn: requires full SMT panic proof *)
-                | "max_size"   ws+ INT                        (* above struct: zero-Z3 layout bound *)
-                | "effects"    ws+ eff ( "," ws* eff )*       (* above fn: zero-Z3 call-graph check *)
-                | "equivalent" ws+ IDENT                      (* above loop-free fn: Z3 equivalence *)
+                | "max_size"     ws+ INT                      (* above struct: zero-Z3 layout bound *)
+                | "must_consume"                              (* above struct: zero-Z3 linear resource *)
+                | "consumes"     ws+ IDENT                    (* above fn: authorized terminal consumer *)
+                | "effects"      ws+ eff ( "," ws* eff )*     (* above fn: zero-Z3 call-graph check *)
+                | "equivalent"   ws+ IDENT                    (* above loop-free fn: SMT equivalence *)
+
+mod_list      ::= "none" | mod_target ( "," ws* mod_target )*
+mod_target    ::= IDENT "." IDENT
 
 eff           ::= "pure" | "fs.read" | "fs.write" | "stdio"
                 | "net" | "process" | "clock" | "random" | "env" | "c"
@@ -96,7 +102,8 @@ mul_expr      ::= unary    ( ("*" | "/" | "%") unary )*
 unary         ::= "!" unary
                 | "-" unary
                 | postfix
-postfix       ::= primary ( ".len()" | ".error" | "." IDENT | "[" expr "]" )*
+postfix       ::= primary ( ".len()" | ".error" | "." IDENT "(" arg_list? ")" | "." IDENT | "[" expr "]" )*
+arg_list      ::= expr ( "," expr )*
 primary       ::= INT
                 | STRING
                 | "true" | "false" | "null"
@@ -104,6 +111,7 @@ primary       ::= INT
                 | "old" "(" expr ")"      (* allowed in `ensures`, `invariant`, `assert`; rejected in `requires` *)
                 | ENUM "." VARIANT
                 | TYPE "." ("MIN" | "MAX")
+                | IDENT "(" arg_list? ")" (* pure, total, loop-free helper call *)
                 | IDENT
                 | "(" expr ")"
 ```
@@ -209,34 +217,39 @@ For every function being verified, `kprove` checks:
 | `loop-invariant-preserved` | Loop `//@ invariant` is preserved at end of body and before every `continue` |
 | `decreases-nonneg` | Loop `//@ decreases` variant is `>= 0` on entering each iteration |
 | `decreases-strict` | Loop `//@ decreases` variant strictly decreases at end of body and before `continue` |
-| `type-invariant` | Struct `//@ invariant` holds at every `StructLit`, `ZeroRecord`, and field mutation; assumed automatically on entry parameters and call returns |
+| `type-invariant` | Struct `//@ invariant` holds at every `StructLit`, `ZeroRecord`, `return`, outgoing call, and `mut` exit (boundary-checked so coupled multi-field mutations don't trip midway); assumed on entry parameters and call returns |
+| `modifies-frame` | For `//@ modifies p.f1, p.f2`: every unlisted field `f` of `mut` struct `p` satisfies `p.f == old(p.f)` on all return/exit paths (and is automatically assumed by callers after the call!) |
 | `equivalent` | For `//@ equivalent ref_fn`: loop-free function returns the exact same value as `ref_fn` on all inputs satisfying `requires` |
+| `must-consume` | *(Zero-Z3)* Path-sensitive linear resource check on `//@ must_consume` structs: forbids leaks on early `return`, `try` error exits, discarded return values, overwrites, double-consume, and loop-body leaks; terminal consumers declare `//@ consumes <param>` |
 | `max-size` | *(Zero-Z3)* `sizeof(S) <= N` bytes from compiler layout |
 | `no-alloc` | *(Zero-Z3)* Transitive call graph contains no heap-allocating std/C calls or string interpolation/format/clone |
 | `effects` | *(Zero-Z3)* Transitive call graph uses only declared effects (`pure`, `fs.read`, `fs.write`, `stdio`, `net`, `process`, `clock`, `random`, `env`, `c`) |
 
-## 5. Outcomes, Caching, Z3 Pool, `--json`, and `kprove diff`
+## 5. Outcomes, Caching, Dual-Solver Pool, `--json`, `diff`, and `--mutate`
 
-### Shared Cache & Daemonless Z3 Pool (Stage 2)
-- **Cache (`~/.cache/kprove/verdicts/` or `$KPROVE_CACHE_DIR`):** Content-addressed SHA-256 key over schema version + `z3 --version` + normalized SMT script + queried model vars. Atomic writes via `fs::Draft`. Never caches `unknown`/timeouts. Bypass with `--no-cache`.
-- **Concurrency pool (`~/.cache/kprove/locks/`):** Daemonless `KPROVE_Z3_SLOTS` slot pool (default `6`) via non-blocking `fs::Lock.open` probe + blocking fallback, plus `-memory:512` per Z3 process so 16+ parallel agents cannot exhaust RAM or CPU cores.
+### Shared Cache & Daemonless Solver Pool (Stage 2 + Phase A)
+- **Cache (`~/.cache/kprove/verdicts/` or `$KPROVE_CACHE_DIR`):** Content-addressed SHA-256 key over schema version (`kprove-smt-v2`) + solver mode (`z3`/`cvc5`/`both`) + exact `z3 --version` / `cvc5 --version` + normalized SMT script + queried model vars. Atomic writes via `fs::Draft`. Never caches `unknown`/timeouts. Bypass with `--no-cache`.
+- **Dual-solver verification (`--solver=z3|cvc5|both`):** Default `z3` (`5.5.0`); `--solver=cvc5` runs `cvc5` (`1.5.0`, `--lang=smt2 --tlimit=<ms>`); `--solver=both` runs **both** Z3 and cvc5 independently on every VC and fails with `UNKNOWN [SOLVER_DISAGREEMENT]` if the two solvers ever disagree.
+- **Concurrency pool (`~/.cache/kprove/locks/`):** Daemonless `KPROVE_Z3_SLOTS` slot pool (default `6`) shared by both Z3 and cvc5 via non-blocking `fs::Lock.open` probe + blocking fallback, plus `-memory:512` per Z3 process so 16+ parallel agents cannot exhaust RAM or CPU cores.
 
 Each function yields one of five outcomes (file/project status is the worst across all verified functions):
 
 | Outcome | Meaning | Exit Code |
 |---|---|---:|
-| `proved` | `requires` is satisfiable AND every VC returned `unsat` from Z3 within timeout | `0` |
-| `refuted` | Contradictory `requires` (`vacuous-requires`) OR at least one VC returned `sat` with concrete counterexample | `1` |
-| `unknown` | Z3 returned `unknown`, timed out, or failed to respond (NEVER treated as proved!) | `2` |
-| `unsupported` | Function uses a construct outside Stage 1 subset (names exact construct and line) | `3` |
+| `proved` | `requires` is satisfiable AND every VC returned `unsat` from the active solver(s) within timeout | `0` |
+| `refuted` | Contradictory `requires` (`vacuous-requires`), linear resource leak (`must-consume`), static violation, OR at least one VC returned `sat` with concrete counterexample | `1` |
+| `unknown` | Solver returned `unknown`, timed out, crashed, or Z3 and cvc5 disagreed (NEVER treated as proved!) | `2` |
+| `unsupported` | Function uses a construct outside the SMT subset (names exact construct and line) | `3` |
 | `error` | Invalid/unattached `//@` contract, parse error, or Kova typecheck error | `4` |
 | `contract-regression` | (`kprove diff` only) New version strengthened `requires` or weakened `ensures` | `5` |
+| `mutant-survived` | (`kprove --mutate` only) At least one code mutant still proved under the function's contract | `6` |
 
 ### CLI Modes
-- `kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] [--audit-callers] <file.kova>...` — verify files; `--json` emits machine-readable JSON diagnostics for agents; `--audit-callers` reports unverified callers (`unverified-caller`) and public/FFI preconditions (`pub-boundary-requires`, `ffi-boundary-requires`) as text or in JSON `"boundary_audit"`.
-- `kprove --emit-proof-cert=<out.kproof> <file.kova>...` — emit a SHA-256-sealed Stage 4 proof certificate (`kprove-cert-v1`) for caller-sound SMT-proved functions (`vc_kind == "ok"`), consumed by `KOVA_PROVED_CERT=<out.kproof> kova_proved build --release` for per-function check elision. Refuses to emit if any `refuted`, `unknown`, or `error` verdict occurs.
+- `kprove [--package [dir]] [--solver=z3|cvc5|both] [--summary] [--timeout=5] [--no-cache] [--json] [--dump-smt] [--audit-callers] <file.kova>...` — verify single files or whole `kova.toml` packages in one compiler pass (`--package`); `--summary` (automatic on `--package` and in `--json` `"summary"`) prints a unified coverage breakdown separating `smt_proved`, `static_only`, `refuted`, `unknown`, `unsupported`, `error`, `vcs`, `cached`, `audit`, and `certified` counts alongside `kova_version`, `target`, and `solver`; `--audit-callers` reports unverified callers (`unverified-caller`) and public/FFI preconditions (`pub-boundary-requires`, `ffi-boundary-requires`) as text or in JSON `"boundary_audit"`.
+- `kprove --mutate [--fn=<name>] [--max-mutants=N] [--solver=z3|cvc5|both] [--json] <file.kova>` — in-memory contract strength auditor (zero temp files on disk): mutates operators/booleans inside every baseline-PROVED function carrying `//@ ensures` or `//@ assert` (optionally scoped to one function via `--fn=<name>`) and verifies that the contract kills each mutant (exit `0` on 100% kill score, exit `6` if any mutant survives).
+- `kprove --emit-proof-cert=<out.kproof> [--package [dir] | <file.kova>...]` — emit a SHA-256-sealed Stage 4 proof certificate (`kprove-cert-v2`: `@meta` compiler/target/solver bindings + `@dep` transitive source/dependency SHA-256 manifest + per-function entries) for caller-sound SMT-proved functions (`vc_kind == "ok"`), consumed by `KOVA_PROVED_CERT=<out.kproof> kova_proved build --release` for per-function check elision. Refuses to emit if any `refuted`, `unknown`, or `error` verdict occurs.
 - `kprove --emit-tests=<out.test.kova> <file.kova>` — generate runnable property tests from `//@ requires`/`ensures`/`equivalent` contracts for differential `kova test --sanitize` vs `kova test --release` checks (automated by `kprove/run_diff_test.sh`).
-- `kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>` — lists every changed/added/removed contract separately from code changes, and checks via Z3 that `old_requires ==> new_requires` (no silent precondition strengthening) and `old_requires && new_ensures ==> old_ensures` (no silent postcondition weakening).
+- `kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>` — lists every changed/added/removed contract separately from code changes, and checks via SMT that `old_requires ==> new_requires` (no silent precondition strengthening) and `old_requires && new_ensures ==> old_ensures` (no silent postcondition weakening).
 
 ### Text Diagnostic Format (Task 1.5)
 Every failure prints file, line, function name, VC kind, exact condition, and concrete parameter values from Z3's model so an agent can fix the bug in one turn:

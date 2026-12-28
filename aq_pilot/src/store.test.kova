@@ -247,23 +247,137 @@ fn run_wal_write(db_path: String) !StoreError {
     var s: AqStore = try AqStore.open(db_path)
     try s->setup_basic_run()
     try s->report_team_step("att-1", "ag-worker", "exec-1", "persisted via WAL", false, 5000)
+    try s->close()
+}
+
+fn run_wal_reopen_check(db_path: String) !StoreError {
+    try run_wal_write(db_path)
+    var reopened: AqStore = try AqStore.open(db_path)
+    let jcount: i64 = try reopened->journal_count()
+    try reopened->close()
+    testing::expect(jcount == 1)
 }
 
 test "WAL file persistence survives close and reopen" (io: std::Io) {
-    let db_path = "/tmp/aq_pilot_wal_test.db"
-    let r1: !std::IoError = fs::remove(db_path, io)
-    let r2: !std::IoError = fs::remove("${db_path}-wal", io)
-    let r3: !std::IoError = fs::remove("${db_path}-shm", io)
-    if r1.error != null || r2.error != null || r3.error != null {}
+    let dir: String = try fs::mkdtemp(io)
+    let db_path = "${dir}/wal_test.db"
+    let res: !StoreError = run_wal_reopen_check(db_path)
+    try fs::remove_tree(dir, io)
+    testing::expect(res.error == null)
+}
 
-    try run_wal_write(db_path)
+test "US-75 negative, zero, null, and legacy negative DB costs never panic or false-warn" {
+    var s: AqStore = try AqStore.open_memory()
+    try s->setup_basic_run()
 
-    var reopened: AqStore = try AqStore.open(db_path)
-    let jcount: i64 = try reopened->journal_count()
-    testing::expect(jcount == 1)
+    // Negative cost is rejected by finish_execution with InvalidInput
+    let neg_res: !StoreError = s->finish_execution("exec-1", "completed", -1, false)
+    testing::expect(neg_res.error == StoreError.InvalidInput)
 
-    let c1: !std::IoError = fs::remove(db_path, io)
-    let c2: !std::IoError = fs::remove("${db_path}-wal", io)
-    let c3: !std::IoError = fs::remove("${db_path}-shm", io)
-    if c1.error != null || c2.error != null || c3.error != null {}
+    // Zero cost succeeds and does not warn
+    try s->finish_execution("exec-1", "completed", 0, false)
+    testing::expect(try s->check_run_budget("run-1", 50000) == null)
+
+    // NULL cost marks partial without warning when spend < budget
+    try s->start_execution("exec-null", "ag-worker", 51000)
+    try s->finish_execution("exec-null", "completed", null, false)
+    testing::expect(try s->check_run_budget("run-1", 51500) == null)
+
+    // Legacy DB row with raw negative cost_nano_usd (bypassing API): never panics, no false warn
+    try s->exec_sql("UPDATE executions SET cost_nano_usd = -500 WHERE id = 'exec-1'")
+    testing::expect(try s->check_run_budget("run-1", 52000) == null)
+
+    // Adding valid 25c execution alongside legacy negative row warns once with ">=" partial prefix
+    try s->start_execution("exec-valid", "ag-worker", 53000)
+    try s->finish_execution("exec-valid", "completed", 250000000, false)
+    let warn: ?String = try s->check_run_budget("run-1", 54000)
+    testing::expect(warn != null)
+    if warn != null {
+        testing::expect(warn.contains(">="))
+    }
+    testing::expect(try s->check_run_budget("run-1", 55000) == null)
+}
+
+test "US-75 run isolation blocks cross-run agent reuse and prevents spend leakage" {
+    var s: AqStore = try AqStore.open_memory()
+    try s->setup_basic_run()
+
+    // Run 1 spends 30c across two executions of ag-worker (exceeds 25c budget)
+    try s->finish_execution("exec-1", "completed", 150000000, false)
+    try s->start_execution("exec-1b", "ag-worker", 1200)
+    try s->finish_execution("exec-1b", "completed", 150000000, false)
+
+    // Create Run 2 (budget 25c)
+    try s->create_team_run("run-2", "proj-a", "Second Run", 25, 2000)
+
+    // Attempting to bind Run 1's agent to Run 2 must fail with Conflict
+    try s->start_execution("exec-bad", "ag-worker", 2100)
+    let reuse: !StoreError = s->create_step_attempt(
+        "att-r2-bad",
+        "run-2",
+        "step-1",
+        "lane-1",
+        "entry-1",
+        "main",
+        1,
+        1,
+        "ag-worker",
+        "exec-bad",
+        "running",
+        null,
+        2100,
+    )
+    testing::expect(reuse.error == StoreError.Conflict)
+
+    // Run 2 uses its own agent spending only 1c -> Run 1's 30c NEVER leaks into Run 2
+    try s->create_agent("ag-worker-2", "proj-a", "worker", "Worker 2", null, 2000)
+    try s->start_execution("exec-r2", "ag-worker-2", 2200)
+    try s->create_step_attempt(
+        "att-r2-ok",
+        "run-2",
+        "step-1",
+        "lane-1",
+        "entry-1",
+        "main",
+        1,
+        1,
+        "ag-worker-2",
+        "exec-r2",
+        "running",
+        null,
+        2200,
+    )
+    try s->finish_execution("exec-r2", "completed", 10000000, false)
+    testing::expect(try s->check_run_budget("run-2", 2500) == null)
+
+    // Multiple steps & attempts of the SAME agent in Run 2 sum cleanly without double-counting
+    try s->start_execution("exec-r2-b", "ag-worker-2", 2600)
+    try s->create_step_attempt(
+        "att-r2-step2",
+        "run-2",
+        "step-2",
+        "lane-1",
+        "entry-2",
+        "main",
+        1,
+        1,
+        "ag-worker-2",
+        "exec-r2-b",
+        "running",
+        null,
+        2600,
+    )
+    // 1c + 23c = 24c across 2 attempts of ag-worker-2 -> still below 25c (no double-counting!)
+    try s->finish_execution("exec-r2-b", "completed", 230000000, false)
+    testing::expect(try s->check_run_budget("run-2", 2700) == null)
+
+    // Adding 1c more reaches 25c -> warns ONCE with exactly 1 journal event for run-2
+    try s->start_execution("exec-r2-c", "ag-worker-2", 2800)
+    try s->finish_execution("exec-r2-c", "completed", 10000000, false)
+    let j_before: i64 = try s->journal_count()
+    let w_r2: ?String = try s->check_run_budget("run-2", 2900)
+    testing::expect(w_r2 != null)
+    testing::expect(try s->journal_count() == j_before + 1)
+    testing::expect(try s->check_run_budget("run-2", 3000) == null)
+    testing::expect(try s->journal_count() == j_before + 1)
 }

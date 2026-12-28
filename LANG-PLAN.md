@@ -1,6 +1,6 @@
 # План: язык на базе Kova с контрактами и (при необходимости) мостом к C++
 
-Дата: 2026-12-28. Статус: этапы 0–3 завершены, **этап 4 (форк Kova `kova_proved` с доказательным снятием проверок по SHA-256 сертификату + ARM64 M3 Max NEON `mla`/offset-folding) завершён и подтверждён** ([STAGE4-REPORT.md](bench/results/STAGE4-REPORT.md): NEON `dot` `-55.1%` / **`10.2 ms` — быстрее Rust `-O3`**, NEON `sum` `-44%..-48%` / `7.3–8.0 ms`, `tightloop` `-17.5%` / `150.7 ms`, 112/112 корпус `kprove`, 0 ложных доказательств).
+Дата: 2026-12-28. Статус: **этапы 0–4 + фазы A, B, D и исправление всех 8 находок аудита завершены**. Корпус `kprove`: **124/124** (`0` ложных доказательств); `aq_pilot` — полноценный вертикальный срез AgentsQuarters (`aq_core` 45/45 `PROVED` на **Z3 5.5.0 + cvc5 1.5.0**, `580` VC, `33` сертификата `kprove-cert-v2`, `libs/sqlite` с линейным `TxToken`, `libs/yyjson` 0.13.0, loopback HTTP/1.1 сервер `489 KB` / `3.7–4.0 MiB RSS` / `8 000–9 764 req/s`, все 28/28 тестов под `--sanitize` и `--release`).
 Главная целевая платформа: **Apple Silicon** (M3 Max: 10 P-ядер + 4 E-ядра, NEON 128 бит, без SVE/SME, линия кеша 128 байт).
 Проект отдельный от AgentsQuarters: код живёт в `~/Documents/lang`.
 
@@ -46,17 +46,16 @@
 
 ```text
 lang/
-  bench/             бенчмарки Kova vs Rust, 20-модульный проект, results/STAGE0-REPORT.md
-  kprove/            утилита доказательств (Kova + kova_compiler@0.3.1 + Z3 + `c.h` + `--emit-proof-cert`)
-  kova_fork/         патч этапа 4 (`908` строк) и скрипт сборки `kova_proved` (M3 Max NEON + снятие проверок по сертификату)
-  libs/sqlite/       нативная обёртка SQLite3 (`import c`, WAL, `foreign_keys`, RAII, `kprove`)
+  bench/             бенчмарки Kova vs Rust, 20-модульный проект, results/STAGE0-REPORT.md, STAGE4-REPORT.md
+  kprove/            верификатор (Kova + kova_compiler@0.3.1 + Z3 5.5.0 + cvc5 1.5.0, --package, --mutate, must_consume, modifies, cert-v2)
+  kova_fork/         патч этапа 4 (`972` строки) и сборка `kova_proved` (M3 Max NEON + `kprove-cert-v2` с транзитивным `@dep` SHA-256)
+  libs/sqlite/       нативная обёртка SQLite3 (`import c`, WAL, `foreign_keys`, RAII, линейный `//@ must_consume TxToken`)
+  libs/yyjson/       нативная обёртка MIT `yyjson 0.13.0` (`import c`, RAII `JsonDoc`/`JsonWriter`, `0` утечек под `--sanitize`)
+  aq_pilot/          пилот AgentsQuarters (`core/` 45/45 Z3+cvc5, SQLite WAL, `ClientRegistry`, loopback HTTP/1.1, PILOT-REPORT.md)
   kbind/             генератор моста C++ -> C ABI -> Kova (`clang++` AST JSON) + пример `kv_engine`
-  corpus/good/       программы, которые должны доказываться (независимый поток E)
-  corpus/bad/        программы, которые обязаны отклоняться (независимый поток E)
-  corpus/unsupported/
-  corpus/error/
-  docs/contracts.md  язык контрактов и архитектурные решения kprove
-  docs/trust.md      чему мы верим без доказательства
+  corpus/            независимый корпус `124` файла (good/bad/unsupported/error + stage2)
+  docs/contracts.md  язык контрактов, режимы CLI и архитектура kprove
+  docs/trust.md      честная модель доверия (TCB)
 ```
 
 ## 5. Этапы
@@ -170,6 +169,22 @@ lang/
   - **`jsonl-table` (500k строк, 45.73 MiB):** `76.5 ms -> 72.0 ms` (`-5.9%`, 6 внутренних функций без проверок, внешний цикл таблицы остаётся проверенным).
 
 **Условие этапа 4:** выполнено с большим запасом (`≥ 10%` на двух реальных нагрузках → получено `-55.1%`, `-44%..-48%`, `-17.5%` при 100% математической безопасности и минимальном патче 908 строк).
+
+### Фазы A, B, D и трёхуровневый контур проверок (0 мс оверхеда на обычную разработку) — ЗАВЕРШЕНЫ
+
+Подробный отчёт и замеры: [aq_pilot/PILOT-REPORT.md](aq_pilot/PILOT-REPORT.md).
+
+**Ключевой архитектурный принцип (защита скорости Kova при 3–6+ параллельных агентах):**
+- **Уровень 0 (повседневный цикл правки/теста — `kova check` / `kova test`, ~15–35 мс):** **0 мс SMT-оверхеда** — только компилятор Kova, общий worktree-кеш и быстрые тесты.
+- **Уровень 1 (быстрый инкрементальный гейт перед коммитом — `kprove --package --audit-callers`, ~76–125 мс с кешем):** один проход компилятора по `kova.toml`, общий кеш `kprove-smt-v2` между worktree, zero-Z3 статические проверки (`no_alloc`, `effects`, `max_size`, `must_consume`) и честная сводка `COVERAGE` (`smt_proved`, `static_only`, `unsupported`, `audit`, `certified`).
+- **Уровень 2 (глубокий гейт перед слиянием / для критичного ядра, opt-in):** `--solver=both` (Z3 5.5.0 + cvc5 1.5.0 с жёсткой проверкой `SOLVER_DISAGREEMENT`), `--mutate [--fn=<name>]`, `--emit-proof-cert` (`kprove-cert-v2` с `@meta` и транзитивным `@dep` SHA-256) + `kova_proved`, и внешний **Quint** для конкурентных протоколов/гонок.
+
+**Реализовано в фазах A, B, D:**
+- **Фаза A (`kprove`):** `--package [dir]`, второй решатель `cvc5 1.5.0` (`--solver=z3|cvc5|both`, стандартный `bv2nat`), линейные ресурсы `//@ must_consume` / `//@ consumes` (распространены на `libs/sqlite` `TxToken`), аудит силы контрактов `kprove --mutate [--fn=<name>]`, единая сводка `COVERAGE` (текст и JSON), защищённый сертификат `kprove-cert-v2` (проверка версии компилятора, таргета и SHA-256 всех транзитивных `@dep`-файлов в `kova_proved`).
+- **Фаза B (`libs/yyjson` + `aq_pilot` HTTP/1.1):** обёртка над MIT `yyjson 0.13.0` (`7/7` `--sanitize`, `31/31` `kprove --solver=both`), loopback HTTP/1.1 сервер (`GET /v1/health`, `POST /v1/authorize`, `POST /v1/report`, `POST /v1/message`, `10/10` функций `http_security.kova` доказаны Z3+cvc5), `ClientRegistry` для `LifecycleState`; релизный бинарник **`489 KB`**, пиковый RSS **`3.7–4.0 MiB`**, **`8 000–9 764 req/s`** по реальному loopback TCP + SQLite WAL.
+- **Фаза D (эргономика и документация):** `//@ modifies p.f1, p.f2` (фреймы для `mut`-структур внутри и у вызывающих), чистые предикаты в контрактах (`result.is_busy()`), обновлены `docs/contracts.md`, `docs/trust.md`, `aq_pilot/PILOT-REPORT.md`.
+- **Что осознанно НЕ делаем (чтобы не раздувать компилятор и не проседать по скорости):** свой model checker вместо Quint, алгебраические эффекты с runtime-хендлерами (оставляем zero-cost статические `//@ effects`), Kani-подобный BMC с float/unrolling, независимые proof-checkers / ARM64 translation validation и полную самоверификацию компилятора (P2-исследования, не для ежедневного флоу).
+- **Фаза C (отложена до реальной интеграции):** `build.rs` + C-ABI `export c fn` для смешанного проекта Rust + Kova.
 
 ### Этап 5. Собственный компилятор
 

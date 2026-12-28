@@ -1,0 +1,92 @@
+//! Unit tests for `ClientRegistry` driving `aq_core::LifecycleState`.
+
+import aq_core
+import std::testing
+
+test "ClientRegistry deduplicates connects and ignores unknown disconnects" {
+    var sm = aq_core::LifecycleState.new(30)
+    var reg = ClientRegistry.new(5000)
+
+    // Duplicate connect of same client ID must NOT double-increment connected_clients
+    let c1: aq_core::LifecycleTransition = reg->connect("web-1", 1000, mut sm)
+    testing::expect(!c1.changed && sm.connected_clients == 1 && reg.connected_count() == 1)
+    let c2: aq_core::LifecycleTransition = reg->connect("web-1", 2500, mut sm)
+    testing::expect(!c2.changed && sm.connected_clients == 1 && reg.connected_count() == 1)
+
+    // Unknown disconnect is a safe no-op
+    let unk: aq_core::LifecycleTransition = reg->disconnect("ghost", 3000, mut sm)
+    testing::expect(
+        !unk.changed
+        && sm.phase == aq_core::EnginePhase.Running
+        && sm.connected_clients == 1
+        && reg.is_connected("web-1"),
+    )
+
+    // Single disconnect of web-1 drops connected_clients to 0 and starts grace timer
+    let d1: aq_core::LifecycleTransition = reg->disconnect("web-1", 4000, mut sm)
+    testing::expect(
+        d1.changed
+        && d1.phase == aq_core::EnginePhase.GraceShutdown
+        && d1.grace_deadline_ms == 34000
+        && sm.connected_clients == 0
+        && reg.connected_count() == 0,
+    )
+
+    // Repeat disconnect after removal is a safe no-op (no underflow panic)
+    let d2: aq_core::LifecycleTransition = reg->disconnect("web-1", 4100, mut sm)
+    testing::expect(!d2.changed && sm.connected_clients == 0)
+}
+
+test "ClientRegistry heartbeat prevents eviction and stale sweep triggers grace & reconnect" {
+    var sm = aq_core::LifecycleState.new(10)
+    var reg = ClientRegistry.new(5000)
+
+    reg->connect("web-1", 1000, mut sm)
+    reg->connect("web-2", 1000, mut sm)
+    testing::expect(sm.connected_clients == 2)
+
+    // Heartbeat refreshes web-1 at t=4500; unknown heartbeat returns false
+    testing::expect(reg->heartbeat("web-1", 4500))
+    testing::expect(!reg->heartbeat("unknown", 4500))
+
+    // Sweep at t=6000 evicts web-2 (6000 - 1000 == 5000 >= 5000) while keeping web-1 (1500 < 5000)
+    let sw1: aq_core::LifecycleTransition = reg->sweep_stale(6000, mut sm)
+    testing::expect(
+        !sw1.changed
+        && sw1.phase == aq_core::EnginePhase.Running
+        && !sw1.should_exit
+        && sm.connected_clients == 1
+        && reg.is_connected("web-1")
+        && !reg.is_connected("web-2"),
+    )
+
+    // Sweep with out-of-order clock (now_ms < last_seen_ms) is underflow-safe and keeps web-1
+    let sw_skew: aq_core::LifecycleTransition = reg->sweep_stale(4000, mut sm)
+    testing::expect(!sw_skew.changed && sm.connected_clients == 1 && reg.is_connected("web-1"))
+
+    // Sweep at t=9500 evicts web-1 (9500 - 4500 == 5000 >= 5000) -> starts 10s grace timer
+    let sw2: aq_core::LifecycleTransition = reg->sweep_stale(9500, mut sm)
+    testing::expect(
+        sw2.changed
+        && sw2.previous_phase == aq_core::EnginePhase.Running
+        && sw2.phase == aq_core::EnginePhase.GraceShutdown
+        && sw2.grace_deadline_ms == 19500
+        && !sw2.should_exit
+        && sm.connected_clients == 0,
+    )
+
+    // Reconnect during grace period cancels shutdown and returns to Running
+    let re: aq_core::LifecycleTransition = reg->connect("web-3", 15000, mut sm)
+    testing::expect(
+        re.changed
+        && re.phase == aq_core::EnginePhase.Running
+        && re.grace_deadline_ms == null
+        && sm.connected_clients == 1,
+    )
+
+    // Let web-3 go stale at t=20000 -> grace deadline 30000 -> sweep at t=30000 exits
+    let sw3: aq_core::LifecycleTransition = reg->sweep_stale(20000, mut sm)
+    testing::expect(sw3.phase == aq_core::EnginePhase.GraceShutdown && !sw3.should_exit)
+    let sw4: aq_core::LifecycleTransition = reg->sweep_stale(30000, mut sm)
+    testing::expect(sw4.changed && sw4.phase == aq_core::EnginePhase.Stopping && sw4.should_exit)
+}

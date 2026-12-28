@@ -1,0 +1,502 @@
+//! Phase D.1 ergonomics: `//@ modifies p.f1, p.f2` frame clauses & pure helper predicates inside contracts.
+
+import kova_compiler::checked
+
+fn split_modifies_target(item: String) ?[2]String {
+    let bs: []u8 = item.bytes()
+    for i in 0..<bs.len() {
+        if bs[i] == '.' {
+            return [item[0..<i].clone(), item[(i + 1)..].clone()]
+        }
+    }
+    return null
+}
+
+fn (ctx: mut VerifierCtx)->validate_modifies_clauses(
+    unit: LoadedUnit,
+    fcs_opt: ?FnContracts,
+    fn_row: usize,
+    body: checked::Body,
+) {
+    if fcs_opt == null || fcs_opt.modifies.len() == 0 {
+        return
+    }
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    for mc in fcs_opt.modifies {
+        for item in mc.list_arg {
+            if item == "none" {
+                continue
+            }
+            let pair: ?[2]String = split_modifies_target(item)
+            if pair == null {
+                ctx->abort(
+                    VerdictKind.Error,
+                    mc.line,
+                    mc.col,
+                    "invalid `//@ modifies` target `${item}` (expected `param.field`)",
+                )
+                return
+            }
+            let pname: String = pair[0].clone()
+            let fname: String = pair[1].clone()
+            var found_param: bool = false
+            var found_field: bool = false
+            for pi in 0..<f.params {
+                let ploc: checked::Local = unit.module.bodies.local(body, pi)
+                if String.over(unit.module.text(ploc.name)) == pname {
+                    found_param = true
+                    if !(ploc.by_ref && !ploc.read_only) {
+                        ctx->abort(
+                            VerdictKind.Error,
+                            mc.line,
+                            mc.col,
+                            "`//@ modifies ${item}`: parameter `${pname}` is not `mut`",
+                        )
+                        return
+                    }
+                    let pty: Ktype = unit.classify_type(ploc.type)
+                    match pty {
+                        Ktype.Struct => {
+                            let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
+                            if finfos != null {
+                                for fi in finfos {
+                                    if fi.name == fname {
+                                        found_field = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            ctx->abort(
+                                VerdictKind.Error,
+                                mc.line,
+                                mc.col,
+                                "`//@ modifies ${item}`: parameter `${pname}` is not a struct",
+                            )
+                            return
+                        }
+                    }
+                    break
+                }
+            }
+            if !found_param {
+                ctx->abort(
+                    VerdictKind.Error,
+                    mc.line,
+                    mc.col,
+                    "`//@ modifies ${item}`: unknown parameter `${pname}`",
+                )
+                return
+            }
+            if !found_field {
+                ctx->abort(
+                    VerdictKind.Error,
+                    mc.line,
+                    mc.col,
+                    "`//@ modifies ${item}`: struct parameter `${pname}` has no field `${fname}`",
+                )
+                return
+            }
+        }
+    }
+}
+
+fn (fcs: FnContracts).collect_modified_fields_for(param_name: String) Set<String> {
+    var allowed = Set<String>.new()
+    for mc in fcs.modifies {
+        for item in mc.list_arg {
+            if item == "none" {
+                continue
+            }
+            let pair: ?[2]String = split_modifies_target(item)
+            if pair != null && pair[0] == param_name {
+                allowed->add(pair[1].clone())
+            }
+        }
+    }
+    return allowed
+}
+
+fn (ctx: mut VerifierCtx)->check_modifies_frame(
+    fcs_opt: ?FnContracts,
+    exit_params: Map<String, Sval>,
+    path_cond: String,
+    line: u32,
+    col: u32,
+) {
+    if fcs_opt == null || fcs_opt.modifies.len() == 0 || ctx.fail_kind != null {
+        return
+    }
+    let entry_copy: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+    for entry_kv in entry_copy.entries() {
+        let pname: String = entry_kv.key
+        let exit_opt: ?Sval = exit_params.get(pname)
+        if exit_opt == null {
+            continue
+        }
+        match entry_kv.value {
+            Sval.Struct => {
+                match exit_opt {
+                    Sval.Struct => {
+                        let allowed: Set<String> = fcs_opt.collect_modified_fields_for(pname)
+                        for fi, ef in entry_kv.value.fields {
+                            if allowed.contains(ef.name) {
+                                continue
+                            }
+                            if fi < exit_opt.fields.len() {
+                                let eq_smt: ?String = (
+                                    exit_opt.fields[fi].val
+                                    .to_sval()
+                                    .sval_eq_smt(ef.val.to_sval())
+                                )
+                                if eq_smt != null {
+                                    ctx->push_vc(
+                                        "modifies-frame",
+                                        line,
+                                        col,
+                                        "modifies frame: ${pname}.${ef.name} == old(${pname}.${ef.name})",
+                                        path_cond,
+                                        eq_smt,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (ctx: mut VerifierCtx)->assume_modifies_frame(
+    fcs_opt: ?FnContracts,
+    callee_old_scope: Map<String, Sval>,
+    callee_exit_scope: Map<String, Sval>,
+    path_cond: String,
+) {
+    if fcs_opt == null || fcs_opt.modifies.len() == 0 {
+        return
+    }
+    for entry_kv in callee_old_scope.entries() {
+        let pname: String = entry_kv.key
+        let exit_opt: ?Sval = callee_exit_scope.get(pname)
+        if exit_opt == null {
+            continue
+        }
+        match entry_kv.value {
+            Sval.Struct => {
+                match exit_opt {
+                    Sval.Struct => {
+                        let allowed: Set<String> = fcs_opt.collect_modified_fields_for(pname)
+                        for fi, ef in entry_kv.value.fields {
+                            if allowed.contains(ef.name) {
+                                continue
+                            }
+                            if fi < exit_opt.fields.len() {
+                                let eq_smt: ?String = (
+                                    exit_opt.fields[fi].val
+                                    .to_sval()
+                                    .sval_eq_smt(ef.val.to_sval())
+                                )
+                                if eq_smt != null {
+                                    ctx.facts->push("(=> ${path_cond} ${eq_smt})")
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (cv: Cval).cval_to_param_sval(pty: Ktype) ?Sval {
+    let u: Cval = cv.unwrap_opt()
+    match pty {
+        Ktype.Int => {
+            match u {
+                Cval.Int => return Sval.Int{ smt: u.smt.clone(), kind: pty.kind }
+                _ => return null
+            }
+        }
+        Ktype.Bool => {
+            match u {
+                Cval.Bool => return Sval.Bool{ smt: u.smt.clone() }
+                _ => return null
+            }
+        }
+        Ktype.Str => {
+            match u {
+                Cval.Str => return Sval.Str{ smt: u.smt.clone() }
+                _ => return null
+            }
+        }
+        Ktype.Enum => {
+            match u {
+                Cval.Enum => {
+                    if u.type_name != pty.name {
+                        return null
+                    }
+                    return Sval.Enum{
+                        type_name: pty.name.clone(),
+                        type_raw: pty.type_raw,
+                        variant_count: pty.variant_count,
+                        tag_smt: u.tag_smt.clone(),
+                        payloads: clone_enum_fields(u.payloads),
+                    }
+                }
+                _ => return null
+            }
+        }
+        Ktype.Struct => {
+            match u {
+                Cval.Struct => {
+                    if u.type_name != pty.name {
+                        return null
+                    }
+                    return Sval.Struct{
+                        type_name: pty.name.clone(),
+                        type_raw: pty.type_raw,
+                        fields: clone_struct_fields(u.fields),
+                    }
+                }
+                _ => return null
+            }
+        }
+        Ktype.Slice => {
+            match u {
+                Cval.Slice => {
+                    return Sval.Slice{ arr: u.arr.clone(), len: u.len.clone(), elem: u.elem }
+                }
+                _ => return null
+            }
+        }
+        Ktype.Optional => {
+            match cv {
+                Cval.Opt => {
+                    return Sval.Opt{
+                        is_some: cv.is_some.clone(),
+                        payload: cv.payload.clone_payload(),
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (ctx: mut VerifierCtx)->eval_contract_call(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    recv_opt: ?Cval,
+    fn_name: String,
+    arg_vals: []Cval,
+    line: u32,
+    col: u32,
+) Cval {
+    if ctx.quant_depth > 0 {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            line,
+            col,
+            "helper call `${fn_name}(...)` inside quantifier is unsupported",
+        )
+        return Cval.Err
+    }
+    if ctx.contract_call_depth >= 3 {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            line,
+            col,
+            "contract helper call `${fn_name}(...)` exceeds nesting limit (3)",
+        )
+        return Cval.Err
+    }
+
+    var recv_type: ?String = null
+    if recv_opt != null {
+        let ru: Cval = recv_opt.unwrap_opt()
+        match ru {
+            Cval.Struct => recv_type = ru.type_name.clone()
+            Cval.Enum => recv_type = ru.type_name.clone()
+            _ => {
+                ctx->abort(
+                    VerdictKind.Error,
+                    line,
+                    col,
+                    "method `.${fn_name}(...)` in contract requires a struct or enum receiver",
+                )
+                return Cval.Err
+            }
+        }
+    }
+
+    var expected_params: usize = arg_vals.len()
+    if recv_opt != null {
+        expected_params += 1
+    }
+    var target_row: ?usize = null
+    let all_fns: []checked::Function = unit.module.function_rows()
+    for ri, cand in all_fns {
+        if cand.in_std || cand.generic || usize(cand.params) != expected_params {
+            continue
+        }
+        let cname: String = String.over(unit.module.text(cand.name)).clone()
+        if cname != fn_name {
+            continue
+        }
+        if recv_type == null {
+            if cand.owner == null {
+                target_row = ri
+                break
+            }
+        } else if cand.owner != null {
+            let ow: String = short_type_name(String.over(unit.module.text(cand.owner)).clone())
+            if ow == recv_type {
+                target_row = ri
+                break
+            }
+        }
+    }
+    if target_row == null {
+        ctx->abort(
+            VerdictKind.Error,
+            line,
+            col,
+            "unknown pure helper `${fn_name}` with ${expected_params} parameter(s) in contract",
+        )
+        return Cval.Err
+    }
+
+    let tf: checked::Function = all_fns[target_row]
+    let tfcs: ?FnContracts = contracts.by_fn.get(target_row)
+    if tfcs != null && tfcs.requires.len() > 0 {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            line,
+            col,
+            "pure helper `${fn_name}` with `//@ requires` cannot be inlined in contracts",
+        )
+        return Cval.Err
+    }
+    if tf.ret == null || tf.ret == checked::VOID {
+        ctx->abort(
+            VerdictKind.Error,
+            line,
+            col,
+            "void function `${fn_name}` cannot be called in a contract expression",
+        )
+        return Cval.Err
+    }
+    let tbody: checked::Body = unit.module.bodies.body(tf.body)
+    if unit.stmts_have_loops(tbody.stmts) {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            line,
+            col,
+            "looping helper `${fn_name}` cannot be inlined in a contract expression",
+        )
+        return Cval.Err
+    }
+
+    var call_env = SymEnv{ path_cond: "true", terminated: false, locals: Map<u32, Sval>.new() }
+    var call_entry = Map<String, Sval>.new()
+    for pi in 0..<tf.params {
+        let ploc: checked::Local = unit.module.bodies.local(tbody, pi)
+        if ploc.by_ref && !ploc.read_only {
+            ctx->abort(
+                VerdictKind.Error,
+                line,
+                col,
+                "mutating function `${fn_name}` cannot be called in a contract expression",
+            )
+            return Cval.Err
+        }
+        let pty: Ktype = unit.classify_type(ploc.type)
+        let pname: String = String.over(unit.module.text(ploc.name)).clone()
+        let arg_cv: Cval
+        if recv_opt != null {
+            if pi == 0 {
+                arg_cv = recv_opt
+            } else {
+                arg_cv = arg_vals[usize(pi) - 1]
+            }
+        } else {
+            arg_cv = arg_vals[usize(pi)]
+        }
+        let arg_sv: ?Sval = arg_cv.cval_to_param_sval(pty)
+        if arg_sv == null {
+            ctx->abort(
+                VerdictKind.Error,
+                line,
+                col,
+                "argument #${pi} type mismatch in contract call to `${fn_name}`",
+            )
+            return Cval.Err
+        }
+        call_env.locals->put(pi, arg_sv.clone_val())
+        call_entry->put(own pname, own arg_sv)
+    }
+
+    // Save VerifierCtx state and symbolically inline-evaluate the pure helper body.
+    let saved_row: usize = ctx.cur_fn_row
+    let saved_name: String = ctx.cur_fn_name.clone()
+    let saved_line: u32 = ctx.cur_fn_line
+    let saved_in_equiv: bool = ctx.in_equiv_ref
+    let saved_in_helper: bool = ctx.in_contract_helper
+    var saved_rets = List<RetPath>.new()
+    for rp in ctx.ret_paths {
+        saved_rets->push(RetPath{ path_cond: rp.path_cond.clone(), val: rp.val.clone_val() })
+    }
+
+    ctx.cur_fn_row = target_row
+    ctx.cur_fn_name = fn_name.clone()
+    var tline: u32 = 1
+    if tf.loc != null {
+        tline = tf.loc.line
+    }
+    ctx.cur_fn_line = tline
+    ctx.in_equiv_ref = true
+    ctx.in_contract_helper = true
+    ctx.contract_call_depth += 1
+    ctx.ret_paths = List<RetPath>.new()
+
+    var tend: ?u32 = null
+    if tbody.end != null {
+        tend = tbody.end.line
+    }
+    ctx->exec_stmts(unit, contracts, call_entry, tbody, tbody.stmts, tline, tend, mut call_env)
+    var helper_rets = List<RetPath>.new()
+    for rp in ctx.ret_paths {
+        helper_rets->push(RetPath{ path_cond: rp.path_cond.clone(), val: rp.val.clone_val() })
+    }
+
+    ctx.cur_fn_row = saved_row
+    ctx.cur_fn_name = own saved_name
+    ctx.cur_fn_line = saved_line
+    ctx.in_equiv_ref = saved_in_equiv
+    ctx.in_contract_helper = saved_in_helper
+    ctx.contract_call_depth -= 1
+    ctx.ret_paths = own saved_rets
+
+    if ctx.fail_kind != null {
+        return Cval.Err
+    }
+    let collapsed: ?Sval = ctx->collapse_ret_paths(helper_rets)
+    if collapsed == null {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            line,
+            col,
+            "pure helper `${fn_name}` produced no symbolic return value",
+        )
+        return Cval.Err
+    }
+    return collapsed.to_cval()
+}

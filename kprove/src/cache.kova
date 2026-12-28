@@ -6,17 +6,38 @@ import std::env
 import std::fs
 import std::process
 
-pub const CACHE_SCHEMA: String = "kprove-smt-v1"
+pub const CACHE_SCHEMA: String = "kprove-smt-v2"
+
+pub enum SolverKind implements std::Equality {
+    Z3,
+    Cvc5,
+    Both,
+}
+
+pub fn (sk: SolverKind).label() String {
+    match sk {
+        SolverKind.Z3 => return "z3"
+        SolverKind.Cvc5 => return "cvc5"
+        SolverKind.Both => return "both"
+    }
+}
 
 pub struct SmtConfig {
     pub timeout_sec: u32 = 5,
     pub use_cache: bool = true,
     pub cache_dir: ?String = null,
     pub z3_version: String = "",
+    pub cvc5_version: String = "",
+    pub solver: SolverKind = SolverKind.Z3,
     pub z3_slots: usize = 6,
 }
 
-pub fn init_smt_config(timeout_sec: u32, use_cache: bool, io: std::Io) SmtConfig {
+pub fn init_smt_config(
+    timeout_sec: u32,
+    use_cache: bool,
+    solver: SolverKind,
+    io: std::Io,
+) SmtConfig {
     var slots: usize = 6
     let env_slots: ?String = env::get("KPROVE_Z3_SLOTS", io)
     if env_slots != null {
@@ -49,12 +70,27 @@ pub fn init_smt_config(timeout_sec: u32, use_cache: bool, io: std::Io) SmtConfig
     }
 
     var z3_ver: String = "z3-unknown"
-    let cmd = process::Command.new("z3", ["--version"])
-    let out: process::Output!std::IoError = cmd.run(process::Stdin.Empty, io.within(2s))
-    if out.error == null {
-        let line: String = first_nonempty_line(out.stdout)
-        if line.len() > 0 {
-            z3_ver = own line
+    if solver != SolverKind.Cvc5 {
+        let cmd = process::Command.new("z3", ["--version"])
+        let out: process::Output!std::IoError = cmd.run(process::Stdin.Empty, io.within(2s))
+        if out.error == null {
+            let line: String = first_nonempty_line(out.stdout)
+            if line.len() > 0 {
+                z3_ver = own line
+            }
+        }
+    }
+
+    var cvc5_ver: String = ""
+    if solver != SolverKind.Z3 {
+        cvc5_ver = "cvc5-missing"
+        let ccmd = process::Command.new("cvc5", ["--version"])
+        let cout: process::Output!std::IoError = ccmd.run(process::Stdin.Empty, io.within(2s))
+        if cout.error == null {
+            let line: String = first_nonempty_line(cout.stdout)
+            if line.len() > 0 {
+                cvc5_ver = own line
+            }
         }
     }
 
@@ -63,6 +99,8 @@ pub fn init_smt_config(timeout_sec: u32, use_cache: bool, io: std::Io) SmtConfig
         use_cache: use_cache,
         cache_dir: own cache_dir,
         z3_version: own z3_ver,
+        cvc5_version: own cvc5_ver,
+        solver: solver,
         z3_slots: slots,
     }
 }
@@ -112,7 +150,11 @@ pub fn (cfg: SmtConfig).verdict_key(
     var h = crypto::Sha256.new()
     h->update(CACHE_SCHEMA.bytes())
     h->update("\n".bytes())
+    h->update(cfg.solver.label().bytes())
+    h->update("\n".bytes())
     h->update(cfg.z3_version.bytes())
+    h->update("\n".bytes())
+    h->update(cfg.cvc5_version.bytes())
     h->update("\n".bytes())
     h->update(kind_tag.bytes())
     h->update("\n".bytes())
@@ -231,7 +273,8 @@ fn try_run_with_lock(
 
 // Acquire one of `cfg.z3_slots` advisory file locks (daemonless machine-wide pool)
 // and run Z3 while holding it. Automatically released on exit or crash.
-pub fn (cfg: SmtConfig).run_z3_pooled(
+pub fn (cfg: SmtConfig).run_solver_pooled(
+    solver_bin: String,
     key: String,
     script: String,
     io: std::Io,
@@ -240,7 +283,13 @@ pub fn (cfg: SmtConfig).run_z3_pooled(
     if sec == 0 {
         sec = 5
     }
-    let cmd = process::Command.new("z3", ["-in", "-T:${sec}", "-memory:512"])
+    let cmd: process::Command
+    if solver_bin == "cvc5" {
+        let ms: u32 = sec * 1000
+        cmd = process::Command.new("cvc5", ["--lang=smt2", "--tlimit=${ms}"])
+    } else {
+        cmd = process::Command.new("z3", ["-in", "-T:${sec}", "-memory:512"])
+    }
     let deadline: std::Duration = 1s * (i64(sec) + 2)
 
     if cfg.cache_dir == null || cfg.z3_slots == 0 {
@@ -276,8 +325,16 @@ pub fn (cfg: SmtConfig).run_z3_pooled(
     if waited != null {
         return waited
     }
-    // Fallback if lock dir isn't writable: still run Z3 directly
+    // Fallback if lock dir isn't writable: still run solver directly
     return try cmd.run(process::Stdin.Bytes{ bytes: script.clone() }, io.within(deadline))
+}
+
+pub fn (cfg: SmtConfig).run_z3_pooled(
+    key: String,
+    script: String,
+    io: std::Io,
+) process::Output!std::IoError {
+    return try cfg.run_solver_pooled("z3", key, script, io)
 }
 
 fn split_lines_simple(s: String) List<String> {

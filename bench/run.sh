@@ -231,20 +231,10 @@ T1=$(python3 -c 'import time; print(time.monotonic())')
 RUST_WT_REL_SEC=$(python3 -c "print(f'{$T1 - $T0:.2f}')")
 RUST_WT_REL_KB=$(du -sk "$WT_BASE"/wt-*/multi_rust/target | awk '{s+=$1} END {print s+0}')
 
-# Measure Rust 8 worktrees (shared CARGO_TARGET_DIR)
-RUST_SHARED="$WT_BASE/rust_shared_target"
-mkdir -p "$RUST_SHARED"
-T0=$(python3 -c 'import time; print(time.monotonic())')
-PIDS=()
-for i in 1 2 3 4 5 6 7 8; do
-  (cd "$WT_BASE/wt-$i/multi_rust" && CARGO_TARGET_DIR="$RUST_SHARED" cargo test >/dev/null 2>&1) &
-  PIDS+=($!)
-done
-for pid in "${PIDS[@]}"; do wait "$pid"; done
-T1=$(python3 -c 'import time; print(time.monotonic())')
-RUST_WT_SHARED_SEC=$(python3 -c "print(f'{$T1 - $T0:.2f}')")
-RUST_WT_SHARED_KB=$(du -sk "$RUST_SHARED" | awk '{print $1}')
-
+# NOTE (Audit Finding #04): Do NOT use a shared CARGO_TARGET_DIR across parallel Rust worktrees
+# with distinct semantic edits in the same crate — Cargo can cross-contaminate test binaries across
+# worktrees. Always use separate per-worktree `target/` directories for valid Rust worktree timings.
+# Each worktree's exit status is checked strictly (nonzero aborts the benchmark run).
 {
   echo "8 parallel git worktrees (20-module project, 100 tests each, distinct semantic edit per worktree):"
   printf "  Kova test (shared cache)       : wall=%ss, kova-out=%d KiB, cache=%d KiB, total=%.2f MiB\n" \
@@ -255,8 +245,7 @@ RUST_WT_SHARED_KB=$(du -sk "$RUST_SHARED" | awk '{print $1}')
     "$RUST_WT_SEP_SEC" "$RUST_WT_SEP_KB" "$(awk -v a="$RUST_WT_SEP_KB" 'BEGIN {printf "%.2f", a/1024}')"
   printf "  Rust +release (8 target/)      : wall=%ss, total=%d KiB (%.2f MiB)\n" \
     "$RUST_WT_REL_SEC" "$RUST_WT_REL_KB" "$(awk -v a="$RUST_WT_REL_KB" 'BEGIN {printf "%.2f", a/1024}')"
-  printf "  Rust test (shared TARGET_DIR)  : wall=%ss, total=%d KiB (%.2f MiB)\n" \
-    "$RUST_WT_SHARED_SEC" "$RUST_WT_SHARED_KB" "$(awk -v a="$RUST_WT_SHARED_KB" 'BEGIN {printf "%.2f", a/1024}')"
+  echo "  (shared CARGO_TARGET_DIR excluded: unsafe across parallel worktrees with distinct edits)"
 } | tee "$RES/worktrees.txt"
 
 echo "=== ALL STAGE 0 BENCHMARKS COMPLETE ==="

@@ -14,6 +14,9 @@ pub enum ClauseKind implements std::Equality {
     MaxSize,
     Effects,
     Equivalent,
+    MustConsume,
+    Consumes,
+    Modifies,
 }
 
 pub enum CbinOp implements std::Equality {
@@ -88,10 +91,22 @@ pub enum Cexpr {
         target: usize,
         index: usize,
     },
+    FnCall {
+        name: String,
+        arg_start: usize,
+        arg_count: usize,
+    },
+    MethodCall {
+        target: usize,
+        method: String,
+        arg_start: usize,
+        arg_count: usize,
+    },
 }
 
 pub struct Carena {
     pub nodes: List<Cexpr> = List<Cexpr>.new(),
+    pub arg_pool: List<usize> = List<usize>.new(),
 }
 
 pub fn (a: mut Carena)->add(node: own Cexpr) usize {
@@ -117,6 +132,25 @@ pub fn (a: Carena).expr_uses_result(id: usize) bool {
         Cexpr.Len => return a.expr_uses_result(node.target)
         Cexpr.Field => return a.expr_uses_result(node.target)
         Cexpr.Index => return a.expr_uses_result(node.target) || a.expr_uses_result(node.index)
+        Cexpr.FnCall => {
+            for k in 0..<node.arg_count {
+                if a.expr_uses_result(a.arg_pool[node.arg_start + k]) {
+                    return true
+                }
+            }
+            return false
+        }
+        Cexpr.MethodCall => {
+            if a.expr_uses_result(node.target) {
+                return true
+            }
+            for k in 0..<node.arg_count {
+                if a.expr_uses_result(a.arg_pool[node.arg_start + k]) {
+                    return true
+                }
+            }
+            return false
+        }
         _ => return false
     }
 }
@@ -135,6 +169,25 @@ pub fn (a: Carena).expr_uses_old(id: usize) bool {
         Cexpr.Len => return a.expr_uses_old(node.target)
         Cexpr.Field => return a.expr_uses_old(node.target)
         Cexpr.Index => return a.expr_uses_old(node.target) || a.expr_uses_old(node.index)
+        Cexpr.FnCall => {
+            for k in 0..<node.arg_count {
+                if a.expr_uses_old(a.arg_pool[node.arg_start + k]) {
+                    return true
+                }
+            }
+            return false
+        }
+        Cexpr.MethodCall => {
+            if a.expr_uses_old(node.target) {
+                return true
+            }
+            for k in 0..<node.arg_count {
+                if a.expr_uses_old(a.arg_pool[node.arg_start + k]) {
+                    return true
+                }
+            }
+            return false
+        }
         _ => return false
     }
 }
@@ -161,14 +214,19 @@ pub struct FnContracts {
     pub no_panic: ?ContractClause = null,
     pub effects: ?ContractClause = null,
     pub equivalent: ?ContractClause = null,
+    pub consumes: List<ContractClause> = List<ContractClause>.new(),
+    pub modifies: List<ContractClause> = List<ContractClause>.new(),
 }
 
 pub struct StructContracts {
     pub name: String,
+    pub file: String = "",
+    pub is_root: bool = true,
     pub line: u32,
     pub col: u32,
     pub invariants: List<ContractClause> = List<ContractClause>.new(),
     pub max_size: ?ContractClause = null,
+    pub must_consume: ?ContractClause = null,
 }
 
 pub struct BoundContracts {
@@ -599,6 +657,27 @@ fn (p: mut Cparser)->parse_unary(arena: mut Carena) usize {
     return p->parse_postfix(mut arena)
 }
 
+fn (p: mut Cparser)->parse_call_args(arena: mut Carena) [2]usize {
+    var collected = List<usize>.new()
+    if p.peek().kind != TokKind.Rparen {
+        for p.err == null {
+            let arg_id: usize = p->parse_expr(mut arena)
+            collected->push(arg_id)
+            if p.peek().kind == TokKind.Comma {
+                p->advance()
+                continue
+            }
+            break
+        }
+    }
+    p->expect(TokKind.Rparen, "`)` after call arguments")
+    let start: usize = arena.arg_pool.len()
+    for a in collected {
+        arena.arg_pool->push(a)
+    }
+    return [start, collected.len()]
+}
+
 fn (p: mut Cparser)->parse_postfix(arena: mut Carena) usize {
     var node: usize = p->parse_primary(mut arena)
     for p.err == null {
@@ -609,12 +688,22 @@ fn (p: mut Cparser)->parse_postfix(arena: mut Carena) usize {
             if member.kind != TokKind.Ident {
                 return p->fail("expected field or method name after `.`")
             }
-            if member.text == "len" && p.peek().kind == TokKind.Lparen {
+            if p.peek().kind == TokKind.Lparen {
                 p->advance()
-                if !p->expect(TokKind.Rparen, "`)` after `.len(`") {
-                    return 0
+                if member.text == "len" && p.peek().kind == TokKind.Rparen {
+                    p->advance()
+                    node = arena->add(Cexpr.Len{ target: node })
+                } else {
+                    let span: [2]usize = p->parse_call_args(mut arena)
+                    node = arena->add(
+                        Cexpr.MethodCall{
+                            target: node,
+                            method: member.text.clone(),
+                            arg_start: span[0],
+                            arg_count: span[1],
+                        },
+                    )
                 }
-                node = arena->add(Cexpr.Len{ target: node })
             } else {
                 node = arena->add(Cexpr.Field{ target: node, field: member.text.clone() })
             }
@@ -702,6 +791,13 @@ fn (p: mut Cparser)->parse_primary(arena: mut Carena) usize {
             }
             return p->fail("expected `MIN` or `MAX` after `${t.text}.`")
         }
+        if p.peek().kind == TokKind.Lparen {
+            p->advance()
+            let span: [2]usize = p->parse_call_args(mut arena)
+            return arena->add(
+                Cexpr.FnCall{ name: t.text.clone(), arg_start: span[0], arg_count: span[1] },
+            )
+        }
         return arena->add(Cexpr.Ident{ name: t.text.clone() })
     }
     return p->fail("unexpected token `${t.text}` in contract expression")
@@ -777,6 +873,83 @@ pub fn parse_clause_line(
             line: line,
             col: col,
             raw: body.clone(),
+            ..
+        }
+    }
+    if kw == "must_consume" {
+        if lex.tokens[1].kind != TokKind.Eof {
+            return ParseClauseErr{ msg: "`must_consume` takes no arguments" }
+        }
+        return ContractClause{
+            kind: ClauseKind.MustConsume,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            ..
+        }
+    }
+    if kw == "consumes" {
+        if (
+            lex.tokens.len() != 3
+            || lex.tokens[1].kind != TokKind.Ident
+            || lex.tokens[2].kind != TokKind.Eof
+        ) {
+            return ParseClauseErr{
+                msg: "`consumes` expects a single parameter name, e.g. `//@ consumes tx`",
+            }
+        }
+        return ContractClause{
+            kind: ClauseKind.Consumes,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            text_arg: lex.tokens[1].text.clone(),
+            ..
+        }
+    }
+    if kw == "modifies" {
+        var targets = List<String>.new()
+        var ti: usize = 1
+        for ti < lex.tokens.len() && lex.tokens[ti].kind != TokKind.Eof {
+            if lex.tokens[ti].kind != TokKind.Ident {
+                return ParseClauseErr{ msg: "expected `param.field` or `none` in `//@ modifies`" }
+            }
+            let first: String = lex.tokens[ti].text.clone()
+            ti += 1
+            if first == "none" && (ti >= lex.tokens.len() || lex.tokens[ti].kind != TokKind.Dot) {
+                targets->push("none")
+            } else {
+                if ti >= lex.tokens.len() || lex.tokens[ti].kind != TokKind.Dot {
+                    return ParseClauseErr{
+                        msg: "expected `.field` after `${first}` in `//@ modifies`",
+                    }
+                }
+                ti += 1
+                if ti >= lex.tokens.len() || lex.tokens[ti].kind != TokKind.Ident {
+                    return ParseClauseErr{
+                        msg: "expected field name after `${first}.` in `//@ modifies`",
+                    }
+                }
+                targets->push("${first}.${lex.tokens[ti].text}")
+                ti += 1
+            }
+            if ti < lex.tokens.len() && lex.tokens[ti].kind == TokKind.Comma {
+                ti += 1
+            } else if ti < lex.tokens.len() && lex.tokens[ti].kind != TokKind.Eof {
+                return ParseClauseErr{ msg: "expected `,` between targets in `//@ modifies`" }
+            }
+        }
+        if targets.len() == 0 {
+            return ParseClauseErr{
+                msg: "`//@ modifies` requires at least one `param.field` target (or `none`)",
+            }
+        }
+        return ContractClause{
+            kind: ClauseKind.Modifies,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            list_arg: own targets,
             ..
         }
     }
@@ -983,7 +1156,14 @@ fn (unit: LoadedUnit).bind_file_contracts(
         if !by_struct.contains(st.name) {
             by_struct->put(
                 st.name.clone(),
-                StructContracts{ name: st.name.clone(), line: st.line, col: st.col, .. },
+                StructContracts{
+                    name: st.name.clone(),
+                    file: display_path.clone(),
+                    is_root: report_errors,
+                    line: st.line,
+                    col: st.col,
+                    ..
+                },
             )
         }
     }
@@ -1017,7 +1197,9 @@ fn (unit: LoadedUnit).bind_file_contracts(
             ClauseKind.NoAlloc,
             ClauseKind.NoPanic,
             ClauseKind.Effects,
-            ClauseKind.Equivalent => {
+            ClauseKind.Equivalent,
+            ClauseKind.Consumes,
+            ClauseKind.Modifies => {
                 var target_idx: ?usize = null
                 for fi in 0..<fn_rows.len() {
                     if is_contiguous_comment_block(src_lines, c.line, fn_starts[fi]) {
@@ -1071,8 +1253,31 @@ fn (unit: LoadedUnit).bind_file_contracts(
                         ClauseKind.NoPanic => entry.no_panic = own clause
                         ClauseKind.Effects => entry.effects = own clause
                         ClauseKind.Equivalent => entry.equivalent = own clause
+                        ClauseKind.Consumes => entry.consumes->push(own clause)
+                        ClauseKind.Modifies => entry.modifies->push(own clause)
                         _ => {}
                     }
+                }
+            }
+            ClauseKind.MustConsume => {
+                var struct_target: ?String = null
+                for st in structs {
+                    if is_contiguous_comment_block(src_lines, c.line, st.line) {
+                        struct_target = st.name.clone()
+                        break
+                    }
+                }
+                if struct_target == null {
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `//@ must_consume` must directly precede a `struct` declaration",
+                        )
+                    }
+                    continue
+                }
+                let entry: ?mut StructContracts = mut by_struct->get(struct_target)
+                if entry != null {
+                    entry.must_consume = own clause
                 }
             }
             ClauseKind.MaxSize => {
@@ -1210,18 +1415,20 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
     var by_struct = Map<String, StructContracts>.new()
     var errors = List<String>.new()
 
-    unit.bind_file_contracts(
-        unit.target_file,
-        unit.path,
-        unit.text,
-        unit.comments,
-        unit.structs,
-        true,
-        mut arena,
-        mut by_fn,
-        mut by_struct,
-        mut errors,
-    )
+    for rf in unit.root_files {
+        unit.bind_file_contracts(
+            rf.src_name,
+            rf.disk_path,
+            rf.text,
+            rf.comments,
+            rf.structs,
+            true,
+            mut arena,
+            mut by_fn,
+            mut by_struct,
+            mut errors,
+        )
+    }
     for ef in unit.extra_files {
         unit.bind_file_contracts(
             ef.src_name,
