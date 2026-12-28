@@ -1,0 +1,110 @@
+//! Library text-length limits (rule LB-10) and agent arrangement rules (AG-33, AG-80).
+//! Mirrors `crates/core/src/knowledge/text_limits.rs` and `crates/core/src/agent_groups.rs::refuse_arranging`.
+
+import std
+import text_scan
+
+pub enum LibraryTextKind implements std::Equality {
+    Name,
+    Description,
+    NoteTitle,
+    Body,
+}
+
+pub struct TextLimitOutcome {
+    pub allowed: bool,
+    pub char_count: usize,
+}
+
+/// Canonical character limit for each library text field (`LB-10`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind == LibraryTextKind.Name ==> result == 120
+//@ ensures kind == LibraryTextKind.Description ==> result == 2000
+//@ ensures kind == LibraryTextKind.NoteTitle ==> result == 200
+//@ ensures kind == LibraryTextKind.Body ==> result == 200000
+pub fn (kind: LibraryTextKind).max_chars() usize {
+    match kind {
+        LibraryTextKind.Name => return 120
+        LibraryTextKind.Description => return 2000
+        LibraryTextKind.NoteTitle => return 200
+        LibraryTextKind.Body => return 200000
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn bytes_equal(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    let n: usize = a.len()
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Zero-allocation `LB-10` check: an older, longer value may stay unchanged or get strictly shorter.
+/// Uses byte-length fast path (`text.len() <= limit`) before scanning UTF-8 scalars.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() <= kind.max_chars() ==> result.allowed
+pub fn (kind: LibraryTextKind).check_text(text: []u8, has_prev: bool, prev: []u8) TextLimitOutcome {
+    let limit: usize = kind.max_chars()
+    if text.len() <= limit {
+        return TextLimitOutcome{ allowed: true, char_count: 0 }
+    }
+    if has_prev && bytes_equal(text, prev) {
+        return TextLimitOutcome{ allowed: true, char_count: 0 }
+    }
+    let length: usize = text_scan::count_utf8_scalars(text, 0, text.len())
+    if length <= limit {
+        return TextLimitOutcome{ allowed: true, char_count: length }
+    }
+    if has_prev {
+        let prev_len: usize = text_scan::count_utf8_scalars(prev, 0, prev.len())
+        if prev_len > length {
+            return TextLimitOutcome{ allowed: true, char_count: length }
+        }
+    }
+    return TextLimitOutcome{ allowed: false, char_count: length }
+}
+
+pub enum ArrangeRefusal implements std::Equality {
+    Allowed,
+    CoordinatorAboveList,
+    AssistantNoProject,
+    InTeamRun,
+}
+
+/// Mirrors `crates/core/src/agent_groups.rs::refuse_arranging` (rules AG-33 / AG-80).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind == AgentKind.ProjectOrchestrator ==> result == ArrangeRefusal.CoordinatorAboveList
+//@ ensures kind == AgentKind.PersonalAssistant ==> result == ArrangeRefusal.AssistantNoProject
+//@ ensures ((kind == AgentKind.Worker || kind == AgentKind.Ephemeral) && in_team_run) ==> result == ArrangeRefusal.InTeamRun
+//@ ensures ((kind == AgentKind.Worker || kind == AgentKind.Ephemeral) && !in_team_run) ==> result == ArrangeRefusal.Allowed
+pub fn (kind: AgentKind).refuse_arranging(in_team_run: bool) ArrangeRefusal {
+    match kind {
+        AgentKind.ProjectOrchestrator => return ArrangeRefusal.CoordinatorAboveList
+        AgentKind.PersonalAssistant => return ArrangeRefusal.AssistantNoProject
+        AgentKind.Worker, AgentKind.Ephemeral => {
+            if in_team_run {
+                return ArrangeRefusal.InTeamRun
+            }
+            return ArrangeRefusal.Allowed
+        }
+    }
+}

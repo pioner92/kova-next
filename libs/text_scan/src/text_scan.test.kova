@@ -1,0 +1,35 @@
+import std::testing
+
+test "text_scan secret shapes, single-pass model_names, and wake_commands" {
+    testing::expect(
+        looks_like_secret("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0B\n".bytes())
+        == SecretShape.PrivateKey,
+    )
+    testing::expect(looks_like_secret("ordinary sentence".bytes()) == null)
+    testing::expect(validate_secret_name_bytes("STRIPE_KEY".bytes()))
+    testing::expect(!validate_secret_name_bytes("bad-name".bytes()))
+
+    testing::expect(is_model_name_ascii("claude-opus-5-5".bytes()))
+    testing::expect(!is_model_name_ascii("-p".bytes()))
+    testing::expect(says_no_such_model_ascii("claude-opus-9 NOT FOUND".bytes()))
+    testing::expect(!says_no_such_model_ascii("connection refused".bytes()))
+    testing::expect(is_about_model_ascii("The 'gpt-9' MODEL is not supported".bytes()))
+    testing::expect(
+        !is_about_model_ascii("Reasoning effort 'max' is not supported by this model".bytes()),
+    )
+
+    // wake_commands (T-20 / E-1)
+    testing::expect(starts_a_command_bytes("/compact".bytes()))
+    testing::expect(starts_a_command_bytes("$skill".bytes()))
+    testing::expect(!starts_a_command_bytes("hello /compact".bytes()))
+
+    testing::expect(is_program_command_ascii("/compact now".bytes()))
+    testing::expect(is_program_command_ascii("/apps/web:deploy prod".bytes()))
+    testing::expect(!is_program_command_ascii("/Users/ann".bytes()))
+    testing::expect(!is_program_command_ascii("/Users/ann/file.rs:42".bytes()))
+    testing::expect(!is_program_command_ascii("/".bytes()))
+    testing::expect(!is_program_command_ascii("/ space".bytes()))
+    testing::expect(must_stand_first_ascii("$plan".bytes()))
+    testing::expect(must_stand_first_ascii("/plan now".bytes()))
+    testing::expect(!must_stand_first_ascii("/Users/alex/file.rs".bytes()))
+}

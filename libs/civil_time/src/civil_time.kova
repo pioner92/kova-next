@@ -1,0 +1,256 @@
+//! Verified proleptic Gregorian calendar arithmetic (Howard Hinnant's algorithms),
+//! zero-allocation `YYYY-MM-DD` / `HH:MM` parsers, and active-hours window checks.
+//! All functions are zero-allocation, overflow-free, and proved by Z3 + cvc5.
+
+pub const SECS_PER_DAY: i64 = 86400
+pub const MINUTES_PER_DAY: u32 = 1440
+pub const MAX_SAFE_CALENDAR_DAYS: i64 = 10000000000000
+pub const MAX_SAFE_CALENDAR_YEAR: i64 = 25000000000
+
+pub struct CivilDate {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+}
+
+pub struct ParsedCivilDate {
+    pub ok: bool,
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+}
+
+pub struct ParsedClockTime {
+    pub ok: bool,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+/// Exact Euclidean quotient for positive divisor `d > 0` across bounded `i64`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires d > 0 && d <= 1000000
+//@ requires a >= -20000000000000 && a <= 20000000000000
+//@ ensures a - result * d >= 0 && a - result * d < d
+pub fn div_euclid_pos(a: i64, d: i64) i64 {
+    let q: i64 = a / d
+    let r: i64 = a % d
+    if r < 0 {
+        return q - 1
+    }
+    return q
+}
+
+/// Exact Euclidean remainder for positive divisor `d > 0` across ALL `i64` values (incl. `i64.MIN`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires d > 0 && d <= 1000000
+//@ ensures result >= 0 && result < d
+//@ ensures a == 0 ==> result == 0
+pub fn rem_euclid_pos(a: i64, d: i64) i64 {
+    let r: i64 = a % d
+    if r < 0 {
+        return r + d
+    }
+    return r
+}
+
+/// Howard Hinnant `civil_from_days`: maps days since `1970-01-01` to proleptic Gregorian date.
+/// Proved overflow-free across ±10 trillion days (±27 billion years) with `1 <= month <= 12`
+/// and `1 <= day <= 31`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires days >= -MAX_SAFE_CALENDAR_DAYS && days <= MAX_SAFE_CALENDAR_DAYS
+//@ ensures result.month >= 1 && result.month <= 12
+//@ ensures result.day >= 1 && result.day <= 31
+pub fn civil_from_days(days: i64) CivilDate {
+    let z: i64 = days + 719468
+    let era: i64 = div_euclid_pos(z, 146097)
+    let doe: i64 = rem_euclid_pos(z, 146097)
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let day_i: i64 = doy - (153 * mp + 2) / 5 + 1
+    var month_i: i64 = mp - 9
+    if mp < 10 {
+        month_i = mp + 3
+    }
+    var year_adj: i64 = 0
+    if month_i <= 2 {
+        year_adj = 1
+    }
+    let year: i64 = yoe + era * 400 + year_adj
+    return CivilDate{ year: year, month: u32(month_i), day: u32(day_i) }
+}
+
+/// Howard Hinnant `days_from_civil`: maps proleptic Gregorian date to days since `1970-01-01`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires year >= -MAX_SAFE_CALENDAR_YEAR && year <= MAX_SAFE_CALENDAR_YEAR
+//@ requires month >= 1 && month <= 12
+//@ requires day >= 1 && day <= 31
+pub fn days_from_civil(year: i64, month: u32, day: u32) i64 {
+    var y: i64 = year
+    if month <= 2 {
+        y -= 1
+    }
+    let era: i64 = div_euclid_pos(y, 400)
+    let yoe: i64 = rem_euclid_pos(y, 400)
+    let m: i64 = i64(month)
+    var m_adj: i64 = m + 9
+    if m > 2 {
+        m_adj = m - 3
+    }
+    let doy: i64 = (153 * m_adj + 2) / 5 + i64(day) - 1
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Exact days in month (`28..=31`) for proleptic Gregorian calendar (`month in 1..=12`).
+/// Returns `0` for out-of-range `month` (fail-closed).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (month < 1 || month > 12) ==> result == 0
+//@ ensures (month >= 1 && month <= 12) ==> (result >= 28 && result <= 31)
+//@ ensures month == 2 ==> (result == 28 || result == 29)
+//@ ensures (month == 4 || month == 6 || month == 9 || month == 11) ==> result == 30
+//@ ensures (month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12) ==> result == 31
+pub fn days_in_month(year: i64, month: u32) u32 {
+    if month < 1 || month > 12 {
+        return 0
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    if month == 2 {
+        let m4: i64 = rem_euclid_pos(year, 4)
+        let m100: i64 = rem_euclid_pos(year, 100)
+        let m400: i64 = rem_euclid_pos(year, 400)
+        if m400 == 0 || (m4 == 0 && m100 != 0) {
+            return 29
+        }
+        return 28
+    }
+    return 31
+}
+
+/// Day of week from days since `1970-01-01` (`0` = Sunday .. `6` = Saturday; epoch day `0` = `4` Thursday).
+/// Proved overflow-free across ALL `i64` values including `i64.MIN` and `i64.MAX`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures days == 0 ==> result == 4
+pub fn weekday_from_days(days: i64) u8 {
+    let base: i64 = rem_euclid_pos(days, 7)
+    let shifted: i64 = (base + 4) % 7
+    return u8(shifted)
+}
+
+/// Zero-allocation parser for trimmed `YYYY-MM-DD` ASCII civil dates.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures trimmed.len() != 10 ==> !result.ok
+//@ ensures result.ok ==> (result.year >= 0 && result.year <= 9999 && result.month >= 1 && result.month <= 12 && result.day >= 1 && result.day <= 31)
+pub fn parse_civil_date_trimmed(trimmed: []u8) ParsedCivilDate {
+    let invalid = ParsedCivilDate{ ok: false, year: 0, month: 0, day: 0 }
+    if trimmed.len() != 10 {
+        return invalid
+    }
+    if trimmed[4] != 45 || trimmed[7] != 45 {
+        return invalid
+    }
+    if (
+        trimmed[0] < 48
+        || trimmed[0] > 57
+        || trimmed[1] < 48
+        || trimmed[1] > 57
+        || trimmed[2] < 48
+        || trimmed[2] > 57
+        || trimmed[3] < 48
+        || trimmed[3] > 57
+        || trimmed[5] < 48
+        || trimmed[5] > 57
+        || trimmed[6] < 48
+        || trimmed[6] > 57
+        || trimmed[8] < 48
+        || trimmed[8] > 57
+        || trimmed[9] < 48
+        || trimmed[9] > 57
+    ) {
+        return invalid
+    }
+    let year: i64 = (
+        i64(trimmed[0] - 48) * 1000
+        + i64(trimmed[1] - 48) * 100
+        + i64(trimmed[2] - 48) * 10
+        + i64(trimmed[3] - 48)
+    )
+    let month: u32 = u32(trimmed[5] - 48) * 10 + u32(trimmed[6] - 48)
+    let day: u32 = u32(trimmed[8] - 48) * 10 + u32(trimmed[9] - 48)
+    if month < 1 || month > 12 {
+        return invalid
+    }
+    let dim: u32 = days_in_month(year, month)
+    if day < 1 || day > dim {
+        return invalid
+    }
+    return ParsedCivilDate{ ok: true, year: year, month: month, day: day }
+}
+
+/// Zero-allocation parser for trimmed `HH:MM` 24-hour clock times (`00:00`..`23:59`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures trimmed.len() != 5 ==> !result.ok
+//@ ensures result.ok ==> (result.hour <= 23 && result.minute <= 59)
+pub fn parse_hhmm_trimmed(trimmed: []u8) ParsedClockTime {
+    let invalid = ParsedClockTime{ ok: false, hour: 0, minute: 0 }
+    if trimmed.len() != 5 || trimmed[2] != 58 {
+        return invalid
+    }
+    if (
+        trimmed[0] < 48
+        || trimmed[0] > 57
+        || trimmed[1] < 48
+        || trimmed[1] > 57
+        || trimmed[3] < 48
+        || trimmed[3] > 57
+        || trimmed[4] < 48
+        || trimmed[4] > 57
+    ) {
+        return invalid
+    }
+    let h: u32 = u32(trimmed[0] - 48) * 10 + u32(trimmed[1] - 48)
+    let m: u32 = u32(trimmed[3] - 48) * 10 + u32(trimmed[4] - 48)
+    if h > 23 || m > 59 {
+        return invalid
+    }
+    return ParsedClockTime{ ok: true, hour: h, minute: m }
+}
+
+/// Checks whether `cur_min` (minute of day `0..1440`) falls inside `[start_min, end_min)`.
+/// Supports both daytime windows (`start < end`) and overnight wraparound windows (`start > end`).
+/// Equal bounds (`start == end`) represent an always-active 24h window.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (cur_min >= MINUTES_PER_DAY || start_min >= MINUTES_PER_DAY || end_min >= MINUTES_PER_DAY) ==> !result
+//@ ensures (cur_min < MINUTES_PER_DAY && start_min < MINUTES_PER_DAY && end_min < MINUTES_PER_DAY && start_min == end_min) ==> result
+pub fn is_minute_in_active_window(cur_min: u32, start_min: u32, end_min: u32) bool {
+    if cur_min >= MINUTES_PER_DAY || start_min >= MINUTES_PER_DAY || end_min >= MINUTES_PER_DAY {
+        return false
+    }
+    if start_min == end_min {
+        return true
+    }
+    if start_min < end_min {
+        return cur_min >= start_min && cur_min < end_min
+    }
+    return cur_min >= start_min || cur_min < end_min
+}

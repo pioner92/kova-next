@@ -1,0 +1,155 @@
+import std::testing
+import civil_time
+import text_scan
+
+test "civil_time integration via package dependency" {
+    let ep: civil_time::CivilDate = civil_time::civil_from_days(0)
+    testing::expect(ep.year == 1970 && ep.month == 1 && ep.day == 1)
+    testing::expect(civil_time::days_from_civil(1970, 1, 1) == 0)
+    testing::expect(civil_time::weekday_from_days(0) == 4)
+    let ok: civil_time::ParsedCivilDate = civil_time::parse_civil_date_trimmed("2024-02-29".bytes())
+    testing::expect(ok.ok && ok.year == 2024 && ok.month == 2 && ok.day == 29)
+}
+
+test "work_place enforces AG-302, W-28, T-22, and B-9 isolation" {
+    testing::expect(
+        work_why_apart(
+            false,
+            "",
+            FolderNeedKind.Any,
+            "",
+            true,
+            true,
+            false,
+            "",
+            false,
+            false,
+            "",
+            false,
+            "",
+            false,
+            "",
+        )
+        == WorkApartReason.Limits,
+    )
+    testing::expect(
+        work_what_differs(
+            false,
+            "",
+            FolderNeedKind.Any,
+            "",
+            true,
+            true,
+            false,
+            "",
+            false,
+            "",
+            false,
+            "",
+            false,
+            "",
+        )
+        == WorkApartReason.Fits,
+    )
+    testing::expect(
+        work_why_apart(
+            false,
+            "",
+            FolderNeedKind.Any,
+            "",
+            false,
+            true,
+            false,
+            "",
+            true,
+            false,
+            "",
+            false,
+            "",
+            false,
+            "",
+        )
+        == WorkApartReason.CleanSheet,
+    )
+    testing::expect(
+        work_why_apart(
+            false,
+            "",
+            FolderNeedKind.Ticket,
+            "t1",
+            false,
+            true,
+            false,
+            "",
+            false,
+            false,
+            "",
+            true,
+            "t2",
+            false,
+            "",
+        )
+        == WorkApartReason.AnotherFolder,
+    )
+    testing::expect(
+        work_why_apart(
+            false,
+            "",
+            FolderNeedKind.Any,
+            "",
+            false,
+            true,
+            true,
+            "codex",
+            false,
+            false,
+            "",
+            false,
+            "",
+            true,
+            "claude",
+        )
+        == WorkApartReason.AnotherProvider,
+    )
+}
+
+test "library_limits LB-10 and agent_groups refuse_arranging match Rust" {
+    testing::expect(LibraryTextKind.Name.max_chars() == 120)
+    testing::expect(LibraryTextKind.Description.max_chars() == 2000)
+    testing::expect(LibraryTextKind.NoteTitle.max_chars() == 200)
+    testing::expect(LibraryTextKind.Body.max_chars() == 200000)
+
+    var s125 = ""
+    for _ in 0..<125 {
+        s125->append("a")
+    }
+    var s130 = ""
+    for _ in 0..<130 {
+        s130->append("a")
+    }
+    let r1: TextLimitOutcome = LibraryTextKind.Name.check_text(s125.bytes(), false, "".bytes())
+    testing::expect(!r1.allowed && r1.char_count == 125)
+    let r2: TextLimitOutcome = LibraryTextKind.Name.check_text(s125.bytes(), true, s125.bytes())
+    testing::expect(r2.allowed)
+    let r3: TextLimitOutcome = LibraryTextKind.Name.check_text(s125.bytes(), true, s130.bytes())
+    testing::expect(r3.allowed)
+    let r4: TextLimitOutcome = LibraryTextKind.Name.check_text(s130.bytes(), true, s125.bytes())
+    testing::expect(!r4.allowed && r4.char_count == 130)
+
+    testing::expect(
+        AgentKind.ProjectOrchestrator.refuse_arranging(false)
+        == ArrangeRefusal.CoordinatorAboveList,
+    )
+    testing::expect(
+        AgentKind.PersonalAssistant.refuse_arranging(false) == ArrangeRefusal.AssistantNoProject,
+    )
+    testing::expect(AgentKind.Worker.refuse_arranging(true) == ArrangeRefusal.InTeamRun)
+    testing::expect(AgentKind.Worker.refuse_arranging(false) == ArrangeRefusal.Allowed)
+    testing::expect(AgentKind.Ephemeral.refuse_arranging(false) == ArrangeRefusal.Allowed)
+}
+
+test "text_scan integration via package dependency" {
+    testing::expect(text_scan::is_model_name_ascii("claude-opus-5-5".bytes()))
+    testing::expect(text_scan::is_about_model_ascii("The 'gpt-9' MODEL is not supported".bytes()))
+    testing::expect(text_scan::is_program_command_ascii("/apps/web:deploy prod".bytes()))
+}

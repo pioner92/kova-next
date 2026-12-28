@@ -3436,6 +3436,55 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                 }
             }
         }
+        checked::ExprKind.StrBytes => {
+            let op_e: checked::Expr = unit.module.bodies.expr(k.operand)
+            match op_e.kind {
+                checked::ExprKind.String => {
+                    let txt: String = String.over(unit.module.text(op_e.kind.text)).clone()
+                    let bs: []u8 = txt.bytes()
+                    let arr: String = ctx->fresh("sbytes")
+                    ctx.decls->push("(declare-const ${arr} (Array Int Int))")
+                    let len_s: String = "${bs.len()}"
+                    let elem = ElemType.Int{ kind: IntKind.U8 }
+                    if bs.len() <= 256 {
+                        for bi, bv in bs {
+                            ctx.facts->push("(= (select ${arr} ${bi}) ${bv})")
+                        }
+                        // Every in-bounds index has an exact concrete u8 equality; skip the
+                        // redundant `(forall ...)` range axiom so cvc5 decides QF_ALIA SAT cleanly.
+                        ctx.slice_range_axioms->add(arr.clone())
+                    } else {
+                        ctx->ensure_slice_range_axiom(arr, len_s, elem)
+                    }
+                    return Sval.Slice{ arr: own arr, len: own len_s, elem: elem }
+                }
+                _ => {
+                    let op_v: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                    match op_v {
+                        Sval.Str => {
+                            let arr: String = ctx->fresh("sbytes")
+                            ctx.decls->push("(declare-const ${arr} (Array Int Int))")
+                            let len_s: String = "(str.len ${op_v.smt})"
+                            let elem = ElemType.Int{ kind: IntKind.U8 }
+                            ctx->ensure_slice_range_axiom(arr, len_s, elem)
+                            return Sval.Slice{ arr: own arr, len: own len_s, elem: elem }
+                        }
+                        _ => {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                line,
+                                col,
+                                "`.bytes()` on non-string",
+                            )
+                            return Sval.Void
+                        }
+                    }
+                }
+            }
+        }
         checked::ExprKind.Variant => {
             match ty {
                 Ktype.Enum => {

@@ -40,7 +40,7 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 | [kbind/](kbind/) | `kbind.py`: C++ header -> C ABI -> Kova safe wrapper generator with SHA-256 build caching and `--sanitize` / `--strict` modes |
 | [rust_bridge/](rust_bridge/) | Zero-copy C-ABI static/dynamic library (`kova_ffi`) + Cargo crate (`rust_crate` / `aq_kova_bridge`) with transitive Kova dep & `PATH` watching ([test_b3_watch.sh](rust_bridge/test_b3_watch.sh)) |
 | [aq_pilot/](aq_pilot/) | AgentsQuarters vertical-slice pilot: Z3+cvc5-proved pure domain core ([aq_pilot/core/](aq_pilot/core/)) + SQLite3 WAL + `yyjson` + loopback HTTP/1.1 ([PILOT-REPORT.md](aq_pilot/PILOT-REPORT.md)) |
-| [libs/](libs/) | Safe native C wrappers: `libs/sqlite` (SQLite3 + linear `TxToken`) and `libs/yyjson` (vendored MIT `yyjson 0.13.0`) |
+| [libs/](libs/) | Verified reusable libraries (`libs/civil_time`, `libs/json_guard`, `libs/text_scan` — Z3+cvc5 proved) + safe native C wrappers (`libs/sqlite` with linear `TxToken`, `libs/yyjson` MIT `0.13.0`) |
 | [tools/m3_prof/](tools/m3_prof/) | Apple Silicon M3 Max profiler (`m3_prof.py`): `sysctl` topology, `otool -tV` inner-loop profiler, zero-alloc binary audit, and hardware benchmarks |
 | [specs/](specs/) | Tier 2 Quint protocol specs (`aq_report_gate.qnt`) and gate manifest ([quint-manifest.tsv](specs/quint-manifest.tsv)) |
 | [corpus/](corpus/) | Positive & negative `kprove` verification test corpus (Stages 1–4) |
@@ -139,7 +139,7 @@ Measured on **Apple M3 Max** (10 P-cores + 4 E-cores, 128-byte cache line, 128 K
 | **ARM64 Inner Loop** | `dot_simd` (`kova_proved` `cert-v4` vs stock) | **17 insts / 68 B (1 L128)**, 4 `mla.4s`, **0 guards** | Down from 88 insts / 31 guards | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
 | **Zero-Alloc Audit** | Static `otool -tV` audit of `//@ no_alloc` hot fns | **14 / 14 PASS** (`0` allocator calls) | `aq_pilot` + `libaq_bridge.dylib` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
 | **128B Cache Locality** | SoA vs 128B AoS / 128B vs 64B atomic stride | **8.38x–19.82x** / **1.68x–1.80x** | Empirical M3 Max `hw.cachelinesize=128` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
-| **AQ Production Oracle** | `aq_kova_bridge` vs real `aq-core` (`Z3+cvc5`) | **1,951 / 1,951 PASS (`0` divergences)** | `13/13` verified certs, feature-OFF rollback PASS | [AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) |
+| **AQ Production Bridge (ABI v6)** | `aq_kova_bridge` (`40` live `aq-core` fns across Batches Kova-1..4 + `libs/*`) | **912 / 912 `aq-core` tests PASS (`0` divergences)**, `61/61` bridge + `67/67` `libs/*` Z3+cvc5 proved | `civil_date` **0.68x** & `decimal_canon` **0.94x** vs Rust `-O3`; feature-OFF rollback PASS (`906/906`) | [AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) |
 | **Direct VIR Engine (Stage 6)** | `kprove` cold-build RSS (15-pair ABBA) & 64-branch `else if` A/B vs `5076129` | **1,298 -> 1,319 MiB (+1.6% med, +0.34% mean)**; 64-br **+0.35% wall / 0.00% SMT B / 3 decls** | Supersedes early single-run `+17.3%` RSS blip; bit-exact Mach-O/`__text` parity (no unintended artifact drift) | [stage6-vir-ab-full.json](bench/results/stage6-vir-ab-full.json), [stage6-vir-elseif-ab.json](bench/results/stage6-vir-elseif-ab.json) |
 
 ---

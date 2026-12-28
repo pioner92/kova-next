@@ -1,0 +1,252 @@
+//! Strict RFC 8259 duplicate-JSON-key validator built on Z3+cvc5-proved `json_lex.kova`.
+//! Mirrors `crates/core/src/json_dups.rs::reject_duplicate_json_keys` with iterative
+//! bounded-depth traversal (`MAX_JSON_DEPTH = 128`, zero stack overflow) and exact
+//! `\uXXXX` + UTF-16 surrogate-pair key unescaping (catching `{"a":1,"\u0061":2}`).
+
+pub const MAX_JSON_DEPTH: usize = 128
+
+pub struct JsonDupCheck {
+    /// `0` = valid, `-1` = syntax error, `-2` = duplicate key, `-3` = nesting depth exceeded.
+    pub code: i32,
+    pub dup_key: String,
+}
+
+fn push_utf8_codepoint(out: mut List<u8>, cp: u32) {
+    if cp <= 127 {
+        out->push(u8(cp))
+    } else if cp <= 2047 {
+        out->push(u8(192 + (cp / 64)))
+        out->push(u8(128 + (cp % 64)))
+    } else if cp <= 65535 {
+        out->push(u8(224 + (cp / 4096)))
+        out->push(u8(128 + ((cp / 64) % 64)))
+        out->push(u8(128 + (cp % 64)))
+    } else {
+        out->push(u8(240 + (cp / 262144)))
+        out->push(u8(128 + ((cp / 4096) % 64)))
+        out->push(u8(128 + ((cp / 64) % 64)))
+        out->push(u8(128 + (cp % 64)))
+    }
+}
+
+/// Decodes a pre-validated RFC 8259 JSON string `raw[start..<end_excl]` (including quotes)
+/// into its canonical UTF-8 `String` value (exact `\uXXXX` + surrogate-pair decoding).
+pub fn decode_valid_json_string(raw: []u8, start: usize, end_excl: usize) String {
+    if end_excl <= start + 2 || end_excl > raw.len() {
+        return ""
+    }
+    let body_start: usize = start + 1
+    let body_end: usize = end_excl - 1
+    // Fast zero-escape check: slice directly without byte-by-byte decoding.
+    var has_esc: bool = false
+    var si: usize = body_start
+    for si < body_end {
+        if raw[si] == 92 {
+            has_esc = true
+            break
+        }
+        si += 1
+    }
+    if !has_esc {
+        return String.over(raw[body_start..<body_end]).clone()
+    }
+    var buf = List<u8>.new()
+    var i: usize = body_start
+    for i < body_end {
+        let b: u8 = raw[i]
+        if b != 92 {
+            buf->push(b)
+            i += 1
+            continue
+        }
+        let esc: u8 = raw[i + 1]
+        if esc == 34 {
+            buf->push(34)
+            i += 2
+        } else if esc == 92 {
+            buf->push(92)
+            i += 2
+        } else if esc == 47 {
+            buf->push(47)
+            i += 2
+        } else if esc == 98 {
+            buf->push(8)
+            i += 2
+        } else if esc == 102 {
+            buf->push(12)
+            i += 2
+        } else if esc == 110 {
+            buf->push(10)
+            i += 2
+        } else if esc == 114 {
+            buf->push(13)
+            i += 2
+        } else if esc == 116 {
+            buf->push(9)
+            i += 2
+        } else {
+            // `\uXXXX` (validated by `scan_json_string_end`)
+            let u1: u32 = u32(parse_hex4(raw, i + 2))
+            i += 6
+            if u1 >= 55296 && u1 <= 56319 {
+                let u2: u32 = u32(parse_hex4(raw, i + 2))
+                i += 6
+                let cp: u32 = 65536 + ((u1 - 55296) * 1024) + (u2 - 56320)
+                push_utf8_codepoint(mut buf, cp)
+            } else {
+                push_utf8_codepoint(mut buf, u1)
+            }
+        }
+    }
+    return String.over(buf[0..]).clone()
+}
+
+/// Validates RFC 8259 JSON syntax AND rejects duplicate object keys anywhere in the document
+/// (including escaped equivalents such as `"a"` and `"\u0061"`).
+/// Uses an explicit iterative stack capped at `MAX_JSON_DEPTH = 128` (zero recursion).
+pub fn reject_duplicate_json_keys_bytes(raw: []u8) JsonDupCheck {
+    let n: usize = raw.len()
+    var pos: usize = skip_json_ws(raw, 0)
+    if pos >= n {
+        return JsonDupCheck{ code: -1, dup_key: "" }
+    }
+
+    // Container stack: kind 1 = Array, kind 2 = Object.
+    // Object key sets are kept in a parallel stack (`obj_keys`) pushed/popped with kind == 2.
+    var stack = List<u8>.new()
+    var obj_keys = List<Set<String>>.new()
+    // State: 0 = expect value, 1 = expect comma or closing container after a value.
+    var state: u8 = 0
+
+    for {
+        pos = skip_json_ws(raw, pos)
+        if state == 0 {
+            if pos >= n {
+                return JsonDupCheck{ code: -1, dup_key: "" }
+            }
+            let b: u8 = raw[pos]
+            if b == 123 {
+                // '{'
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return JsonDupCheck{ code: -3, dup_key: "" }
+                }
+                pos += 1
+                pos = skip_json_ws(raw, pos)
+                if pos < n && raw[pos] == 125 {
+                    // Empty object `{}`
+                    pos += 1
+                    state = 1
+                } else {
+                    stack->push(2)
+                    let ks = Set<String>.new()
+                    obj_keys->push(own ks)
+                    // Parse first object key
+                    let ks_end: ScanEnd = scan_json_string_end(raw, pos)
+                    if !ks_end.ok {
+                        return JsonDupCheck{ code: -1, dup_key: "" }
+                    }
+                    let key_str: String = decode_valid_json_string(raw, pos, ks_end.next)
+                    let top_idx: usize = obj_keys.len() - 1
+                    obj_keys[top_idx]->add(own key_str)
+                    pos = skip_json_ws(raw, ks_end.next)
+                    if pos >= n || raw[pos] != 58 {
+                        return JsonDupCheck{ code: -1, dup_key: "" }
+                    }
+                    pos += 1
+                    state = 0
+                }
+            } else if b == 91 {
+                // '['
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return JsonDupCheck{ code: -3, dup_key: "" }
+                }
+                pos += 1
+                pos = skip_json_ws(raw, pos)
+                if pos < n && raw[pos] == 93 {
+                    // Empty array `[]`
+                    pos += 1
+                    state = 1
+                } else {
+                    stack->push(1)
+                    state = 0
+                }
+            } else if b == 34 {
+                let se: ScanEnd = scan_json_string_end(raw, pos)
+                if !se.ok {
+                    return JsonDupCheck{ code: -1, dup_key: "" }
+                }
+                pos = se.next
+                state = 1
+            } else if b == 45 || (b >= 48 && b <= 57) {
+                let ne: ScanEnd = scan_json_number_end(raw, pos)
+                if !ne.ok {
+                    return JsonDupCheck{ code: -1, dup_key: "" }
+                }
+                pos = ne.next
+                state = 1
+            } else if b == 116 || b == 102 || b == 110 {
+                let le: ScanEnd = scan_json_literal_end(raw, pos)
+                if !le.ok {
+                    return JsonDupCheck{ code: -1, dup_key: "" }
+                }
+                pos = le.next
+                state = 1
+            } else {
+                return JsonDupCheck{ code: -1, dup_key: "" }
+            }
+        } else {
+            // Finished a value: if stack is empty, document must end cleanly.
+            if stack.len() == 0 {
+                if pos != n {
+                    return JsonDupCheck{ code: -1, dup_key: "" }
+                }
+                return JsonDupCheck{ code: 0, dup_key: "" }
+            }
+            if pos >= n {
+                return JsonDupCheck{ code: -1, dup_key: "" }
+            }
+            let top_kind: u8 = stack[stack.len() - 1]
+            let b: u8 = raw[pos]
+            if top_kind == 1 {
+                if b == 44 {
+                    pos += 1
+                    state = 0
+                } else if b == 93 {
+                    pos += 1
+                    stack->pop()
+                    state = 1
+                } else {
+                    return JsonDupCheck{ code: -1, dup_key: "" }
+                }
+            } else {
+                if b == 44 {
+                    pos += 1
+                    pos = skip_json_ws(raw, pos)
+                    let ks_end: ScanEnd = scan_json_string_end(raw, pos)
+                    if !ks_end.ok {
+                        return JsonDupCheck{ code: -1, dup_key: "" }
+                    }
+                    let key_str: String = decode_valid_json_string(raw, pos, ks_end.next)
+                    let top_idx: usize = obj_keys.len() - 1
+                    if obj_keys[top_idx].contains(key_str) {
+                        return JsonDupCheck{ code: -2, dup_key: own key_str }
+                    }
+                    obj_keys[top_idx]->add(own key_str)
+                    pos = skip_json_ws(raw, ks_end.next)
+                    if pos >= n || raw[pos] != 58 {
+                        return JsonDupCheck{ code: -1, dup_key: "" }
+                    }
+                    pos += 1
+                    state = 0
+                } else if b == 125 {
+                    pos += 1
+                    stack->pop()
+                    obj_keys->pop()
+                    state = 1
+                } else {
+                    return JsonDupCheck{ code: -1, dup_key: "" }
+                }
+            }
+        }
+    }
+}

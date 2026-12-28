@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 5;
+pub const EXPECTED_ABI_VERSION: u32 = 6;
 
 mod ffi {
     use std::ffi::c_char;
@@ -146,6 +146,122 @@ mod ffi {
             out: *mut u8,
             out_len: usize,
         ) -> i32;
+
+        pub fn aq_bridge_civil_from_days(
+            days: i64,
+            out_year: *mut i64,
+            out_year_len: usize,
+            out_md: *mut u32,
+            out_md_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_days_from_civil(
+            year: i64,
+            month: u32,
+            day: u32,
+            out_days: *mut i64,
+            out_days_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_days_in_month(year: i64, month: u32) -> u32;
+        pub fn aq_bridge_weekday_from_days(days: i64) -> u8;
+        pub fn aq_bridge_parse_civil_date_trimmed(
+            trimmed: *const u8,
+            trimmed_len: usize,
+            out_year: *mut i64,
+            out_year_len: usize,
+            out_md: *mut u32,
+            out_md_len: usize,
+        ) -> bool;
+
+        pub fn aq_bridge_work_what_differs(
+            needs_has_workspace: bool,
+            needs_workspace: *const c_char,
+            needs_workspace_len: usize,
+            needs_folder_tag: u8,
+            needs_folder_ticket: *const c_char,
+            needs_folder_ticket_len: usize,
+            needs_has_limits: bool,
+            limits_match: bool,
+            needs_has_provider: bool,
+            needs_provider: *const c_char,
+            needs_provider_len: usize,
+            talk_has_workspace: bool,
+            talk_workspace: *const c_char,
+            talk_workspace_len: usize,
+            talk_has_folder_of: bool,
+            talk_folder_of: *const c_char,
+            talk_folder_of_len: usize,
+            talk_has_provider: bool,
+            talk_provider: *const c_char,
+            talk_provider_len: usize,
+        ) -> u8;
+
+        pub fn aq_bridge_work_why_apart(
+            needs_has_workspace: bool,
+            needs_workspace: *const c_char,
+            needs_workspace_len: usize,
+            needs_folder_tag: u8,
+            needs_folder_ticket: *const c_char,
+            needs_folder_ticket_len: usize,
+            needs_has_limits: bool,
+            limits_match: bool,
+            needs_has_provider: bool,
+            needs_provider: *const c_char,
+            needs_provider_len: usize,
+            needs_is_fresh: bool,
+            talk_has_workspace: bool,
+            talk_workspace: *const c_char,
+            talk_workspace_len: usize,
+            talk_has_folder_of: bool,
+            talk_folder_of: *const c_char,
+            talk_folder_of_len: usize,
+            talk_has_provider: bool,
+            talk_provider: *const c_char,
+            talk_provider_len: usize,
+        ) -> u8;
+
+        pub fn aq_bridge_library_text_check(
+            kind_tag: u8,
+            text: *const u8,
+            text_len: usize,
+            has_prev: bool,
+            prev: *const u8,
+            prev_len: usize,
+            out_count: *mut usize,
+            out_count_len: usize,
+        ) -> u8;
+
+        pub fn aq_bridge_refuse_arranging_agent(kind_tag: u8, in_team_run: bool) -> u8;
+        pub fn aq_bridge_is_model_name_ascii(bytes: *const u8, bytes_len: usize) -> bool;
+        pub fn aq_bridge_says_no_such_model_ascii(words: *const u8, words_len: usize) -> bool;
+        pub fn aq_bridge_is_about_model_ascii(words: *const u8, words_len: usize) -> bool;
+
+        pub fn aq_bridge_starts_a_command(prompt: *const u8, prompt_len: usize) -> bool;
+        pub fn aq_bridge_is_program_command_ascii(text: *const u8, text_len: usize) -> bool;
+        pub fn aq_bridge_must_stand_first_ascii(prompt: *const u8, prompt_len: usize) -> bool;
+
+        pub fn aq_bridge_json_skip_ws(raw: *const u8, raw_len: usize, pos: usize) -> usize;
+        pub fn aq_bridge_json_scan_string_end(
+            raw: *const u8,
+            raw_len: usize,
+            start: usize,
+            out_next: *mut usize,
+            out_next_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_json_scan_number_end(
+            raw: *const u8,
+            raw_len: usize,
+            start: usize,
+            out_next: *mut usize,
+            out_next_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_json_scan_literal_end(
+            raw: *const u8,
+            raw_len: usize,
+            start: usize,
+            out_next: *mut usize,
+            out_next_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_json_parse_hex4(raw: *const u8, raw_len: usize, pos: usize) -> i32;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -838,6 +954,545 @@ pub fn canonicalize_decimal_lexeme(raw: &str) -> Result<String, String> {
         -8 => Err(format!("exponent magnitude exceeds limit in '{raw}'")),
         -9 => Err(format!("normalized exponent out of bounds in '{raw}'")),
         _ => Err(format!("canonicalization buffer error for '{raw}'")),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CivilDate {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderNeedKind {
+    Any = 0,
+    Project = 1,
+    Ticket = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkApartReason {
+    Fits = 0,
+    Limits = 1,
+    CleanSheet = 2,
+    AnotherFolder = 3,
+    AnotherProvider = 4,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryTextKind {
+    Name = 0,
+    Description = 1,
+    NoteTitle = 2,
+    Body = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrangeRefusal {
+    Allowed = 0,
+    CoordinatorAboveList = 1,
+    AssistantNoProject = 2,
+    InTeamRun = 3,
+}
+
+/// Calls the Z3+cvc5-proved Howard Hinnant `civil_from_days` in Kova.
+pub fn civil_from_days(days: i64) -> Option<CivilDate> {
+    let mut y = [0i64; 1];
+    let mut md = [0u32; 2];
+    let ok = unsafe { ffi::aq_bridge_civil_from_days(days, y.as_mut_ptr(), 1, md.as_mut_ptr(), 2) };
+    ok.then_some(CivilDate {
+        year: y[0],
+        month: md[0],
+        day: md[1],
+    })
+}
+
+/// Calls the Z3+cvc5-proved Howard Hinnant `days_from_civil` in Kova.
+pub fn days_from_civil(date: CivilDate) -> Option<i64> {
+    let mut d = [0i64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_days_from_civil(date.year, date.month, date.day, d.as_mut_ptr(), 1)
+    };
+    ok.then_some(d[0])
+}
+
+/// Calls the Z3+cvc5-proved `days_in_month` in Kova.
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    unsafe { ffi::aq_bridge_days_in_month(year, month) }
+}
+
+/// Calls the Z3+cvc5-proved overflow-free `weekday_from_days` in Kova (`0` = Sunday .. `6` = Saturday).
+pub fn weekday_from_days(days: i64) -> u8 {
+    unsafe { ffi::aq_bridge_weekday_from_days(days) }
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation `YYYY-MM-DD` parser in Kova.
+pub fn parse_civil_date(text: &str) -> Option<CivilDate> {
+    let trimmed = text.trim().as_bytes();
+    let mut y = [0i64; 1];
+    let mut md = [0u32; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_parse_civil_date_trimmed(
+            trimmed.as_ptr(),
+            trimmed.len(),
+            y.as_mut_ptr(),
+            1,
+            md.as_mut_ptr(),
+            2,
+        )
+    };
+    ok.then_some(CivilDate {
+        year: y[0],
+        month: md[0],
+        day: md[1],
+    })
+}
+
+fn decode_work_apart(code: u8) -> WorkApartReason {
+    match code {
+        0 => WorkApartReason::Fits,
+        1 => WorkApartReason::Limits,
+        2 => WorkApartReason::CleanSheet,
+        3 => WorkApartReason::AnotherFolder,
+        _ => WorkApartReason::AnotherProvider,
+    }
+}
+
+/// Calls the Z3+cvc5-proved `WorkNeeds::what_differs` placement check in Kova.
+#[allow(clippy::too_many_arguments)]
+pub fn work_what_differs(
+    needs_workspace: Option<&str>,
+    needs_folder: FolderNeedKind,
+    needs_folder_ticket: &str,
+    needs_has_limits: bool,
+    limits_match: bool,
+    needs_provider: Option<&str>,
+    talk_workspace: Option<&str>,
+    talk_folder_of: Option<&str>,
+    talk_provider: Option<&str>,
+) -> WorkApartReason {
+    let nws = needs_workspace.unwrap_or("");
+    let np = needs_provider.unwrap_or("");
+    let tws = talk_workspace.unwrap_or("");
+    let tf = talk_folder_of.unwrap_or("");
+    let tp = talk_provider.unwrap_or("");
+    let code = unsafe {
+        ffi::aq_bridge_work_what_differs(
+            needs_workspace.is_some(),
+            nws.as_ptr().cast::<c_char>(),
+            nws.len(),
+            needs_folder as u8,
+            needs_folder_ticket.as_ptr().cast::<c_char>(),
+            needs_folder_ticket.len(),
+            needs_has_limits,
+            limits_match,
+            needs_provider.is_some(),
+            np.as_ptr().cast::<c_char>(),
+            np.len(),
+            talk_workspace.is_some(),
+            tws.as_ptr().cast::<c_char>(),
+            tws.len(),
+            talk_folder_of.is_some(),
+            tf.as_ptr().cast::<c_char>(),
+            tf.len(),
+            talk_provider.is_some(),
+            tp.as_ptr().cast::<c_char>(),
+            tp.len(),
+        )
+    };
+    decode_work_apart(code)
+}
+
+/// Calls the Z3+cvc5-proved `WorkNeeds::why_apart` conversation isolation check in Kova.
+#[allow(clippy::too_many_arguments)]
+pub fn work_why_apart(
+    needs_workspace: Option<&str>,
+    needs_folder: FolderNeedKind,
+    needs_folder_ticket: &str,
+    needs_has_limits: bool,
+    limits_match: bool,
+    needs_provider: Option<&str>,
+    needs_is_fresh: bool,
+    talk_workspace: Option<&str>,
+    talk_folder_of: Option<&str>,
+    talk_provider: Option<&str>,
+) -> WorkApartReason {
+    let nws = needs_workspace.unwrap_or("");
+    let np = needs_provider.unwrap_or("");
+    let tws = talk_workspace.unwrap_or("");
+    let tf = talk_folder_of.unwrap_or("");
+    let tp = talk_provider.unwrap_or("");
+    let code = unsafe {
+        ffi::aq_bridge_work_why_apart(
+            needs_workspace.is_some(),
+            nws.as_ptr().cast::<c_char>(),
+            nws.len(),
+            needs_folder as u8,
+            needs_folder_ticket.as_ptr().cast::<c_char>(),
+            needs_folder_ticket.len(),
+            needs_has_limits,
+            limits_match,
+            needs_provider.is_some(),
+            np.as_ptr().cast::<c_char>(),
+            np.len(),
+            needs_is_fresh,
+            talk_workspace.is_some(),
+            tws.as_ptr().cast::<c_char>(),
+            tws.len(),
+            talk_folder_of.is_some(),
+            tf.as_ptr().cast::<c_char>(),
+            tf.len(),
+            talk_provider.is_some(),
+            tp.as_ptr().cast::<c_char>(),
+            tp.len(),
+        )
+    };
+    decode_work_apart(code)
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation `LB-10` text-limit check in Kova.
+/// Returns `Ok(())` when permitted or `Err(char_count)` when exceeding the limit.
+pub fn library_text_check(
+    kind: LibraryTextKind,
+    text: &str,
+    previous: Option<&str>,
+) -> Result<(), usize> {
+    let tb = text.as_bytes();
+    let pb = previous.unwrap_or("").as_bytes();
+    let mut cnt = [0usize; 1];
+    let rc = unsafe {
+        ffi::aq_bridge_library_text_check(
+            kind as u8,
+            tb.as_ptr(),
+            tb.len(),
+            previous.is_some(),
+            pb.as_ptr(),
+            pb.len(),
+            cnt.as_mut_ptr(),
+            1,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(cnt[0])
+    }
+}
+
+/// Calls the Z3+cvc5-proved `refuse_arranging` classifier in Kova.
+pub fn refuse_arranging_agent(kind: AgentKind, in_team_run: bool) -> ArrangeRefusal {
+    match unsafe { ffi::aq_bridge_refuse_arranging_agent(kind as u8, in_team_run) } {
+        0 => ArrangeRefusal::Allowed,
+        1 => ArrangeRefusal::CoordinatorAboveList,
+        2 => ArrangeRefusal::AssistantNoProject,
+        _ => ArrangeRefusal::InTeamRun,
+    }
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation PV-3 ASCII model-name validator in Kova.
+pub fn is_model_name_ascii(name: &str) -> bool {
+    let b = name.as_bytes();
+    unsafe { ffi::aq_bridge_is_model_name_ascii(b.as_ptr(), b.len()) }
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation PV-5 ASCII no-such-model matcher in Kova.
+pub fn says_no_such_model_ascii(words: &str) -> bool {
+    let b = words.as_bytes();
+    unsafe { ffi::aq_bridge_says_no_such_model_ascii(b.as_ptr(), b.len()) }
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation PV-5 ASCII model-error classifier in Kova.
+pub fn is_about_model_ascii(words: &str) -> bool {
+    let b = words.as_bytes();
+    unsafe { ffi::aq_bridge_is_about_model_ascii(b.as_ptr(), b.len()) }
+}
+
+/// Calls the Z3+cvc5-proved T-20 command/skill prefix check in Kova.
+pub fn starts_a_command(prompt: &str) -> bool {
+    let b = prompt.as_bytes();
+    unsafe { ffi::aq_bridge_starts_a_command(b.as_ptr(), b.len()) }
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation T-20/E-1 ASCII program-command classifier in Kova.
+pub fn is_program_command_ascii(text: &str) -> bool {
+    let b = text.as_bytes();
+    unsafe { ffi::aq_bridge_is_program_command_ascii(b.as_ptr(), b.len()) }
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation E-1 ASCII must-stand-first classifier in Kova.
+pub fn must_stand_first_ascii(prompt: &str) -> bool {
+    let b = prompt.as_bytes();
+    unsafe { ffi::aq_bridge_must_stand_first_ascii(b.as_ptr(), b.len()) }
+}
+
+fn decode_valid_json_key(raw: &[u8], start: usize, end_excl: usize) -> String {
+    let inner = &raw[start + 1..end_excl - 1];
+    if !inner.contains(&b'\\') {
+        return std::str::from_utf8(inner).unwrap_or("").to_string();
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut i = start + 1;
+    let body_end = end_excl - 1;
+    while i < body_end {
+        let b = raw[i];
+        if b != b'\\' {
+            let s = std::str::from_utf8(&raw[i..body_end]).unwrap_or("");
+            if let Some(ch) = s.chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let esc = raw[i + 1];
+        match esc {
+            b'"' => {
+                out.push('"');
+                i += 2;
+            }
+            b'\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            b'/' => {
+                out.push('/');
+                i += 2;
+            }
+            b'b' => {
+                out.push('\u{0008}');
+                i += 2;
+            }
+            b'f' => {
+                out.push('\u{000C}');
+                i += 2;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            b't' => {
+                out.push('\t');
+                i += 2;
+            }
+            _ => {
+                let u1 = unsafe { ffi::aq_bridge_json_parse_hex4(raw.as_ptr(), raw.len(), i + 2) }
+                    as u32;
+                i += 6;
+                if (0xD800..=0xDBFF).contains(&u1) {
+                    let u2 =
+                        unsafe { ffi::aq_bridge_json_parse_hex4(raw.as_ptr(), raw.len(), i + 2) }
+                            as u32;
+                    i += 6;
+                    let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00);
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                    }
+                } else if let Some(ch) = char::from_u32(u1) {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Strict RFC 8259 duplicate-JSON-key rejection driven by Z3+cvc5-proved Kova `json_guard`
+/// byte-slice scanners (zero `serde_json` dependency, iterative depth cap `<= 128`).
+pub fn reject_duplicate_json_keys(raw: &str) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    const MAX_DEPTH: usize = 128;
+
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut pos = unsafe { ffi::aq_bridge_json_skip_ws(bytes.as_ptr(), n, 0) };
+    if pos >= n {
+        return Err("EOF while parsing JSON value".to_string());
+    }
+
+    let mut stack: Vec<u8> = Vec::new();
+    let mut obj_keys: Vec<BTreeSet<String>> = Vec::new();
+    let mut state: u8 = 0;
+    let mut next_buf = [0usize; 1];
+
+    loop {
+        pos = unsafe { ffi::aq_bridge_json_skip_ws(bytes.as_ptr(), n, pos) };
+        if state == 0 {
+            if pos >= n {
+                return Err("EOF while parsing JSON value".to_string());
+            }
+            match bytes[pos] {
+                b'{' => {
+                    if stack.len() >= MAX_DEPTH {
+                        return Err("JSON recursion limit exceeded".to_string());
+                    }
+                    pos += 1;
+                    pos = unsafe { ffi::aq_bridge_json_skip_ws(bytes.as_ptr(), n, pos) };
+                    if pos < n && bytes[pos] == b'}' {
+                        pos += 1;
+                        state = 1;
+                    } else {
+                        stack.push(2);
+                        let mut ks = BTreeSet::new();
+                        let ok = unsafe {
+                            ffi::aq_bridge_json_scan_string_end(
+                                bytes.as_ptr(),
+                                n,
+                                pos,
+                                next_buf.as_mut_ptr(),
+                                1,
+                            )
+                        };
+                        if !ok {
+                            return Err("expected JSON object key string".to_string());
+                        }
+                        let end_excl = next_buf[0];
+                        ks.insert(decode_valid_json_key(bytes, pos, end_excl));
+                        obj_keys.push(ks);
+                        pos = unsafe { ffi::aq_bridge_json_skip_ws(bytes.as_ptr(), n, end_excl) };
+                        if pos >= n || bytes[pos] != b':' {
+                            return Err("expected ':' after JSON object key".to_string());
+                        }
+                        pos += 1;
+                        state = 0;
+                    }
+                }
+                b'[' => {
+                    if stack.len() >= MAX_DEPTH {
+                        return Err("JSON recursion limit exceeded".to_string());
+                    }
+                    pos += 1;
+                    pos = unsafe { ffi::aq_bridge_json_skip_ws(bytes.as_ptr(), n, pos) };
+                    if pos < n && bytes[pos] == b']' {
+                        pos += 1;
+                        state = 1;
+                    } else {
+                        stack.push(1);
+                        state = 0;
+                    }
+                }
+                b'"' => {
+                    let ok = unsafe {
+                        ffi::aq_bridge_json_scan_string_end(
+                            bytes.as_ptr(),
+                            n,
+                            pos,
+                            next_buf.as_mut_ptr(),
+                            1,
+                        )
+                    };
+                    if !ok {
+                        return Err("invalid JSON string".to_string());
+                    }
+                    pos = next_buf[0];
+                    state = 1;
+                }
+                b'-' | b'0'..=b'9' => {
+                    let ok = unsafe {
+                        ffi::aq_bridge_json_scan_number_end(
+                            bytes.as_ptr(),
+                            n,
+                            pos,
+                            next_buf.as_mut_ptr(),
+                            1,
+                        )
+                    };
+                    if !ok {
+                        return Err("invalid JSON number".to_string());
+                    }
+                    pos = next_buf[0];
+                    state = 1;
+                }
+                b't' | b'f' | b'n' => {
+                    let ok = unsafe {
+                        ffi::aq_bridge_json_scan_literal_end(
+                            bytes.as_ptr(),
+                            n,
+                            pos,
+                            next_buf.as_mut_ptr(),
+                            1,
+                        )
+                    };
+                    if !ok {
+                        return Err("invalid JSON literal".to_string());
+                    }
+                    pos = next_buf[0];
+                    state = 1;
+                }
+                _ => return Err("unexpected JSON token".to_string()),
+            }
+        } else {
+            let Some(&top_kind) = stack.last() else {
+                if pos != n {
+                    return Err("trailing characters after JSON value".to_string());
+                }
+                return Ok(());
+            };
+            if pos >= n {
+                return Err("EOF while parsing JSON container".to_string());
+            }
+            if top_kind == 1 {
+                match bytes[pos] {
+                    b',' => {
+                        pos += 1;
+                        state = 0;
+                    }
+                    b']' => {
+                        pos += 1;
+                        stack.pop();
+                        state = 1;
+                    }
+                    _ => return Err("expected ',' or ']' in JSON array".to_string()),
+                }
+            } else {
+                match bytes[pos] {
+                    b',' => {
+                        pos += 1;
+                        pos = unsafe { ffi::aq_bridge_json_skip_ws(bytes.as_ptr(), n, pos) };
+                        let ok = unsafe {
+                            ffi::aq_bridge_json_scan_string_end(
+                                bytes.as_ptr(),
+                                n,
+                                pos,
+                                next_buf.as_mut_ptr(),
+                                1,
+                            )
+                        };
+                        if !ok {
+                            return Err("expected JSON object key string".to_string());
+                        }
+                        let end_excl = next_buf[0];
+                        let key = decode_valid_json_key(bytes, pos, end_excl);
+                        let ks = obj_keys.last_mut().expect("object key set");
+                        if !ks.insert(key.clone()) {
+                            return Err(format!("duplicate JSON key '{key}'"));
+                        }
+                        pos = unsafe { ffi::aq_bridge_json_skip_ws(bytes.as_ptr(), n, end_excl) };
+                        if pos >= n || bytes[pos] != b':' {
+                            return Err("expected ':' after JSON object key".to_string());
+                        }
+                        pos += 1;
+                        state = 0;
+                    }
+                    b'}' => {
+                        pos += 1;
+                        stack.pop();
+                        obj_keys.pop();
+                        state = 1;
+                    }
+                    _ => return Err("expected ',' or '}' in JSON object".to_string()),
+                }
+            }
+        }
     }
 }
 

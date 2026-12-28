@@ -549,6 +549,68 @@ else
   fail "RES-002: --dump-vir operator or range formatting mismatch"
 fi
 
+# ---------------------------------------------------------------------------
+# 6. StrBytes: `"lit".bytes()` and symbolic `s.bytes()` SMT + no_alloc soundness
+# ---------------------------------------------------------------------------
+cat > "$TMP/str_bytes_ok.kova" <<'EOF'
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 97
+pub fn first_lit_byte() u8 {
+    let bs: []u8 = "abc".bytes()
+    return bs[0]
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == s.len()
+pub fn sym_bytes_len(s: String) usize {
+    let bs: []u8 = s.bytes()
+    return bs.len()
+}
+EOF
+
+cat > "$TMP/str_bytes_bad_val.kova" <<'EOF'
+//@ ensures result == 99
+pub fn bad_lit_byte() u8 {
+    let bs: []u8 = "abc".bytes()
+    return bs[0]
+}
+EOF
+
+cat > "$TMP/str_bytes_bad_oob.kova" <<'EOF'
+pub fn bad_lit_oob() u8 {
+    let bs: []u8 = "abc".bytes()
+    return bs[3]
+}
+EOF
+
+cat > "$TMP/str_bytes_bad_alloc.kova" <<'EOF'
+//@ no_alloc
+pub fn bad_interp_bytes(x: u32) usize {
+    return "v=${x}".bytes().len()
+}
+EOF
+
+set +e
+"$KPROVE" --solver=both --no-cache "$TMP/str_bytes_ok.kova" >/dev/null 2>&1
+RC_SB_OK=$?
+"$KPROVE" --solver=both --no-cache "$TMP/str_bytes_bad_val.kova" >/dev/null 2>&1
+RC_SB_VAL=$?
+"$KPROVE" --solver=both --no-cache "$TMP/str_bytes_bad_oob.kova" >/dev/null 2>&1
+RC_SB_OOB=$?
+"$KPROVE" --no-cache "$TMP/str_bytes_bad_alloc.kova" >/dev/null 2>&1
+RC_SB_ALLOC=$?
+set -e
+if [[ $RC_SB_OK -eq 0 && $RC_SB_VAL -eq 1 && $RC_SB_OOB -eq 1 && $RC_SB_ALLOC -eq 1 ]]; then
+  pass "STRBYTES-001: .bytes() proves exact literal bytes & symbolic len on Z3+cvc5, refutes wrong byte/OOB, and catches interp alloc under no_alloc"
+else
+  echo "RC_SB_OK=$RC_SB_OK RC_SB_VAL=$RC_SB_VAL RC_SB_OOB=$RC_SB_OOB RC_SB_ALLOC=$RC_SB_ALLOC" >&2
+  fail "STRBYTES-001: .bytes() soundness checks failed"
+fi
+
 echo "---------------------------------------------------------------------------"
 echo "Stage 6 Direct VIR review regression suite: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

@@ -1,0 +1,268 @@
+//! Zero-allocation RFC 8259 JSON primitive scanners (`skip_json_ws`, `scan_json_string_end`,
+//! `scan_json_number_end`, `scan_json_literal_end`, `hex_nibble`) — 100% Z3+cvc5 proved
+//! bounds-safe, overflow-free, and terminating across arbitrary byte slices.
+
+pub struct ScanEnd {
+    pub ok: bool,
+    pub next: usize,
+}
+
+/// Decodes a single ASCII hex digit (`0-9`, `a-f`, `A-F`) into `0..=15`, or `-1` otherwise.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -1 && result <= 15
+pub fn hex_nibble(b: u8) i32 {
+    if b >= 48 && b <= 57 {
+        return i32(b - 48)
+    }
+    if b >= 97 && b <= 102 {
+        return i32(b - 87)
+    }
+    if b >= 65 && b <= 70 {
+        return i32(b - 55)
+    }
+    return -1
+}
+
+/// Parses 4 hex digits at `raw[pos..<pos+4]` into a `u32` (`0..=0xFFFF`), or `-1` on invalid hex.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires pos <= raw.len()
+//@ ensures raw.len() - pos < 4 ==> result == -1
+//@ ensures result >= -1 && result <= 65535
+pub fn parse_hex4(raw: []u8, pos: usize) i32 {
+    if raw.len() - pos < 4 {
+        return -1
+    }
+    let h0: i32 = hex_nibble(raw[pos])
+    let h1: i32 = hex_nibble(raw[pos + 1])
+    let h2: i32 = hex_nibble(raw[pos + 2])
+    let h3: i32 = hex_nibble(raw[pos + 3])
+    if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+        return -1
+    }
+    return h0 * 4096 + h1 * 256 + h2 * 16 + h3
+}
+
+/// Skips RFC 8259 JSON whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`) starting at `pos`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires pos <= raw.len()
+//@ ensures result >= pos && result <= raw.len()
+pub fn skip_json_ws(raw: []u8, pos: usize) usize {
+    let n: usize = raw.len()
+    var i: usize = pos
+    //@ invariant i >= pos && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+/// Validates and scans an RFC 8259 JSON string starting at `raw[start] == '"'`.
+/// Rejects unescaped control chars `< 0x20`, unknown escapes, truncated escapes, and lone
+/// UTF-16 surrogates (`\uD800..\uDBFF` must pair with `\uDC00..\uDFFF`).
+/// On success returns `ScanEnd{ ok: true, next: index_after_closing_quote }`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires start <= raw.len()
+//@ ensures result.ok ==> (result.next > start + 1 && result.next <= raw.len())
+//@ ensures !result.ok ==> result.next == start
+pub fn scan_json_string_end(raw: []u8, start: usize) ScanEnd {
+    let bad = ScanEnd{ ok: false, next: start }
+    let n: usize = raw.len()
+    if start >= n || raw[start] != 34 {
+        return bad
+    }
+    var i: usize = start + 1
+    //@ invariant i >= start + 1 && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if b == 34 {
+            return ScanEnd{ ok: true, next: i + 1 }
+        }
+        if b < 32 {
+            return bad
+        }
+        if b == 92 {
+            if n - i < 2 {
+                return bad
+            }
+            let esc: u8 = raw[i + 1]
+            if (
+                esc == 34
+                || esc == 92
+                || esc == 47
+                || esc == 98
+                || esc == 102
+                || esc == 110
+                || esc == 114
+                || esc == 116
+            ) {
+                i += 2
+            } else if esc == 117 {
+                // `\uXXXX` (6 bytes total)
+                if n - i < 6 {
+                    return bad
+                }
+                let u1: i32 = parse_hex4(raw, i + 2)
+                if u1 < 0 {
+                    return bad
+                }
+                // Low surrogate alone is invalid UTF-16/UTF-8
+                if u1 >= 56320 && u1 <= 57343 {
+                    return bad
+                }
+                i += 6
+                // High surrogate MUST be followed by `\uDC00..\uDFFF`
+                if u1 >= 55296 && u1 <= 56319 {
+                    if n - i < 6 || raw[i] != 92 || raw[i + 1] != 117 {
+                        return bad
+                    }
+                    let u2: i32 = parse_hex4(raw, i + 2)
+                    if u2 < 56320 || u2 > 57343 {
+                        return bad
+                    }
+                    i += 6
+                }
+            } else {
+                return bad
+            }
+        } else {
+            i += 1
+        }
+    }
+    return bad
+}
+
+/// Validates and scans an RFC 8259 JSON number starting at `raw[start]`.
+/// Grammar: `-? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires start <= raw.len()
+//@ ensures result.ok ==> (result.next > start && result.next <= raw.len())
+//@ ensures !result.ok ==> result.next == start
+pub fn scan_json_number_end(raw: []u8, start: usize) ScanEnd {
+    let bad = ScanEnd{ ok: false, next: start }
+    let n: usize = raw.len()
+    if start >= n {
+        return bad
+    }
+    var i: usize = start
+    if raw[i] == 45 {
+        i += 1
+        if i >= n {
+            return bad
+        }
+    }
+    let first: u8 = raw[i]
+    if first == 48 {
+        i += 1
+    } else if first >= 49 && first <= 57 {
+        i += 1
+        //@ invariant i > start && i <= n
+        //@ decreases n - i
+        for i < n {
+            let d: u8 = raw[i]
+            if d >= 48 && d <= 57 {
+                i += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        return bad
+    }
+    if i < n && raw[i] == 46 {
+        i += 1
+        if i >= n || raw[i] < 48 || raw[i] > 57 {
+            return bad
+        }
+        i += 1
+        //@ invariant i > start && i <= n
+        //@ decreases n - i
+        for i < n {
+            let d: u8 = raw[i]
+            if d >= 48 && d <= 57 {
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    if i < n && (raw[i] == 101 || raw[i] == 69) {
+        i += 1
+        if i < n && (raw[i] == 43 || raw[i] == 45) {
+            i += 1
+        }
+        if i >= n || raw[i] < 48 || raw[i] > 57 {
+            return bad
+        }
+        i += 1
+        //@ invariant i > start && i <= n
+        //@ decreases n - i
+        for i < n {
+            let d: u8 = raw[i]
+            if d >= 48 && d <= 57 {
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    return ScanEnd{ ok: true, next: i }
+}
+
+/// Validates and scans JSON literals `true`, `false`, or `null` at `raw[start]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires start <= raw.len()
+//@ ensures result.ok ==> (result.next >= start + 4 && result.next <= raw.len())
+//@ ensures !result.ok ==> result.next == start
+pub fn scan_json_literal_end(raw: []u8, start: usize) ScanEnd {
+    let bad = ScanEnd{ ok: false, next: start }
+    let n: usize = raw.len()
+    if n - start >= 4 {
+        if (
+            raw[start] == 116
+            && raw[start + 1] == 114
+            && raw[start + 2] == 117
+            && raw[start + 3] == 101
+        ) {
+            return ScanEnd{ ok: true, next: start + 4 }
+        }
+        if (
+            raw[start] == 110
+            && raw[start + 1] == 117
+            && raw[start + 2] == 108
+            && raw[start + 3] == 108
+        ) {
+            return ScanEnd{ ok: true, next: start + 4 }
+        }
+    }
+    if n - start >= 5 {
+        if (
+            raw[start] == 102
+            && raw[start + 1] == 97
+            && raw[start + 2] == 108
+            && raw[start + 3] == 115
+            && raw[start + 4] == 101
+        ) {
+            return ScanEnd{ ok: true, next: start + 5 }
+        }
+    }
+    return bad
+}

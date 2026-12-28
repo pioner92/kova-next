@@ -1,0 +1,49 @@
+import std::testing
+
+fn canon_str(raw: String) String {
+    var buf = List<u8>.new()
+    for _ in 0..<DECIMAL_CANON_BUF_CAP {
+        buf->push(0)
+    }
+    let n: i32 = canonicalize_decimal_lexeme_bytes(raw.bytes(), mut buf[0..])
+    if n < 0 {
+        return "ERR:${n}"
+    }
+    return String.over(buf[0..<usize(n)]).clone()
+}
+
+test "json_guard decimal canonicalizer and RFC 8259 duplicate-key rejection" {
+    testing::expect(canon_str("0.02e2") == "2")
+    testing::expect(canon_str("-0.0") == "0")
+    testing::expect(canon_str("-12.3e40") == "-1.23e41")
+    testing::expect(canon_str("01") == "ERR:-5")
+
+    // Valid JSON documents (including same key in sibling/nested objects)
+    let ok1: JsonDupCheck = reject_duplicate_json_keys_bytes(
+        "{\"a\":1,\"b\":{\"a\":2,\"c\":[{\"a\":3},{\"a\":4}]}}".bytes(),
+    )
+    testing::expect(ok1.code == 0)
+    let ok2: JsonDupCheck = reject_duplicate_json_keys_bytes(
+        " [ true , false , null , -12.34e+2 , \"\\uD83D\\uDE00\" ] ".bytes(),
+    )
+    testing::expect(ok2.code == 0)
+
+    // Duplicate keys (plain and escaped \u0061 == "a")
+    let d1: JsonDupCheck = reject_duplicate_json_keys_bytes(
+        "{\"role\":\"user\",\"role\":\"admin\"}".bytes(),
+    )
+    testing::expect(d1.code == -2 && d1.dup_key == "role")
+    let d2: JsonDupCheck = reject_duplicate_json_keys_bytes("{\"a\":1,\"\\u0061\":2}".bytes())
+    testing::expect(d2.code == -2 && d2.dup_key == "a")
+    let d3: JsonDupCheck = reject_duplicate_json_keys_bytes("{\"outer\":{\"k\":1,\"k\":2}}".bytes())
+    testing::expect(d3.code == -2 && d3.dup_key == "k")
+
+    // Invalid syntax, trailing junk, lone surrogates, leading zeros, unescaped control chars
+    testing::expect(reject_duplicate_json_keys_bytes("".bytes()).code == -1)
+    testing::expect(reject_duplicate_json_keys_bytes("{\"a\":1,}".bytes()).code == -1)
+    testing::expect(reject_duplicate_json_keys_bytes("{\"a\":1} trailing".bytes()).code == -1)
+    testing::expect(reject_duplicate_json_keys_bytes("{\"a\":01}".bytes()).code == -1)
+    testing::expect(reject_duplicate_json_keys_bytes("\"\\uD800\"".bytes()).code == -1)
+    testing::expect(reject_duplicate_json_keys_bytes("\"\\uDC00\"".bytes()).code == -1)
+    testing::expect(reject_duplicate_json_keys_bytes("\"raw\nnewline\"".bytes()).code == -1)
+}

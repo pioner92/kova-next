@@ -1,0 +1,140 @@
+//! Zero-allocation command/skill prefix classifiers (rules T-20 and E-1).
+//! Mirrors `crates/core/src/wake_commands.rs` (`starts_a_command`, `is_program_command`,
+//! `must_stand_first`) for ASCII inputs with full Z3+cvc5 proofs.
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 58 || b == 46)
+fn is_cmd_fit_ascii(b: u8) bool {
+    return is_ascii_alnum(b) || b == 45 || b == 95 || b == 58 || b == 46
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13)
+fn is_ascii_ws(b: u8) bool {
+    return b == 32 || (b >= 9 && b <= 13)
+}
+
+/// Rule T-20: CLI knows a command (`/`) or skill (`$`) only at the very start of a message.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures prompt.len() == 0 ==> !result
+//@ ensures prompt.len() > 0 ==> (result <==> (prompt[0] == 47 || prompt[0] == 36))
+pub fn starts_a_command_bytes(prompt: []u8) bool {
+    if prompt.len() == 0 {
+        return false
+    }
+    return prompt[0] == 47 || prompt[0] == 36
+}
+
+/// Mirrors `wake_commands.rs::is_program_command` for ASCII inputs:
+/// `/name` or `/dir/sub:skill` at start of text is a program command; paths like `/Users/ann`
+/// or `/Users/ann/file.rs:42` are NOT.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() < 2 ==> !result
+//@ ensures (text.len() > 0 && text[0] != 47) ==> !result
+pub fn is_program_command_ascii(text: []u8) bool {
+    let n: usize = text.len()
+    if n < 2 || text[0] != 47 {
+        return false
+    }
+    // Extract first whitespace-delimited word after leading '/': text[1..<word_end].
+    var word_end: usize = 1
+    //@ invariant word_end >= 1 && word_end <= n
+    //@ decreases n - word_end
+    for word_end < n {
+        if is_ascii_ws(text[word_end]) {
+            break
+        }
+        word_end += 1
+    }
+    if word_end <= 1 {
+        return false
+    }
+    // word must start with ASCII alphanumeric.
+    if !is_ascii_alnum(text[1]) {
+        return false
+    }
+    // Find last ':' inside text[1..<word_end] (`rsplit_once(':')`).
+    var has_colon: bool = false
+    var colon_pos: usize = 1
+    var k: usize = 1
+    //@ invariant k >= 1 && k <= word_end
+    //@ invariant !has_colon ==> colon_pos == 1
+    //@ invariant has_colon ==> (colon_pos >= 1 && colon_pos < word_end)
+    //@ decreases word_end - k
+    for k < word_end {
+        if text[k] == 58 {
+            has_colon = true
+            colon_pos = k
+        }
+        k += 1
+    }
+
+    let before_start: usize = 1
+    var before_end: usize = 1
+    var name_start: usize = 1
+    if has_colon {
+        before_end = colon_pos
+        name_start = colon_pos + 1
+    }
+
+    // `name` must be non-empty and start with alphanumeric.
+    if name_start >= word_end || !is_ascii_alnum(text[name_start]) {
+        return false
+    }
+
+    // Validate `name` bytes: all must satisfy `fits`.
+    var ni: usize = name_start
+    //@ invariant ni >= name_start && ni <= word_end
+    //@ decreases word_end - ni
+    for ni < word_end {
+        if !is_cmd_fit_ascii(text[ni]) {
+            return false
+        }
+        ni += 1
+    }
+
+    // Validate `before` bytes: all must be '/' or `fits`; track whether `before` contains '/'.
+    var before_has_slash: bool = false
+    var bi: usize = before_start
+    //@ invariant bi >= before_start && bi <= before_end
+    //@ decreases before_end - bi
+    for bi < before_end {
+        let cb: u8 = text[bi]
+        if cb == 47 {
+            before_has_slash = true
+        } else if !is_cmd_fit_ascii(cb) {
+            return false
+        }
+        bi += 1
+    }
+
+    // Reject file:line patterns like `/src/main.rs:42` (`before.contains('/') && name[0].is_numeric()`).
+    if before_has_slash && is_ascii_digit(text[name_start]) {
+        return false
+    }
+    return true
+}
+
+/// Rule E-1: a command or skill that must stand at the very beginning of a prompt.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures prompt.len() == 0 ==> !result
+//@ ensures (prompt.len() > 0 && prompt[0] == 36) ==> result
+pub fn must_stand_first_ascii(prompt: []u8) bool {
+    if prompt.len() == 0 {
+        return false
+    }
+    if prompt[0] == 36 {
+        return true
+    }
+    return is_program_command_ascii(prompt)
+}

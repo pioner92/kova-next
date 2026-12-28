@@ -1,0 +1,114 @@
+//! Conversation isolation and placement rules (AG-302, W-28, T-22, B-9).
+//! Mirrors `crates/core/src/work_place.rs` (`WorkNeeds::allow_current`, `why_apart`, `are_met_by`).
+
+import std
+
+pub enum FolderNeedKind implements std::Equality {
+    Any,
+    Project,
+    Ticket,
+}
+
+pub enum WorkApartReason implements std::Equality {
+    Fits,
+    Limits,
+    CleanSheet,
+    AnotherFolder,
+    AnotherProvider,
+}
+
+/// Core placement compatibility predicate mirroring `WorkNeeds::what_differs`.
+/// `limits_match` carries `self.limits == talk.limits` from the Rust caller.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (needs_has_workspace && (!talk_has_workspace || needs_workspace != talk_workspace)) ==> result == WorkApartReason.AnotherFolder
+//@ ensures (needs_folder_kind == FolderNeedKind.Project && talk_has_folder_of) ==> result == WorkApartReason.AnotherFolder
+//@ ensures (needs_folder_kind == FolderNeedKind.Ticket && (!talk_has_folder_of || needs_folder_ticket != talk_folder_of)) ==> result == WorkApartReason.AnotherFolder
+pub fn work_what_differs(
+    needs_has_workspace: bool,
+    needs_workspace: String,
+    needs_folder_kind: FolderNeedKind,
+    needs_folder_ticket: String,
+    needs_has_limits: bool,
+    limits_match: bool,
+    needs_has_provider: bool,
+    needs_provider: String,
+    talk_has_workspace: bool,
+    talk_workspace: String,
+    talk_has_folder_of: bool,
+    talk_folder_of: String,
+    talk_has_provider: bool,
+    talk_provider: String,
+) WorkApartReason {
+    var folder_ok: bool = true
+    match needs_folder_kind {
+        FolderNeedKind.Any => folder_ok = true
+        FolderNeedKind.Project => folder_ok = !talk_has_folder_of
+        FolderNeedKind.Ticket => {
+            folder_ok = talk_has_folder_of && needs_folder_ticket == talk_folder_of
+        }
+    }
+    var ws_ok: bool = true
+    if needs_has_workspace {
+        ws_ok = talk_has_workspace && needs_workspace == talk_workspace
+    }
+    if !folder_ok || !ws_ok {
+        return WorkApartReason.AnotherFolder
+    }
+    if needs_has_limits && !limits_match {
+        return WorkApartReason.Limits
+    }
+    if needs_has_provider && talk_has_provider && needs_provider != talk_provider {
+        return WorkApartReason.AnotherProvider
+    }
+    return WorkApartReason.Fits
+}
+
+/// Mirrors `WorkNeeds::why_apart`: limited work and fresh-sheet work NEVER enter the
+/// shared current conversation (`B-9`, `T-22`, `AG-302`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures needs_has_limits ==> result == WorkApartReason.Limits
+//@ ensures (!needs_has_limits && needs_is_fresh) ==> result == WorkApartReason.CleanSheet
+pub fn work_why_apart(
+    needs_has_workspace: bool,
+    needs_workspace: String,
+    needs_folder_kind: FolderNeedKind,
+    needs_folder_ticket: String,
+    needs_has_limits: bool,
+    limits_match: bool,
+    needs_has_provider: bool,
+    needs_provider: String,
+    needs_is_fresh: bool,
+    talk_has_workspace: bool,
+    talk_workspace: String,
+    talk_has_folder_of: bool,
+    talk_folder_of: String,
+    talk_has_provider: bool,
+    talk_provider: String,
+) WorkApartReason {
+    if needs_has_limits {
+        return WorkApartReason.Limits
+    }
+    if needs_is_fresh {
+        return WorkApartReason.CleanSheet
+    }
+    return work_what_differs(
+        needs_has_workspace,
+        needs_workspace,
+        needs_folder_kind,
+        needs_folder_ticket,
+        needs_has_limits,
+        limits_match,
+        needs_has_provider,
+        needs_provider,
+        talk_has_workspace,
+        talk_workspace,
+        talk_has_folder_of,
+        talk_folder_of,
+        talk_has_provider,
+        talk_provider,
+    )
+}

@@ -16,9 +16,12 @@ LANG_ROOT="$(cd "$BRIDGE_ROOT/.." && pwd)"
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 
-mkdir -p "$TMPD/rust_bridge" "$TMPD/aq_pilot"
+mkdir -p "$TMPD/rust_bridge" "$TMPD/aq_pilot" "$TMPD/libs"
 cp -R "$BRIDGE_ROOT/kova_ffi" "$TMPD/rust_bridge/kova_ffi"
 cp -R "$LANG_ROOT/aq_pilot/core" "$TMPD/aq_pilot/core"
+for lib in civil_time json_guard text_scan; do
+  cp -R "$LANG_ROOT/libs/$lib" "$TMPD/libs/$lib"
+done
 
 mkdir -p "$TMPD/rust_bridge/rust_crate"
 cp "$BRIDGE_ROOT/rust_crate/Cargo.toml" "$TMPD/rust_bridge/rust_crate/"
@@ -344,9 +347,12 @@ echo "PASS [R3-015-shadow]: dropping higher-priority wrapper into earlier PATH d
 
 echo "=== 7. Verifying R5-004: transitive Kova path dependencies (kova_ffi -> aq_core -> extra_dep) ==="
 R5_ROOT="$TMPD/r5_004"
-mkdir -p "$R5_ROOT/rust_bridge" "$R5_ROOT/aq_pilot" "$R5_ROOT/extra_dep/src"
+mkdir -p "$R5_ROOT/rust_bridge" "$R5_ROOT/aq_pilot" "$R5_ROOT/libs" "$R5_ROOT/extra_dep/src"
 cp -R "$BRIDGE_ROOT/kova_ffi" "$R5_ROOT/rust_bridge/kova_ffi"
 cp -R "$LANG_ROOT/aq_pilot/core" "$R5_ROOT/aq_pilot/core"
+for lib in civil_time json_guard text_scan; do
+  cp -R "$LANG_ROOT/libs/$lib" "$R5_ROOT/libs/$lib"
+done
 mkdir -p "$R5_ROOT/rust_bridge/rust_crate"
 cp "$BRIDGE_ROOT/rust_crate/Cargo.toml" "$R5_ROOT/rust_bridge/rust_crate/"
 cp "$BRIDGE_ROOT/rust_crate/build.rs" "$R5_ROOT/rust_bridge/rust_crate/"
@@ -368,9 +374,10 @@ pub fn magic_value() u32 {
 EOF
 
 # Wire aq_pilot/core -> extra_dep -> kova_ffi -> Rust test probe.
+if ! grep -q '^\[deps\]' "$R5_ROOT/aq_pilot/core/kova.toml"; then
+  printf '\n[deps]\n' >> "$R5_ROOT/aq_pilot/core/kova.toml"
+fi
 cat >> "$R5_ROOT/aq_pilot/core/kova.toml" <<'EOF'
-
-[deps]
 extra_dep = { path = "../../extra_dep" }
 EOF
 cat > "$R5_ROOT/aq_pilot/core/src/extra_hook.kova" <<'EOF'

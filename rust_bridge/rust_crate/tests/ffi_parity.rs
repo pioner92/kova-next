@@ -3,18 +3,22 @@ use std::time::Instant;
 
 use aq_kova_bridge::{
     abi_version, admit_automatic_trigger_launch, allows_writing_commands, authorize_action,
-    budget_reached, canonicalize_decimal_lexeme, check_patch_group_transition, compute_backoff_ms,
-    core_tool_binding, default_tool_permission, dot_u32_simd, is_group_allowed_with_limits,
-    launch_reason, looks_like_secret, mark_falls_slices, may_report,
-    merge_permission_preserving_lock, permission_strictest, quota_poll_next_ms,
-    quota_window_kind_duration_ms, quota_window_kind_from_minutes, raw_authorize_tags,
-    raw_may_report_tag, raw_step_attempt_has_ended_tag, raw_team_run_is_terminal_tag,
-    resolve_group_cascade, resolve_workspace_access, shown_cents, step_attempt_has_ended,
+    budget_reached, canonicalize_decimal_lexeme, check_patch_group_transition, civil_from_days,
+    compute_backoff_ms, core_tool_binding, days_from_civil, days_in_month, default_tool_permission,
+    dot_u32_simd, is_about_model_ascii, is_group_allowed_with_limits, is_model_name_ascii,
+    is_program_command_ascii, launch_reason, library_text_check, looks_like_secret,
+    mark_falls_slices, may_report, merge_permission_preserving_lock, must_stand_first_ascii,
+    parse_civil_date, permission_strictest, quota_poll_next_ms, quota_window_kind_duration_ms,
+    quota_window_kind_from_minutes, raw_authorize_tags, raw_may_report_tag,
+    raw_step_attempt_has_ended_tag, raw_team_run_is_terminal_tag, refuse_arranging_agent,
+    reject_duplicate_json_keys, resolve_group_cascade, resolve_workspace_access,
+    says_no_such_model_ascii, shown_cents, starts_a_command, step_attempt_has_ended,
     team_run_is_terminal, validate_command_prefix, validate_policy_mutation, validate_secret_name,
-    AdmissionVerdict, AgentAction, AgentKind, AuthDenyReason, CoreToolBinding, LaunchReason,
-    PatchTransitionVerdict, PermissionMode, QuotaWindowKind, RunSpend, SecretShape,
-    StepAttemptState, TeamRunState, ToolGroup, ToolPermission, ToolPolicyDecisionSource,
-    WorkspaceAccess, EXPECTED_ABI_VERSION,
+    weekday_from_days, work_what_differs, work_why_apart, AdmissionVerdict, AgentAction, AgentKind,
+    ArrangeRefusal, AuthDenyReason, CivilDate, CoreToolBinding, FolderNeedKind, LaunchReason,
+    LibraryTextKind, PatchTransitionVerdict, PermissionMode, QuotaWindowKind, RunSpend,
+    SecretShape, StepAttemptState, TeamRunState, ToolGroup, ToolPermission,
+    ToolPolicyDecisionSource, WorkApartReason, WorkspaceAccess, EXPECTED_ABI_VERSION,
 };
 
 fn rust_ref_dot_u32(a: &[u32], b: &[u32]) -> u64 {
@@ -222,6 +226,134 @@ fn batch3_triggers_growth_quotas_and_decimal_abi_v5() {
     assert!(canonicalize_decimal_lexeme("01").is_err());
     assert!(canonicalize_decimal_lexeme("1e10001").is_err());
     assert!(canonicalize_decimal_lexeme("10e10000").is_err());
+}
+
+#[test]
+fn batch4_calendar_workplace_limits_and_models_abi_v6() {
+    assert_eq!(
+        civil_from_days(0),
+        Some(CivilDate {
+            year: 1970,
+            month: 1,
+            day: 1
+        })
+    );
+    assert_eq!(
+        days_from_civil(CivilDate {
+            year: 2000,
+            month: 2,
+            day: 29
+        }),
+        Some(11_016)
+    );
+    assert_eq!(days_in_month(2024, 2), 29);
+    assert_eq!(days_in_month(2025, 2), 28);
+    assert_eq!(weekday_from_days(0), 4);
+    assert_eq!(
+        parse_civil_date(" 2024-02-29 "),
+        Some(CivilDate {
+            year: 2024,
+            month: 2,
+            day: 29
+        })
+    );
+    assert_eq!(parse_civil_date("2025-02-29"), None);
+
+    assert_eq!(
+        work_why_apart(
+            None,
+            FolderNeedKind::Any,
+            "",
+            true,
+            true,
+            None,
+            false,
+            None,
+            None,
+            None
+        ),
+        WorkApartReason::Limits
+    );
+    assert_eq!(
+        work_what_differs(
+            None,
+            FolderNeedKind::Any,
+            "",
+            true,
+            true,
+            None,
+            None,
+            None,
+            None
+        ),
+        WorkApartReason::Fits
+    );
+    assert_eq!(
+        work_why_apart(
+            None,
+            FolderNeedKind::Any,
+            "",
+            false,
+            true,
+            Some("codex"),
+            false,
+            None,
+            None,
+            Some("claude")
+        ),
+        WorkApartReason::AnotherProvider
+    );
+
+    let s125 = "a".repeat(125);
+    let s130 = "a".repeat(130);
+    assert_eq!(
+        library_text_check(LibraryTextKind::Name, &s125, None),
+        Err(125)
+    );
+    assert_eq!(
+        library_text_check(LibraryTextKind::Name, &s125, Some(&s130)),
+        Ok(())
+    );
+    assert_eq!(
+        refuse_arranging_agent(AgentKind::ProjectOrchestrator, false),
+        ArrangeRefusal::CoordinatorAboveList
+    );
+    assert_eq!(
+        refuse_arranging_agent(AgentKind::Worker, true),
+        ArrangeRefusal::InTeamRun
+    );
+    assert_eq!(
+        refuse_arranging_agent(AgentKind::Worker, false),
+        ArrangeRefusal::Allowed
+    );
+
+    assert!(is_model_name_ascii("claude-opus-5-5"));
+    assert!(!is_model_name_ascii("-p"));
+    assert!(says_no_such_model_ascii("claude-opus-9 NOT FOUND"));
+    assert!(is_about_model_ascii(
+        "The 'gpt-9' model is not supported here"
+    ));
+    assert!(!is_about_model_ascii(
+        "Reasoning effort 'max' is not supported by this model"
+    ));
+
+    // Verified libs/text_scan wake_commands + libs/json_guard reject_duplicate_json_keys
+    assert!(starts_a_command("/compact"));
+    assert!(starts_a_command("$plan"));
+    assert!(!starts_a_command("hello /compact"));
+    assert!(is_program_command_ascii("/apps/web:deploy prod"));
+    assert!(!is_program_command_ascii("/Users/ann"));
+    assert!(!is_program_command_ascii("/Users/ann/file.rs:42"));
+    assert!(must_stand_first_ascii("$skill"));
+    assert!(must_stand_first_ascii("/plan now"));
+    assert!(!must_stand_first_ascii("/Users/ann/file.rs"));
+
+    assert!(reject_duplicate_json_keys(r#"{"a":1,"b":{"a":2,"c":[{"a":3}]}}"#).is_ok());
+    assert!(reject_duplicate_json_keys(r#"{"a":1,"a":2}"#).is_err());
+    assert!(reject_duplicate_json_keys(r#"{"a":1,"\u0061":2}"#).is_err());
+    assert!(reject_duplicate_json_keys(r#"{"a":1} extra"#).is_err());
+    assert!(reject_duplicate_json_keys(r#""\uD800""#).is_err());
+    assert!(reject_duplicate_json_keys(r#""\uD83D\uDE00""#).is_ok());
 }
 
 #[test]

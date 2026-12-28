@@ -6,8 +6,11 @@
 //! `kprove --audit-callers` reports zero `ffi-boundary-requires` obligations.
 
 import aq_core
+import civil_time
+import json_guard
+import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 5
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 6
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -262,15 +265,15 @@ export c fn aq_bridge_shown_cents(units: u64, partial: bool) u64 {
 //@ ensures text.len() == 0 ==> result == AQ_BRIDGE_SECRET_NONE
 //@ ensures result <= AQ_BRIDGE_SECRET_CARD_NUMBER
 export c fn aq_bridge_looks_like_secret(text: []u8) u8 {
-    let found: ?aq_core::SecretShape = aq_core::looks_like_secret(text)
+    let found: ?text_scan::SecretShape = text_scan::looks_like_secret(text)
     if found == null {
         return AQ_BRIDGE_SECRET_NONE
     }
     match found {
-        aq_core::SecretShape.PrivateKey => return AQ_BRIDGE_SECRET_PRIVATE_KEY
-        aq_core::SecretShape.ServiceKey => return AQ_BRIDGE_SECRET_SERVICE_KEY
-        aq_core::SecretShape.AddressPassword => return AQ_BRIDGE_SECRET_ADDRESS_PASSWORD
-        aq_core::SecretShape.CardNumber => return AQ_BRIDGE_SECRET_CARD_NUMBER
+        text_scan::SecretShape.PrivateKey => return AQ_BRIDGE_SECRET_PRIVATE_KEY
+        text_scan::SecretShape.ServiceKey => return AQ_BRIDGE_SECRET_SERVICE_KEY
+        text_scan::SecretShape.AddressPassword => return AQ_BRIDGE_SECRET_ADDRESS_PASSWORD
+        text_scan::SecretShape.CardNumber => return AQ_BRIDGE_SECRET_CARD_NUMBER
     }
 }
 
@@ -280,7 +283,7 @@ export c fn aq_bridge_looks_like_secret(text: []u8) u8 {
 //@ effects pure
 //@ ensures name.len() < 2 ==> !result
 export c fn aq_bridge_validate_secret_name(name: []u8) bool {
-    return aq_core::validate_secret_name_bytes(name)
+    return text_scan::validate_secret_name_bytes(name)
 }
 
 //@ no_alloc
@@ -763,7 +766,390 @@ export c fn aq_bridge_quota_poll_next_ms(
 //@ ensures result >= -10 && result <= 280
 //@ ensures result > 0 ==> result <= out.len()
 export c fn aq_bridge_canonicalize_decimal_lexeme(raw: []u8, out: mut []u8) i32 {
-    return aq_core::canonicalize_decimal_lexeme_bytes(raw, mut out)
+    return json_guard::canonicalize_decimal_lexeme_bytes(raw, mut out)
+}
+
+/// Howard Hinnant `civil_from_days` writing `[year]` and `[month, day]` into caller buffers.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_year.len() < 1 || out_md.len() < 2) ==> !result
+export c fn aq_bridge_civil_from_days(days: i64, out_year: mut []i64, out_md: mut []u32) bool {
+    if (
+        out_year.len() < 1
+        || out_md.len() < 2
+        || days < -civil_time::MAX_SAFE_CALENDAR_DAYS
+        || days > civil_time::MAX_SAFE_CALENDAR_DAYS
+    ) {
+        return false
+    }
+    let d: civil_time::CivilDate = civil_time::civil_from_days(days)
+    out_year[0] = d.year
+    out_md[0] = d.month
+    out_md[1] = d.day
+    return true
+}
+
+/// Howard Hinnant `days_from_civil` writing `[days]` into caller buffer.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_days.len() < 1 || month < 1 || month > 12 || day < 1 || day > 31) ==> !result
+export c fn aq_bridge_days_from_civil(year: i64, month: u32, day: u32, out_days: mut []i64) bool {
+    if (
+        out_days.len() < 1
+        || year < -civil_time::MAX_SAFE_CALENDAR_YEAR
+        || year > civil_time::MAX_SAFE_CALENDAR_YEAR
+        || month < 1
+        || month > 12
+        || day < 1
+        || day > 31
+    ) {
+        return false
+    }
+    out_days[0] = civil_time::days_from_civil(year, month, day)
+    return true
+}
+
+/// Days in month (`28..=31`, or `0` on invalid month).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (month < 1 || month > 12) ==> result == 0
+export c fn aq_bridge_days_in_month(year: i64, month: u32) u32 {
+    return civil_time::days_in_month(year, month)
+}
+
+/// Day of week (`0` = Sunday .. `6` = Saturday) proved overflow-free for all `i64`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+export c fn aq_bridge_weekday_from_days(days: i64) u8 {
+    return civil_time::weekday_from_days(days)
+}
+
+/// Zero-allocation `YYYY-MM-DD` parser writing `[year]` and `[month, day]` on valid date.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_year.len() < 1 || out_md.len() < 2 || trimmed.len() != 10) ==> !result
+export c fn aq_bridge_parse_civil_date_trimmed(
+    trimmed: []u8,
+    out_year: mut []i64,
+    out_md: mut []u32,
+) bool {
+    if out_year.len() < 1 || out_md.len() < 2 {
+        return false
+    }
+    let p: civil_time::ParsedCivilDate = civil_time::parse_civil_date_trimmed(trimmed)
+    if !p.ok {
+        return false
+    }
+    out_year[0] = p.year
+    out_md[0] = p.month
+    out_md[1] = p.day
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 2 ==> result == null
+//@ ensures tag <= 2 ==> result != null
+fn decode_folder_need(tag: u8) ?aq_core::FolderNeedKind {
+    match tag {
+        0 => return aq_core::FolderNeedKind.Any
+        1 => return aq_core::FolderNeedKind.Project
+        2 => return aq_core::FolderNeedKind.Ticket
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures r == WorkApartReason.Fits ==> result == 0
+//@ ensures r == WorkApartReason.Limits ==> result == 1
+fn encode_work_apart(r: aq_core::WorkApartReason) u8 {
+    match r {
+        aq_core::WorkApartReason.Fits => return 0
+        aq_core::WorkApartReason.Limits => return 1
+        aq_core::WorkApartReason.CleanSheet => return 2
+        aq_core::WorkApartReason.AnotherFolder => return 3
+        aq_core::WorkApartReason.AnotherProvider => return 4
+    }
+}
+
+/// Conversation placement compatibility (`WorkNeeds::are_met_by`, `0`=Fits .. `4`=AnotherProvider, `255`=invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures needs_folder_tag > 2 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_work_what_differs(
+    needs_has_workspace: bool,
+    needs_workspace: String,
+    needs_folder_tag: u8,
+    needs_folder_ticket: String,
+    needs_has_limits: bool,
+    limits_match: bool,
+    needs_has_provider: bool,
+    needs_provider: String,
+    talk_has_workspace: bool,
+    talk_workspace: String,
+    talk_has_folder_of: bool,
+    talk_folder_of: String,
+    talk_has_provider: bool,
+    talk_provider: String,
+) u8 {
+    let fk: ?aq_core::FolderNeedKind = decode_folder_need(needs_folder_tag)
+    if fk == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    return encode_work_apart(
+        aq_core::work_what_differs(
+            needs_has_workspace,
+            needs_workspace,
+            fk,
+            needs_folder_ticket,
+            needs_has_limits,
+            limits_match,
+            needs_has_provider,
+            needs_provider,
+            talk_has_workspace,
+            talk_workspace,
+            talk_has_folder_of,
+            talk_folder_of,
+            talk_has_provider,
+            talk_provider,
+        ),
+    )
+}
+
+/// Conversation isolation rule (`WorkNeeds::why_apart` / `allow_current`, B-9 / T-22 / AG-302).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures needs_folder_tag > 2 ==> result == AQ_BRIDGE_INVALID_TAG
+//@ ensures (needs_folder_tag <= 2 && needs_has_limits) ==> result == 1
+export c fn aq_bridge_work_why_apart(
+    needs_has_workspace: bool,
+    needs_workspace: String,
+    needs_folder_tag: u8,
+    needs_folder_ticket: String,
+    needs_has_limits: bool,
+    limits_match: bool,
+    needs_has_provider: bool,
+    needs_provider: String,
+    needs_is_fresh: bool,
+    talk_has_workspace: bool,
+    talk_workspace: String,
+    talk_has_folder_of: bool,
+    talk_folder_of: String,
+    talk_has_provider: bool,
+    talk_provider: String,
+) u8 {
+    let fk: ?aq_core::FolderNeedKind = decode_folder_need(needs_folder_tag)
+    if fk == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    return encode_work_apart(
+        aq_core::work_why_apart(
+            needs_has_workspace,
+            needs_workspace,
+            fk,
+            needs_folder_ticket,
+            needs_has_limits,
+            limits_match,
+            needs_has_provider,
+            needs_provider,
+            needs_is_fresh,
+            talk_has_workspace,
+            talk_workspace,
+            talk_has_folder_of,
+            talk_folder_of,
+            talk_has_provider,
+            talk_provider,
+        ),
+    )
+}
+
+/// Zero-allocation `LB-10` text-limit check (`0`=allowed, `1`=rejected with `out_count[0]`, `255`=invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_library_text_check(
+    kind_tag: u8,
+    text: []u8,
+    has_prev: bool,
+    prev: []u8,
+    out_count: mut []usize,
+) u8 {
+    let kind: aq_core::LibraryTextKind
+    match kind_tag {
+        0 => kind = aq_core::LibraryTextKind.Name
+        1 => kind = aq_core::LibraryTextKind.Description
+        2 => kind = aq_core::LibraryTextKind.NoteTitle
+        3 => kind = aq_core::LibraryTextKind.Body
+        _ => return AQ_BRIDGE_INVALID_TAG
+    }
+    let res: aq_core::TextLimitOutcome = kind.check_text(text, has_prev, prev)
+    if out_count.len() >= 1 {
+        out_count[0] = res.char_count
+    }
+    if res.allowed {
+        return 0
+    }
+    return 1
+}
+
+/// AG-33 / AG-80 agent arrangement refusal (`0`=Allowed, `1`=Coordinator, `2`=Assistant, `3`=InTeamRun, `255`=invalid).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_refuse_arranging_agent(kind_tag: u8, in_team_run: bool) u8 {
+    let k: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    if k == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match k.refuse_arranging(in_team_run) {
+        aq_core::ArrangeRefusal.Allowed => return 0
+        aq_core::ArrangeRefusal.CoordinatorAboveList => return 1
+        aq_core::ArrangeRefusal.AssistantNoProject => return 2
+        aq_core::ArrangeRefusal.InTeamRun => return 3
+    }
+}
+
+/// Zero-allocation PV-3 ASCII model-name validator.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bytes.len() == 0 ==> !result
+export c fn aq_bridge_is_model_name_ascii(bytes: []u8) bool {
+    return text_scan::is_model_name_ascii(bytes)
+}
+
+/// Zero-allocation single-pass PV-5 ASCII case-insensitive no-such-model phrase matcher.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures words.len() == 0 ==> !result
+export c fn aq_bridge_says_no_such_model_ascii(words: []u8) bool {
+    return text_scan::says_no_such_model_ascii(words)
+}
+
+/// Zero-allocation single-pass PV-5 ASCII case-insensitive model-error classifier.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures words.len() == 0 ==> !result
+export c fn aq_bridge_is_about_model_ascii(words: []u8) bool {
+    return text_scan::is_about_model_ascii(words)
+}
+
+/// Rule T-20: prompt starts with `/` or `$`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures prompt.len() == 0 ==> !result
+export c fn aq_bridge_starts_a_command(prompt: []u8) bool {
+    return text_scan::starts_a_command_bytes(prompt)
+}
+
+/// Rule T-20 / E-1: zero-allocation ASCII program-command classifier.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() < 2 ==> !result
+export c fn aq_bridge_is_program_command_ascii(text: []u8) bool {
+    return text_scan::is_program_command_ascii(text)
+}
+
+/// Rule E-1: zero-allocation ASCII must-stand-first classifier.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures prompt.len() == 0 ==> !result
+export c fn aq_bridge_must_stand_first_ascii(prompt: []u8) bool {
+    return text_scan::must_stand_first_ascii(prompt)
+}
+
+/// RFC 8259 JSON whitespace skipper (`json_guard::skip_json_ws`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= raw.len()
+export c fn aq_bridge_json_skip_ws(raw: []u8, pos: usize) usize {
+    if pos > raw.len() {
+        return raw.len()
+    }
+    return json_guard::skip_json_ws(raw, pos)
+}
+
+/// RFC 8259 JSON string scanner (`json_guard::scan_json_string_end`, incl. surrogate pair check).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (start >= raw.len() || out_next.len() < 1) ==> !result
+export c fn aq_bridge_json_scan_string_end(raw: []u8, start: usize, out_next: mut []usize) bool {
+    if start >= raw.len() || out_next.len() < 1 {
+        return false
+    }
+    let se: json_guard::ScanEnd = json_guard::scan_json_string_end(raw, start)
+    if !se.ok {
+        return false
+    }
+    out_next[0] = se.next
+    return true
+}
+
+/// RFC 8259 JSON number scanner (`json_guard::scan_json_number_end`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (start >= raw.len() || out_next.len() < 1) ==> !result
+export c fn aq_bridge_json_scan_number_end(raw: []u8, start: usize, out_next: mut []usize) bool {
+    if start >= raw.len() || out_next.len() < 1 {
+        return false
+    }
+    let ne: json_guard::ScanEnd = json_guard::scan_json_number_end(raw, start)
+    if !ne.ok {
+        return false
+    }
+    out_next[0] = ne.next
+    return true
+}
+
+/// RFC 8259 JSON literal scanner (`true`/`false`/`null`, `json_guard::scan_json_literal_end`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (start >= raw.len() || out_next.len() < 1) ==> !result
+export c fn aq_bridge_json_scan_literal_end(raw: []u8, start: usize, out_next: mut []usize) bool {
+    if start >= raw.len() || out_next.len() < 1 {
+        return false
+    }
+    let le: json_guard::ScanEnd = json_guard::scan_json_literal_end(raw, start)
+    if !le.ok {
+        return false
+    }
+    out_next[0] = le.next
+    return true
+}
+
+/// RFC 8259 4-hex-digit parser (`0..=65535`, or `-1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -1 && result <= 65535
+export c fn aq_bridge_json_parse_hex4(raw: []u8, pos: usize) i32 {
+    if pos > raw.len() {
+        return -1
+    }
+    return json_guard::parse_hex4(raw, pos)
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.
