@@ -7,7 +7,7 @@
 
 import aq_core
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 4
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 5
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -606,6 +606,164 @@ export c fn aq_bridge_core_tool_binding(trimmed: String, trimmed_bytes: []u8) u8
         aq_core::CoreToolBinding.Unregistered => return 18
         aq_core::CoreToolBinding.Group => return encode_tool_group(b.group)
     }
+}
+
+/// Fail-closed admission gate for automatic trigger launches (`true` = Allow, `false` = Superseded).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures deleted ==> !result
+//@ ensures (project_archived || project_paused || occasion_pre_resume || has_active_run) ==> !result
+//@ ensures (!rev_matches || !source_rev_matches) ==> !result
+export c fn aq_bridge_admit_automatic_trigger_launch(
+    deleted: bool,
+    enabled: bool,
+    self_disarmed: bool,
+    rev_matches: bool,
+    source_rev_matches: bool,
+    project_archived: bool,
+    project_paused: bool,
+    occasion_pre_resume: bool,
+    has_active_run: bool,
+) bool {
+    let v: aq_core::AdmissionVerdict = aq_core::admit_automatic_trigger_launch(
+        deleted,
+        enabled,
+        self_disarmed,
+        rev_matches,
+        source_rev_matches,
+        project_archived,
+        project_paused,
+        occasion_pre_resume,
+        has_active_run,
+    )
+    return v == aq_core::AdmissionVerdict.Allow
+}
+
+/// Classifies engine startup reason (`0` = Cold, `1` = Update, `2` = Crash).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures !has_previous ==> result == 0
+export c fn aq_bridge_launch_reason(
+    has_previous: bool,
+    has_prev_version: bool,
+    prev_version: String,
+    stopped_cleanly: bool,
+    current_version: String,
+) u8 {
+    let r: aq_core::LaunchReason = aq_core::launch_reason(
+        has_previous,
+        has_prev_version,
+        prev_version,
+        stopped_cleanly,
+        current_version,
+    )
+    match r {
+        aq_core::LaunchReason.Cold => return 0
+        aq_core::LaunchReason.Update => return 1
+        aq_core::LaunchReason.Crash => return 2
+    }
+}
+
+/// Zero-allocation US-101 silent context-compaction pass across caller-provided slices.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_mark_falls(
+    used_flags: []u8,
+    used_vals: []u64,
+    comp_flags: []u8,
+    out_fell_flags: mut []u8,
+    out_fell_vals: mut []u64,
+) {
+    aq_core::mark_falls_slices(
+        used_flags,
+        used_vals,
+        comp_flags,
+        mut out_fell_flags,
+        mut out_fell_vals,
+    )
+}
+
+/// Maps window duration in minutes to `QuotaWindowKind` tag (`0`=Session5h, `1`=Daily, `2`=Weekly7d, `3`=Monthly).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_quota_window_kind_from_minutes(minutes: u64) u8 {
+    let k: aq_core::QuotaWindowKind = aq_core::quota_window_kind_from_minutes(minutes)
+    match k {
+        aq_core::QuotaWindowKind.Session5h => return 0
+        aq_core::QuotaWindowKind.Daily => return 1
+        aq_core::QuotaWindowKind.Weekly7d => return 2
+        aq_core::QuotaWindowKind.Monthly => return 3
+    }
+}
+
+/// Returns canonical duration in milliseconds for `QuotaWindowKind` tag (`0` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> result == 0
+export c fn aq_bridge_quota_window_kind_duration_ms(kind_tag: u8) u64 {
+    match kind_tag {
+        0 => return aq_core::QuotaWindowKind.Session5h.duration_ms()
+        1 => return aq_core::QuotaWindowKind.Daily.duration_ms()
+        2 => return aq_core::QuotaWindowKind.Weekly7d.duration_ms()
+        3 => return aq_core::QuotaWindowKind.Monthly.duration_ms()
+        _ => return 0
+    }
+}
+
+/// Rate-limit exponential + retry-after backoff in milliseconds (`10m..=360m`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 600000 && result <= 21600000
+export c fn aq_bridge_compute_backoff_ms(
+    strikes: u32,
+    has_retry_after: bool,
+    retry_after_ms: u64,
+) u64 {
+    return aq_core::compute_backoff_ms(strikes, has_retry_after, retry_after_ms)
+}
+
+/// Earliest eligible quota poll timestamp in milliseconds (`QuotaPoll::next_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (manual || asked_at_ms == 0 || retry_at_ms != 0) ==> result == retry_at_ms
+export c fn aq_bridge_quota_poll_next_ms(
+    asked_at_ms: u64,
+    retry_at_ms: u64,
+    is_local_cli: bool,
+    has_reset: bool,
+    reset_ms: u64,
+    requested: bool,
+    manual: bool,
+) u64 {
+    return aq_core::quota_poll_next_ms(
+        asked_at_ms,
+        retry_at_ms,
+        is_local_cli,
+        has_reset,
+        reset_ms,
+        requested,
+        manual,
+    )
+}
+
+/// Zero-allocation exact JSON decimal lexeme canonicalizer writing into caller buffer `out` (`>= 280 B`).
+/// Returns written length (`1..=265`) on success or negative error code (`-10..=-1`) on invalid token.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -10 && result <= 280
+//@ ensures result > 0 ==> result <= out.len()
+export c fn aq_bridge_canonicalize_decimal_lexeme(raw: []u8, out: mut []u8) i32 {
+    return aq_core::canonicalize_decimal_lexeme_bytes(raw, mut out)
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

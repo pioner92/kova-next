@@ -1,0 +1,86 @@
+//! Pure trigger launch admission gate and engine launch-reason classifier.
+//! Mirrors `crates/core/src/triggers/admission_gate.rs` and `crates/core/src/triggers/launch.rs`
+//! with fail-closed Z3+cvc5 formal proofs and zero heap allocations.
+
+import std
+
+pub enum AdmissionVerdict implements std::Equality {
+    Allow,
+    Superseded,
+}
+
+pub enum LaunchReason implements std::Equality {
+    Cold,
+    Update,
+    Crash,
+}
+
+/// Pure fail-closed admission gate for automatic trigger launches.
+/// Every negative guard (`deleted`, `project_archived`, `project_paused`,
+/// `occasion_pre_resume`, `has_active_run`, revision mismatches, or disabled
+/// without self-disarm) strictly forces `AdmissionVerdict.Superseded`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures deleted ==> result == AdmissionVerdict.Superseded
+//@ ensures (project_archived || project_paused || occasion_pre_resume || has_active_run) ==> result == AdmissionVerdict.Superseded
+//@ ensures (!rev_matches || !source_rev_matches) ==> result == AdmissionVerdict.Superseded
+//@ ensures (!enabled && !self_disarmed) ==> result == AdmissionVerdict.Superseded
+//@ ensures result == AdmissionVerdict.Allow <==> (!deleted && !project_archived && !project_paused && !occasion_pre_resume && !has_active_run && rev_matches && source_rev_matches && (enabled || self_disarmed))
+pub fn admit_automatic_trigger_launch(
+    deleted: bool,
+    enabled: bool,
+    self_disarmed: bool,
+    rev_matches: bool,
+    source_rev_matches: bool,
+    project_archived: bool,
+    project_paused: bool,
+    occasion_pre_resume: bool,
+    has_active_run: bool,
+) AdmissionVerdict {
+    if (
+        !deleted
+        && !project_archived
+        && !project_paused
+        && !occasion_pre_resume
+        && !has_active_run
+        && rev_matches
+        && source_rev_matches
+        && (enabled || self_disarmed)
+    ) {
+        return AdmissionVerdict.Allow
+    }
+    return AdmissionVerdict.Superseded
+}
+
+/// Classifies why the engine is starting based on the previous recorded session.
+/// Priority:
+///   1. No previous session -> `Cold`
+///   2. Previous session had a recorded version differing from `current_version` -> `Update`
+///   3. Previous session did not stop cleanly -> `Crash`
+///   4. Otherwise -> `Cold`
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_previous ==> result == LaunchReason.Cold
+//@ ensures (has_previous && has_prev_version && prev_version != current_version) ==> result == LaunchReason.Update
+//@ ensures (has_previous && (!has_prev_version || prev_version == current_version) && !stopped_cleanly) ==> result == LaunchReason.Crash
+//@ ensures (has_previous && (!has_prev_version || prev_version == current_version) && stopped_cleanly) ==> result == LaunchReason.Cold
+pub fn launch_reason(
+    has_previous: bool,
+    has_prev_version: bool,
+    prev_version: String,
+    stopped_cleanly: bool,
+    current_version: String,
+) LaunchReason {
+    if !has_previous {
+        return LaunchReason.Cold
+    }
+    if has_prev_version && prev_version != current_version {
+        return LaunchReason.Update
+    }
+    if !stopped_cleanly {
+        return LaunchReason.Crash
+    }
+    return LaunchReason.Cold
+}

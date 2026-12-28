@@ -1,0 +1,150 @@
+//! Pure quota window classification, rate-limit backoff, and poll-deadline scheduling.
+//! Mirrors the backlog-free pure arithmetic of `crates/core/src/telemetry/quotas.rs`
+//! (`QuotaWindowKind::from_minutes`, `duration_ms`, `compute_backoff_ms`, `QuotaPoll::next_ms`).
+
+import std
+
+pub const MINUTES_PER_HOUR: u64 = 60
+pub const MINUTES_PER_DAY: u64 = 1440
+pub const MINUTES_PER_WEEK: u64 = 10080
+pub const MINUTES_FOUR_WEEKS: u64 = 40320
+
+pub const BACKOFF_BASE_MS: u64 = 600000
+pub const BACKOFF_EXP_CAP_MS: u64 = 3600000
+pub const BACKOFF_RETRY_AFTER_CAP_MS: u64 = 21600000
+pub const POLL_MINUTE_MS: u64 = 60000
+pub const POLL_API_IDLE_MS: u64 = 600000
+pub const POLL_CLI_IDLE_MS: u64 = 1800000
+
+pub enum QuotaWindowKind implements std::Equality {
+    Session5h,
+    Daily,
+    Weekly7d,
+    Monthly,
+}
+
+/// Saturating `u64` addition with zero overflow.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a <= u64.MAX - b ==> result == a + b
+//@ ensures a > u64.MAX - b ==> result == u64.MAX
+//@ ensures result >= a && result >= b
+pub fn sat_add_u64(a: u64, b: u64) u64 {
+    if a > u64.MAX - b {
+        return u64.MAX
+    }
+    return a + b
+}
+
+/// Returns the longest `QuotaWindowKind` fitting a window of `minutes` length.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures minutes >= MINUTES_FOUR_WEEKS ==> result == QuotaWindowKind.Monthly
+//@ ensures (minutes >= MINUTES_PER_WEEK && minutes < MINUTES_FOUR_WEEKS) ==> result == QuotaWindowKind.Weekly7d
+//@ ensures (minutes >= MINUTES_PER_DAY && minutes < MINUTES_PER_WEEK) ==> result == QuotaWindowKind.Daily
+//@ ensures minutes < MINUTES_PER_DAY ==> result == QuotaWindowKind.Session5h
+pub fn quota_window_kind_from_minutes(minutes: u64) QuotaWindowKind {
+    if minutes >= MINUTES_FOUR_WEEKS {
+        return QuotaWindowKind.Monthly
+    }
+    if minutes >= MINUTES_PER_WEEK {
+        return QuotaWindowKind.Weekly7d
+    }
+    if minutes >= MINUTES_PER_DAY {
+        return QuotaWindowKind.Daily
+    }
+    return QuotaWindowKind.Session5h
+}
+
+/// Canonical duration in milliseconds for each `QuotaWindowKind`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind == QuotaWindowKind.Session5h ==> result == 18000000
+//@ ensures kind == QuotaWindowKind.Daily ==> result == 86400000
+//@ ensures kind == QuotaWindowKind.Weekly7d ==> result == 604800000
+//@ ensures kind == QuotaWindowKind.Monthly ==> result == 2419200000
+pub fn (kind: QuotaWindowKind).duration_ms() u64 {
+    match kind {
+        QuotaWindowKind.Session5h => return 18000000
+        QuotaWindowKind.Daily => return 86400000
+        QuotaWindowKind.Weekly7d => return 604800000
+        QuotaWindowKind.Monthly => return 2419200000
+    }
+}
+
+/// Computes rate-limit backoff in milliseconds:
+/// exponential `10m * 2^(strikes - 1)` capped at `60m`, merged with
+/// optional `retry_after_ms` clamped to `360m` (6h).
+/// Exact closed-form for all `strikes: u32` (`0..=u32.MAX`):
+/// `strikes <= 1 -> 10m`, `2 -> 20m`, `3 -> 40m`, `>= 4 -> 60m`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= BACKOFF_BASE_MS && result <= BACKOFF_RETRY_AFTER_CAP_MS
+//@ ensures !has_retry_after ==> result <= BACKOFF_EXP_CAP_MS
+//@ ensures (strikes <= 1 && !has_retry_after) ==> result == BACKOFF_BASE_MS
+//@ ensures (strikes == 2 && !has_retry_after) ==> result == 1200000
+//@ ensures (strikes == 3 && !has_retry_after) ==> result == 2400000
+//@ ensures (strikes >= 4 && !has_retry_after) ==> result == BACKOFF_EXP_CAP_MS
+//@ ensures (has_retry_after && retry_after_ms >= BACKOFF_RETRY_AFTER_CAP_MS) ==> result == BACKOFF_RETRY_AFTER_CAP_MS
+pub fn compute_backoff_ms(strikes: u32, has_retry_after: bool, retry_after_ms: u64) u64 {
+    var exp_backoff: u64 = BACKOFF_EXP_CAP_MS
+    if strikes <= 1 {
+        exp_backoff = BACKOFF_BASE_MS
+    } else if strikes == 2 {
+        exp_backoff = 1200000
+    } else if strikes == 3 {
+        exp_backoff = 2400000
+    }
+    if !has_retry_after {
+        return exp_backoff
+    }
+    var merged: u64 = exp_backoff
+    if retry_after_ms > merged {
+        merged = retry_after_ms
+    }
+    if merged > BACKOFF_RETRY_AFTER_CAP_MS {
+        return BACKOFF_RETRY_AFTER_CAP_MS
+    }
+    return merged
+}
+
+/// Earliest eligible quota poll timestamp (ms), mirroring `QuotaPoll::next_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (manual || asked_at_ms == 0 || retry_at_ms != 0) ==> result == retry_at_ms
+//@ ensures (!manual && asked_at_ms > 0 && retry_at_ms == 0 && asked_at_ms <= u64.MAX - POLL_MINUTE_MS) ==> result >= asked_at_ms + POLL_MINUTE_MS
+//@ ensures (!manual && asked_at_ms > 0 && retry_at_ms == 0 && requested) ==> result == sat_add_u64(asked_at_ms, POLL_MINUTE_MS)
+pub fn quota_poll_next_ms(
+    asked_at_ms: u64,
+    retry_at_ms: u64,
+    is_local_cli: bool,
+    has_reset: bool,
+    reset_ms: u64,
+    requested: bool,
+    manual: bool,
+) u64 {
+    if manual || asked_at_ms == 0 || retry_at_ms != 0 {
+        return retry_at_ms
+    }
+    var idle_span: u64 = POLL_API_IDLE_MS
+    if is_local_cli {
+        idle_span = POLL_CLI_IDLE_MS
+    }
+    let idle: u64 = sat_add_u64(asked_at_ms, idle_span)
+    var due: u64 = idle
+    if requested {
+        due = 0
+    } else if has_reset && reset_ms < idle {
+        due = reset_ms
+    }
+    let floor_ms: u64 = sat_add_u64(asked_at_ms, POLL_MINUTE_MS)
+    if due > floor_ms {
+        return due
+    }
+    return floor_ms
+}

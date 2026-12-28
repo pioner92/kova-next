@@ -2,14 +2,17 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use aq_kova_bridge::{
-    abi_version, allows_writing_commands, authorize_action, budget_reached,
-    check_patch_group_transition, core_tool_binding, default_tool_permission, dot_u32_simd,
-    is_group_allowed_with_limits, looks_like_secret, may_report, merge_permission_preserving_lock,
-    permission_strictest, raw_authorize_tags, raw_may_report_tag, raw_step_attempt_has_ended_tag,
-    raw_team_run_is_terminal_tag, resolve_group_cascade, resolve_workspace_access, shown_cents,
-    step_attempt_has_ended, team_run_is_terminal, validate_command_prefix,
-    validate_policy_mutation, validate_secret_name, AgentAction, AgentKind, AuthDenyReason,
-    CoreToolBinding, PatchTransitionVerdict, PermissionMode, RunSpend, SecretShape,
+    abi_version, admit_automatic_trigger_launch, allows_writing_commands, authorize_action,
+    budget_reached, canonicalize_decimal_lexeme, check_patch_group_transition, compute_backoff_ms,
+    core_tool_binding, default_tool_permission, dot_u32_simd, is_group_allowed_with_limits,
+    launch_reason, looks_like_secret, mark_falls_slices, may_report,
+    merge_permission_preserving_lock, permission_strictest, quota_poll_next_ms,
+    quota_window_kind_duration_ms, quota_window_kind_from_minutes, raw_authorize_tags,
+    raw_may_report_tag, raw_step_attempt_has_ended_tag, raw_team_run_is_terminal_tag,
+    resolve_group_cascade, resolve_workspace_access, shown_cents, step_attempt_has_ended,
+    team_run_is_terminal, validate_command_prefix, validate_policy_mutation, validate_secret_name,
+    AdmissionVerdict, AgentAction, AgentKind, AuthDenyReason, CoreToolBinding, LaunchReason,
+    PatchTransitionVerdict, PermissionMode, QuotaWindowKind, RunSpend, SecretShape,
     StepAttemptState, TeamRunState, ToolGroup, ToolPermission, ToolPolicyDecisionSource,
     WorkspaceAccess, EXPECTED_ABI_VERSION,
 };
@@ -130,6 +133,95 @@ fn s29_tool_policy_cascade_and_catalog_abi_v4() {
         core_tool_binding("unknown_tool"),
         CoreToolBinding::Unregistered
     );
+}
+
+#[test]
+fn batch3_triggers_growth_quotas_and_decimal_abi_v5() {
+    assert_eq!(
+        admit_automatic_trigger_launch(false, true, false, true, true, false, false, false, false),
+        AdmissionVerdict::Allow
+    );
+    assert_eq!(
+        admit_automatic_trigger_launch(false, false, true, true, true, false, false, false, false),
+        AdmissionVerdict::Allow
+    );
+    assert_eq!(
+        admit_automatic_trigger_launch(true, true, false, true, true, false, false, false, false),
+        AdmissionVerdict::Superseded
+    );
+    assert_eq!(
+        admit_automatic_trigger_launch(false, true, false, true, true, false, false, false, true),
+        AdmissionVerdict::Superseded
+    );
+
+    assert_eq!(launch_reason(false, None, false, "1.1"), LaunchReason::Cold);
+    assert_eq!(
+        launch_reason(true, Some("1.1"), true, "1.1"),
+        LaunchReason::Cold
+    );
+    assert_eq!(
+        launch_reason(true, Some("1.1"), false, "1.1"),
+        LaunchReason::Crash
+    );
+    assert_eq!(
+        launch_reason(true, Some("1.0"), false, "1.1"),
+        LaunchReason::Update
+    );
+
+    let used_flags = [1u8, 0, 1, 1];
+    let used_vals = [155_000u64, 0, 31_000, 9_000];
+    let comp_flags = [0u8, 1, 0, 0];
+    let mut out_flags = [0u8; 4];
+    let mut out_vals = [0u64; 4];
+    mark_falls_slices(
+        &used_flags,
+        &used_vals,
+        &comp_flags,
+        &mut out_flags,
+        &mut out_vals,
+    );
+    assert_eq!(out_flags, [0, 0, 0, 1]);
+    assert_eq!(out_vals, [0, 0, 0, 31_000]);
+
+    assert_eq!(
+        quota_window_kind_from_minutes(300),
+        QuotaWindowKind::Session5h
+    );
+    assert_eq!(quota_window_kind_from_minutes(1440), QuotaWindowKind::Daily);
+    assert_eq!(
+        quota_window_kind_from_minutes(10_080),
+        QuotaWindowKind::Weekly7d
+    );
+    assert_eq!(
+        quota_window_kind_from_minutes(40_320),
+        QuotaWindowKind::Monthly
+    );
+    assert_eq!(
+        quota_window_kind_duration_ms(QuotaWindowKind::Monthly),
+        2_419_200_000
+    );
+    assert_eq!(compute_backoff_ms(0, None), 600_000);
+    assert_eq!(compute_backoff_ms(3, None), 2_400_000);
+    assert_eq!(compute_backoff_ms(100, None), 3_600_000);
+    assert_eq!(compute_backoff_ms(1, Some(99_999_999)), 21_600_000);
+    assert_eq!(
+        quota_poll_next_ms(5_000, 0, true, None, false, false),
+        5_000 + 30 * 60_000
+    );
+    assert_eq!(
+        quota_poll_next_ms(5_000, 0, false, Some(5_001), false, false),
+        5_000 + 60_000
+    );
+
+    assert_eq!(canonicalize_decimal_lexeme("0.02e2").unwrap(), "2");
+    assert_eq!(canonicalize_decimal_lexeme("-0.0").unwrap(), "0");
+    assert_eq!(canonicalize_decimal_lexeme("-12.3e40").unwrap(), "-1.23e41");
+    assert_eq!(canonicalize_decimal_lexeme("12345e-2").unwrap(), "123.45");
+    assert_eq!(canonicalize_decimal_lexeme("1e-10000").unwrap(), "1e-10000");
+    assert!(canonicalize_decimal_lexeme("").is_err());
+    assert!(canonicalize_decimal_lexeme("01").is_err());
+    assert!(canonicalize_decimal_lexeme("1e10001").is_err());
+    assert!(canonicalize_decimal_lexeme("10e10000").is_err());
 }
 
 #[test]

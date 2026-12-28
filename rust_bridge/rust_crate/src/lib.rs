@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 4;
+pub const EXPECTED_ABI_VERSION: u32 = 5;
 
 mod ffi {
     use std::ffi::c_char;
@@ -87,6 +87,65 @@ mod ffi {
             trimmed_bytes: *const u8,
             trimmed_bytes_len: usize,
         ) -> u8;
+
+        pub fn aq_bridge_admit_automatic_trigger_launch(
+            deleted: bool,
+            enabled: bool,
+            self_disarmed: bool,
+            rev_matches: bool,
+            source_rev_matches: bool,
+            project_archived: bool,
+            project_paused: bool,
+            occasion_pre_resume: bool,
+            has_active_run: bool,
+        ) -> bool;
+
+        pub fn aq_bridge_launch_reason(
+            has_previous: bool,
+            has_prev_version: bool,
+            prev_version: *const c_char,
+            prev_version_len: usize,
+            stopped_cleanly: bool,
+            current_version: *const c_char,
+            current_version_len: usize,
+        ) -> u8;
+
+        pub fn aq_bridge_mark_falls(
+            used_flags: *const u8,
+            used_flags_len: usize,
+            used_vals: *const u64,
+            used_vals_len: usize,
+            comp_flags: *const u8,
+            comp_flags_len: usize,
+            out_fell_flags: *mut u8,
+            out_fell_flags_len: usize,
+            out_fell_vals: *mut u64,
+            out_fell_vals_len: usize,
+        );
+
+        pub fn aq_bridge_quota_window_kind_from_minutes(minutes: u64) -> u8;
+        pub fn aq_bridge_quota_window_kind_duration_ms(kind_tag: u8) -> u64;
+        pub fn aq_bridge_compute_backoff_ms(
+            strikes: u32,
+            has_retry_after: bool,
+            retry_after_ms: u64,
+        ) -> u64;
+        pub fn aq_bridge_quota_poll_next_ms(
+            asked_at_ms: u64,
+            retry_at_ms: u64,
+            is_local_cli: bool,
+            has_reset: bool,
+            reset_ms: u64,
+            requested: bool,
+            manual: bool,
+        ) -> u64;
+
+        pub fn aq_bridge_canonicalize_decimal_lexeme(
+            raw: *const u8,
+            raw_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> i32;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -592,6 +651,194 @@ pub fn core_tool_binding(tool_name: &str) -> CoreToolBinding {
 /// Calls the Z3+cvc5-proved M3 Max 4-way NEON `u32x4` dot product in Kova.
 pub fn dot_u32_simd(a: &[u32], b: &[u32]) -> u64 {
     unsafe { ffi::aq_bridge_dot_u32_simd(a.as_ptr(), a.len(), b.as_ptr(), b.len()) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionVerdict {
+    Allow = 0,
+    Superseded = 1,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchReason {
+    Cold = 0,
+    Update = 1,
+    Crash = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaWindowKind {
+    Session5h = 0,
+    Daily = 1,
+    Weekly7d = 2,
+    Monthly = 3,
+}
+
+/// Calls the Z3+cvc5-proved fail-closed automatic trigger launch admission gate in Kova.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_automatic_trigger_launch(
+    deleted: bool,
+    enabled: bool,
+    self_disarmed: bool,
+    rev_matches: bool,
+    source_rev_matches: bool,
+    project_archived: bool,
+    project_paused: bool,
+    occasion_pre_resume: bool,
+    has_active_run: bool,
+) -> AdmissionVerdict {
+    let ok = unsafe {
+        ffi::aq_bridge_admit_automatic_trigger_launch(
+            deleted,
+            enabled,
+            self_disarmed,
+            rev_matches,
+            source_rev_matches,
+            project_archived,
+            project_paused,
+            occasion_pre_resume,
+            has_active_run,
+        )
+    };
+    if ok {
+        AdmissionVerdict::Allow
+    } else {
+        AdmissionVerdict::Superseded
+    }
+}
+
+/// Calls the Z3+cvc5-proved engine launch reason classifier in Kova.
+pub fn launch_reason(
+    has_previous: bool,
+    prev_version: Option<&str>,
+    stopped_cleanly: bool,
+    current_version: &str,
+) -> LaunchReason {
+    let pv = prev_version.unwrap_or("");
+    let code = unsafe {
+        ffi::aq_bridge_launch_reason(
+            has_previous,
+            prev_version.is_some(),
+            pv.as_ptr().cast::<c_char>(),
+            pv.len(),
+            stopped_cleanly,
+            current_version.as_ptr().cast::<c_char>(),
+            current_version.len(),
+        )
+    };
+    match code {
+        1 => LaunchReason::Update,
+        2 => LaunchReason::Crash,
+        _ => LaunchReason::Cold,
+    }
+}
+
+/// Calls the Z3+cvc5-proved US-101 silent context-compaction detector across caller-provided slices.
+pub fn mark_falls_slices(
+    used_flags: &[u8],
+    used_vals: &[u64],
+    comp_flags: &[u8],
+    out_fell_flags: &mut [u8],
+    out_fell_vals: &mut [u64],
+) {
+    unsafe {
+        ffi::aq_bridge_mark_falls(
+            used_flags.as_ptr(),
+            used_flags.len(),
+            used_vals.as_ptr(),
+            used_vals.len(),
+            comp_flags.as_ptr(),
+            comp_flags.len(),
+            out_fell_flags.as_mut_ptr(),
+            out_fell_flags.len(),
+            out_fell_vals.as_mut_ptr(),
+            out_fell_vals.len(),
+        );
+    }
+}
+
+/// Calls the Z3+cvc5-proved `QuotaWindowKind::from_minutes` classifier in Kova.
+pub fn quota_window_kind_from_minutes(minutes: u64) -> QuotaWindowKind {
+    match unsafe { ffi::aq_bridge_quota_window_kind_from_minutes(minutes) } {
+        1 => QuotaWindowKind::Daily,
+        2 => QuotaWindowKind::Weekly7d,
+        3 => QuotaWindowKind::Monthly,
+        _ => QuotaWindowKind::Session5h,
+    }
+}
+
+/// Calls the Z3+cvc5-proved `QuotaWindowKind::duration_ms` lookup in Kova.
+pub fn quota_window_kind_duration_ms(kind: QuotaWindowKind) -> u64 {
+    unsafe { ffi::aq_bridge_quota_window_kind_duration_ms(kind as u8) }
+}
+
+/// Calls the Z3+cvc5-proved exponential + retry-after backoff calculation in Kova.
+pub fn compute_backoff_ms(strikes: u32, retry_after_ms: Option<u64>) -> u64 {
+    unsafe {
+        ffi::aq_bridge_compute_backoff_ms(
+            strikes,
+            retry_after_ms.is_some(),
+            retry_after_ms.unwrap_or(0),
+        )
+    }
+}
+
+/// Calls the Z3+cvc5-proved `QuotaPoll::next_ms` scheduler in Kova.
+pub fn quota_poll_next_ms(
+    asked_at_ms: u64,
+    retry_at_ms: u64,
+    is_local_cli: bool,
+    reset: Option<u64>,
+    requested: bool,
+    manual: bool,
+) -> u64 {
+    unsafe {
+        ffi::aq_bridge_quota_poll_next_ms(
+            asked_at_ms,
+            retry_at_ms,
+            is_local_cli,
+            reset.is_some(),
+            reset.unwrap_or(0),
+            requested,
+            manual,
+        )
+    }
+}
+
+/// Calls the Z3+cvc5-proved zero-allocation exact JSON decimal canonicalizer in Kova using a
+/// stack `[u8; 280]` buffer (zero intermediate heap allocations).
+pub fn canonicalize_decimal_lexeme(raw: &str) -> Result<String, String> {
+    let mut out = [0u8; 280];
+    let rc = unsafe {
+        ffi::aq_bridge_canonicalize_decimal_lexeme(
+            raw.as_ptr(),
+            raw.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    if rc > 0 {
+        let len = rc as usize;
+        // Kova writes strictly ASCII digits, '-', '.', and 'e'.
+        let s = std::str::from_utf8(&out[..len])
+            .map_err(|_| format!("invalid canonical UTF-8 for '{raw}'"))?;
+        return Ok(s.to_string());
+    }
+    match rc {
+        -1 => Err("numeric token length out of bounds".to_string()),
+        -2 => Err(format!("malformed numeric token '{raw}'")),
+        -3 => Err(format!("malformed fractional digits in '{raw}'")),
+        -4 => Err(format!("malformed integer digits in '{raw}'")),
+        -5 => Err(format!("leading zero in numeric token '{raw}'")),
+        -6 => Err(format!("empty exponent in '{raw}'")),
+        -7 => Err(format!("exponent out of range in '{raw}'")),
+        -8 => Err(format!("exponent magnitude exceeds limit in '{raw}'")),
+        -9 => Err(format!("normalized exponent out of bounds in '{raw}'")),
+        _ => Err(format!("canonicalization buffer error for '{raw}'")),
+    }
 }
 
 /// Raw adversarial test entry points exposing invalid `u8` tags cleanly to integration tests.

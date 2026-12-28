@@ -1,0 +1,172 @@
+import std::testing
+
+fn canon_str(raw: String) String {
+    var buf = List<u8>.new()
+    for _ in 0..<DECIMAL_CANON_BUF_CAP {
+        buf->push(0)
+    }
+    let n: i32 = canonicalize_decimal_lexeme_bytes(raw.bytes(), mut buf[0..])
+    if n < 0 {
+        return "ERR:${n}"
+    }
+    return String.over(buf[0..<usize(n)]).clone()
+}
+
+test "trigger admission gate enforces every fail-closed guard" {
+    testing::expect(
+        admit_automatic_trigger_launch(false, true, false, true, true, false, false, false, false)
+        == AdmissionVerdict.Allow,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, false, true, true, true, false, false, false, false)
+        == AdmissionVerdict.Allow,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(true, true, false, true, true, false, false, false, false)
+        == AdmissionVerdict.Superseded,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, false, false, true, true, false, false, false, false)
+        == AdmissionVerdict.Superseded,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, true, false, false, true, false, false, false, false)
+        == AdmissionVerdict.Superseded,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, true, false, true, false, false, false, false, false)
+        == AdmissionVerdict.Superseded,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, true, false, true, true, true, false, false, false)
+        == AdmissionVerdict.Superseded,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, true, false, true, true, false, true, false, false)
+        == AdmissionVerdict.Superseded,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, true, false, true, true, false, false, true, false)
+        == AdmissionVerdict.Superseded,
+    )
+    testing::expect(
+        admit_automatic_trigger_launch(false, true, false, true, true, false, false, false, true)
+        == AdmissionVerdict.Superseded,
+    )
+}
+
+test "launch_reason priority matches Rust engine session rules" {
+    testing::expect(launch_reason(false, false, "", false, "1.1") == LaunchReason.Cold)
+    testing::expect(launch_reason(true, true, "1.1", true, "1.1") == LaunchReason.Cold)
+    testing::expect(launch_reason(true, true, "1.1", false, "1.1") == LaunchReason.Crash)
+    testing::expect(launch_reason(true, true, "1.0", false, "1.1") == LaunchReason.Update)
+    testing::expect(launch_reason(true, false, "", true, "1.1") == LaunchReason.Cold)
+    testing::expect(launch_reason(true, false, "", false, "1.1") == LaunchReason.Crash)
+}
+
+test "context growth mark_falls_slices matches US-101 rules and u64 boundaries" {
+    var uflags = List<u8>.new()
+    var uvals = List<u64>.new()
+    var cflags = List<u8>.new()
+    var oflags = List<u8>.new()
+    var ovals = List<u64>.new()
+    uflags->push(1)
+    uvals->push(155000)
+    cflags->push(0)
+    uflags->push(0)
+    uvals->push(0)
+    cflags->push(1)
+    uflags->push(1)
+    uvals->push(31000)
+    cflags->push(0)
+    uflags->push(1)
+    uvals->push(9000)
+    cflags->push(0)
+    for _ in 0..<4 {
+        oflags->push(0)
+        ovals->push(0)
+    }
+    mark_falls_slices(uflags[0..], uvals[0..], cflags[0..], mut oflags[0..], mut ovals[0..])
+    testing::expect(oflags[0] == 0)
+    testing::expect(oflags[1] == 0)
+    testing::expect(oflags[2] == 0)
+    testing::expect(oflags[3] == 1 && ovals[3] == 31000)
+
+    let s1: FallStepResult = mark_falls_step(true, u64.MAX, true, u64.MAX - 10, false)
+    testing::expect(!s1.has_fell_from)
+    let s2: FallStepResult = mark_falls_step(true, 100000, true, 50000, false)
+    testing::expect(!s2.has_fell_from)
+    let s3: FallStepResult = mark_falls_step(true, 100000, true, 49999, false)
+    testing::expect(s3.has_fell_from && s3.fell_from == 100000)
+}
+
+test "quota_schedule backoff, window kind, and poll next_ms match Rust" {
+    testing::expect(quota_window_kind_from_minutes(300) == QuotaWindowKind.Session5h)
+    testing::expect(quota_window_kind_from_minutes(1440) == QuotaWindowKind.Daily)
+    testing::expect(quota_window_kind_from_minutes(10080) == QuotaWindowKind.Weekly7d)
+    testing::expect(quota_window_kind_from_minutes(40320) == QuotaWindowKind.Monthly)
+    testing::expect(QuotaWindowKind.Weekly7d.duration_ms() == 604800000)
+
+    testing::expect(compute_backoff_ms(0, false, 0) == BACKOFF_BASE_MS)
+    testing::expect(compute_backoff_ms(1, false, 0) == BACKOFF_BASE_MS)
+    testing::expect(compute_backoff_ms(2, false, 0) == BACKOFF_BASE_MS * 2)
+    testing::expect(compute_backoff_ms(3, false, 0) == BACKOFF_BASE_MS * 4)
+    testing::expect(compute_backoff_ms(4, false, 0) == BACKOFF_EXP_CAP_MS)
+    testing::expect(compute_backoff_ms(100, false, 0) == BACKOFF_EXP_CAP_MS)
+    testing::expect(compute_backoff_ms(1, true, 7200000) == 7200000)
+    testing::expect(
+        compute_backoff_ms(1, true, BACKOFF_RETRY_AFTER_CAP_MS + 999999)
+        == BACKOFF_RETRY_AFTER_CAP_MS,
+    )
+    testing::expect(compute_backoff_ms(3, true, 1000) == BACKOFF_BASE_MS * 4)
+
+    let at: u64 = 5000
+    testing::expect(quota_poll_next_ms(0, 0, false, false, 0, false, false) == 0)
+    testing::expect(
+        quota_poll_next_ms(at, 0, false, false, 0, false, false) == at + 10 * POLL_MINUTE_MS,
+    )
+    testing::expect(
+        quota_poll_next_ms(at, 0, true, false, 0, false, false) == at + 30 * POLL_MINUTE_MS,
+    )
+    testing::expect(quota_poll_next_ms(at, 0, true, false, 0, true, false) == at + POLL_MINUTE_MS)
+    testing::expect(
+        quota_poll_next_ms(at, 0, false, true, at + 1, false, false) == at + POLL_MINUTE_MS,
+    )
+    testing::expect(
+        quota_poll_next_ms(at, 0, false, true, at + 3 * POLL_MINUTE_MS, false, false)
+        == at + 3 * POLL_MINUTE_MS,
+    )
+    testing::expect(quota_poll_next_ms(at, 0, true, false, 0, false, true) == 0)
+    testing::expect(quota_poll_next_ms(u64.MAX - 10, 0, false, false, 0, false, false) == u64.MAX)
+}
+
+test "canonicalize_decimal_lexeme_bytes matches json_numbers rules" {
+    testing::expect(canon_str("2") == "2")
+    testing::expect(canon_str("2.0") == "2")
+    testing::expect(canon_str("2.00") == "2")
+    testing::expect(canon_str("2e0") == "2")
+    testing::expect(canon_str("0.02e2") == "2")
+    testing::expect(canon_str("-0.0") == "0")
+    testing::expect(canon_str("-0e5") == "0")
+    testing::expect(canon_str("0.000") == "0")
+    testing::expect(canon_str("-12.3400") == "-12.34")
+    testing::expect(canon_str("0.00050") == "0.0005")
+    testing::expect(canon_str("1e+5") == "100000")
+    testing::expect(canon_str("12345e-2") == "123.45")
+    testing::expect(canon_str("1e40") == "1e40")
+    testing::expect(canon_str("-12.3e40") == "-1.23e41")
+    testing::expect(canon_str("1.5e-50") == "1.5e-50")
+    testing::expect(canon_str("1e10000") == "1e10000")
+    testing::expect(canon_str("1e-10000") == "1e-10000")
+
+    testing::expect(canon_str("") == "ERR:-1")
+    testing::expect(canon_str("-") == "ERR:-2")
+    testing::expect(canon_str("1.") == "ERR:-3")
+    testing::expect(canon_str(".5") == "ERR:-4")
+    testing::expect(canon_str("01") == "ERR:-5")
+    testing::expect(canon_str("-00") == "ERR:-5")
+    testing::expect(canon_str("1e") == "ERR:-6")
+    testing::expect(canon_str("1e+") == "ERR:-7")
+    testing::expect(canon_str("1e10001") == "ERR:-8")
+    testing::expect(canon_str("10e10000") == "ERR:-9")
+}

@@ -303,6 +303,15 @@ lang/
       - `64` ветки: `3 → 3` decls, `106 231 → 106 231 B` (`0.00%`), wall p50 `62.49 → 62.71 мс` (`+0.35%`, было `+14.3%`!), verify p50 `23.0 → 23.0 мс` (`0.00%`).
     - **`RES-001` & `RES-002`:** добавлен `LoadedUnit.source_text_for(fn_file)` для безусловных `for { ... break }` в многофайловых пакетах (проверено в обоих порядках файлов на Z3+cvc5); `--dump-vir` печатает точные операторы составного присваивания (`+=`, `-=`, `.#field`, `[idx]`) и диапазоны (`..<` vs `..=`).
     - **`DOC-001`..`DOC-003`:** уточнены формулировки в `docs/trust.md`, `docs/contracts.md`, `README.md`, `LANG-PLAN.md`, зафиксирована 15-парная серия RSS и сохранены воспроизводимые A/B-скрипты и JSON-результаты.
+- **Плавная миграция чистых backlog-free модулей AgentsQuarters (`aq-core` ↔ `aq_kova_bridge` под `--features kova-bridge`, `#![forbid(unsafe_code)]`, изолированный worktree `feat/kova-bridge-pilot`) — Батчи Kova-1, Kova-2 и Kova-3 ЗАВЕРШЕНЫ (23 продакшн-функции `aq-core` переведены с 0 расхождений):**
+  - **Batch Kova-1 (ABI v3):** `ops/secret_shapes.rs` (LB-105) + `ops/secrets.rs::validate_secret_name` (CM-73) + `run_limits`/`may_report`/`authorize_action` (8 функций; релизный A/B на `looks_like_secret` быстрее Rust `-O3` на `4.2%`).
+  - **Batch Kova-2 (ABI v4):** `tool_policy` (S-29 / AG-40 / BW-3, кванторное доказательство непереопределяемости `LockedDeny`) + fail-closed `tool_catalog` (+7 функций → 15).
+  - **Batch Kova-3 (ABI v5, 0 пересечений со всеми 89 открытыми тикетами Backlog):**
+    - `triggers/admission_gate.rs` (`admit_automatic_trigger_launch`) + `triggers/launch.rs` (`launch_reason`) → [trigger_gates.kova](aq_pilot/core/src/trigger_gates.kova);
+    - `context_growth.rs` (`mark_falls`, US-101 с границей `u64.MAX / 2` без переполнения) → [context_growth.kova](aq_pilot/core/src/context_growth.kova);
+    - `telemetry/quotas.rs` (backlog-free арифметика: `QuotaWindowKind::from_minutes`/`duration_ms`, `compute_backoff_ms`, `QuotaPoll::next_ms`; `tells_the_same_as`/`stops_work` не тронуты ради `#96 PQ-2`) → [quota_schedule.kova](aq_pilot/core/src/quota_schedule.kova);
+    - `json_numbers.rs` (`canonicalize_decimal_lexeme`, zero-alloc стековый буфер `280 B`, 287 VC доказаны Z3+cvc5) → [decimal_canon.kova](aq_pilot/core/src/decimal_canon.kova).
+    - **Итоговый гейт Batch Kova-3:** `aq_pilot/core` **111/111 PROVED** (`2 219` VC Z3+cvc5, `17/17` `--sanitize`/`--release`, `certified=97`), `rust_bridge/kova_ffi` **39/39 PROVED** (`416` VC Z3+cvc5, `audit=0`, `certified=39`), `rust_bridge/rust_crate` **11/11** (`AQ_KOVA_PROVED=1`), `test_b3_watch.sh` PASS, `aq_pilot` **14/14**; в `aq-kova-bridge-pilot`: `check-file-limits` PASS, `fmt` PASS, `clippy -D warnings` (OFF и ON) 0 предупреждений, `aq-core --test all` **906/906** OFF и **911/911** ON (`AQ_KOVA_PROVED=1 Z3+cvc5`); релизный A/B на `canonicalize_decimal_lexeme` (200 000 вызовов): **Kova `18.29 мс` vs Rust `-O3` `19.49 мс` (`0.94×`, на `6.2%` быстрее через C-ABI FFI)**.
 - **Собственный компилятор с нуля** по-прежнему не планируется.
 
 ## 6. Работа нескольких агентов

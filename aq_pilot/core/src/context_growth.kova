@@ -1,0 +1,137 @@
+//! Context growth silent-compaction detector (rule US-101).
+//! Mirrors `crates/core/src/context_growth.rs::mark_falls` with zero heap allocation
+//! and exact `u64` overflow-free Z3+cvc5 proofs (including `u64.MAX / 2` boundary).
+
+/// A smaller context may shrink for many reasons without implying silent compaction.
+pub const WORTH_COMPRESSING: u64 = 20000
+
+/// Exact half of `u64.MAX` (`9223372036854775807`): for any `used_val > HALF_U64_MAX`,
+/// `used_val.saturating_mul(2) == u64.MAX`, which is never strictly less than any `u64`.
+const HALF_U64_MAX: u64 = 9223372036854775807
+
+pub struct FallStepResult {
+    pub next_has_before: bool,
+    pub next_before: u64,
+    pub has_fell_from: bool,
+    pub fell_from: u64,
+}
+
+/// Exact overflow-free predicate equivalent to `used_val.saturating_mul(2) < before_val`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures used_val > HALF_U64_MAX ==> !result
+//@ ensures used_val <= HALF_U64_MAX ==> (result <==> used_val * 2 < before_val)
+pub fn doubled_lt_before(used_val: u64, before_val: u64) bool {
+    if used_val > HALF_U64_MAX {
+        return false
+    }
+    return used_val * 2 < before_val
+}
+
+/// Single-turn transition of `mark_falls` (rule US-101).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_used ==> !result.has_fell_from
+//@ ensures has_compaction ==> !result.has_fell_from
+//@ ensures (!has_used && has_compaction) ==> !result.next_has_before
+//@ ensures (!has_used && !has_compaction) ==> (result.next_has_before == has_before && result.next_before == before_val)
+//@ ensures has_used ==> (result.next_has_before && result.next_before == used_val)
+//@ ensures result.has_fell_from ==> (has_before && has_used && !has_compaction && before_val > WORTH_COMPRESSING && result.fell_from == before_val)
+pub fn mark_falls_step(
+    has_before: bool,
+    before_val: u64,
+    has_used: bool,
+    used_val: u64,
+    has_compaction: bool,
+) FallStepResult {
+    if !has_used {
+        if has_compaction {
+            return FallStepResult{
+                next_has_before: false,
+                next_before: 0,
+                has_fell_from: false,
+                fell_from: 0,
+            }
+        }
+        return FallStepResult{
+            next_has_before: has_before,
+            next_before: before_val,
+            has_fell_from: false,
+            fell_from: 0,
+        }
+    }
+    var fell: bool = false
+    var fell_val: u64 = 0
+    if (
+        has_before
+        && !has_compaction
+        && before_val > WORTH_COMPRESSING
+        && doubled_lt_before(used_val, before_val)
+    ) {
+        fell = true
+        fell_val = before_val
+    }
+    return FallStepResult{
+        next_has_before: true,
+        next_before: used_val,
+        has_fell_from: fell,
+        fell_from: fell_val,
+    }
+}
+
+/// Full zero-allocation slice pass mirroring `mark_falls(&mut [TurnGrowth])`.
+/// Computes `n = min(len)` across all 5 slices (zero caller preconditions) and writes
+/// `out_fell_flags[i] = 1` / `out_fell_vals[i] = prior_tokens` when turn `i` experienced
+/// an unreported context drop to strictly less than half of `> 20_000` tokens.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn mark_falls_slices(
+    used_flags: []u8,
+    used_vals: []u64,
+    comp_flags: []u8,
+    out_fell_flags: mut []u8,
+    out_fell_vals: mut []u64,
+) {
+    var n: usize = used_flags.len()
+    if used_vals.len() < n {
+        n = used_vals.len()
+    }
+    if comp_flags.len() < n {
+        n = comp_flags.len()
+    }
+    if out_fell_flags.len() < n {
+        n = out_fell_flags.len()
+    }
+    if out_fell_vals.len() < n {
+        n = out_fell_vals.len()
+    }
+    var has_before: bool = false
+    var before_val: u64 = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant n <= used_flags.len() && n <= used_vals.len() && n <= comp_flags.len()
+    //@ invariant n <= out_fell_flags.len() && n <= out_fell_vals.len()
+    //@ decreases n - i
+    for i < n {
+        let step: FallStepResult = mark_falls_step(
+            has_before,
+            before_val,
+            used_flags[i] != 0,
+            used_vals[i],
+            comp_flags[i] != 0,
+        )
+        has_before = step.next_has_before
+        before_val = step.next_before
+        if step.has_fell_from {
+            out_fell_flags[i] = 1
+            out_fell_vals[i] = step.fell_from
+        } else {
+            out_fell_flags[i] = 0
+            out_fell_vals[i] = 0
+        }
+        i += 1
+    }
+}
