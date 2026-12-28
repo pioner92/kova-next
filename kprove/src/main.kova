@@ -2,6 +2,7 @@
 
 import std
 import std::stdout
+import std::time
 import kova_compiler::checked
 
 fn parse_u32_simple(s: String) ?u32 {
@@ -189,12 +190,27 @@ pub struct CoverageSummary {
     errors: usize = 0,
     vcs_total: usize = 0,
     cache_hits: usize = 0,
+    fn_cache_hits: usize = 0,
+    fn_cache_misses: usize = 0,
+    inflight_hits: usize = 0,
+    solver_runs: usize = 0,
+    affected_selected: usize = 0,
+    affected_skipped: usize = 0,
+    load_ms: i64 = 0,
+    verify_ms: i64 = 0,
     audit_findings: usize = 0,
 }
 
 fn (s: mut CoverageSummary)->record(v: FnVerdict) {
     s.vcs_total += v.vcs_checked
     s.cache_hits += v.cache_hits
+    s.inflight_hits += v.inflight_hits
+    s.solver_runs += v.solver_runs
+    if v.from_fn_cache {
+        s.fn_cache_hits += 1
+    } else if v.kind == VerdictKind.Proved && v.vc_kind == "ok" {
+        s.fn_cache_misses += 1
+    }
     match v.kind {
         VerdictKind.Proved => {
             if v.vc_kind == "ok" {
@@ -217,6 +233,7 @@ pub fn verify_loaded_unit(
     json_mode: bool,
     dump_smt: bool,
     audit_callers: bool,
+    affected_files: []String,
     cert_entries: mut List<CertEntry>,
     cert_deps: mut List<CertDep>,
     summary: mut CoverageSummary,
@@ -237,6 +254,7 @@ pub fn verify_loaded_unit(
             return 4
         }
         LoadResult.Ok => {
+            let t_verify_start: std::Instant = time::monotonic(io)
             let unit: LoadedUnit = own loaded.unit
             let bound: BoundContracts = unit.bind_contracts()
             if bound.errors.len() > 0 {
@@ -252,6 +270,14 @@ pub fn verify_loaded_unit(
                 }
                 return 4
             }
+            let tfp: UnitTypeFingerprints = unit.build_type_fingerprints(bound)
+            let use_affected: bool = affected_files.len() > 0
+            var affected_rows = Set<usize>.new()
+            if use_affected {
+                affected_rows = unit.compute_affected_rows(bound, affected_files, io)
+            }
+            let allow_fn_cache: bool = cfg.use_cache && !dump_smt
+
             var worst: u8 = 0
             var item_count: usize = 0
             var verdicts_by_row = Map<usize, VerdictKind>.new()
@@ -275,8 +301,22 @@ pub fn verify_loaded_unit(
                 if rf == null {
                     continue
                 }
+                if use_affected && !affected_rows.contains(row_idx) {
+                    summary.affected_skipped += 1
+                    continue
+                }
+                if use_affected {
+                    summary.affected_selected += 1
+                }
                 item_count += 1
-                var verdict: FnVerdict = unit.verify_function(bound, row_idx, cfg, io)
+                var verdict: FnVerdict = unit.verify_function_modular(
+                    bound,
+                    tfp,
+                    row_idx,
+                    cfg,
+                    allow_fn_cache,
+                    io,
+                )
                 verdict.file = rf.disk_path.clone()
                 summary->record(verdict)
                 if verdict.kind == VerdictKind.Proved && verdict.vc_kind == "static-effects" {
@@ -321,8 +361,10 @@ pub fn verify_loaded_unit(
                     }
                 }
             }
+            let t_verify_end: std::Instant = time::monotonic(io)
+            summary.verify_ms += (t_verify_end - t_verify_start) / 1ms
 
-            if item_count == 0 {
+            if item_count == 0 && !use_affected {
                 if json_mode {
                     json_items->push(
                         "{\"file\":\"${json_escape(label)}\",\"status\":\"error\",\"detail\":\"no functions or annotated structs found to verify\"}",
@@ -346,6 +388,7 @@ fn verify_file(
     json_mode: bool,
     dump_smt: bool,
     audit_callers: bool,
+    affected_files: []String,
     cert_entries: mut List<CertEntry>,
     cert_deps: mut List<CertDep>,
     summary: mut CoverageSummary,
@@ -353,7 +396,9 @@ fn verify_file(
     audit_json_items: mut List<String>,
     io: std::Io,
 ) u8!std::IoError {
+    let t0: std::Instant = time::monotonic(io)
     let loaded: LoadResult = load_file(file_path, io)
+    summary.load_ms += (time::monotonic(io) - t0) / 1ms
     return try verify_loaded_unit(
         file_path,
         own loaded,
@@ -361,6 +406,7 @@ fn verify_file(
         json_mode,
         dump_smt,
         audit_callers,
+        affected_files,
         mut cert_entries,
         mut cert_deps,
         mut summary,
@@ -376,6 +422,7 @@ fn verify_package(
     json_mode: bool,
     dump_smt: bool,
     audit_callers: bool,
+    affected_files: []String,
     cert_entries: mut List<CertEntry>,
     cert_deps: mut List<CertDep>,
     summary: mut CoverageSummary,
@@ -383,7 +430,9 @@ fn verify_package(
     audit_json_items: mut List<String>,
     io: std::Io,
 ) u8!std::IoError {
+    let t0: std::Instant = time::monotonic(io)
     let loaded: LoadResult = load_package(pkg_dir, io)
+    summary.load_ms += (time::monotonic(io) - t0) / 1ms
     return try verify_loaded_unit(
         pkg_dir,
         own loaded,
@@ -391,6 +440,7 @@ fn verify_package(
         json_mode,
         dump_smt,
         audit_callers,
+        affected_files,
         mut cert_entries,
         mut cert_deps,
         mut summary,
@@ -510,6 +560,7 @@ fn run_diff(
 }
 
 fn main(args: []String, io: std::Io) u8!std::IoError {
+    let t_total_start: std::Instant = time::monotonic(io)
     var timeout_sec: u32 = 5
     var use_cache: bool = true
     var dump_smt: bool = false
@@ -520,6 +571,8 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var fn_filter: ?String = null
     var package_mode: bool = false
     var show_summary: bool = false
+    var show_stats: bool = false
+    var affected_files = List<String>.new()
     var audit_callers: bool = false
     var solver: SolverKind = SolverKind.Z3
     var emit_tests_path: ?String = null
@@ -551,6 +604,16 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             package_mode = true
         } else if a == "--summary" {
             show_summary = true
+        } else if a == "--stats" {
+            show_stats = true
+        } else if a.starts_with("--affected=") {
+            let csv: String = a.trim_prefix("--affected=").clone()
+            for part in csv.split(",") {
+                let tr: String = part.trim().clone()
+                if tr.len() > 0 {
+                    affected_files->push(own tr)
+                }
+            }
         } else if a == "--mutate" {
             mutate_mode = true
         } else if a.starts_with("--fn=") {
@@ -661,6 +724,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 json_mode,
                 dump_smt,
                 audit_callers,
+                affected_files,
                 mut cert_entries,
                 mut cert_deps,
                 mut summary,
@@ -681,6 +745,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 json_mode,
                 dump_smt,
                 audit_callers,
+                affected_files,
                 mut cert_entries,
                 mut cert_deps,
                 mut summary,
@@ -696,14 +761,17 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     }
     var cert_emitted_count: usize = 0
     if emit_cert_path != null {
-        if has_hard_failure {
+        if has_hard_failure || summary.affected_skipped > 0 {
             if !json_mode {
                 try stdout::print(
-                    "CERT_REFUSED: cannot emit proof certificate while refuted/unknown/error verdicts exist\n",
+                    "CERT_REFUSED: cannot emit proof certificate while failures exist or --affected skipped functions\n",
                     io,
                 )
             }
-            return overall
+            if has_hard_failure {
+                return overall
+            }
+            return 4
         }
         try write_proof_cert(cert_entries, cert_deps, cfg, emit_cert_path, io)
         cert_emitted_count = cert_entries.len()
@@ -718,14 +786,28 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             overall = 0
         }
     }
+    var cache_bytes: u64 = 0
+    if cfg.use_cache && (summary.solver_runs > 0 || summary.fn_cache_misses > 0) {
+        cache_bytes = cfg.prune_cache_if_needed(io)
+    } else if show_stats || json_mode {
+        cache_bytes = cfg.measure_cache_bytes(io)
+    }
+    let total_ms: i64 = (time::monotonic(io) - t_total_start) / 1ms
+    let cache_kib: u64 = cache_bytes / 1024
     if !json_mode && (package_mode || show_summary) {
         try stdout::print(
             "COVERAGE [kova=${KPROVE_KOVA_VERSION} target=${host_target_tag()} solver=${cfg.solver.label()}]: smt_proved=${summary.smt_proved} static_only=${summary.static_only} refuted=${summary.refuted} unknown=${summary.unknown} unsupported=${summary.unsupported} error=${summary.errors} vcs=${summary.vcs_total} cached=${summary.cache_hits} audit=${summary.audit_findings} certified=${cert_entries.len()}\n",
             io,
         )
     }
+    if !json_mode && show_stats {
+        try stdout::print(
+            "STATS [total_ms=${total_ms} load_ms=${summary.load_ms} verify_ms=${summary.verify_ms}]: fn_cache_hits=${summary.fn_cache_hits} fn_cache_misses=${summary.fn_cache_misses} vc_cache_hits=${summary.cache_hits} inflight_waits=${summary.inflight_hits} solver_runs=${summary.solver_runs} affected_selected=${summary.affected_selected} affected_skipped=${summary.affected_skipped} cache_kib=${cache_kib}\n",
+            io,
+        )
+    }
     if json_mode {
-        var out = "{\"mode\":\"verify\",\"exit_code\":${overall},\"summary\":{\"kova_version\":\"${KPROVE_KOVA_VERSION}\",\"target\":\"${host_target_tag()}\",\"solver\":\"${cfg.solver.label()}\",\"smt_proved\":${summary.smt_proved},\"static_only\":${summary.static_only},\"refuted\":${summary.refuted},\"unknown\":${summary.unknown},\"unsupported\":${summary.unsupported},\"error\":${summary.errors},\"vcs_total\":${summary.vcs_total},\"cache_hits\":${summary.cache_hits},\"audit_findings\":${summary.audit_findings},\"certified\":${cert_entries.len()}},\"results\":["
+        var out = "{\"mode\":\"verify\",\"exit_code\":${overall},\"summary\":{\"kova_version\":\"${KPROVE_KOVA_VERSION}\",\"target\":\"${host_target_tag()}\",\"solver\":\"${cfg.solver.label()}\",\"smt_proved\":${summary.smt_proved},\"static_only\":${summary.static_only},\"refuted\":${summary.refuted},\"unknown\":${summary.unknown},\"unsupported\":${summary.unsupported},\"error\":${summary.errors},\"vcs_total\":${summary.vcs_total},\"cache_hits\":${summary.cache_hits},\"audit_findings\":${summary.audit_findings},\"certified\":${cert_entries.len()}},\"stats\":{\"total_ms\":${total_ms},\"load_ms\":${summary.load_ms},\"verify_ms\":${summary.verify_ms},\"fn_cache_hits\":${summary.fn_cache_hits},\"fn_cache_misses\":${summary.fn_cache_misses},\"vc_cache_hits\":${summary.cache_hits},\"inflight_waits\":${summary.inflight_hits},\"solver_runs\":${summary.solver_runs},\"affected_selected\":${summary.affected_selected},\"affected_skipped\":${summary.affected_skipped},\"cache_kib\":${cache_kib}},\"results\":["
         for idx, item in json_items {
             if idx > 0 {
                 out->append(",")

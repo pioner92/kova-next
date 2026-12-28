@@ -1,0 +1,725 @@
+//! Modular function-level proof reuse cache (`fn_verdicts/`) and `--affected` reverse dependency
+//! selection (Sprint: Incremental Verification & Modular Proof Reuse).
+//!
+//! Soundness invariants:
+//! - Zero-Z3 static checks (`no_alloc`, `effects`, `must_consume`) ALWAYS run live before consulting
+//!   the function-level cache because they inspect transitive callee bodies.
+//! - Ordinary modular callees contribute ONLY their signature + contracts (`requires`, `ensures`,
+//!   `modifies`, `consumes`) to the caller's fingerprint — editing a callee's body while keeping
+//!   its contract unchanged yields a 100% function-level cache hit for all callers!
+//! - Pure helper predicates referenced inside contracts (`Cexpr.FnCall` / `Cexpr.MethodCall`) AND
+//!   `//@ equivalent` targets DO contribute their full body source transitively, because `kprove`
+//!   inlines their bodies during SMT encoding.
+//! - All struct/enum definitions, struct `//@ invariant`s, and `const` values in the unit are
+//!   hashed into `UnitTypeFingerprints.types_digest` so any type/invariant/const change invalidates.
+//! - Only `VerdictKind.Proved` with `vc_kind == "ok"` is cached at function granularity; `Unknown`,
+//!   `Refuted`, `Error`, and `--no-cache` / `--dump-smt` never hit the function cache.
+
+import std
+import std::crypto
+import std::fs
+import kova_compiler::checked
+
+pub const FN_CACHE_SCHEMA: String = "kprove-fn-v1"
+
+pub struct UnitTypeFingerprints {
+    pub types_digest: String,
+    pub lines_by_src: Map<String, List<String>>,
+}
+
+pub fn (unit: LoadedUnit).build_type_fingerprints(bound: BoundContracts) UnitTypeFingerprints {
+    var lines_by_src = Map<String, List<String>>.new()
+    for rf in unit.root_files {
+        lines_by_src->put(rf.src_name.clone(), split_lines(rf.text))
+    }
+    for ef in unit.extra_files {
+        lines_by_src->put(ef.src_name.clone(), split_lines(ef.text))
+    }
+
+    var h = crypto::Sha256.new()
+    h->update("TYPES-V1\n".bytes())
+
+    // Deterministic sorted struct & enum declarations across the loaded module.
+    var decl_sigs = List<String>.new()
+    for decl in unit.module.type_rows() {
+        if decl.generic || decl.interface_ != null || decl.c_record != null {
+            continue
+        }
+        let full: String = String.over(unit.module.text(decl.name)).clone()
+        let short: String = short_type_name(full)
+        var sig: String = "T:${full}:"
+        if decl.variants != null {
+            sig->append("E[")
+            for v in unit.module.variant_run(decl.variants) {
+                sig->append("${String.over(unit.module.text(v.name))}(")
+                for fld in unit.module.field_run(v.fields) {
+                    sig->append(
+                        "${String.over(unit.module.text(fld.name))}:${unit.type_name(fld.type)},",
+                    )
+                }
+                sig->append(");")
+            }
+            sig->append("]")
+        } else if (
+            decl.fields.count > 0 && decl.slice == null && decl.list == null && decl.array == null
+        ) {
+            sig->append("S[")
+            for fld in unit.module.field_run(decl.fields) {
+                sig->append(
+                    "${String.over(unit.module.text(fld.name))}:${unit.type_name(fld.type)},",
+                )
+            }
+            sig->append("]")
+            let sc: ?StructContracts = bound.by_struct.get(short)
+            if sc != null {
+                for inv in sc.invariants {
+                    sig->append("|INV:${inv.raw}")
+                }
+                if sc.max_size != null {
+                    sig->append("|MAX:${sc.max_size.int_arg}")
+                }
+                if sc.must_consume != null {
+                    sig->append("|MC")
+                }
+            }
+        } else {
+            continue
+        }
+        decl_sigs->push(own sig)
+    }
+    decl_sigs->sort()
+    for s in decl_sigs {
+        h->update(s.bytes())
+        h->update("\n".bytes())
+    }
+
+    var const_sigs = List<String>.new()
+    for kv in bound.const_vals.entries() {
+        const_sigs->push("C:${kv.key}=${kv.value.kind}:${kv.value.smt}")
+    }
+    const_sigs->sort()
+    for s in const_sigs {
+        h->update(s.bytes())
+        h->update("\n".bytes())
+    }
+
+    return UnitTypeFingerprints{
+        types_digest: hex_of_digest(h.digest()),
+        lines_by_src: own lines_by_src,
+    }
+}
+
+fn (unit: LoadedUnit).fn_source_slice(
+    tfp: UnitTypeFingerprints,
+    bound: BoundContracts,
+    fn_row: usize,
+) ?String {
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    if f.loc == null {
+        return null
+    }
+    let ffile: String = String.over(unit.module.text(f.file)).clone()
+    let lines_opt: ?List<String> = tfp.lines_by_src.get(ffile)
+    if lines_opt == null {
+        return null
+    }
+    var start_ln: u32 = f.loc.line
+    let fcs: ?FnContracts = bound.by_fn.get(fn_row)
+    if fcs != null {
+        for c in fcs.requires {
+            if c.line < start_ln {
+                start_ln = c.line
+            }
+        }
+        for c in fcs.ensures {
+            if c.line < start_ln {
+                start_ln = c.line
+            }
+        }
+        for c in fcs.modifies {
+            if c.line < start_ln {
+                start_ln = c.line
+            }
+        }
+        for c in fcs.consumes {
+            if c.line < start_ln {
+                start_ln = c.line
+            }
+        }
+        if fcs.no_alloc != null && fcs.no_alloc.line < start_ln {
+            start_ln = fcs.no_alloc.line
+        }
+        if fcs.no_panic != null && fcs.no_panic.line < start_ln {
+            start_ln = fcs.no_panic.line
+        }
+        if fcs.effects != null && fcs.effects.line < start_ln {
+            start_ln = fcs.effects.line
+        }
+        if fcs.equivalent != null && fcs.equivalent.line < start_ln {
+            start_ln = fcs.equivalent.line
+        }
+    }
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    var end_ln: u32 = f.loc.line
+    if body.end != null {
+        end_ln = body.end.line
+    }
+    if start_ln == 0 || usize(start_ln) > lines_opt.len() {
+        return null
+    }
+    var hi: usize = usize(end_ln)
+    if hi > lines_opt.len() {
+        hi = lines_opt.len()
+    }
+    var out = ""
+    for li in (usize(start_ln) - 1)..<hi {
+        out->append(lines_opt[li])
+        out->append("\n")
+    }
+    return out
+}
+
+fn (unit: LoadedUnit).fn_contract_fingerprint(bound: BoundContracts, fn_row: usize) String {
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    var out: String = "FN:${String.over(unit.module.text(f.name))}"
+    if f.owner != null {
+        out->append("@${short_type_name(String.over(unit.module.text(f.owner)).clone())}")
+    }
+    out->append("(")
+    for pi in 0..<f.params {
+        let ploc: checked::Local = unit.module.bodies.local(body, pi)
+        let pname: String = String.over(unit.module.text(ploc.name)).clone()
+        out->append("${pname}:${unit.type_name(ploc.type)}")
+        if ploc.by_ref {
+            out->append("&")
+        }
+        if !ploc.read_only {
+            out->append("!")
+        }
+        if ploc.own_ {
+            out->append("^")
+        }
+        out->append(",")
+    }
+    out->append(")->")
+    if f.ret != null {
+        out->append(unit.type_name(f.ret))
+    } else {
+        out->append("void")
+    }
+    let fcs: ?FnContracts = bound.by_fn.get(fn_row)
+    if fcs != null {
+        for r in fcs.requires {
+            out->append("|REQ:${r.raw}")
+        }
+        for e in fcs.ensures {
+            out->append("|ENS:${e.raw}")
+        }
+        for m in fcs.modifies {
+            out->append("|MOD:${m.raw}")
+        }
+        for c in fcs.consumes {
+            out->append("|CON:${c.raw}")
+        }
+    }
+    return out
+}
+
+fn (a: Carena).collect_contract_helper_names(expr_id: usize, out: mut Set<String>) {
+    let node: Cexpr = a.nodes[expr_id]
+    match node {
+        Cexpr.Old => a.collect_contract_helper_names(node.inner, mut out)
+        Cexpr.Quant => {
+            a.collect_contract_helper_names(node.lo, mut out)
+            a.collect_contract_helper_names(node.hi, mut out)
+            a.collect_contract_helper_names(node.body, mut out)
+        }
+        Cexpr.Unary => a.collect_contract_helper_names(node.operand, mut out)
+        Cexpr.Binary => {
+            a.collect_contract_helper_names(node.lhs, mut out)
+            a.collect_contract_helper_names(node.rhs, mut out)
+        }
+        Cexpr.Len => a.collect_contract_helper_names(node.target, mut out)
+        Cexpr.Field => a.collect_contract_helper_names(node.target, mut out)
+        Cexpr.Index => {
+            a.collect_contract_helper_names(node.target, mut out)
+            a.collect_contract_helper_names(node.index, mut out)
+        }
+        Cexpr.FnCall => {
+            out->add(node.name.clone())
+            for k in 0..<node.arg_count {
+                a.collect_contract_helper_names(a.arg_pool[node.arg_start + k], mut out)
+            }
+        }
+        Cexpr.MethodCall => {
+            out->add(node.method.clone())
+            a.collect_contract_helper_names(node.target, mut out)
+            for k in 0..<node.arg_count {
+                a.collect_contract_helper_names(a.arg_pool[node.arg_start + k], mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (unit: LoadedUnit).collect_inlined_body_rows(
+    bound: BoundContracts,
+    fn_row: usize,
+    helper_names: Set<String>,
+    out_rows: mut Set<usize>,
+    depth: u32,
+) {
+    if depth > 4 || helper_names.len() == 0 {
+        return
+    }
+    let all_fns: []checked::Function = unit.module.function_rows()
+    var next_names = Set<String>.new()
+    for ri, cand in all_fns {
+        if cand.in_std || cand.generic || ri == fn_row || out_rows.contains(ri) {
+            continue
+        }
+        let cname: String = String.over(unit.module.text(cand.name)).clone()
+        if helper_names.contains(cname) {
+            out_rows->add(ri)
+            // Also pull in any direct calls made inside the inlined helper body!
+            let cbody: checked::Body = unit.module.bodies.body(cand.body)
+            var csites = List<DirectCallSite>.new()
+            unit.collect_direct_calls_stmts(cbody.stmts, mut csites)
+            for s in csites {
+                if !out_rows.contains(s.target_row) {
+                    let tf: checked::Function = all_fns[s.target_row]
+                    next_names->add(String.over(unit.module.text(tf.name)).clone())
+                }
+            }
+        }
+    }
+    if next_names.len() > 0 {
+        unit.collect_inlined_body_rows(bound, fn_row, next_names, mut out_rows, depth + 1)
+    }
+}
+
+pub fn (unit: LoadedUnit).fn_modular_key(
+    bound: BoundContracts,
+    tfp: UnitTypeFingerprints,
+    fn_row: usize,
+    cfg: SmtConfig,
+) ?String {
+    let self_src: ?String = unit.fn_source_slice(tfp, bound, fn_row)
+    if self_src == null {
+        return null
+    }
+    var h = crypto::Sha256.new()
+    h->update("${FN_CACHE_SCHEMA}\n".bytes())
+    h->update("KOVA:${KPROVE_KOVA_VERSION}\n".bytes())
+    h->update("TARGET:${host_target_tag()}\n".bytes())
+    h->update("SOLVER:${cfg.solver.label()}\n".bytes())
+    h->update("Z3:${cfg.z3_version}\n".bytes())
+    h->update("CVC5:${cfg.cvc5_version}\n".bytes())
+    h->update("TO:${cfg.timeout_sec}\n".bytes())
+    h->update("TYPES:${tfp.types_digest}\n".bytes())
+    h->update("SELF_SIG:${unit.fn_contract_fingerprint(bound, fn_row)}\n".bytes())
+    h->update("SELF_SRC:\n".bytes())
+    h->update(self_src.bytes())
+    h->update("\nEND_SELF\n".bytes())
+
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    var sites = List<DirectCallSite>.new()
+    unit.collect_direct_calls_stmts(body.stmts, mut sites)
+
+    var callee_rows = Set<usize>.new()
+    var callee_sigs = List<String>.new()
+    var helper_names = Set<String>.new()
+    var inlined_body_rows = Set<usize>.new()
+
+    // Collect pure helper predicate names referenced in own contracts or struct invariants.
+    let fcs_opt: ?FnContracts = bound.by_fn.get(fn_row)
+    if fcs_opt != null {
+        for c in fcs_opt.requires {
+            bound.arena.collect_contract_helper_names(c.expr, mut helper_names)
+        }
+        for c in fcs_opt.ensures {
+            bound.arena.collect_contract_helper_names(c.expr, mut helper_names)
+        }
+        for c in fcs_opt.asserts {
+            bound.arena.collect_contract_helper_names(c.expr, mut helper_names)
+        }
+        for c in fcs_opt.invariants {
+            bound.arena.collect_contract_helper_names(c.expr, mut helper_names)
+        }
+        for c in fcs_opt.decreases {
+            bound.arena.collect_contract_helper_names(c.expr, mut helper_names)
+        }
+        if fcs_opt.equivalent != null {
+            helper_names->add(fcs_opt.equivalent.text_arg.clone())
+        }
+    }
+    for kv in bound.by_struct.entries() {
+        for inv in kv.value.invariants {
+            bound.arena.collect_contract_helper_names(inv.expr, mut helper_names)
+        }
+    }
+
+    // Ordinary callees: hash ONLY signature + contracts (NOT body!) for modular proof reuse.
+    for site in sites {
+        if site.target_row == fn_row || callee_rows.contains(site.target_row) {
+            continue
+        }
+        callee_rows->add(site.target_row)
+        callee_sigs->push(unit.fn_contract_fingerprint(bound, site.target_row))
+        let cfcs: ?FnContracts = bound.by_fn.get(site.target_row)
+        if cfcs != null {
+            for c in cfcs.requires {
+                bound.arena.collect_contract_helper_names(c.expr, mut helper_names)
+            }
+            for c in cfcs.ensures {
+                bound.arena.collect_contract_helper_names(c.expr, mut helper_names)
+            }
+        }
+    }
+    callee_sigs->sort()
+    for cs in callee_sigs {
+        h->update("CALLEE:${cs}\n".bytes())
+    }
+
+    // Inlined pure contract predicates & `//@ equivalent` refs MUST hash full body source!
+    unit.collect_inlined_body_rows(bound, fn_row, helper_names, mut inlined_body_rows, 0)
+    var inlined_srcs = List<String>.new()
+    for ri in 0..<unit.module.function_rows().len() {
+        if inlined_body_rows.contains(ri) {
+            let bsrc: ?String = unit.fn_source_slice(tfp, bound, ri)
+            if bsrc == null {
+                return null
+            }
+            inlined_srcs->push("INLINED#${ri}:${bsrc}")
+        }
+    }
+    for isrc in inlined_srcs {
+        h->update(isrc.bytes())
+        h->update("\n".bytes())
+    }
+
+    return hex_of_digest(h.digest())
+}
+
+pub fn (cfg: SmtConfig).fn_cache_lookup(
+    key: String,
+    fn_name: String,
+    file: String,
+    line: u32,
+    col: u32,
+    io: std::Io,
+) ?FnVerdict {
+    if !cfg.use_cache || cfg.cache_dir == null {
+        return null
+    }
+    let path: String = "${cfg.cache_dir}/fn_verdicts/${key}.v1"
+    var reader: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if reader.error != null {
+        return null
+    }
+    let content: String!std::IoError = reader->read_all(4096, io)
+    if content.error != null {
+        return null
+    }
+    let lines: List<String> = split_lines_simple(content)
+    if lines.len() < 2 || lines[0].trim() != "PROVED_OK" {
+        return null
+    }
+    let vcs_opt: ?u32 = parse_u32_simple(lines[1].trim().clone())
+    if vcs_opt == null {
+        return null
+    }
+    let vcs_n: usize = usize(vcs_opt)
+    return FnVerdict{
+        fn_name: fn_name.clone(),
+        file: file.clone(),
+        line: line,
+        col: col,
+        kind: VerdictKind.Proved,
+        vc_kind: "ok",
+        condition: "",
+        detail: "all ${vcs_n} VCs proved (modular fn-cache hit)",
+        vcs_checked: vcs_n,
+        cache_hits: vcs_n,
+        from_fn_cache: true,
+        model: List<CounterexampleItem>.new(),
+        smt_script: "",
+        ..
+    }
+}
+
+pub fn (cfg: SmtConfig).fn_cache_store(key: String, v: FnVerdict, io: std::Io) {
+    if !cfg.use_cache || cfg.cache_dir == null {
+        return
+    }
+    if v.kind != VerdictKind.Proved || v.vc_kind != "ok" {
+        return
+    }
+    let path: String = "${cfg.cache_dir}/fn_verdicts/${key}.v1"
+    let payload: String = "PROVED_OK\n${v.vcs_checked}\n"
+    var draft: fs::Draft!std::IoError = fs::Draft.open(path, io)
+    if draft.error != null {
+        return
+    }
+    let wr: !std::IoError = draft->write(payload.bytes(), io)
+    if wr.error != null {
+        (own draft).discard()
+        return
+    }
+    let fin: !std::IoError = (own draft).finish(io)
+    if fin.error != null {
+        return
+    }
+}
+
+/// Runs zero-Z3 static checks LIVE first (for transitive soundness across callee body changes),
+/// then consults the modular function-level cache before falling back to full SMT verification.
+pub fn (unit: LoadedUnit).verify_function_modular(
+    bound: BoundContracts,
+    tfp: UnitTypeFingerprints,
+    fn_row: usize,
+    cfg: SmtConfig,
+    allow_fn_cache: bool,
+    io: std::Io,
+) FnVerdict {
+    if !allow_fn_cache || !cfg.use_cache {
+        return unit.verify_function(bound, fn_row, cfg, io)
+    }
+    let f: checked::Function = unit.module.function_rows()[fn_row]
+    var fn_name: String = String.over(unit.module.text(f.name)).clone()
+    if f.owner != null {
+        let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+        fn_name = "${ow}.${fn_name}"
+    }
+    var fn_line: u32 = 1
+    var fn_col: u32 = 1
+    if f.loc != null {
+        fn_line = f.loc.line
+        fn_col = f.loc.col
+    }
+    let fcs_opt: ?FnContracts = bound.by_fn.get(fn_row)
+
+    // Always run zero-Z3 static checks live so transitive body edits cannot bypass them.
+    if fcs_opt != null && fcs_opt.no_alloc != null {
+        let alloc_iss: ?StaticIssue = unit.check_fn_no_alloc(fn_row)
+        if alloc_iss != null {
+            return unit.verify_function(bound, fn_row, cfg, io)
+        }
+    }
+    if fcs_opt != null && fcs_opt.effects != null {
+        let eff_iss: ?StaticIssue = unit.check_fn_effects(fn_row, fcs_opt.effects.list_arg)
+        if eff_iss != null {
+            return unit.verify_function(bound, fn_row, cfg, io)
+        }
+    }
+    let lin_iss: ?StaticIssue = unit.check_fn_must_consume(bound, fn_row)
+    if lin_iss != null {
+        return unit.verify_function(bound, fn_row, cfg, io)
+    }
+
+    let fn_key: ?String = unit.fn_modular_key(bound, tfp, fn_row, cfg)
+    if fn_key != null {
+        let cached: ?FnVerdict = cfg.fn_cache_lookup(
+            fn_key,
+            fn_name,
+            unit.path,
+            fn_line,
+            fn_col,
+            io,
+        )
+        if cached != null {
+            return cached
+        }
+    }
+
+    let verdict: FnVerdict = unit.verify_function(bound, fn_row, cfg, io)
+    if fn_key != null && verdict.kind == VerdictKind.Proved && verdict.vc_kind == "ok" {
+        cfg.fn_cache_store(fn_key, verdict, io)
+    }
+    return verdict
+}
+
+/// Conservative reverse dependency selection for `--affected=<file1,file2,...>`.
+/// Includes every function in changed files, every transitive caller of those functions,
+/// every function referencing a changed predicate/`equivalent`, and conservatively all root
+/// functions if any changed file defines structs/enums/constants.
+pub fn (unit: LoadedUnit).compute_affected_rows(
+    bound: BoundContracts,
+    changed_paths: []String,
+    io: std::Io,
+) Set<usize> {
+    var changed_canon = Set<String>.new()
+    for p in changed_paths {
+        changed_canon->add(canonical_path(p, io))
+    }
+
+    var changed_src_names = Set<String>.new()
+    var changed_struct_names = Set<String>.new()
+    var changed_const_names = Set<String>.new()
+    for rf in unit.root_files {
+        if changed_canon.contains(canonical_path(rf.disk_path, io)) {
+            changed_src_names->add(rf.src_name.clone())
+            for st in rf.structs {
+                changed_struct_names->add(st.name.clone())
+            }
+            var c_tmp = Map<String, ConstInfo>.new()
+            scan_source_consts(rf.text, mut c_tmp)
+            for kv in c_tmp.entries() {
+                changed_const_names->add(kv.key.clone())
+            }
+        }
+    }
+    for ef in unit.extra_files {
+        if ef.disk_path.len() > 0 && changed_canon.contains(canonical_path(ef.disk_path, io)) {
+            changed_src_names->add(ef.src_name.clone())
+            for st in ef.structs {
+                changed_struct_names->add(st.name.clone())
+            }
+            var c_tmp = Map<String, ConstInfo>.new()
+            scan_source_consts(ef.text, mut c_tmp)
+            for kv in c_tmp.entries() {
+                changed_const_names->add(kv.key.clone())
+            }
+        }
+    }
+
+    let all_fns: []checked::Function = unit.module.function_rows()
+    var affected = Set<usize>.new()
+
+    // Build reverse call graph + contract-helper reverse edges + surgical struct-type usage seeds.
+    var rev_callers = Map<usize, List<usize>>.new()
+    var changed_names = Set<String>.new()
+    for ri, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let ff: String = String.over(unit.module.text(f.file)).clone()
+        var seeded: bool = changed_src_names.contains(ff)
+        if !seeded && changed_struct_names.len() > 0 {
+            if f.owner != null {
+                let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+                if changed_struct_names.contains(ow) {
+                    seeded = true
+                }
+            }
+            if !seeded && f.ret != null {
+                let rn: String = short_type_name(unit.type_name(f.ret))
+                if changed_struct_names.contains(rn) {
+                    seeded = true
+                }
+            }
+            if !seeded {
+                let b_chk: checked::Body = unit.module.bodies.body(f.body)
+                for li in 0..<b_chk.locals.count {
+                    let loc: checked::Local = unit.module.bodies.local(b_chk, li)
+                    let ln: String = short_type_name(unit.type_name(loc.type))
+                    if changed_struct_names.contains(ln) {
+                        seeded = true
+                        break
+                    }
+                }
+            }
+        }
+        if seeded {
+            affected->add(ri)
+            changed_names->add(String.over(unit.module.text(f.name)).clone())
+        }
+        let body: checked::Body = unit.module.bodies.body(f.body)
+        var sites = List<DirectCallSite>.new()
+        unit.collect_direct_calls_stmts(body.stmts, mut sites)
+        for s in sites {
+            let ex: ?mut List<usize> = mut rev_callers->get(s.target_row)
+            if ex != null {
+                ex->push(ri)
+            } else {
+                var lst = List<usize>.new()
+                lst->push(ri)
+                rev_callers->put(s.target_row, own lst)
+            }
+        }
+    }
+    // If a changed file declared top-level constants, also seed functions whose contracts reference them.
+    if changed_const_names.len() > 0 {
+        for ri, f in all_fns {
+            if f.in_std || f.loc == null || affected.contains(ri) {
+                continue
+            }
+            let fcs: ?FnContracts = bound.by_fn.get(ri)
+            if fcs != null && (fcs.requires.len() > 0 || fcs.ensures.len() > 0) {
+                for cname in changed_const_names.items() {
+                    var mentions: bool = false
+                    for c in fcs.requires {
+                        if c.raw.contains(cname) {
+                            mentions = true
+                            break
+                        }
+                    }
+                    if !mentions {
+                        for c in fcs.ensures {
+                            if c.raw.contains(cname) {
+                                mentions = true
+                                break
+                            }
+                        }
+                    }
+                    if mentions {
+                        affected->add(ri)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Seed callers whose `//@` contracts or `//@ equivalent` reference a changed helper name.
+    for ri, f in all_fns {
+        if f.in_std || f.loc == null || affected.contains(ri) {
+            continue
+        }
+        let fcs: ?FnContracts = bound.by_fn.get(ri)
+        if fcs == null {
+            continue
+        }
+        var refs = Set<String>.new()
+        for c in fcs.requires {
+            bound.arena.collect_contract_helper_names(c.expr, mut refs)
+        }
+        for c in fcs.ensures {
+            bound.arena.collect_contract_helper_names(c.expr, mut refs)
+        }
+        if fcs.equivalent != null {
+            refs->add(fcs.equivalent.text_arg.clone())
+        }
+        for nm in refs.items() {
+            if changed_names.contains(nm) {
+                affected->add(ri)
+                break
+            }
+        }
+    }
+
+    // BFS transitive reverse callers.
+    var queue = List<usize>.new()
+    for ri in 0..<all_fns.len() {
+        if affected.contains(ri) {
+            queue->push(ri)
+        }
+    }
+    var qi: usize = 0
+    for qi < queue.len() {
+        let cur: usize = queue[qi]
+        qi += 1
+        let callers: ?List<usize> = rev_callers.get(cur)
+        if callers != null {
+            for cr in callers {
+                if !affected.contains(cr) {
+                    affected->add(cr)
+                    queue->push(cr)
+                }
+            }
+        }
+    }
+    return affected
+}

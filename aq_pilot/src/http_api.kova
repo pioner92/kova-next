@@ -3,6 +3,8 @@
 import aq_core
 import yyjson
 import std
+import std::json
+import std::serde
 
 pub struct HttpRequest {
     pub method: String,
@@ -27,13 +29,11 @@ fn finalize_writer(status: u16, w: yyjson::JsonWriter) HttpResponse {
 }
 
 pub fn json_error(status: u16, code: String) HttpResponse {
-    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
-    if w.error != null {
+    let encoded_code: String!serde::SerializeError = json::serialize(code)
+    if encoded_code.error != null {
         return HttpResponse{ status: status, body: """{"ok":false,"error":"internal_error"}""" }
     }
-    w->set_bool("ok", false)
-    w->set_str("error", code)
-    return finalize_writer(status, w)
+    return HttpResponse{ status: status, body: """{"ok":false,"error":${encoded_code}}""" }
 }
 
 fn (err: StoreError).to_http_response() HttpResponse {
@@ -108,13 +108,7 @@ fn opt_bool_field(doc: yyjson::JsonDoc, key: String, fallback: bool) bool!yyjson
 }
 
 fn handle_health() HttpResponse {
-    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
-    if w.error != null {
-        return json_error(500, "json_encode_failed")
-    }
-    w->set_bool("ok", true)
-    w->set_str("service", "aq_pilot")
-    return finalize_writer(200, w)
+    return HttpResponse{ status: 200, body: """{"ok":true,"service":"aq_pilot"}""" }
 }
 
 fn (s: mut AqStore)->handle_authorize(body: String) HttpResponse {
@@ -279,8 +273,17 @@ fn (s: mut AqStore)->handle_message(body: String) HttpResponse {
     return finalize_writer(200, w)
 }
 
-/// Applies Z3-proved security gates (`Host`, `Origin`, body size) BEFORE route dispatch.
-pub fn (s: mut AqStore)->dispatch_http_request(req: HttpRequest) HttpResponse {
+fn strip_query(path: String) String {
+    let q_cut: ?std::Cut = path.cut("?")
+    if q_cut != null {
+        return q_cut.before.clone()
+    }
+    return path.clone()
+}
+
+/// Pure Z3-proved security gates (`Host`, `Origin`, body size) + stateless route/method checks.
+/// Returns `null` when a validated mutating API route should proceed to the stateful handler.
+pub fn (req: HttpRequest).check_http_pre_dispatch() ?HttpResponse {
     let host_ok: bool = is_loopback_host(req.host)
     let mutating: bool = is_mutating_method(req.method)
     let sec: u16 = check_request_security(
@@ -303,36 +306,36 @@ pub fn (s: mut AqStore)->dispatch_http_request(req: HttpRequest) HttpResponse {
         return json_error(413, "payload_too_large")
     }
 
-    let route_path: String
-    let q_cut: ?std::Cut = req.path.cut("?")
-    if q_cut != null {
-        route_path = q_cut.before
-    } else {
-        route_path = req.path
-    }
-
+    let route_path: String = strip_query(req.path)
     if route_path == "/v1/health" {
         if req.method != "GET" {
             return json_error(405, "method_not_allowed")
         }
         return handle_health()
     }
-    if route_path == "/v1/authorize" {
+    if route_path == "/v1/authorize" || route_path == "/v1/report" || route_path == "/v1/message" {
         if req.method != "POST" {
             return json_error(405, "method_not_allowed")
         }
+        return null
+    }
+    return json_error(404, "not_found")
+}
+
+/// Applies Z3-proved security gates (`Host`, `Origin`, body size) BEFORE route dispatch.
+pub fn (s: mut AqStore)->dispatch_http_request(req: HttpRequest) HttpResponse {
+    let early: ?HttpResponse = req.check_http_pre_dispatch()
+    if early != null {
+        return early
+    }
+    let route_path: String = strip_query(req.path)
+    if route_path == "/v1/authorize" {
         return s->handle_authorize(req.body)
     }
     if route_path == "/v1/report" {
-        if req.method != "POST" {
-            return json_error(405, "method_not_allowed")
-        }
         return s->handle_report(req.body)
     }
     if route_path == "/v1/message" {
-        if req.method != "POST" {
-            return json_error(405, "method_not_allowed")
-        }
         return s->handle_message(req.body)
     }
     return json_error(404, "not_found")

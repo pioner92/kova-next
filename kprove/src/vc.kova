@@ -23,6 +23,9 @@ pub struct FnVerdict {
     pub detail: String,
     pub vcs_checked: usize,
     pub cache_hits: usize = 0,
+    pub inflight_hits: usize = 0,
+    pub solver_runs: usize = 0,
+    pub from_fn_cache: bool = false,
     pub model: List<CounterexampleItem>,
     pub smt_script: String,
 }
@@ -4288,6 +4291,8 @@ pub fn (unit: LoadedUnit).verify_function(
 
     // Vacuity check (Stage 1.7 + Stage 2 struct invariants): contradictory assumptions cannot vacuously prove anything
     var cache_hits: usize = 0
+    var inflight_hits: usize = 0
+    var solver_runs: usize = 0
     let need_vac_check: bool = (
         has_struct_inv_assumptions || (fcs_opt != null && fcs_opt.requires.len() > 0)
     )
@@ -4295,6 +4300,11 @@ pub fn (unit: LoadedUnit).verify_function(
         let vac: SmtResult = check_satisfiable(ctx.decls, ctx.facts, cfg, io)
         if vac.from_cache {
             cache_hits += 1
+            if vac.from_inflight {
+                inflight_hits += 1
+            }
+        } else {
+            solver_runs += 1
         }
         if vac.status == SmtStatus.Refuted {
             var vline: u32 = fn_line
@@ -4314,8 +4324,11 @@ pub fn (unit: LoadedUnit).verify_function(
                 detail: vac.detail.clone(),
                 vcs_checked: 1,
                 cache_hits: cache_hits,
+                inflight_hits: inflight_hits,
+                solver_runs: solver_runs,
                 model: List<CounterexampleItem>.new(),
                 smt_script: own vac.script,
+                ..
             }
         }
         if vac.status == SmtStatus.Unknown {
@@ -4330,8 +4343,11 @@ pub fn (unit: LoadedUnit).verify_function(
                 detail: vac.detail.clone(),
                 vcs_checked: 1,
                 cache_hits: cache_hits,
+                inflight_hits: inflight_hits,
+                solver_runs: solver_runs,
                 model: List<CounterexampleItem>.new(),
                 smt_script: own vac.script,
+                ..
             }
         }
     }
@@ -4492,6 +4508,11 @@ pub fn (unit: LoadedUnit).verify_function(
         )
         if res.from_cache {
             cache_hits += 1
+            if res.from_inflight {
+                inflight_hits += 1
+            }
+        } else {
+            solver_runs += 1
         }
         if res.status == SmtStatus.Refuted {
             return FnVerdict{
@@ -4505,8 +4526,11 @@ pub fn (unit: LoadedUnit).verify_function(
                 detail: "counterexample found",
                 vcs_checked: checked_count,
                 cache_hits: cache_hits,
+                inflight_hits: inflight_hits,
+                solver_runs: solver_runs,
                 model: own res.model,
                 smt_script: own res.script,
+                ..
             }
         }
         if res.status == SmtStatus.Unknown {
@@ -4521,8 +4545,11 @@ pub fn (unit: LoadedUnit).verify_function(
                 detail: res.detail.clone(),
                 vcs_checked: checked_count,
                 cache_hits: cache_hits,
+                inflight_hits: inflight_hits,
+                solver_runs: solver_runs,
                 model: List<CounterexampleItem>.new(),
                 smt_script: own res.script,
+                ..
             }
         }
     }
@@ -4538,7 +4565,10 @@ pub fn (unit: LoadedUnit).verify_function(
         detail: "all ${checked_count} VCs proved (${cache_hits} cached)",
         vcs_checked: checked_count,
         cache_hits: cache_hits,
+        inflight_hits: inflight_hits,
+        solver_runs: solver_runs,
         model: List<CounterexampleItem>.new(),
         smt_script: "",
+        ..
     }
 }

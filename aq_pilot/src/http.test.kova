@@ -1,24 +1,57 @@
-//! End-to-end loopback TCP HTTP/1.1 + yyjson + Z3-proved aq_core + SQLite WAL integration tests.
+//! Pure and `testing::World` simulated-TCP HTTP/1.1 security-gate & framing tests.
 
 import std
 import std::ascii
-import std::fs
+import std::json
 import std::net
+import std::serde
 import std::testing
-import yyjson
+import std::time
 
 fn expect_no_cors(raw_headers: String) {
     testing::expect(!ascii::lower(raw_headers).contains("access-control-allow-origin"))
 }
 
+fn json_field_bool(val: json::Value, key: String) ?bool {
+    let f: ?json::Value = val.get(key)
+    if f == null {
+        return null
+    }
+    return f.boolean()
+}
+
+fn json_field_str(val: json::Value, key: String) ?String {
+    let f: ?json::Value = val.get(key)
+    if f == null {
+        return null
+    }
+    let s: ?String = f.text()
+    if s == null {
+        return null
+    }
+    return s.clone()
+}
+
+fn json_field_num(val: json::Value, key: String) ?String {
+    let f: ?json::Value = val.get(key)
+    if f == null {
+        return null
+    }
+    let n: ?String = f.number()
+    if n == null {
+        return null
+    }
+    return n.clone()
+}
+
 fn (resp: ClientHttpResponse).expect_json_error(want_status: u16, want_err: String) {
     testing::expect(resp.status == want_status)
     expect_no_cors(resp.raw_headers)
-    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(resp.body)
+    let doc: json::Value!serde::DocumentError = json::deserialize<json::Value>(resp.body.clone())
     testing::expect(doc.error == null)
     if doc.error == null {
-        testing::expect(doc.get_bool("ok") == false)
-        testing::expect(doc.get_str("error") == want_err)
+        testing::expect(json_field_bool(doc, "ok") == false)
+        testing::expect(json_field_str(doc, "error") == want_err)
     }
 }
 
@@ -28,6 +61,34 @@ fn get_host(port: u16, path: String, host: String, io: std::Io) ClientHttpRespon
 
 fn post_json(port: u16, path: String, body: String, io: std::Io) ClientHttpResponse!std::IoError {
     return try send_loopback_http(port, "POST", path, "127.0.0.1:${port}", null, body, io)
+}
+
+fn send_split_post(
+    port: u16,
+    path: String,
+    host: String,
+    body: String,
+    io: std::Io,
+) ClientHttpResponse!std::IoError {
+    var conn: net::Connection = try net::Connection.open("127.0.0.1:${port}", io)
+    let head = "POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    try conn->write(head, io)
+    try time::sleep(1ms, io)
+    let bytes: []u8 = body.bytes()
+    let mid: usize = bytes.len() / 2
+    try conn->write(String.over(bytes[0..<mid]), io)
+    try time::sleep(1ms, io)
+    try conn->write(String.over(bytes[mid..<bytes.len()]), io)
+    var raw = ""
+    var buf = [4096]u8.filled(0)
+    for {
+        let got: ?[]u8 = try conn->read(mut buf, io)
+        if got == null {
+            break
+        }
+        raw->append(String.over(got))
+    }
+    return parse_client_response(raw)
 }
 
 test "http_security pure helpers cover loopback hosts, origins, sizes, and status texts" {
@@ -73,7 +134,19 @@ test "http_security pure helpers cover loopback hosts, origins, sizes, and statu
     testing::expect(parse_content_length("12x") == null)
 }
 
-fn run_security_client(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
+fn (req: HttpRequest).dispatch_pure_security_probe() HttpResponse {
+    let early: ?HttpResponse = req.check_http_pre_dispatch()
+    if early != null {
+        return early
+    }
+    let parsed: json::Value!serde::DocumentError = json::deserialize<json::Value>(req.body.clone())
+    if parsed.error != null {
+        return json_error(400, "invalid_json")
+    }
+    return HttpResponse{ status: 200, body: """{"ok":true}""" }
+}
+
+fn run_security_checks(port: u16, io: std::Io) !std::IoError {
     let host = "127.0.0.1:${port}"
 
     // 1-3: Bad Host, spoofed subdomain, and missing Host -> 403
@@ -82,8 +155,8 @@ fn run_security_client(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
         403,
         "forbidden_host",
     )
-    let raw_no_host = "GET /v1/health HTTP/1.1\r\nConnection: close\r\n\r\n"
-    parse_client_response(try send_raw_loopback(port, raw_no_host, io)).expect_json_error(
+    let no_host = "GET /v1/health HTTP/1.1\r\nConnection: close\r\n\r\n"
+    parse_client_response(try send_raw_loopback(port, no_host, io)).expect_json_error(
         403,
         "forbidden_host",
     )
@@ -120,15 +193,27 @@ fn run_security_client(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
     let r_v6: ClientHttpResponse = try get_host(port, "/v1/health", "[::1]:${port}", io)
     testing::expect(r_v6.status == 200)
     expect_no_cors(r_v6.raw_headers)
+}
 
+fn run_pure_security_client(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
+    try run_security_checks(port, io)
+    let split_body = """{"agent_kind":"worker","tool_name":"backlog_list"}"""
+    let r_split: ClientHttpResponse = try send_split_post(
+        port,
+        "/v1/authorize",
+        "127.0.0.1:${port}",
+        split_body,
+        io,
+    )
+    testing::expect(r_split.status == 200)
+    expect_no_cors(r_split.raw_headers)
     stop.request()
 }
 
-test "live loopback HTTP security gates enforce Host, Origin, no CORS, 413, 400, 404, 405" (
-    io: std::Io,
+test "simulated TCP HTTP security gates enforce Host, Origin, no CORS, 413, 400, 404, 405" (
+    sim: testing::World,
 ) {
-    let io_test: std::Io = io.within(10s)
-    var store: AqStore = try AqStore.open_memory()
+    let io_test: std::Io = sim.io().within(10s)
     var listener: net::Listener = try bind_loopback(0, io_test)
     let port: u16 = listener.port()
     testing::expect(port > 0)
@@ -136,232 +221,13 @@ test "live loopback HTTP security gates enforce Host, Origin, no CORS, 413, 400,
     let stop = std::Stop.new()
     var served: u32 = 0
     taskgroup (io_test) {
-        try spawn run_security_client(port, stop, io_test)
-        served = try store->serve_until_stop(mut listener, stop, io_test)
+        try spawn run_pure_security_client(port, stop, io_test)
+        served = try serve_handler_until_stop(
+            mut listener,
+            stop,
+            HttpRequest.dispatch_pure_security_probe,
+            io_test,
+        )
     }
-    testing::expect(served == 10)
-}
-
-fn (s: mut AqStore)->setup_http_e2e() !StoreError {
-    try s->create_project("proj-a", "Alpha", 1000)
-    try s->create_project("proj-b", "Beta", 1000)
-    try s->create_agent("ag-worker", "proj-a", "worker", "Builder", null, 1000)
-    try s->create_agent("ag-worker-2", "proj-a", "worker", "Builder 2", null, 1000)
-    try s->create_agent("ag-coord", "proj-a", "project_orchestrator", "Chief", null, 1000)
-    try s->create_agent("ag-assist", null, "personal_assistant", "Assistant", null, 1000)
-    try s->create_agent("ag-archived", "proj-a", "project_orchestrator", "Old", 1500, 1000)
-    try s->start_execution("exec-1", "ag-worker", 1100)
-    try s->start_execution("exec-2", "ag-worker-2", 1100)
-    try s->create_team_run("run-1", "proj-a", "HTTP E2E Run", 100, 1100)
-    try s->create_step_attempt(
-        "att-1",
-        "run-1",
-        "step-build",
-        "lane-1",
-        "entry-1",
-        "main",
-        1,
-        1,
-        "ag-worker",
-        "exec-1",
-        "running",
-        null,
-        1100,
-    )
-    // Superseded pair: att-sup-2 (attempt_no=2) supersedes att-sup-1 (attempt_no=1)
-    try s->create_step_attempt(
-        "att-sup-1",
-        "run-1",
-        "step-sup",
-        "lane-2",
-        "entry-2",
-        "main",
-        1,
-        1,
-        "ag-worker-2",
-        "exec-2",
-        "running",
-        null,
-        1100,
-    )
-    try s->create_step_attempt(
-        "att-sup-2",
-        "run-1",
-        "step-sup",
-        "lane-2",
-        "entry-2",
-        "main",
-        1,
-        2,
-        "ag-worker-2",
-        "exec-2",
-        "running",
-        null,
-        1150,
-    )
-}
-
-fn check_auth_http(
-    port: u16,
-    body: String,
-    want_allowed: bool,
-    want_reason: String,
-    io: std::Io,
-) !std::IoError {
-    let resp: ClientHttpResponse = try post_json(port, "/v1/authorize", body, io)
-    testing::expect(resp.status == 200)
-    expect_no_cors(resp.raw_headers)
-    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(resp.body)
-    testing::expect(doc.error == null)
-    if doc.error == null {
-        testing::expect(doc.get_bool("ok") == true)
-        testing::expect(doc.get_bool("allowed") == want_allowed)
-        testing::expect(doc.get_str("reason") == want_reason)
-    }
-}
-
-fn send_split_post(
-    port: u16,
-    path: String,
-    host: String,
-    body: String,
-    io: std::Io,
-) ClientHttpResponse!std::IoError {
-    var conn: net::Connection = try net::Connection.open("127.0.0.1:${port}", io)
-    let head = "POST ${path} HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
-    try conn->write(head, io)
-    try conn->write(body, io)
-    var raw = ""
-    var buf = [4096]u8.filled(0)
-    for {
-        let got: ?[]u8 = try conn->read(mut buf, io)
-        if got == null {
-            break
-        }
-        raw->append(String.over(got))
-    }
-    return parse_client_response(raw)
-}
-
-fn run_e2e_client(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
-    let host = "127.0.0.1:${port}"
-
-    // 1. GET /v1/health -> 200 {"ok":true,"service":"aq_pilot"}
-    let r_health: ClientHttpResponse = try get_host(port, "/v1/health", host, io)
-    testing::expect(r_health.status == 200)
-    expect_no_cors(r_health.raw_headers)
-    let hdoc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(r_health.body)
-    testing::expect(hdoc.error == null)
-    if hdoc.error == null {
-        testing::expect(hdoc.get_bool("ok") == true && hdoc.get_str("service") == "aq_pilot")
-    }
-
-    // 2. POST /v1/authorize (SQLite-backed + direct agent_kind)
-    let q_w = """{"agent_id":"ag-worker","tool_name":"task_delegate","target_project_id":"proj-a"}"""
-    try check_auth_http(port, q_w, false, "insufficient_kind", io)
-    let q_c = """{"agent_id":"ag-coord","tool_name":"agents_end_session","target_project_id":"proj-a"}"""
-    try check_auth_http(port, q_c, true, "allowed", io)
-    let q_x = """{"agent_id":"ag-coord","tool_name":"task_delegate","target_project_id":"proj-b"}"""
-    try check_auth_http(port, q_x, false, "cross_project_denied", io)
-    let q_pa = """{"agent_kind":"personal_assistant","tool_name":"agents_end_session","target_project_id":"proj-a"}"""
-    try check_auth_http(port, q_pa, false, "insufficient_kind", io)
-    let q_ok = """{"agent_kind":"worker","tool_name":"backlog_list"}"""
-    try check_auth_http(port, q_ok, true, "allowed", io)
-
-    // 3. POST /v1/report: wrong caller -> 403, wrong exec -> 409, superseded -> 409, missing -> 404
-    let b_wc = """{"attempt_id":"att-1","caller_agent_id":"ag-coord","caller_exec_id":"exec-1","summary":"spoof","needs_input":false,"now_ms":2000}"""
-    (try post_json(port, "/v1/report", b_wc, io)).expect_json_error(403, "forbidden")
-    let b_we = """{"attempt_id":"att-1","caller_agent_id":"ag-worker","caller_exec_id":"exec-stale","summary":"stale","needs_input":false,"now_ms":2001}"""
-    (try post_json(port, "/v1/report", b_we, io)).expect_json_error(409, "conflict")
-    let b_sup = """{"attempt_id":"att-sup-1","caller_agent_id":"ag-worker-2","caller_exec_id":"exec-2","summary":"late","needs_input":false,"now_ms":2002}"""
-    (try post_json(port, "/v1/report", b_sup, io)).expect_json_error(409, "conflict")
-    let b_miss = """{"attempt_id":"no-such-att","caller_agent_id":"ag-worker","caller_exec_id":"exec-1","summary":"x","now_ms":2003}"""
-    (try post_json(port, "/v1/report", b_miss, io)).expect_json_error(404, "not_found")
-
-    // Legitimate report across split TCP writes (verifies partial-read framing) -> 200
-    let ok_body = """{"attempt_id":"att-1","caller_agent_id":"ag-worker","caller_exec_id":"exec-1","summary":"All checks passed","needs_input":false,"now_ms":2010}"""
-    let r_ok: ClientHttpResponse = try send_split_post(port, "/v1/report", host, ok_body, io)
-    testing::expect(r_ok.status == 200)
-    let rdoc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(r_ok.body)
-    testing::expect(rdoc.error == null)
-    if rdoc.error == null {
-        testing::expect(rdoc.get_bool("ok") == true && rdoc.get_str("state") == "completed")
-        testing::expect(rdoc.get_u64("report_revision") == 1)
-    }
-
-    // Re-reporting now-Completed attempt -> 409
-    (try post_json(port, "/v1/report", ok_body, io)).expect_json_error(409, "conflict")
-
-    // 4. POST /v1/message: valid -> 200, duplicate -> 429, pair rate limit (> 10) -> 429
-    let b_m1 = """{"message_id":"m-1","run_id":"run-1","from_node":"node-a","to_node":"node-b","body":"check PR","now_ms":10000}"""
-    testing::expect((try post_json(port, "/v1/message", b_m1, io)).status == 200)
-    let b_dup = """{"message_id":"m-dup","run_id":"run-1","from_node":"node-a","to_node":"node-b","body":"  check PR ","now_ms":15000}"""
-    (try post_json(port, "/v1/message", b_dup, io)).expect_json_error(429, "rate_limited")
-
-    var i: u32 = 2
-    for i <= 10 {
-        let sender: String
-        let recv: String
-        if i % 2 == 0 {
-            sender = "node-b"
-            recv = "node-a"
-        } else {
-            sender = "node-a"
-            recv = "node-b"
-        }
-        let ts: u64 = 10000 + u64(i) * 1000
-        let msg = """{"message_id":"m-${i}","run_id":"run-1","from_node":"${sender}","to_node":"${recv}","body":"ping #${i}","now_ms":${ts}}"""
-        testing::expect((try post_json(port, "/v1/message", msg, io)).status == 200)
-        i += 1
-    }
-
-    let b_over = """{"message_id":"m-11","run_id":"run-1","from_node":"node-a","to_node":"node-b","body":"ping #11","now_ms":30000}"""
-    (try post_json(port, "/v1/message", b_over, io)).expect_json_error(429, "rate_limited")
-    stop.request()
-}
-
-fn run_wal_http_e2e_session(db_path: String, io: std::Io) u32!std::IoError {
-    var store: AqStore!StoreError = AqStore.open(db_path)
-    testing::expect(store.error == null)
-    if store.error != null {
-        return 0
-    }
-    let setup: !StoreError = store->setup_http_e2e()
-    testing::expect(setup.error == null)
-    var listener: net::Listener = try bind_loopback(0, io)
-    let port: u16 = listener.port()
-    let stop = std::Stop.new()
-    var served: u32 = 0
-    taskgroup (io) {
-        try spawn run_e2e_client(port, stop, io)
-        served = try store->serve_until_stop(mut listener, stop, io)
-    }
-    let cl: !StoreError = store->close()
-    testing::expect(cl.error == null)
-    return served
-}
-
-fn check_reopened_journal_count(db_path: String) i64!StoreError {
-    var reopened: AqStore = try AqStore.open(db_path)
-    let count: i64 = try reopened->journal_count()
-    try reopened->close()
-    return count
-}
-
-test "live loopback HTTP end-to-end with SQLite WAL persistence across reopen" (io: std::Io) {
-    let io_test: std::Io = io.within(15s)
-    let dir: String = try fs::mkdtemp(io_test)
-    let db_path = "${dir}/http_e2e.db"
-
-    let served: u32!std::IoError = run_wal_http_e2e_session(db_path, io_test)
-    let jcount: i64!StoreError
-    if served.error == null {
-        jcount = check_reopened_journal_count(db_path)
-    } else {
-        jcount = 0
-    }
-    try fs::remove_tree(dir, io_test)
-
-    testing::expect(served.error == null && served == 24)
-    testing::expect(jcount.error == null && jcount == 1)
+    testing::expect(served == 11)
 }

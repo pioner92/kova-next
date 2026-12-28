@@ -1,7 +1,9 @@
 //! Unit tests for `ClientRegistry` driving `aq_core::LifecycleState`.
 
 import aq_core
+import std
 import std::testing
+import std::time
 
 test "ClientRegistry deduplicates connects and ignores unknown disconnects" {
     var sm = aq_core::LifecycleState.new(30)
@@ -89,4 +91,136 @@ test "ClientRegistry heartbeat prevents eviction and stale sweep triggers grace 
     testing::expect(sw3.phase == aq_core::EnginePhase.GraceShutdown && !sw3.should_exit)
     let sw4: aq_core::LifecycleTransition = reg->sweep_stale(30000, mut sm)
     testing::expect(sw4.changed && sw4.phase == aq_core::EnginePhase.Stopping && sw4.should_exit)
+}
+
+fn now_epoch_ms(io: std::Io) u64 {
+    let ts: std::Timestamp = time::now(io)
+    return u64(ts.unix_seconds()) * 1000 + u64(ts.subsecond() / 1ms)
+}
+
+test "ClientRegistry + LifecycleState 30s heartbeat TTL & 5-minute grace timer in virtual time" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let t0_mono: std::Instant = time::monotonic(io)
+    let t0_wall: std::Timestamp = time::now(io)
+    let t0_ms: u64 = now_epoch_ms(io)
+
+    // 30-second client heartbeat TTL + 5-minute (300s) idle grace shutdown timer
+    var sm = aq_core::LifecycleState.new(300)
+    var reg = ClientRegistry.new(30000)
+
+    // t = 0s: connect web-1 and web-2
+    reg->connect("web-1", now_epoch_ms(io), mut sm)
+    reg->connect("web-2", now_epoch_ms(io), mut sm)
+    testing::expect(sm.phase == aq_core::EnginePhase.Running && sm.connected_clients == 2)
+
+    // t = 20s: web-1 sends a heartbeat; web-2 stays silent; neither is stale yet
+    try time::sleep(20s, io)
+    testing::expect(reg->heartbeat("web-1", now_epoch_ms(io)))
+    let sw_20: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+    testing::expect(!sw_20.changed && sm.connected_clients == 2)
+
+    // t = 30s: web-2 hits 30s TTL and is evicted; web-1 stays alive (10s since heartbeat)
+    try time::sleep(10s, io)
+    let sw_30: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+    testing::expect(
+        !sw_30.changed
+        && sm.phase == aq_core::EnginePhase.Running
+        && sm.connected_clients == 1
+        && reg.is_connected("web-1")
+        && !reg.is_connected("web-2"),
+    )
+
+    // t = 50s: web-1 hits 30s TTL since t=20s heartbeat -> enters 5-minute GraceShutdown
+    try time::sleep(20s, io)
+    let sw_50: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+    testing::expect(
+        sw_50.changed
+        && sw_50.previous_phase == aq_core::EnginePhase.Running
+        && sw_50.phase == aq_core::EnginePhase.GraceShutdown
+        && sw_50.grace_deadline_ms == t0_ms + 350000
+        && !sw_50.should_exit
+        && sm.connected_clients == 0,
+    )
+
+    // t = 110s, 170s: two 60-second sleeps inside grace window -> still GraceShutdown
+    var tick: u32 = 0
+    for tick < 2 {
+        try time::sleep(60s, io)
+        let sw_g: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+        testing::expect(
+            !sw_g.changed && sw_g.phase == aq_core::EnginePhase.GraceShutdown && !sw_g.should_exit,
+        )
+        tick += 1
+    }
+
+    // t = 170s: web-3 reconnects during grace window -> cancels shutdown, back to Running
+    let re: aq_core::LifecycleTransition = reg->connect("web-3", now_epoch_ms(io), mut sm)
+    testing::expect(
+        re.changed
+        && re.phase == aq_core::EnginePhase.Running
+        && re.grace_deadline_ms == null
+        && sm.connected_clients == 1,
+    )
+
+    // t = 200s: web-3 goes silent for 30s -> evicted -> fresh 5-minute grace deadline at t = 500s
+    try time::sleep(30s, io)
+    let sw_200: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+    testing::expect(
+        sw_200.changed
+        && sw_200.phase == aq_core::EnginePhase.GraceShutdown
+        && sw_200.grace_deadline_ms == t0_ms + 500000
+        && !sw_200.should_exit,
+    )
+
+    // t = 260s..440s: four 60-second ticks inside 5-minute grace -> never exits early
+    tick = 0
+    for tick < 4 {
+        try time::sleep(60s, io)
+        let sw_wait: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+        testing::expect(
+            !sw_wait.changed
+            && sw_wait.phase == aq_core::EnginePhase.GraceShutdown
+            && !sw_wait.should_exit,
+        )
+        tick += 1
+    }
+
+    // t = 499s (1 second before 5-minute grace deadline): still waiting in GraceShutdown
+    try time::sleep(59s, io)
+    let sw_499: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+    testing::expect(
+        !sw_499.changed
+        && sw_499.phase == aq_core::EnginePhase.GraceShutdown
+        && !sw_499.should_exit,
+    )
+
+    // t = 500s (exact 5-minute grace expiry): transitions cleanly to Stopping
+    try time::sleep(1s, io)
+    let sw_500: aq_core::LifecycleTransition = reg->sweep_stale(now_epoch_ms(io), mut sm)
+    testing::expect(
+        sw_500.changed
+        && sw_500.previous_phase == aq_core::EnginePhase.GraceShutdown
+        && sw_500.phase == aq_core::EnginePhase.Stopping
+        && sw_500.should_exit
+        && sw_500.grace_deadline_ms == null,
+    )
+
+    // Prove exact 500s (8m 20s) elapsed on BOTH monotonic and calendar simulated clocks
+    testing::expect(time::monotonic(io) - t0_mono == 500s)
+    testing::expect(time::now(io) - t0_wall == 500s)
+
+    // Verify simulated backward NTP clock jump via sim.set_now never underflows or falsely evicts
+    var sm_ntp = aq_core::LifecycleState.new(300)
+    var reg_ntp = ClientRegistry.new(30000)
+    reg_ntp->connect("web-ntp", now_epoch_ms(io), mut sm_ntp)
+    sim.set_now(time::now(io) - 60s)
+    let sw_ntp: aq_core::LifecycleTransition = reg_ntp->sweep_stale(now_epoch_ms(io), mut sm_ntp)
+    testing::expect(
+        !sw_ntp.changed
+        && sm_ntp.phase == aq_core::EnginePhase.Running
+        && sm_ntp.connected_clients == 1
+        && reg_ntp.is_connected("web-ntp"),
+    )
 }

@@ -1,0 +1,254 @@
+//! Deterministic `testing::World` HTTP/1.1 API tests with in-memory SQLite + `yyjson`
+//! plus a thin real-OS loopback TCP + on-disk SQLite WAL persistence smoke test.
+
+import std
+import std::fs
+import std::json
+import std::net
+import std::serde
+import std::testing
+
+fn (s: mut AqStore)->add_running_att(
+    id: String,
+    step: String,
+    lane: String,
+    entry: String,
+    no: u32,
+    agent_id: String,
+    exec_id: String,
+    ts: u64,
+) !StoreError {
+    try s->create_step_attempt(
+        id,
+        "run-1",
+        step,
+        lane,
+        entry,
+        "main",
+        1,
+        no,
+        agent_id,
+        exec_id,
+        "running",
+        null,
+        ts,
+    )
+}
+
+fn (s: mut AqStore)->setup_http_e2e() !StoreError {
+    try s->create_project("proj-a", "Alpha", 1000)
+    try s->create_project("proj-b", "Beta", 1000)
+    try s->create_agent("ag-worker", "proj-a", "worker", "Builder", null, 1000)
+    try s->create_agent("ag-worker-2", "proj-a", "worker", "Builder 2", null, 1000)
+    try s->create_agent("ag-coord", "proj-a", "project_orchestrator", "Chief", null, 1000)
+    try s->create_agent("ag-assist", null, "personal_assistant", "Assistant", null, 1000)
+    try s->create_agent("ag-archived", "proj-a", "project_orchestrator", "Old", 1500, 1000)
+    try s->start_execution("exec-1", "ag-worker", 1100)
+    try s->start_execution("exec-2", "ag-worker-2", 1100)
+    try s->create_team_run("run-1", "proj-a", "HTTP E2E Run", 100, 1100)
+    try s->add_running_att(
+        "att-1",
+        "step-build",
+        "lane-1",
+        "entry-1",
+        1,
+        "ag-worker",
+        "exec-1",
+        1100,
+    )
+    try s->add_running_att(
+        "att-sup-1",
+        "step-sup",
+        "lane-2",
+        "entry-2",
+        1,
+        "ag-worker-2",
+        "exec-2",
+        1100,
+    )
+    try s->add_running_att(
+        "att-sup-2",
+        "step-sup",
+        "lane-2",
+        "entry-2",
+        2,
+        "ag-worker-2",
+        "exec-2",
+        1150,
+    )
+}
+
+fn check_auth_http(
+    port: u16,
+    body: String,
+    want_allowed: bool,
+    want_reason: String,
+    io: std::Io,
+) !std::IoError {
+    let resp: ClientHttpResponse = try post_json(port, "/v1/authorize", body, io)
+    testing::expect(resp.status == 200)
+    expect_no_cors(resp.raw_headers)
+    let doc: json::Value!serde::DocumentError = json::deserialize<json::Value>(resp.body.clone())
+    testing::expect(doc.error == null)
+    if doc.error == null {
+        testing::expect(json_field_bool(doc, "ok") == true)
+        testing::expect(json_field_bool(doc, "allowed") == want_allowed)
+        testing::expect(json_field_str(doc, "reason") == want_reason)
+    }
+}
+
+fn run_full_api_client(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
+    let host = "127.0.0.1:${port}"
+
+    // 1. All security gates + 400/404/405 against full AqStore + yyjson server (10 reqs)
+    try run_security_checks(port, io)
+
+    // 2. GET /v1/health -> 200 {"ok":true,"service":"aq_pilot"}
+    let r_health: ClientHttpResponse = try get_host(port, "/v1/health", host, io)
+    testing::expect(r_health.status == 200)
+    expect_no_cors(r_health.raw_headers)
+    let hdoc: json::Value!serde::DocumentError = json::deserialize<json::Value>(
+        r_health.body.clone(),
+    )
+    testing::expect(hdoc.error == null)
+    if hdoc.error == null {
+        testing::expect(
+            json_field_bool(hdoc, "ok") == true && json_field_str(hdoc, "service") == "aq_pilot",
+        )
+    }
+
+    // 3. POST /v1/authorize (SQLite-backed + direct agent_kind)
+    let q_w = """{"agent_id":"ag-worker","tool_name":"task_delegate","target_project_id":"proj-a"}"""
+    try check_auth_http(port, q_w, false, "insufficient_kind", io)
+    let q_c = """{"agent_id":"ag-coord","tool_name":"agents_end_session","target_project_id":"proj-a"}"""
+    try check_auth_http(port, q_c, true, "allowed", io)
+    let q_x = """{"agent_id":"ag-coord","tool_name":"task_delegate","target_project_id":"proj-b"}"""
+    try check_auth_http(port, q_x, false, "cross_project_denied", io)
+    let q_pa = """{"agent_kind":"personal_assistant","tool_name":"agents_end_session","target_project_id":"proj-a"}"""
+    try check_auth_http(port, q_pa, false, "insufficient_kind", io)
+    let q_ok = """{"agent_kind":"worker","tool_name":"backlog_list"}"""
+    try check_auth_http(port, q_ok, true, "allowed", io)
+
+    // 4. POST /v1/report: wrong caller -> 403, wrong exec -> 409, superseded -> 409, missing -> 404
+    let b_wc = """{"attempt_id":"att-1","caller_agent_id":"ag-coord","caller_exec_id":"exec-1","summary":"spoof","needs_input":false,"now_ms":2000}"""
+    (try post_json(port, "/v1/report", b_wc, io)).expect_json_error(403, "forbidden")
+    let b_we = """{"attempt_id":"att-1","caller_agent_id":"ag-worker","caller_exec_id":"exec-stale","summary":"stale","needs_input":false,"now_ms":2001}"""
+    (try post_json(port, "/v1/report", b_we, io)).expect_json_error(409, "conflict")
+    let b_sup = """{"attempt_id":"att-sup-1","caller_agent_id":"ag-worker-2","caller_exec_id":"exec-2","summary":"late","needs_input":false,"now_ms":2002}"""
+    (try post_json(port, "/v1/report", b_sup, io)).expect_json_error(409, "conflict")
+    let b_miss = """{"attempt_id":"no-such-att","caller_agent_id":"ag-worker","caller_exec_id":"exec-1","summary":"x","now_ms":2003}"""
+    (try post_json(port, "/v1/report", b_miss, io)).expect_json_error(404, "not_found")
+
+    // Legitimate report across split TCP writes (forced partial reads via virtual clock) -> 200
+    let ok_body = """{"attempt_id":"att-1","caller_agent_id":"ag-worker","caller_exec_id":"exec-1","summary":"All checks passed","needs_input":false,"now_ms":2010}"""
+    let r_ok: ClientHttpResponse = try send_split_post(port, "/v1/report", host, ok_body, io)
+    testing::expect(r_ok.status == 200)
+    let rdoc: json::Value!serde::DocumentError = json::deserialize<json::Value>(r_ok.body.clone())
+    testing::expect(rdoc.error == null)
+    if rdoc.error == null {
+        testing::expect(
+            json_field_bool(rdoc, "ok") == true && json_field_str(rdoc, "state") == "completed",
+        )
+        testing::expect(json_field_num(rdoc, "report_revision") == "1")
+    }
+    (try post_json(port, "/v1/report", ok_body, io)).expect_json_error(409, "conflict")
+
+    // 5. POST /v1/message: valid -> 200, duplicate -> 429, pair rate limit (> 10) -> 429
+    let b_m1 = """{"message_id":"m-1","run_id":"run-1","from_node":"node-a","to_node":"node-b","body":"check PR","now_ms":10000}"""
+    testing::expect((try post_json(port, "/v1/message", b_m1, io)).status == 200)
+    let b_dup = """{"message_id":"m-dup","run_id":"run-1","from_node":"node-a","to_node":"node-b","body":"  check PR ","now_ms":15000}"""
+    (try post_json(port, "/v1/message", b_dup, io)).expect_json_error(429, "rate_limited")
+
+    var i: u32 = 2
+    for i <= 10 {
+        let sender: String
+        let recv: String
+        if i % 2 == 0 {
+            sender = "node-b"
+            recv = "node-a"
+        } else {
+            sender = "node-a"
+            recv = "node-b"
+        }
+        let ts: u64 = 10000 + u64(i) * 1000
+        let msg = """{"message_id":"m-${i}","run_id":"run-1","from_node":"${sender}","to_node":"${recv}","body":"ping #${i}","now_ms":${ts}}"""
+        testing::expect((try post_json(port, "/v1/message", msg, io)).status == 200)
+        i += 1
+    }
+    let b_over = """{"message_id":"m-11","run_id":"run-1","from_node":"node-a","to_node":"node-b","body":"ping #11","now_ms":30000}"""
+    (try post_json(port, "/v1/message", b_over, io)).expect_json_error(429, "rate_limited")
+    stop.request()
+}
+
+test "simulated TCP HTTP protocol & API endpoints with in-memory SQLite" (sim: testing::World) {
+    let io_test: std::Io = sim.io().within(15s)
+    var store: AqStore = try AqStore.open_memory()
+    try store->setup_http_e2e()
+    var listener: net::Listener = try bind_loopback(0, io_test)
+    let port: u16 = listener.port()
+    testing::expect(port > 0)
+
+    let stop = std::Stop.new()
+    var served: u32 = 0
+    taskgroup (io_test) {
+        try spawn run_full_api_client(port, stop, io_test)
+        served = try store->serve_until_stop(mut listener, stop, io_test)
+    }
+    testing::expect(served == 34)
+    testing::expect(try store->journal_count() == 1)
+}
+
+fn run_wal_smoke_client(port: u16, stop: std::Stop, io: std::Io) !std::IoError {
+    let r_health: ClientHttpResponse = try get_host(port, "/v1/health", "127.0.0.1:${port}", io)
+    testing::expect(r_health.status == 200)
+    expect_no_cors(r_health.raw_headers)
+    let q_c = """{"agent_id":"ag-coord","tool_name":"agents_end_session","target_project_id":"proj-a"}"""
+    try check_auth_http(port, q_c, true, "allowed", io)
+    let ok_body = """{"attempt_id":"att-1","caller_agent_id":"ag-worker","caller_exec_id":"exec-1","summary":"WAL persisted","needs_input":false,"now_ms":2010}"""
+    testing::expect((try post_json(port, "/v1/report", ok_body, io)).status == 200)
+    stop.request()
+}
+
+fn run_wal_smoke_session(db_path: String, io: std::Io) u32!std::IoError {
+    var store: AqStore!StoreError = AqStore.open(db_path)
+    testing::expect(store.error == null)
+    if store.error != null {
+        return 0
+    }
+    testing::expect((store->setup_http_e2e()).error == null)
+    var listener: net::Listener = try bind_loopback(0, io)
+    let port: u16 = listener.port()
+    let stop = std::Stop.new()
+    var served: u32 = 0
+    taskgroup (io) {
+        try spawn run_wal_smoke_client(port, stop, io)
+        served = try store->serve_until_stop(mut listener, stop, io)
+    }
+    testing::expect((store->close()).error == null)
+    return served
+}
+
+fn check_reopened_journal_count(db_path: String) i64!StoreError {
+    var reopened: AqStore = try AqStore.open(db_path)
+    let count: i64 = try reopened->journal_count()
+    try reopened->close()
+    return count
+}
+
+test "live OS loopback HTTP + SQLite WAL persistence smoke test" (io: std::Io) {
+    let io_test: std::Io = io.within(15s)
+    let dir: String = try fs::mkdtemp(io_test)
+    let db_path = "${dir}/http_smoke.db"
+
+    let served: u32!std::IoError = run_wal_smoke_session(db_path, io_test)
+    let jcount: i64!StoreError
+    if served.error == null {
+        jcount = check_reopened_journal_count(db_path)
+    } else {
+        jcount = 0
+    }
+    try fs::remove_tree(dir, io_test)
+
+    testing::expect(served.error == null && served == 3)
+    testing::expect(jcount.error == null && jcount == 1)
+}

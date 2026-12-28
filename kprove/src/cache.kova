@@ -30,6 +30,7 @@ pub struct SmtConfig {
     pub cvc5_version: String = "",
     pub solver: SolverKind = SolverKind.Z3,
     pub z3_slots: usize = 6,
+    pub cache_max_mib: u64 = 256,
 }
 
 pub fn init_smt_config(
@@ -44,6 +45,15 @@ pub fn init_smt_config(
         let parsed: ?u32 = parse_u32_simple(env_slots)
         if parsed != null && parsed >= 1 && parsed <= 32 {
             slots = usize(parsed)
+        }
+    }
+
+    var cache_max_mib: u64 = 256
+    let env_mib: ?String = env::get("KPROVE_CACHE_MIB", io)
+    if env_mib != null {
+        let parsed_m: ?u32 = parse_u32_simple(env_mib)
+        if parsed_m != null {
+            cache_max_mib = u64(parsed_m)
         }
     }
 
@@ -66,6 +76,8 @@ pub fn init_smt_config(
     if cache_dir != null {
         ensure_dir(cache_dir, io)
         ensure_dir("${cache_dir}/verdicts", io)
+        ensure_dir("${cache_dir}/fn_verdicts", io)
+        ensure_dir("${cache_dir}/inflight", io)
         ensure_dir("${cache_dir}/slots", io)
     }
 
@@ -102,6 +114,7 @@ pub fn init_smt_config(
         cvc5_version: own cvc5_ver,
         solver: solver,
         z3_slots: slots,
+        cache_max_mib: cache_max_mib,
     }
 }
 
@@ -193,6 +206,7 @@ pub fn (cfg: SmtConfig).cache_lookup(key: String, script: String, io: std::Io) ?
             model: List<CounterexampleItem>.new(),
             script: script.clone(),
             from_cache: true,
+            ..
         }
     }
     if tag == "REFUTED" {
@@ -215,6 +229,7 @@ pub fn (cfg: SmtConfig).cache_lookup(key: String, script: String, io: std::Io) ?
             model: own model,
             script: script.clone(),
             from_cache: true,
+            ..
         }
     }
     return null
@@ -327,6 +342,98 @@ pub fn (cfg: SmtConfig).run_solver_pooled(
     }
     // Fallback if lock dir isn't writable: still run solver directly
     return try cmd.run(process::Stdin.Bytes{ bytes: script.clone() }, io.within(deadline))
+}
+
+pub fn (cfg: SmtConfig).inflight_lock_path(key: String) ?String {
+    if !cfg.use_cache || cfg.cache_dir == null || key.len() < 2 {
+        return null
+    }
+    // 256 persistent lock stripes: zero unlink race on flock, zero inode bloat,
+    // 100% single-flight deduplication for identical VC keys across parallel agents.
+    return "${cfg.cache_dir}/inflight/sf-${key[0..<2]}.lock"
+}
+
+struct CacheEntryStat {
+    path: String,
+    size: u64,
+    mtime_sec: i64,
+}
+
+fn scan_cache_subdir(dir_path: String, out: mut List<CacheEntryStat>, io: std::Io) u64 {
+    var total: u64 = 0
+    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir_path, io)
+    if entries.error != null || entries == null {
+        return 0
+    }
+    for de in entries {
+        if de.kind != fs::Kind.File {
+            continue
+        }
+        let full: String = "${dir_path}/${de.name}"
+        let st: ?fs::Stat!std::IoError = fs::stat(full, io)
+        if st.error == null && st != null {
+            total += st.size
+            out->push(
+                CacheEntryStat{ path: own full, size: st.size, mtime_sec: st.mtime.unix_seconds() },
+            )
+        }
+    }
+    return total
+}
+
+pub fn (cfg: SmtConfig).measure_cache_bytes(io: std::Io) u64 {
+    if cfg.cache_dir == null {
+        return 0
+    }
+    var entries = List<CacheEntryStat>.new()
+    var total: u64 = scan_cache_subdir("${cfg.cache_dir}/verdicts", mut entries, io)
+    total += scan_cache_subdir("${cfg.cache_dir}/fn_verdicts", mut entries, io)
+    return total
+}
+
+pub fn (cfg: SmtConfig).prune_cache_if_needed(io: std::Io) u64 {
+    if cfg.cache_dir == null {
+        return 0
+    }
+    var entries = List<CacheEntryStat>.new()
+    var total: u64 = scan_cache_subdir("${cfg.cache_dir}/verdicts", mut entries, io)
+    total += scan_cache_subdir("${cfg.cache_dir}/fn_verdicts", mut entries, io)
+    if cfg.cache_max_mib == 0 {
+        return total
+    }
+    let cap_bytes: u64 = cfg.cache_max_mib * 1024 * 1024
+    if total <= cap_bytes {
+        return total
+    }
+    let target_bytes: u64 = (cap_bytes * 3) / 4
+    // Selection-prune oldest entries until total <= 75% of budget (runs only when cap exceeded).
+    var removed = Set<usize>.new()
+    for total > target_bytes && removed.len() < entries.len() {
+        var oldest_idx: ?usize = null
+        var oldest_ts: i64 = i64.MAX
+        for i, e in entries {
+            if removed.contains(i) {
+                continue
+            }
+            if oldest_idx == null || e.mtime_sec < oldest_ts {
+                oldest_idx = i
+                oldest_ts = e.mtime_sec
+            }
+        }
+        if oldest_idx == null {
+            break
+        }
+        removed->add(oldest_idx)
+        let rm_res: !std::IoError = fs::remove(entries[oldest_idx].path, io)
+        if rm_res.error == null {
+            if total >= entries[oldest_idx].size {
+                total -= entries[oldest_idx].size
+            } else {
+                total = 0
+            }
+        }
+    }
+    return total
 }
 
 pub fn (cfg: SmtConfig).run_z3_pooled(

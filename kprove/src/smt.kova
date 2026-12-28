@@ -1,6 +1,7 @@
 //! SMT-LIB2 encoding (bounded Int + exact truncating div/rem + shifts + wrap) and Z3 runner (Stage 1.4).
 
 import std
+import std::fs
 import std::process
 
 pub enum SmtStatus implements std::Equality {
@@ -20,6 +21,7 @@ pub struct SmtResult {
     pub model: List<CounterexampleItem>,
     pub script: String,
     pub from_cache: bool = false,
+    pub from_inflight: bool = false,
 }
 
 pub fn (kind: IntKind).int_min_smt() String {
@@ -188,33 +190,14 @@ fn run_vc_with_solver(
     }
 }
 
-pub fn check_vc(
-    decls: []String,
-    facts: []String,
-    path_cond: String,
-    vc_cond: String,
+fn solve_vc_uncached(
+    base: String,
+    check_script: String,
+    key: String,
     model_vars: []ModelVar,
     cfg: SmtConfig,
     io: std::Io,
 ) SmtResult {
-    var base: String = smt_preamble()
-    for d in decls {
-        base->append(d)
-        base->append("\n")
-    }
-    for f in facts {
-        base->append("(assert ${f})\n")
-    }
-    base->append("(assert ${path_cond})\n")
-    base->append("(assert (not ${vc_cond}))\n")
-
-    let check_script = "${base}(check-sat)\n"
-    let key: String = cfg.verdict_key("vc", check_script, model_vars)
-    let cached: ?SmtResult = cfg.cache_lookup(key, check_script, io)
-    if cached != null {
-        return cached
-    }
-
     let res: SmtResult
     match cfg.solver {
         SolverKind.Z3 => {
@@ -290,6 +273,58 @@ pub fn check_vc(
     return res
 }
 
+pub fn check_vc(
+    decls: []String,
+    facts: []String,
+    path_cond: String,
+    vc_cond: String,
+    model_vars: []ModelVar,
+    cfg: SmtConfig,
+    io: std::Io,
+) SmtResult {
+    var base: String = smt_preamble()
+    for d in decls {
+        base->append(d)
+        base->append("\n")
+    }
+    for f in facts {
+        base->append("(assert ${f})\n")
+    }
+    base->append("(assert ${path_cond})\n")
+    base->append("(assert (not ${vc_cond}))\n")
+
+    let check_script = "${base}(check-sat)\n"
+    let key: String = cfg.verdict_key("vc", check_script, model_vars)
+    let cached: ?SmtResult = cfg.cache_lookup(key, check_script, io)
+    if cached != null {
+        return cached
+    }
+
+    // Daemonless single-flight cross-agent deduplication:
+    // Lock ordering is strictly `inflight` (outer) -> `slots` (inner), so deadlock is impossible.
+    let sf_path: ?String = cfg.inflight_lock_path(key)
+    if sf_path != null {
+        var wait_sec: i64 = i64(cfg.timeout_sec) * 2 + 10
+        if wait_sec < 15 {
+            wait_sec = 15
+        }
+        let held: fs::Lock!std::IoError = fs::Lock.open(sf_path, io.within(1s * wait_sec))
+        if held.error != null {
+            return solve_vc_uncached(base, check_script, key, model_vars, cfg, io)
+        }
+        hold own held {
+            let recheck: ?SmtResult = cfg.cache_lookup(key, check_script, io)
+            if recheck != null {
+                var hit: SmtResult = own recheck
+                hit.from_inflight = true
+                return hit
+            }
+            return solve_vc_uncached(base, check_script, key, model_vars, cfg, io)
+        }
+    }
+    return solve_vc_uncached(base, check_script, key, model_vars, cfg, io)
+}
+
 fn run_sat_with_solver(
     solver_bin: String,
     script: String,
@@ -335,21 +370,7 @@ fn run_sat_with_solver(
     }
 }
 
-pub fn check_satisfiable(decls: []String, facts: []String, cfg: SmtConfig, io: std::Io) SmtResult {
-    var base: String = smt_preamble()
-    for d in decls {
-        base->append(d)
-        base->append("\n")
-    }
-    for f in facts {
-        base->append("(assert ${f})\n")
-    }
-    let script = "${base}(check-sat)\n"
-    let key: String = cfg.verdict_key("sat", script, [])
-    let cached: ?SmtResult = cfg.cache_lookup(key, script, io)
-    if cached != null {
-        return cached
-    }
+fn solve_sat_uncached(script: String, key: String, cfg: SmtConfig, io: std::Io) SmtResult {
     let res: SmtResult
     match cfg.solver {
         SolverKind.Z3 => res = run_sat_with_solver("z3", script, key, cfg, io)
@@ -386,6 +407,44 @@ pub fn check_satisfiable(decls: []String, facts: []String, cfg: SmtConfig, io: s
     }
     cfg.cache_store(key, res, io)
     return res
+}
+
+pub fn check_satisfiable(decls: []String, facts: []String, cfg: SmtConfig, io: std::Io) SmtResult {
+    var base: String = smt_preamble()
+    for d in decls {
+        base->append(d)
+        base->append("\n")
+    }
+    for f in facts {
+        base->append("(assert ${f})\n")
+    }
+    let script = "${base}(check-sat)\n"
+    let key: String = cfg.verdict_key("sat", script, [])
+    let cached: ?SmtResult = cfg.cache_lookup(key, script, io)
+    if cached != null {
+        return cached
+    }
+    let sf_path: ?String = cfg.inflight_lock_path(key)
+    if sf_path != null {
+        var wait_sec: i64 = i64(cfg.timeout_sec) * 2 + 10
+        if wait_sec < 15 {
+            wait_sec = 15
+        }
+        let held: fs::Lock!std::IoError = fs::Lock.open(sf_path, io.within(1s * wait_sec))
+        if held.error != null {
+            return solve_sat_uncached(script, key, cfg, io)
+        }
+        hold own held {
+            let recheck: ?SmtResult = cfg.cache_lookup(key, script, io)
+            if recheck != null {
+                var hit: SmtResult = own recheck
+                hit.from_inflight = true
+                return hit
+            }
+            return solve_sat_uncached(script, key, cfg, io)
+        }
+    }
+    return solve_sat_uncached(script, key, cfg, io)
 }
 
 fn first_nonempty_line(s: String) String {
