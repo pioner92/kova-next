@@ -84,10 +84,10 @@ set -e
 if grep -q "caller_of_unsup" "$k3_cert"; then
   fail "K3 VIOLATION: caller_of_unsup certified despite UNSUPPORTED callee!\n$(cat "$k3_cert")"
 fi
-if ! grep -q "^kprove-cert-v3$" "$k3_cert"; then
-  fail "K3 expected kprove-cert-v3 header:\n$(cat "$k3_cert")"
+if ! grep -q "^kprove-cert-v4$" "$k3_cert"; then
+  fail "K3 expected kprove-cert-v4 header:\n$(cat "$k3_cert")"
 fi
-ok "K3: caller of UNSUPPORTED callee is excluded from kprove-cert-v3"
+ok "K3: caller of UNSUPPORTED callee is excluded from kprove-cert-v4"
 
 # 4. K4 (P0): Private helper with requires called by pub fn with requires MUST NOT be certified;
 #    positive control with runtime guard (no requires on pub entry) MUST be certified.

@@ -104,12 +104,20 @@ pub struct StructFieldInfo {
     pub ty: Ktype,
 }
 
+pub struct BraceSpan {
+    pub open_line: u32,
+    pub close_line: u32,
+    pub depth: u32,
+}
+
 pub struct LoadedFileSource {
     pub src_name: String,
     pub disk_path: String,
     pub text: String,
     pub comments: List<RawComment>,
     pub structs: List<StructLoc>,
+    pub module_name: String = "",
+    pub brace_spans: Map<String, BraceSpan> = Map<String, BraceSpan>.new(),
 }
 
 pub struct LoadedUnit {
@@ -942,17 +950,84 @@ fn collect_raw_source_consts(src_text: String, decls: mut List<RawConstDecl>) {
     }
 }
 
-pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
-    var out = Map<String, ConstInfo>.new()
+pub struct ScopedConstVals {
+    pub flat: Map<String, ConstInfo>,
+    pub by_file: Map<String, ConstInfo>,
+    pub by_module: Map<String, ConstInfo>,
+}
+
+fn const_module_prefix(full_name: String) ?String {
+    let bs: []u8 = full_name.bytes()
+    var last: ?usize = null
+    var i: usize = 0
+    for i + 1 < bs.len() {
+        if bs[i] == ':' && bs[i + 1] == ':' {
+            last = i
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if last == null {
+        return null
+    }
+    return full_name[0..<last].clone()
+}
+
+pub fn (u: LoadedUnit).file_module_name(src_name: String) String {
+    for rf in u.root_files {
+        if rf.src_name == src_name {
+            return rf.module_name.clone()
+        }
+    }
+    for ef in u.extra_files {
+        if ef.src_name == src_name {
+            return ef.module_name.clone()
+        }
+    }
+    return ""
+}
+
+pub fn (u: LoadedUnit).file_brace_span(
+    src_name: String,
+    close_line: u32,
+    close_col: u32,
+) ?BraceSpan {
+    let key: String = "${close_line}:${close_col}"
+    for rf in u.root_files {
+        if rf.src_name == src_name {
+            return rf.brace_spans.get(key)
+        }
+    }
+    for ef in u.extra_files {
+        if ef.src_name == src_name {
+            return ef.brace_spans.get(key)
+        }
+    }
+    return null
+}
+
+pub fn (u: LoadedUnit).collect_scoped_const_vals() ScopedConstVals {
+    // R3-002: Keep constants isolated by lexical file and compiler module identity so
+    // same-named package-local constants in different files/modules are NEVER conflated!
+    // kind=255 means unsupported initializer; kind=254 means ambiguous same-name const in module.
+    var by_file = Map<String, ConstInfo>.new()
+    var by_module = Map<String, ConstInfo>.new()
+    var flat = Map<String, ConstInfo>.new()
+    var flat_ambig = Set<String>.new()
+
     if u.module.image != null {
         for c in u.module.constant_run(u.module.image.constants) {
-            let cname: String = short_type_name(String.over(u.module.text(c.name)).clone())
+            let full_name: String = String.over(u.module.text(c.name)).clone()
+            let cname: String = short_type_name(full_name.clone())
+            let mpref: ?String = const_module_prefix(full_name)
             let cty: Ktype = u.classify_type(c.type)
+            var info: ?ConstInfo = null
             match cty {
                 Ktype.Int => {
                     let lit: ?String = int128_to_smt(c.value)
                     if lit != null {
-                        out->put(own cname, ConstInfo{ kind: 0, smt: own lit })
+                        info = ConstInfo{ kind: 0, smt: own lit }
                     }
                 }
                 Ktype.Bool => {
@@ -962,30 +1037,106 @@ pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
                     } else {
                         bsmt = "false"
                     }
-                    out->put(own cname, ConstInfo{ kind: 1, smt: own bsmt })
+                    info = ConstInfo{ kind: 1, smt: own bsmt }
                 }
                 _ => {}
             }
+            if info != null {
+                if mpref != null {
+                    by_module->put("${mpref}\x00${cname}", info.clone())
+                }
+                let prev_f: ?ConstInfo = flat.get(cname)
+                if prev_f != null && (prev_f.kind != info.kind || prev_f.smt != info.smt) {
+                    flat_ambig->add(cname.clone())
+                } else {
+                    flat->put(cname.clone(), info.clone())
+                }
+            }
         }
     }
-    // Collect top-level const declarations across root and dependency files and resolve
-    // cross-file references cleanly; mark unevaluated expressions as Unsupported (kind=255).
-    var all_decls = List<RawConstDecl>.new()
+
+    var all_files = List<LoadedFileSource>.new()
     for rf in u.root_files {
-        collect_raw_source_consts(rf.text, mut all_decls)
+        all_files->push(rf.clone())
     }
     for ef in u.extra_files {
-        collect_raw_source_consts(ef.text, mut all_decls)
+        all_files->push(ef.clone())
     }
-    for _ in 0..<8 {
+
+    // Group raw const declarations by module and file so evaluation respects exact scope!
+    var file_decls = List<RawConstDecl>.new()
+    var file_src_names = List<String>.new()
+    var file_mod_names = List<String>.new()
+    for fs_item in all_files {
+        var local_decls = List<RawConstDecl>.new()
+        collect_raw_source_consts(fs_item.text, mut local_decls)
+        for d in local_decls {
+            file_decls->push(d.clone())
+            file_src_names->push(fs_item.src_name.clone())
+            file_mod_names->push(fs_item.module_name.clone())
+        }
+    }
+
+    // Track per-file and per-module uniqueness so two files in the same module defining
+    // the same private const name do NOT overwrite each other in by_module.
+    var mod_name_counts = Map<String, usize>.new()
+    for di in 0..<file_decls.len() {
+        let mk: String = "${file_mod_names[di]}\x00${file_decls[di].name}"
+        let prev_c: ?usize = mod_name_counts.get(mk)
+        if prev_c == null {
+            mod_name_counts->put(own mk, 1)
+        } else {
+            mod_name_counts->put(own mk, prev_c + 1)
+        }
+    }
+
+    // Fixpoint evaluation bounded by `file_decls.len() + 1` (no arbitrary 8-pass cap!).
+    let max_passes: usize = file_decls.len() + 1
+    for _ in 0..<max_passes {
         var progress: bool = false
-        for decl in all_decls {
-            if out.contains(decl.name) {
+        for di in 0..<file_decls.len() {
+            let decl: RawConstDecl = file_decls[di]
+            let sname: String = file_src_names[di]
+            let mname: String = file_mod_names[di]
+            let fk: String = "${sname}\x00${decl.name}"
+            if by_file.contains(fk) {
                 continue
             }
-            let evaluated: ?ConstInfo = decl.eval_raw_const_decl(out)
+            // Build visible scope for this file: own file consts take precedence over
+            // unambiguous module-level consts.
+            var vis = Map<String, ConstInfo>.new()
+            let mprefix: String = "${mname}\x00"
+            for kv in by_module.entries() {
+                if kv.key.starts_with(mprefix) && kv.value.kind != 254 && kv.value.kind != 255 {
+                    let short_n: String = kv.key[mprefix.len()..].clone()
+                    vis->put(own short_n, kv.value.clone())
+                }
+            }
+            let fprefix: String = "${sname}\x00"
+            for kv in by_file.entries() {
+                if kv.key.starts_with(fprefix) && kv.value.kind != 254 && kv.value.kind != 255 {
+                    let short_n: String = kv.key[fprefix.len()..].clone()
+                    vis->put(own short_n, kv.value.clone())
+                }
+            }
+            let evaluated: ?ConstInfo = decl.eval_raw_const_decl(vis)
             if evaluated != null {
-                out->put(decl.name.clone(), own evaluated)
+                by_file->put(fk.clone(), evaluated.clone())
+                let mk: String = "${mname}\x00${decl.name}"
+                let cnt: ?usize = mod_name_counts.get(mk)
+                if cnt != null && cnt == 1 {
+                    by_module->put(own mk, evaluated.clone())
+                } else {
+                    by_module->put(own mk, ConstInfo{ kind: 254, smt: "" })
+                }
+                let prev_f: ?ConstInfo = flat.get(decl.name)
+                if (
+                    prev_f != null && (prev_f.kind != evaluated.kind || prev_f.smt != evaluated.smt)
+                ) {
+                    flat_ambig->add(decl.name.clone())
+                } else {
+                    flat->put(decl.name.clone(), evaluated.clone())
+                }
                 progress = true
             }
         }
@@ -993,12 +1144,31 @@ pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
             break
         }
     }
-    for decl in all_decls {
-        if !out.contains(decl.name) {
-            out->put(decl.name.clone(), ConstInfo{ kind: 255, smt: "" })
+
+    for di in 0..<file_decls.len() {
+        let decl: RawConstDecl = file_decls[di]
+        let sname: String = file_src_names[di]
+        let mname: String = file_mod_names[di]
+        let fk: String = "${sname}\x00${decl.name}"
+        if !by_file.contains(fk) {
+            by_file->put(own fk, ConstInfo{ kind: 255, smt: "" })
+            let mk: String = "${mname}\x00${decl.name}"
+            if !by_module.contains(mk) {
+                by_module->put(own mk, ConstInfo{ kind: 255, smt: "" })
+            }
+            if !flat.contains(decl.name) {
+                flat->put(decl.name.clone(), ConstInfo{ kind: 255, smt: "" })
+            }
         }
     }
-    return out
+    for amb in flat_ambig.items() {
+        flat->put(amb.clone(), ConstInfo{ kind: 254, smt: "" })
+    }
+    return ScopedConstVals{ flat: own flat, by_file: own by_file, by_module: own by_module }
+}
+
+pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
+    return u.collect_scoped_const_vals().flat
 }
 
 pub fn (u: LoadedUnit).collect_enum_consts() Map<String, EnumConstInfo> {
@@ -1478,12 +1648,39 @@ fn scan_file_meta(file_label: String, disk_path: String, src_text: String) Loade
             structs->push(StructLoc{ name: own sname, line: lc.line, col: lc.col })
         }
     }
+    var brace_spans = Map<String, BraceSpan>.new()
+    var open_lines = List<u32>.new()
+    var open_depths = List<u32>.new()
+    var cur_bdepth: u32 = 0
+    for tk in lexed.tokens {
+        if tk.tag == lexer::Tag.Lbrace {
+            cur_bdepth += 1
+            let olc: diag::LineCol = src_lines.line_col(tk.start)
+            open_lines->push(olc.line)
+            open_depths->push(cur_bdepth)
+        } else if tk.tag == lexer::Tag.Rbrace {
+            let ol: ?u32 = open_lines->pop()
+            let od: ?u32 = open_depths->pop()
+            if ol != null && od != null {
+                let clc: diag::LineCol = src_lines.line_col(tk.start)
+                brace_spans->put(
+                    "${clc.line}:${clc.col}",
+                    BraceSpan{ open_line: ol, close_line: clc.line, depth: od },
+                )
+            }
+            if cur_bdepth > 0 {
+                cur_bdepth -= 1
+            }
+        }
+    }
     return LoadedFileSource{
         src_name: file_label.clone(),
         disk_path: disk_path.clone(),
         text: src_text.clone(),
         comments: own comments,
         structs: own structs,
+        brace_spans: own brace_spans,
+        ..
     }
 }
 
@@ -1777,6 +1974,7 @@ pub fn load_file_with_override(file_path: String, override_text: ?String, io: st
     var root_files = List<LoadedFileSource>.new()
     var extra_files = List<LoadedFileSource>.new()
     var target_file: String = file_path.clone()
+    var target_module: String = ""
     var pkg_mode: bool = false
     var pkg_dir_used: String = "."
     var request = tables::Request{
@@ -1880,9 +2078,11 @@ pub fn load_file_with_override(file_path: String, override_text: ?String, io: st
                         sources->push(own src)
                         if is_target {
                             target_file = pf.path.clone()
+                            target_module = pf.module.clone()
                         } else {
                             let dp: String = resolve_pkg_disk_path(pkg_dir, pf.read)
-                            let ef: LoadedFileSource = scan_file_meta(pf.path.clone(), dp, ftxt)
+                            var ef: LoadedFileSource = scan_file_meta(pf.path.clone(), dp, ftxt)
+                            ef.module_name = pf.module.clone()
                             extra_files->push(own ef)
                         }
                     }
@@ -1925,11 +2125,12 @@ pub fn load_file_with_override(file_path: String, override_text: ?String, io: st
     } else {
         c_dir = null
     }
-    let rf_meta: LoadedFileSource = scan_file_meta(
+    var rf_meta: LoadedFileSource = scan_file_meta(
         target_file.clone(),
         file_path.clone(),
         src_text.clone(),
     )
+    rf_meta.module_name = own target_module
     root_files->push(own rf_meta)
 
     return finish_check_sources(
@@ -2037,7 +2238,8 @@ pub fn load_package(pkg_dir: String, io: std::Io) LoadResult {
         src_idx += 1
         sources->push(own src)
         let dp: String = resolve_pkg_disk_path(pkg_dir, pf.read)
-        let meta: LoadedFileSource = scan_file_meta(pf.path.clone(), dp, ftxt)
+        var meta: LoadedFileSource = scan_file_meta(pf.path.clone(), dp, ftxt)
+        meta.module_name = pf.module.clone()
         if pf.package == 0 {
             root_files->push(own meta)
         } else {

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Regression test for B3 (P1) and F2 (minimum target guard):
+# Regression test for B3 (P1), F2 (minimum target guard), and R3-015 (P1 PATH compiler watch):
 #   - Runs inside an isolated temporary copy of rust_bridge + aq_pilot/core (never mutates repo).
 #   - Verifies Cargo reruns build.rs when a brand-new .kova file is added to src/ (and when removed),
 #     without touching any existing file.
-#   - Verifies cargo:rerun-if-changed is emitted on directories and resolved compiler binaries.
+#   - Verifies cargo:rerun-if-env-changed=PATH and cargo:rerun-if-changed are emitted on directories
+#     and resolved compiler binaries.
+#   - Verifies switching PATH between two controlled kova wrapper binaries triggers a Cargo build.rs
+#     rebuild, updates OUT_DIR/toolchain.stamp, and produces identical clean outputs (R3-015).
 #   - Verifies unsupported / cross-target TARGET != aarch64-apple-darwin or HOST != TARGET is rejected.
 set -euo pipefail
 
@@ -59,6 +62,7 @@ CORE_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$
 KOVA_REAL="$(python3 -c 'import os,shutil; p=shutil.which("kova"); print(os.path.realpath(p))')"
 
 for expected_watch in \
+  "cargo:rerun-if-env-changed=PATH" \
   "cargo:rerun-if-changed=${FFI_REAL}" \
   "cargo:rerun-if-changed=${FFI_REAL}/src" \
   "cargo:rerun-if-changed=${CORE_REAL}" \
@@ -153,4 +157,104 @@ if ! grep -Fq "got target=aarch64-apple-darwin, host=x86_64-apple-darwin" "$F2_C
 fi
 echo "PASS [F2]: rejected TARGET=x86_64-unknown-linux-gnu (rc=$rc_linux) and HOST!=TARGET (rc=$rc_cross)"
 
-echo "=== ALL B3 & F2 REGRESSION TESTS PASSED ==="
+echo "=== 5. Verifying R3-015: switching PATH between two compiler identities triggers Cargo rebuild ==="
+WRAP_A="$TMPD/r3_015_path_a"
+WRAP_B="$TMPD/r3_015_path_b"
+CALLS_A="$TMPD/r3_015_calls_a.log"
+CALLS_B="$TMPD/r3_015_calls_b.log"
+mkdir -p "$WRAP_A" "$WRAP_B"
+: > "$CALLS_A"
+: > "$CALLS_B"
+
+make_kova_wrapper() {
+  local dir="$1"
+  local tag="$2"
+  local calls_log="$3"
+  cat > "$dir/kova" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$calls_log"
+if [[ "\${1:-}" == "--version" ]]; then
+  real_ver="\$("$KOVA_REAL" --version | head -n 1 | tr -d '\r')"
+  printf '%s [%s]\n' "\$real_ver" "$tag"
+  exit 0
+fi
+exec "$KOVA_REAL" "\$@"
+EOF
+  chmod +x "$dir/kova"
+}
+
+make_kova_wrapper "$WRAP_A" "wrapper-a" "$CALLS_A"
+make_kova_wrapper "$WRAP_B" "wrapper-b" "$CALLS_B"
+
+WRAP_A_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WRAP_A/kova")"
+WRAP_B_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WRAP_B/kova")"
+
+find_stamp() {
+  local found
+  found="$(find "$CRATE_DIR/target/debug/build" -name "toolchain.stamp" -path "*/aq_kova_bridge-*/out/toolchain.stamp" | head -n 1)"
+  if [[ -z "$found" || ! -f "$found" ]]; then
+    echo "FAIL [R3-015]: could not locate OUT_DIR/toolchain.stamp" >&2
+    exit 1
+  fi
+  printf '%s\n' "$found"
+}
+
+# 5a. Build with PATH preferring wrapper-a
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$WRAP_A:$PATH" cargo test --no-run)
+STAMP_PATH="$(find_stamp)"
+if ! grep -Fq "kova_canonical=${WRAP_A_REAL}" "$STAMP_PATH" || ! grep -Fq "[wrapper-a]" "$STAMP_PATH"; then
+  echo "FAIL [R3-015]: expected toolchain.stamp to record wrapper-a, got:" >&2
+  cat "$STAMP_PATH" >&2
+  exit 1
+fi
+A_COUNT_1="$(wc -l < "$CALLS_A" | tr -d ' ')"
+if (( A_COUNT_1 < 2 )); then
+  echo "FAIL [R3-015]: expected wrapper-a to be called (--version + build), got ${A_COUNT_1} calls" >&2
+  exit 1
+fi
+HEADER_A="$TMPD/header_a.h"
+cp "$(find_header)" "$HEADER_A"
+
+# 5b. Repeat with identical PATH -> Cargo stays cached (no unnecessary wrapper-a re-invocation)
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$WRAP_A:$PATH" cargo test --no-run)
+A_COUNT_2="$(wc -l < "$CALLS_A" | tr -d ' ')"
+if [[ "$A_COUNT_2" != "$A_COUNT_1" ]]; then
+  echo "FAIL [R3-015]: unchanged PATH unexpectedly re-invoked wrapper-a (${A_COUNT_1} -> ${A_COUNT_2})" >&2
+  exit 1
+fi
+
+# 5c. Switch PATH to wrapper-b WITHOUT touching any source file -> MUST trigger build.rs rebuild!
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$WRAP_B:$PATH" cargo test --no-run)
+B_COUNT_1="$(wc -l < "$CALLS_B" | tr -d ' ')"
+if (( B_COUNT_1 < 2 )); then
+  echo "FAIL [R3-015]: switching PATH to wrapper-b did NOT trigger build.rs rebuild (calls=${B_COUNT_1})!" >&2
+  exit 1
+fi
+if ! grep -Fq "kova_canonical=${WRAP_B_REAL}" "$STAMP_PATH" || ! grep -Fq "[wrapper-b]" "$STAMP_PATH"; then
+  echo "FAIL [R3-015]: toolchain.stamp did not update to wrapper-b after PATH switch:" >&2
+  cat "$STAMP_PATH" >&2
+  exit 1
+fi
+HEADER_B="$TMPD/header_b.h"
+cp "$(find_header)" "$HEADER_B"
+if ! cmp -s "$HEADER_A" "$HEADER_B"; then
+  echo "FAIL [R3-015]: clean generated headers differed between wrapper-a and wrapper-b" >&2
+  diff -u "$HEADER_A" "$HEADER_B" >&2 || true
+  exit 1
+fi
+
+# 5d. Switch PATH back to wrapper-a -> MUST rebuild again and restore wrapper-a identity!
+(cd "$CRATE_DIR" && env -u KOVA_BIN PATH="$WRAP_A:$PATH" cargo test --no-run)
+A_COUNT_3="$(wc -l < "$CALLS_A" | tr -d ' ')"
+if (( A_COUNT_3 <= A_COUNT_2 )); then
+  echo "FAIL [R3-015]: switching PATH back to wrapper-a did NOT trigger build.rs rebuild!" >&2
+  exit 1
+fi
+if ! grep -Fq "kova_canonical=${WRAP_A_REAL}" "$STAMP_PATH" || ! grep -Fq "[wrapper-a]" "$STAMP_PATH"; then
+  echo "FAIL [R3-015]: toolchain.stamp did not revert to wrapper-a:" >&2
+  cat "$STAMP_PATH" >&2
+  exit 1
+fi
+echo "PASS [R3-015]: PATH compiler switches (wrapper-a -> cached -> wrapper-b -> wrapper-a) triggered exact rebuilds, updated toolchain.stamp, and produced identical headers"
+
+echo "=== ALL B3, F2 & R3-015 REGRESSION TESTS PASSED ==="

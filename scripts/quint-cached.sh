@@ -4,18 +4,19 @@
 #
 # Usage:
 #   scripts/quint-cached.sh --manifest[=<file.tsv>] [--no-cache] [--seed=...] [--backend=...]
-#   scripts/quint-cached.sh [--no-cache] [--max-samples=2000] [--max-steps=20] \
+#   scripts/quint-cached.sh [--no-cache] [--main=<MODULE>] [--max-samples=2000] [--max-steps=20] \
 #     [--seed=...] --invariant=<NAME> [--invariant=<NAME>...] \
 #     [--test=<NAME>...] [--test-match=<REGEX>] [--backend=...] [--n-threads=...] <spec.qnt>
 set -euo pipefail
 
-CACHE_SCHEMA="quint-cache-v2"
+CACHE_SCHEMA="quint-cache-v3"
 NO_CACHE=0
 MAX_SAMPLES="2000"
 MAX_STEPS="20"
 CLI_MAX_SAMPLES_SET=0
 CLI_MAX_STEPS_SET=0
 SEED=""
+MAIN_MODULE=""
 BACKEND=""
 N_THREADS="${QUINT_N_THREADS:-}"
 TEST_MATCH=""
@@ -40,19 +41,30 @@ Usage:
 Options:
   --manifest[=PATH]      Run all verification entries from TSV manifest
                          (default: specs/quint-manifest.tsv)
+  --main=MODULE          Explicit main module passed to quint run/test
   --invariant=NAME       Invariant expression/name passed to quint run (repeatable)
   --test=NAME            Named Quint `run` test verified via exact --match (repeatable)
-  --test-match=REGEX     Regex passed to quint test --match (must match >=1 test)
+  --test-match=REGEX     Regex passed to quint test --match (must match >=1 passing test)
   --allow-no-invariant   Explicitly allow bare simulation without --invariant/--test
                          (disallowed in --manifest mode)
   --no-cache             Bypass cache read/write and force a fresh Quint run
-  --max-samples=N        Maximum simulation traces (default: 2000)
-  --max-steps=N          Maximum steps per trace (default: 20)
-  --seed=SEED            Explicit PRNG seed passed to quint run/test
+  --max-samples=N        Maximum simulation traces (positive integer >= 1, default: 2000)
+  --max-steps=N          Maximum steps per trace (positive integer >= 1, default: 20)
+  --seed=SEED            Explicit PRNG seed (decimal or 0xHEX); if omitted, a fresh random
+                         seed is generated per run and recorded in cache key & receipt
   --backend=NAME         Quint simulation/test backend (optional)
   --n-threads=N          Worker threads for Quint native backend (optional)
   -h, --help             Show this help
 EOF
+}
+
+validate_positive_int() {
+  local flag="$1"
+  local val="$2"
+  if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: ${flag} must be a positive integer (>= 1), got '${val}'" >&2
+    exit 2
+  fi
 }
 
 while (($# > 0)); do
@@ -75,6 +87,22 @@ while (($# > 0)); do
         MANIFEST_FILE="$DEFAULT_MANIFEST"
         shift
       fi
+      ;;
+    --main=*)
+      MAIN_MODULE="${1#*=}"
+      if [[ -z "$MAIN_MODULE" ]]; then
+        echo "ERROR: --main requires a non-empty module name" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --main)
+      MAIN_MODULE="${2:?--main requires a value}"
+      if [[ -z "$MAIN_MODULE" ]]; then
+        echo "ERROR: --main requires a non-empty module name" >&2
+        exit 2
+      fi
+      shift 2
       ;;
     --max-samples=*)
       MAX_SAMPLES="${1#*=}"
@@ -203,6 +231,13 @@ if (($# > 0)); then
   fi
 fi
 
+# R3-024: Validate simulation sample/step budgets upfront before manifest dispatch or execution.
+validate_positive_int "--max-samples" "$MAX_SAMPLES"
+validate_positive_int "--max-steps" "$MAX_STEPS"
+if [[ -n "$N_THREADS" ]]; then
+  validate_positive_int "--n-threads" "$N_THREADS"
+fi
+
 # Manifest / verification gate mode: validate and dispatch every entry.
 if [[ "$MANIFEST_MODE" -eq 1 ]]; then
   if [[ -n "$SPEC_FILE" ]]; then
@@ -254,14 +289,19 @@ if [[ "$MANIFEST_MODE" -eq 1 ]]; then
     if [[ "$NO_CACHE" -eq 1 ]]; then
       child_args+=("--no-cache")
     fi
+    if [[ -n "$MAIN_MODULE" ]]; then
+      child_args+=("--main=${MAIN_MODULE}")
+    fi
     if [[ "$CLI_MAX_SAMPLES_SET" -eq 1 ]]; then
       child_args+=("--max-samples=${MAX_SAMPLES}")
     elif [[ -n "${col_samples:-}" && "$col_samples" != "-" ]]; then
+      validate_positive_int "$MANIFEST_FILE:$LINE_NO max_samples" "$col_samples"
       child_args+=("--max-samples=${col_samples}")
     fi
     if [[ "$CLI_MAX_STEPS_SET" -eq 1 ]]; then
       child_args+=("--max-steps=${MAX_STEPS}")
     elif [[ -n "${col_steps:-}" && "$col_steps" != "-" ]]; then
+      validate_positive_int "$MANIFEST_FILE:$LINE_NO max_steps" "$col_steps"
       child_args+=("--max-steps=${col_steps}")
     fi
     if [[ -n "$SEED" ]]; then
@@ -341,6 +381,35 @@ if (( ${#INVARIANTS[@]} == 0 && ${#TESTS[@]} == 0 )) && [[ -z "$TEST_MATCH" && "
   exit 2
 fi
 
+# R4-019: Always resolve an explicit deterministic seed BEFORE hashing or running Quint.
+# - Explicit --seed=<N> is normalized to canonical lowercase 0x<hex> for deterministic cache hits.
+# - Omitted (or --seed=random) generates a fresh random seed so unseeded random runs never
+#   silently reuse another run's sample and always record exact reproducible provenance.
+if [[ -z "$SEED" || "$SEED" == "random" ]]; then
+  EFFECTIVE_SEED="$(python3 -c 'import secrets; print(hex(secrets.randbelow((1 << 52) - 1) + 1))')"
+  SEED_SOURCE="generated"
+else
+  EFFECTIVE_SEED="$(python3 - "$SEED" <<'PY'
+import sys
+raw = sys.argv[1].strip()
+try:
+    if raw.startswith(("0x", "0X")):
+        val = int(raw, 16)
+    elif raw.isdigit():
+        val = int(raw, 10)
+    else:
+        raise ValueError("not an unsigned decimal or 0x-hex integer")
+    if val < 0 or val >= (1 << 64):
+        raise ValueError("seed out of 64-bit unsigned range")
+except ValueError as exc:
+    print(f"ERROR: invalid --seed '{raw}': {exc}", file=sys.stderr)
+    sys.exit(2)
+print(hex(val))
+PY
+)"
+  SEED_SOURCE="explicit"
+fi
+
 SPEC_DIR="$(cd "$(dirname "$SPEC_FILE")" && pwd)"
 
 resolve_quint() {
@@ -388,12 +457,13 @@ if (( ${#TESTS[@]} > 0 )); then
   TESTS_JOINED="$(printf '%s\n' "${TESTS[@]}")"
 fi
 
-# Compute content-addressed SHA-256 over schema, quint version, flags, invariants,
-# named tests, spec bytes, and all recursively resolved imported `.qnt` files.
-# Parses Quint import/export statements across arbitrary newlines and comments.
+# Compute content-addressed SHA-256 (quint-cache-v3) over schema, quint version,
+# explicit & effective main module identity (R3-011), subcommands, flags, effective seed (R4-019),
+# invariants, named tests, spec bytes, and all recursively resolved imported `.qnt` files using
+# Quint's exact `.qnt` import resolution rule (R3-012).
 # Prints:
-#   OK <64-hex-sha256> <file_count>
-# or on any unresolved/unparseable import:
+#   OK <64-hex-sha256> <file_count> <effective_main>
+# or on any unresolved/ambiguous/unparseable import:
 #   BYPASS <reason>
 HASH_INFO="$(python3 - \
   "$SPEC_FILE" \
@@ -401,12 +471,14 @@ HASH_INFO="$(python3 - \
   "$QUINT_VERSION" \
   "$MAX_SAMPLES" \
   "$MAX_STEPS" \
-  "$SEED" \
+  "$EFFECTIVE_SEED" \
   "$INVARIANTS_JOINED" \
   "$TESTS_JOINED" \
   "$TEST_MATCH" \
   "$ALLOW_NO_INVARIANT" \
-  "$BACKEND" <<'PY'
+  "$BACKEND" \
+  "$MAIN_MODULE" \
+  "$N_THREADS" <<'PY'
 import hashlib
 import os
 import sys
@@ -417,16 +489,22 @@ import sys
     qver,
     max_samples,
     max_steps,
-    seed,
+    effective_seed,
     invariants_joined,
     tests_joined,
     test_match,
     allow_no_inv,
     backend,
-) = sys.argv[1:12]
+    explicit_main,
+    n_threads,
+) = sys.argv[1:14]
 
 root_real = os.path.realpath(spec_path)
 root_dir = os.path.dirname(root_real)
+
+# Match Node's `path.basename(spec_path, '.qnt')` used by Quint cliHelpers.js:78.
+spec_base = os.path.basename(spec_path)
+spec_stem = spec_base[:-4] if spec_base.endswith(".qnt") else spec_base
 
 VALID_DECL_NEXT = {
     ("PUNCT", "}"),
@@ -518,6 +596,47 @@ def tokenize_quint(text: str, fname: str):
         tokens.append(("PUNCT", ch))
         i += 1
     return tokens, None
+
+
+def extract_top_level_modules(tokens):
+    """Return top-level module names declared at brace_depth == 0 in declaration order."""
+    modules = []
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val = tokens[i]
+        if kind == "PUNCT":
+            if val == "{":
+                brace_depth += 1
+            elif val == "}":
+                brace_depth -= 1
+            elif val == "(":
+                paren_depth += 1
+            elif val == ")":
+                paren_depth -= 1
+            elif val == "[":
+                bracket_depth += 1
+            elif val == "]":
+                bracket_depth -= 1
+            i += 1
+            continue
+        if (
+            brace_depth == 0
+            and paren_depth == 0
+            and bracket_depth == 0
+            and kind == "IDENT"
+            and val == "module"
+            and i + 1 < n
+            and tokens[i + 1][0] == "IDENT"
+        ):
+            modules.append(tokens[i + 1][1])
+            i += 2
+            continue
+        i += 1
+    return modules
 
 
 def extract_import_targets(tokens, fname: str):
@@ -629,19 +748,27 @@ def extract_import_targets(tokens, fname: str):
 
 
 def resolve_import_target(cur_dir: str, raw_target: str):
+    """Match Quint's exact parser resolution (`quintParserFrontend.js:159`):
+    Quint ALWAYS loads `path.normalize(path.join(stemPath, decl.fromSource + '.qnt'))`.
+    Never prefer an extensionless sibling file `foo` over `foo.qnt` (R3-012).
+    """
     if not raw_target:
-        return None
-    cand = os.path.normpath(os.path.join(cur_dir, raw_target))
-    if os.path.isfile(cand) and os.access(cand, os.R_OK):
-        return os.path.realpath(cand)
-    if not cand.endswith(".qnt"):
-        cand_qnt = cand + ".qnt"
+        return None, "empty import target"
+    cand_qnt = os.path.normpath(os.path.join(cur_dir, raw_target + ".qnt"))
+    if raw_target.endswith(".qnt"):
+        cand_exact = os.path.normpath(os.path.join(cur_dir, raw_target))
+        if os.path.isfile(cand_exact):
+            return None, f"ambiguous .qnt-suffixed import '{raw_target}'"
         if os.path.isfile(cand_qnt) and os.access(cand_qnt, os.R_OK):
-            return os.path.realpath(cand_qnt)
-    return None
+            return os.path.realpath(cand_qnt), None
+        return None, f"unresolved import '{raw_target}'"
+    if os.path.isfile(cand_qnt) and os.access(cand_qnt, os.R_OK):
+        return os.path.realpath(cand_qnt), None
+    return None, f"unresolved import '{raw_target}'"
 
 
 visited = {}  # realpath -> bytes
+root_modules = None
 queue = [root_real]
 while queue:
     cur = queue.pop(0)
@@ -666,6 +793,9 @@ while queue:
         print(f"BYPASS {tok_err}")
         sys.exit(0)
 
+    if cur == root_real:
+        root_modules = extract_top_level_modules(tokens)
+
     targets, parse_err = extract_import_targets(tokens, fname)
     if parse_err is not None:
         print(f"BYPASS {parse_err}")
@@ -673,12 +803,29 @@ while queue:
 
     cur_dir = os.path.dirname(cur)
     for target in targets:
-        resolved = resolve_import_target(cur_dir, target)
+        resolved, res_err = resolve_import_target(cur_dir, target)
         if resolved is None:
-            print(f"BYPASS unresolved import '{target}' in {fname}")
+            print(f"BYPASS {res_err} in {fname}")
             sys.exit(0)
         if resolved not in visited:
             queue.append(resolved)
+
+# R3-011: Exact Quint effective main module resolution (cliHelpers.js:68-79):
+#   1. Explicit --main if provided
+#   2. Single module name if the root spec declares exactly one module
+#   3. Otherwise basename(input, '.qnt')
+if explicit_main:
+    effective_main = explicit_main
+elif root_modules is not None and len(root_modules) == 1:
+    effective_main = root_modules[0]
+else:
+    effective_main = spec_stem
+
+subcommands = ["typecheck"]
+if invariants_joined or allow_no_inv == "1":
+    subcommands.append("run")
+if tests_joined or test_match:
+    subcommands.append("test")
 
 
 def feed(h, tag: str, val: bytes):
@@ -691,14 +838,19 @@ def feed(h, tag: str, val: bytes):
 h = hashlib.sha256()
 feed(h, "schema", schema.encode("utf-8"))
 feed(h, "quint_version", qver.encode("utf-8"))
+feed(h, "explicit_main", explicit_main.encode("utf-8"))
+feed(h, "spec_stem", spec_stem.encode("utf-8"))
+feed(h, "effective_main", effective_main.encode("utf-8"))
+feed(h, "subcommands", ",".join(subcommands).encode("utf-8"))
 feed(h, "max_samples", max_samples.encode("utf-8"))
 feed(h, "max_steps", max_steps.encode("utf-8"))
-feed(h, "seed", seed.encode("utf-8"))
+feed(h, "effective_seed", effective_seed.encode("utf-8"))
 feed(h, "invariants", invariants_joined.encode("utf-8"))
 feed(h, "tests", tests_joined.encode("utf-8"))
 feed(h, "test_match", test_match.encode("utf-8"))
 feed(h, "allow_no_invariant", allow_no_inv.encode("utf-8"))
 feed(h, "backend", backend.encode("utf-8"))
+feed(h, "n_threads", n_threads.encode("utf-8"))
 
 # Hash root spec first, then imports sorted by relative path from root_dir so
 # identical specs across separate git worktrees share the exact same key.
@@ -713,25 +865,27 @@ imports.sort(key=lambda kv: kv[0])
 for rel, raw in imports:
     feed(h, f"import:{rel}", raw)
 
-print(f"OK {h.hexdigest()} {len(visited)}")
+print(f"OK {h.hexdigest()} {len(visited)} {effective_main}")
 PY
 )"
 
 CACHEABLE=0
 SHA256=""
+EFFECTIVE_MAIN=""
 BYPASS_REASON=""
 if [[ "$HASH_INFO" == OK\ * ]]; then
   CACHEABLE=1
   SHA256="$(printf '%s\n' "$HASH_INFO" | awk '{print $2}')"
+  EFFECTIVE_MAIN="$(printf '%s\n' "$HASH_INFO" | awk '{print $4}')"
 else
   BYPASS_REASON="${HASH_INFO#BYPASS }"
 fi
 
-RUN_ARGS=("--max-samples=${MAX_SAMPLES}" "--max-steps=${MAX_STEPS}")
-TEST_ARGS=("--max-samples=${MAX_SAMPLES}")
-if [[ -n "$SEED" ]]; then
-  RUN_ARGS+=("--seed=${SEED}")
-  TEST_ARGS+=("--seed=${SEED}")
+RUN_ARGS=("--max-samples=${MAX_SAMPLES}" "--max-steps=${MAX_STEPS}" "--seed=${EFFECTIVE_SEED}")
+TEST_ARGS=("--max-samples=${MAX_SAMPLES}" "--seed=${EFFECTIVE_SEED}")
+if [[ -n "$MAIN_MODULE" ]]; then
+  RUN_ARGS+=("--main=${MAIN_MODULE}")
+  TEST_ARGS+=("--main=${MAIN_MODULE}")
 fi
 if [[ -n "$BACKEND" ]]; then
   RUN_ARGS+=("--backend=${BACKEND}")
@@ -748,6 +902,7 @@ LOCKS_DIR="$CACHE_BASE/locks"
 OWN_LOCK=0
 LOCK_DIR=""
 OUT_LOG=""
+STEP_DIR=""
 TMP_ENTRY=""
 
 cleanup() {
@@ -756,6 +911,9 @@ cleanup() {
   fi
   if [[ -n "$OUT_LOG" && -f "$OUT_LOG" ]]; then
     rm -f "$OUT_LOG" 2>/dev/null || true
+  fi
+  if [[ -n "$STEP_DIR" && -d "$STEP_DIR" ]]; then
+    rm -rf "$STEP_DIR" 2>/dev/null || true
   fi
   if [[ "$OWN_LOCK" -eq 1 && -n "$LOCK_DIR" && -d "$LOCK_DIR" ]]; then
     rm -rf "$LOCK_DIR" 2>/dev/null || true
@@ -767,28 +925,153 @@ escape_regex() {
   python3 -c 'import re, sys; print(re.escape(sys.argv[1]))' "$1"
 }
 
+verify_run_output() {
+  local log_path="$1"
+  local label="$2"
+  python3 - "$log_path" "$label" <<'PY'
+import pathlib, re, sys
+
+log_path, label = sys.argv[1], sys.argv[2]
+raw = pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace")
+clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+
+if "[ok] No violation found" not in clean and "[observed]" not in clean:
+    print(f"ERROR: quint run ({label}) did not report [ok] or [observed]", file=sys.stderr)
+    sys.exit(1)
+
+if re.search(r"\b0/0\s+samples\b", clean):
+    print(f"ERROR: quint run ({label}) executed 0 samples", file=sys.stderr)
+    sys.exit(1)
+
+sample_matches = re.findall(r"\b(\d+)/(\d+)\s+samples\b", clean)
+if sample_matches:
+    done, total = int(sample_matches[-1][0]), int(sample_matches[-1][1])
+    if total < 1 or done < 1:
+        print(f"ERROR: quint run ({label}) executed insufficient samples ({done}/{total})", file=sys.stderr)
+        sys.exit(1)
+
+m_trace = re.search(r"Trace length statistics:\s*max=(\d+),\s*min=(\d+)", clean)
+if m_trace:
+    if int(m_trace.group(1)) < 1:
+        print(f"ERROR: quint run ({label}) reported zero-length traces", file=sys.stderr)
+        sys.exit(1)
+PY
+}
+
+verify_test_json() {
+  local json_path="$1"
+  local log_path="$2"
+  local expected_name="$3"
+  local quint_rc="$4"
+  python3 - "$json_path" "$log_path" "$expected_name" "$quint_rc" <<'PY'
+import json, pathlib, re, sys
+
+json_path, log_path, expected_name, rc_s = sys.argv[1:5]
+quint_rc = int(rc_s)
+raw_log = pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace") if pathlib.Path(log_path).exists() else ""
+clean_log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw_log)
+
+data = None
+if pathlib.Path(json_path).is_file():
+    try:
+        data = json.loads(pathlib.Path(json_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"ERROR: failed to parse quint test JSON output: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+if quint_rc != 0:
+    if isinstance(data, dict):
+        msg = data.get("message")
+        errs = data.get("errors") or []
+        if msg:
+            print(f"quint test error: {msg}", file=sys.stderr)
+        for e in errs:
+            print(f"  {e}", file=sys.stderr)
+    sys.exit(quint_rc)
+
+if not isinstance(data, dict) or data.get("stage") != "testing":
+    print(f"ERROR: missing or invalid quint test result JSON (expected stage='testing')", file=sys.stderr)
+    sys.exit(1)
+
+passed = data.get("passed") or []
+failed = data.get("failed") or []
+ignored = data.get("ignored") or []
+
+if not isinstance(passed, list) or not isinstance(failed, list) or not isinstance(ignored, list):
+    print("ERROR: malformed passed/failed/ignored lists in quint test JSON", file=sys.stderr)
+    sys.exit(1)
+
+if len(failed) > 0:
+    print(f"ERROR: quint test reported failed test(s): {failed}", file=sys.stderr)
+    sys.exit(1)
+
+# R3-023: Never accept or cache ignored/skipped tests as gate passes.
+if len(ignored) > 0 or re.search(r"(?m)^\s*[1-9][0-9]*\s+ignored\b", clean_log):
+    print(f"ERROR: quint test reported ignored test(s): {ignored} (refusing to pass or cache)", file=sys.stderr)
+    sys.exit(1)
+
+if len(passed) < 1:
+    print("ERROR: quint test executed zero passing tests (refusing to pass or cache)", file=sys.stderr)
+    sys.exit(1)
+
+if expected_name:
+    if passed != [expected_name]:
+        print(f"ERROR: expected exact test '{expected_name}' to execute and pass, got passed={passed}", file=sys.stderr)
+        sys.exit(1)
+PY
+}
+
 run_quint_once() {
   OUT_LOG="$(mktemp "${TMPDIR:-/tmp}/quint-cached.XXXXXX")"
-  local t0 t1 rc
+  STEP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quint-steps.XXXXXX")"
+  local t0 t1 rc step_idx=0
   t0="$(now_ms)"
   set +e
   (
     "$QUINT_BIN" typecheck "$SPEC_FILE" || exit $?
     if (( ${#INVARIANTS[@]} > 0 )); then
       for inv in "${INVARIANTS[@]}"; do
-        "$QUINT_BIN" run "${RUN_ARGS[@]}" "--invariant=${inv}" "$SPEC_FILE" || exit $?
+        step_idx=$((step_idx + 1))
+        step_log="$STEP_DIR/run_${step_idx}.log"
+        "$QUINT_BIN" run "${RUN_ARGS[@]}" "--invariant=${inv}" "$SPEC_FILE" >"$step_log" 2>&1
+        step_rc=$?
+        cat "$step_log"
+        if [[ "$step_rc" -ne 0 ]]; then
+          exit "$step_rc"
+        fi
+        verify_run_output "$step_log" "invariant=${inv}" || exit 1
       done
     elif [[ "$ALLOW_NO_INVARIANT" -eq 1 ]]; then
-      "$QUINT_BIN" run "${RUN_ARGS[@]}" "$SPEC_FILE" || exit $?
+      step_idx=$((step_idx + 1))
+      step_log="$STEP_DIR/run_${step_idx}.log"
+      "$QUINT_BIN" run "${RUN_ARGS[@]}" "$SPEC_FILE" >"$step_log" 2>&1
+      step_rc=$?
+      cat "$step_log"
+      if [[ "$step_rc" -ne 0 ]]; then
+        exit "$step_rc"
+      fi
+      verify_run_output "$step_log" "allow-no-invariant" || exit 1
     fi
     if (( ${#TESTS[@]} > 0 )); then
       for tst in "${TESTS[@]}"; do
+        step_idx=$((step_idx + 1))
+        step_log="$STEP_DIR/test_${step_idx}.log"
+        step_json="$STEP_DIR/test_${step_idx}.json"
         tst_re="$(escape_regex "$tst")"
-        "$QUINT_BIN" test "${TEST_ARGS[@]}" "--match=^${tst_re}$" "$SPEC_FILE" || exit $?
+        "$QUINT_BIN" test "${TEST_ARGS[@]}" "--match=^${tst_re}$" "--out=${step_json}" "$SPEC_FILE" >"$step_log" 2>&1
+        step_rc=$?
+        cat "$step_log"
+        verify_test_json "$step_json" "$step_log" "$tst" "$step_rc" || exit $?
       done
     fi
     if [[ -n "$TEST_MATCH" ]]; then
-      "$QUINT_BIN" test "${TEST_ARGS[@]}" "--match=${TEST_MATCH}" "$SPEC_FILE" || exit $?
+      step_idx=$((step_idx + 1))
+      step_log="$STEP_DIR/test_match_${step_idx}.log"
+      step_json="$STEP_DIR/test_match_${step_idx}.json"
+      "$QUINT_BIN" test "${TEST_ARGS[@]}" "--match=${TEST_MATCH}" "--out=${step_json}" "$SPEC_FILE" >"$step_log" 2>&1
+      step_rc=$?
+      cat "$step_log"
+      verify_test_json "$step_json" "$step_log" "" "$step_rc" || exit $?
     fi
   ) >"$OUT_LOG" 2>&1
   rc=$?
@@ -798,19 +1081,19 @@ run_quint_once() {
   return "$rc"
 }
 
-# Uncacheable (unparseable/unresolved import) or explicit --no-cache: run directly without cache.
+# Uncacheable (unparseable/ambiguous/unresolved import) or explicit --no-cache: run directly without cache.
 if [[ "$CACHEABLE" -eq 0 || "$NO_CACHE" -eq 1 ]]; then
   if run_quint_once; then
     if [[ "$CACHEABLE" -eq 0 ]]; then
-      printf 'QUINT RUN [uncached: %s] (%dms)\n' "$BYPASS_REASON" "$LAST_ELAPSED_MS"
+      printf 'QUINT RUN [uncached: %s] seed=%s (%dms)\n' "$BYPASS_REASON" "$EFFECTIVE_SEED" "$LAST_ELAPSED_MS"
     else
-      printf 'QUINT RUN [%s] (%dms) [no-cache]\n' "$SHA256" "$LAST_ELAPSED_MS"
+      printf 'QUINT RUN [%s] seed=%s (%dms) [no-cache]\n' "$SHA256" "$EFFECTIVE_SEED" "$LAST_ELAPSED_MS"
     fi
     exit 0
   else
     rc=$?
     if [[ "$CACHEABLE" -eq 0 ]]; then
-      printf 'QUINT FAIL [uncached: %s] (%dms)\n' "$BYPASS_REASON" "$LAST_ELAPSED_MS" >&2
+      printf 'QUINT FAIL [uncached: %s] seed=%s (%dms)\n' "$BYPASS_REASON" "$EFFECTIVE_SEED" "$LAST_ELAPSED_MS" >&2
     fi
     cat "$OUT_LOG" >&2
     exit "$rc"
@@ -823,7 +1106,7 @@ LOCK_DIR="$LOCKS_DIR/${SHA256}.lock"
 
 # Fast lock-free cache hit.
 if [[ -f "$CACHE_ENTRY" ]]; then
-  printf 'QUINT CACHED [%s]\n' "$SHA256"
+  printf 'QUINT CACHED [%s] seed=%s\n' "$SHA256" "$EFFECTIVE_SEED"
   exit 0
 fi
 
@@ -859,7 +1142,7 @@ while true; do
   # Another agent is running this exact key; check if it already finished.
   if [[ -f "$CACHE_ENTRY" ]]; then
     wait_ms=$(( $(now_ms) - WAIT_START_MS ))
-    printf 'QUINT CACHED [%s] (waited %dms)\n' "$SHA256" "$wait_ms"
+    printf 'QUINT CACHED [%s] seed=%s (waited %dms)\n' "$SHA256" "$EFFECTIVE_SEED" "$wait_ms"
     exit 0
   fi
 
@@ -894,7 +1177,7 @@ done
 # Double-check after acquiring lock in case the prior holder just populated the cache.
 if [[ -f "$CACHE_ENTRY" ]]; then
   wait_ms=$(( $(now_ms) - WAIT_START_MS ))
-  printf 'QUINT CACHED [%s] (waited %dms)\n' "$SHA256" "$wait_ms"
+  printf 'QUINT CACHED [%s] seed=%s (waited %dms)\n' "$SHA256" "$EFFECTIVE_SEED" "$wait_ms"
   exit 0
 fi
 
@@ -905,13 +1188,18 @@ if run_quint_once; then
     printf 'schema=%s\n' "$CACHE_SCHEMA"
     printf 'quint_version=%s\n' "$QUINT_VERSION"
     printf 'sha256=%s\n' "$SHA256"
+    printf 'effective_main=%s\n' "$EFFECTIVE_MAIN"
+    printf 'effective_seed=%s\n' "$EFFECTIVE_SEED"
+    printf 'seed_source=%s\n' "$SEED_SOURCE"
+    printf 'max_samples=%s\n' "$MAX_SAMPLES"
+    printf 'max_steps=%s\n' "$MAX_STEPS"
     printf 'elapsed_ms=%d\n' "$LAST_ELAPSED_MS"
     printf 'spec=%s\n' "$(basename "$SPEC_FILE")"
     printf 'summary=%s\n' "$summary_line"
   } > "$TMP_ENTRY"
   mv -f "$TMP_ENTRY" "$CACHE_ENTRY"
   TMP_ENTRY=""
-  printf 'QUINT RUN [%s] (%dms)\n' "$SHA256" "$LAST_ELAPSED_MS"
+  printf 'QUINT RUN [%s] seed=%s (%dms)\n' "$SHA256" "$EFFECTIVE_SEED" "$LAST_ELAPSED_MS"
   exit 0
 else
   rc=$?

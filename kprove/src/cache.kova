@@ -6,7 +6,7 @@ import std::env
 import std::fs
 import std::process
 
-pub const CACHE_SCHEMA: String = "kprove-smt-v3"
+pub const CACHE_SCHEMA: String = "kprove-smt-v4"
 
 pub enum SolverKind implements std::Equality {
     Z3,
@@ -380,21 +380,12 @@ pub fn (cfg: SmtConfig).run_solver_pooled(
         }
     }
 
-    // All slots busy: wait cleanly on our hashed slot (OS blocking lock, zero busy spin).
+    // R4-024: Strictly wait on a solver slot permit up to `deadline`. NEVER bypass the
+    // concurrency cap if acquiring a permit times out or fails!
     let wait_path: String = "${cfg.cache_dir}/slots/slot-${start_slot}.lock"
-    let waited: ?process::Output = try try_run_with_lock(
-        wait_path,
-        deadline,
-        cmd,
-        script,
-        deadline,
-        io,
-    )
-    if waited != null {
-        return waited
+    hold try fs::Lock.open(wait_path, io.within(deadline)) {
+        return try cmd.run(process::Stdin.Bytes{ bytes: script.clone() }, io.within(deadline))
     }
-    // Fallback if lock dir isn't writable: still run solver directly
-    return try cmd.run(process::Stdin.Bytes{ bytes: script.clone() }, io.within(deadline))
 }
 
 pub fn (cfg: SmtConfig).inflight_lock_path(key: String) ?String {
@@ -417,30 +408,6 @@ fn allocated_block_bytes(file_size: u64) u64 {
         return 4096
     }
     return ((file_size + 4095) / 4096) * 4096
-}
-
-fn scan_cache_subdir(dir_path: String, out: mut List<CacheEntryStat>, io: std::Io) u64 {
-    var total: u64 = 0
-    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir_path, io)
-    if entries.error != null || entries == null {
-        return 0
-    }
-    for de in entries {
-        if de.kind != fs::Kind.File || de.name.contains(".tmp.") {
-            continue
-        }
-        let full: String = "${dir_path}/${de.name}"
-        let st: ?fs::Stat!std::IoError = fs::stat(full, io)
-        if st.error == null && st != null {
-            // B4: account for physical 4 KiB filesystem block allocation, not logical st.size.
-            let alloc: u64 = allocated_block_bytes(st.size)
-            total += alloc
-            out->push(
-                CacheEntryStat{ path: own full, size: alloc, mtime_sec: st.mtime.unix_seconds() },
-            )
-        }
-    }
-    return total
 }
 
 fn (a: CacheEntryStat).cache_entry_less(b: CacheEntryStat) bool {
@@ -512,13 +479,74 @@ fn sort_cache_entries_oldest_first(arr: mut List<CacheEntryStat>) {
     }
 }
 
+fn measure_real_dir_alloc_bytes(dir_path: String, io: std::Io) ?u64 {
+    // B4 partial: query real allocated filesystem blocks (`du -sk`) when available.
+    let cmd = process::Command.new("du", ["-sk", dir_path.clone()])
+    let res: process::Output!std::IoError = cmd.run(process::Stdin.Empty, io.within(2s))
+    if res.error != null || res.exit != process::Exit.Exited{ code: 0 } {
+        return null
+    }
+    let trimmed: String = res.stdout.trim()
+    let bs: []u8 = trimmed.bytes()
+    var end: usize = 0
+    for end < bs.len() && bs[end] >= '0' && bs[end] <= '9' {
+        end += 1
+    }
+    if end == 0 {
+        return null
+    }
+    let kib: ?u32 = parse_u32_simple(trimmed[0..<end].clone())
+    if kib == null {
+        return null
+    }
+    return u64(kib) * 1024
+}
+
+fn scan_cache_subdir_bounded(
+    dir_path: String,
+    out: mut List<CacheEntryStat>,
+    max_scan: usize,
+    io: std::Io,
+) u64 {
+    var total: u64 = 0
+    let entries: ?List<fs::DirEntry>!std::IoError = fs::readdir(dir_path, io)
+    if entries.error != null || entries == null {
+        return 0
+    }
+    var scanned: usize = 0
+    for de in entries {
+        if de.kind != fs::Kind.File || de.name.contains(".tmp.") {
+            continue
+        }
+        if max_scan > 0 && scanned >= max_scan {
+            break
+        }
+        scanned += 1
+        let full: String = "${dir_path}/${de.name}"
+        let st: ?fs::Stat!std::IoError = fs::stat(full, io)
+        if st.error == null && st != null {
+            // B4: account for physical 4 KiB filesystem block allocation, not logical st.size.
+            let alloc: u64 = allocated_block_bytes(st.size)
+            total += alloc
+            out->push(
+                CacheEntryStat{ path: own full, size: alloc, mtime_sec: st.mtime.unix_seconds() },
+            )
+        }
+    }
+    return total
+}
+
 pub fn (cfg: SmtConfig).measure_cache_bytes(io: std::Io) u64 {
     if cfg.cache_dir == null {
         return 0
     }
+    let real_b: ?u64 = measure_real_dir_alloc_bytes(cfg.cache_dir, io)
+    if real_b != null {
+        return real_b
+    }
     var entries = List<CacheEntryStat>.new()
-    var total: u64 = scan_cache_subdir("${cfg.cache_dir}/verdicts", mut entries, io)
-    total += scan_cache_subdir("${cfg.cache_dir}/fn_verdicts", mut entries, io)
+    var total: u64 = scan_cache_subdir_bounded("${cfg.cache_dir}/verdicts", mut entries, 0, io)
+    total += scan_cache_subdir_bounded("${cfg.cache_dir}/fn_verdicts", mut entries, 0, io)
     return total
 }
 
@@ -526,16 +554,58 @@ pub fn (cfg: SmtConfig).prune_cache_if_needed(io: std::Io) u64 {
     if cfg.cache_dir == null {
         return 0
     }
-    var entries = List<CacheEntryStat>.new()
-    var total: u64 = scan_cache_subdir("${cfg.cache_dir}/verdicts", mut entries, io)
-    total += scan_cache_subdir("${cfg.cache_dir}/fn_verdicts", mut entries, io)
+    let real_total_opt: ?u64 = measure_real_dir_alloc_bytes(cfg.cache_dir, io)
     if cfg.cache_max_mib == 0 && cfg.cache_max_files == 0 {
-        return total
+        if real_total_opt != null {
+            return real_total_opt
+        }
+        return cfg.measure_cache_bytes(io)
     }
     let cap_bytes: u64 = cfg.cache_max_mib * 1024 * 1024
+    // B4 partial: Bound GC work! If real allocated size is well below 75% of byte cap AND
+    // total file cap is generous (> 256) and a recent GC stamp exists, avoid redundant full scans.
+    let force_gc_env: ?String = env::get("KPROVE_CACHE_FORCE_GC", io)
+    let force_gc: bool = force_gc_env != null && force_gc_env == "1"
+    if (
+        !force_gc
+        && real_total_opt != null
+        && cfg.cache_max_mib > 4
+        && cfg.cache_max_files > 256
+        && real_total_opt < (cap_bytes * 3) / 4
+    ) {
+        let stamp_path: String = "${cfg.cache_dir}/.gc_stamp"
+        let st: ?fs::Stat!std::IoError = fs::stat(stamp_path, io)
+        if st.error == null && st != null {
+            return real_total_opt
+        }
+    }
+
+    // Bounded scan cap (2x max_files or 16384) keeps GC strictly bounded even on huge dirs.
+    var scan_cap: usize = 16384
+    if cfg.cache_max_files > 0 && cfg.cache_max_files * 2 > scan_cap {
+        scan_cap = cfg.cache_max_files * 2
+    }
+    var entries = List<CacheEntryStat>.new()
+    var scanned_bytes: u64 = scan_cache_subdir_bounded(
+        "${cfg.cache_dir}/verdicts",
+        mut entries,
+        scan_cap,
+        io,
+    )
+    scanned_bytes += scan_cache_subdir_bounded(
+        "${cfg.cache_dir}/fn_verdicts",
+        mut entries,
+        scan_cap,
+        io,
+    )
+    var total: u64 = scanned_bytes
+    if real_total_opt != null && real_total_opt > total {
+        total = real_total_opt
+    }
     let over_bytes: bool = cfg.cache_max_mib > 0 && total > cap_bytes
     let over_files: bool = cfg.cache_max_files > 0 && entries.len() > cfg.cache_max_files
     if !over_bytes && !over_files {
+        write_cache_file_atomic("${cfg.cache_dir}/.gc_stamp", "ok\n".bytes(), io)
         return total
     }
     let target_bytes: u64 = (cap_bytes * 3) / 4
@@ -559,6 +629,11 @@ pub fn (cfg: SmtConfig).prune_cache_if_needed(io: std::Io) u64 {
                 remaining_files -= 1
             }
         }
+    }
+    write_cache_file_atomic("${cfg.cache_dir}/.gc_stamp", "ok\n".bytes(), io)
+    let after_real: ?u64 = measure_real_dir_alloc_bytes(cfg.cache_dir, io)
+    if after_real != null {
+        return after_real
     }
     return total
 }

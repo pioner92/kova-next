@@ -3,8 +3,8 @@
 #   1. Disabling implicit float FMA (fmla/fmls) in kova_proved preserves exact IEEE-754
 #      double-rounding for f32x4 and f64x2 cancellation (0.0, NOT 4.0 / -4.0 / 2.0), matching
 #      stock `kova --release` bit-for-bit, while preserving integer NEON mla/mls.
-#   2. Certificate version bump: kova_proved rejects kprove-cert-v1 and kprove-cert-v2
-#      (keeping runtime checks enabled) and accepts kprove-cert-v3.
+#   2. Certificate version bump: kova_proved rejects kprove-cert-v1, kprove-cert-v2, and
+#      kprove-cert-v3 (keeping runtime checks enabled) and accepts kprove-cert-v4.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -160,7 +160,7 @@ if ! grep -E '\bmla\.4s\b' "$DISASM" >/dev/null; then
 fi
 echo "PASS [K6-float]: bit-exact IEEE-754 parity (0.0, 0 bits), zero fmla/fmls, integer mla.4s active"
 
-# --- Part 2: Cert version gate (reject v1 & v2, accept v3) ---
+# --- Part 2: Cert version gate (reject v1, v2 & v3, accept v4) ---
 CERT_PROJ="$TMPD/k6_cert"
 mkdir -p "$CERT_PROJ/src"
 
@@ -190,7 +190,9 @@ fn main(args: []String, io: std::Io) !std::IoError {
 EOF
 
 MAIN_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CERT_PROJ/src/main.kova")"
+TOML_REAL="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$CERT_PROJ/kova.toml")"
 MAIN_SHA="$(shasum -a 256 "$MAIN_REAL" | awk '{print $1}')"
+TOML_SHA="$(shasum -a 256 "$TOML_REAL" | awk '{print $1}')"
 
 write_cert() {
   local header="$1"
@@ -199,6 +201,8 @@ write_cert() {
 ${header}
 @meta	kova_version	0.3.1
 @meta	target	macos-arm64
+@meta	dep_count	2
+@dep	${TOML_REAL}	${TOML_SHA}
 @dep	${MAIN_REAL}	${MAIN_SHA}
 ${MAIN_REAL}	checked_inc	${MAIN_SHA}
 EOF
@@ -207,8 +211,9 @@ EOF
 write_cert "kprove-cert-v1" "$TMPD/v1.kproof"
 write_cert "kprove-cert-v2" "$TMPD/v2.kproof"
 write_cert "kprove-cert-v3" "$TMPD/v3.kproof"
+write_cert "kprove-cert-v4" "$TMPD/v4.kproof"
 
-for ver in v1 v2; do
+for ver in v1 v2 v3; do
   echo "=== 3. Verifying kprove-cert-${ver} is REJECTED (checks kept) ==="
   LOG="$TMPD/${ver}.log"
   OUT_DIR="$TMPD/out_${ver}"
@@ -237,19 +242,19 @@ for ver in v1 v2; do
   echo "PASS [cert-${ver}]: rejected header and runtime overflow check remained enabled (rc=$rc)"
 done
 
-echo "=== 4. Verifying kprove-cert-v3 is ACCEPTED ==="
-LOG_V3="$TMPD/v3.log"
-OUT_V3="$TMPD/out_v3"
-CACHE_V3="$TMPD/cache_v3"
-mkdir -p "$CACHE_V3"
-(cd "$CERT_PROJ" && XDG_CACHE_HOME="$CACHE_V3" KOVA_PROVED_LOG=1 KOVA_PROVED_CERT="$TMPD/v3.kproof" \
-  "$KOVA_PROVED" build --release --out-dir="$OUT_V3" >/dev/null 2>"$LOG_V3")
-if ! grep -q "verified cert for ${MAIN_REAL}:checked_inc" "$LOG_V3"; then
-  echo "FAIL [cert-v3]: expected verified cert log for checked_inc, got:" >&2
-  cat "$LOG_V3" >&2
+echo "=== 4. Verifying kprove-cert-v4 is ACCEPTED ==="
+LOG_V4="$TMPD/v4.log"
+OUT_V4="$TMPD/out_v4"
+CACHE_V4="$TMPD/cache_v4"
+mkdir -p "$CACHE_V4"
+(cd "$CERT_PROJ" && XDG_CACHE_HOME="$CACHE_V4" KOVA_PROVED_LOG=1 KOVA_PROVED_CERT="$TMPD/v4.kproof" \
+  "$KOVA_PROVED" build --release --out-dir="$OUT_V4" >/dev/null 2>"$LOG_V4")
+if ! grep -q "verified cert for ${MAIN_REAL}:checked_inc" "$LOG_V4"; then
+  echo "FAIL [cert-v4]: expected verified cert log for checked_inc, got:" >&2
+  cat "$LOG_V4" >&2
   exit 1
 fi
-V3_OUT="$("$OUT_V3/k6_cert" overflow)"
-echo "PASS [cert-v3]: accepted cert and elided check on certified fn (output: $V3_OUT)"
+V4_OUT="$("$OUT_V4/k6_cert" overflow)"
+echo "PASS [cert-v4]: accepted cert and elided check on certified fn (output: $V4_OUT)"
 
-echo "=== ALL K6 & CERT-V3 REGRESSION TESTS PASSED ==="
+echo "=== ALL K6 & CERT-V4 REGRESSION TESTS PASSED ==="

@@ -208,8 +208,302 @@ fn (a: Carena).cexpr_to_kova_scoped(
     }
 }
 
-fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
-    return a.cexpr_to_kova_scoped(id, use_result_ident, Set<String>.new(), null)
+pub struct EmitTestsReport {
+    pub generated: usize = 0,
+    pub skipped_fns: usize = 0,
+    pub translated_assertions: usize = 0,
+    pub untranslated_assertions: usize = 0,
+    pub skipped_details: List<String> = List<String>.new(),
+}
+
+fn (k: IntKind).can_widen_to_i64() bool {
+    match k {
+        IntKind.U8, IntKind.U16, IntKind.U32, IntKind.I8, IntKind.I16, IntKind.I32 => return true
+        _ => return false
+    }
+}
+
+fn (k: IntKind).can_mul_widen_to_i64() bool {
+    match k {
+        IntKind.U8, IntKind.U16, IntKind.I8, IntKind.I16 => return true
+        _ => return false
+    }
+}
+
+fn (a: Carena).expr_has_math_op(id: usize) bool {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.Unary => return node.op == CunOp.Neg || a.expr_has_math_op(node.operand)
+        Cexpr.Binary => {
+            match node.op {
+                CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => return true
+                _ => return a.expr_has_math_op(node.lhs) || a.expr_has_math_op(node.rhs)
+            }
+        }
+        _ => return false
+    }
+}
+
+fn (a: Carena).expr_math_widening_safe(
+    id: usize,
+    int_types: Map<String, IntKind>,
+    use_result_ident: String,
+    in_mul: bool,
+) bool {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.IntLit => return true
+        Cexpr.TypeBound => {
+            let ik: ?IntKind = IntKind.from_name(node.type_name)
+            if ik == null {
+                return false
+            }
+            if in_mul {
+                return ik.can_mul_widen_to_i64()
+            }
+            return ik.can_widen_to_i64()
+        }
+        Cexpr.Result => {
+            let ik: ?IntKind = int_types.get(use_result_ident)
+            if ik == null {
+                return false
+            }
+            if in_mul {
+                return ik.can_mul_widen_to_i64()
+            }
+            return ik.can_widen_to_i64()
+        }
+        Cexpr.Ident => {
+            let ik: ?IntKind = int_types.get(node.name)
+            if ik == null {
+                return false
+            }
+            if in_mul {
+                return ik.can_mul_widen_to_i64()
+            }
+            return ik.can_widen_to_i64()
+        }
+        Cexpr.Len => return false
+        Cexpr.Index => return false
+        Cexpr.Field => return false
+        Cexpr.Unary => {
+            return a.expr_math_widening_safe(node.operand, int_types, use_result_ident, in_mul)
+        }
+        Cexpr.Binary => {
+            let child_mul: bool = in_mul || node.op == CbinOp.Mul
+            return (
+                a.expr_math_widening_safe(node.lhs, int_types, use_result_ident, child_mul)
+                && a.expr_math_widening_safe(node.rhs, int_types, use_result_ident, child_mul)
+            )
+        }
+        _ => return false
+    }
+}
+
+// R4-016: Render a mathematical integer subexpression in exact widened `i64` arithmetic so
+// narrow types like `u8`/`u16`/`u32`/`i8`/`i16`/`i32` never overflow or fail to compile!
+fn (a: Carena).cexpr_to_kova_i64(
+    id: usize,
+    use_result_ident: String,
+    struct_fields: Set<String>,
+    struct_prefix: ?String,
+) ?String {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.IntLit => return "i64(${node.text})"
+        Cexpr.Result => return "i64(${use_result_ident})"
+        Cexpr.Ident => {
+            if struct_prefix != null && struct_fields.contains(node.name) {
+                return "i64(${struct_prefix}.${node.name})"
+            }
+            return "i64(${node.name})"
+        }
+        Cexpr.TypeBound => {
+            if node.is_max {
+                return "i64(${node.type_name}.MAX)"
+            }
+            return "i64(${node.type_name}.MIN)"
+        }
+        Cexpr.Unary => {
+            if node.op != CunOp.Neg {
+                return null
+            }
+            let inner: ?String = a.cexpr_to_kova_i64(
+                node.operand,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
+            if inner == null {
+                return null
+            }
+            return "(-(${inner}))"
+        }
+        Cexpr.Binary => {
+            let l: ?String = a.cexpr_to_kova_i64(
+                node.lhs,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
+            let r: ?String = a.cexpr_to_kova_i64(
+                node.rhs,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
+            if l == null || r == null {
+                return null
+            }
+            match node.op {
+                CbinOp.Add => return "((${l}) + (${r}))"
+                CbinOp.Sub => return "((${l}) - (${r}))"
+                CbinOp.Mul => return "((${l}) * (${r}))"
+                CbinOp.Div => return "((${l}) / (${r}))"
+                CbinOp.Rem => return "((${l}) % (${r}))"
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (a: Carena).collect_req_int_literals(id: usize, out: mut List<u64>, seen: mut Set<u64>) {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.IntLit => {
+            let v: ?u32 = parse_u32_simple(node.text)
+            if v != null {
+                let u: u64 = u64(v)
+                if !seen.contains(u) {
+                    seen->add(u)
+                    out->push(u)
+                }
+                if u > 0 && !seen.contains(u - 1) {
+                    seen->add(u - 1)
+                    out->push(u - 1)
+                }
+                if u < 1000000000 && !seen.contains(u + 1) {
+                    seen->add(u + 1)
+                    out->push(u + 1)
+                }
+            }
+        }
+        Cexpr.Unary => a.collect_req_int_literals(node.operand, mut out, mut seen)
+        Cexpr.Binary => {
+            a.collect_req_int_literals(node.lhs, mut out, mut seen)
+            a.collect_req_int_literals(node.rhs, mut out, mut seen)
+        }
+        Cexpr.Index => {
+            a.collect_req_int_literals(node.target, mut out, mut seen)
+            a.collect_req_int_literals(node.index, mut out, mut seen)
+        }
+        _ => {}
+    }
+}
+
+fn (a: Carena).cexpr_to_kova_typed(
+    id: usize,
+    use_result_ident: String,
+    struct_fields: Set<String>,
+    struct_prefix: ?String,
+    int_types: Map<String, IntKind>,
+) ?String {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.Binary => {
+            match node.op {
+                CbinOp.Eq, CbinOp.Ne, CbinOp.Lt, CbinOp.Le, CbinOp.Gt, CbinOp.Ge => {
+                    if a.expr_has_math_op(node.lhs) || a.expr_has_math_op(node.rhs) {
+                        if (
+                            !a.expr_math_widening_safe(node.lhs, int_types, use_result_ident, false)
+                            || !a.expr_math_widening_safe(
+                                node.rhs,
+                                int_types,
+                                use_result_ident,
+                                false,
+                            )
+                        ) {
+                            return null
+                        }
+                        let wl: ?String = a.cexpr_to_kova_i64(
+                            node.lhs,
+                            use_result_ident,
+                            struct_fields,
+                            struct_prefix,
+                        )
+                        let wr: ?String = a.cexpr_to_kova_i64(
+                            node.rhs,
+                            use_result_ident,
+                            struct_fields,
+                            struct_prefix,
+                        )
+                        if wl == null || wr == null {
+                            return null
+                        }
+                        match node.op {
+                            CbinOp.Eq => return "((${wl}) == (${wr}))"
+                            CbinOp.Ne => return "((${wl}) != (${wr}))"
+                            CbinOp.Lt => return "((${wl}) < (${wr}))"
+                            CbinOp.Le => return "((${wl}) <= (${wr}))"
+                            CbinOp.Gt => return "((${wl}) > (${wr}))"
+                            CbinOp.Ge => return "((${wl}) >= (${wr}))"
+                            _ => return null
+                        }
+                    }
+                }
+                CbinOp.And, CbinOp.Or, CbinOp.Imp, CbinOp.Iff => {
+                    let l: ?String = a.cexpr_to_kova_typed(
+                        node.lhs,
+                        use_result_ident,
+                        struct_fields,
+                        struct_prefix,
+                        int_types,
+                    )
+                    let r: ?String = a.cexpr_to_kova_typed(
+                        node.rhs,
+                        use_result_ident,
+                        struct_fields,
+                        struct_prefix,
+                        int_types,
+                    )
+                    if l == null || r == null {
+                        return null
+                    }
+                    match node.op {
+                        CbinOp.Iff => return "((${l}) == (${r}))"
+                        CbinOp.Imp => return "(!(${l}) || (${r}))"
+                        CbinOp.Or => return "((${l}) || (${r}))"
+                        CbinOp.And => return "((${l}) && (${r}))"
+                        _ => return null
+                    }
+                }
+                CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
+                    if !a.expr_math_widening_safe(id, int_types, use_result_ident, false) {
+                        return null
+                    }
+                    return a.cexpr_to_kova_i64(id, use_result_ident, struct_fields, struct_prefix)
+                }
+            }
+        }
+        Cexpr.Unary => {
+            if node.op == CunOp.Not {
+                let inner: ?String = a.cexpr_to_kova_typed(
+                    node.operand,
+                    use_result_ident,
+                    struct_fields,
+                    struct_prefix,
+                    int_types,
+                )
+                if inner == null {
+                    return null
+                }
+                return "(!(${inner}))"
+            }
+        }
+        _ => {}
+    }
+    return a.cexpr_to_kova_scoped(id, use_result_ident, struct_fields, struct_prefix)
 }
 
 fn (unit: LoadedUnit).collect_param_enums(
@@ -297,7 +591,7 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
                 IntKind.U16 => return "u16(${idx_var} % 65536)"
                 IntKind.U32 => return "kprove_sample_u32(${idx_var})"
                 IntKind.U64 => return "kprove_sample_u64(${idx_var})"
-                IntKind.Usize => return "usize(${idx_var} % 12)"
+                IntKind.Usize => return "kprove_sample_usize_hint(${idx_var}, __usize_hints)"
                 IntKind.I8 => return "i8(i64(${idx_var} % 256) - 128)"
                 IntKind.I16 => return "i16(i64(${idx_var} % 2001) - 1000)"
                 IntKind.I32 => return "kprove_sample_i32(${idx_var})"
@@ -382,7 +676,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     bound: BoundContracts,
     out_path: String,
     io: std::Io,
-) usize!std::IoError {
+) EmitTestsReport!std::IoError {
     var out = ""
     out->append(
         "// Auto-generated by `kprove --emit-tests` for differential `--sanitize` vs `--release` checks.\n",
@@ -395,6 +689,16 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     out->append("    x ^= x << 17\n")
     out->append("    state.* = x\n")
     out->append("    return x\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_usize_hint(r: u64, hints: []usize) usize {\n")
+    out->append("    if hints.len() > 0 && (r % 2) == 0 {\n")
+    out->append("        return hints[usize(r / 2) % hints.len()]\n")
+    out->append("    }\n")
+    out->append("    let bucket: u64 = (r / 2) % 4\n")
+    out->append("    if bucket == 0 { return usize(r % 16) }\n")
+    out->append("    if bucket == 1 { return usize(r % 256) }\n")
+    out->append("    if bucket == 2 { return usize(r % 65536) }\n")
+    out->append("    return usize(r % 1000000)\n")
     out->append("}\n\n")
     out->append("fn kprove_sample_u32(r: u64) u32 {\n")
     out->append("    let m: u64 = r % 8\n")
@@ -507,7 +811,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     out->append("    testing::expect(s != 0 || mix == 0)\n")
     out->append("}\n\n")
 
-    var generated: usize = 0
+    var rep = EmitTestsReport{ .. }
     let all_fns: []checked::Function = unit.module.function_rows()
     for row_idx, f in all_fns {
         if f.in_std || f.loc == null || f.generic {
@@ -517,6 +821,11 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         if ffile != unit.target_file {
             continue
         }
+        let fcs: ?FnContracts = bound.by_fn.get(row_idx)
+        let has_contracts: bool = (
+            fcs != null
+            && (fcs.requires.len() > 0 || fcs.ensures.len() > 0 || fcs.equivalent != null)
+        )
         let body: checked::Body = unit.module.bodies.body(f.body)
         let raw_name: String = String.over(unit.module.text(f.name)).clone()
         var display_name: String = raw_name.clone()
@@ -533,7 +842,14 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         }
         var ret_is_payload_enum: bool = false
         match ret_ty {
-            Ktype.Unsupported, Ktype.Slice => continue
+            Ktype.Unsupported, Ktype.Slice => {
+                if fcs != null && has_contracts {
+                    rep.skipped_fns += 1
+                    rep.untranslated_assertions += fcs.ensures.len()
+                    rep.skipped_details->push("${display_name}: unsupported return type")
+                }
+                continue
+            }
             Ktype.Enum => ret_is_payload_enum = ret_ty.has_payloads
             _ => {}
         }
@@ -541,9 +857,15 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         // Check all params are sampleable and non-mut
         var param_names = List<String>.new()
         var param_types = List<Ktype>.new()
+        var int_types = Map<String, IntKind>.new()
+        match ret_ty {
+            Ktype.Int => int_types->put("__res", ret_ty.kind)
+            _ => {}
+        }
         var enum_decls = Map<u64, List<String>>.new()
         var enum_names = Map<u64, String>.new()
         var opt_enum_used = Set<u64>.new()
+        var uses_usize_param: bool = false
         var ok_params: bool = true
         for pi in 0..<f.params {
             let loc: checked::Local = unit.module.bodies.local(body, pi)
@@ -559,6 +881,15 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 ok_params = false
                 break
             }
+            match pty {
+                Ktype.Int => {
+                    int_types->put(pname.clone(), pty.kind)
+                    if pty.kind == IntKind.Usize {
+                        uses_usize_param = true
+                    }
+                }
+                _ => {}
+            }
             unit.collect_param_enums(pty, mut enum_decls, mut enum_names)
             match pty {
                 Ktype.Optional => {
@@ -572,6 +903,11 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                     if finfos != null {
                         for fi in finfos {
                             match fi.ty {
+                                Ktype.Int => {
+                                    if fi.ty.kind == IntKind.Usize {
+                                        uses_usize_param = true
+                                    }
+                                }
                                 Ktype.Optional => {
                                     match fi.ty.inner {
                                         OptInner.Enum => opt_enum_used->add(fi.ty.inner.type_raw)
@@ -589,13 +925,19 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             param_types->push(own pty)
         }
         if !ok_params {
+            if fcs != null && has_contracts {
+                rep.skipped_fns += 1
+                rep.untranslated_assertions += fcs.ensures.len()
+                rep.skipped_details->push("${display_name}: unsampleable or mut parameter")
+            }
             continue
         }
 
-        let fcs: ?FnContracts = bound.by_fn.get(row_idx)
         // Only emit if all requires & struct param invariants can be checked at runtime
         var req_exprs = List<String>.new()
         var req_ok: bool = true
+        var req_hints = List<u64>.new()
+        var seen_hints = Set<u64>.new()
         for pi in 0..<param_names.len() {
             let pty: Ktype = param_types[pi]
             match pty {
@@ -610,11 +952,12 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                             }
                         }
                         for inv in sc.invariants {
-                            let ki: ?String = bound.arena.cexpr_to_kova_scoped(
+                            let ki: ?String = bound.arena.cexpr_to_kova_typed(
                                 inv.expr,
                                 "__res",
                                 fset,
                                 param_names[pi],
+                                int_types,
                             )
                             if ki == null {
                                 req_ok = false
@@ -632,7 +975,14 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         }
         if fcs != null && req_ok {
             for rq in fcs.requires {
-                let kr: ?String = bound.arena.cexpr_to_kova(rq.expr, "__res")
+                bound.arena.collect_req_int_literals(rq.expr, mut req_hints, mut seen_hints)
+                let kr: ?String = bound.arena.cexpr_to_kova_typed(
+                    rq.expr,
+                    "__res",
+                    Set<String>.new(),
+                    null,
+                    int_types,
+                )
                 if kr == null {
                     req_ok = false
                     break
@@ -641,25 +991,67 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
         }
         if !req_ok {
+            if fcs != null && has_contracts {
+                rep.skipped_fns += 1
+                rep.untranslated_assertions += fcs.ensures.len()
+                rep.skipped_details->push("${display_name}: untranslatable requires/invariant")
+            }
             continue
         }
 
+        // R3-025: NEVER silently drop an untranslatable `ensures` clause! Every ensures
+        // must translate cleanly or the function is explicitly marked skipped/untranslated.
         var ens_exprs = List<String>.new()
         var ens_uses_res: bool = false
-        if fcs != null && !ret_is_payload_enum {
-            for en in fcs.ensures {
-                let ke: ?String = bound.arena.cexpr_to_kova(en.expr, "__res")
-                if ke != null {
-                    if bound.arena.expr_uses_result(en.expr) {
-                        ens_uses_res = true
+        var ens_untranslated: usize = 0
+        if fcs != null {
+            if ret_is_payload_enum && fcs.ensures.len() > 0 {
+                ens_untranslated = fcs.ensures.len()
+            } else {
+                for en in fcs.ensures {
+                    let ke: ?String = bound.arena.cexpr_to_kova_typed(
+                        en.expr,
+                        "__res",
+                        Set<String>.new(),
+                        null,
+                        int_types,
+                    )
+                    if ke == null {
+                        ens_untranslated += 1
+                    } else {
+                        if bound.arena.expr_uses_result(en.expr) {
+                            ens_uses_res = true
+                        }
+                        ens_exprs->push(own ke)
                     }
-                    ens_exprs->push(own ke)
                 }
             }
         }
+        if ens_untranslated > 0 {
+            rep.skipped_fns += 1
+            rep.untranslated_assertions += ens_untranslated
+            rep.skipped_details->push(
+                "${display_name}: ${ens_untranslated} untranslatable ensures assertion(s)",
+            )
+            continue
+        }
 
-        generated += 1
+        rep.generated += 1
+        rep.translated_assertions += ens_exprs.len()
+        if fcs != null && fcs.equivalent != null {
+            rep.translated_assertions += 1
+        }
         out->append("test \"kprove_diff_${display_name}\" {\n")
+        if uses_usize_param {
+            out->append(
+                "    let __usize_hints_arr: [_]usize = [0, 1, 2, 3, 4, 7, 8, 11, 12, 16, 32, 64, 128, 255, 256, 1024",
+            )
+            for hv in req_hints {
+                out->append(", ${hv}")
+            }
+            out->append("]\n")
+            out->append("    let __usize_hints: []usize = __usize_hints_arr[0..]\n")
+        }
         for ev in enum_decls.entries() {
             let ename: String = enum_names.at(ev.key).clone()
             let used_as_opt: bool = opt_enum_used.contains(ev.key)
@@ -790,12 +1182,14 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         }
         out->append("        __executed += 1\n")
         out->append("    }\n")
-        out->append("    testing::expect(__executed > 0)\n")
+        out->append(
+            "    if __executed == 0 { panic(\"NO_SAMPLES: 0 admissible inputs satisfied requires for ${display_name}\") }\n",
+        )
         out->append("}\n\n")
     }
 
     var draft: fs::Draft = try fs::Draft.open(out_path, io)
     try draft->write(out.bytes(), io)
     try (own draft).finish(io)
-    return generated
+    return rep
 }

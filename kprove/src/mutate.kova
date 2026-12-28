@@ -191,8 +191,24 @@ pub fn run_mutate(
     }
     let base_bound: BoundContracts = base_unit.bind_contracts()
     if base_bound.errors.len() > 0 {
-        for err in base_bound.errors {
-            try stdout::print("ERROR ${err}\n", io)
+        // R4-021: Always honor `--json` even on contract binding errors!
+        if json_mode {
+            var errs_json = "["
+            for ei, err in base_bound.errors {
+                if ei > 0 {
+                    errs_json->append(",")
+                }
+                errs_json->append("\"${json_escape(err)}\"")
+            }
+            errs_json->append("]")
+            try stdout::print(
+                "{\"mode\":\"mutate\",\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"exit_code\":4,\"errors\":${errs_json}}\n",
+                io,
+            )
+        } else {
+            for err in base_bound.errors {
+                try stdout::print("ERROR ${err}\n", io)
+            }
         }
         return 4
     }
@@ -329,10 +345,27 @@ pub fn run_mutate(
         }
     }
 
+    // R4-018: Distinguish `no_coverage` (0/0) and `capped`/`partial` runs cleanly instead
+    // of reporting a misleading 100% mutation score!
+    let generated_total: usize = mutants.len()
+    let capped: bool = max_mutants > 0 && max_mutants < generated_total
     let valid_total: usize = killed + survived + inconclusive
-    var pct: usize = 100
-    if valid_total > 0 {
-        pct = (killed * 100) / valid_total
+    var score_json: String = "null"
+    var status_str: String = "ok"
+    var pct_text: String = "n/a"
+    if valid_total == 0 {
+        status_str = "no_coverage"
+    } else {
+        let pct: usize = (killed * 100) / valid_total
+        score_json = "${pct}"
+        pct_text = "${pct}%"
+        if survived > 0 {
+            status_str = "survived"
+        } else if inconclusive > 0 {
+            status_str = "inconclusive"
+        } else if capped {
+            status_str = "partial"
+        }
     }
     var rc: u8 = 0
     if survived > 0 {
@@ -342,7 +375,11 @@ pub fn run_mutate(
     }
 
     if json_mode {
-        var out = "{\"mode\":\"mutate\",\"file\":\"${json_escape(file_path)}\",\"functions\":${target_fns},\"killed\":${killed},\"survived\":${survived},\"inconclusive\":${inconclusive},\"invalid_skipped\":${invalid},\"score_pct\":${pct},\"exit_code\":${rc},\"mutants\":["
+        var capped_str: String = "false"
+        if capped {
+            capped_str = "true"
+        }
+        var out = "{\"mode\":\"mutate\",\"file\":\"${json_escape(file_path)}\",\"status\":\"${status_str}\",\"functions\":${target_fns},\"generated\":${generated_total},\"executed\":${limit},\"eligible\":${valid_total},\"killed\":${killed},\"survived\":${survived},\"inconclusive\":${inconclusive},\"invalid_skipped\":${invalid},\"capped\":${capped_str},\"score_pct\":${score_json},\"exit_code\":${rc},\"mutants\":["
         for idx, item in json_mutants {
             if idx > 0 {
                 out->append(",")
@@ -352,10 +389,21 @@ pub fn run_mutate(
         out->append("]}\n")
         try stdout::print(out, io)
     } else {
-        try stdout::print(
-            "MUTATION SUMMARY ${file_path}: ${target_fns} fn(s), killed ${killed}/${valid_total} (${pct}%), survived ${survived}, inconclusive ${inconclusive}, invalid_skipped ${invalid}\n",
-            io,
-        )
+        var cap_note: String = ""
+        if capped {
+            cap_note = " [CAPPED: executed ${limit}/${generated_total}]"
+        }
+        if valid_total == 0 {
+            try stdout::print(
+                "MUTATION SUMMARY ${file_path}: ${target_fns} fn(s), status=no_coverage, killed 0/0 (n/a), generated ${generated_total}, executed ${limit}, invalid_skipped ${invalid}${cap_note}\n",
+                io,
+            )
+        } else {
+            try stdout::print(
+                "MUTATION SUMMARY ${file_path}: ${target_fns} fn(s), status=${status_str}, killed ${killed}/${valid_total} (${pct_text}), generated ${generated_total}, executed ${limit}, survived ${survived}, inconclusive ${inconclusive}, invalid_skipped ${invalid}${cap_note}\n",
+                io,
+            )
+        }
     }
     return rc
 }

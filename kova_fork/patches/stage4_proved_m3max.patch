@@ -1,5 +1,58 @@
---- a/src/code_reuse.kova	2026-12-28 01:21:47
-+++ b/src/code_reuse.kova	2026-12-28 10:24:50
+--- a/src/build_command.kova	2026-12-28 13:55:59
++++ b/src/build_command.kova	2026-12-28 13:57:18
+@@ -248,6 +248,7 @@
+     checks: bool,
+     use_packs: bool,
+     code: CodeReuse,
++    source_files: List<String> = List<String>.new(),
+ }
+ 
+ // Whether a script goes with the module, `app.js`.
+@@ -877,6 +878,12 @@
+             if attempt.javascript != null && command == "build" {
+                 wrapped = trial.clone()
+             }
++            var source_files = List<String>.new()
++            for s in attempt.snapshot.sources {
++                if !s.in_std {
++                    source_files->push(s.name.clone())
++                }
++            }
+             let shown: TestCheck = (own trial).test_check(
+                 mut assets,
+                 own attempt.snapshot,
+@@ -954,6 +961,7 @@
+                 checks: flags.checks,
+                 use_packs: attempt.use_packs,
+                 code: own code,
++                source_files: own source_files,
+             }
+             return 0
+         }
+@@ -1120,6 +1128,11 @@
+     )
+     if settings.error != null {
+         return invalid_optimiser(io)
++    }
++    if settings.proved_cert != null {
++        if !settings.proved_cert->verify_module_membership(m, p.source_files[0..], dir, io) {
++            settings.proved_cert = null
++        }
+     }
+     settings.checked_heap = opts.checked_heap
+     settings.verify_lowered = opts.test_run.verify_lowered
+--- a/src/build_javascript.kova	2026-12-28 13:55:59
++++ b/src/build_javascript.kova	2026-12-28 13:57:58
+@@ -78,6 +78,7 @@
+                     checks: input.checks,
+                     use_packs: made.use_packs,
+                     code: CodeReuse{ .. },
++                    ..
+                 }
+             }
+             for d in made.snapshot.diags {
+--- a/src/code_reuse.kova	2026-12-28 13:55:59
++++ b/src/code_reuse.kova	2026-12-28 13:55:59
 @@ -130,7 +130,14 @@
      } else if resolved.layout_scope != null {
          command->append(" ${resolved.layout_scope.dir}")
@@ -16,8 +69,8 @@
      if out.place == null {
          return out
      }
---- a/src/mir/allocate.kova	2026-12-28 01:21:47
-+++ b/src/mir/allocate.kova	2026-12-28 10:24:50
+--- a/src/mir/allocate.kova	2026-12-28 13:55:59
++++ b/src/mir/allocate.kova	2026-12-28 13:55:59
 @@ -544,7 +544,7 @@
      }
      // The register of a two-address definition's first input, which ends there.
@@ -38,8 +91,8 @@
          if i.dst != NONE {
              def = i.fixed
              if def == NO_PREG {
---- a/src/mir/assign.kova	2026-12-28 01:21:47
-+++ b/src/mir/assign.kova	2026-12-28 10:24:50
+--- a/src/mir/assign.kova	2026-12-28 13:55:59
++++ b/src/mir/assign.kova	2026-12-28 13:55:59
 @@ -302,7 +302,13 @@
              continue
          }
@@ -55,8 +108,8 @@
              let u: u32 = uses[0].value
              a->pair(gd, u, 0)
              a->pair(l.gid[usize(u)], i.dst, 0)
---- a/src/mir/emit_arm64.kova	2026-12-28 01:21:47
-+++ b/src/mir/emit_arm64.kova	2026-12-28 10:24:50
+--- a/src/mir/emit_arm64.kova	2026-12-28 13:55:59
++++ b/src/mir/emit_arm64.kova	2026-12-28 13:55:59
 @@ -3268,7 +3268,21 @@
              w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
              after = false
@@ -80,8 +133,8 @@
          Op.FloatSqrt => w.e->float_sqrt(op.width.arm_float(), vdst, vreg(src[0]))
          // A 32-bit `rev` clears the upper half; a u16's swapped bytes are
          // the top two of the 32-bit swap.
---- a/src/mir/select.kova	2026-12-28 01:21:47
-+++ b/src/mir/select.kova	2026-12-28 10:24:50
+--- a/src/mir/select.kova	2026-12-28 13:55:59
++++ b/src/mir/select.kova	2026-12-28 13:55:59
 @@ -158,6 +158,10 @@
      defs: List<u32> = List<u32>.new(),
      core_values: usize = 0,
@@ -156,8 +209,8 @@
                          }
                      }
                      _ => s->select_inst(mut m, g, p, inputs, inst, mut frame)
---- a/src/mir/select_memory.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_memory.kova	2026-12-28 10:24:50
+--- a/src/mir/select_memory.kova	2026-12-28 13:55:59
++++ b/src/mir/select_memory.kova	2026-12-28 13:55:59
 @@ -1059,6 +1059,81 @@
          s.access(mut m, g, store, ptr, lane_bytes(ty), null)
      }
@@ -379,8 +432,8 @@
  }
  
  // `kind` of `operands` in a shifted-register form: reading a fold deferred
---- a/src/mir/select_term.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_term.kova	2026-12-28 10:24:50
+--- a/src/mir/select_term.kova	2026-12-28 13:55:59
++++ b/src/mir/select_term.kova	2026-12-28 13:55:59
 @@ -1575,16 +1575,25 @@
              }
              // A fold reads what `write_def` will make it from.
@@ -433,8 +486,8 @@
          _ => panic("a deferred definition is a literal, an address or a fold")
      }
  }
---- a/src/mir/select_vector.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_vector.kova	2026-12-28 10:24:50
+--- a/src/mir/select_vector.kova	2026-12-28 13:55:59
++++ b/src/mir/select_vector.kova	2026-12-28 13:55:59
 @@ -330,6 +330,150 @@
      }
  }
@@ -596,8 +649,8 @@
      match kind {
          core::VectorKind.Splat => s.vector_splat(mut m, g, lane, pair[0], dst)
          core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
---- a/src/native_pipeline.kova	2026-12-28 01:21:47
-+++ b/src/native_pipeline.kova	2026-12-28 10:24:50
+--- a/src/native_pipeline.kova	2026-12-28 13:55:59
++++ b/src/native_pipeline.kova	2026-12-28 13:55:59
 @@ -51,6 +51,8 @@
      pub note_facts: bool = false,
      // Keep whose each definition of a development image is.
@@ -622,8 +675,8 @@
      plan.inputs = w.plan.shapes.entry_inputs(shape)
      plan.result = target.result
      plan.result_home = target.result_home
---- a/src/native_release.kova	2026-12-28 01:21:47
-+++ b/src/native_release.kova	2026-12-28 10:24:50
+--- a/src/native_release.kova	2026-12-28 13:55:59
++++ b/src/native_release.kova	2026-12-28 13:55:59
 @@ -50,6 +50,7 @@
      }
      config = config.image(true, false)
@@ -641,13 +694,15 @@
      }
  }
 --- a/src/proved_cert.kova	1970-01-01 01:00:00
-+++ b/src/proved_cert.kova	2026-12-28 11:51:04
-@@ -0,0 +1,310 @@
-+//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 verifier.
++++ b/src/proved_cert.kova	2026-12-28 13:57:39
+@@ -0,0 +1,836 @@
++//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 + membership verifier.
 +//!
-+//! Reads `KOVA_PROVED_CERT` (`kprove-cert-v3`), verifies each listed source file's live SHA-256
-+//! on disk upfront, and allows `native_pipeline.kova` to set `plan.checked = false` ONLY for
-+//! functions whose exact `(real_path, fn_name)` and source SHA-256 match.
++//! Reads `KOVA_PROVED_CERT` (`kprove-cert-v4`), verifies required `@meta` (`kova_version`,
++//! `target`, `dep_count`), verifies every `@dep` file's live SHA-256 on disk upfront, seals exact
++//! source/dependency membership against both `checked::Module` and on-disk package trees, and
++//! allows `native_pipeline.kova` to set `plan.checked = false` ONLY for certified functions when
++//! the entire manifest membership check passes (fail closed otherwise, keeping 100% checks).
 +
 +import std
 +import std::crypto
@@ -661,6 +716,7 @@
 +import kova_compiler::target
 +
 +const EXPECTED_KOVA_VERSION: String = "0.3.1"
++const EXPECTED_CERT_HEADER: String = "kprove-cert-v4"
 +
 +fn host_target_tag() String {
 +    let t: target::Target = host::running_target()
@@ -684,15 +740,26 @@
 +
 +pub struct ProvedCert {
 +    pub active: bool = false,
++    pub membership_checked: bool = false,
 +    pub digest: String = "",
 +    pub log: bool = false,
 +    pub cwd: String = "",
-+    // Canonicalized package root directories derived from verified `@dep .../kova.toml` entries.
++    // Canonicalized package root directories derived from verified `@dep` entries.
 +    pub pkg_roots: List<String> = List<String>.new(),
++    // Canonical realpaths of ALL verified `@dep` entries (`.kova`, `kova.toml`, `c.h`, etc.).
++    pub dep_all: Set<String> = Set<String>.new(),
++    // Canonical realpaths of all verified `@dep` entries ending with `.kova`.
++    pub dep_kova: Set<String> = Set<String>.new(),
++    // Exact `@meta dep_count` declared in the certificate.
++    pub dep_count: usize = 0,
 +    // Keys are "<real_path>::<fn_name>" for functions whose file SHA-256 matched disk bytes.
 +    pub verified: Set<String> = Set<String>.new(),
++    // Human-readable "<real_path>:<fn_name>" entries logged once membership passes.
++    pub verified_log_entries: List<String> = List<String>.new(),
 +    // Keys whose certificate SHA-256 mismatched live disk bytes (logged when KOVA_PROVED_LOG=1).
 +    pub stale: Set<String> = Set<String>.new(),
++    // Resolved raw `checked::Function.file` -> canonical realpath populated by membership check.
++    pub resolved_mod_files: Map<String, String> = Map<String, String>.new(),
 +}
 +
 +fn short_owner_name(full: String) String {
@@ -727,6 +794,25 @@
 +    return [line[0..<t1].clone(), line[(t1 + 1)..<t2].clone(), line[(t2 + 1)..].trim().clone()]
 +}
 +
++fn parse_positive_usize(raw: String) ?usize {
++    let s: String = raw.trim()
++    let bs: []u8 = s.bytes()
++    if bs.len() == 0 || bs.len() > 18 {
++        return null
++    }
++    var val: usize = 0
++    for b in bs {
++        if b < '0' || b > '9' {
++            return null
++        }
++        val = val * 10 + usize(b - '0')
++    }
++    if val == 0 {
++        return null
++    }
++    return val
++}
++
 +fn file_sha256_hex(file_path: String, io: std::Io) ?String {
 +    var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
 +    if reader.error != null {
@@ -749,7 +835,15 @@
 +    if h == null {
 +        return " proved-missing"
 +    }
-+    return " proved-v3-${h[0..<16]}"
++    return " proved-v4-${h[0..<16]}"
++}
++
++fn add_unique_root(root: String, seen: mut Set<String>, roots: mut List<String>) {
++    if root.len() == 0 || seen.contains(root) {
++        return
++    }
++    seen->add(root.clone())
++    roots->push(root.clone())
 +}
 +
 +pub fn ProvedCert.load(io: std::Io) ?ProvedCert {
@@ -780,10 +874,18 @@
 +
 +    var pkg_roots = List<String>.new()
 +    var seen_roots = Set<String>.new()
++    var dep_all = Set<String>.new()
++    var dep_kova = Set<String>.new()
 +    var verified = Set<String>.new()
++    var verified_log_entries = List<String>.new()
 +    var stale = Set<String>.new()
 +    var live_hashes = Map<String, String>.new()
 +    var first_line: bool = true
++    var seen_kova_version: bool = false
++    var seen_target: bool = false
++    var seen_dep_count: bool = false
++    var expected_dep_count: usize = 0
++    var parsed_dep_count: usize = 0
 +
 +    for raw_ln in text.split("\n") {
 +        let ln: String = raw_ln.trim()
@@ -792,10 +894,10 @@
 +        }
 +        if first_line {
 +            first_line = false
-+            if ln != "kprove-cert-v3" {
++            if ln != EXPECTED_CERT_HEADER {
 +                if log {
 +                    stderr::print(
-+                        "kova-proved: invalid cert header `${ln}` (expected `kprove-cert-v3`, keeping all checks)\n",
++                        "kova-proved: invalid cert header `${ln}` (expected `${EXPECTED_CERT_HEADER}`, keeping all checks)\n",
 +                        io,
 +                    )
 +                }
@@ -805,38 +907,77 @@
 +        }
 +        let parts: ?[3]String = split_tab3(ln)
 +        if parts == null {
-+            continue
++            if log {
++                stderr::print(
++                    "kova-proved: malformed cert line `${ln}` — rejecting cert and keeping all runtime checks\n",
++                    io,
++                )
++            }
++            return null
 +        }
 +        if parts[0] == "@meta" {
 +            let mkey: String = parts[1].clone()
 +            let mval: String = parts[2].clone()
-+            if mkey == "kova_version" && mval != EXPECTED_KOVA_VERSION {
-+                if log {
-+                    stderr::print(
-+                        "kova-proved: cert kova_version mismatch (`${mval}` != `${EXPECTED_KOVA_VERSION}`) — keeping all checks\n",
-+                        io,
-+                    )
++            if mkey == "kova_version" {
++                if seen_kova_version || mval != EXPECTED_KOVA_VERSION {
++                    if log {
++                        stderr::print(
++                            "kova-proved: cert kova_version mismatch (`${mval}` != `${EXPECTED_KOVA_VERSION}`) — keeping all checks\n",
++                            io,
++                        )
++                    }
++                    return null
 +                }
-+                return null
-+            }
-+            if mkey == "target" && mval != host_target_tag() {
-+                if log {
-+                    stderr::print(
-+                        "kova-proved: cert target mismatch (`${mval}` != `${host_target_tag()}`) — keeping all checks\n",
-+                        io,
-+                    )
++                seen_kova_version = true
++            } else if mkey == "target" {
++                if seen_target || mval != host_target_tag() {
++                    if log {
++                        stderr::print(
++                            "kova-proved: cert target mismatch (`${mval}` != `${host_target_tag()}`) — keeping all checks\n",
++                            io,
++                        )
++                    }
++                    return null
 +                }
-+                return null
++                seen_target = true
++            } else if mkey == "dep_count" {
++                let parsed_n: ?usize = parse_positive_usize(mval)
++                if seen_dep_count || parsed_n == null {
++                    if log {
++                        stderr::print(
++                            "kova-proved: invalid or duplicate @meta dep_count (`${mval}`) — keeping all checks\n",
++                            io,
++                        )
++                    }
++                    return null
++                }
++                expected_dep_count = parsed_n
++                seen_dep_count = true
 +            }
 +            continue
 +        }
 +        if parts[0] == "@dep" {
 +            let dep_raw: String = parts[1].clone()
 +            let dep_expected: String = parts[2].clone()
-+            var dep_real: String = dep_raw.clone()
 +            let drp: ?String!std::IoError = fs::realpath(dep_raw, io)
-+            if drp.error == null && drp != null {
-+                dep_real = drp.clone()
++            if drp.error != null || drp == null {
++                if log {
++                    stderr::print(
++                        "kova-proved: missing dependency `${dep_raw}` — rejecting cert and keeping all runtime checks\n",
++                        io,
++                    )
++                }
++                return null
++            }
++            let dep_real: String = drp.clone()
++            if dep_all.contains(dep_real) {
++                if log {
++                    stderr::print(
++                        "kova-proved: duplicate @dep entry `${dep_real}` — rejecting cert and keeping all runtime checks\n",
++                        io,
++                    )
++                }
++                return null
 +            }
 +            var dep_actual: ?String = null
 +            let cached_d: ?String = live_hashes.get(dep_real)
@@ -858,23 +999,57 @@
 +                }
 +                return null
 +            }
-+            if dep_real.ends_with("/kova.toml") && dep_real.len() > 10 {
-+                let root: String = dep_real[0..<(dep_real.len() - 10)].clone()
-+                if !seen_roots.contains(root) {
-+                    seen_roots->add(root.clone())
-+                    pkg_roots->push(own root)
++            dep_all->add(dep_real.clone())
++            parsed_dep_count += 1
++            if dep_real.ends_with(".kova") {
++                dep_kova->add(dep_real.clone())
++                let src_idx: ?usize = dep_real.last_index_of("/src/")
++                if src_idx != null && src_idx > 0 {
++                    let cand_root: String = dep_real[0..<src_idx].clone()
++                    let st_toml: ?fs::Stat!std::IoError = fs::stat("${cand_root}/kova.toml", io)
++                    if st_toml.error == null && st_toml != null {
++                        add_unique_root(cand_root, mut seen_roots, mut pkg_roots)
++                    }
 +                }
++            } else if dep_real.ends_with("/kova.toml") && dep_real.len() > 10 {
++                let root: String = dep_real[0..<(dep_real.len() - 10)].clone()
++                add_unique_root(root, mut seen_roots, mut pkg_roots)
 +            }
 +            continue
 +        }
++        if parts[0].starts_with("@") {
++            if log {
++                stderr::print(
++                    "kova-proved: unsupported cert directive `${parts[0]}` — rejecting cert and keeping all runtime checks\n",
++                    io,
++                )
++            }
++            return null
++        }
++
 +        let raw_file: String = parts[0].clone()
 +        let fn_name: String = parts[1].clone()
 +        let expected_sha: String = parts[2].clone()
 +
-+        var real_file: String = raw_file.clone()
 +        let rp: ?String!std::IoError = fs::realpath(raw_file, io)
-+        if rp.error == null && rp != null {
-+            real_file = rp.clone()
++        if rp.error != null || rp == null {
++            if log {
++                stderr::print(
++                    "kova-proved: missing certified source `${raw_file}` — rejecting cert and keeping all runtime checks\n",
++                    io,
++                )
++            }
++            return null
++        }
++        let real_file: String = rp.clone()
++        if !dep_kova.contains(real_file) {
++            if log {
++                stderr::print(
++                    "kova-proved: certified function `${real_file}:${fn_name}` references source not sealed in @dep — rejecting cert\n",
++                    io,
++                )
++            }
++            return null
 +        }
 +
 +        var actual_opt: ?String = null
@@ -890,34 +1065,437 @@
 +        }
 +        let key: String = "${real_file}::${fn_name}"
 +        if actual_opt != null && actual_opt == expected_sha {
-+            verified->add(own key)
-+            if log {
-+                stderr::print("kova-proved: verified cert for ${real_file}:${fn_name}\n", io)
++            if !verified.contains(key) {
++                verified->add(own key)
++                verified_log_entries->push("${real_file}:${fn_name}")
 +            }
 +        } else {
 +            stale->add(own key)
 +            if log {
 +                stderr::print(
-+                    "kova-proved: STALE cert (SHA-256 mismatch) for ${real_file}:${fn_name} — keeping runtime checks\n",
++                    "kova-proved: STALE cert (SHA-256 mismatch) for ${real_file}:${fn_name} — rejecting cert and keeping all runtime checks\n",
 +                    io,
 +                )
 +            }
++            return null
 +        }
++    }
++
++    if first_line {
++        if log {
++            stderr::print("kova-proved: empty cert file — keeping all checks\n", io)
++        }
++        return null
++    }
++    if !seen_kova_version || !seen_target || !seen_dep_count {
++        if log {
++            stderr::print(
++                "kova-proved: missing required @meta fields (kova_version, target, dep_count) — rejecting cert and keeping all runtime checks\n",
++                io,
++            )
++        }
++        return null
++    }
++    if parsed_dep_count == 0 || parsed_dep_count != expected_dep_count {
++        if log {
++            stderr::print(
++                "kova-proved: cert dep_count mismatch (parsed=${parsed_dep_count} != meta=${expected_dep_count}) — rejecting cert and keeping all runtime checks\n",
++                io,
++            )
++        }
++        return null
++    }
++    if dep_kova.len() == 0 {
++        if log {
++            stderr::print(
++                "kova-proved: cert contains zero .kova @dep entries — rejecting cert and keeping all runtime checks\n",
++                io,
++            )
++        }
++        return null
 +    }
 +
 +    return ProvedCert{
 +        active: true,
++        membership_checked: false,
 +        digest: hex::encode(cert_digest[0..]),
 +        log: log,
 +        cwd: own cwd,
 +        pkg_roots: own pkg_roots,
++        dep_all: own dep_all,
++        dep_kova: own dep_kova,
++        dep_count: expected_dep_count,
 +        verified: own verified,
++        verified_log_entries: own verified_log_entries,
 +        stale: own stale,
++        ..
 +    }
 +}
 +
++fn resolve_mod_file(raw: String, base_dirs: []String, io: std::Io) ?String {
++    if raw.len() == 0 {
++        return null
++    }
++    if raw.starts_with("/") {
++        let rp: ?String!std::IoError = fs::realpath(raw, io)
++        if rp.error == null && rp != null {
++            return rp.clone()
++        }
++        return null
++    }
++    for base in base_dirs {
++        if base.len() == 0 {
++            continue
++        }
++        let cand: String = path::clean("${base}/${raw}")
++        let rp: ?String!std::IoError = fs::realpath(cand, io)
++        if rp.error == null && rp != null {
++            return rp.clone()
++        }
++    }
++    return null
++}
++
++fn check_disk_src_tree(
++    dir_path: String,
++    dep_kova: Set<String>,
++    visited_dirs: mut Set<String>,
++    log: bool,
++    io: std::Io,
++) bool {
++    let dir_rp: ?String!std::IoError = fs::realpath(dir_path, io)
++    if dir_rp.error != null || dir_rp == null {
++        if log {
++            stderr::print(
++                "kova-proved: MEMBERSHIP MISMATCH — cannot resolve source dir `${dir_path}` — rejecting cert\n",
++                io,
++            )
++        }
++        return false
++    }
++    let real_dir: String = dir_rp.clone()
++    if visited_dirs.contains(real_dir) {
++        return true
++    }
++    visited_dirs->add(real_dir.clone())
++
++    let opened: fs::Dir!std::IoError = fs::Dir.open(real_dir, io)
++    if opened.error != null {
++        if log {
++            stderr::print(
++                "kova-proved: MEMBERSHIP MISMATCH — cannot open source dir `${real_dir}` — rejecting cert\n",
++                io,
++            )
++        }
++        return false
++    }
++    let dir: fs::Dir = own opened
++    let entries_res: List<fs::DirEntry>!std::IoError = dir.readdir(io)
++    if entries_res.error != null {
++        if log {
++            stderr::print(
++                "kova-proved: MEMBERSHIP MISMATCH — cannot read source dir `${real_dir}` — rejecting cert\n",
++                io,
++            )
++        }
++        return false
++    }
++    let entries: List<fs::DirEntry> = own entries_res
++    for entry in entries {
++        if entry.name == "." || entry.name == ".." {
++            continue
++        }
++        let child: String = "${real_dir}/${entry.name}"
++        let st: ?fs::Stat!std::IoError = fs::stat(child, io)
++        if st.error != null || st == null {
++            if log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — unreadable entry `${child}` — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++        if st.kind == fs::Kind.Dir {
++            if entry.name.starts_with(".") {
++                continue
++            }
++            if !check_disk_src_tree(child, dep_kova, mut visited_dirs, log, io) {
++                return false
++            }
++        } else if st.kind == fs::Kind.File {
++            if entry.name.ends_with(".kova") && !target::is_test(entry.name) {
++                let crp: ?String!std::IoError = fs::realpath(child, io)
++                if crp.error != null || crp == null || !dep_kova.contains(crp) {
++                    if log {
++                        stderr::print(
++                            "kova-proved: MEMBERSHIP MISMATCH — untracked source file `${child}` not in cert @dep manifest — rejecting cert\n",
++                            io,
++                        )
++                    }
++                    return false
++                }
++            }
++        }
++    }
++    return true
++}
++
++pub fn (cert: mut ProvedCert)->verify_module_membership(
++    m: checked::Module,
++    extra_sources: []String,
++    build_dir: ?String,
++    io: std::Io,
++) bool {
++    if !cert.active {
++        return false
++    }
++    cert.membership_checked = false
++    cert.resolved_mod_files->clear()
++
++    var base_dirs = List<String>.new()
++    var seen_bases = Set<String>.new()
++    var scan_roots = List<String>.new()
++    var seen_scans = Set<String>.new()
++
++    if build_dir != null && build_dir.len() > 0 {
++        let brp: ?String!std::IoError = fs::realpath(build_dir, io)
++        let real_b: String
++        if brp.error == null && brp != null {
++            real_b = brp.clone()
++        } else {
++            real_b = path::clean(build_dir)
++        }
++        add_unique_root(real_b.clone(), mut seen_bases, mut base_dirs)
++        let st_toml: ?fs::Stat!std::IoError = fs::stat("${real_b}/kova.toml", io)
++        if st_toml.error == null && st_toml != null {
++            add_unique_root(real_b.clone(), mut seen_scans, mut scan_roots)
++        }
++    }
++    if cert.cwd.len() > 0 {
++        add_unique_root(cert.cwd.clone(), mut seen_bases, mut base_dirs)
++    }
++    for root in cert.pkg_roots {
++        add_unique_root(root.clone(), mut seen_bases, mut base_dirs)
++        add_unique_root(root.clone(), mut seen_scans, mut scan_roots)
++    }
++
++    var compiled_kova = Set<String>.new()
++
++    // 1. Check every non-std source loaded by the compiler for this build unit.
++    for raw in extra_sources {
++        if raw.len() == 0 || raw.starts_with("std/") || raw.starts_with("__kprove_") {
++            continue
++        }
++        let real_opt: ?String = resolve_mod_file(raw, base_dirs[0..], io)
++        if real_opt == null {
++            if cert.log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — cannot resolve build source `${raw}` — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++        if real_opt.ends_with(".kova") {
++            if !cert.dep_kova.contains(real_opt) {
++                if cert.log {
++                    stderr::print(
++                        "kova-proved: MEMBERSHIP MISMATCH — build source `${real_opt}` not in cert @dep manifest — rejecting cert\n",
++                        io,
++                    )
++                }
++                return false
++            }
++            compiled_kova->add(real_opt.clone())
++        } else if !cert.dep_all.contains(real_opt) {
++            if cert.log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — build file `${real_opt}` not in cert @dep manifest — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++    }
++
++    // 2. Check every non-std function in checked::Module and cache canonical paths.
++    for f in m.function_rows() {
++        if f.in_std {
++            continue
++        }
++        let ffile: String = String.over(m.text(f.file)).clone()
++        if ffile.len() == 0 || ffile.starts_with("std/") {
++            continue
++        }
++        let cached: ?String = cert.resolved_mod_files.get(ffile)
++        if cached != null {
++            continue
++        }
++        let real_opt: ?String = resolve_mod_file(ffile, base_dirs[0..], io)
++        if real_opt == null {
++            if cert.log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — cannot resolve module source `${ffile}` — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++        if real_opt.ends_with(".kova") {
++            if !cert.dep_kova.contains(real_opt) {
++                if cert.log {
++                    stderr::print(
++                        "kova-proved: MEMBERSHIP MISMATCH — module source `${real_opt}` not in cert @dep manifest — rejecting cert\n",
++                        io,
++                    )
++                }
++                return false
++            }
++            compiled_kova->add(real_opt.clone())
++        } else if !cert.dep_all.contains(real_opt) {
++            if cert.log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — module file `${real_opt}` not in cert @dep manifest — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++        cert.resolved_mod_files->put(own ffile, own real_opt)
++    }
++
++    // 3. Check every non-std C header referenced by checked::Module.
++    for h in m.header_rows() {
++        if h.in_std {
++            continue
++        }
++        let hpath: String = String.over(m.text(h.path)).clone()
++        if hpath.len() == 0 {
++            continue
++        }
++        let real_h: ?String = resolve_mod_file(hpath, base_dirs[0..], io)
++        if real_h == null || !cert.dep_all.contains(real_h) {
++            if cert.log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — C header `${hpath}` not in cert @dep manifest — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++    }
++
++    // 4. Check every non-std test file if present in checked::Module.
++    for t in m.test_rows() {
++        let tfile: String = String.over(m.text(t.file)).clone()
++        if tfile.len() == 0 || tfile.starts_with("std/") {
++            continue
++        }
++        let real_t: ?String = resolve_mod_file(tfile, base_dirs[0..], io)
++        if real_t == null || !cert.dep_kova.contains(real_t) {
++            if cert.log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — test source `${tfile}` not in cert @dep manifest — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++        compiled_kova->add(real_t.clone())
++    }
++
++    // 5. Check file_rows() when populated.
++    for row in m.file_rows() {
++        if String.over(m.text(row.package)) == "std" {
++            continue
++        }
++        let rname: String = String.over(m.text(row.name)).clone()
++        if rname.len() == 0 || rname.starts_with("std/") {
++            continue
++        }
++        let real_r: ?String = resolve_mod_file(rname, base_dirs[0..], io)
++        if real_r == null || !cert.dep_all.contains(real_r) {
++            if cert.log {
++                stderr::print(
++                    "kova-proved: MEMBERSHIP MISMATCH — file row `${rname}` not in cert @dep manifest — rejecting cert\n",
++                    io,
++                )
++            }
++            return false
++        }
++        if real_r.ends_with(".kova") {
++            if !cert.dep_kova.contains(real_r) {
++                return false
++            }
++            compiled_kova->add(real_r.clone())
++        }
++    }
++
++    // 6. Enforce exact set equality between compiled non-std `.kova` files and cert.dep_kova
++    //    when the full build source list was provided.
++    if extra_sources.len() > 0 && compiled_kova.len() != cert.dep_kova.len() {
++        if cert.log {
++            stderr::print(
++                "kova-proved: MEMBERSHIP MISMATCH — compiled .kova set size (${compiled_kova.len()}) != cert dep_kova size (${cert.dep_kova.len()}) — rejecting cert\n",
++                io,
++            )
++        }
++        return false
++    }
++
++    // 7. Scan every package root on disk (`src/` recursively, `kova.toml`, and `c.h` if present)
++    //    to guarantee zero untracked `.kova` or `c.h` files exist outside the verified manifest.
++    var visited_dirs = Set<String>.new()
++    for root in scan_roots {
++        let toml_path: String = "${root}/kova.toml"
++        let st_toml: ?fs::Stat!std::IoError = fs::stat(toml_path, io)
++        if st_toml.error == null && st_toml != null {
++            let trp: ?String!std::IoError = fs::realpath(toml_path, io)
++            if trp.error != null || trp == null || !cert.dep_all.contains(trp) {
++                if cert.log {
++                    stderr::print(
++                        "kova-proved: MEMBERSHIP MISMATCH — manifest `${toml_path}` not in cert @dep manifest — rejecting cert\n",
++                        io,
++                    )
++                }
++                return false
++            }
++        }
++        let ch_path: String = "${root}/c.h"
++        let st_ch: ?fs::Stat!std::IoError = fs::stat(ch_path, io)
++        if st_ch.error == null && st_ch != null {
++            let crp: ?String!std::IoError = fs::realpath(ch_path, io)
++            if crp.error != null || crp == null || !cert.dep_all.contains(crp) {
++                if cert.log {
++                    stderr::print(
++                        "kova-proved: MEMBERSHIP MISMATCH — untracked C header `${ch_path}` not in cert @dep manifest — rejecting cert\n",
++                        io,
++                    )
++                }
++                return false
++            }
++        }
++        let src_dir: String = "${root}/src"
++        let st_src: ?fs::Stat!std::IoError = fs::stat(src_dir, io)
++        if st_src.error == null && st_src != null && st_src.kind == fs::Kind.Dir {
++            if !check_disk_src_tree(src_dir, cert.dep_kova, mut visited_dirs, cert.log, io) {
++                return false
++            }
++        }
++    }
++
++    cert.membership_checked = true
++    if cert.log {
++        for entry in cert.verified_log_entries {
++            stderr::print("kova-proved: verified cert for ${entry}\n", io)
++        }
++    }
++    return true
++}
++
 +pub fn (cert: ProvedCert).is_elided(m: checked::Module, f: checked::Function) bool {
-+    if !cert.active || f.in_std {
++    if !cert.active || !cert.membership_checked || f.in_std {
 +        return false
 +    }
 +    let ffile: String = String.over(m.text(f.file)).clone()
@@ -925,6 +1503,10 @@
 +    if f.owner != null {
 +        let ow: String = short_owner_name(String.over(m.text(f.owner)).clone())
 +        fn_name = "${ow}.${fn_name}"
++    }
++    let resolved: ?String = cert.resolved_mod_files.get(ffile)
++    if resolved != null {
++        return cert.verified.contains("${resolved}::${fn_name}")
 +    }
 +    let full: String
 +    if ffile.starts_with("/") || cert.cwd.len() == 0 {
@@ -936,13 +1518,10 @@
 +    if cert.verified.contains(key) {
 +        return true
 +    }
-+    // Also check suffix match when kova compiles a package via a subdirectory path argument.
 +    let norm: String = path::clean(full)
 +    if norm != full && cert.verified.contains("${norm}::${fn_name}") {
 +        return true
 +    }
-+    // Also match relative source paths against verified `@dep .../kova.toml` package roots
-+    // so `kova_proved build /path/to/pkg` works from any working directory.
 +    if !ffile.starts_with("/") {
 +        for root in cert.pkg_roots {
 +            let cand: String = path::clean("${root}/${ffile}")
@@ -953,17 +1532,23 @@
 +    }
 +    return false
 +}
---- a/src/start.kova	2026-12-28 01:21:47
-+++ b/src/start.kova	2026-12-28 10:24:50
-@@ -238,17 +238,10 @@
+--- a/src/start.kova	2026-12-28 13:55:59
++++ b/src/start.kova	2026-12-28 13:57:18
+@@ -237,18 +237,16 @@
+         }
      }
      let pair: String = try installed_pair(dir, started.force_threaded, io)
++    var commit_file = try fs::FileReader.open("${dir}/commit", io)
++    let commit_text: String = try commit_file->read_all(128, io)
++    if commit_text.trim() != PINNED_RUNTIME_COMMIT {
++        return false
++    }
      if snapshot.published {
 -        // Releases have a filled producer slot. Never hash the executable
 -        // to recover a missing identity from a damaged installation.
 -        let id: ?store::Key = embedded_id(host::compiler_slot())
 -        return id != null && pair.bytes()[..<32] == id && pair.bytes()[32..] == inventory.build
-+        // Stage 4 fork: accept pinned Kova 0.3.1 kova-runtime paired with our locally built compiler.
++        // Stage 4 fork: accept pinned Kova 0.3.1 (cf2205dfa6ee) kova-runtime paired with our locally built compiler.
 +        return pair.bytes().len() == 64 && pair.bytes()[32..] == inventory.build
      }
 -    let compiler: ?CompilerIdentity = running_compiler(host::self_path())
@@ -976,8 +1561,16 @@
  }
  
  pub fn run_cli(args: []String, started: own Started, io: std::Io) u8 {
---- a/src/std_assets/snapshot.kova	2026-12-28 01:21:47
-+++ b/src/std_assets/snapshot.kova	2026-12-28 10:24:50
+@@ -441,6 +439,7 @@
+ 
+ // Checked against the package and release manifests before packaging.
+ const COMPILER_VERSION: String = "0.3.1"
++const PINNED_RUNTIME_COMMIT: String = "cf2205dfa6ee722a60715d16f8f12e27d02f36a3"
+ 
+ fn source_commit(io: std::Io) String {
+     let file: ?String = std_assets::installed_path("commit", io)
+--- a/src/std_assets/snapshot.kova	2026-12-28 13:55:59
++++ b/src/std_assets/snapshot.kova	2026-12-28 13:55:59
 @@ -130,7 +130,7 @@
      if content {
          // An external bootstrap kit has local pins. Its launcher cannot
@@ -987,3 +1580,17 @@
              return null
          }
          var count: usize = 0
+--- a/src/test_command.kova	2026-12-28 13:55:59
++++ b/src/test_command.kova	2026-12-28 13:57:18
+@@ -505,6 +505,11 @@
+     if settings.error != null {
+         return invalid_optimiser(io)
+     }
++    if settings.proved_cert != null {
++        if !settings.proved_cert->verify_module_membership(m, [], site, io) {
++            settings.proved_cert = null
++        }
++    }
+     if settings->configure_image(io).error != null {
+         return invalid_optimiser(io)
+     }

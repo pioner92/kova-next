@@ -10,24 +10,24 @@
 extern "C" {
 #endif
 
-void kv_engine_cpp_free_buf(uint8_t *ptr);
+void kv_engine_cpp_free_buf(uint8_t *kbind_ptr);
 
 typedef struct kv_engine_cpp_KvEngine kv_engine_cpp_KvEngine;
-void kv_engine_cpp_kv_engine_destroy(kv_engine_cpp_KvEngine *self);
-int32_t kv_engine_cpp_kv_engine_new(const uint8_t *name_ptr, size_t name_len, int32_t mode, kv_engine_cpp_KvEngine **out_handle, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_put_bytes(kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, const uint8_t *value_ptr, size_t value_len, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_put_text(kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, const uint8_t *value_ptr, size_t value_len, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_remove(kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, bool *out_val, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_get_bytes(const kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, uint8_t **out_ptr, size_t *out_len, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_get_text(const kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, uint8_t **out_ptr, size_t *out_len, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_contains(const kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, bool *out_val, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_size(const kv_engine_cpp_KvEngine *self, size_t *out_val, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_describe(const kv_engine_cpp_KvEngine *self, uint8_t **out_ptr, size_t *out_len, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_mode(const kv_engine_cpp_KvEngine *self, int32_t *out_val, uint8_t **out_err);
-int32_t kv_engine_cpp_kv_engine_fill_ratio(const kv_engine_cpp_KvEngine *self, size_t capacity, double *out_val, uint8_t **out_err);
+void kv_engine_cpp_kv_engine_destroy(kv_engine_cpp_KvEngine *kbind_self);
+int32_t kv_engine_cpp_kv_engine_new(const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, int32_t kbind_arg_1, kv_engine_cpp_KvEngine **kbind_out_handle, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_put_bytes(kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, const uint8_t *kbind_arg_1_ptr, size_t kbind_arg_1_len, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_put_text(kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, const uint8_t *kbind_arg_1_ptr, size_t kbind_arg_1_len, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_remove(kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, bool *kbind_out_val, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_get_bytes(const kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, uint8_t **kbind_out_ptr, size_t *kbind_out_len, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_get_text(const kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, uint8_t **kbind_out_ptr, size_t *kbind_out_len, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_contains(const kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, bool *kbind_out_val, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_size(const kv_engine_cpp_KvEngine *kbind_self, size_t *kbind_out_val, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_describe(const kv_engine_cpp_KvEngine *kbind_self, uint8_t **kbind_out_ptr, size_t *kbind_out_len, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_mode(const kv_engine_cpp_KvEngine *kbind_self, int32_t *kbind_out_val, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_kv_engine_fill_ratio(const kv_engine_cpp_KvEngine *kbind_self, size_t kbind_arg_0, double *kbind_out_val, uint8_t **kbind_out_err);
 
-int32_t kv_engine_cpp_fn_fnv1a_cpp(const uint8_t *data_ptr, size_t data_len, uint64_t *out_val, uint8_t **out_err);
-int32_t kv_engine_cpp_fn_checked_div_cpp(int64_t a, int64_t b, int64_t *out_val, uint8_t **out_err);
+int32_t kv_engine_cpp_fn_fnv1a_cpp(const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, uint64_t *kbind_out_val, uint8_t **kbind_out_err);
+int32_t kv_engine_cpp_fn_checked_div_cpp(int64_t kbind_arg_0, int64_t kbind_arg_1, int64_t *kbind_out_val, uint8_t **kbind_out_err);
 #ifdef __cplusplus
 }
 #endif

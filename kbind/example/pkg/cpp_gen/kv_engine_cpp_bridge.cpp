@@ -2,6 +2,7 @@
 #include "kv_engine_cpp_bridge.h"
 #include "kv_engine.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -10,28 +11,76 @@
 #if __cplusplus >= 201703L
 #include <string_view>
 #endif
+#include <type_traits>
+#include <utility>
 #include <vector>
 
-namespace {
+namespace kbind_detail {
+
 template <typename CppT, typename CT>
-struct MutRefBridge {
+struct MutRefUsesBuffer : std::integral_constant<bool, !std::is_same<CppT, CT>::value> {};
+
+template <typename CppT, typename CT, bool Direct = std::is_same<CppT, CT>::value>
+struct MutRefBridge;
+
+template <typename CppT, typename CT>
+struct MutRefBridge<CppT, CT, true> {
     CT *ptr;
-    CppT val;
-    explicit MutRefBridge(CT *p) : ptr(p), val(static_cast<CppT>(*p)) {}
-    ~MutRefBridge() { *ptr = static_cast<CT>(val); }
+    explicit MutRefBridge(CT *p) : ptr(p) {}
+    CppT &ref() noexcept { return *ptr; }
+    void discard() noexcept {}
 };
 
-uint8_t *copy_to_c_str(const std::string &s, size_t *out_len) {
-    uint8_t *buf = new uint8_t[s.size() + 1];
-    if (!s.empty()) {
-        std::memcpy(buf, s.data(), s.size());
+template <typename CppT, typename CT>
+struct MutRefBridge<CppT, CT, false> {
+    CT *ptr;
+    CppT val;
+    bool active;
+    explicit MutRefBridge(CT *p) : ptr(p), val(static_cast<CppT>(*p)), active(true) {}
+    CppT &ref() noexcept { return val; }
+    void discard() noexcept { active = false; }
+    ~MutRefBridge() {
+        if (active) {
+            *ptr = static_cast<CT>(val);
+        }
     }
-    buf[s.size()] = 0;
-    if (out_len) *out_len = s.size();
+};
+
+inline void check_no_alias(const void *a, const void *b, bool either_buffered) {
+    if (either_buffered && a == b) {
+        throw std::invalid_argument("aliased mutable reference arguments cannot use conversion buffers");
+    }
+}
+
+template <typename T>
+inline std::string int_to_str(T v) {
+    if (std::is_signed<T>::value) {
+        return std::to_string(static_cast<long long>(v));
+    }
+    return std::to_string(static_cast<unsigned long long>(v));
+}
+
+inline uint8_t *copy_to_c_str_data(const char *data, size_t len, size_t *out_len) {
+    uint8_t *buf = new uint8_t[len + 1];
+    if (len > 0 && data != nullptr) {
+        std::memcpy(buf, data, len);
+    }
+    buf[len] = 0;
+    if (out_len) *out_len = len;
     return buf;
 }
 
-uint8_t *copy_to_c_bytes(const std::vector<uint8_t> &v, size_t *out_len) {
+inline uint8_t *copy_to_c_str(const std::string &s, size_t *out_len) {
+    return copy_to_c_str_data(s.data(), s.size(), out_len);
+}
+
+#if __cplusplus >= 201703L
+inline uint8_t *copy_to_c_str(std::string_view sv, size_t *out_len) {
+    return copy_to_c_str_data(sv.data(), sv.size(), out_len);
+}
+#endif
+
+inline uint8_t *copy_to_c_bytes(const std::vector<uint8_t> &v, size_t *out_len) {
     if (out_len) *out_len = v.size();
     if (v.empty()) return nullptr;
     uint8_t *buf = new uint8_t[v.size()];
@@ -39,205 +88,290 @@ uint8_t *copy_to_c_bytes(const std::vector<uint8_t> &v, size_t *out_len) {
     return buf;
 }
 
-void set_err(uint8_t **out_err, const char *msg) {
+inline void set_err(uint8_t **out_err, const char *msg) {
     if (!out_err) return;
     std::string s(msg ? msg : "unknown C++ exception");
     *out_err = copy_to_c_str(s, nullptr);
 }
-} // namespace
+
+inline bool is_valid_enum_0(int32_t v) noexcept {
+    switch (v) {
+        case 0:
+        case 1:
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace kbind_detail
 
 extern "C" {
 
-void kv_engine_cpp_free_buf(uint8_t *ptr) {
-    delete[] ptr;
+void kv_engine_cpp_free_buf(uint8_t *kbind_ptr) {
+    delete[] kbind_ptr;
 }
 
-void kv_engine_cpp_kv_engine_destroy(kv_engine_cpp_KvEngine *self) {
-    delete reinterpret_cast<kv::KvEngine *>(self);
-}
-
-int32_t kv_engine_cpp_kv_engine_new(const uint8_t *name_ptr, size_t name_len, int32_t mode, kv_engine_cpp_KvEngine **out_handle, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+static_assert(std::is_nothrow_destructible<kv::KvEngine>::value, "kbind requires non-throwing destructor for RAII cleanup");
+void kv_engine_cpp_kv_engine_destroy(kv_engine_cpp_KvEngine *kbind_self) {
     try {
-        auto *obj = new kv::KvEngine((name_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(name_ptr), name_len)), static_cast<kv::WriteMode>(mode));
-        *out_handle = reinterpret_cast<kv_engine_cpp_KvEngine *>(obj);
+        delete reinterpret_cast<kv::KvEngine *>(kbind_self);
+    } catch (...) {
+        std::abort();
+    }
+}
+
+int32_t kv_engine_cpp_kv_engine_new(const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, int32_t kbind_arg_1, kv_engine_cpp_KvEngine **kbind_out_handle, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
+    try {
+        std::string kbind_val_0 = (kbind_arg_0_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_0_ptr), kbind_arg_0_len));
+        if (!kbind_detail::is_valid_enum_0(kbind_arg_1)) {
+            throw std::invalid_argument("unknown kv::WriteMode enum value: " + kbind_detail::int_to_str(kbind_arg_1));
+        }
+        kv::WriteMode kbind_val_1 = static_cast<kv::WriteMode>(static_cast<typename std::underlying_type<kv::WriteMode>::type>(kbind_arg_1));
+        auto *kbind_obj = new kv::KvEngine(std::move(kbind_val_0), kbind_val_1);
+        *kbind_out_handle = reinterpret_cast<kv_engine_cpp_KvEngine *>(kbind_obj);
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_put_bytes(kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, const uint8_t *value_ptr, size_t value_len, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_put_bytes(kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, const uint8_t *kbind_arg_1_ptr, size_t kbind_arg_1_len, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        reinterpret_cast<kv::KvEngine *>(self)->put_bytes((key_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(key_ptr), key_len)), (value_len == 0 ? std::vector<uint8_t>() : std::vector<uint8_t>(value_ptr, value_ptr + value_len)));
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        const std::string kbind_val_0 = (kbind_arg_0_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_0_ptr), kbind_arg_0_len));
+        const std::vector<uint8_t> kbind_val_1 = (kbind_arg_1_len == 0 ? std::vector<uint8_t>() : std::vector<uint8_t>(kbind_arg_1_ptr, kbind_arg_1_ptr + kbind_arg_1_len));
+        auto kbind_fn = static_cast<void (kv::KvEngine::*)(const std::string &, const std::vector<uint8_t> &)>(&kv::KvEngine::put_bytes);
+        ((*reinterpret_cast<kv::KvEngine *>(kbind_self)).*kbind_fn)(kbind_val_0, kbind_val_1);
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_put_text(kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, const uint8_t *value_ptr, size_t value_len, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_put_text(kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, const uint8_t *kbind_arg_1_ptr, size_t kbind_arg_1_len, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        reinterpret_cast<kv::KvEngine *>(self)->put_text((key_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(key_ptr), key_len)), (value_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(value_ptr), value_len)));
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        const std::string kbind_val_0 = (kbind_arg_0_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_0_ptr), kbind_arg_0_len));
+        const std::string kbind_val_1 = (kbind_arg_1_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_1_ptr), kbind_arg_1_len));
+        auto kbind_fn = static_cast<void (kv::KvEngine::*)(const std::string &, const std::string &)>(&kv::KvEngine::put_text);
+        ((*reinterpret_cast<kv::KvEngine *>(kbind_self)).*kbind_fn)(kbind_val_0, kbind_val_1);
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_remove(kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, bool *out_val, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_remove(kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, bool *kbind_out_val, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        *out_val = static_cast<bool>(reinterpret_cast<kv::KvEngine *>(self)->remove((key_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(key_ptr), key_len))));
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        const std::string kbind_val_0 = (kbind_arg_0_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_0_ptr), kbind_arg_0_len));
+        auto kbind_fn = static_cast<bool (kv::KvEngine::*)(const std::string &)>(&kv::KvEngine::remove);
+        auto kbind_res = static_cast<bool>(((*reinterpret_cast<kv::KvEngine *>(kbind_self)).*kbind_fn)(kbind_val_0));
+        *kbind_out_val = kbind_res;
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_get_bytes(const kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, uint8_t **out_ptr, size_t *out_len, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_get_bytes(const kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, uint8_t **kbind_out_ptr, size_t *kbind_out_len, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        std::vector<uint8_t> res = reinterpret_cast<const kv::KvEngine *>(self)->get_bytes((key_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(key_ptr), key_len)));
-        *out_ptr = copy_to_c_bytes(res, out_len);
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        const std::string kbind_val_0 = (kbind_arg_0_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_0_ptr), kbind_arg_0_len));
+        auto kbind_fn = static_cast<std::vector<uint8_t> (kv::KvEngine::*)(const std::string &) const>(&kv::KvEngine::get_bytes);
+        const std::vector<uint8_t> &kbind_res = ((*reinterpret_cast<const kv::KvEngine *>(kbind_self)).*kbind_fn)(kbind_val_0);
+        *kbind_out_ptr = kbind_detail::copy_to_c_bytes(kbind_res, kbind_out_len);
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_get_text(const kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, uint8_t **out_ptr, size_t *out_len, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_get_text(const kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, uint8_t **kbind_out_ptr, size_t *kbind_out_len, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        std::string res = reinterpret_cast<const kv::KvEngine *>(self)->get_text((key_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(key_ptr), key_len)));
-        *out_ptr = copy_to_c_str(res, out_len);
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        const std::string kbind_val_0 = (kbind_arg_0_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_0_ptr), kbind_arg_0_len));
+        auto kbind_fn = static_cast<std::string (kv::KvEngine::*)(const std::string &) const>(&kv::KvEngine::get_text);
+        const std::string &kbind_res = ((*reinterpret_cast<const kv::KvEngine *>(kbind_self)).*kbind_fn)(kbind_val_0);
+        *kbind_out_ptr = kbind_detail::copy_to_c_str(kbind_res, kbind_out_len);
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_contains(const kv_engine_cpp_KvEngine *self, const uint8_t *key_ptr, size_t key_len, bool *out_val, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_contains(const kv_engine_cpp_KvEngine *kbind_self, const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, bool *kbind_out_val, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        *out_val = static_cast<bool>(reinterpret_cast<const kv::KvEngine *>(self)->contains((key_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(key_ptr), key_len))));
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        const std::string kbind_val_0 = (kbind_arg_0_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>(kbind_arg_0_ptr), kbind_arg_0_len));
+        auto kbind_fn = static_cast<bool (kv::KvEngine::*)(const std::string &) const>(&kv::KvEngine::contains);
+        auto kbind_res = static_cast<bool>(((*reinterpret_cast<const kv::KvEngine *>(kbind_self)).*kbind_fn)(kbind_val_0));
+        *kbind_out_val = kbind_res;
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_size(const kv_engine_cpp_KvEngine *self, size_t *out_val, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_size(const kv_engine_cpp_KvEngine *kbind_self, size_t *kbind_out_val, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        *out_val = static_cast<size_t>(reinterpret_cast<const kv::KvEngine *>(self)->size());
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        auto kbind_fn = static_cast<size_t (kv::KvEngine::*)() const>(&kv::KvEngine::size);
+        auto kbind_res = static_cast<size_t>(((*reinterpret_cast<const kv::KvEngine *>(kbind_self)).*kbind_fn)());
+        *kbind_out_val = kbind_res;
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_describe(const kv_engine_cpp_KvEngine *self, uint8_t **out_ptr, size_t *out_len, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_describe(const kv_engine_cpp_KvEngine *kbind_self, uint8_t **kbind_out_ptr, size_t *kbind_out_len, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        std::string res = reinterpret_cast<const kv::KvEngine *>(self)->describe();
-        *out_ptr = copy_to_c_str(res, out_len);
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        auto kbind_fn = static_cast<std::string (kv::KvEngine::*)() const>(&kv::KvEngine::describe);
+        const std::string &kbind_res = ((*reinterpret_cast<const kv::KvEngine *>(kbind_self)).*kbind_fn)();
+        *kbind_out_ptr = kbind_detail::copy_to_c_str(kbind_res, kbind_out_len);
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_mode(const kv_engine_cpp_KvEngine *self, int32_t *out_val, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_mode(const kv_engine_cpp_KvEngine *kbind_self, int32_t *kbind_out_val, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        *out_val = static_cast<int32_t>(reinterpret_cast<const kv::KvEngine *>(self)->mode());
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        auto kbind_fn = static_cast<kv::WriteMode (kv::KvEngine::*)() const>(&kv::KvEngine::mode);
+        auto kbind_enum_raw = static_cast<int32_t>(static_cast<typename std::underlying_type<kv::WriteMode>::type>(((*reinterpret_cast<const kv::KvEngine *>(kbind_self)).*kbind_fn)()));
+        if (!kbind_detail::is_valid_enum_0(kbind_enum_raw)) {
+            throw std::range_error("unknown kv::WriteMode enum value: " + kbind_detail::int_to_str(kbind_enum_raw));
+        }
+        *kbind_out_val = kbind_enum_raw;
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_kv_engine_fill_ratio(const kv_engine_cpp_KvEngine *self, size_t capacity, double *out_val, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_kv_engine_fill_ratio(const kv_engine_cpp_KvEngine *kbind_self, size_t kbind_arg_0, double *kbind_out_val, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        *out_val = static_cast<double>(reinterpret_cast<const kv::KvEngine *>(self)->fill_ratio(static_cast<size_t>(capacity)));
+        if (!kbind_self) {
+            throw std::invalid_argument("null C++ handle");
+        }
+        unsigned long kbind_val_0 = static_cast<unsigned long>(kbind_arg_0);
+        auto kbind_fn = static_cast<double (kv::KvEngine::*)(unsigned long) const>(&kv::KvEngine::fill_ratio);
+        auto kbind_res = static_cast<double>(((*reinterpret_cast<const kv::KvEngine *>(kbind_self)).*kbind_fn)(kbind_val_0));
+        *kbind_out_val = kbind_res;
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_fn_fnv1a_cpp(const uint8_t *data_ptr, size_t data_len, uint64_t *out_val, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_fn_fnv1a_cpp(const uint8_t *kbind_arg_0_ptr, size_t kbind_arg_0_len, uint64_t *kbind_out_val, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        *out_val = static_cast<uint64_t>(kv::fnv1a_cpp((data_len == 0 ? std::vector<uint8_t>() : std::vector<uint8_t>(data_ptr, data_ptr + data_len))));
+        const std::vector<uint8_t> kbind_val_0 = (kbind_arg_0_len == 0 ? std::vector<uint8_t>() : std::vector<uint8_t>(kbind_arg_0_ptr, kbind_arg_0_ptr + kbind_arg_0_len));
+        auto kbind_fn = static_cast<uint64_t (*)(const std::vector<uint8_t> &)>(&kv::fnv1a_cpp);
+        auto kbind_res = static_cast<uint64_t>(kbind_fn(kbind_val_0));
+        *kbind_out_val = kbind_res;
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }
 
-int32_t kv_engine_cpp_fn_checked_div_cpp(int64_t a, int64_t b, int64_t *out_val, uint8_t **out_err) {
-    if (out_err) *out_err = nullptr;
+int32_t kv_engine_cpp_fn_checked_div_cpp(int64_t kbind_arg_0, int64_t kbind_arg_1, int64_t *kbind_out_val, uint8_t **kbind_out_err) {
+    if (kbind_out_err) *kbind_out_err = nullptr;
     try {
-        *out_val = static_cast<int64_t>(kv::checked_div_cpp(static_cast<int64_t>(a), static_cast<int64_t>(b)));
+        long long kbind_val_0 = static_cast<long long>(kbind_arg_0);
+        long long kbind_val_1 = static_cast<long long>(kbind_arg_1);
+        auto kbind_fn = static_cast<int64_t (*)(long long, long long)>(&kv::checked_div_cpp);
+        auto kbind_res = static_cast<int64_t>(kbind_fn(kbind_val_0, kbind_val_1));
+        *kbind_out_val = kbind_res;
         return 0;
-    } catch (const std::exception &e) {
-        set_err(out_err, e.what());
+    } catch (const std::exception &kbind_ex) {
+        kbind_detail::set_err(kbind_out_err, kbind_ex.what());
         return -1;
     } catch (...) {
-        set_err(out_err, "unknown non-std C++ exception");
+        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");
         return -1;
     }
 }

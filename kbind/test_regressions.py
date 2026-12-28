@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive regression test suite for kbind Stage 3 hardening.
+"""Comprehensive regression test suite for kbind hardening (R1/R2/R3/R4).
 
 Covers:
   - F1:     C++ std::string embedded NUL, empty string, Unicode, and error paths
@@ -10,6 +10,22 @@ Covers:
   - R2-017: Switching prebuilt dylib -> .a and .a -> dylib cleans only managed staged libs
   - R2-020: Bit-for-bit deterministic .a archives across directories and wall-clock time
   - A2:     Structured mapped/skipped signature reporting (--report, --strict, --ignore-skipped)
+  - R3-013: Root --header entry identity in cache key (A -> B -> A)
+  - B2-sh:  Earlier -I directory shadowing a previously resolved #include <...>
+  - R3-014: Unknown numeric C++ enum tags return CppError instead of last variant
+  - R3-019: Wide named C++ enums (u64/i64/i8) and unrepresentable enum rejection
+  - R4-008: C++ enum with underlying bool preserves true=1 / false=0 without inversion
+  - R4-011: C++ enum aliases use canonical variant + alias constants preserving equality and roundtrip
+  - R3-016: const noexcept C++ methods dispatch to const overload with immutable Kova receiver
+  - R4-009: const T& vs T&& overload dispatch never selects skipped rvalue-ref overload
+  - R3-018: Fail-closed constructor policy for borrowed views/references + --allow-borrowed-ctor-args
+  - R3-020: Aliased T& parameters preserve address identity (direct) or fail closed (buffered)
+  - R3-021: Returning std::string_view compiles and preserves empty/NUL/Unicode
+  - R3-022: Throwing C++ destructors rejected in RAII cleanup + abort defense-in-depth
+  - R4-012: Same short class/enum names in distinct namespaces compile, link, and run together
+  - R4-013: Source parameter names colliding with synthetic ABI/Kova locals are hygienically isolated
+  - R4-022: Prebuilt archive colliding with bridge archive fails closed on cold & warm builds
+  - R4-023: Renaming --name cleans stale owned .kova files and protects unowned user sources
 """
 
 from __future__ import annotations
@@ -422,10 +438,11 @@ std::string label(double v) {
         # Bridge C++ MUST invoke real C++ name `label`/`tag`, never synthetic `label_2`/`tag_2`
         bridge_cpp = (pkg_dir / "cpp_gen" / "overload_cpp_bridge.cpp").read_text(encoding="utf-8")
         assert "->label_2(" not in bridge_cpp
-        assert "::label_2(" not in bridge_cpp
-        assert "::tag_2(" not in bridge_cpp
-        assert "->label(" in bridge_cpp
-        assert "ov::label(" in bridge_cpp
+        assert "::label_2" not in bridge_cpp
+        assert "::tag_2" not in bridge_cpp
+        assert "&ov::Formatter::label" in bridge_cpp
+        assert "&ov::Formatter::tag" in bridge_cpp
+        assert "&ov::label" in bridge_cpp
 
         (pkg_dir / "src" / "overload.test.kova").write_text(
             """import std::testing
@@ -823,6 +840,1705 @@ T tmpl_fn(T x) { return x; }
         assert strict_ignored.returncode == 0
 
 
+def test_r3_013_root_header_switch_cache_identity() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_013_") as td:
+        base = Path(td)
+        hdr_dir = base / "hdrs"
+        pkg_dir = base / "pkg"
+        hdr_dir.mkdir()
+
+        hdr_a = hdr_dir / "a.hpp"
+        hdr_b = hdr_dir / "b.hpp"
+        hdr_a.write_text(
+            "#pragma once\n#include <cstdint>\ninline int64_t api_a() { return 101; }\n",
+            encoding="utf-8",
+        )
+        hdr_b.write_text(
+            "#pragma once\n#include <cstdint>\ninline int64_t api_b() { return 202; }\n",
+            encoding="utf-8",
+        )
+
+        main_a = """import std
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    let v: i64!CppError = api_a()
+    if v.error != null {
+        try stdout::print("ERR\\n", io)
+        return
+    }
+    try stdout::print("${v}\\n", io)
+}
+"""
+        main_b = """import std
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    let v: i64!CppError = api_b()
+    if v.error != null {
+        try stdout::print("ERR\\n", io)
+        return
+    }
+    try stdout::print("${v}\\n", io)
+}
+"""
+
+        # Run 1: header A
+        r1 = run_kbind([
+            "--header", str(hdr_a),
+            "--name", "switch_pkg",
+            "--out-dir", str(pkg_dir),
+            "--build",
+        ])
+        assert "parsed a.hpp" in r1.stdout, r1.stdout
+        assert "api_a" in (pkg_dir / "c.h").read_text(encoding="utf-8")
+        assert build_and_run_kova_main(pkg_dir, main_a) == "101"
+
+        # Run 2: switch to header B in the same directory WITHOUT --force -> MUST regenerate
+        r2 = run_kbind([
+            "--header", str(hdr_b),
+            "--name", "switch_pkg",
+            "--out-dir", str(pkg_dir),
+            "--build",
+        ])
+        assert "parsed b.hpp" in r2.stdout, f"Expected cache miss switching A -> B:\n{r2.stdout}"
+        ch_b = (pkg_dir / "c.h").read_text(encoding="utf-8")
+        assert "api_b" in ch_b and "api_a" not in ch_b, ch_b
+        assert build_and_run_kova_main(pkg_dir, main_b) == "202"
+
+        # Run 3: switch back to header A WITHOUT --force -> MUST regenerate
+        r3 = run_kbind([
+            "--header", str(hdr_a),
+            "--name", "switch_pkg",
+            "--out-dir", str(pkg_dir),
+            "--build",
+        ])
+        assert "parsed a.hpp" in r3.stdout, f"Expected cache miss switching B -> A:\n{r3.stdout}"
+        ch_a = (pkg_dir / "c.h").read_text(encoding="utf-8")
+        assert "api_a" in ch_a and "api_b" not in ch_a, ch_a
+        assert build_and_run_kova_main(pkg_dir, main_a) == "101"
+
+        # Run 4: repeat header A unchanged -> MUST hit cache
+        r4 = run_kbind([
+            "--header", str(hdr_a),
+            "--name", "switch_pkg",
+            "--out-dir", str(pkg_dir),
+            "--build",
+        ])
+        assert "cached bindings for a.hpp" in r4.stdout, r4.stdout
+
+
+def test_b2_partial_earlier_include_dir_shadowing() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_b2_shadow_") as td:
+        base = Path(td)
+        inc1 = base / "inc1"
+        inc2 = base / "inc2"
+        src_dir = base / "src"
+        pkg_dir = base / "pkg"
+        inc1.mkdir()
+        (inc2 / "sub").mkdir(parents=True)
+        src_dir.mkdir()
+
+        (inc2 / "cfg.hpp").write_text("#pragma once\n#define CFG_VAL 10\n", encoding="utf-8")
+        (inc2 / "sub" / "leaf.hpp").write_text("#pragma once\n#define LEAF_ENUM 100\n", encoding="utf-8")
+
+        (src_dir / "shadow_api.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+#include <sub/leaf.hpp>
+
+enum class Tag : int32_t {
+    Base = LEAF_ENUM,
+};
+
+int64_t get_cfg();
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "shadow_api.cpp").write_text(
+            """#include "shadow_api.hpp"
+#include <cfg.hpp>
+int64_t get_cfg() { return CFG_VAL; }
+""",
+            encoding="utf-8",
+        )
+
+        kbind_args = [
+            "--header", str(src_dir / "shadow_api.hpp"),
+            "--name", "shadow_api",
+            "--out-dir", str(pkg_dir),
+            "--include-dir", str(inc1),
+            "--include-dir", str(inc2),
+            "--cpp-src", str(src_dir / "shadow_api.cpp"),
+            "--build",
+        ]
+
+        main_code = """import std
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    let v: i64!CppError = get_cfg()
+    if v.error != null {
+        try stdout::print("ERR\\n", io)
+        return
+    }
+    let t: i32 = Tag.Base.to_c_tag()
+    try stdout::print("${v}:${t}\\n", io)
+}
+"""
+
+        # Build 1: resolves both headers from inc2
+        r1 = run_kbind(kbind_args)
+        assert "built " in r1.stdout, r1.stdout
+        assert build_and_run_kova_main(pkg_dir, main_code) == "10:100"
+
+        # Build 2 (unchanged): cached
+        r2 = run_kbind(kbind_args)
+        assert "cached bindings" in r2.stdout and "cached " in r2.stdout, r2.stdout
+
+        # Add shadowing header in earlier -I dir inc1/cfg.hpp (without --force)
+        (inc1 / "cfg.hpp").write_text("#pragma once\n#define CFG_VAL 77\n", encoding="utf-8")
+        r3 = run_kbind(kbind_args)
+        assert "built " in r3.stdout, f"Expected rebuild after earlier -I shadow inc1/cfg.hpp:\n{r3.stdout}"
+        assert build_and_run_kova_main(pkg_dir, main_code) == "77:100"
+
+        # Add shadowing transitive header in earlier -I dir inc1/sub/leaf.hpp (without --force)
+        (inc1 / "sub").mkdir(parents=True)
+        (inc1 / "sub" / "leaf.hpp").write_text("#pragma once\n#define LEAF_ENUM 250\n", encoding="utf-8")
+        r4 = run_kbind(kbind_args)
+        assert "parsed shadow_api.hpp" in r4.stdout, f"Expected gen invalidation on inc1/sub/leaf.hpp:\n{r4.stdout}"
+        assert "built " in r4.stdout, r4.stdout
+        assert build_and_run_kova_main(pkg_dir, main_code) == "77:250"
+
+        # Remove shadowing inc1/cfg.hpp -> must fall back to inc2/cfg.hpp
+        (inc1 / "cfg.hpp").unlink()
+        r5 = run_kbind(kbind_args)
+        assert "built " in r5.stdout, f"Expected rebuild after removing shadow inc1/cfg.hpp:\n{r5.stdout}"
+        assert build_and_run_kova_main(pkg_dir, main_code) == "10:250"
+
+
+def test_r3_014_unknown_enum_tag_rejected() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_014_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "enum_err.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace eerr {
+enum class Code : int32_t {
+    Ok = 0,
+    Warn = 10,
+    Fail = 20,
+};
+
+Code known_code(int32_t idx);
+Code unknown_code();
+void corrupt_ref(Code &c);
+int32_t accept_code(Code c);
+} // namespace eerr
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "enum_err.cpp").write_text(
+            """#include "enum_err.hpp"
+namespace eerr {
+Code known_code(int32_t idx) {
+    if (idx == 0) return Code::Ok;
+    if (idx == 1) return Code::Warn;
+    return Code::Fail;
+}
+Code unknown_code() { return static_cast<Code>(99); }
+void corrupt_ref(Code &c) { c = static_cast<Code>(77); }
+int32_t accept_code(Code c) { return static_cast<int32_t>(c); }
+} // namespace eerr
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "enum_err.hpp"),
+            "--name", "enum_err",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "enum_err.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        (pkg_dir / "src" / "enum_err.test.kova").write_text(
+            """import std::testing
+
+test "R3-014 unknown numeric C++ enum tags return CppError instead of last variant" {
+    testing::expect(try known_code(0) == Code.Ok)
+    testing::expect(try known_code(1) == Code.Warn)
+    testing::expect(try known_code(2) == Code.Fail)
+    testing::expect(try Code.Warn.accept_code() == 10)
+
+    // Unknown C++ return tag MUST fail with CppError (never silently map to Code.Fail)
+    let unk: Code!CppError = unknown_code()
+    testing::expect(unk.error != null && unk.error.message.contains("99"))
+
+    // Unknown C++ mutation through Code& MUST fail with CppError and not overwrite caller with Code.Fail
+    var c: Code = Code.Ok
+    let mut_err: !CppError = c->corrupt_ref()
+    testing::expect(mut_err.error != null && mut_err.error.message.contains("77"))
+    testing::expect(c == Code.Ok)
+
+    // Direct Kova from_c_tag rejects unknown raw values
+    testing::expect(try Code.from_c_tag(10) == Code.Warn)
+    let bad1: Code!CppError = Code.from_c_tag(99)
+    let bad2: Code!CppError = Code.from_c_tag(-1)
+    testing::expect(bad1.error != null)
+    testing::expect(bad2.error != null)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+        # Also verify direct C ABI rejects invalid input/output raw enum tags
+        harness = base / "abi_check.cpp"
+        harness_bin = base / "abi_check"
+        harness.write_text(
+            """#include "enum_err_cpp_bridge.h"
+#include <cstring>
+#include <iostream>
+
+int main() {
+    int32_t out = -1;
+    uint8_t *err = nullptr;
+    int32_t rc = enum_err_cpp_fn_accept_code(99, &out, &err);
+    if (rc == 0 || !err) {
+        std::cerr << "expected rejection for unknown input tag\\n";
+        return 1;
+    }
+    enum_err_cpp_free_buf(err);
+
+    err = nullptr;
+    rc = enum_err_cpp_fn_unknown_code(&out, &err);
+    if (rc == 0 || !err || std::strstr(reinterpret_cast<const char *>(err), "99") == nullptr) {
+        std::cerr << "expected rejection for unknown return tag\\n";
+        return 2;
+    }
+    enum_err_cpp_free_buf(err);
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        run_cmd([
+            "clang++", "-std=c++20",
+            "-I", str(pkg_dir / "cpp_gen"),
+            str(harness),
+            str(pkg_dir / "lib" / "libenum_err_cpp_bridge.a"),
+            "-o", str(harness_bin),
+        ])
+        run_cmd([str(harness_bin)])
+
+
+def test_r3_019_wide_enum_values_and_representability() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_019_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "wide_enum.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace we {
+enum class WideU64 : unsigned long long {
+    Zero = 0ULL,
+    BeyondI32 = 4294967297ULL,
+    MaxU64 = 18446744073709551615ULL,
+};
+
+enum class WideI64 : int64_t {
+    MinI64 = -9223372036854775807LL - 1,
+    NegWide = -4294967297LL,
+    MaxI64 = 9223372036854775807LL,
+};
+
+enum class NarrowI8 : int8_t {
+    MinI8 = -128,
+    MaxI8 = 127,
+};
+
+WideU64 echo_u64(WideU64 v);
+WideU64 make_beyond_i32();
+WideI64 echo_i64(WideI64 v);
+NarrowI8 echo_i8(NarrowI8 v);
+} // namespace we
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "wide_enum.cpp").write_text(
+            """#include "wide_enum.hpp"
+namespace we {
+WideU64 echo_u64(WideU64 v) { return v; }
+WideU64 make_beyond_i32() { return WideU64::BeyondI32; }
+WideI64 echo_i64(WideI64 v) { return v; }
+NarrowI8 echo_i8(NarrowI8 v) { return v; }
+} // namespace we
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "wide_enum.hpp"),
+            "--name", "wide_enum",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "wide_enum.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        (pkg_dir / "src" / "wide_enum.test.kova").write_text(
+            """import std::testing
+
+test "R3-019 wide u64/i64 and narrow i8 enums compile in release and roundtrip exactly" {
+    testing::expect(WideU64.Zero.to_c_tag() == 0)
+    testing::expect(WideU64.BeyondI32.to_c_tag() == 4294967297)
+    testing::expect(WideU64.MaxU64.to_c_tag() == 18446744073709551615)
+
+    testing::expect(try make_beyond_i32() == WideU64.BeyondI32)
+    testing::expect(try WideU64.BeyondI32.echo_u64() == WideU64.BeyondI32)
+    testing::expect(try WideU64.MaxU64.echo_u64() == WideU64.MaxU64)
+    let bad_u64: WideU64!CppError = WideU64.from_c_tag(4294967298)
+    testing::expect(bad_u64.error != null)
+
+    testing::expect(try WideI64.MinI64.echo_i64() == WideI64.MinI64)
+    testing::expect(try WideI64.NegWide.echo_i64() == WideI64.NegWide)
+    testing::expect(try WideI64.MaxI64.echo_i64() == WideI64.MaxI64)
+    let bad_i64: WideI64!CppError = WideI64.from_c_tag(-2)
+    testing::expect(bad_i64.error != null)
+
+    testing::expect(try NarrowI8.MinI8.echo_i8() == NarrowI8.MinI8)
+    testing::expect(try NarrowI8.MaxI8.echo_i8() == NarrowI8.MaxI8)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+        # Negative representability check: 128-bit underlying width fails closed (skipped / rejected under --strict)
+        hdr128 = cpp_dir / "wide128.hpp"
+        hdr128.write_text("enum class TooWide : __int128 { A = 1 };\n", encoding="utf-8")
+        probe128 = run_cmd(
+            ["clang++", "-x", "c++", "-std=c++20", "-fsyntax-only", str(hdr128)],
+            check=False,
+        )
+        if probe128.returncode == 0:
+            rep128 = base / "rep128.json"
+            res128 = run_kbind(
+                [
+                    "--header", str(hdr128),
+                    "--name", "wide128",
+                    "--out-dir", str(base / "pkg128"),
+                    "--report", str(rep128),
+                    "--strict",
+                ],
+                check=False,
+            )
+            assert res128.returncode == 2, f"Expected --strict failure for 128-bit enum, got {res128.returncode}"
+            r128_data = json.loads(rep128.read_text(encoding="utf-8"))
+            assert any("TooWide" in item["cpp_signature"] for item in r128_data["skipped"]), r128_data
+
+
+def test_r4_008_bool_underlying_enum() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_008_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "bool_enum.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace be {
+enum class BoolInverted : bool {
+    On = true,
+    Off = false,
+};
+
+enum class BoolNormal : bool {
+    Off = false,
+    On = true,
+};
+
+enum class BoolImplicit : bool {
+    ZeroVal,
+    OneVal,
+};
+
+BoolInverted make_on();
+BoolInverted make_off();
+bool is_true_inv(BoolInverted v);
+BoolInverted echo_inv(BoolInverted v);
+BoolNormal echo_norm(BoolNormal v);
+BoolImplicit echo_imp(BoolImplicit v);
+bool is_true_imp(BoolImplicit v);
+} // namespace be
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "bool_enum.cpp").write_text(
+            """#include "bool_enum.hpp"
+namespace be {
+BoolInverted make_on() { return BoolInverted::On; }
+BoolInverted make_off() { return BoolInverted::Off; }
+bool is_true_inv(BoolInverted v) { return static_cast<bool>(v); }
+BoolInverted echo_inv(BoolInverted v) { return v; }
+BoolNormal echo_norm(BoolNormal v) { return v; }
+BoolImplicit echo_imp(BoolImplicit v) { return v; }
+bool is_true_imp(BoolImplicit v) { return static_cast<bool>(v); }
+} // namespace be
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "bool_enum.hpp"),
+            "--name", "bool_enum",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "bool_enum.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        (pkg_dir / "src" / "bool_enum.test.kova").write_text(
+            """import std::testing
+
+test "R4-008 bool-backed C++ enums preserve true=1 and false=0 regardless of declaration order" {
+    testing::expect(BoolInverted.On.to_c_tag() == 1)
+    testing::expect(BoolInverted.Off.to_c_tag() == 0)
+    testing::expect(try make_on() == BoolInverted.On)
+    testing::expect(try make_off() == BoolInverted.Off)
+    testing::expect(try BoolInverted.On.is_true_inv())
+    testing::expect(!(try BoolInverted.Off.is_true_inv()))
+    testing::expect(try BoolInverted.On.echo_inv() == BoolInverted.On)
+    testing::expect(try BoolInverted.Off.echo_inv() == BoolInverted.Off)
+
+    testing::expect(BoolNormal.Off.to_c_tag() == 0)
+    testing::expect(BoolNormal.On.to_c_tag() == 1)
+    testing::expect(try BoolNormal.On.echo_norm() == BoolNormal.On)
+    testing::expect(try BoolNormal.Off.echo_norm() == BoolNormal.Off)
+
+    testing::expect(BoolImplicit.ZeroVal.to_c_tag() == 0)
+    testing::expect(BoolImplicit.OneVal.to_c_tag() == 1)
+    testing::expect(!(try BoolImplicit.ZeroVal.is_true_imp()))
+    testing::expect(try BoolImplicit.OneVal.is_true_imp())
+    testing::expect(try BoolImplicit.OneVal.echo_imp() == BoolImplicit.OneVal)
+
+    let bad: BoolInverted!CppError = BoolInverted.from_c_tag(2)
+    testing::expect(bad.error != null)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r4_011_enum_aliases_canonical_roundtrip() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_011_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "alias_enum.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace ae {
+enum class Status : int32_t {
+    Ok = 0,
+    Success = 0,
+    Ready = 0,
+    Err = 1,
+    Failure = 1,
+};
+
+Status echo_status(Status s);
+Status make_success();
+Status make_failure();
+Status make_unknown_status();
+} // namespace ae
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "alias_enum.cpp").write_text(
+            """#include "alias_enum.hpp"
+namespace ae {
+Status echo_status(Status s) { return s; }
+Status make_success() { return Status::Success; }
+Status make_failure() { return Status::Failure; }
+Status make_unknown_status() { return static_cast<Status>(42); }
+} // namespace ae
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "alias_enum.hpp"),
+            "--name", "alias_enum",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "alias_enum.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        (pkg_dir / "src" / "alias_enum.test.kova").write_text(
+            """import std::testing
+
+test "R4-011 C++ enum aliases share canonical variant equality and roundtrip consistently" {
+    testing::expect(STATUS_SUCCESS == Status.Ok)
+    testing::expect(STATUS_READY == STATUS_SUCCESS)
+    testing::expect(STATUS_FAILURE == Status.Err)
+    testing::expect(STATUS_SUCCESS != STATUS_FAILURE)
+
+    testing::expect(try STATUS_SUCCESS.echo_status() == STATUS_SUCCESS)
+    testing::expect(try STATUS_SUCCESS.echo_status() == Status.Ok)
+    testing::expect(try make_success() == STATUS_SUCCESS)
+    testing::expect(try make_success() == Status.Ok)
+    testing::expect(try make_failure() == STATUS_FAILURE)
+    testing::expect(try make_failure() == Status.Err)
+
+    let unk: Status!CppError = make_unknown_status()
+    testing::expect(unk.error != null)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r3_016_const_noexcept_method_dispatch() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_016_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        report_path = base / "report.json"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "const_ne.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace cne {
+class Dual {
+public:
+    Dual();
+    ~Dual();
+    int32_t read_or_mutate() const noexcept;
+    int32_t read_or_mutate() noexcept;
+    int32_t check_noexcept_true() const noexcept(true);
+    int32_t lval_const_ref() const & noexcept;
+    int32_t rval_only() && noexcept;
+    int32_t vol_method() volatile const noexcept;
+};
+} // namespace cne
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "const_ne.cpp").write_text(
+            """#include "const_ne.hpp"
+namespace cne {
+Dual::Dual() = default;
+Dual::~Dual() = default;
+int32_t Dual::read_or_mutate() const noexcept { return 41; }
+int32_t Dual::read_or_mutate() noexcept { return 7; }
+int32_t Dual::check_noexcept_true() const noexcept(true) { return 42; }
+int32_t Dual::lval_const_ref() const & noexcept { return 43; }
+int32_t Dual::rval_only() && noexcept { return 99; }
+int32_t Dual::vol_method() volatile const noexcept { return 88; }
+} // namespace cne
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "const_ne.hpp"),
+            "--name", "const_ne",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "const_ne.cpp"),
+            "--report", str(report_path),
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        skipped_sigs = [item["cpp_signature"] for item in report["skipped"]]
+        assert any("rval_only" in s for s in skipped_sigs), skipped_sigs
+        assert any("vol_method" in s for s in skipped_sigs), skipped_sigs
+
+        kova_src = (pkg_dir / "src" / "const_ne.kova").read_text(encoding="utf-8")
+        assert "pub fn (self: Dual).read_or_mutate()" in kova_src, kova_src
+        assert "pub fn (self: mut Dual)->read_or_mutate_2()" in kova_src, kova_src
+        assert "pub fn (self: Dual).check_noexcept_true()" in kova_src, kova_src
+        assert "pub fn (self: Dual).lval_const_ref()" in kova_src, kova_src
+
+        (pkg_dir / "src" / "const_ne.test.kova").write_text(
+            """import std::testing
+
+test "R3-016 const noexcept methods dispatch to const overload via immutable receiver" {
+    let ro: Dual = try Dual.new()
+    testing::expect(try ro.read_or_mutate() == 41)
+    testing::expect(try ro.check_noexcept_true() == 42)
+    testing::expect(try ro.lval_const_ref() == 43)
+
+    var rw: Dual = try Dual.new()
+    testing::expect(try rw.read_or_mutate() == 41)
+    testing::expect(try rw->read_or_mutate_2() == 7)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r4_009_const_ref_vs_rvalue_ref_overload_dispatch() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_009_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        report_path = base / "report.json"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "rval_ov.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+#include <string>
+
+namespace rv {
+class Picker {
+public:
+    Picker();
+    ~Picker();
+    int32_t choose(const int &x) const noexcept;
+    int32_t choose(int &&x) const noexcept;
+    static int32_t schoose(const int &x) noexcept;
+    static int32_t schoose(int &&x) noexcept;
+};
+
+int32_t pick_int(const int &x);
+int32_t pick_int(int &&x);
+int32_t pick_str(const std::string &s);
+int32_t pick_str(std::string &&s);
+} // namespace rv
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "rval_ov.cpp").write_text(
+            """#include "rval_ov.hpp"
+namespace rv {
+Picker::Picker() = default;
+Picker::~Picker() = default;
+int32_t Picker::choose(const int &x) const noexcept { return 31 + x; }
+int32_t Picker::choose(int &&x) const noexcept { return 62 + x; }
+int32_t Picker::schoose(const int &x) noexcept { return 41 + x; }
+int32_t Picker::schoose(int &&x) noexcept { return 82 + x; }
+
+int32_t pick_int(const int &x) { return 11 + x; }
+int32_t pick_int(int &&x) { return 22 + x; }
+int32_t pick_str(const std::string &s) { return 100 + static_cast<int32_t>(s.size()); }
+int32_t pick_str(std::string &&s) { return 200 + static_cast<int32_t>(s.size()); }
+} // namespace rv
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "rval_ov.hpp"),
+            "--name", "rval_ov",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "rval_ov.cpp"),
+            "--report", str(report_path),
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["summary"]["skipped_count"] == 4, report
+        for item in report["skipped"]:
+            assert "&&" in item["cpp_signature"] or "rvalue" in item["reason"], item
+
+        # --strict without --ignore-skipped must fail because of skipped && overloads
+        strict_fail = run_kbind(common_args + ["--strict"], check=False)
+        assert strict_fail.returncode == 2, strict_fail.returncode
+
+        (pkg_dir / "src" / "rval_ov.test.kova").write_text(
+            """import std::testing
+
+test "R4-009 const T& overloads dispatch faithfully and never call skipped T&& overloads" {
+    testing::expect(try pick_int(5) == 16)
+    testing::expect(try pick_str("hi") == 102)
+
+    let p: Picker = try Picker.new()
+    testing::expect(try p.choose(5) == 36)
+    testing::expect(try Picker.schoose(5) == 46)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r3_018_retaining_ctor_policy() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_018_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        report_path = base / "report.json"
+        cpp_dir.mkdir()
+
+        # Header mixing potentially-retaining borrowed ctor args with safe by-value ctor
+        (cpp_dir / "ctors.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace ct {
+class BadSv {
+public:
+    explicit BadSv(std::string_view sv);
+    ~BadSv();
+    size_t len() const;
+private:
+    std::string_view sv_;
+};
+
+class BadConstRef {
+public:
+    explicit BadConstRef(const std::string &s);
+    ~BadConstRef();
+    size_t len() const;
+private:
+    const std::string &ref_;
+};
+
+class BadIntRef {
+public:
+    explicit BadIntRef(const int32_t &x);
+    ~BadIntRef();
+    int32_t get() const;
+private:
+    const int32_t &x_;
+};
+
+class SafeOwned {
+public:
+    explicit SafeOwned(std::string s, int32_t n);
+    ~SafeOwned();
+    std::string get() const;
+    int32_t num() const;
+private:
+    std::string s_;
+    int32_t n_;
+};
+} // namespace ct
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "ctors.cpp").write_text(
+            """#include "ctors.hpp"
+namespace ct {
+BadSv::BadSv(std::string_view sv) : sv_(sv) {}
+BadSv::~BadSv() = default;
+size_t BadSv::len() const { return sv_.size(); }
+
+BadConstRef::BadConstRef(const std::string &s) : ref_(s) {}
+BadConstRef::~BadConstRef() = default;
+size_t BadConstRef::len() const { return ref_.size(); }
+
+BadIntRef::BadIntRef(const int32_t &x) : x_(x) {}
+BadIntRef::~BadIntRef() = default;
+int32_t BadIntRef::get() const { return x_; }
+
+SafeOwned::SafeOwned(std::string s, int32_t n) : s_(std::move(s)), n_(n) {}
+SafeOwned::~SafeOwned() = default;
+std::string SafeOwned::get() const { return s_; }
+int32_t SafeOwned::num() const { return n_; }
+} // namespace ct
+""",
+            encoding="utf-8",
+        )
+
+        # Default policy MUST reject all 3 borrowed constructors and fail --strict
+        strict_res = run_kbind(
+            [
+                "--header", str(cpp_dir / "ctors.hpp"),
+                "--name", "ctors",
+                "--out-dir", str(pkg_dir),
+                "--cpp-src", str(cpp_dir / "ctors.cpp"),
+                "--report", str(report_path),
+                "--strict",
+            ],
+            check=False,
+        )
+        assert strict_res.returncode == 2, f"Expected --strict exit 2 for borrowed ctor args: {strict_res.stderr}"
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        skipped_ctors = [item for item in report["skipped"] if item["kind"] == "constructor"]
+        assert len(skipped_ctors) == 3, skipped_ctors
+        mapped_ctors = [item["kova_name"] for item in report["mapped"] if item["kind"] == "constructor"]
+        assert mapped_ctors == ["SafeOwned.new"], mapped_ctors
+
+        # Verify SafeOwned builds and runs cleanly without constructing any retaining class
+        run_kbind([
+            "--header", str(cpp_dir / "ctors.hpp"),
+            "--name", "ctors",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "ctors.cpp"),
+            "--build",
+        ])
+        run_kbind([
+            "--header", str(cpp_dir / "ctors.hpp"),
+            "--name", "ctors",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "ctors.cpp"),
+            "--build", "--sanitize",
+        ])
+        (pkg_dir / "src" / "ctors.test.kova").write_text(
+            """import std::testing
+
+test "R3-018 safe by-value owning constructor works while borrowed constructors are rejected" {
+    let s: SafeOwned = try SafeOwned.new("owned-copy", 7)
+    testing::expect(try s.get() == "owned-copy")
+    testing::expect(try s.num() == 7)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+        # Explicit opt-in --allow-borrowed-ctor-args on a genuinely non-retaining (copying) constructor
+        pkg_opt = base / "pkg_opt"
+        (cpp_dir / "copy_ctor.hpp").write_text(
+            """#pragma once
+#include <string>
+#include <string_view>
+
+namespace cc {
+class CopyingBox {
+public:
+    explicit CopyingBox(const std::string &s);
+    explicit CopyingBox(std::string_view sv, int32_t tag);
+    ~CopyingBox();
+    std::string value() const;
+private:
+    std::string owned_;
+};
+} // namespace cc
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "copy_ctor.cpp").write_text(
+            """#include "copy_ctor.hpp"
+namespace cc {
+CopyingBox::CopyingBox(const std::string &s) : owned_(s) {}
+CopyingBox::CopyingBox(std::string_view sv, int32_t tag) : owned_(std::string(sv) + ":" + std::to_string(tag)) {}
+CopyingBox::~CopyingBox() = default;
+std::string CopyingBox::value() const { return owned_; }
+} // namespace cc
+""",
+            encoding="utf-8",
+        )
+
+        # Without opt-in -> --strict fails
+        no_opt = run_kbind(
+            [
+                "--header", str(cpp_dir / "copy_ctor.hpp"),
+                "--name", "copy_ctor",
+                "--out-dir", str(pkg_opt),
+                "--cpp-src", str(cpp_dir / "copy_ctor.cpp"),
+                "--strict",
+            ],
+            check=False,
+        )
+        assert no_opt.returncode == 2
+
+        # With explicit opt-in -> cache invalidates, --strict passes, and ASan/UBSan tests pass
+        opt_args = [
+            "--header", str(cpp_dir / "copy_ctor.hpp"),
+            "--name", "copy_ctor",
+            "--out-dir", str(pkg_opt),
+            "--cpp-src", str(cpp_dir / "copy_ctor.cpp"),
+            "--allow-borrowed-ctor-args",
+            "--strict",
+            "--build",
+        ]
+        r_opt = run_kbind(opt_args)
+        assert "parsed copy_ctor.hpp" in r_opt.stdout, r_opt.stdout
+        run_kbind(opt_args + ["--sanitize"])
+        (pkg_opt / "src" / "copy_ctor.test.kova").write_text(
+            """import std::testing
+
+test "R3-018 explicit --allow-borrowed-ctor-args maps verified non-retaining constructors" {
+    let b1: CopyingBox = try CopyingBox.new("hello")
+    testing::expect(try b1.value() == "hello")
+    let b2: CopyingBox = try CopyingBox.new_2("view", 9)
+    testing::expect(try b2.value() == "view:9")
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_opt, sanitize=True, release=True)
+
+
+def test_r3_020_mut_ref_aliasing_semantics() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_020_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "alias_ref.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace al {
+enum class Step : int32_t {
+    A = 1,
+    B = 2,
+    C = 3,
+};
+
+int32_t add_two_i32(int32_t &a, int32_t &b);
+int64_t add_two_i64(int64_t &a, int64_t &b);
+int32_t bump_two_enums(Step &a, Step &b);
+} // namespace al
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "alias_ref.cpp").write_text(
+            """#include "alias_ref.hpp"
+namespace al {
+int32_t add_two_i32(int32_t &a, int32_t &b) {
+    a += 1;
+    b += 2;
+    return a + b;
+}
+int64_t add_two_i64(int64_t &a, int64_t &b) {
+    a += 1;
+    b += 1;
+    return a + b;
+}
+int32_t bump_two_enums(Step &a, Step &b) {
+    a = Step::B;
+    b = Step::C;
+    return static_cast<int32_t>(a) + static_cast<int32_t>(b);
+}
+} // namespace al
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "alias_ref.hpp"),
+            "--name", "alias_ref",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "alias_ref.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        # Direct C++ vs C ABI differential test for aliased and non-aliased T&
+        harness = base / "alias_harness.cpp"
+        harness_bin = base / "alias_harness"
+        harness.write_text(
+            """#include "alias_ref.hpp"
+#include "alias_ref_cpp_bridge.h"
+#include <cstring>
+#include <iostream>
+
+int main() {
+    // 1. Compatible int32_t& with SAME address: bridge must match direct C++
+    int32_t d_i32 = 1;
+    int32_t d_ret32 = al::add_two_i32(d_i32, d_i32);
+    int32_t b_i32 = 1;
+    int32_t b_ret32 = 0;
+    uint8_t *err = nullptr;
+    int32_t rc = alias_ref_cpp_fn_add_two_i32(&b_i32, &b_i32, &b_ret32, &err);
+    if (rc != 0 || err != nullptr || b_ret32 != d_ret32 || b_i32 != d_i32) {
+        std::cerr << "i32 alias mismatch: direct=(" << d_ret32 << "," << d_i32
+                  << ") bridge=(" << b_ret32 << "," << b_i32 << ") rc=" << rc << "\\n";
+        return 1;
+    }
+
+    // 2. Compatible int64_t& with SAME address: bridge must observe 6 and final x=3
+    int64_t d_i64 = 1;
+    int64_t d_ret64 = al::add_two_i64(d_i64, d_i64);
+    int64_t b_i64 = 1;
+    int64_t b_ret64 = 0;
+    rc = alias_ref_cpp_fn_add_two_i64(&b_i64, &b_i64, &b_ret64, &err);
+    if (rc != 0 || err != nullptr || b_ret64 != d_ret64 || b_i64 != d_i64 || b_ret64 != 6 || b_i64 != 3) {
+        std::cerr << "i64 alias mismatch: direct=(" << d_ret64 << "," << d_i64
+                  << ") bridge=(" << b_ret64 << "," << b_i64 << ") rc=" << rc << "\\n";
+        return 2;
+    }
+
+    // 3. Distinct addresses for int32_t& and Step& succeed
+    int32_t x1 = 10, x2 = 20, out_sum = 0;
+    rc = alias_ref_cpp_fn_add_two_i32(&x1, &x2, &out_sum, &err);
+    if (rc != 0 || x1 != 11 || x2 != 22 || out_sum != 33) {
+        std::cerr << "distinct i32 mismatch\\n";
+        return 3;
+    }
+
+    int32_t e1 = 1, e2 = 1, e_sum = 0;
+    rc = alias_ref_cpp_fn_bump_two_enums(&e1, &e2, &e_sum, &err);
+    if (rc != 0 || e1 != 2 || e2 != 3 || e_sum != 5) {
+        std::cerr << "distinct enum mismatch\\n";
+        return 4;
+    }
+
+    // 4. Buffered Enum& with SAME address MUST fail closed (rc != 0)
+    int32_t e_same = 1;
+    e_sum = 0;
+    err = nullptr;
+    rc = alias_ref_cpp_fn_bump_two_enums(&e_same, &e_same, &e_sum, &err);
+    if (rc == 0 || !err || std::strstr(reinterpret_cast<const char *>(err), "aliased") == nullptr) {
+        std::cerr << "expected aliased buffered enum ref rejection, rc=" << rc << "\\n";
+        return 5;
+    }
+    alias_ref_cpp_free_buf(err);
+    if (e_same != 1) {
+        std::cerr << "rejected aliased enum call mutated caller slot\\n";
+        return 6;
+    }
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        run_cmd([
+            "clang++", "-std=c++20",
+            "-I", str(cpp_dir),
+            "-I", str(pkg_dir / "cpp_gen"),
+            str(harness),
+            str(pkg_dir / "lib" / "libalias_ref_cpp_bridge.a"),
+            "-o", str(harness_bin),
+        ])
+        run_cmd([str(harness_bin)])
+
+        (pkg_dir / "src" / "alias_ref.test.kova").write_text(
+            """import std::testing
+
+test "R3-020 safe Kova distinct mutable ref calls work cleanly" {
+    var a: i32 = 10
+    var b: i32 = 20
+    testing::expect(try add_two_i32(mut a, mut b) == 33)
+    testing::expect(a == 11 && b == 22)
+
+    var s1: Step = Step.A
+    var s2: Step = Step.A
+    testing::expect(try s1->bump_two_enums(mut s2) == 5)
+    testing::expect(s1 == Step.B && s2 == Step.C)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r3_021_return_string_view() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_021_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "sv_ret.hpp").write_text(
+            """#pragma once
+#include <string>
+#include <string_view>
+
+namespace svr {
+class ViewBox {
+public:
+    explicit ViewBox(std::string data);
+    ~ViewBox();
+    std::string_view view() const;
+    const std::string_view &cached_view() const;
+private:
+    std::string data_;
+    std::string_view cached_;
+};
+
+std::string_view empty_view();
+std::string_view nul_view();
+std::string_view unicode_view();
+} // namespace svr
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "sv_ret.cpp").write_text(
+            """#include "sv_ret.hpp"
+namespace svr {
+ViewBox::ViewBox(std::string data) : data_(std::move(data)), cached_(data_) {}
+ViewBox::~ViewBox() = default;
+std::string_view ViewBox::view() const { return std::string_view(data_.data(), data_.size()); }
+const std::string_view &ViewBox::cached_view() const { return cached_; }
+
+std::string_view empty_view() { return std::string_view{}; }
+std::string_view nul_view() { return std::string_view("x\\0y", 3); }
+std::string_view unicode_view() { return std::string_view("caf\\xc3\\xa9 \\xf0\\x9f\\x9a\\x80"); }
+} // namespace svr
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "sv_ret.hpp"),
+            "--name", "sv_ret",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "sv_ret.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        (pkg_dir / "src" / "sv_ret.test.kova").write_text(
+            """import std::testing
+
+test "R3-021 returning std::string_view compiles and preserves empty, embedded NUL, and Unicode" {
+    let e: String = try empty_view()
+    testing::expect(e == "" && e.bytes().len() == 0)
+
+    let n: String = try nul_view()
+    let nb: []u8 = n.bytes()
+    testing::expect(nb.len() == 3 && nb[0] == 120 && nb[1] == 0 && nb[2] == 121)
+
+    let u: String = try unicode_view()
+    testing::expect(u == "café 🚀")
+
+    let box: ViewBox = try ViewBox.new(n)
+    let bv: String = try box.view()
+    let bcv: String = try box.cached_view()
+    testing::expect(bv == n && bv.bytes().len() == 3)
+    testing::expect(bcv == n && bcv.bytes().len() == 3)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r3_022_throwing_destructor_rejected_and_guarded() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r3_022_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        report_path = base / "report.json"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "dtors.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace dt {
+class ThrowExplicit {
+public:
+    ThrowExplicit();
+    ~ThrowExplicit() noexcept(false);
+    int32_t val() const;
+};
+
+class ThrowMember {
+public:
+    ThrowMember();
+    int32_t val() const;
+private:
+    ThrowExplicit inner_;
+};
+
+class ThrowCond {
+public:
+    ThrowCond();
+    ~ThrowCond() noexcept(1 == 2);
+    int32_t val() const;
+};
+
+class SafeClass {
+public:
+    explicit SafeClass(int32_t v);
+    ~SafeClass() noexcept;
+    int32_t val() const;
+private:
+    int32_t v_;
+};
+} // namespace dt
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "dtors.cpp").write_text(
+            """#include "dtors.hpp"
+namespace dt {
+ThrowExplicit::ThrowExplicit() = default;
+ThrowExplicit::~ThrowExplicit() noexcept(false) {}
+int32_t ThrowExplicit::val() const { return 1; }
+
+ThrowMember::ThrowMember() = default;
+int32_t ThrowMember::val() const { return 2; }
+
+ThrowCond::ThrowCond() = default;
+ThrowCond::~ThrowCond() noexcept(1 == 2) {}
+int32_t ThrowCond::val() const { return 3; }
+
+SafeClass::SafeClass(int32_t v) : v_(v) {}
+SafeClass::~SafeClass() noexcept = default;
+int32_t SafeClass::val() const { return v_; }
+} // namespace dt
+""",
+            encoding="utf-8",
+        )
+
+        # --strict MUST reject all potentially-throwing destructor classes
+        strict_res = run_kbind(
+            [
+                "--header", str(cpp_dir / "dtors.hpp"),
+                "--name", "dtors",
+                "--out-dir", str(pkg_dir),
+                "--cpp-src", str(cpp_dir / "dtors.cpp"),
+                "--report", str(report_path),
+                "--strict",
+            ],
+            check=False,
+        )
+        assert strict_res.returncode == 2, f"Expected --strict exit 2 for throwing dtors: {strict_res.stderr}"
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        skipped_cls = {item["cpp_signature"]: item["reason"] for item in report["skipped"]}
+        assert "class dt::ThrowExplicit" in skipped_cls, skipped_cls
+        assert "class dt::ThrowMember" in skipped_cls, skipped_cls
+        assert "class dt::ThrowCond" in skipped_cls, skipped_cls
+        for sig in ("class dt::ThrowExplicit", "class dt::ThrowMember", "class dt::ThrowCond"):
+            assert "noexcept" in skipped_cls[sig] or "throwing" in skipped_cls[sig], skipped_cls[sig]
+
+        # Build safe bindings and verify defense-in-depth static_assert + try/catch/abort in _destroy
+        run_kbind([
+            "--header", str(cpp_dir / "dtors.hpp"),
+            "--name", "dtors",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "dtors.cpp"),
+            "--build",
+        ])
+        run_kbind([
+            "--header", str(cpp_dir / "dtors.hpp"),
+            "--name", "dtors",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "dtors.cpp"),
+            "--build", "--sanitize",
+        ])
+
+        bridge_cpp = (pkg_dir / "cpp_gen" / "dtors_cpp_bridge.cpp").read_text(encoding="utf-8")
+        assert "ThrowExplicit" not in bridge_cpp
+        assert "ThrowMember" not in bridge_cpp
+        assert "ThrowCond" not in bridge_cpp
+        assert "std::is_nothrow_destructible<dt::SafeClass>::value" in bridge_cpp
+        assert "std::abort();" in bridge_cpp
+
+        (pkg_dir / "src" / "dtors.test.kova").write_text(
+            """import std::testing
+
+test "R3-022 noexcept destructor class works cleanly while throwing-dtor classes are excluded" {
+    let s: SafeClass = try SafeClass.new(55)
+    testing::expect(try s.val() == 55)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r4_012_same_short_name_different_namespaces() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_012_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "ns_collide.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace ns1 {
+enum class Kind : int32_t {
+    Primary = 10,
+};
+
+class Item {
+public:
+    explicit Item(int32_t v);
+    ~Item();
+    int32_t get() const;
+    Kind kind() const;
+private:
+    int32_t v_;
+};
+} // namespace ns1
+
+namespace ns2 {
+enum class Kind : int32_t {
+    Primary = 20,
+};
+
+class Item {
+public:
+    explicit Item(int32_t v);
+    ~Item();
+    int32_t get() const;
+    Kind kind() const;
+private:
+    int32_t v_;
+};
+} // namespace ns2
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "ns_collide.cpp").write_text(
+            """#include "ns_collide.hpp"
+namespace ns1 {
+Item::Item(int32_t v) : v_(v + 100) {}
+Item::~Item() = default;
+int32_t Item::get() const { return v_; }
+Kind Item::kind() const { return Kind::Primary; }
+} // namespace ns1
+
+namespace ns2 {
+Item::Item(int32_t v) : v_(v + 200) {}
+Item::~Item() = default;
+int32_t Item::get() const { return v_; }
+Kind Item::kind() const { return Kind::Primary; }
+} // namespace ns2
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "ns_collide.hpp"),
+            "--name", "ns_collide",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "ns_collide.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        (pkg_dir / "src" / "ns_collide.test.kova").write_text(
+            """import std::testing
+
+test "R4-012 same short class and enum names in different namespaces compile, link, and run cleanly" {
+    let i1: Ns1Item = try Ns1Item.new(5)
+    let i2: Ns2Item = try Ns2Item.new(5)
+    testing::expect(try i1.get() == 105)
+    testing::expect(try i2.get() == 205)
+    testing::expect(try i1.kind() == Ns1Kind.Primary && Ns1Kind.Primary.to_c_tag() == 10)
+    testing::expect(try i2.kind() == Ns2Kind.Primary && Ns2Kind.Primary.to_c_tag() == 20)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r4_013_source_param_name_hygiene() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_013_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+
+        (cpp_dir / "hygiene.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+#include <string>
+
+namespace hyg {
+class HygienicBox {
+public:
+    explicit HygienicBox(int32_t out_handle, int32_t raw, int32_t err_ptr);
+    ~HygienicBox();
+    int32_t compute(int32_t self, int32_t out_val, int32_t c, int32_t type) const;
+private:
+    int32_t base_;
+};
+
+int32_t clash_prim(
+    int32_t out_val,
+    int32_t out_err,
+    int32_t err_ptr,
+    int32_t rc,
+    int32_t raw,
+    int32_t kbind_out_val
+);
+std::string clash_str(
+    const std::string &out_ptr,
+    const std::string &out_len,
+    const std::string &kbind_rc
+);
+} // namespace hyg
+""",
+            encoding="utf-8",
+        )
+        (cpp_dir / "hygiene.cpp").write_text(
+            """#include "hygiene.hpp"
+namespace hyg {
+HygienicBox::HygienicBox(int32_t out_handle, int32_t raw, int32_t err_ptr)
+    : base_(out_handle + raw + err_ptr) {}
+HygienicBox::~HygienicBox() = default;
+int32_t HygienicBox::compute(int32_t self, int32_t out_val, int32_t c, int32_t type) const {
+    return base_ + self + out_val + c + type;
+}
+
+int32_t clash_prim(
+    int32_t out_val,
+    int32_t out_err,
+    int32_t err_ptr,
+    int32_t rc,
+    int32_t raw,
+    int32_t kbind_out_val
+) {
+    return out_val + out_err + err_ptr + rc + raw + kbind_out_val;
+}
+std::string clash_str(
+    const std::string &out_ptr,
+    const std::string &out_len,
+    const std::string &kbind_rc
+) {
+    return out_ptr + ":" + out_len + ":" + kbind_rc;
+}
+} // namespace hyg
+""",
+            encoding="utf-8",
+        )
+
+        common_args = [
+            "--header", str(cpp_dir / "hygiene.hpp"),
+            "--name", "hygiene",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(cpp_dir / "hygiene.cpp"),
+            "--strict",
+            "--build",
+        ]
+        run_kbind(common_args)
+        run_kbind(common_args + ["--sanitize"])
+
+        (pkg_dir / "src" / "hygiene.test.kova").write_text(
+            """import std::testing
+
+test "R4-013 source parameters matching ABI and Kova synthetic names compile and run cleanly" {
+    testing::expect(try clash_prim(1, 2, 3, 4, 5, 6) == 21)
+    testing::expect(try clash_str("a", "b", "c") == "a:b:c")
+
+    let b: HygienicBox = try HygienicBox.new(10, 20, 30)
+    testing::expect(try b.compute(1, 2, 3, 4) == 70)
+}
+""",
+            encoding="utf-8",
+        )
+        run_kova_tests(pkg_dir, sanitize=True, release=True)
+
+
+def test_r4_022_prebuilt_bridge_name_collision() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_022_") as td:
+        base = Path(td)
+        pre_dir = base / "prebuilt"
+        src_dir = base / "src"
+        pkg_cold = base / "pkg_cold"
+        pkg_warm = base / "pkg_warm"
+        pkg_ok = base / "pkg_ok"
+        pre_dir.mkdir()
+        src_dir.mkdir()
+
+        hdr = src_dir / "dup_api.hpp"
+        hdr.write_text("#pragma once\n#include <cstdint>\nint64_t prebuilt_val();\n", encoding="utf-8")
+
+        pre_src = pre_dir / "pre.cpp"
+        pre_obj = pre_dir / "pre.o"
+        pre_lib = pre_dir / "libdup_cpp_bridge.a"
+        pre_src.write_text('#include "dup_api.hpp"\nint64_t prebuilt_val() { return 777; }\n', encoding="utf-8")
+        run_cmd(["clang++", "-std=c++20", "-O2", "-fPIC", "-I", str(src_dir), "-c", str(pre_src), "-o", str(pre_obj)])
+        run_cmd(["libtool", "-static", "-D", "-o", str(pre_lib), str(pre_obj)])
+        orig_pre_sha = sha256_file(pre_lib)
+
+        # 1. Cold run with colliding prebuilt archive name MUST fail closed before writing
+        cold_fail = run_kbind(
+            [
+                "--header", str(hdr),
+                "--name", "dup",
+                "--out-dir", str(pkg_cold),
+                "--prebuilt-lib", str(pre_lib),
+                "--build",
+            ],
+            check=False,
+        )
+        assert cold_fail.returncode == 2, f"Expected exit 2 on cold collision, got {cold_fail.returncode}"
+        assert "collides with generated bridge archive" in cold_fail.stderr, cold_fail.stderr
+        assert sha256_file(pre_lib) == orig_pre_sha
+
+        # 2. Warm run: first build a valid bridge without colliding prebuilt, then attempt colliding prebuilt
+        local_src = src_dir / "local_impl.cpp"
+        local_src.write_text('#include "dup_api.hpp"\nint64_t prebuilt_val() { return 123; }\n', encoding="utf-8")
+        run_kbind([
+            "--header", str(hdr),
+            "--name", "dup",
+            "--out-dir", str(pkg_warm),
+            "--cpp-src", str(local_src),
+            "--build",
+        ])
+        good_bridge = pkg_warm / "lib" / "libdup_cpp_bridge.a"
+        good_bridge_sha = sha256_file(good_bridge)
+
+        warm_fail = run_kbind(
+            [
+                "--header", str(hdr),
+                "--name", "dup",
+                "--out-dir", str(pkg_warm),
+                "--prebuilt-lib", str(pre_lib),
+                "--build",
+            ],
+            check=False,
+        )
+        assert warm_fail.returncode == 2, f"Expected exit 2 on warm collision, got {warm_fail.returncode}"
+        assert "collides with generated bridge archive" in warm_fail.stderr, warm_fail.stderr
+        assert sha256_file(good_bridge) == good_bridge_sha, "Existing bridge archive was overwritten!"
+        assert sha256_file(pre_lib) == orig_pre_sha, "User prebuilt archive was modified!"
+
+        # 3. Disambiguated via --prefix: cold AND warm produce identical libraries and run identically
+        ok_args = [
+            "--header", str(hdr),
+            "--name", "dup",
+            "--prefix", "dup_wrap",
+            "--out-dir", str(pkg_ok),
+            "--prebuilt-lib", str(pre_lib),
+            "--build",
+        ]
+        main_code = """import std
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    let v: i64!CppError = prebuilt_val()
+    if v.error != null {
+        try stdout::print("ERR\\n", io)
+        return
+    }
+    try stdout::print("${v}\\n", io)
+}
+"""
+        run_kbind(ok_args)
+        bridge_cold_sha = sha256_file(pkg_ok / "lib" / "libdup_wrap_bridge.a")
+        staged_cold_sha = sha256_file(pkg_ok / "lib" / "libdup_cpp_bridge.a")
+        assert staged_cold_sha == orig_pre_sha
+        assert build_and_run_kova_main(pkg_ok, main_code) == "777"
+
+        r_warm = run_kbind(ok_args)
+        assert "cached " in r_warm.stdout, r_warm.stdout
+        assert sha256_file(pkg_ok / "lib" / "libdup_wrap_bridge.a") == bridge_cold_sha
+        assert sha256_file(pkg_ok / "lib" / "libdup_cpp_bridge.a") == orig_pre_sha
+        assert build_and_run_kova_main(pkg_ok, main_code) == "777"
+
+
+def test_r4_023_rename_package_name_cleans_stale_kova() -> None:
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_023_") as td:
+        base = Path(td)
+        cpp_dir = base / "cpp"
+        pkg_dir = base / "pkg"
+        cpp_dir.mkdir()
+        (pkg_dir / "src").mkdir(parents=True)
+
+        (cpp_dir / "ren.hpp").write_text(
+            "#pragma once\n#include <cstdint>\ninline int64_t ren_val() { return 88; }\n",
+            encoding="utf-8",
+        )
+
+        # User-authored unrelated file in src/ must never be deleted or overwritten
+        user_file = pkg_dir / "src" / "user_helper.kova"
+        user_content = "pub fn helper_const() i64 {\n    return 55\n}\n"
+        user_file.write_text(user_content, encoding="utf-8")
+
+        (pkg_dir / "src" / "ren.test.kova").write_text(
+            """import std::testing
+
+test "R4-023 renamed package compiles without duplicate CppError and keeps user sources" {
+    testing::expect(try ren_val() == 88)
+    testing::expect(helper_const() == 55)
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 1. Generate as alpha
+        run_kbind([
+            "--header", str(cpp_dir / "ren.hpp"),
+            "--name", "alpha",
+            "--out-dir", str(pkg_dir),
+            "--build",
+        ])
+        assert (pkg_dir / "src" / "alpha.kova").is_file()
+        assert user_file.read_text(encoding="utf-8") == user_content
+        run_kova_tests(pkg_dir, sanitize=False, release=False)
+
+        # 2. Rename to beta -> stale alpha.kova MUST be removed; user_helper.kova untouched
+        run_kbind([
+            "--header", str(cpp_dir / "ren.hpp"),
+            "--name", "beta",
+            "--out-dir", str(pkg_dir),
+            "--build",
+        ])
+        assert not (pkg_dir / "src" / "alpha.kova").exists(), "Stale alpha.kova was left behind!"
+        assert (pkg_dir / "src" / "beta.kova").is_file()
+        assert user_file.read_text(encoding="utf-8") == user_content
+        run_kova_tests(pkg_dir, sanitize=False, release=False)
+
+        # 3. Rename back to alpha -> stale beta.kova MUST be removed; user_helper.kova untouched
+        run_kbind([
+            "--header", str(cpp_dir / "ren.hpp"),
+            "--name", "alpha",
+            "--out-dir", str(pkg_dir),
+            "--build",
+        ])
+        assert not (pkg_dir / "src" / "beta.kova").exists(), "Stale beta.kova was left behind!"
+        assert (pkg_dir / "src" / "alpha.kova").is_file()
+        assert user_file.read_text(encoding="utf-8") == user_content
+        run_kova_tests(pkg_dir, sanitize=False, release=False)
+
+        # 4. Negative check: targeting an existing unowned user file MUST fail closed without overwriting or deleting
+        conflict = run_kbind(
+            [
+                "--header", str(cpp_dir / "ren.hpp"),
+                "--name", "user_helper",
+                "--out-dir", str(pkg_dir),
+                "--build",
+            ],
+            check=False,
+        )
+        assert conflict.returncode == 2, f"Expected exit 2 on unowned file conflict, got {conflict.returncode}"
+        assert "refusing to overwrite unowned" in conflict.stderr, conflict.stderr
+        assert user_file.read_text(encoding="utf-8") == user_content
+        assert (pkg_dir / "src" / "alpha.kova").is_file()
+
+
 TESTS = [
     ("F1", test_f1_std_string_embedded_nul_empty_unicode),
     ("R2-014", test_r2_014_non_const_ref_mutations_and_rejection),
@@ -832,6 +2548,22 @@ TESTS = [
     ("R2-017", test_r2_017_prebuilt_switch_dylib_and_static),
     ("R2-020", test_r2_020_deterministic_archive),
     ("A2", test_a2_mapped_skipped_report_and_strict),
+    ("R3-013", test_r3_013_root_header_switch_cache_identity),
+    ("B2-shadow", test_b2_partial_earlier_include_dir_shadowing),
+    ("R3-014", test_r3_014_unknown_enum_tag_rejected),
+    ("R3-019", test_r3_019_wide_enum_values_and_representability),
+    ("R4-008", test_r4_008_bool_underlying_enum),
+    ("R4-011", test_r4_011_enum_aliases_canonical_roundtrip),
+    ("R3-016", test_r3_016_const_noexcept_method_dispatch),
+    ("R4-009", test_r4_009_const_ref_vs_rvalue_ref_overload_dispatch),
+    ("R3-018", test_r3_018_retaining_ctor_policy),
+    ("R3-020", test_r3_020_mut_ref_aliasing_semantics),
+    ("R3-021", test_r3_021_return_string_view),
+    ("R3-022", test_r3_022_throwing_destructor_rejected_and_guarded),
+    ("R4-012", test_r4_012_same_short_name_different_namespaces),
+    ("R4-013", test_r4_013_source_param_name_hygiene),
+    ("R4-022", test_r4_022_prebuilt_bridge_name_collision),
+    ("R4-023", test_r4_023_rename_package_name_cleans_stale_kova),
 ]
 
 

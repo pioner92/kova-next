@@ -12,15 +12,30 @@ if [[ ! -x "$KPROVE" ]]; then
   exit 1
 fi
 
+MANIFEST="${CORPUS_MANIFEST:-$CORPUS/manifest.tsv}"
+if [[ ! -f "$MANIFEST" ]]; then
+  echo "ERROR: T1 corpus manifest missing at $MANIFEST" >&2
+  exit 1
+fi
+expected_bucket_count() {
+  local b="$1"
+  awk -v k="$b" '!/^#/ && $1 == k { print $2 }' "$MANIFEST"
+}
+
 good_files=("$CORPUS"/good/*.kova)
 bad_files=("$CORPUS"/bad/*.kova)
 unsup_files=("$CORPUS"/unsupported/*.kova)
 err_files=("$CORPUS"/error/*.kova)
 
-if [[ ${#good_files[@]} -eq 0 || ${#bad_files[@]} -eq 0 || ${#unsup_files[@]} -eq 0 || ${#err_files[@]} -eq 0 ]]; then
-  echo "ERROR: missing expected fixture bucket in $CORPUS" >&2
-  exit 1
-fi
+for spec in "good:${#good_files[@]}" "bad:${#bad_files[@]}" "unsupported:${#unsup_files[@]}" "error:${#err_files[@]}"; do
+  b="${spec%%:*}"
+  actual="${spec##*:}"
+  exp="$(expected_bucket_count "$b")"
+  if [[ -z "$exp" || "$actual" -lt "$exp" ]]; then
+    echo "ERROR: T1 manifest mismatch for bucket '$b': actual=$actual expected>=$exp" >&2
+    exit 1
+  fi
+done
 
 good_pass=0
 good_fail=0

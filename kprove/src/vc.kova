@@ -171,6 +171,9 @@ struct VerifierCtx {
     cur_fn_row: usize,
     cur_fn_name: String,
     cur_fn_line: u32,
+    cur_contract_file: String = "",
+    cur_contract_module: String = "",
+    cur_block_depth: u32 = 1,
     decls: List<String> = List<String>.new(),
     facts: List<String> = List<String>.new(),
     model_vars: List<ModelVar> = List<ModelVar>.new(),
@@ -182,6 +185,7 @@ struct VerifierCtx {
     loop_stack: List<LoopFrame> = List<LoopFrame>.new(),
     ret_paths: List<RetPath> = List<RetPath>.new(),
     entry_scope: Map<String, Sval> = Map<String, Sval>.new(),
+    quant_binders: Map<String, Sval> = Map<String, Sval>.new(),
     in_old: bool = false,
     quant_depth: usize = 0,
     slice_range_axioms: Set<String> = Set<String>.new(),
@@ -234,8 +238,22 @@ fn (ctx: mut VerifierCtx)->push_vc(
     path_cond: String,
     vc_cond: String,
 ) {
+    // R4-005: NEVER drop safety VCs from inlined contract helpers! Route them through
+    // quantified definedness obligations when inside a quantifier, or emit directly.
     if ctx.in_contract_helper {
-        return
+        if !ctx.check_contract_definedness {
+            return
+        }
+        if ctx.quant_depth > 0 {
+            let guarded: String
+            if path_cond == "true" {
+                guarded = vc_cond.clone()
+            } else {
+                guarded = "(=> ${path_cond} ${vc_cond})"
+            }
+            ctx.quant_def_conds->push(own guarded)
+            return
+        }
     }
     ctx.vcs->push(
         VcItem{
@@ -256,7 +274,7 @@ fn (ctx: mut VerifierCtx)->push_contract_definedness(
     desc: String,
     cond: String,
 ) {
-    if !ctx.check_contract_definedness || ctx.in_contract_helper {
+    if !ctx.check_contract_definedness {
         return
     }
     if ctx.quant_depth > 0 {
@@ -270,6 +288,62 @@ fn (ctx: mut VerifierCtx)->push_contract_definedness(
         return
     }
     ctx->push_vc("contract-definedness", line, col, desc, ctx.contract_guard.clone(), cond)
+}
+
+// R4-006: Typed active-variant definedness unwrap for optional/error-union values in contracts.
+fn (ctx: mut VerifierCtx)->unwrap_contract_val(cv: Cval, line: u32, col: u32) Cval {
+    match cv {
+        Cval.Opt => {
+            ctx->push_contract_definedness(
+                line,
+                col,
+                "optional payload access in contract requires non-null value",
+                cv.is_some.clone(),
+            )
+            return cv.payload.to_cval()
+        }
+        Cval.Result => {
+            ctx->push_contract_definedness(
+                line,
+                col,
+                "error-union payload access in contract requires ok value (error == null)",
+                cv.is_ok.clone(),
+            )
+            return cv.ok_val.to_cval()
+        }
+        _ => return cv.unwrap_opt()
+    }
+}
+
+fn (ctx: mut VerifierCtx)->eval_contract_bool_checked(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    expr_id: usize,
+    scope: Map<String, Sval>,
+    result_val: ?Sval,
+    guard_cond: String,
+    line: u32,
+    col: u32,
+) ?String {
+    let saved_def: bool = ctx.check_contract_definedness
+    let saved_guard: String = ctx.contract_guard.clone()
+    let saved_qdefs: List<String> = ctx.quant_def_conds.clone()
+    ctx.check_contract_definedness = true
+    ctx.contract_guard = guard_cond.clone()
+    ctx.quant_def_conds = List<String>.new()
+    let res: ?String = ctx->eval_contract_bool(
+        unit,
+        contracts,
+        expr_id,
+        scope,
+        result_val,
+        line,
+        col,
+    )
+    ctx.check_contract_definedness = saved_def
+    ctx.contract_guard = own saved_guard
+    ctx.quant_def_conds = own saved_qdefs
+    return res
 }
 
 fn smt_and(a: String, b: String) String {
@@ -369,7 +443,12 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 ctx->abort(VerdictKind.Error, line, col, "`old(...)` is not in scope here")
                 return Cval.Err
             }
-            let old_s: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+            // R3-010: preserve active quantifier binders across `old(...)` so bound
+            // variables are never dropped or shadowed by entry parameters!
+            var old_s: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+            for kv in ctx.quant_binders.entries() {
+                old_s->put(kv.key.clone(), kv.value.clone_val())
+            }
             ctx.in_old = true
             let res: Cval = ctx->eval_contract_expr(
                 unit,
@@ -384,16 +463,26 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             return res
         }
         Cexpr.Quant => {
-            let lo_v: Cval = (
-                ctx
-                ->eval_contract_expr(unit, contracts, node.lo, scope, result_val, line, col)
-                .unwrap_opt()
+            let lo_raw: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.lo,
+                scope,
+                result_val,
+                line,
+                col,
             )
-            let hi_v: Cval = (
-                ctx
-                ->eval_contract_expr(unit, contracts, node.hi, scope, result_val, line, col)
-                .unwrap_opt()
+            let lo_v: Cval = ctx->unwrap_contract_val(lo_raw, line, col)
+            let hi_raw: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.hi,
+                scope,
+                result_val,
+                line,
+                col,
             )
+            let hi_v: Cval = ctx->unwrap_contract_val(hi_raw, line, col)
             if ctx.fail_kind != null {
                 return Cval.Err
             }
@@ -425,18 +514,27 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
             let qvar: String = ctx->fresh("q_${node.var_name}")
             var qscope: Map<String, Sval> = clone_sval_map(scope)
-            qscope->put(node.var_name.clone(), Sval.Int{ smt: qvar.clone(), kind: IntKind.Isize })
+            let qval = Sval.Int{ smt: qvar.clone(), kind: IntKind.Isize }
+            qscope->put(node.var_name.clone(), qval.clone_val())
+            let saved_binders: Map<String, Sval> = clone_sval_map(ctx.quant_binders)
+            ctx.quant_binders->put(node.var_name.clone(), own qval)
             let saved_qdefs: List<String> = ctx.quant_def_conds.clone()
             let saved_cguard: String = ctx.contract_guard.clone()
             ctx.quant_def_conds = List<String>.new()
             ctx.contract_guard = "true"
             ctx.quant_depth += 1
-            let body_v: Cval = (
-                ctx
-                ->eval_contract_expr(unit, contracts, node.body, qscope, result_val, line, col)
-                .unwrap_opt()
+            let body_raw: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.body,
+                qscope,
+                result_val,
+                line,
+                col,
             )
+            let body_v: Cval = ctx->unwrap_contract_val(body_raw, line, col)
             ctx.quant_depth -= 1
+            ctx.quant_binders = own saved_binders
             let inner_qdefs: List<String> = ctx.quant_def_conds.clone()
             ctx.quant_def_conds = own saved_qdefs
             ctx.contract_guard = own saved_cguard
@@ -506,8 +604,45 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             if found != null {
                 return found.to_cval()
             }
-            let cval: ?ConstInfo = contracts.const_vals.get(node.name)
+            // R3-002: Resolve constants strictly by lexical file first, then current module.
+            // Never conflate same-named constants across different files or packages!
+            var cval: ?ConstInfo = null
+            if ctx.cur_contract_file.len() > 0 {
+                let fc: ?ConstInfo = contracts.file_const_vals.get(
+                    "${ctx.cur_contract_file}\x00${node.name}",
+                )
+                if fc != null {
+                    cval = fc.clone()
+                }
+            }
+            if cval == null {
+                let mc: ?ConstInfo = contracts.module_const_vals.get(
+                    "${ctx.cur_contract_module}\x00${node.name}",
+                )
+                if mc != null {
+                    cval = mc.clone()
+                }
+            }
+            if (
+                cval == null
+                && ctx.cur_contract_file.len() == 0
+                && ctx.cur_contract_module.len() == 0
+            ) {
+                let sc: ?ConstInfo = contracts.const_vals.get(node.name)
+                if sc != null {
+                    cval = sc.clone()
+                }
+            }
             if cval != null {
+                if cval.kind == 254 {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        line,
+                        col,
+                        "ambiguous constant `${node.name}` declared in multiple files of module `${ctx.cur_contract_module}`",
+                    )
+                    return Cval.Err
+                }
                 if cval.kind == 255 {
                     ctx->abort(
                         VerdictKind.Unsupported,
@@ -534,11 +669,16 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             return Cval.Err
         }
         Cexpr.Unary => {
-            let inner: Cval = (
-                ctx
-                ->eval_contract_expr(unit, contracts, node.operand, scope, result_val, line, col)
-                .unwrap_opt()
+            let inner_raw: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.operand,
+                scope,
+                result_val,
+                line,
+                col,
             )
+            let inner: Cval = ctx->unwrap_contract_val(inner_raw, line, col)
             if ctx.fail_kind != null {
                 return Cval.Err
             }
@@ -574,11 +714,16 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
         }
         Cexpr.Len => {
-            let target: Cval = (
-                ctx
-                ->eval_contract_expr(unit, contracts, node.target, scope, result_val, line, col)
-                .unwrap_opt()
+            let target_raw: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.target,
+                scope,
+                result_val,
+                line,
+                col,
             )
+            let target: Cval = ctx->unwrap_contract_val(target_raw, line, col)
             if ctx.fail_kind != null {
                 return Cval.Err
             }
@@ -640,7 +785,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 }
                 _ => {}
             }
-            let target: Cval = raw_target.unwrap_opt()
+            let target: Cval = ctx->unwrap_contract_val(raw_target, line, col)
             match target {
                 Cval.Struct => {
                     for f in target.fields {
@@ -678,7 +823,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
         }
         Cexpr.Index => {
-            let target: Cval = ctx->eval_contract_expr(
+            let target_raw: Cval = ctx->eval_contract_expr(
                 unit,
                 contracts,
                 node.target,
@@ -687,11 +832,17 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 line,
                 col,
             )
-            let idx: Cval = (
-                ctx
-                ->eval_contract_expr(unit, contracts, node.index, scope, result_val, line, col)
-                .unwrap_opt()
+            let target: Cval = ctx->unwrap_contract_val(target_raw, line, col)
+            let idx_raw: Cval = ctx->eval_contract_expr(
+                unit,
+                contracts,
+                node.index,
+                scope,
+                result_val,
+                line,
+                col,
             )
+            let idx: Cval = ctx->unwrap_contract_val(idx_raw, line, col)
             if ctx.fail_kind != null {
                 return Cval.Err
             }
@@ -820,7 +971,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 if ctx.fail_kind != null {
                     return Cval.Err
                 }
-                let lu: Cval = lv.unwrap_opt()
+                let lu: Cval = ctx->unwrap_contract_val(lv, line, col)
                 match lu {
                     Cval.Bool => {
                         let saved_guard: String = ctx.contract_guard.clone()
@@ -838,11 +989,12 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                             line,
                             col,
                         )
-                        ctx.contract_guard = own saved_guard
                         if ctx.fail_kind != null {
+                            ctx.contract_guard = own saved_guard
                             return Cval.Err
                         }
-                        let ru: Cval = rv.unwrap_opt()
+                        let ru: Cval = ctx->unwrap_contract_val(rv, line, col)
+                        ctx.contract_guard = own saved_guard
                         match ru {
                             Cval.Bool => {
                                 match node.op {
@@ -901,8 +1053,8 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
             match node.op {
                 CbinOp.Iff, CbinOp.Imp, CbinOp.Or, CbinOp.And => {
-                    let lu: Cval = lv.unwrap_opt()
-                    let ru: Cval = rv.unwrap_opt()
+                    let lu: Cval = ctx->unwrap_contract_val(lv, line, col)
+                    let ru: Cval = ctx->unwrap_contract_val(rv, line, col)
                     match lu {
                         Cval.Bool => {
                             match ru {
@@ -1113,8 +1265,8 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                             }
                         }
                         Cval.Result => {
-                            let lu: Cval = lv.ok_val.to_cval()
-                            let ru: Cval = rv.unwrap_opt()
+                            let lu: Cval = ctx->unwrap_contract_val(lv, line, col)
+                            let ru: Cval = ctx->unwrap_contract_val(rv, line, col)
                             match lu {
                                 Cval.Int => {
                                     match ru {
@@ -1208,8 +1360,8 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                     return Cval.Bool{ smt: "(not ${same})" }
                 }
                 CbinOp.Lt, CbinOp.Le, CbinOp.Gt, CbinOp.Ge => {
-                    let lu: Cval = lv.unwrap_opt()
-                    let ru: Cval = rv.unwrap_opt()
+                    let lu: Cval = ctx->unwrap_contract_val(lv, line, col)
+                    let ru: Cval = ctx->unwrap_contract_val(rv, line, col)
                     match lu {
                         Cval.Int => {
                             match ru {
@@ -1246,8 +1398,8 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                     }
                 }
                 CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
-                    let lu: Cval = lv.unwrap_opt()
-                    let ru: Cval = rv.unwrap_opt()
+                    let lu: Cval = ctx->unwrap_contract_val(lv, line, col)
+                    let ru: Cval = ctx->unwrap_contract_val(rv, line, col)
                     match lu {
                         Cval.Int => {
                             match ru {
@@ -1417,6 +1569,7 @@ fn stmt_start_line(bodies: checked::Bodies, s: checked::Stmt) ?u32 {
             }
             return null
         }
+        checked::Stmt.Match => return expr_loc_line(bodies, s.match_.subject)
         checked::Stmt.Block => {
             let inner: []checked::Stmt = bodies.stmt_run(s.stmts)
             if inner.len() > 0 {
@@ -1450,16 +1603,22 @@ fn (ctx: mut VerifierCtx)->check_asserts_up_to(
         if ctx.consumed_asserts.contains(i) {
             continue
         }
-        if clause.line >= min_line && clause.line <= max_line {
+        // R3-009: Match asserts strictly to their checked lexical brace depth AND line span!
+        if (
+            clause.brace_depth == ctx.cur_block_depth
+            && clause.line >= min_line
+            && clause.line <= max_line
+        ) {
             ctx.consumed_asserts->add(i)
             if !env.terminated {
                 let scope: Map<String, Sval> = unit.build_local_name_scope(body, env)
-                let cond: ?String = ctx->eval_contract_bool(
+                let cond: ?String = ctx->eval_contract_bool_checked(
                     unit,
                     contracts,
                     clause.expr,
                     scope,
                     null,
+                    env.path_cond.clone(),
                     clause.line,
                     clause.col,
                 )
@@ -2070,6 +2229,10 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 return Sval.Void
             }
 
+            // R3-007: Two-phase argument evaluation:
+            // Phase 1 evaluates arguments left-to-right (capturing lvalue identities for `mut`
+            // params and evaluating value args in order). Phase 2 reads each `mut` local's
+            // LATEST state AFTER all subsequent argument expressions have executed!
             var callee_old_scope = Map<String, Sval>.new()
             var mut_arg_locals = List<u32>.new()
             var mut_arg_names = List<String>.new()
@@ -2116,8 +2279,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                                 return Sval.Void
                             }
                             seen_mut_locals->add(target_loc)
-                            let cur_v: ?Sval = env.locals.get(target_loc)
-                            if cur_v == null {
+                            if env.locals.get(target_loc) == null {
                                 ctx->abort(
                                     VerdictKind.Unsupported,
                                     line,
@@ -2129,15 +2291,6 @@ fn (ctx: mut VerifierCtx)->eval_call(
                             mut_arg_locals->push(target_loc)
                             mut_arg_names->push(pname.clone())
                             mut_arg_types->push(own pty)
-                            ctx->check_sval_struct_invariants(
-                                unit,
-                                contracts,
-                                cur_v,
-                                env.path_cond,
-                                line,
-                                col,
-                            )
-                            callee_old_scope->put(own pname, cur_v.clone_val())
                         }
                         _ => {
                             ctx->abort(
@@ -2166,19 +2319,52 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 }
             }
 
+            // Phase 2: Snapshot each `mut` argument from its latest state at call entry.
+            for mi in 0..<mut_arg_locals.len() {
+                let target_loc: u32 = mut_arg_locals[mi]
+                let mname: String = mut_arg_names[mi].clone()
+                let cur_v: ?Sval = env.locals.get(target_loc)
+                if cur_v == null {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        line,
+                        col,
+                        "uninitialized `mut` argument in call to `${callee.name}`",
+                    )
+                    return Sval.Void
+                }
+                ctx->check_sval_struct_invariants(unit, contracts, cur_v, env.path_cond, line, col)
+                callee_old_scope->put(own mname, cur_v.clone_val())
+            }
+
+            // R4-001 / R3-002: Evaluate callee contracts in the callee's lexical file & module scope!
+            let callee_file: String = String.over(unit.module.text(target_fn.file)).clone()
+            let callee_mod: String
+            if target_fn.module != null {
+                callee_mod = String.over(unit.module.text(target_fn.module)).clone()
+            } else {
+                callee_mod = unit.file_module_name(callee_file)
+            }
+            let saved_cfile: String = ctx.cur_contract_file.clone()
+            let saved_cmod: String = ctx.cur_contract_module.clone()
             let fcs_opt: ?FnContracts = contracts.by_fn.get(callee.row_index)
             if fcs_opt != null {
+                ctx.cur_contract_file = callee_file.clone()
+                ctx.cur_contract_module = callee_mod.clone()
                 for req in fcs_opt.requires {
-                    let req_smt: ?String = ctx->eval_contract_bool(
+                    let req_smt: ?String = ctx->eval_contract_bool_checked(
                         unit,
                         contracts,
                         req.expr,
                         callee_old_scope,
                         null,
+                        env.path_cond.clone(),
                         line,
                         col,
                     )
                     if req_smt == null {
+                        ctx.cur_contract_file = own saved_cfile
+                        ctx.cur_contract_module = own saved_cmod
                         return Sval.Void
                     }
                     ctx->push_vc(
@@ -2190,6 +2376,8 @@ fn (ctx: mut VerifierCtx)->eval_call(
                         req_smt,
                     )
                 }
+                ctx.cur_contract_file = saved_cfile.clone()
+                ctx.cur_contract_module = saved_cmod.clone()
             }
 
             // Havoc each `mut` argument to represent its post-call state
@@ -2390,6 +2578,10 @@ fn (ctx: mut VerifierCtx)->eval_call(
 
             if fcs_opt != null {
                 let saved_entry: Map<String, Sval> = clone_sval_map(ctx.entry_scope)
+                let saved_def_e: bool = ctx.check_contract_definedness
+                ctx.check_contract_definedness = false
+                ctx.cur_contract_file = callee_file.clone()
+                ctx.cur_contract_module = callee_mod.clone()
                 ctx->assume_modifies_frame(
                     fcs_opt,
                     callee_old_scope,
@@ -2409,11 +2601,17 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     )
                     if ens_smt == null {
                         ctx.entry_scope = own saved_entry
+                        ctx.check_contract_definedness = saved_def_e
+                        ctx.cur_contract_file = own saved_cfile
+                        ctx.cur_contract_module = own saved_cmod
                         return Sval.Void
                     }
                     ctx.facts->push("(=> ${env.path_cond} ${ens_smt})")
                 }
                 ctx.entry_scope = own saved_entry
+                ctx.check_contract_definedness = saved_def_e
+                ctx.cur_contract_file = own saved_cfile
+                ctx.cur_contract_module = own saved_cmod
             }
             return ret_val
         }
@@ -3477,6 +3675,23 @@ fn stmt_end_line(bodies: checked::Bodies, s: checked::Stmt) ?u32 {
             }
             return null
         }
+        checked::Stmt.Match => {
+            var max_end: ?u32 = null
+            if s.match_.null_block != null {
+                let nb: checked::Block = bodies.block(s.match_.null_block)
+                if nb.end != null {
+                    max_end = nb.end.line
+                }
+            }
+            for blk in bodies.block_run(s.match_.blocks) {
+                if blk.end != null {
+                    if max_end == null || blk.end.line > max_end {
+                        max_end = blk.end.line
+                    }
+                }
+            }
+            return max_end
+        }
         _ => return null
     }
 }
@@ -3597,10 +3812,25 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                         if ctx.fail_kind != null {
                             return
                         }
-                        match prev_obj {
+                        // R3-008: Re-read the LATEST aggregate state AFTER evaluating RHS so
+                        // sibling field mutations performed by RHS are preserved!
+                        // For compound assignment (`+=`), Kova 0.3.1 reads the target field BEFORE
+                        // RHS and writes the sum into the latest aggregate state.
+                        let latest_ref: ?Sval = env.locals.get(a.local)
+                        if latest_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "field assignment target missing after RHS evaluation",
+                            )
+                            return
+                        }
+                        let latest_obj: Sval = latest_ref.clone_val()
+                        match latest_obj {
                             Sval.Struct => {
                                 let fidx: usize = usize(step.field)
-                                if fidx >= prev_obj.fields.len() {
+                                if fidx >= latest_obj.fields.len() {
                                     ctx->abort(
                                         VerdictKind.Error,
                                         a.loc.line,
@@ -3611,10 +3841,17 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                                 }
                                 var new_val: Sval = own rhs
                                 if a.op != null {
+                                    let lhs_field_val: Sval
+                                    match prev_obj {
+                                        Sval.Struct => {
+                                            lhs_field_val = prev_obj.fields[fidx].val.to_sval()
+                                        }
+                                        _ => lhs_field_val = latest_obj.fields[fidx].val.to_sval()
+                                    }
                                     let aty: Ktype = unit.classify_type(a.type)
                                     new_val = ctx->eval_binop(
                                         a.op,
-                                        prev_obj.fields[fidx].val.to_sval(),
+                                        lhs_field_val,
                                         new_val,
                                         aty,
                                         a.loc,
@@ -3635,15 +3872,15 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                                     return
                                 }
                                 var updated_fields: List<StructFieldVal> = clone_struct_fields(
-                                    prev_obj.fields,
+                                    latest_obj.fields,
                                 )
                                 updated_fields[fidx] = StructFieldVal{
                                     name: updated_fields[fidx].name.clone(),
                                     val: own new_sc,
                                 }
                                 let updated_s = Sval.Struct{
-                                    type_name: prev_obj.type_name.clone(),
-                                    type_raw: prev_obj.type_raw,
+                                    type_name: latest_obj.type_name.clone(),
+                                    type_raw: latest_obj.type_raw,
                                     fields: own updated_fields,
                                 }
                                 // P0-1: Defer struct invariant verification to observability boundaries
@@ -3674,13 +3911,39 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                             )
                             return
                         }
-                        let prev_obj: Sval = prev_ref.clone_val()
                         let idx_v: Sval = ctx->eval_expr(unit, contracts, step.at.index, mut env)
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        let pre_rhs_ref: ?Sval = env.locals.get(a.local)
+                        if pre_rhs_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "element assignment target missing after index evaluation",
+                            )
+                            return
+                        }
+                        let pre_rhs_obj: Sval = pre_rhs_ref.clone_val()
                         let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
                         if ctx.fail_kind != null {
                             return
                         }
-                        match prev_obj {
+                        // R3-008: Re-read LATEST slice state AFTER evaluating index & RHS so
+                        // sibling element updates performed by RHS are preserved!
+                        let latest_ref: ?Sval = env.locals.get(a.local)
+                        if latest_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "element assignment target missing after RHS evaluation",
+                            )
+                            return
+                        }
+                        let latest_obj: Sval = latest_ref.clone_val()
+                        match latest_obj {
                             Sval.Slice => {
                                 match idx_v {
                                     Sval.Int => {
@@ -3690,21 +3953,33 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                                             step.at.loc.col,
                                             "0 <= index && index < slice.len()",
                                             env.path_cond,
-                                            "(and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${prev_obj.len}))",
+                                            "(and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${latest_obj.len}))",
                                         )
                                         var new_val: Sval = own rhs
                                         if a.op != null {
-                                            let sel: String = "(select ${prev_obj.arr} ${idx_v.smt})"
+                                            let lhs_arr: String
+                                            let lhs_len: String
+                                            match pre_rhs_obj {
+                                                Sval.Slice => {
+                                                    lhs_arr = pre_rhs_obj.arr.clone()
+                                                    lhs_len = pre_rhs_obj.len.clone()
+                                                }
+                                                _ => {
+                                                    lhs_arr = latest_obj.arr.clone()
+                                                    lhs_len = latest_obj.len.clone()
+                                                }
+                                            }
+                                            let sel: String = "(select ${lhs_arr} ${idx_v.smt})"
                                             let old_el: Sval
-                                            match prev_obj.elem {
+                                            match latest_obj.elem {
                                                 ElemType.Int => {
                                                     ctx.facts->push(
-                                                        "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${prev_obj.len})) ${prev_obj.elem.kind.smt_in_range(sel)})",
+                                                        "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${lhs_len})) ${latest_obj.elem.kind.smt_in_range(sel)})",
                                                     )
                                                     let ov: String = ctx->bind_int("elem", sel)
                                                     old_el = Sval.Int{
                                                         smt: own ov,
-                                                        kind: prev_obj.elem.kind,
+                                                        kind: latest_obj.elem.kind,
                                                     }
                                                 }
                                                 ElemType.Bool => {
@@ -3727,7 +4002,7 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                                         }
                                         let elem_sort: String
                                         let val_smt: String
-                                        match prev_obj.elem {
+                                        match latest_obj.elem {
                                             ElemType.Int => {
                                                 elem_sort = "Int"
                                                 match new_val {
@@ -3762,14 +4037,14 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                                         let new_arr: String = ctx->bind_array(
                                             "arr",
                                             elem_sort,
-                                            "(store ${prev_obj.arr} ${idx_v.smt} ${val_smt})",
+                                            "(store ${latest_obj.arr} ${idx_v.smt} ${val_smt})",
                                         )
                                         env.locals->put(
                                             a.local,
                                             Sval.Slice{
                                                 arr: own new_arr,
-                                                len: prev_obj.len.clone(),
-                                                elem: prev_obj.elem,
+                                                len: latest_obj.len.clone(),
+                                                elem: latest_obj.elem,
                                             },
                                         )
                                         return
@@ -3816,13 +4091,10 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 )
                 return
             }
-            let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
-            if ctx.fail_kind != null {
-                return
-            }
+            let prev_scalar_opt: ?Sval
             if a.op != null {
-                let prev: ?Sval = env.locals.get(a.local)
-                if prev == null {
+                let p_ref: ?Sval = env.locals.get(a.local)
+                if p_ref == null {
                     ctx->abort(
                         VerdictKind.Unsupported,
                         a.loc.line,
@@ -3831,10 +4103,19 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                     )
                     return
                 }
+                prev_scalar_opt = p_ref.clone_val()
+            } else {
+                prev_scalar_opt = null
+            }
+            let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
+            if ctx.fail_kind != null {
+                return
+            }
+            if a.op != null && prev_scalar_opt != null {
                 let aty: Ktype = unit.classify_type(a.type)
                 let combined: Sval = ctx->eval_binop(
                     a.op,
-                    prev.clone_val(),
+                    prev_scalar_opt,
                     rhs,
                     aty,
                     a.loc,
@@ -3851,20 +4132,28 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
         checked::Stmt.Call => ctx->eval_call(unit, contracts, s.call, mut env)
         checked::Stmt.Eval => ctx->eval_expr(unit, contracts, s.value, mut env)
         checked::Stmt.Block => {
+            var b_min: u32 = fallback_line
             var end_ln: ?u32 = null
+            let saved_depth: u32 = ctx.cur_block_depth
             if s.end != null {
                 end_ln = s.end.line
+                let sp: ?BraceSpan = unit.file_brace_span(
+                    ctx.cur_contract_file,
+                    s.end.line,
+                    s.end.col,
+                )
+                if sp != null {
+                    b_min = sp.open_line
+                    end_ln = sp.close_line
+                    ctx.cur_block_depth = sp.depth
+                } else {
+                    ctx.cur_block_depth = saved_depth + 1
+                }
+            } else {
+                ctx.cur_block_depth = saved_depth + 1
             }
-            ctx->exec_stmts(
-                unit,
-                contracts,
-                entry_params,
-                body,
-                s.stmts,
-                fallback_line,
-                end_ln,
-                mut env,
-            )
+            ctx->exec_stmts(unit, contracts, entry_params, body, s.stmts, b_min, end_ln, mut env)
+            ctx.cur_block_depth = saved_depth
         }
         checked::Stmt.Panic => {
             ctx->push_vc(
@@ -3929,12 +4218,14 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 let fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                 if fcs_opt != null {
                     for ens in fcs_opt.ensures {
-                        let ens_smt: ?String = ctx->eval_contract_bool(
+                        // R2-005 partial + R4-006: check definedness inside `ensures`!
+                        let ens_smt: ?String = ctx->eval_contract_bool_checked(
                             unit,
                             contracts,
                             ens.expr,
                             exit_params,
                             ret_val,
+                            env.path_cond.clone(),
                             s.loc.line,
                             s.loc.col,
                         )
@@ -3994,9 +4285,25 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                     cur_min = c_line
                 }
                 let blk: checked::Block = blocks[ci]
+                var b_min: u32 = cur_min
                 var b_end: ?u32 = null
+                let saved_depth: u32 = ctx.cur_block_depth
                 if blk.end != null {
                     b_end = blk.end.line
+                    let sp: ?BraceSpan = unit.file_brace_span(
+                        ctx.cur_contract_file,
+                        blk.end.line,
+                        blk.end.col,
+                    )
+                    if sp != null {
+                        b_min = sp.open_line
+                        b_end = sp.close_line
+                        ctx.cur_block_depth = sp.depth
+                    } else {
+                        ctx.cur_block_depth = saved_depth + 1
+                    }
+                } else {
+                    ctx.cur_block_depth = saved_depth + 1
                 }
                 var b_env: SymEnv = cur_env.clone_env()
                 b_env.path_cond = smt_and(cur_env.path_cond, cond_smt)
@@ -4006,10 +4313,11 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                     entry_params,
                     body,
                     blk.stmts,
-                    cur_min,
+                    b_min,
                     b_end,
                     mut b_env,
                 )
+                ctx.cur_block_depth = saved_depth
                 if ctx.fail_kind != null {
                     return
                 }
@@ -4024,9 +4332,25 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
 
             if blocks.len() > conds.len() {
                 let else_blk: checked::Block = blocks[conds.len()]
+                var e_min: u32 = cur_min
                 var e_end: ?u32 = null
+                let saved_depth_e: u32 = ctx.cur_block_depth
                 if else_blk.end != null {
                     e_end = else_blk.end.line
+                    let sp: ?BraceSpan = unit.file_brace_span(
+                        ctx.cur_contract_file,
+                        else_blk.end.line,
+                        else_blk.end.col,
+                    )
+                    if sp != null {
+                        e_min = sp.open_line
+                        e_end = sp.close_line
+                        ctx.cur_block_depth = sp.depth
+                    } else {
+                        ctx.cur_block_depth = saved_depth_e + 1
+                    }
+                } else {
+                    ctx.cur_block_depth = saved_depth_e + 1
                 }
                 var e_env: SymEnv = cur_env.clone_env()
                 e_env.path_cond = rem_cond.clone()
@@ -4036,10 +4360,11 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                     entry_params,
                     body,
                     else_blk.stmts,
-                    cur_min,
+                    e_min,
                     e_end,
                     mut e_env,
                 )
+                ctx.cur_block_depth = saved_depth_e
                 if ctx.fail_kind != null {
                     return
                 }
@@ -4280,10 +4605,27 @@ pub fn (unit: LoadedUnit).verify_function(
         _ => {}
     }
 
+    let cur_fn_file: String = String.over(unit.module.text(f.file)).clone()
+    let cur_fn_mod: String
+    if f.module != null {
+        cur_fn_mod = String.over(unit.module.text(f.module)).clone()
+    } else {
+        cur_fn_mod = unit.file_module_name(cur_fn_file)
+    }
+    var init_depth: u32 = 1
+    if body.end != null {
+        let fsp: ?BraceSpan = unit.file_brace_span(cur_fn_file, body.end.line, body.end.col)
+        if fsp != null {
+            init_depth = fsp.depth
+        }
+    }
     var ctx = VerifierCtx{
         cur_fn_row: fn_row,
         cur_fn_name: fn_name.clone(),
         cur_fn_line: fn_line,
+        cur_contract_file: own cur_fn_file,
+        cur_contract_module: own cur_fn_mod,
+        cur_block_depth: init_depth,
         ..
     }
     var entry_params = Map<String, Sval>.new()
@@ -4581,12 +4923,13 @@ pub fn (unit: LoadedUnit).verify_function(
             }
             if fcs_opt != null {
                 for ens in fcs_opt.ensures {
-                    let ens_smt: ?String = ctx->eval_contract_bool(
+                    let ens_smt: ?String = ctx->eval_contract_bool_checked(
                         unit,
                         contracts,
                         ens.expr,
                         exit_params,
                         null,
+                        env.path_cond.clone(),
                         ens.line,
                         ens.col,
                     )

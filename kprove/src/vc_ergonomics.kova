@@ -215,12 +215,44 @@ fn (ctx: mut VerifierCtx)->assume_modifies_frame(
     }
 }
 
-fn (cv: Cval).cval_to_param_sval(pty: Ktype) ?Sval {
-    let u: Cval = cv.unwrap_opt()
+fn (ctx: mut VerifierCtx)->cval_to_param_sval_checked(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    cv: Cval,
+    pty: Ktype,
+    fn_name: String,
+    param_idx: u32,
+    line: u32,
+    col: u32,
+) ?Sval {
+    match pty {
+        Ktype.Optional => {
+            match cv {
+                Cval.Opt => {
+                    return Sval.Opt{
+                        is_some: cv.is_some.clone(),
+                        payload: cv.payload.clone_payload(),
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => {}
+    }
+    let u: Cval = ctx->unwrap_contract_val(cv, line, col)
     match pty {
         Ktype.Int => {
             match u {
-                Cval.Int => return Sval.Int{ smt: u.smt.clone(), kind: pty.kind }
+                Cval.Int => {
+                    // R4-004: Prove actual argument is representable in formal integer type!
+                    ctx->push_contract_definedness(
+                        line,
+                        col,
+                        "argument #${param_idx} to contract helper `${fn_name}` within formal integer bounds",
+                        pty.kind.smt_in_range(u.smt),
+                    )
+                    return Sval.Int{ smt: u.smt.clone(), kind: pty.kind }
+                }
                 _ => return null
             }
         }
@@ -259,11 +291,21 @@ fn (cv: Cval).cval_to_param_sval(pty: Ktype) ?Sval {
                     if u.type_name != pty.name {
                         return null
                     }
-                    return Sval.Struct{
+                    let sv = Sval.Struct{
                         type_name: pty.name.clone(),
                         type_raw: pty.type_raw,
                         fields: clone_struct_fields(u.fields),
                     }
+                    ctx->check_struct_invariants(
+                        unit,
+                        contracts,
+                        pty.name,
+                        sv,
+                        ctx.contract_guard.clone(),
+                        line,
+                        col,
+                    )
+                    return sv
                 }
                 _ => return null
             }
@@ -272,17 +314,6 @@ fn (cv: Cval).cval_to_param_sval(pty: Ktype) ?Sval {
             match u {
                 Cval.Slice => {
                     return Sval.Slice{ arr: u.arr.clone(), len: u.len.clone(), elem: u.elem }
-                }
-                _ => return null
-            }
-        }
-        Ktype.Optional => {
-            match cv {
-                Cval.Opt => {
-                    return Sval.Opt{
-                        is_some: cv.is_some.clone(),
-                        payload: cv.payload.clone_payload(),
-                    }
                 }
                 _ => return null
             }
@@ -321,7 +352,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
 
     var recv_type: ?String = null
     if recv_opt != null {
-        let ru: Cval = recv_opt.unwrap_opt()
+        let ru: Cval = ctx->unwrap_contract_val(recv_opt, line, col)
         match ru {
             Cval.Struct => recv_type = ru.type_name.clone()
             Cval.Enum => recv_type = ru.type_name.clone()
@@ -337,11 +368,14 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
         }
     }
 
+    // R4-001: Resolve contract helper strictly by lexical module & qualified owner identity,
+    // rejecting ambiguity instead of grabbing the first matching short name in another module!
     var expected_params: usize = arg_vals.len()
     if recv_opt != null {
         expected_params += 1
     }
     var target_row: ?usize = null
+    var match_count: usize = 0
     let all_fns: []checked::Function = unit.module.function_rows()
     for ri, cand in all_fns {
         if cand.in_std || cand.generic || usize(cand.params) != expected_params {
@@ -351,18 +385,62 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
         if cname != fn_name {
             continue
         }
+        let cfile: String = String.over(unit.module.text(cand.file)).clone()
+        let cmod: String
+        if cand.module != null {
+            cmod = String.over(unit.module.text(cand.module)).clone()
+        } else {
+            cmod = unit.file_module_name(cfile)
+        }
         if recv_type == null {
-            if cand.owner == null {
-                target_row = ri
-                break
+            if cand.owner != null {
+                continue
             }
+            if cmod != ctx.cur_contract_module {
+                continue
+            }
+            target_row = ri
+            match_count += 1
         } else if cand.owner != null {
+            let full_ow: String = String.over(unit.module.text(cand.owner)).clone()
+            let ow: String = short_type_name(full_ow)
+            if ow == recv_type {
+                if cmod == ctx.cur_contract_module {
+                    target_row = ri
+                    match_count += 1
+                }
+            }
+        }
+    }
+    // For methods on an imported struct/enum defined in another module, allow unambiguous match
+    // on the owning type's defining module when no same-module method exists.
+    if match_count == 0 && recv_type != null {
+        for ri, cand in all_fns {
+            if cand.in_std || cand.generic || usize(cand.params) != expected_params {
+                continue
+            }
+            if cand.owner == null {
+                continue
+            }
+            let cname: String = String.over(unit.module.text(cand.name)).clone()
+            if cname != fn_name {
+                continue
+            }
             let ow: String = short_type_name(String.over(unit.module.text(cand.owner)).clone())
             if ow == recv_type {
                 target_row = ri
-                break
+                match_count += 1
             }
         }
+    }
+    if match_count > 1 {
+        ctx->abort(
+            VerdictKind.Error,
+            line,
+            col,
+            "ambiguous pure helper `${fn_name}` with ${expected_params} parameter(s) in contract",
+        )
+        return Cval.Err
     }
     if target_row == null {
         ctx->abort(
@@ -405,7 +483,13 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
         return Cval.Err
     }
 
-    var call_env = SymEnv{ path_cond: "true", terminated: false, locals: Map<u32, Sval>.new() }
+    // R4-005: Initialize helper path_cond from active `ctx.contract_guard` so helper safety VCs
+    // are emitted under the enclosing short-circuit guard instead of dropped!
+    var call_env = SymEnv{
+        path_cond: ctx.contract_guard.clone(),
+        terminated: false,
+        locals: Map<u32, Sval>.new(),
+    }
     var call_entry = Map<String, Sval>.new()
     for pi in 0..<tf.params {
         let ploc: checked::Local = unit.module.bodies.local(tbody, pi)
@@ -430,7 +514,19 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
         } else {
             arg_cv = arg_vals[usize(pi)]
         }
-        let arg_sv: ?Sval = arg_cv.cval_to_param_sval(pty)
+        let arg_sv: ?Sval = ctx->cval_to_param_sval_checked(
+            unit,
+            contracts,
+            arg_cv,
+            pty,
+            fn_name,
+            pi,
+            line,
+            col,
+        )
+        if ctx.fail_kind != null {
+            return Cval.Err
+        }
         if arg_sv == null {
             ctx->abort(
                 VerdictKind.Error,
@@ -448,6 +544,8 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
     let saved_row: usize = ctx.cur_fn_row
     let saved_name: String = ctx.cur_fn_name.clone()
     let saved_line: u32 = ctx.cur_fn_line
+    let saved_cfile: String = ctx.cur_contract_file.clone()
+    let saved_cmod: String = ctx.cur_contract_module.clone()
     let saved_in_equiv: bool = ctx.in_equiv_ref
     let saved_in_helper: bool = ctx.in_contract_helper
     var saved_rets = List<RetPath>.new()
@@ -455,6 +553,13 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
         saved_rets->push(RetPath{ path_cond: rp.path_cond.clone(), val: rp.val.clone_val() })
     }
 
+    let tf_file: String = String.over(unit.module.text(tf.file)).clone()
+    let tf_mod: String
+    if tf.module != null {
+        tf_mod = String.over(unit.module.text(tf.module)).clone()
+    } else {
+        tf_mod = unit.file_module_name(tf_file)
+    }
     ctx.cur_fn_row = target_row
     ctx.cur_fn_name = fn_name.clone()
     var tline: u32 = 1
@@ -462,6 +567,8 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
         tline = tf.loc.line
     }
     ctx.cur_fn_line = tline
+    ctx.cur_contract_file = own tf_file
+    ctx.cur_contract_module = own tf_mod
     ctx.in_equiv_ref = true
     ctx.in_contract_helper = true
     ctx.contract_call_depth += 1
@@ -480,6 +587,8 @@ fn (ctx: mut VerifierCtx)->eval_contract_call(
     ctx.cur_fn_row = saved_row
     ctx.cur_fn_name = own saved_name
     ctx.cur_fn_line = saved_line
+    ctx.cur_contract_file = own saved_cfile
+    ctx.cur_contract_module = own saved_cmod
     ctx.in_equiv_ref = saved_in_equiv
     ctx.in_contract_helper = saved_in_helper
     ctx.contract_call_depth -= 1

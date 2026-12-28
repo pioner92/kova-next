@@ -62,35 +62,74 @@ fn read_disk_sha256(file_path: String, io: std::Io) ?String {
     return hex::encode(d[0..])
 }
 
+fn add_pkg_manifests_for_source(
+    disk_path: String,
+    seen: mut Set<String>,
+    out: mut List<CertDep>,
+    io: std::Io,
+) {
+    let pkg_root: ?String = find_package_root(disk_path, io)
+    if pkg_root == null {
+        return
+    }
+    let toml_raw: String = "${pkg_root}/kova.toml"
+    let toml_canon: String = canonical_path(toml_raw, io)
+    if !seen.contains(toml_canon) {
+        let dh: ?String = read_disk_sha256(toml_canon, io)
+        if dh != null {
+            seen->add(toml_canon.clone())
+            out->push(CertDep{ file: own toml_canon, file_sha256: own dh })
+        }
+    }
+    let ch_raw: String = "${pkg_root}/c.h"
+    let st_ch: ?fs::Stat!std::IoError = fs::stat(ch_raw, io)
+    if st_ch.error == null && st_ch != null && st_ch.kind == fs::Kind.File {
+        let ch_canon: String = canonical_path(ch_raw, io)
+        if !seen.contains(ch_canon) {
+            let dh: ?String = read_disk_sha256(ch_canon, io)
+            if dh != null {
+                seen->add(ch_canon.clone())
+                out->push(CertDep{ file: own ch_canon, file_sha256: own dh })
+            }
+        }
+    }
+}
+
 pub fn (unit: LoadedUnit).collect_cert_deps(io: std::Io) List<CertDep> {
     var out = List<CertDep>.new()
     var seen = Set<String>.new()
     for rf in unit.root_files {
-        if !seen.contains(rf.disk_path) {
-            seen->add(rf.disk_path.clone())
-            if rf.disk_path.ends_with(".kova") {
+        let cpath: String = canonical_path(rf.disk_path, io)
+        if !seen.contains(cpath) {
+            seen->add(cpath.clone())
+            if cpath.ends_with(".kova") {
                 let d: [32]u8 = crypto::sha256(rf.text.bytes())
-                out->push(CertDep{ file: rf.disk_path.clone(), file_sha256: hex::encode(d[0..]) })
+                out->push(CertDep{ file: cpath.clone(), file_sha256: hex::encode(d[0..]) })
             } else {
-                let dh: ?String = read_disk_sha256(rf.disk_path, io)
+                let dh: ?String = read_disk_sha256(cpath, io)
                 if dh != null {
-                    out->push(CertDep{ file: rf.disk_path.clone(), file_sha256: own dh })
+                    out->push(CertDep{ file: cpath.clone(), file_sha256: own dh })
                 }
             }
         }
+        add_pkg_manifests_for_source(cpath, mut seen, mut out, io)
     }
     for ef in unit.extra_files {
-        if ef.disk_path.len() > 0 && !seen.contains(ef.disk_path) {
-            seen->add(ef.disk_path.clone())
-            if ef.disk_path.ends_with(".kova") {
-                let d: [32]u8 = crypto::sha256(ef.text.bytes())
-                out->push(CertDep{ file: ef.disk_path.clone(), file_sha256: hex::encode(d[0..]) })
-            } else {
-                let dh: ?String = read_disk_sha256(ef.disk_path, io)
-                if dh != null {
-                    out->push(CertDep{ file: ef.disk_path.clone(), file_sha256: own dh })
+        if ef.disk_path.len() > 0 {
+            let cpath: String = canonical_path(ef.disk_path, io)
+            if !seen.contains(cpath) {
+                seen->add(cpath.clone())
+                if cpath.ends_with(".kova") {
+                    let d: [32]u8 = crypto::sha256(ef.text.bytes())
+                    out->push(CertDep{ file: cpath.clone(), file_sha256: hex::encode(d[0..]) })
+                } else {
+                    let dh: ?String = read_disk_sha256(cpath, io)
+                    if dh != null {
+                        out->push(CertDep{ file: cpath.clone(), file_sha256: own dh })
+                    }
                 }
             }
+            add_pkg_manifests_for_source(cpath, mut seen, mut out, io)
         }
     }
     return out
@@ -278,6 +317,20 @@ pub fn (unit: LoadedUnit).collect_cert_entries(
     return out
 }
 
+fn sort_cert_deps(deps: mut List<CertDep>) {
+    var i: usize = 1
+    for i < deps.len() {
+        let cur: CertDep = deps[i].clone()
+        var j: usize = i
+        for j > 0 && deps[j - 1].file > cur.file {
+            deps[j] = deps[j - 1].clone()
+            j -= 1
+        }
+        deps[j] = own cur
+        i += 1
+    }
+}
+
 pub fn write_proof_cert(
     entries: []CertEntry,
     deps: []CertDep,
@@ -285,7 +338,20 @@ pub fn write_proof_cert(
     out_path: String,
     io: std::Io,
 ) !std::IoError {
-    var text = "kprove-cert-v3\n"
+    // R3-004: kprove-cert-v4 seals exact canonical source/dependency manifest membership
+    // with `@meta dep_count <N>` and sorted deduplicated canonical `@dep` entries.
+    var dedup_deps = List<CertDep>.new()
+    var seen_deps = Set<String>.new()
+    for dep in deps {
+        let cpath: String = canonical_path(dep.file, io)
+        if !seen_deps.contains(cpath) {
+            seen_deps->add(cpath.clone())
+            dedup_deps->push(CertDep{ file: own cpath, file_sha256: dep.file_sha256.clone() })
+        }
+    }
+    sort_cert_deps(mut dedup_deps)
+
+    var text = "kprove-cert-v4\n"
     text->append("@meta\tkova_version\t${KPROVE_KOVA_VERSION}\n")
     text->append("@meta\ttarget\t${host_target_tag()}\n")
     text->append("@meta\tsolver\t${cfg.solver.label()}\n")
@@ -293,15 +359,13 @@ pub fn write_proof_cert(
     if cfg.solver != SolverKind.Z3 {
         text->append("@meta\tcvc5_version\t${cfg.cvc5_version}\n")
     }
-    var seen_deps = Set<String>.new()
-    for dep in deps {
-        if !seen_deps.contains(dep.file) {
-            seen_deps->add(dep.file.clone())
-            text->append("@dep\t${dep.file}\t${dep.file_sha256}\n")
-        }
+    text->append("@meta\tdep_count\t${dedup_deps.len()}\n")
+    for dep in dedup_deps {
+        text->append("@dep\t${dep.file}\t${dep.file_sha256}\n")
     }
     for e in entries {
-        text->append("${e.file}\t${e.fn_name}\t${e.file_sha256}\n")
+        let cfile: String = canonical_path(e.file, io)
+        text->append("${cfile}\t${e.fn_name}\t${e.file_sha256}\n")
     }
     var draft: fs::Draft = try fs::Draft.open(out_path, io)
     try draft->write(text.bytes(), io)

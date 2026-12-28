@@ -127,6 +127,125 @@ fn lists_equal(a: []String, b: []String) bool {
     return true
 }
 
+fn static_effects_set(fc: ?FnContracts) ?Set<String> {
+    if fc == null || fc.effects == null {
+        return null
+    }
+    var s = Set<String>.new()
+    for eff in fc.effects.list_arg {
+        if eff != "pure" {
+            s->add(eff.clone())
+        }
+    }
+    return s
+}
+
+fn sets_equal(a: Set<String>, b: Set<String>) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for x in a.items() {
+        if !b.contains(x) {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_subset(sub: Set<String>, sup: Set<String>) bool {
+    for x in sub.items() {
+        if !sup.contains(x) {
+            return false
+        }
+    }
+    return true
+}
+
+// R4-015: Compare static effect/allocation/panic/resource guarantees between old and new contracts.
+// Returns (weakened_reason, changed) where non-null weakened_reason means a guarantee was dropped!
+struct StaticDiffOutcome {
+    weakened_reason: ?String = null,
+    changed: bool = false,
+}
+
+fn compare_static_guarantees(old_fc: ?FnContracts, new_fc: ?FnContracts) StaticDiffOutcome {
+    var weakened = List<String>.new()
+    var changed: bool = false
+
+    let old_na: bool = old_fc != null && old_fc.no_alloc != null
+    let new_na: bool = new_fc != null && new_fc.no_alloc != null
+    if old_na != new_na {
+        changed = true
+        if old_na && !new_na {
+            weakened->push("removed `//@ no_alloc`")
+        }
+    }
+
+    let old_np: bool = old_fc != null && old_fc.no_panic != null
+    let new_np: bool = new_fc != null && new_fc.no_panic != null
+    if old_np != new_np {
+        changed = true
+        if old_np && !new_np {
+            weakened->push("removed `//@ no_panic`")
+        }
+    }
+
+    let old_eff: ?Set<String> = static_effects_set(old_fc)
+    let new_eff: ?Set<String> = static_effects_set(new_fc)
+    if old_eff != null && new_eff == null {
+        changed = true
+        weakened->push("removed `//@ effects` guarantee")
+    } else if old_eff == null && new_eff != null {
+        changed = true
+    } else if old_eff != null && new_eff != null {
+        if !sets_equal(old_eff, new_eff) {
+            changed = true
+            if !is_subset(new_eff, old_eff) {
+                weakened->push("expanded `//@ effects` set")
+            }
+        }
+    }
+
+    var old_mods = List<String>.new()
+    if old_fc != null {
+        old_mods = clauses_text(old_fc.modifies)
+    }
+    var new_mods = List<String>.new()
+    if new_fc != null {
+        new_mods = clauses_text(new_fc.modifies)
+    }
+    if !lists_equal(old_mods, new_mods) {
+        changed = true
+    }
+
+    var old_cons = List<String>.new()
+    if old_fc != null {
+        old_cons = clauses_text(old_fc.consumes)
+    }
+    var new_cons = List<String>.new()
+    if new_fc != null {
+        new_cons = clauses_text(new_fc.consumes)
+    }
+    if !lists_equal(old_cons, new_cons) {
+        changed = true
+        if old_cons.len() > 0 && new_cons.len() == 0 {
+            weakened->push("removed `//@ consumes` obligation")
+        }
+    }
+
+    if weakened.len() > 0 {
+        var msg = "weakened static guarantees: "
+        for i, w in weakened {
+            if i > 0 {
+                msg->append("; ")
+            }
+            msg->append(w)
+        }
+        return StaticDiffOutcome{ weakened_reason: own msg, changed: true }
+    }
+    return StaticDiffOutcome{ weakened_reason: null, changed: changed }
+}
+
 fn (unit: LoadedUnit).signatures_compatible(
     old_row: usize,
     new_unit: LoadedUnit,
@@ -147,6 +266,10 @@ fn (unit: LoadedUnit).signatures_compatible(
         if n1 != n2 {
             return false
         }
+        // R3-005: Passing/mutability mode change (e.g. value <-> mut) changes observable signature!
+        if l1.by_ref != l2.by_ref || l1.read_only != l2.read_only {
+            return false
+        }
         if unit.classify_type(l1.type) != new_unit.classify_type(l2.type) {
             return false
         }
@@ -160,6 +283,153 @@ fn (unit: LoadedUnit).signatures_compatible(
         r2 = new_unit.classify_type(f2.ret)
     }
     return r1 == r2
+}
+
+fn (ctx: mut VerifierCtx)->make_diff_param_sval(
+    unit: LoadedUnit,
+    bound: BoundContracts,
+    pty: Ktype,
+    sym_prefix: String,
+    disp_name: String,
+) ?Sval {
+    match pty {
+        Ktype.Int => {
+            ctx.decls->push("(declare-const ${sym_prefix} Int)")
+            ctx.facts->push(pty.kind.smt_in_range(sym_prefix))
+            ctx.model_vars->push(
+                ModelVar{ display: disp_name.clone(), smt_expr: sym_prefix.clone() },
+            )
+            return Sval.Int{ smt: sym_prefix.clone(), kind: pty.kind }
+        }
+        Ktype.Bool => {
+            ctx.decls->push("(declare-const ${sym_prefix} Bool)")
+            ctx.model_vars->push(
+                ModelVar{ display: disp_name.clone(), smt_expr: sym_prefix.clone() },
+            )
+            return Sval.Bool{ smt: sym_prefix.clone() }
+        }
+        Ktype.Str => {
+            ctx.decls->push("(declare-const ${sym_prefix} String)")
+            ctx.model_vars->push(
+                ModelVar{ display: disp_name.clone(), smt_expr: sym_prefix.clone() },
+            )
+            return Sval.Str{ smt: sym_prefix.clone() }
+        }
+        Ktype.Enum => {
+            return ctx->make_fresh_enum(
+                unit,
+                pty.type_raw,
+                pty.name,
+                pty.variant_count,
+                pty.has_payloads,
+                sym_prefix,
+                disp_name,
+                null,
+                true,
+            )
+        }
+        Ktype.Result => {
+            return ctx->make_fresh_result(unit, bound, pty.ok, pty.err, sym_prefix, disp_name, null)
+        }
+        Ktype.Slice => {
+            let arr: String = "${sym_prefix}__arr"
+            let len: String = "${sym_prefix}__len"
+            let elem_sort: String
+            match pty.elem {
+                ElemType.Int => elem_sort = "Int"
+                ElemType.Bool => elem_sort = "Bool"
+            }
+            ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
+            ctx.decls->push("(declare-const ${len} Int)")
+            ctx.facts->push(IntKind.Usize.smt_in_range(len))
+            ctx.model_vars->push(ModelVar{ display: "${disp_name}.len()", smt_expr: len.clone() })
+            return Sval.Slice{ arr: own arr, len: own len, elem: pty.elem }
+        }
+        Ktype.Struct => {
+            return ctx->make_fresh_struct(
+                unit,
+                bound,
+                pty.type_raw,
+                pty.name,
+                sym_prefix,
+                disp_name,
+                null,
+            )
+        }
+        Ktype.Optional => {
+            return ctx->make_fresh_opt(unit, bound, pty.inner, sym_prefix, disp_name, null)
+        }
+        _ => {
+            ctx->abort(VerdictKind.Unsupported, 1, 1, "unsupported param type in diff")
+            return null
+        }
+    }
+}
+
+fn diff_modifies_frame_smt(
+    fc: ?FnContracts,
+    entry_scope: Map<String, Sval>,
+    post_scope: Map<String, Sval>,
+) String {
+    if fc == null || fc.modifies.len() == 0 {
+        return "true"
+    }
+    var allowed_by_param = Map<String, Set<String>>.new()
+    for mc in fc.modifies {
+        for item in mc.list_arg {
+            if item == "none" {
+                continue
+            }
+            let cut: ?std::Cut = item.cut(".")
+            if cut == null {
+                continue
+            }
+            let pname: String = cut.before.clone()
+            let fname: String = cut.after.clone()
+            let existing: ?mut Set<String> = mut allowed_by_param->get(pname)
+            if existing != null {
+                existing->add(own fname)
+            } else {
+                var s = Set<String>.new()
+                s->add(own fname)
+                allowed_by_param->put(own pname, own s)
+            }
+        }
+    }
+    var frame: String = "true"
+    for kv in entry_scope.entries() {
+        let p_post: ?Sval = post_scope.get(kv.key)
+        if p_post == null {
+            continue
+        }
+        let allowed: ?Set<String> = allowed_by_param.get(kv.key)
+        match kv.value {
+            Sval.Struct => {
+                match p_post {
+                    Sval.Struct => {
+                        for fi, ef in kv.value.fields {
+                            if fi < p_post.fields.len() {
+                                if allowed != null && allowed.contains(ef.name) {
+                                    continue
+                                }
+                                let eq: ?String = (
+                                    p_post.fields[fi].val
+                                    .to_sval()
+                                    .sval_eq_smt(ef.val.to_sval())
+                                )
+                                if eq != null {
+                                    frame = smt_and(frame, eq)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return frame
 }
 
 pub fn (old_unit: LoadedUnit).diff_units(
@@ -225,8 +495,26 @@ pub fn (old_unit: LoadedUnit).diff_units(
             continue
         }
 
+        let static_diff: StaticDiffOutcome = compare_static_guarantees(old_fc, new_fc)
+        if static_diff.weakened_reason != null {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Regression,
+                    reason: static_diff.weakened_reason.clone(),
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+            continue
+        }
+
         if (
-            lists_equal(old_req_txt, new_req_txt)
+            !static_diff.changed
+            && lists_equal(old_req_txt, new_req_txt)
             && lists_equal(old_ens_txt, new_ens_txt)
             && old_bound.contract_deps_semantically_unchanged(old_fc, new_bound, new_fc)
         ) {
@@ -245,105 +533,69 @@ pub fn (old_unit: LoadedUnit).diff_units(
             continue
         }
 
-        // Build shared parameter + result scope and check contract refinement via Z3:
-        // 1. Precondition strengthening check: old_requires ==> new_requires
-        // 2. Postcondition weakening check:    old_requires && new_ensures ==> old_ensures
+        // Build shared parameter + result scope with SEPARATE entry and post-state SSA
+        // environments for `mut` parameters (R3-006) so `old(p)` reads entry state while
+        // bare `p` in `ensures` reads post-call state!
         let f: checked::Function = old_unit.module.function_rows()[old_row]
+        let f_new: checked::Function = new_unit.module.function_rows()[new_row]
         let body: checked::Body = old_unit.module.bodies.body(f.body)
-        var ctx = VerifierCtx{ cur_fn_row: old_row, cur_fn_name: name.clone(), cur_fn_line: 1, .. }
-        var scope = Map<String, Sval>.new()
+        let old_f_file: String = String.over(old_unit.module.text(f.file)).clone()
+        let old_f_mod: String
+        if f.module != null {
+            old_f_mod = String.over(old_unit.module.text(f.module)).clone()
+        } else {
+            old_f_mod = old_unit.file_module_name(old_f_file)
+        }
+        let new_f_file: String = String.over(new_unit.module.text(f_new.file)).clone()
+        let new_f_mod: String
+        if f_new.module != null {
+            new_f_mod = String.over(new_unit.module.text(f_new.module)).clone()
+        } else {
+            new_f_mod = new_unit.file_module_name(new_f_file)
+        }
+        var ctx = VerifierCtx{
+            cur_fn_row: old_row,
+            cur_fn_name: name.clone(),
+            cur_fn_line: 1,
+            cur_contract_file: old_f_file.clone(),
+            cur_contract_module: old_f_mod.clone(),
+            ..
+        }
+        var entry_scope = Map<String, Sval>.new()
+        var post_scope = Map<String, Sval>.new()
         for pi in 0..<f.params {
             let loc: checked::Local = old_unit.module.bodies.local(body, pi)
             let pname: String = String.over(old_unit.module.text(loc.name)).clone()
             let pty: Ktype = old_unit.classify_type(loc.type)
-            match pty {
-                Ktype.Int => {
-                    let sym: String = "p_${pi}_${pname}"
-                    ctx.decls->push("(declare-const ${sym} Int)")
-                    ctx.facts->push(pty.kind.smt_in_range(sym))
-                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
-                    scope->put(own pname, Sval.Int{ smt: own sym, kind: pty.kind })
+            let entry_v: ?Sval = ctx->make_diff_param_sval(
+                old_unit,
+                old_bound,
+                pty,
+                "p_${pi}_${pname}",
+                pname.clone(),
+            )
+            if entry_v == null {
+                break
+            }
+            if loc.by_ref && !loc.read_only {
+                let post_v: ?Sval = ctx->make_diff_param_sval(
+                    old_unit,
+                    old_bound,
+                    pty,
+                    "post_${pi}_${pname}",
+                    "${pname}@post",
+                )
+                if post_v == null {
+                    break
                 }
-                Ktype.Bool => {
-                    let sym: String = "p_${pi}_${pname}"
-                    ctx.decls->push("(declare-const ${sym} Bool)")
-                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
-                    scope->put(own pname, Sval.Bool{ smt: own sym })
-                }
-                Ktype.Str => {
-                    let sym: String = "p_${pi}_${pname}"
-                    ctx.decls->push("(declare-const ${sym} String)")
-                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
-                    scope->put(own pname, Sval.Str{ smt: own sym })
-                }
-                Ktype.Enum => {
-                    let sv: Sval = ctx->make_fresh_enum(
-                        old_unit,
-                        pty.type_raw,
-                        pty.name,
-                        pty.variant_count,
-                        pty.has_payloads,
-                        "p_${pi}_${pname}",
-                        pname.clone(),
-                        null,
-                        true,
-                    )
-                    scope->put(own pname, own sv)
-                }
-                Ktype.Result => {
-                    let sv: Sval = ctx->make_fresh_result(
-                        old_unit,
-                        old_bound,
-                        pty.ok,
-                        pty.err,
-                        "p_${pi}_${pname}",
-                        pname.clone(),
-                        null,
-                    )
-                    scope->put(own pname, own sv)
-                }
-                Ktype.Slice => {
-                    let arr: String = "p_${pi}_${pname}__arr"
-                    let len: String = "p_${pi}_${pname}__len"
-                    let elem_sort: String
-                    match pty.elem {
-                        ElemType.Int => elem_sort = "Int"
-                        ElemType.Bool => elem_sort = "Bool"
-                    }
-                    ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
-                    ctx.decls->push("(declare-const ${len} Int)")
-                    ctx.facts->push(IntKind.Usize.smt_in_range(len))
-                    ctx.model_vars->push(
-                        ModelVar{ display: "${pname}.len()", smt_expr: len.clone() },
-                    )
-                    scope->put(own pname, Sval.Slice{ arr: own arr, len: own len, elem: pty.elem })
-                }
-                Ktype.Struct => {
-                    let sv: Sval = ctx->make_fresh_struct(
-                        old_unit,
-                        old_bound,
-                        pty.type_raw,
-                        pty.name,
-                        "p_${pi}_${pname}",
-                        pname.clone(),
-                        null,
-                    )
-                    scope->put(own pname, own sv)
-                }
-                Ktype.Optional => {
-                    let sv: Sval = ctx->make_fresh_opt(
-                        old_unit,
-                        old_bound,
-                        pty.inner,
-                        "p_${pi}_${pname}",
-                        pname.clone(),
-                        null,
-                    )
-                    scope->put(own pname, own sv)
-                }
-                _ => ctx->abort(VerdictKind.Unsupported, 1, 1, "unsupported param type in diff")
+                entry_scope->put(pname.clone(), entry_v.clone_val())
+                post_scope->put(own pname, own post_v)
+            } else {
+                entry_scope->put(pname.clone(), entry_v.clone_val())
+                post_scope->put(own pname, own entry_v)
             }
         }
+        ctx.entry_scope = clone_sval_map(entry_scope)
         var res_val: ?Sval = null
         if f.ret != null && f.ret != checked::VOID {
             let rty: Ktype = old_unit.classify_type(f.ret)
@@ -414,13 +666,15 @@ pub fn (old_unit: LoadedUnit).diff_units(
         }
 
         var old_req_smt: String = "true"
+        ctx.cur_contract_file = old_f_file.clone()
+        ctx.cur_contract_module = old_f_mod.clone()
         if old_fc != null {
             for c in old_fc.requires {
                 let s: ?String = ctx->eval_contract_bool(
                     old_unit,
                     old_bound,
                     c.expr,
-                    scope,
+                    entry_scope,
                     null,
                     c.line,
                     c.col,
@@ -431,13 +685,15 @@ pub fn (old_unit: LoadedUnit).diff_units(
             }
         }
         var new_req_smt: String = "true"
+        ctx.cur_contract_file = new_f_file.clone()
+        ctx.cur_contract_module = new_f_mod.clone()
         if new_fc != null {
             for c in new_fc.requires {
                 let s: ?String = ctx->eval_contract_bool(
                     new_unit,
                     new_bound,
                     c.expr,
-                    scope,
+                    entry_scope,
                     null,
                     c.line,
                     c.col,
@@ -447,14 +703,16 @@ pub fn (old_unit: LoadedUnit).diff_units(
                 }
             }
         }
-        var old_ens_smt: String = "true"
+        var old_ens_smt: String = diff_modifies_frame_smt(old_fc, entry_scope, post_scope)
+        ctx.cur_contract_file = old_f_file.clone()
+        ctx.cur_contract_module = old_f_mod.clone()
         if old_fc != null {
             for c in old_fc.ensures {
                 let s: ?String = ctx->eval_contract_bool(
                     old_unit,
                     old_bound,
                     c.expr,
-                    scope,
+                    post_scope,
                     res_val,
                     c.line,
                     c.col,
@@ -464,14 +722,16 @@ pub fn (old_unit: LoadedUnit).diff_units(
                 }
             }
         }
-        var new_ens_smt: String = "true"
+        var new_ens_smt: String = diff_modifies_frame_smt(new_fc, entry_scope, post_scope)
+        ctx.cur_contract_file = new_f_file.clone()
+        ctx.cur_contract_module = new_f_mod.clone()
         if new_fc != null {
             for c in new_fc.ensures {
                 let s: ?String = ctx->eval_contract_bool(
                     new_unit,
                     new_bound,
                     c.expr,
-                    scope,
+                    post_scope,
                     res_val,
                     c.line,
                     c.col,

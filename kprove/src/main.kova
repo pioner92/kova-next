@@ -414,6 +414,8 @@ pub fn verify_loaded_unit(
             summary.verify_ms += (t_verify_end - t_verify_start) / 1ms
 
             if item_count == 0 && !use_affected {
+                // R4-020: Synchronize summary.errors with emitted error result!
+                summary.errors += 1
                 if json_mode {
                     json_items->push(
                         "{\"file\":\"${json_escape(label)}\",\"status\":\"error\",\"detail\":\"no functions or annotated structs found to verify\"}",
@@ -510,7 +512,15 @@ fn run_diff(
     let old_unit: LoadedUnit
     match old_loaded {
         LoadResult.Err => {
-            try stdout::print("ERROR ${old_path}: ${old_loaded.message}\n", io)
+            // R4-021: Always emit valid JSON when `--json` is set, including error branches!
+            if json_mode {
+                try stdout::print(
+                    "{\"mode\":\"diff\",\"old\":\"${json_escape(old_path)}\",\"new\":\"${json_escape(new_path)}\",\"status\":\"error\",\"exit_code\":4,\"errors\":[\"${json_escape(old_loaded.message)}\"]}\n",
+                    io,
+                )
+            } else {
+                try stdout::print("ERROR ${old_path}: ${old_loaded.message}\n", io)
+            }
             return 4
         }
         LoadResult.Ok => old_unit = own old_loaded.unit
@@ -519,7 +529,14 @@ fn run_diff(
     let new_unit: LoadedUnit
     match new_loaded {
         LoadResult.Err => {
-            try stdout::print("ERROR ${new_path}: ${new_loaded.message}\n", io)
+            if json_mode {
+                try stdout::print(
+                    "{\"mode\":\"diff\",\"old\":\"${json_escape(old_path)}\",\"new\":\"${json_escape(new_path)}\",\"status\":\"error\",\"exit_code\":4,\"errors\":[\"${json_escape(new_loaded.message)}\"]}\n",
+                    io,
+                )
+            } else {
+                try stdout::print("ERROR ${new_path}: ${new_loaded.message}\n", io)
+            }
             return 4
         }
         LoadResult.Ok => new_unit = own new_loaded.unit
@@ -527,11 +544,35 @@ fn run_diff(
     let old_bound: BoundContracts = old_unit.bind_contracts()
     let new_bound: BoundContracts = new_unit.bind_contracts()
     if old_bound.errors.len() > 0 || new_bound.errors.len() > 0 {
-        for e in old_bound.errors {
-            try stdout::print("ERROR ${e}\n", io)
-        }
-        for e in new_bound.errors {
-            try stdout::print("ERROR ${e}\n", io)
+        if json_mode {
+            var errs_json = "["
+            var first_e: bool = true
+            for e in old_bound.errors {
+                if !first_e {
+                    errs_json->append(",")
+                }
+                first_e = false
+                errs_json->append("\"${json_escape(e)}\"")
+            }
+            for e in new_bound.errors {
+                if !first_e {
+                    errs_json->append(",")
+                }
+                first_e = false
+                errs_json->append("\"${json_escape(e)}\"")
+            }
+            errs_json->append("]")
+            try stdout::print(
+                "{\"mode\":\"diff\",\"old\":\"${json_escape(old_path)}\",\"new\":\"${json_escape(new_path)}\",\"status\":\"error\",\"exit_code\":4,\"errors\":${errs_json}}\n",
+                io,
+            )
+        } else {
+            for e in old_bound.errors {
+                try stdout::print("ERROR ${e}\n", io)
+            }
+            for e in new_bound.errors {
+                try stdout::print("ERROR ${e}\n", io)
+            }
         }
         return 4
     }
@@ -719,31 +760,55 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                     }
                     return 4
                 }
-                let count: usize = try unit.emit_differential_tests(bound, emit_tests_path, io)
-                try stdout::print(
-                    "EMITTED ${count} differential property tests to ${emit_tests_path}\n",
+                let rep: EmitTestsReport = try unit.emit_differential_tests(
+                    bound,
+                    emit_tests_path,
                     io,
                 )
+                try stdout::print(
+                    "EMITTED ${rep.generated} differential property tests to ${emit_tests_path} (assertions=${rep.translated_assertions} untranslated=${rep.untranslated_assertions} skipped_fns=${rep.skipped_fns})\n",
+                    io,
+                )
+                for sk in rep.skipped_details {
+                    try stdout::print("EMIT_SKIP ${sk}\n", io)
+                }
+                if rep.generated == 0 || rep.untranslated_assertions > 0 {
+                    return 3
+                }
                 return 0
             }
         }
     }
     if diff_mode {
         if files.len() != 2 {
-            try stdout::print(
-                "usage: kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>\n",
-                io,
-            )
+            if json_mode {
+                try stdout::print(
+                    "{\"mode\":\"diff\",\"status\":\"error\",\"exit_code\":4,\"errors\":[\"usage: kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>\"]}\n",
+                    io,
+                )
+            } else {
+                try stdout::print(
+                    "usage: kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>\n",
+                    io,
+                )
+            }
             return 4
         }
         return try run_diff(files[0], files[1], cfg, json_mode, io)
     }
     if mutate_mode {
         if files.len() != 1 {
-            try stdout::print(
-                "usage: kprove --mutate [--max-mutants=N] [--timeout=2] [--solver=z3|cvc5|both] [--json] <file.kova>\n",
-                io,
-            )
+            if json_mode {
+                try stdout::print(
+                    "{\"mode\":\"mutate\",\"status\":\"error\",\"exit_code\":4,\"errors\":[\"usage: kprove --mutate [--max-mutants=N] [--timeout=2] [--solver=z3|cvc5|both] [--json] <file.kova>\"]}\n",
+                    io,
+                )
+            } else {
+                try stdout::print(
+                    "usage: kprove --mutate [--max-mutants=N] [--timeout=2] [--solver=z3|cvc5|both] [--json] <file.kova>\n",
+                    io,
+                )
+            }
             return 4
         }
         return try run_mutate(files[0], cfg, json_mode, max_mutants, fn_filter, io)
@@ -826,7 +891,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         cert_emitted_count = cert_entries.len()
         if !json_mode {
             try stdout::print(
-                "EMITTED ${cert_emitted_count} proved function certificate(s) (kprove-cert-v3, ${cert_deps.len()} sealed unit file(s)) to ${emit_cert_path}\n",
+                "EMITTED ${cert_emitted_count} proved function certificate(s) (kprove-cert-v4, ${cert_deps.len()} sealed unit file(s)) to ${emit_cert_path}\n",
                 io,
             )
         }

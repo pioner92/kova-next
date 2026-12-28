@@ -1762,6 +1762,11 @@ fn (unit: LoadedUnit).collect_modified_locals(
                 unit.collect_modified_locals(s.each.body, mut whole_out, mut elem_out)
             }
             checked::Stmt.Match => {
+                unit.collect_expr_mut_targets(s.match_.subject, mut whole_out, mut elem_out)
+                if s.match_.null_block != null {
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    unit.collect_modified_locals(nb.stmts, mut whole_out, mut elem_out)
+                }
                 for b in unit.module.bodies.block_run(s.match_.blocks) {
                     unit.collect_modified_locals(b.stmts, mut whole_out, mut elem_out)
                 }
@@ -2017,8 +2022,12 @@ fn (ctx: mut VerifierCtx)->exec_loop(
     }
 
     // 2. Havoc all modified pre-existing locals for an arbitrary iteration
+    // R3-001: Include `mut` side effects in BOTH the loop condition AND the loop body!
     var whole_mod = Set<u32>.new()
     var elem_mod = Set<u32>.new()
+    if cond_opt != null {
+        unit.collect_expr_mut_targets(cond_opt, mut whole_mod, mut elem_mod)
+    }
     unit.collect_modified_locals(loop_body, mut whole_mod, mut elem_mod)
     var ind_env: SymEnv = env.clone_env()
     for loc_id in 0..<body.locals.count {
@@ -2110,20 +2119,28 @@ fn (ctx: mut VerifierCtx)->exec_loop(
             breaks: List<SymEnv>.new(),
         },
     )
+    var b_min: u32 = loop_line + 1
     var b_end: ?u32 = null
+    let saved_loop_depth: u32 = ctx.cur_block_depth
     if body_end != null {
         b_end = body_end.line
+        let lsp: ?BraceSpan = unit.file_brace_span(
+            ctx.cur_contract_file,
+            body_end.line,
+            body_end.col,
+        )
+        if lsp != null {
+            b_min = lsp.open_line
+            b_end = lsp.close_line
+            ctx.cur_block_depth = lsp.depth
+        } else {
+            ctx.cur_block_depth = saved_loop_depth + 1
+        }
+    } else {
+        ctx.cur_block_depth = saved_loop_depth + 1
     }
-    ctx->exec_stmts(
-        unit,
-        contracts,
-        entry_params,
-        body,
-        loop_body,
-        loop_line + 1,
-        b_end,
-        mut body_env,
-    )
+    ctx->exec_stmts(unit, contracts, entry_params, body, loop_body, b_min, b_end, mut body_env)
+    ctx.cur_block_depth = saved_loop_depth
     let popped: ?LoopFrame = ctx.loop_stack->pop()
     if ctx.fail_kind != null {
         return
@@ -2386,20 +2403,28 @@ fn (ctx: mut VerifierCtx)->exec_range_loop(
             breaks: List<SymEnv>.new(),
         },
     )
+    var b_min: u32 = loop_line + 1
     var b_end: ?u32 = null
+    let saved_rng_depth: u32 = ctx.cur_block_depth
     if rng.body_end != null {
         b_end = rng.body_end.line
+        let rsp: ?BraceSpan = unit.file_brace_span(
+            ctx.cur_contract_file,
+            rng.body_end.line,
+            rng.body_end.col,
+        )
+        if rsp != null {
+            b_min = rsp.open_line
+            b_end = rsp.close_line
+            ctx.cur_block_depth = rsp.depth
+        } else {
+            ctx.cur_block_depth = saved_rng_depth + 1
+        }
+    } else {
+        ctx.cur_block_depth = saved_rng_depth + 1
     }
-    ctx->exec_stmts(
-        unit,
-        contracts,
-        entry_params,
-        body,
-        rng.body,
-        loop_line + 1,
-        b_end,
-        mut body_env,
-    )
+    ctx->exec_stmts(unit, contracts, entry_params, body, rng.body, b_min, b_end, mut body_env)
+    ctx.cur_block_depth = saved_rng_depth
     let popped: ?LoopFrame = ctx.loop_stack->pop()
     if ctx.fail_kind != null {
         return
@@ -2719,29 +2744,68 @@ fn (ctx: mut VerifierCtx)->check_equivalent_clause(
     eq_clause: ContractClause,
     param_vals: []Sval,
 ) {
+    // R4-007: Resolve `//@ equivalent` across ALL files in the same package/module
+    // (order-independent, rejecting ambiguous matches!).
     let ref_name: String = eq_clause.text_arg.clone()
     let all_fns: []checked::Function = unit.module.function_rows()
+    let this_fn: checked::Function = all_fns[fn_row]
+    let this_file: String = String.over(unit.module.text(this_fn.file)).clone()
+    let this_mod: String
+    if this_fn.module != null {
+        this_mod = String.over(unit.module.text(this_fn.module)).clone()
+    } else {
+        this_mod = unit.file_module_name(this_file)
+    }
     var ref_row: ?usize = null
+    var match_count: usize = 0
     for row_idx, f in all_fns {
-        if f.in_std || f.loc == null {
-            continue
-        }
-        let ffile: String = String.over(unit.module.text(f.file)).clone()
-        if ffile != unit.target_file {
+        if f.in_std || f.loc == null || f.generic {
             continue
         }
         let n: String = String.over(unit.module.text(f.name)).clone()
-        if n == ref_name {
-            ref_row = row_idx
-            break
+        if n != ref_name {
+            continue
         }
+        // Match free-function vs method owner identity
+        if (this_fn.owner == null) != (f.owner == null) {
+            continue
+        }
+        if this_fn.owner != null && f.owner != null {
+            if (
+                String.over(unit.module.text(this_fn.owner))
+                != String.over(unit.module.text(f.owner))
+            ) {
+                continue
+            }
+        }
+        let ffile: String = String.over(unit.module.text(f.file)).clone()
+        let fmod: String
+        if f.module != null {
+            fmod = String.over(unit.module.text(f.module)).clone()
+        } else {
+            fmod = unit.file_module_name(ffile)
+        }
+        if fmod != this_mod {
+            continue
+        }
+        ref_row = row_idx
+        match_count += 1
+    }
+    if match_count > 1 {
+        ctx->abort(
+            VerdictKind.Error,
+            eq_clause.line,
+            eq_clause.col,
+            "`//@ equivalent ${ref_name}`: ambiguous reference function `${ref_name}` in module `${this_mod}`",
+        )
+        return
     }
     if ref_row == null {
         ctx->abort(
             VerdictKind.Error,
             eq_clause.line,
             eq_clause.col,
-            "`//@ equivalent ${ref_name}`: reference function `${ref_name}` not found in file",
+            "`//@ equivalent ${ref_name}`: reference function `${ref_name}` not found in package",
         )
         return
     }
@@ -2755,7 +2819,6 @@ fn (ctx: mut VerifierCtx)->check_equivalent_clause(
         return
     }
 
-    let this_fn: checked::Function = all_fns[fn_row]
     let ref_fn: checked::Function = all_fns[ref_row]
     let this_body: checked::Body = unit.module.bodies.body(this_fn.body)
     let ref_body: checked::Body = unit.module.bodies.body(ref_fn.body)

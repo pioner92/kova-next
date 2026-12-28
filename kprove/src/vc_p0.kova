@@ -361,9 +361,25 @@ fn (ctx: mut VerifierCtx)->exec_match(
         match subj {
             Sval.Opt => {
                 let nb: checked::Block = unit.module.bodies.block(m.null_block)
+                var nb_min: u32 = fallback_line
                 var nb_end: ?u32 = null
+                let saved_depth_n: u32 = ctx.cur_block_depth
                 if nb.end != null {
                     nb_end = nb.end.line
+                    let sp: ?BraceSpan = unit.file_brace_span(
+                        ctx.cur_contract_file,
+                        nb.end.line,
+                        nb.end.col,
+                    )
+                    if sp != null {
+                        nb_min = sp.open_line
+                        nb_end = sp.close_line
+                        ctx.cur_block_depth = sp.depth
+                    } else {
+                        ctx.cur_block_depth = saved_depth_n + 2
+                    }
+                } else {
+                    ctx.cur_block_depth = saved_depth_n + 2
                 }
                 var n_env: SymEnv = env.clone_env()
                 n_env.path_cond = smt_and(rem_cond, "(not ${subj.is_some})")
@@ -373,10 +389,11 @@ fn (ctx: mut VerifierCtx)->exec_match(
                     entry_params,
                     body,
                     nb.stmts,
-                    fallback_line,
+                    nb_min,
                     nb_end,
                     mut n_env,
                 )
+                ctx.cur_block_depth = saved_depth_n
                 if ctx.fail_kind != null {
                     return
                 }
@@ -485,13 +502,32 @@ fn (ctx: mut VerifierCtx)->exec_match(
             arm_cond = smt_or(arm_cond, piece)
         }
         let blk: checked::Block = blocks[bi]
+        var b_min: u32 = cur_min
         var b_end: ?u32 = null
+        let saved_depth_b: u32 = ctx.cur_block_depth
         if blk.end != null {
             b_end = blk.end.line
+            let sp: ?BraceSpan = unit.file_brace_span(
+                ctx.cur_contract_file,
+                blk.end.line,
+                blk.end.col,
+            )
+            if sp != null {
+                b_min = sp.open_line
+                b_end = sp.close_line
+                ctx.cur_block_depth = sp.depth
+            } else {
+                // Single-statement match arm without `{}`: strictly deeper than outer block so
+                // it can NEVER steal unconditional outer-level `//@ assert` clauses (R3-009)!
+                ctx.cur_block_depth = saved_depth_b + 2
+            }
+        } else {
+            ctx.cur_block_depth = saved_depth_b + 2
         }
         var b_env: SymEnv = env.clone_env()
         b_env.path_cond = smt_and(rem_cond, arm_cond)
-        ctx->exec_stmts(unit, contracts, entry_params, body, blk.stmts, cur_min, b_end, mut b_env)
+        ctx->exec_stmts(unit, contracts, entry_params, body, blk.stmts, b_min, b_end, mut b_env)
+        ctx.cur_block_depth = saved_depth_b
         if ctx.fail_kind != null {
             return
         }
@@ -506,13 +542,30 @@ fn (ctx: mut VerifierCtx)->exec_match(
 
     // Last arm (catch-all or remaining variant) runs under `rem_cond`
     let last_blk: checked::Block = blocks[last_idx]
+    var l_min: u32 = cur_min
     var l_end: ?u32 = null
+    let saved_depth_l: u32 = ctx.cur_block_depth
     if last_blk.end != null {
         l_end = last_blk.end.line
+        let sp: ?BraceSpan = unit.file_brace_span(
+            ctx.cur_contract_file,
+            last_blk.end.line,
+            last_blk.end.col,
+        )
+        if sp != null {
+            l_min = sp.open_line
+            l_end = sp.close_line
+            ctx.cur_block_depth = sp.depth
+        } else {
+            ctx.cur_block_depth = saved_depth_l + 2
+        }
+    } else {
+        ctx.cur_block_depth = saved_depth_l + 2
     }
     var l_env: SymEnv = env.clone_env()
     l_env.path_cond = own rem_cond
-    ctx->exec_stmts(unit, contracts, entry_params, body, last_blk.stmts, cur_min, l_end, mut l_env)
+    ctx->exec_stmts(unit, contracts, entry_params, body, last_blk.stmts, l_min, l_end, mut l_env)
+    ctx.cur_block_depth = saved_depth_l
     if ctx.fail_kind != null {
         return
     }
@@ -589,12 +642,13 @@ fn (ctx: mut VerifierCtx)->eval_try_expr(
                             let fcs_opt: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                             if fcs_opt != null {
                                 for ens in fcs_opt.ensures {
-                                    let ens_smt: ?String = ctx->eval_contract_bool(
+                                    let ens_smt: ?String = ctx->eval_contract_bool_checked(
                                         unit,
                                         contracts,
                                         ens.expr,
                                         exit_params,
                                         fail_res.clone_val(),
+                                        fail_path.clone(),
                                         loc.line,
                                         loc.col,
                                     )

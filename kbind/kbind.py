@@ -54,30 +54,100 @@ PRIMITIVE_MAP: dict[str, tuple[str, str]] = {
     "double": ("double", "f64"),
 }
 
+KOVA_KEYWORDS: set[str] = {
+    "as",
+    "break",
+    "comptime",
+    "const",
+    "continue",
+    "defer",
+    "else",
+    "enum",
+    "errdefer",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "let",
+    "match",
+    "mut",
+    "null",
+    "own",
+    "pub",
+    "return",
+    "struct",
+    "test",
+    "true",
+    "try",
+    "type",
+    "var",
+    "while",
+}
+
+KBIND_KOVA_HEADER_PREFIX = "//! Auto-generated Kova bindings for `"
+KBIND_KOVA_HEADER_SUFFIX = "` via `kbind`."
+
+INCLUDE_DIRECTIVE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
+SYSTEM_INCLUDE_PREFIXES = (
+    "/Applications/",
+    "/Library/Developer/",
+    "/usr/include/",
+    "/usr/local/include/c++",
+    "/System/Library/",
+)
+
 
 @dataclass
 class TypeRef:
     kind: str  # "void", "prim", "string", "bytes", "enum"
     cpp_raw: str
     cpp_base: str = ""
+    cpp_sig_type: str = ""
     c_type: str = ""
     kova_type: str = ""
     enum_cpp: str = ""
     enum_kova: str = ""
+    enum_tag_c: str = ""
+    enum_tag_kova: str = ""
+    enum_is_signed: bool = True
+    enum_idx: int = -1
+    is_ref: bool = False
+    is_const: bool = False
+    is_const_ref: bool = False
     is_mut_ref: bool = False
+    is_string_view: bool = False
 
 
 @dataclass
 class ParamInfo:
     name: str
+    cpp_name: str
     ty: TypeRef
 
 
 @dataclass
+class EnumAlias:
+    cpp_name: str
+    kova_const_name: str
+    canonical_variant: str
+    value: int
+
+
+@dataclass
 class EnumInfo:
-    name: str
+    name: str  # Kova enum type name (PascalCase, unique)
+    cpp_short: str
     cpp_qual: str
-    variants: list[tuple[str, int]] = field(default_factory=list)
+    c_tag_type: str = "int32_t"
+    kova_tag_type: str = "i32"
+    is_signed: bool = True
+    is_bool: bool = False
+    enum_idx: int = 0
+    variants: list[tuple[str, int]] = field(default_factory=list)  # canonical (kova_variant_name, raw_value)
+    aliases: list[EnumAlias] = field(default_factory=list)
 
 
 @dataclass
@@ -87,6 +157,7 @@ class MethodInfo:
     is_ctor: bool
     is_const: bool
     is_static: bool
+    ref_qual: str  # "", "&"
     ret: TypeRef
     params: list[ParamInfo] = field(default_factory=list)
     cpp_signature: str = ""
@@ -94,8 +165,11 @@ class MethodInfo:
 
 @dataclass
 class ClassInfo:
-    name: str
+    name: str  # Kova struct type name (PascalCase, unique)
+    cpp_short: str
     cpp_qual: str
+    c_handle_suffix: str  # unique C struct handle suffix after <prefix>_
+    c_stem: str  # unique C symbol snake stem after <prefix>_
     ctors: list[MethodInfo] = field(default_factory=list)
     methods: list[MethodInfo] = field(default_factory=list)
 
@@ -134,9 +208,109 @@ class ParsedApi:
     skipped: list[SkippedRecord] = field(default_factory=list)
 
 
+class HygienicScope:
+    """Allocates unique identifiers avoiding all pre-existing visible names."""
+
+    def __init__(self, reserved: Optional[set[str]] = None) -> None:
+        self.used: set[str] = set(reserved or ())
+
+    def alloc(self, preferred: str) -> str:
+        cand = preferred
+        n = 2
+        while cand in self.used:
+            cand = f"{preferred}_{n}"
+            n += 1
+        self.used.add(cand)
+        return cand
+
+
 def to_snake(name: str) -> str:
     s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+    s2 = re.sub(r"[^a-z0-9_]", "_", s2)
+    s2 = re.sub(r"_+", "_", s2).strip("_")
+    return s2 or "arg"
+
+
+def _split_ident_words(token: str) -> list[str]:
+    words: list[str] = []
+    for chunk in re.split(r"[^A-Za-z0-9]+", token):
+        if not chunk:
+            continue
+        # Split camelCase / PascalCase / ACRONYMWord boundaries
+        parts = re.findall(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z0-9]+|[A-Z]+", chunk)
+        for p in parts:
+            if p:
+                words.append(p)
+    return words
+
+
+def to_kova_pascal(parts: list[str]) -> str:
+    """Builds a Kova-compliant PascalCase type/variant identifier (no `_`, no adjacent capitals)."""
+    words: list[str] = []
+    for part in parts:
+        words.extend(_split_ident_words(part))
+    if not words:
+        return "Item"
+
+    acc = ""
+    for w in words:
+        if w[0].isdigit():
+            if not acc:
+                acc = f"N{w}"
+            else:
+                acc += w
+            continue
+        cap = w[0].upper() + w[1:].lower()
+        if acc and acc[-1].isupper() and cap[0].isupper():
+            cap = cap[0].lower() + cap[1:]
+        acc += cap
+
+    if not acc or not acc[0].isalpha():
+        acc = "T" + acc
+    if not acc[0].isupper():
+        acc = acc[0].upper() + acc[1:]
+    return acc
+
+
+def to_screaming_snake(name: str) -> str:
+    s = to_snake(name).upper()
+    if not s or not s[0].isalpha():
+        s = f"C_{s}" if s else "CONST_VAL"
+    return s
+
+
+def alloc_unique_pascal(base: str, used: set[str]) -> str:
+    if base not in used:
+        used.add(base)
+        return base
+    n = 2
+    while f"{base}{n}" in used:
+        n += 1
+    cand = f"{base}{n}"
+    used.add(cand)
+    return cand
+
+
+def alloc_unique_name(base: str, used: set[str]) -> str:
+    if base not in used:
+        used.add(base)
+        return base
+    n = 2
+    while f"{base}_{n}" in used:
+        n += 1
+    cand = f"{base}_{n}"
+    used.add(cand)
+    return cand
+
+
+def sanitize_kova_param(raw_name: str, idx: int, used: set[str], extra_reserved: set[str]) -> str:
+    base = to_snake(raw_name) if raw_name else f"arg_{idx}"
+    if not base or not base[0].isalpha():
+        base = f"arg_{base}" if base else f"arg_{idx}"
+    if base in KOVA_KEYWORDS or base in extra_reserved:
+        base = f"p_{base}"
+    return alloc_unique_name(base, used)
 
 
 def clean_qual_type(qt: str) -> str:
@@ -162,112 +336,75 @@ def strip_const_qual(s: str) -> tuple[str, bool]:
     return t, is_const
 
 
-def classify_cpp_type(
-    qual_type: str,
-    enums_by_name: dict[str, EnumInfo],
-    *,
-    is_return: bool = False,
-) -> tuple[Optional[TypeRef], Optional[str]]:
-    q = clean_qual_type(qual_type)
-    if not q:
-        return None, "empty C++ type"
+def _strip_balanced_spec(text: str, keyword: str) -> str:
+    """Removes `keyword(...)` (with balanced parens) occurrences from a qualifier tail."""
+    out = text
+    while True:
+        m = re.search(rf"\b{keyword}\s*\(", out)
+        if not m:
+            break
+        start = m.start()
+        depth = 0
+        pos = m.end() - 1
+        end = len(out)
+        while pos < len(out):
+            ch = out[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = pos + 1
+                    break
+            pos += 1
+        out = (out[:start] + " " + out[end:]).strip()
+    return out
 
-    # Reject rvalue references explicitly
-    if q.endswith("&&"):
-        return None, f"unsupported rvalue reference `{q}`"
 
-    # Reject raw pointers explicitly
-    if "*" in q:
-        return None, f"unsupported pointer type `{q}`"
+def split_fn_qual_type(fn_qual_type: str) -> tuple[str, str]:
+    """Splits a Clang function qualType into (return_type_str, trailing_qualifiers_str)."""
+    open_idx = fn_qual_type.find("(")
+    if open_idx < 0:
+        return fn_qual_type.strip(), ""
+    depth = 0
+    close_idx = -1
+    for i in range(open_idx, len(fn_qual_type)):
+        ch = fn_qual_type[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+    ret_str = fn_qual_type[:open_idx].strip()
+    tail = fn_qual_type[close_idx + 1 :].strip() if close_idx >= 0 else ""
+    return ret_str, tail
 
-    is_ref = q.endswith("&")
-    inner = q[:-1].strip() if is_ref else q
-    base, is_const = strip_const_qual(inner)
-    is_mut_ref = is_ref and not is_const
 
-    if is_return and is_mut_ref:
-        return None, f"unsupported non-const reference return type `{q}`"
+def parse_method_qualifiers(fn_qual_type: str) -> tuple[bool, bool, str]:
+    """Parses cv-qualifiers and ref-qualifiers separately from exception specifications.
 
-    if base in ("std::string", "std::basic_string<char>", "std::string_view", "std::basic_string_view<char>"):
-        if is_mut_ref:
-            return None, f"unsupported non-const reference parameter `{q}`"
-        return (
-            TypeRef(
-                kind="string",
-                cpp_raw=q,
-                cpp_base=base,
-                c_type="const uint8_t *",
-                kova_type="String",
-                is_mut_ref=False,
-            ),
-            None,
-        )
-
-    if base in ("std::vector<uint8_t>", "std::vector<unsigned char>"):
-        if is_mut_ref:
-            return None, f"unsupported non-const reference parameter `{q}`"
-        return (
-            TypeRef(
-                kind="bytes",
-                cpp_raw=q,
-                cpp_base=base,
-                c_type="const uint8_t *",
-                kova_type="[]u8",
-                is_mut_ref=False,
-            ),
-            None,
-        )
-
-    if base in PRIMITIVE_MAP:
-        ct, kt = PRIMITIVE_MAP[base]
-        if kt == "void":
-            if is_ref:
-                return None, f"unsupported void reference `{q}`"
-            return (
-                TypeRef(kind="void", cpp_raw=q, cpp_base=base, c_type=ct, kova_type=kt),
-                None,
-            )
-        return (
-            TypeRef(
-                kind="prim",
-                cpp_raw=q,
-                cpp_base=base,
-                c_type=ct,
-                kova_type=kt,
-                is_mut_ref=is_mut_ref,
-            ),
-            None,
-        )
-
-    # Check declared enums (with or without namespace prefix)
-    short = base.split("::")[-1]
-    en = enums_by_name.get(base) or enums_by_name.get(short)
-    if en is not None:
-        return (
-            TypeRef(
-                kind="enum",
-                cpp_raw=q,
-                cpp_base=en.cpp_qual,
-                c_type="int32_t",
-                kova_type=en.name,
-                enum_cpp=en.cpp_qual,
-                enum_kova=en.name,
-                is_mut_ref=is_mut_ref,
-            ),
-            None,
-        )
-
-    if is_mut_ref:
-        return None, f"unsupported non-const reference `{q}`"
-    return None, f"unsupported type `{q}`"
+    Returns (is_const, is_volatile, ref_qual) where ref_qual is '', '&', or '&&'.
+    """
+    _, tail = split_fn_qual_type(fn_qual_type)
+    rem = _strip_balanced_spec(tail, "noexcept")
+    rem = _strip_balanced_spec(rem, "throw")
+    rem = re.sub(r"\bnoexcept\b", " ", rem)
+    is_const = bool(re.search(r"\bconst\b", rem))
+    is_volatile = bool(re.search(r"\bvolatile\b", rem))
+    if "&&" in rem:
+        ref_qual = "&&"
+    elif "&" in rem:
+        ref_qual = "&"
+    else:
+        ref_qual = ""
+    return is_const, is_volatile, ref_qual
 
 
 def extract_return_type_str(fn_qual_type: str) -> str:
-    # e.g. "int64_t (const std::string &) const" -> "int64_t"
-    idx = fn_qual_type.find("(")
-    if idx < 0:
-        return fn_qual_type.strip()
-    return fn_qual_type[:idx].strip()
+    ret_str, _ = split_fn_qual_type(fn_qual_type)
+    return ret_str
 
 
 def format_cpp_sig(qual_name: str, fqt: str, is_ctor: bool = False) -> str:
@@ -282,6 +419,324 @@ def format_cpp_sig(qual_name: str, fqt: str, is_ctor: bool = False) -> str:
     return f"{ret_part} {qual_name}{args_part}"
 
 
+def format_kova_int(val: int, kova_ty: str) -> str:
+    if kova_ty == "i8" and val == -128:
+        return "-127 - 1"
+    if kova_ty == "i16" and val == -32768:
+        return "-32767 - 1"
+    if kova_ty == "i32" and val == -2147483648:
+        return "-2147483647 - 1"
+    if kova_ty == "i64" and val == -9223372036854775808:
+        return "-9223372036854775807 - 1"
+    return str(val)
+
+
+def format_cpp_int(val: int, c_ty: str) -> str:
+    if c_ty == "int64_t":
+        if val == -9223372036854775808:
+            return "(-9223372036854775807LL - 1)"
+        return f"{val}LL"
+    if c_ty == "uint64_t":
+        return f"{val}ULL"
+    if c_ty == "uint32_t":
+        return f"{val}U"
+    if c_ty == "int32_t" and val == -2147483648:
+        return "(-2147483647 - 1)"
+    return str(val)
+
+
+def map_enum_underlying(
+    is_bool: bool,
+    is_signed: bool,
+    byte_size: int,
+) -> Optional[tuple[str, str, int, int]]:
+    """Maps C++ enum underlying traits -> (c_type, kova_type, min_val, max_val) or None."""
+    if is_bool:
+        return ("uint8_t", "u8", 0, 1)
+    if byte_size == 1:
+        return ("int8_t", "i8", -128, 127) if is_signed else ("uint8_t", "u8", 0, 255)
+    if byte_size == 2:
+        return ("int16_t", "i16", -32768, 32767) if is_signed else ("uint16_t", "u16", 0, 65535)
+    if byte_size == 4:
+        return (
+            ("int32_t", "i32", -2147483648, 2147483647)
+            if is_signed
+            else ("uint32_t", "u32", 0, 4294967295)
+        )
+    if byte_size == 8:
+        return (
+            ("int64_t", "i64", -9223372036854775808, 9223372036854775807)
+            if is_signed
+            else ("uint64_t", "u64", 0, 18446744073709551615)
+        )
+    return None
+
+
+def _build_cpp_sig_type(
+    base_cpp: str,
+    *,
+    is_ref: bool,
+    is_const: bool,
+    is_return: bool,
+) -> str:
+    if is_ref:
+        return f"const {base_cpp} &" if is_const else f"{base_cpp} &"
+    if is_return and is_const:
+        return f"const {base_cpp}"
+    return base_cpp
+
+
+def lookup_enum_in_scope(
+    base: str,
+    enclosing_ns: list[str],
+    enums_by_qual: dict[str, EnumInfo],
+    enums_by_short: dict[str, Optional[EnumInfo]],
+) -> Optional[EnumInfo]:
+    clean = base[2:] if base.startswith("::") else base
+    if clean in enums_by_qual:
+        return enums_by_qual[clean]
+    for depth in range(len(enclosing_ns), -1, -1):
+        cand = "::".join(enclosing_ns[:depth] + [clean])
+        if cand in enums_by_qual:
+            return enums_by_qual[cand]
+    short = clean.split("::")[-1]
+    return enums_by_short.get(short)
+
+
+def classify_cpp_type(
+    qual_type: str,
+    enums_by_qual: dict[str, EnumInfo],
+    enums_by_short: dict[str, Optional[EnumInfo]],
+    *,
+    desugared_qual_type: Optional[str] = None,
+    enclosing_ns: Optional[list[str]] = None,
+    is_return: bool = False,
+    is_ctor_param: bool = False,
+    allow_borrowed_ctor_args: bool = False,
+) -> tuple[Optional[TypeRef], Optional[str]]:
+    q = clean_qual_type(qual_type)
+    dq = clean_qual_type(desugared_qual_type) if desugared_qual_type else ""
+    ns = enclosing_ns or []
+    if not q:
+        return None, "empty C++ type"
+
+    # Reject rvalue references explicitly
+    if q.endswith("&&") or dq.endswith("&&"):
+        return None, f"unsupported rvalue reference `{q}`"
+
+    # Reject raw pointers explicitly
+    if "*" in q or "*" in dq:
+        return None, f"unsupported pointer type `{q}`"
+
+    is_ref = q.endswith("&")
+    inner = q[:-1].strip() if is_ref else q
+    base, is_const = strip_const_qual(inner)
+    is_mut_ref = is_ref and not is_const
+    is_const_ref = is_ref and is_const
+
+    d_is_ref = dq.endswith("&") if dq else False
+    d_inner = dq[:-1].strip() if d_is_ref else dq
+    d_base, _ = strip_const_qual(d_inner) if d_inner else ("", False)
+
+    if is_return and is_mut_ref:
+        return None, f"unsupported non-const reference return type `{q}`"
+
+    if is_ctor_param and not allow_borrowed_ctor_args:
+        if base in ("std::string_view", "std::basic_string_view<char>") or d_base in (
+            "std::string_view",
+            "std::basic_string_view<char>",
+        ):
+            return (
+                None,
+                f"constructor parameter takes non-owning view `{q}` which may be retained past the FFI call "
+                "(accept `std::string` by value or opt in with `--allow-borrowed-ctor-args`)",
+            )
+        if is_ref:
+            return (
+                None,
+                f"constructor parameter takes borrowed reference `{q}` which may be retained past the FFI call "
+                "(accept by value or opt in with `--allow-borrowed-ctor-args`)",
+            )
+
+    def _is_std_string_view(name: str) -> bool:
+        return name in (
+            "std::string_view",
+            "std::basic_string_view<char>",
+            "std::__1::basic_string_view<char>",
+        )
+
+    def _is_std_string(name: str) -> bool:
+        return name in (
+            "std::string",
+            "std::basic_string<char>",
+            "std::__1::basic_string<char>",
+        )
+
+    def _is_std_bytes(name: str) -> bool:
+        return name in (
+            "std::vector<uint8_t>",
+            "std::vector<unsigned char>",
+            "std::__1::vector<unsigned char>",
+            "std::__1::vector<uint8_t>",
+        )
+
+    if _is_std_string_view(base) or _is_std_string_view(d_base):
+        if is_mut_ref:
+            return None, f"unsupported non-const reference parameter `{q}`"
+        cpp_sig = _build_cpp_sig_type(
+            "std::string_view",
+            is_ref=is_ref,
+            is_const=is_const,
+            is_return=is_return,
+        )
+        return (
+            TypeRef(
+                kind="string",
+                cpp_raw=q,
+                cpp_base="std::string_view",
+                cpp_sig_type=cpp_sig,
+                c_type="const uint8_t *",
+                kova_type="String",
+                is_ref=is_ref,
+                is_const=is_const,
+                is_const_ref=is_const_ref,
+                is_mut_ref=False,
+                is_string_view=True,
+            ),
+            None,
+        )
+
+    if _is_std_string(base) or _is_std_string(d_base):
+        if is_mut_ref:
+            return None, f"unsupported non-const reference parameter `{q}`"
+        cpp_sig = _build_cpp_sig_type(
+            "std::string",
+            is_ref=is_ref,
+            is_const=is_const,
+            is_return=is_return,
+        )
+        return (
+            TypeRef(
+                kind="string",
+                cpp_raw=q,
+                cpp_base="std::string",
+                cpp_sig_type=cpp_sig,
+                c_type="const uint8_t *",
+                kova_type="String",
+                is_ref=is_ref,
+                is_const=is_const,
+                is_const_ref=is_const_ref,
+                is_mut_ref=False,
+                is_string_view=False,
+            ),
+            None,
+        )
+
+    if _is_std_bytes(base) or _is_std_bytes(d_base):
+        if is_mut_ref:
+            return None, f"unsupported non-const reference parameter `{q}`"
+        cpp_sig = _build_cpp_sig_type(
+            "std::vector<uint8_t>",
+            is_ref=is_ref,
+            is_const=is_const,
+            is_return=is_return,
+        )
+        return (
+            TypeRef(
+                kind="bytes",
+                cpp_raw=q,
+                cpp_base="std::vector<uint8_t>",
+                cpp_sig_type=cpp_sig,
+                c_type="const uint8_t *",
+                kova_type="[]u8",
+                is_ref=is_ref,
+                is_const=is_const,
+                is_const_ref=is_const_ref,
+                is_mut_ref=False,
+            ),
+            None,
+        )
+
+    prim_key = base if base in PRIMITIVE_MAP else (d_base if d_base in PRIMITIVE_MAP else None)
+    if prim_key is not None:
+        ct, kt = PRIMITIVE_MAP[prim_key]
+        # Prefer desugared built-in type when available so namespace-local typedefs work globally
+        # AND exact C++ types (e.g. `long` vs `long long`) match function pointer casts exactly.
+        cpp_canon = d_base if d_base in PRIMITIVE_MAP else prim_key
+        if kt == "void":
+            if is_ref:
+                return None, f"unsupported void reference `{q}`"
+            return (
+                TypeRef(
+                    kind="void",
+                    cpp_raw=q,
+                    cpp_base="void",
+                    cpp_sig_type="void",
+                    c_type=ct,
+                    kova_type=kt,
+                ),
+                None,
+            )
+        cpp_sig = _build_cpp_sig_type(
+            cpp_canon,
+            is_ref=is_ref,
+            is_const=is_const,
+            is_return=is_return,
+        )
+        return (
+            TypeRef(
+                kind="prim",
+                cpp_raw=q,
+                cpp_base=cpp_canon,
+                cpp_sig_type=cpp_sig,
+                c_type=ct,
+                kova_type=kt,
+                is_ref=is_ref,
+                is_const=is_const,
+                is_const_ref=is_const_ref,
+                is_mut_ref=is_mut_ref,
+            ),
+            None,
+        )
+
+    # Check declared enums (respecting namespace scope)
+    en = lookup_enum_in_scope(base, ns, enums_by_qual, enums_by_short)
+    if en is None and d_base:
+        en = lookup_enum_in_scope(d_base, ns, enums_by_qual, enums_by_short)
+    if en is not None:
+        cpp_sig = _build_cpp_sig_type(
+            en.cpp_qual,
+            is_ref=is_ref,
+            is_const=is_const,
+            is_return=is_return,
+        )
+        return (
+            TypeRef(
+                kind="enum",
+                cpp_raw=q,
+                cpp_base=en.cpp_qual,
+                cpp_sig_type=cpp_sig,
+                c_type=en.c_tag_type,
+                kova_type=en.name,
+                enum_cpp=en.cpp_qual,
+                enum_kova=en.name,
+                enum_tag_c=en.c_tag_type,
+                enum_tag_kova=en.kova_tag_type,
+                enum_is_signed=en.is_signed,
+                enum_idx=en.enum_idx,
+                is_ref=is_ref,
+                is_const=is_const,
+                is_const_ref=is_const_ref,
+                is_mut_ref=is_mut_ref,
+            ),
+            None,
+        )
+
+    if is_mut_ref:
+        return None, f"unsupported non-const reference `{q}`"
+    return None, f"unsupported type `{q}`"
+
+
 def resolve_node_file(node: dict[str, Any], cur_file: Optional[str]) -> Optional[str]:
     loc = node.get("loc")
     if isinstance(loc, dict):
@@ -293,23 +748,117 @@ def resolve_node_file(node: dict[str, Any], cur_file: Optional[str]) -> Optional
     return cur_file
 
 
-def eval_enum_const(node: dict[str, Any], default_val: int) -> int:
-    for child in node.get("inner", []):
-        if child.get("kind") == "ConstantExpr" and "value" in child:
-            try:
-                return int(child["value"])
-            except ValueError:
-                pass
-        if child.get("kind") == "IntegerLiteral" and "value" in child:
-            try:
-                return int(child["value"])
-            except ValueError:
-                pass
-        if child.get("kind") == "ImplicitCastExpr":
-            sub = eval_enum_const(child, default_val)
-            if sub != default_val:
-                return sub
-    return default_val
+def _parse_probe_value(desugared: str) -> Any:
+    m = re.search(r"K(Bool|I64|U64)<(-?\d+|true|false)[uUlL]*>", desugared)
+    if not m:
+        return None
+    kind, raw = m.group(1), m.group(2)
+    if kind == "Bool":
+        return raw == "true"
+    return int(raw)
+
+
+def probe_cpp_semantics(
+    header_path: Path,
+    include_dirs: list[Path],
+    std: str,
+    raw_enums: list[tuple[str, list[str]]],
+    raw_classes: list[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, bool]]]:
+    """Queries clang++ directly for exact enum underlying types, enumerator values, and dtor traits."""
+    if not raw_enums and not raw_classes:
+        return {}, {}
+
+    escaped_hdr = str(header_path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    lines: list[str] = [
+        f'#include "{escaped_hdr}"',
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "#include <type_traits>",
+        "namespace __kbind_probe {",
+        "template <bool V> struct KBool {};",
+        "template <unsigned long long V> struct KU64 {};",
+        "template <long long V> struct KI64 {};",
+        "template <typename E, E Val,",
+        "          bool Fits64 = (sizeof(typename std::underlying_type<E>::type) <= 8),",
+        "          bool IsSigned = std::is_signed<typename std::underlying_type<E>::type>::value>",
+        "struct KEnumVal { using type = KU64<0>; };",
+        "template <typename E, E Val>",
+        "struct KEnumVal<E, Val, true, true> {",
+        "    using type = KI64<static_cast<long long>(static_cast<typename std::underlying_type<E>::type>(Val))>;",
+        "};",
+        "template <typename E, E Val>",
+        "struct KEnumVal<E, Val, true, false> {",
+        "    using type = KU64<static_cast<unsigned long long>(static_cast<typename std::underlying_type<E>::type>(Val))>;",
+        "};",
+    ]
+
+    for ei, (cpp_qual, vnames) in enumerate(raw_enums):
+        ut = f"typename std::underlying_type<{cpp_qual}>::type"
+        lines.append(f"using e{ei}_bool = KBool<std::is_same<{ut}, bool>::value>;")
+        lines.append(f"using e{ei}_signed = KBool<std::is_signed<{ut}>::value>;")
+        lines.append(f"using e{ei}_size = KU64<sizeof({ut})>;")
+        for vi, vname in enumerate(vnames):
+            lines.append(f"using e{ei}_v{vi} = typename KEnumVal<{cpp_qual}, {cpp_qual}::{vname}>::type;")
+
+    for ci, cpp_qual in enumerate(raw_classes):
+        lines.append(f"using c{ci}_dest = KBool<std::is_destructible<{cpp_qual}>::value>;")
+        lines.append(f"using c{ci}_nt = KBool<std::is_nothrow_destructible<{cpp_qual}>::value>;")
+
+    lines.append("} // namespace __kbind_probe")
+    probe_src = "\n".join(lines) + "\n"
+
+    cmd = [
+        "clang++",
+        "-x",
+        "c++",
+        f"-std={std}",
+        "-Xclang",
+        "-ast-dump=json",
+        "-fsyntax-only",
+    ]
+    for inc in include_dirs:
+        cmd.extend(["-I", str(inc.resolve())])
+    cmd.append("-")
+
+    proc = subprocess.run(cmd, input=probe_src, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"clang++ semantic probe failed:\n{proc.stderr}")
+
+    ast = json.loads(proc.stdout)
+    alias_vals: dict[str, Any] = {}
+    for node in ast.get("inner", []):
+        if node.get("kind") == "NamespaceDecl" and node.get("name") == "__kbind_probe":
+            for child in node.get("inner", []):
+                if child.get("kind") == "TypeAliasDecl":
+                    aname = child.get("name", "")
+                    ty = child.get("type", {})
+                    desug = ty.get("desugaredQualType") or ty.get("qualType") or ""
+                    alias_vals[aname] = _parse_probe_value(desug)
+
+    enum_results: dict[str, dict[str, Any]] = {}
+    for ei, (cpp_qual, vnames) in enumerate(raw_enums):
+        vals: list[tuple[str, int]] = []
+        for vi, vname in enumerate(vnames):
+            val = alias_vals.get(f"e{ei}_v{vi}")
+            if not isinstance(val, int):
+                raise RuntimeError(f"failed to evaluate enumerator `{cpp_qual}::{vname}` from clang AST")
+            vals.append((vname, val))
+        enum_results[cpp_qual] = {
+            "is_bool": bool(alias_vals.get(f"e{ei}_bool", False)),
+            "is_signed": bool(alias_vals.get(f"e{ei}_signed", True)),
+            "byte_size": int(alias_vals.get(f"e{ei}_size", 4)),
+            "values": vals,
+        }
+
+    class_results: dict[str, dict[str, bool]] = {}
+    for ci, cpp_qual in enumerate(raw_classes):
+        class_results[cpp_qual] = {
+            "destructible": bool(alias_vals.get(f"c{ci}_dest", False)),
+            "nothrow_destructible": bool(alias_vals.get(f"c{ci}_nt", False)),
+        }
+
+    return enum_results, class_results
 
 
 def parse_depfile(dep_path: Path, base_dir: Optional[Path] = None) -> list[Path]:
@@ -359,6 +908,63 @@ def parse_depfile(dep_path: Path, base_dir: Optional[Path] = None) -> list[Path]
     return sorted(set(deps))
 
 
+def _is_system_header(path: Path) -> bool:
+    s = str(path)
+    return any(s.startswith(pref) for pref in SYSTEM_INCLUDE_PREFIXES)
+
+
+def compute_include_resolution_snapshot(deps: list[Path], include_dirs: list[Path]) -> list[str]:
+    """Snapshots ordered `-I` directories and header include resolution to catch earlier `-I` shadowing."""
+    ordered_incs = [d.resolve() for d in include_dirs]
+    records: list[str] = [f"I[{i}]={inc}" for i, inc in enumerate(ordered_incs)]
+    resolved_deps = sorted({p.resolve() for p in deps})
+
+    for dep in resolved_deps:
+        # 1. Check whether any earlier `-I` directory now contains a shadowing file with the same relative path
+        for i, inc in enumerate(ordered_incs):
+            try:
+                rel = dep.relative_to(inc)
+            except ValueError:
+                continue
+            rel_posix = rel.as_posix()
+            records.append(f"dep_in_I[{i}]:{rel_posix}->{dep}")
+            for j in range(i):
+                cand = ordered_incs[j] / rel
+                records.append(f"shadow[{j}->{i}]:{rel_posix}:exists={cand.is_file()}")
+
+        # 2. Scan direct `#include <...>` / `#include "..."` directives in user-space files
+        if not dep.is_file() or _is_system_header(dep):
+            continue
+        try:
+            text = dep.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            m = INCLUDE_DIRECTIVE_RE.match(line)
+            if not m:
+                continue
+            delim, target = m.group(1), m.group(2).strip()
+            if delim == "<":
+                found = "<external>"
+                for k, inc in enumerate(ordered_incs):
+                    cand = inc / target
+                    if cand.is_file():
+                        found = f"I[{k}]:{cand.resolve()}"
+                        break
+                records.append(f"angle:{dep}:{target}->{found}")
+            else:
+                found = "<external>"
+                search_chain = [dep.parent.resolve()] + ordered_incs
+                for k, inc in enumerate(search_chain):
+                    cand = inc / target
+                    if cand.is_file():
+                        found = f"Q[{k}]:{cand.resolve()}"
+                        break
+                records.append(f"quote:{dep}:{target}->{found}")
+
+    return records
+
+
 def get_compiler_identity(compiler: str = "clang++") -> tuple[str, str]:
     ver_proc = subprocess.run([compiler, "--version"], capture_output=True, text=True)
     ver = (
@@ -376,6 +982,7 @@ def parse_cpp_header(
     include_dirs: list[Path],
     std: str = "c++20",
     dep_out: Optional[Path] = None,
+    allow_borrowed_ctor_args: bool = False,
 ) -> ParsedApi:
     cmd = [
         "clang++",
@@ -390,8 +997,8 @@ def parse_cpp_header(
         dep_out.parent.mkdir(parents=True, exist_ok=True)
         cmd.extend(["-MMD", "-MF", str(dep_out)])
     for inc in include_dirs:
-        cmd.extend(["-I", str(inc)])
-    cmd.append(str(header_path))
+        cmd.extend(["-I", str(inc.resolve())])
+    cmd.append(str(header_path.resolve()))
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
@@ -400,75 +1007,240 @@ def parse_cpp_header(
     ast = json.loads(proc.stdout)
     target_real = os.path.realpath(str(header_path))
     api = ParsedApi(header_rel=header_path.name)
-    enums_by_name: dict[str, EnumInfo] = {}
 
     def is_target_file(f: Optional[str]) -> bool:
         if not f:
             return False
         return os.path.realpath(f) == target_real
 
-    # Pass 1: collect enums from target header
-    def walk_enums(nodes: list[dict[str, Any]], ns: list[str], cur_file: Optional[str]) -> None:
+    # Pass 1: collect candidate enums and classes (with namespace qualification)
+    raw_enum_decls: list[tuple[list[str], str, str, list[str]]] = []  # (ns, short, cpp_qual, vnames)
+    raw_class_decls: list[tuple[list[str], str, str, dict[str, Any]]] = []  # (ns, short, cpp_qual, node)
+
+    def walk_types(nodes: list[dict[str, Any]], ns: list[str], cur_file: Optional[str]) -> None:
         f = cur_file
         for n in nodes:
             f = resolve_node_file(n, f)
             kind = n.get("kind")
             if kind == "NamespaceDecl":
                 name = n.get("name", "")
-                walk_enums(n.get("inner", []), ns + ([name] if name else []), f)
+                walk_types(n.get("inner", []), ns + ([name] if name else []), f)
             elif kind == "EnumDecl" and is_target_file(f):
                 ename = n.get("name")
                 if not ename:
                     continue
                 cpp_qual = "::".join(ns + [ename])
-                en = EnumInfo(name=ename, cpp_qual=cpp_qual)
-                next_val = 0
-                for child in n.get("inner", []):
-                    if child.get("kind") == "EnumConstantDecl":
-                        vname = child.get("name", "")
-                        val = eval_enum_const(child, next_val)
-                        en.variants.append((vname, val))
-                        next_val = val + 1
-                if en.variants:
-                    api.enums.append(en)
-                    enums_by_name[cpp_qual] = en
-                    enums_by_name[ename] = en
-                else:
+                vnames = [
+                    child.get("name", "")
+                    for child in n.get("inner", [])
+                    if child.get("kind") == "EnumConstantDecl" and child.get("name")
+                ]
+                if not vnames:
                     api.skipped.append(
                         SkippedRecord(kind="enum", cpp_signature=f"enum {cpp_qual}", reason="enum has no variants")
                     )
+                    continue
+                raw_enum_decls.append((list(ns), ename, cpp_qual, vnames))
+            elif kind == "CXXRecordDecl" and is_target_file(f):
+                if n.get("isImplicit") or not n.get("completeDefinition"):
+                    continue
+                cname = n.get("name")
+                if not cname:
+                    continue
+                cpp_qual = "::".join(ns + [cname])
+                raw_class_decls.append((list(ns), cname, cpp_qual, n))
 
-    walk_enums(ast.get("inner", []), [], None)
+    walk_types(ast.get("inner", []), [], None)
 
-    # Pass 2: collect classes and free functions from target header
-    def parse_params(node: dict[str, Any]) -> tuple[Optional[list[ParamInfo]], Optional[str]]:
+    # Query clang++ for compiler-evaluated enum traits/values and destructor nothrow traits
+    enum_traits, class_traits = probe_cpp_semantics(
+        header_path,
+        include_dirs,
+        std,
+        [(cpp_qual, vnames) for _, _, cpp_qual, vnames in raw_enum_decls],
+        [cpp_qual for _, _, cpp_qual, _ in raw_class_decls],
+    )
+
+    # Count short-name collisions across all enums and classes to preserve short names when unique
+    # and namespace-qualify cleanly whenever short names collide (R4-012).
+    short_counts: dict[str, int] = {}
+    for _, ename, _, _ in raw_enum_decls:
+        short_counts[ename] = short_counts.get(ename, 0) + 1
+    for _, cname, _, _ in raw_class_decls:
+        short_counts[cname] = short_counts.get(cname, 0) + 1
+
+    used_kova_types: set[str] = {"CppError"}
+    used_const_names: set[str] = set()
+    used_c_handles: set[str] = set()
+    used_c_stems: set[str] = set()
+
+    enums_by_qual: dict[str, EnumInfo] = {}
+    enums_by_short: dict[str, Optional[EnumInfo]] = {}
+
+    for ns, ename, cpp_qual, _vnames in raw_enum_decls:
+        tr = enum_traits[cpp_qual]
+        mapped_ut = map_enum_underlying(tr["is_bool"], tr["is_signed"], tr["byte_size"])
+        if mapped_ut is None:
+            api.skipped.append(
+                SkippedRecord(
+                    kind="enum",
+                    cpp_signature=f"enum {cpp_qual}",
+                    reason=f"enum underlying integer width ({tr['byte_size']} bytes) exceeds 64-bit Kova/C ABI representation",
+                )
+            )
+            continue
+
+        c_tag_type, kova_tag_type, min_v, max_v = mapped_ut
+        out_of_range = [
+            (vn, vv) for vn, vv in tr["values"] if vv < min_v or vv > max_v
+        ]
+        if out_of_range:
+            vn, vv = out_of_range[0]
+            api.skipped.append(
+                SkippedRecord(
+                    kind="enum",
+                    cpp_signature=f"enum {cpp_qual}",
+                    reason=f"enumerator `{vn} = {vv}` is outside `{kova_tag_type}` range [{min_v}, {max_v}]",
+                )
+            )
+            continue
+
+        if short_counts.get(ename, 0) > 1 and ns:
+            kova_base = to_kova_pascal(ns + [ename])
+        else:
+            kova_base = to_kova_pascal([ename])
+        kova_name = alloc_unique_pascal(kova_base, used_kova_types)
+
+        en = EnumInfo(
+            name=kova_name,
+            cpp_short=ename,
+            cpp_qual=cpp_qual,
+            c_tag_type=c_tag_type,
+            kova_tag_type=kova_tag_type,
+            is_signed=tr["is_signed"] and not tr["is_bool"],
+            is_bool=tr["is_bool"],
+            enum_idx=len(api.enums),
+        )
+
+        # Canonical raw-value policy (R4-011): first enumerator per raw value becomes the Kova enum variant;
+        # any subsequent enumerator sharing the same raw value becomes a `pub const` alias to that canonical variant.
+        seen_vals: dict[int, str] = {}
+        used_variants: set[str] = set()
+        for cpp_vname, raw_val in tr["values"]:
+            if raw_val in seen_vals:
+                canon_var = seen_vals[raw_val]
+                alias_const = alloc_unique_name(
+                    to_screaming_snake(f"{kova_name}_{cpp_vname}"),
+                    used_const_names,
+                )
+                en.aliases.append(
+                    EnumAlias(
+                        cpp_name=cpp_vname,
+                        kova_const_name=alias_const,
+                        canonical_variant=canon_var,
+                        value=raw_val,
+                    )
+                )
+            else:
+                kvar = alloc_unique_pascal(to_kova_pascal([cpp_vname]), used_variants)
+                en.variants.append((kvar, raw_val))
+                seen_vals[raw_val] = kvar
+
+        api.enums.append(en)
+        enums_by_qual[cpp_qual] = en
+        if ename in enums_by_short:
+            enums_by_short[ename] = None  # ambiguous short name across namespaces
+        else:
+            enums_by_short[ename] = en
+
+    # Pre-assign unique names and validate destructors for classes (R3-022, R4-012)
+    class_meta_by_qual: dict[str, tuple[str, str, str]] = {}  # cpp_qual -> (kova_name, c_handle_suffix, c_stem)
+    rejected_classes: set[str] = set()
+
+    for ns, cname, cpp_qual, _node in raw_class_decls:
+        ctr = class_traits[cpp_qual]
+        if not ctr["destructible"]:
+            rejected_classes.add(cpp_qual)
+            api.skipped.append(
+                SkippedRecord(
+                    kind="class",
+                    cpp_signature=f"class {cpp_qual}",
+                    reason="destructor is deleted or inaccessible for extern \"C\" RAII cleanup",
+                )
+            )
+            continue
+        if not ctr["nothrow_destructible"]:
+            rejected_classes.add(cpp_qual)
+            api.skipped.append(
+                SkippedRecord(
+                    kind="class",
+                    cpp_signature=f"class {cpp_qual}",
+                    reason="potentially-throwing destructor (~T() is not noexcept) is unsafe for extern \"C\" RAII cleanup",
+                )
+            )
+            continue
+
+        collides = short_counts.get(cname, 0) > 1
+        if collides and ns:
+            kova_base = to_kova_pascal(ns + [cname])
+            handle_base = "_".join(ns + [cname])
+            stem_base = "_".join(to_snake(p) for p in ns + [cname])
+        else:
+            kova_base = to_kova_pascal([cname])
+            handle_base = cname
+            stem_base = to_snake(cname)
+        kova_name = alloc_unique_pascal(kova_base, used_kova_types)
+        c_handle_suffix = alloc_unique_name(handle_base, used_c_handles)
+        c_stem = alloc_unique_name(stem_base, used_c_stems)
+        class_meta_by_qual[cpp_qual] = (kova_name, c_handle_suffix, c_stem)
+
+    # Pass 2: collect class members and free functions from target header
+    kova_param_base_reserved: set[str] = {
+        "c",
+        "std",
+        "ptr",
+        "take_cpp_err",
+        "take_cpp_string",
+        "take_cpp_bytes",
+    }
+
+    def parse_params(
+        node: dict[str, Any],
+        enclosing_ns: list[str],
+        *,
+        is_ctor: bool = False,
+        extra_reserved: Optional[set[str]] = None,
+    ) -> tuple[Optional[list[ParamInfo]], Optional[str]]:
         params: list[ParamInfo] = []
+        used_pnames: set[str] = set()
+        reserved = set(kova_param_base_reserved) | set(extra_reserved or ())
         idx = 0
         for child in node.get("inner", []):
             if child.get("kind") == "ParmVarDecl":
-                pname = child.get("name") or f"arg{idx}"
-                qt = child.get("type", {}).get("qualType", "")
-                ty, err = classify_cpp_type(qt, enums_by_name, is_return=False)
+                raw_pname = child.get("name") or f"arg_{idx}"
+                type_obj = child.get("type", {})
+                qt = type_obj.get("qualType", "")
+                dqt = type_obj.get("desugaredQualType")
+                ty, err = classify_cpp_type(
+                    qt,
+                    enums_by_qual,
+                    enums_by_short,
+                    desugared_qual_type=dqt,
+                    enclosing_ns=enclosing_ns,
+                    is_return=False,
+                    is_ctor_param=is_ctor,
+                    allow_borrowed_ctor_args=allow_borrowed_ctor_args,
+                )
                 if ty is None:
-                    return None, f"{err} (param `{pname}`)"
+                    return None, f"{err} (param `{raw_pname}`)"
                 if ty.kind == "void":
-                    return None, f"unsupported void parameter `{qt}` (param `{pname}`)"
-                params.append(ParamInfo(name=to_snake(pname), ty=ty))
+                    return None, f"unsupported void parameter `{qt}` (param `{raw_pname}`)"
+                kname = sanitize_kova_param(raw_pname, idx, used_pnames, reserved)
+                params.append(ParamInfo(name=kname, cpp_name=raw_pname, ty=ty))
                 idx += 1
         return params, None
 
     used_free_fn_names: set[str] = set()
-
-    def alloc_unique_name(base: str, used: set[str]) -> str:
-        if base not in used:
-            used.add(base)
-            return base
-        n = 2
-        while f"{base}_{n}" in used:
-            n += 1
-        cand = f"{base}_{n}"
-        used.add(cand)
-        return cand
 
     def walk_decls(nodes: list[dict[str, Any]], ns: list[str], cur_file: Optional[str]) -> None:
         f = cur_file
@@ -505,7 +1277,16 @@ def parse_cpp_header(
                 if not cname:
                     continue
                 cpp_qual = "::".join(ns + [cname])
-                cls = ClassInfo(name=cname, cpp_qual=cpp_qual)
+                if cpp_qual in rejected_classes:
+                    continue
+                kova_name, c_handle_suffix, c_stem = class_meta_by_qual[cpp_qual]
+                cls = ClassInfo(
+                    name=kova_name,
+                    cpp_short=cname,
+                    cpp_qual=cpp_qual,
+                    c_handle_suffix=c_handle_suffix,
+                    c_stem=c_stem,
+                )
                 access = "public" if n.get("tagUsed") == "struct" else "private"
                 used_method_names: set[str] = set()
                 for m in n.get("inner", []):
@@ -528,10 +1309,14 @@ def parse_cpp_header(
                     if mk == "CXXConstructorDecl":
                         fqt = m.get("type", {}).get("qualType", "")
                         csig = format_cpp_sig(cpp_qual, fqt, is_ctor=True)
-                        params, perr = parse_params(m)
+                        params, perr = parse_params(m, ns, is_ctor=True)
                         if params is None:
                             api.skipped.append(
-                                SkippedRecord(kind="constructor", cpp_signature=csig, reason=perr or "unsupported parameter")
+                                SkippedRecord(
+                                    kind="constructor",
+                                    cpp_signature=csig,
+                                    reason=perr or "unsupported parameter",
+                                )
                             )
                             continue
                         ctor_name = "new" if len(cls.ctors) == 0 else f"new_{len(cls.ctors) + 1}"
@@ -542,7 +1327,15 @@ def parse_cpp_header(
                                 is_ctor=True,
                                 is_const=False,
                                 is_static=True,
-                                ret=TypeRef(kind="void", cpp_raw="void", cpp_base="void", c_type="void", kova_type="void"),
+                                ref_qual="",
+                                ret=TypeRef(
+                                    kind="void",
+                                    cpp_raw="void",
+                                    cpp_base="void",
+                                    cpp_sig_type="void",
+                                    c_type="void",
+                                    kova_type="void",
+                                ),
                                 params=params,
                                 cpp_signature=csig,
                             )
@@ -551,7 +1344,9 @@ def parse_cpp_header(
                         mname = m.get("name", "")
                         if not mname:
                             continue
-                        fqt = m.get("type", {}).get("qualType", "")
+                        type_obj = m.get("type", {})
+                        fqt = type_obj.get("qualType", "")
+                        dfqt = type_obj.get("desugaredQualType")
                         is_static = m.get("storageClass") == "static"
                         mkind = "static_method" if is_static else "method"
                         msig = format_cpp_sig(f"{cpp_qual}::{mname}", fqt)
@@ -564,8 +1359,35 @@ def parse_cpp_header(
                                 )
                             )
                             continue
+                        is_const, is_volatile, ref_qual = parse_method_qualifiers(fqt)
+                        if is_volatile:
+                            api.skipped.append(
+                                SkippedRecord(
+                                    kind=mkind,
+                                    cpp_signature=msig,
+                                    reason="unsupported volatile-qualified method",
+                                )
+                            )
+                            continue
+                        if ref_qual == "&&":
+                            api.skipped.append(
+                                SkippedRecord(
+                                    kind=mkind,
+                                    cpp_signature=msig,
+                                    reason="unsupported rvalue-ref-qualified (&&) method",
+                                )
+                            )
+                            continue
                         ret_str = extract_return_type_str(fqt)
-                        ret_ty, rerr = classify_cpp_type(ret_str, enums_by_name, is_return=True)
+                        dret_str = extract_return_type_str(dfqt) if dfqt else None
+                        ret_ty, rerr = classify_cpp_type(
+                            ret_str,
+                            enums_by_qual,
+                            enums_by_short,
+                            desugared_qual_type=dret_str,
+                            enclosing_ns=ns,
+                            is_return=True,
+                        )
                         if ret_ty is None:
                             api.skipped.append(
                                 SkippedRecord(
@@ -575,7 +1397,8 @@ def parse_cpp_header(
                                 )
                             )
                             continue
-                        params, perr = parse_params(m)
+                        extra_res = set() if is_static else {"self"}
+                        params, perr = parse_params(m, ns, is_ctor=False, extra_reserved=extra_res)
                         if params is None:
                             api.skipped.append(
                                 SkippedRecord(
@@ -585,7 +1408,6 @@ def parse_cpp_header(
                                 )
                             )
                             continue
-                        is_const = fqt.rstrip().endswith("const")
                         kname = alloc_unique_name(to_snake(mname), used_method_names)
                         cls.methods.append(
                             MethodInfo(
@@ -594,6 +1416,7 @@ def parse_cpp_header(
                                 is_ctor=False,
                                 is_const=is_const,
                                 is_static=is_static,
+                                ref_qual=ref_qual,
                                 ret=ret_ty,
                                 params=params,
                                 cpp_signature=msig,
@@ -608,7 +1431,9 @@ def parse_cpp_header(
                 if not fname:
                     continue
                 cpp_qual = "::".join(ns + [fname])
-                fqt = n.get("type", {}).get("qualType", "")
+                type_obj = n.get("type", {})
+                fqt = type_obj.get("qualType", "")
+                dfqt = type_obj.get("desugaredQualType")
                 fsig = format_cpp_sig(cpp_qual, fqt)
                 if fname.startswith("operator"):
                     api.skipped.append(
@@ -620,7 +1445,15 @@ def parse_cpp_header(
                     )
                     continue
                 ret_str = extract_return_type_str(fqt)
-                ret_ty, rerr = classify_cpp_type(ret_str, enums_by_name, is_return=True)
+                dret_str = extract_return_type_str(dfqt) if dfqt else None
+                ret_ty, rerr = classify_cpp_type(
+                    ret_str,
+                    enums_by_qual,
+                    enums_by_short,
+                    desugared_qual_type=dret_str,
+                    enclosing_ns=ns,
+                    is_return=True,
+                )
                 if ret_ty is None:
                     api.skipped.append(
                         SkippedRecord(
@@ -630,7 +1463,7 @@ def parse_cpp_header(
                         )
                     )
                     continue
-                params, perr = parse_params(n)
+                params, perr = parse_params(n, ns, is_ctor=False)
                 if params is None:
                     api.skipped.append(
                         SkippedRecord(
@@ -659,53 +1492,139 @@ def parse_cpp_header(
 # --- Code generation ---
 
 def c_param_decls(params: list[ParamInfo]) -> list[str]:
+    """Generates hygienic C ABI parameter declarations (`kbind_arg_<idx>`)."""
     out: list[str] = []
-    for p in params:
+    for idx, p in enumerate(params):
         if p.ty.kind in ("string", "bytes"):
-            out.append(f"const uint8_t *{p.name}_ptr")
-            out.append(f"size_t {p.name}_len")
+            out.append(f"const uint8_t *kbind_arg_{idx}_ptr")
+            out.append(f"size_t kbind_arg_{idx}_len")
         elif p.ty.is_mut_ref:
-            out.append(f"{p.ty.c_type} *{p.name}")
+            out.append(f"{p.ty.c_type} *kbind_arg_{idx}")
         else:
-            out.append(f"{p.ty.c_type} {p.name}")
+            out.append(f"{p.ty.c_type} kbind_arg_{idx}")
     return out
 
 
-def cpp_mut_ref_setup(params: list[ParamInfo]) -> list[str]:
-    lines: list[str] = []
-    for p in params:
+def cpp_prepare_args(params: list[ParamInfo]) -> tuple[list[str], list[str], list[str]]:
+    """Prepares C++ argument setup lines, call argument expressions, and post-call enum checks.
+
+    Guarantees:
+      - Exact lvalue category for `const T&` (never prvalue temporary that could bind to `T&&`, R4-009)
+      - Direct `*ptr` binding for compatible primitive `T&` preserving pointer aliasing (R3-020)
+      - Fail-closed runtime alias check when any `T&` uses a conversion buffer (R3-020)
+      - Unknown enum tag validation on both input and mutated `Enum&` output (R3-014)
+    """
+    setup: list[str] = []
+    call_args: list[str] = []
+    post_checks: list[str] = []
+
+    mut_ref_entries: list[tuple[int, ParamInfo, str]] = []
+    for idx, p in enumerate(params):
         if p.ty.is_mut_ref:
             cpp_t = p.ty.enum_cpp if p.ty.kind == "enum" else p.ty.cpp_base
-            lines.append(f"        if (!{p.name}) {{")
-            lines.append(f'            throw std::invalid_argument("null mutable reference argument: {p.name}");')
-            lines.append("        }")
-            lines.append(f"        MutRefBridge<{cpp_t}, {p.ty.c_type}> __ref_{p.name}({p.name});")
-    return lines
-
-
-def cpp_arg_exprs(params: list[ParamInfo]) -> list[str]:
-    out: list[str] = []
-    for p in params:
-        if p.ty.kind == "string":
-            if p.ty.cpp_base in ("std::string_view", "std::basic_string_view<char>"):
-                out.append(
-                    f"({p.name}_len == 0 ? std::string_view() : std::string_view(reinterpret_cast<const char *>({p.name}_ptr), {p.name}_len))"
-                )
-            else:
-                out.append(
-                    f"({p.name}_len == 0 ? std::string() : std::string(reinterpret_cast<const char *>({p.name}_ptr), {p.name}_len))"
-                )
-        elif p.ty.kind == "bytes":
-            out.append(
-                f"({p.name}_len == 0 ? std::vector<uint8_t>() : std::vector<uint8_t>({p.name}_ptr, {p.name}_ptr + {p.name}_len))"
+            mut_ref_entries.append((idx, p, cpp_t))
+            setup.append(f"        if (!kbind_arg_{idx}) {{")
+            setup.append(
+                f'            throw std::invalid_argument("null mutable reference argument: {p.cpp_name}");'
             )
+            setup.append("        }")
+            if p.ty.kind == "enum":
+                setup.append(f"        if (!kbind_detail::is_valid_enum_{p.ty.enum_idx}(*kbind_arg_{idx})) {{")
+                setup.append(
+                    f'            throw std::invalid_argument("unknown {p.ty.enum_cpp} enum value: " + '
+                    f"kbind_detail::int_to_str(*kbind_arg_{idx}));"
+                )
+                setup.append("        }")
+
+    # Pairwise aliasing check whenever either mutable ref parameter requires a conversion buffer (R3-020)
+    for a_pos in range(len(mut_ref_entries)):
+        idx_a, p_a, cpp_a = mut_ref_entries[a_pos]
+        for b_pos in range(a_pos + 1, len(mut_ref_entries)):
+            idx_b, p_b, cpp_b = mut_ref_entries[b_pos]
+            setup.append(
+                f"        kbind_detail::check_no_alias(kbind_arg_{idx_a}, kbind_arg_{idx_b}, "
+                f"kbind_detail::MutRefUsesBuffer<{cpp_a}, {p_a.ty.c_type}>::value || "
+                f"kbind_detail::MutRefUsesBuffer<{cpp_b}, {p_b.ty.c_type}>::value);"
+            )
+
+    for idx, p in enumerate(params):
+        if p.ty.kind == "string":
+            if p.ty.is_string_view:
+                setup.append(
+                    f"        const std::string_view kbind_val_{idx} = "
+                    f"(kbind_arg_{idx}_len == 0 ? std::string_view() : "
+                    f"std::string_view(reinterpret_cast<const char *>(kbind_arg_{idx}_ptr), kbind_arg_{idx}_len));"
+                )
+                call_args.append(f"kbind_val_{idx}")
+            elif p.ty.is_const_ref:
+                setup.append(
+                    f"        const std::string kbind_val_{idx} = "
+                    f"(kbind_arg_{idx}_len == 0 ? std::string() : "
+                    f"std::string(reinterpret_cast<const char *>(kbind_arg_{idx}_ptr), kbind_arg_{idx}_len));"
+                )
+                call_args.append(f"kbind_val_{idx}")
+            else:
+                setup.append(
+                    f"        std::string kbind_val_{idx} = "
+                    f"(kbind_arg_{idx}_len == 0 ? std::string() : "
+                    f"std::string(reinterpret_cast<const char *>(kbind_arg_{idx}_ptr), kbind_arg_{idx}_len));"
+                )
+                call_args.append(f"std::move(kbind_val_{idx})")
+        elif p.ty.kind == "bytes":
+            if p.ty.is_const_ref:
+                setup.append(
+                    f"        const std::vector<uint8_t> kbind_val_{idx} = "
+                    f"(kbind_arg_{idx}_len == 0 ? std::vector<uint8_t>() : "
+                    f"std::vector<uint8_t>(kbind_arg_{idx}_ptr, kbind_arg_{idx}_ptr + kbind_arg_{idx}_len));"
+                )
+                call_args.append(f"kbind_val_{idx}")
+            else:
+                setup.append(
+                    f"        std::vector<uint8_t> kbind_val_{idx} = "
+                    f"(kbind_arg_{idx}_len == 0 ? std::vector<uint8_t>() : "
+                    f"std::vector<uint8_t>(kbind_arg_{idx}_ptr, kbind_arg_{idx}_ptr + kbind_arg_{idx}_len));"
+                )
+                call_args.append(f"std::move(kbind_val_{idx})")
         elif p.ty.is_mut_ref:
-            out.append(f"__ref_{p.name}.val")
+            cpp_t = p.ty.enum_cpp if p.ty.kind == "enum" else p.ty.cpp_base
+            setup.append(f"        kbind_detail::MutRefBridge<{cpp_t}, {p.ty.c_type}> kbind_ref_{idx}(kbind_arg_{idx});")
+            call_args.append(f"kbind_ref_{idx}.ref()")
+            if p.ty.kind == "enum":
+                post_checks.append(
+                    f"        auto kbind_post_enum_{idx} = static_cast<{p.ty.c_type}>("
+                    f"static_cast<typename std::underlying_type<{cpp_t}>::type>(kbind_ref_{idx}.ref()));"
+                )
+                post_checks.append(
+                    f"        if (!kbind_detail::is_valid_enum_{p.ty.enum_idx}(kbind_post_enum_{idx})) {{"
+                )
+                post_checks.append(f"            kbind_ref_{idx}.discard();")
+                post_checks.append(
+                    f'            throw std::range_error("unknown {p.ty.enum_cpp} enum value after call: " + '
+                    f"kbind_detail::int_to_str(kbind_post_enum_{idx}));"
+                )
+                post_checks.append("        }")
         elif p.ty.kind == "enum":
-            out.append(f"static_cast<{p.ty.enum_cpp}>({p.name})")
+            setup.append(f"        if (!kbind_detail::is_valid_enum_{p.ty.enum_idx}(kbind_arg_{idx})) {{")
+            setup.append(
+                f'            throw std::invalid_argument("unknown {p.ty.enum_cpp} enum value: " + '
+                f"kbind_detail::int_to_str(kbind_arg_{idx}));"
+            )
+            setup.append("        }")
+            qual_prefix = "const " if p.ty.is_const_ref else ""
+            setup.append(
+                f"        {qual_prefix}{p.ty.enum_cpp} kbind_val_{idx} = "
+                f"static_cast<{p.ty.enum_cpp}>(static_cast<typename std::underlying_type<{p.ty.enum_cpp}>::type>(kbind_arg_{idx}));"
+            )
+            call_args.append(f"kbind_val_{idx}")
         else:
-            out.append(f"static_cast<{p.ty.cpp_base}>({p.name})")
-    return out
+            qual_prefix = "const " if p.ty.is_const_ref else ""
+            setup.append(
+                f"        {qual_prefix}{p.ty.cpp_base} kbind_val_{idx} = "
+                f"static_cast<{p.ty.cpp_base}>(kbind_arg_{idx});"
+            )
+            call_args.append(f"kbind_val_{idx}")
+
+    return setup, call_args, post_checks
 
 
 def generate_bridge_files(
@@ -732,7 +1651,7 @@ def generate_bridge_files(
         'extern "C" {',
         "#endif",
         "",
-        f"void {prefix}_free_buf(uint8_t *ptr);",
+        f"void {prefix}_free_buf(uint8_t *kbind_ptr);",
         "",
     ]
 
@@ -741,6 +1660,7 @@ def generate_bridge_files(
         f'#include "{prefix}_bridge.h"',
         f'#include "{api.header_rel}"',
         "",
+        "#include <cstdlib>",
         "#include <cstring>",
         "#include <exception>",
         "#include <new>",
@@ -749,28 +1669,76 @@ def generate_bridge_files(
         "#if __cplusplus >= 201703L",
         "#include <string_view>",
         "#endif",
+        "#include <type_traits>",
+        "#include <utility>",
         "#include <vector>",
         "",
-        "namespace {",
+        "namespace kbind_detail {",
+        "",
         "template <typename CppT, typename CT>",
-        "struct MutRefBridge {",
+        "struct MutRefUsesBuffer : std::integral_constant<bool, !std::is_same<CppT, CT>::value> {};",
+        "",
+        "template <typename CppT, typename CT, bool Direct = std::is_same<CppT, CT>::value>",
+        "struct MutRefBridge;",
+        "",
+        "template <typename CppT, typename CT>",
+        "struct MutRefBridge<CppT, CT, true> {",
         "    CT *ptr;",
-        "    CppT val;",
-        "    explicit MutRefBridge(CT *p) : ptr(p), val(static_cast<CppT>(*p)) {}",
-        "    ~MutRefBridge() { *ptr = static_cast<CT>(val); }",
+        "    explicit MutRefBridge(CT *p) : ptr(p) {}",
+        "    CppT &ref() noexcept { return *ptr; }",
+        "    void discard() noexcept {}",
         "};",
         "",
-        "uint8_t *copy_to_c_str(const std::string &s, size_t *out_len) {",
-        "    uint8_t *buf = new uint8_t[s.size() + 1];",
-        "    if (!s.empty()) {",
-        "        std::memcpy(buf, s.data(), s.size());",
+        "template <typename CppT, typename CT>",
+        "struct MutRefBridge<CppT, CT, false> {",
+        "    CT *ptr;",
+        "    CppT val;",
+        "    bool active;",
+        "    explicit MutRefBridge(CT *p) : ptr(p), val(static_cast<CppT>(*p)), active(true) {}",
+        "    CppT &ref() noexcept { return val; }",
+        "    void discard() noexcept { active = false; }",
+        "    ~MutRefBridge() {",
+        "        if (active) {",
+        "            *ptr = static_cast<CT>(val);",
+        "        }",
         "    }",
-        "    buf[s.size()] = 0;",
-        "    if (out_len) *out_len = s.size();",
+        "};",
+        "",
+        "inline void check_no_alias(const void *a, const void *b, bool either_buffered) {",
+        "    if (either_buffered && a == b) {",
+        '        throw std::invalid_argument("aliased mutable reference arguments cannot use conversion buffers");',
+        "    }",
+        "}",
+        "",
+        "template <typename T>",
+        "inline std::string int_to_str(T v) {",
+        "    if (std::is_signed<T>::value) {",
+        "        return std::to_string(static_cast<long long>(v));",
+        "    }",
+        "    return std::to_string(static_cast<unsigned long long>(v));",
+        "}",
+        "",
+        "inline uint8_t *copy_to_c_str_data(const char *data, size_t len, size_t *out_len) {",
+        "    uint8_t *buf = new uint8_t[len + 1];",
+        "    if (len > 0 && data != nullptr) {",
+        "        std::memcpy(buf, data, len);",
+        "    }",
+        "    buf[len] = 0;",
+        "    if (out_len) *out_len = len;",
         "    return buf;",
         "}",
         "",
-        "uint8_t *copy_to_c_bytes(const std::vector<uint8_t> &v, size_t *out_len) {",
+        "inline uint8_t *copy_to_c_str(const std::string &s, size_t *out_len) {",
+        "    return copy_to_c_str_data(s.data(), s.size(), out_len);",
+        "}",
+        "",
+        "#if __cplusplus >= 201703L",
+        "inline uint8_t *copy_to_c_str(std::string_view sv, size_t *out_len) {",
+        "    return copy_to_c_str_data(sv.data(), sv.size(), out_len);",
+        "}",
+        "#endif",
+        "",
+        "inline uint8_t *copy_to_c_bytes(const std::vector<uint8_t> &v, size_t *out_len) {",
         "    if (out_len) *out_len = v.size();",
         "    if (v.empty()) return nullptr;",
         "    uint8_t *buf = new uint8_t[v.size()];",
@@ -778,20 +1746,37 @@ def generate_bridge_files(
         "    return buf;",
         "}",
         "",
-        "void set_err(uint8_t **out_err, const char *msg) {",
+        "inline void set_err(uint8_t **out_err, const char *msg) {",
         "    if (!out_err) return;",
-        "    std::string s(msg ? msg : \"unknown C++ exception\");",
+        '    std::string s(msg ? msg : "unknown C++ exception");',
         "    *out_err = copy_to_c_str(s, nullptr);",
-        "}",
-        "} // namespace",
-        "",
-        'extern "C" {',
-        "",
-        f"void {prefix}_free_buf(uint8_t *ptr) {{",
-        "    delete[] ptr;",
         "}",
         "",
     ]
+
+    # Enum tag validators in kbind_detail (R3-014)
+    for en in api.enums:
+        cpp_lines.append(f"inline bool is_valid_enum_{en.enum_idx}({en.c_tag_type} v) noexcept {{")
+        cpp_lines.append("    switch (v) {")
+        for _, vval in en.variants:
+            cpp_lines.append(f"        case {format_cpp_int(vval, en.c_tag_type)}:")
+        cpp_lines.append("            return true;")
+        cpp_lines.append("        default:")
+        cpp_lines.append("            return false;")
+        cpp_lines.append("    }")
+        cpp_lines.append("}")
+        cpp_lines.append("")
+
+    cpp_lines.extend([
+        "} // namespace kbind_detail",
+        "",
+        'extern "C" {',
+        "",
+        f"void {prefix}_free_buf(uint8_t *kbind_ptr) {{",
+        "    delete[] kbind_ptr;",
+        "}",
+        "",
+    ])
 
     needs_take_string = any(
         m.ret.kind == "string" for cls in api.classes for m in cls.methods
@@ -802,12 +1787,13 @@ def generate_bridge_files(
     needs_take_err = bool(api.functions) or any(
         bool(cls.ctors) or bool(cls.methods) for cls in api.classes
     )
+    needs_cpp_error_type = needs_take_err or bool(api.enums)
     needs_c_import = bool(api.classes) or needs_take_err
-    needs_std_import = bool(api.enums) or bool(api.classes) or needs_take_err
+    needs_std_import = bool(api.enums) or bool(api.classes) or needs_cpp_error_type
     needs_ptr_import = needs_take_string or needs_take_bytes or needs_take_err
 
     kova_lines: list[str] = [
-        f"//! Auto-generated Kova bindings for `{api.header_rel}` via `kbind`.",
+        f"{KBIND_KOVA_HEADER_PREFIX}{api.header_rel}{KBIND_KOVA_HEADER_SUFFIX}",
         "",
     ]
     if needs_c_import:
@@ -818,7 +1804,7 @@ def generate_bridge_files(
         kova_lines.append("import std::ptr")
     kova_lines.append("")
 
-    if needs_take_err:
+    if needs_cpp_error_type:
         kova_lines.extend([
             "pub struct CppError implements std::Error {",
             "    pub message: String,",
@@ -884,7 +1870,23 @@ def generate_bridge_files(
             "",
         ])
 
-    # Enums
+    module_visible_names: set[str] = {
+        "c",
+        "std",
+        "ptr",
+        "CppError",
+        "take_cpp_string",
+        "take_cpp_bytes",
+        "take_cpp_err",
+    }
+    for en in api.enums:
+        module_visible_names.add(en.name)
+        for al in en.aliases:
+            module_visible_names.add(al.kova_const_name)
+    for cls in api.classes:
+        module_visible_names.add(cls.name)
+
+    # Enums (R3-014, R3-019, R4-008, R4-011)
     for en in api.enums:
         mapped_records.append(
             MappedRecord(kind="enum", cpp_signature=f"enum {en.cpp_qual}", kova_name=en.name)
@@ -894,25 +1896,33 @@ def generate_bridge_files(
             kova_lines.append(f"    {vname},")
         kova_lines.append("}")
         kova_lines.append("")
+        if en.aliases:
+            for al in en.aliases:
+                kova_lines.append(
+                    f"pub const {al.kova_const_name}: {en.name} = {en.name}.{al.canonical_variant}"
+                )
+            kova_lines.append("")
         kova_lines.append("//@ no_alloc")
         kova_lines.append("//@ no_panic")
         kova_lines.append("//@ effects pure")
-        kova_lines.append(f"pub fn (e: {en.name}).to_c_tag() i32 {{")
+        kova_lines.append(f"pub fn (e: {en.name}).to_c_tag() {en.kova_tag_type} {{")
         kova_lines.append("    match e {")
         for vname, vval in en.variants:
-            kova_lines.append(f"        {en.name}.{vname} => return {vval}")
+            lit = format_kova_int(vval, en.kova_tag_type)
+            kova_lines.append(f"        {en.name}.{vname} => return {lit}")
         kova_lines.append("    }")
         kova_lines.append("}")
         kova_lines.append("")
         kova_lines.append("//@ no_alloc")
         kova_lines.append("//@ no_panic")
         kova_lines.append("//@ effects pure")
-        kova_lines.append(f"pub fn {en.name}.from_c_tag(tag: i32) {en.name} {{")
-        for vname, vval in en.variants[:-1]:
-            kova_lines.append(f"    if tag == {vval} {{")
+        kova_lines.append(f"pub fn {en.name}.from_c_tag(tag: {en.kova_tag_type}) {en.name}!CppError {{")
+        for vname, vval in en.variants:
+            lit = format_kova_int(vval, en.kova_tag_type)
+            kova_lines.append(f"    if tag == {lit} {{")
             kova_lines.append(f"        return {en.name}.{vname}")
             kova_lines.append("    }")
-        kova_lines.append(f"    return {en.name}.{en.variants[-1][0]}")
+        kova_lines.append(f'    return CppError{{ message: "unknown {en.name} enum tag" }}')
         kova_lines.append("}")
         kova_lines.append("")
 
@@ -920,53 +1930,83 @@ def generate_bridge_files(
         c_fn: str,
         c_params: list[str],
         params: list[ParamInfo],
-        cpp_call_stmt: str,
+        dispatch_setup: list[str],
+        cpp_call_expr: str,
         ret: TypeRef,
+        *,
         is_ctor_class: Optional[tuple[str, str]] = None,
+        require_nonnull_self: bool = False,
     ) -> None:
         all_params = list(c_params)
         if is_ctor_class is not None:
             handle_type = is_ctor_class[0]
-            all_params.append(f"{handle_type} **out_handle")
-        elif ret.kind == "prim" or ret.kind == "enum":
-            all_params.append(f"{ret.c_type} *out_val")
-        elif ret.kind == "string":
-            all_params.append("uint8_t **out_ptr")
-            all_params.append("size_t *out_len")
-        elif ret.kind == "bytes":
-            all_params.append("uint8_t **out_ptr")
-            all_params.append("size_t *out_len")
-        all_params.append("uint8_t **out_err")
+            all_params.append(f"{handle_type} **kbind_out_handle")
+        elif ret.kind in ("prim", "enum"):
+            all_params.append(f"{ret.c_type} *kbind_out_val")
+        elif ret.kind in ("string", "bytes"):
+            all_params.append("uint8_t **kbind_out_ptr")
+            all_params.append("size_t *kbind_out_len")
+        all_params.append("uint8_t **kbind_out_err")
 
         sig = f"int32_t {c_fn}({', '.join(all_params)})"
         h_lines.append(f"{sig};")
 
+        arg_setup, _call_args, post_checks = cpp_prepare_args(params)
+
         cpp_lines.append(f"{sig} {{")
-        cpp_lines.append("    if (out_err) *out_err = nullptr;")
+        cpp_lines.append("    if (kbind_out_err) *kbind_out_err = nullptr;")
         cpp_lines.append("    try {")
-        cpp_lines.extend(cpp_mut_ref_setup(params))
+        if require_nonnull_self:
+            cpp_lines.append("        if (!kbind_self) {")
+            cpp_lines.append('            throw std::invalid_argument("null C++ handle");')
+            cpp_lines.append("        }")
+        cpp_lines.extend(arg_setup)
+        cpp_lines.extend(dispatch_setup)
+
         if is_ctor_class is not None:
             handle_type, cpp_cls = is_ctor_class
-            cpp_lines.append(f"        auto *obj = new {cpp_cls}({cpp_call_stmt});")
-            cpp_lines.append(f"        *out_handle = reinterpret_cast<{handle_type} *>(obj);")
+            cpp_lines.append(f"        auto *kbind_obj = new {cpp_cls}({cpp_call_expr});")
+            cpp_lines.extend(post_checks)
+            cpp_lines.append(f"        *kbind_out_handle = reinterpret_cast<{handle_type} *>(kbind_obj);")
         elif ret.kind == "void":
-            cpp_lines.append(f"        {cpp_call_stmt};")
+            cpp_lines.append(f"        {cpp_call_expr};")
+            cpp_lines.extend(post_checks)
         elif ret.kind == "prim":
-            cpp_lines.append(f"        *out_val = static_cast<{ret.c_type}>({cpp_call_stmt});")
+            cpp_lines.append(f"        auto kbind_res = static_cast<{ret.c_type}>({cpp_call_expr});")
+            cpp_lines.extend(post_checks)
+            cpp_lines.append("        *kbind_out_val = kbind_res;")
         elif ret.kind == "enum":
-            cpp_lines.append(f"        *out_val = static_cast<int32_t>({cpp_call_stmt});")
+            cpp_lines.append(
+                f"        auto kbind_enum_raw = static_cast<{ret.c_type}>("
+                f"static_cast<typename std::underlying_type<{ret.enum_cpp}>::type>({cpp_call_expr}));"
+            )
+            cpp_lines.extend(post_checks)
+            cpp_lines.append(f"        if (!kbind_detail::is_valid_enum_{ret.enum_idx}(kbind_enum_raw)) {{")
+            cpp_lines.append(
+                f'            throw std::range_error("unknown {ret.enum_cpp} enum value: " + '
+                "kbind_detail::int_to_str(kbind_enum_raw));"
+            )
+            cpp_lines.append("        }")
+            cpp_lines.append("        *kbind_out_val = kbind_enum_raw;")
         elif ret.kind == "string":
-            cpp_lines.append(f"        std::string res = {cpp_call_stmt};")
-            cpp_lines.append("        *out_ptr = copy_to_c_str(res, out_len);")
+            if ret.is_string_view:
+                cpp_lines.append(f"        std::string_view kbind_sv = {cpp_call_expr};")
+                cpp_lines.extend(post_checks)
+                cpp_lines.append("        *kbind_out_ptr = kbind_detail::copy_to_c_str(kbind_sv, kbind_out_len);")
+            else:
+                cpp_lines.append(f"        const std::string &kbind_res = {cpp_call_expr};")
+                cpp_lines.extend(post_checks)
+                cpp_lines.append("        *kbind_out_ptr = kbind_detail::copy_to_c_str(kbind_res, kbind_out_len);")
         elif ret.kind == "bytes":
-            cpp_lines.append(f"        std::vector<uint8_t> res = {cpp_call_stmt};")
-            cpp_lines.append("        *out_ptr = copy_to_c_bytes(res, out_len);")
+            cpp_lines.append(f"        const std::vector<uint8_t> &kbind_res = {cpp_call_expr};")
+            cpp_lines.extend(post_checks)
+            cpp_lines.append("        *kbind_out_ptr = kbind_detail::copy_to_c_bytes(kbind_res, kbind_out_len);")
         cpp_lines.append("        return 0;")
-        cpp_lines.append("    } catch (const std::exception &e) {")
-        cpp_lines.append("        set_err(out_err, e.what());")
+        cpp_lines.append("    } catch (const std::exception &kbind_ex) {")
+        cpp_lines.append("        kbind_detail::set_err(kbind_out_err, kbind_ex.what());")
         cpp_lines.append("        return -1;")
         cpp_lines.append("    } catch (...) {")
-        cpp_lines.append('        set_err(out_err, "unknown non-std C++ exception");')
+        cpp_lines.append('        kbind_detail::set_err(kbind_out_err, "unknown non-std C++ exception");')
         cpp_lines.append("        return -1;")
         cpp_lines.append("    }")
         cpp_lines.append("}")
@@ -981,23 +2021,34 @@ def generate_bridge_files(
                 parts.append(f"{p.name}: {p.ty.kova_type}")
         return ", ".join(parts)
 
-    def kova_call_prep_args_post(params: list[ParamInfo]) -> tuple[list[str], list[str], list[str]]:
+    def make_kova_scope(params: list[ParamInfo], *, has_self: bool = False) -> HygienicScope:
+        reserved = set(module_visible_names) | {p.name for p in params}
+        if has_self:
+            reserved.add("self")
+        return HygienicScope(reserved)
+
+    def kova_call_prep_args_post(
+        params: list[ParamInfo],
+        scope: HygienicScope,
+    ) -> tuple[list[str], list[str], list[str]]:
         prep: list[str] = []
         args: list[str] = []
         post: list[str] = []
-        for p in params:
+        for idx, p in enumerate(params):
             if p.ty.kind == "string":
-                prep.append(f"    let __{p.name}_b: []u8 = {p.name}.bytes()")
-                args.append(f"__{p.name}_b")
-                args.append(f"__{p.name}_b.len()")
+                bvar = scope.alloc(f"kbind_arg_{idx}_b")
+                prep.append(f"    let {bvar}: []u8 = {p.name}.bytes()")
+                args.append(bvar)
+                args.append(f"{bvar}.len()")
             elif p.ty.kind == "bytes":
                 args.append(p.name)
                 args.append(f"{p.name}.len()")
             elif p.ty.kind == "enum":
                 if p.ty.is_mut_ref:
-                    prep.append(f"    var __{p.name}_tag: i32 = {p.name}.to_c_tag()")
-                    args.append(f"mut __{p.name}_tag")
-                    post.append(f"    {p.name}.* = {p.ty.enum_kova}.from_c_tag(__{p.name}_tag)")
+                    tvar = scope.alloc(f"kbind_arg_{idx}_tag")
+                    prep.append(f"    var {tvar}: {p.ty.enum_tag_kova} = {p.name}.to_c_tag()")
+                    args.append(f"mut {tvar}")
+                    post.append(f"    {p.name}.* = try {p.ty.enum_kova}.from_c_tag({tvar})")
                 else:
                     args.append(f"{p.name}.to_c_tag()")
             elif p.ty.is_mut_ref:
@@ -1024,68 +2075,84 @@ def generate_bridge_files(
             return "0.0"
         return "0"
 
-    def emit_kova_call_body(c_fn: str, c_args: list[str], post: list[str], ret: TypeRef) -> None:
+    def emit_kova_call_body(
+        c_fn: str,
+        c_args: list[str],
+        post: list[str],
+        ret: TypeRef,
+        scope: HygienicScope,
+        err_var: str,
+    ) -> None:
+        rc_var = scope.alloc("kbind_rc")
         if ret.kind == "void":
-            call_args = c_args + ["mut err_ptr"]
-            kova_lines.append(f"    let rc: i32 = c::{c_fn}({', '.join(call_args)})")
-            kova_lines.extend(post)
-            kova_lines.append("    if rc != 0 {")
-            kova_lines.append("        return take_cpp_err(err_ptr)")
+            call_args = c_args + [f"mut {err_var}"]
+            kova_lines.append(f"    let {rc_var}: i32 = c::{c_fn}({', '.join(call_args)})")
+            kova_lines.append(f"    if {rc_var} != 0 {{")
+            kova_lines.append(f"        return take_cpp_err({err_var})")
             kova_lines.append("    }")
+            kova_lines.extend(post)
         elif ret.kind == "prim":
-            kova_lines.append(f"    var out_val: {ret.kova_type} = {kova_zero_val(ret)}")
-            call_args = c_args + ["mut out_val", "mut err_ptr"]
-            kova_lines.append(f"    let rc: i32 = c::{c_fn}({', '.join(call_args)})")
-            kova_lines.extend(post)
-            kova_lines.append("    if rc != 0 {")
-            kova_lines.append("        return take_cpp_err(err_ptr)")
+            out_var = scope.alloc("kbind_out_val")
+            kova_lines.append(f"    var {out_var}: {ret.kova_type} = {kova_zero_val(ret)}")
+            call_args = c_args + [f"mut {out_var}", f"mut {err_var}"]
+            kova_lines.append(f"    let {rc_var}: i32 = c::{c_fn}({', '.join(call_args)})")
+            kova_lines.append(f"    if {rc_var} != 0 {{")
+            kova_lines.append(f"        return take_cpp_err({err_var})")
             kova_lines.append("    }")
-            kova_lines.append("    return out_val")
+            kova_lines.extend(post)
+            kova_lines.append(f"    return {out_var}")
         elif ret.kind == "enum":
-            kova_lines.append("    var out_val: i32 = 0")
-            call_args = c_args + ["mut out_val", "mut err_ptr"]
-            kova_lines.append(f"    let rc: i32 = c::{c_fn}({', '.join(call_args)})")
-            kova_lines.extend(post)
-            kova_lines.append("    if rc != 0 {")
-            kova_lines.append("        return take_cpp_err(err_ptr)")
+            out_var = scope.alloc("kbind_out_val")
+            kova_lines.append(f"    var {out_var}: {ret.enum_tag_kova} = 0")
+            call_args = c_args + [f"mut {out_var}", f"mut {err_var}"]
+            kova_lines.append(f"    let {rc_var}: i32 = c::{c_fn}({', '.join(call_args)})")
+            kova_lines.append(f"    if {rc_var} != 0 {{")
+            kova_lines.append(f"        return take_cpp_err({err_var})")
             kova_lines.append("    }")
-            kova_lines.append(f"    return {ret.enum_kova}.from_c_tag(out_val)")
-        elif ret.kind == "string":
-            kova_lines.append("    var out_ptr: ?Ptr<u8> = null")
-            kova_lines.append("    var out_len: usize = 0")
-            call_args = c_args + ["mut out_ptr", "mut out_len", "mut err_ptr"]
-            kova_lines.append(f"    let rc: i32 = c::{c_fn}({', '.join(call_args)})")
             kova_lines.extend(post)
-            kova_lines.append("    if rc != 0 {")
-            kova_lines.append("        if out_ptr != null {")
-            kova_lines.append(f"            c::{prefix}_free_buf(out_ptr)")
+            kova_lines.append(f"    return try {ret.enum_kova}.from_c_tag({out_var})")
+        elif ret.kind in ("string", "bytes"):
+            ptr_var = scope.alloc("kbind_out_ptr")
+            len_var = scope.alloc("kbind_out_len")
+            kova_lines.append(f"    var {ptr_var}: ?Ptr<u8> = null")
+            kova_lines.append(f"    var {len_var}: usize = 0")
+            call_args = c_args + [f"mut {ptr_var}", f"mut {len_var}", f"mut {err_var}"]
+            kova_lines.append(f"    let {rc_var}: i32 = c::{c_fn}({', '.join(call_args)})")
+            kova_lines.append(f"    if {rc_var} != 0 {{")
+            kova_lines.append(f"        if {ptr_var} != null {{")
+            kova_lines.append(f"            c::{prefix}_free_buf({ptr_var})")
             kova_lines.append("        }")
-            kova_lines.append("        return take_cpp_err(err_ptr)")
+            kova_lines.append(f"        return take_cpp_err({err_var})")
             kova_lines.append("    }")
-            kova_lines.append("    return take_cpp_string(out_ptr, out_len)")
-        elif ret.kind == "bytes":
-            kova_lines.append("    var out_ptr: ?Ptr<u8> = null")
-            kova_lines.append("    var out_len: usize = 0")
-            call_args = c_args + ["mut out_ptr", "mut out_len", "mut err_ptr"]
-            kova_lines.append(f"    let rc: i32 = c::{c_fn}({', '.join(call_args)})")
-            kova_lines.extend(post)
-            kova_lines.append("    if rc != 0 {")
-            kova_lines.append("        if out_ptr != null {")
-            kova_lines.append(f"            c::{prefix}_free_buf(out_ptr)")
-            kova_lines.append("        }")
-            kova_lines.append("        return take_cpp_err(err_ptr)")
-            kova_lines.append("    }")
-            kova_lines.append("    return take_cpp_bytes(out_ptr, out_len)")
+            if post:
+                # If a post-call enum decode fails, ensure we still free the returned buffer
+                take_fn = "take_cpp_string" if ret.kind == "string" else "take_cpp_bytes"
+                ret_ty_s = "String" if ret.kind == "string" else "List<u8>"
+                val_var = scope.alloc("kbind_taken")
+                kova_lines.append(f"    let {val_var}: {ret_ty_s} = {take_fn}({ptr_var}, {len_var})")
+                kova_lines.extend(post)
+                kova_lines.append(f"    return {val_var}")
+            else:
+                take_fn = "take_cpp_string" if ret.kind == "string" else "take_cpp_bytes"
+                kova_lines.append(f"    return {take_fn}({ptr_var}, {len_var})")
 
     # Classes
     for cls in api.classes:
-        handle_c = f"{prefix}_{cls.name}"
-        cls_snake = to_snake(cls.name)
+        handle_c = f"{prefix}_{cls.c_handle_suffix}"
+        cls_stem = cls.c_stem
         h_lines.append(f"typedef struct {handle_c} {handle_c};")
-        h_lines.append(f"void {prefix}_{cls_snake}_destroy({handle_c} *self);")
+        h_lines.append(f"void {prefix}_{cls_stem}_destroy({handle_c} *kbind_self);")
 
-        cpp_lines.append(f"void {prefix}_{cls_snake}_destroy({handle_c} *self) {{")
-        cpp_lines.append(f"    delete reinterpret_cast<{cls.cpp_qual} *>(self);")
+        cpp_lines.append(
+            f'static_assert(std::is_nothrow_destructible<{cls.cpp_qual}>::value, '
+            f'"kbind requires non-throwing destructor for RAII cleanup");'
+        )
+        cpp_lines.append(f"void {prefix}_{cls_stem}_destroy({handle_c} *kbind_self) {{")
+        cpp_lines.append("    try {")
+        cpp_lines.append(f"        delete reinterpret_cast<{cls.cpp_qual} *>(kbind_self);")
+        cpp_lines.append("    } catch (...) {")
+        cpp_lines.append("        std::abort();")
+        cpp_lines.append("    }")
         cpp_lines.append("}")
         cpp_lines.append("")
 
@@ -1097,7 +2164,7 @@ def generate_bridge_files(
         kova_lines.append("#c(thread_bound)")
         kova_lines.append(f"fn (self: mut {cls.name})->cleanup() {{")
         kova_lines.append("    if self.raw != null {")
-        kova_lines.append(f"        c::{prefix}_{cls_snake}_destroy(self.raw)")
+        kova_lines.append(f"        c::{prefix}_{cls_stem}_destroy(self.raw)")
         kova_lines.append("        self.raw = null")
         kova_lines.append("    }")
         kova_lines.append("}")
@@ -1105,7 +2172,7 @@ def generate_bridge_files(
 
         # Constructors
         for ctor in cls.ctors:
-            c_fn = f"{prefix}_{cls_snake}_{ctor.kova_name}"
+            c_fn = f"{prefix}_{cls_stem}_{ctor.kova_name}"
             mapped_records.append(
                 MappedRecord(
                     kind="constructor",
@@ -1114,37 +2181,43 @@ def generate_bridge_files(
                     c_symbol=c_fn,
                 )
             )
+            _, cpp_args, _ = cpp_prepare_args(ctor.params)
             emit_fn_pair(
                 c_fn,
                 c_param_decls(ctor.params),
                 ctor.params,
-                ", ".join(cpp_arg_exprs(ctor.params)),
+                [],
+                ", ".join(cpp_args),
                 ctor.ret,
                 is_ctor_class=(handle_c, cls.cpp_qual),
             )
-            prep, c_args, post = kova_call_prep_args_post(ctor.params)
+            scope = make_kova_scope(ctor.params, has_self=False)
+            prep, c_args, post = kova_call_prep_args_post(ctor.params, scope)
+            raw_var = scope.alloc("kbind_raw")
+            err_var = scope.alloc("kbind_err_ptr")
+            rc_var = scope.alloc("kbind_rc")
             kova_lines.append("//@ effects c")
             kova_lines.append("#c(thread_bound)")
             kova_lines.append(
                 f"pub fn {cls.name}.{ctor.kova_name}({kova_param_list(ctor.params)}) {cls.name}!CppError {{"
             )
             kova_lines.extend(prep)
-            kova_lines.append(f"    var raw: ?Ptr<c::{handle_c}> = null")
-            kova_lines.append("    var err_ptr: ?Ptr<u8> = null")
-            call_args = c_args + ["mut raw", "mut err_ptr"]
-            kova_lines.append(f"    let rc: i32 = c::{c_fn}({', '.join(call_args)})")
-            kova_lines.extend(post)
-            kova_lines.append("    if rc != 0 || raw == null {")
-            kova_lines.append("        return take_cpp_err(err_ptr)")
+            kova_lines.append(f"    var {raw_var}: ?Ptr<c::{handle_c}> = null")
+            kova_lines.append(f"    var {err_var}: ?Ptr<u8> = null")
+            call_args = c_args + [f"mut {raw_var}", f"mut {err_var}"]
+            kova_lines.append(f"    let {rc_var}: i32 = c::{c_fn}({', '.join(call_args)})")
+            kova_lines.append(f"    if {rc_var} != 0 || {raw_var} == null {{")
+            kova_lines.append(f"        return take_cpp_err({err_var})")
             kova_lines.append("    }")
-            kova_lines.append(f"    return {cls.name}{{ raw: raw }}")
+            kova_lines.extend(post)
+            kova_lines.append(f"    return {cls.name}{{ raw: {raw_var} }}")
             kova_lines.append("}")
             kova_lines.append("")
 
         # Methods
         for meth in cls.methods:
             m_kova = meth.kova_name
-            c_fn = f"{prefix}_{cls_snake}_{m_kova}"
+            c_fn = f"{prefix}_{cls_stem}_{m_kova}"
             mapped_records.append(
                 MappedRecord(
                     kind="static_method" if meth.is_static else "method",
@@ -1153,21 +2226,45 @@ def generate_bridge_files(
                     c_symbol=c_fn,
                 )
             )
+            _, cpp_args, _ = cpp_prepare_args(meth.params)
+            param_sig_types = ", ".join(p.ty.cpp_sig_type for p in meth.params)
             if meth.is_static:
                 c_params = c_param_decls(meth.params)
-                cpp_call = f"{cls.cpp_qual}::{meth.cpp_name}({', '.join(cpp_arg_exprs(meth.params))})"
+                dispatch_setup = [
+                    f"        auto kbind_fn = static_cast<{meth.ret.cpp_sig_type} (*)({param_sig_types})>(&{cls.cpp_qual}::{meth.cpp_name});"
+                ]
+                cpp_call = f"kbind_fn({', '.join(cpp_args)})"
             else:
-                self_decl = f"const {handle_c} *self" if meth.is_const else f"{handle_c} *self"
+                self_decl = f"const {handle_c} *kbind_self" if meth.is_const else f"{handle_c} *kbind_self"
                 c_params = [self_decl] + c_param_decls(meth.params)
                 cast_cls = f"const {cls.cpp_qual} *" if meth.is_const else f"{cls.cpp_qual} *"
+                cv_ref_parts: list[str] = []
+                if meth.is_const:
+                    cv_ref_parts.append("const")
+                if meth.ref_qual:
+                    cv_ref_parts.append(meth.ref_qual)
+                cv_ref_str = (" " + " ".join(cv_ref_parts)) if cv_ref_parts else ""
+                dispatch_setup = [
+                    f"        auto kbind_fn = static_cast<{meth.ret.cpp_sig_type} ({cls.cpp_qual}::*)({param_sig_types}){cv_ref_str}>(&{cls.cpp_qual}::{meth.cpp_name});"
+                ]
                 cpp_call = (
-                    f"reinterpret_cast<{cast_cls}>(self)->{meth.cpp_name}"
-                    f"({', '.join(cpp_arg_exprs(meth.params))})"
+                    f"((*reinterpret_cast<{cast_cls}>(kbind_self)).*kbind_fn)"
+                    f"({', '.join(cpp_args)})"
                 )
 
-            emit_fn_pair(c_fn, c_params, meth.params, cpp_call, meth.ret)
+            emit_fn_pair(
+                c_fn,
+                c_params,
+                meth.params,
+                dispatch_setup,
+                cpp_call,
+                meth.ret,
+                require_nonnull_self=not meth.is_static,
+            )
 
-            prep, c_args, post = kova_call_prep_args_post(meth.params)
+            scope = make_kova_scope(meth.params, has_self=not meth.is_static)
+            prep, c_args, post = kova_call_prep_args_post(meth.params, scope)
+            err_var = scope.alloc("kbind_err_ptr")
             kova_lines.append("//@ effects c")
             kova_lines.append("#c(thread_bound)")
             ret_s = kova_ret_type_str(meth.ret)
@@ -1176,7 +2273,9 @@ def generate_bridge_files(
             elif meth.is_const:
                 kova_lines.append(f"pub fn (self: {cls.name}).{m_kova}({kova_param_list(meth.params)}) {ret_s} {{")
             else:
-                kova_lines.append(f"pub fn (self: mut {cls.name})->{m_kova}({kova_param_list(meth.params)}) {ret_s} {{")
+                kova_lines.append(
+                    f"pub fn (self: mut {cls.name})->{m_kova}({kova_param_list(meth.params)}) {ret_s} {{"
+                )
 
             if not meth.is_static:
                 kova_lines.append("    if self.raw == null {")
@@ -1184,8 +2283,8 @@ def generate_bridge_files(
                 kova_lines.append("    }")
                 c_args = ["self.raw"] + c_args
             kova_lines.extend(prep)
-            kova_lines.append("    var err_ptr: ?Ptr<u8> = null")
-            emit_kova_call_body(c_fn, c_args, post, meth.ret)
+            kova_lines.append(f"    var {err_var}: ?Ptr<u8> = null")
+            emit_kova_call_body(c_fn, c_args, post, meth.ret, scope, err_var)
             kova_lines.append("}")
             kova_lines.append("")
 
@@ -1207,10 +2306,17 @@ def generate_bridge_files(
                 c_symbol=c_fn,
             )
         )
-        cpp_call = f"{fn.cpp_qual}({', '.join(cpp_arg_exprs(fn.params))})"
-        emit_fn_pair(c_fn, c_param_decls(fn.params), fn.params, cpp_call, fn.ret)
+        _, cpp_args, _ = cpp_prepare_args(fn.params)
+        param_sig_types = ", ".join(p.ty.cpp_sig_type for p in fn.params)
+        dispatch_setup = [
+            f"        auto kbind_fn = static_cast<{fn.ret.cpp_sig_type} (*)({param_sig_types})>(&{fn.cpp_qual});"
+        ]
+        cpp_call = f"kbind_fn({', '.join(cpp_args)})"
+        emit_fn_pair(c_fn, c_param_decls(fn.params), fn.params, dispatch_setup, cpp_call, fn.ret)
 
-        prep, c_args, post = kova_call_prep_args_post(fn.params)
+        scope = make_kova_scope(fn.params, has_self=False)
+        prep, c_args, post = kova_call_prep_args_post(fn.params, scope)
+        err_var = scope.alloc("kbind_err_ptr")
         kova_lines.append("//@ effects c")
         kova_lines.append("#c(thread_bound)")
         ret_s = kova_ret_type_str(fn.ret)
@@ -1228,8 +2334,8 @@ def generate_bridge_files(
         else:
             kova_lines.append(f"pub fn {f_kova}({kova_param_list(fn.params)}) {ret_s} {{")
         kova_lines.extend(prep)
-        kova_lines.append("    var err_ptr: ?Ptr<u8> = null")
-        emit_kova_call_body(c_fn, c_args, post, fn.ret)
+        kova_lines.append(f"    var {err_var}: ?Ptr<u8> = null")
+        emit_kova_call_body(c_fn, c_args, post, fn.ret, scope, err_var)
         kova_lines.append("}")
         kova_lines.append("")
 
@@ -1268,6 +2374,10 @@ def compute_fingerprint(tag: str, meta: list[str], files: list[Path]) -> str:
     return h.hexdigest()
 
 
+def sha256_file_hex(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def infer_lib_name(lib_path: Path) -> str:
     name = lib_path.name
     for suffix in (".a", ".dylib", ".so"):
@@ -1297,7 +2407,91 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
     return True
 
 
-def sync_managed_prebuilts(lib_dir: Path, prebuilt_paths: list[Path]) -> None:
+def _load_owned_kova_sources(gen_dir: Path) -> list[str]:
+    manifest_path = gen_dir / ".kbind_owned_sources.json"
+    if not manifest_path.is_file():
+        return []
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("owned_sources"), list):
+            return [x for x in data["owned_sources"] if isinstance(x, str)]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def _looks_like_kbind_kova_file(path: Path) -> bool:
+    try:
+        first_line = path.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+    except (OSError, IndexError):
+        return False
+    return first_line.startswith(KBIND_KOVA_HEADER_PREFIX) and first_line.endswith(KBIND_KOVA_HEADER_SUFFIX)
+
+
+def check_kova_target_ownership(gen_dir: Path, kova_path: Path) -> None:
+    """Fails closed if `kova_path` exists and is not owned by kbind (R4-023)."""
+    if not kova_path.exists():
+        return
+    prev_owned = set(_load_owned_kova_sources(gen_dir))
+    if kova_path.name in prev_owned or _looks_like_kbind_kova_file(kova_path):
+        return
+    raise ValueError(
+        f"refusing to overwrite unowned Kova source file `{kova_path}` "
+        "(not tracked in kbind manifest and missing auto-generated header)"
+    )
+
+
+def sync_owned_kova_sources(gen_dir: Path, src_dir: Path, current_kova_path: Path) -> None:
+    """Removes stale kbind-owned `.kova` files after `--name` renames without touching user files (R4-023)."""
+    prev_owned = _load_owned_kova_sources(gen_dir)
+    src_dir_real = src_dir.resolve()
+    current_name = current_kova_path.name
+
+    for old_name in prev_owned:
+        if old_name == current_name:
+            continue
+        if Path(old_name).name != old_name or not old_name.endswith(".kova"):
+            continue
+        old_path = src_dir / old_name
+        if old_path.parent.resolve() != src_dir_real:
+            continue
+        if old_path.is_file() or old_path.is_symlink():
+            old_path.unlink()
+            print(f"  removed obsolete generated {old_path}")
+
+    manifest_path = gen_dir / ".kbind_owned_sources.json"
+    manifest_text = json.dumps({"version": 1, "owned_sources": [current_name]}, indent=2) + "\n"
+    write_if_changed(manifest_path, manifest_text)
+
+
+def validate_prebuilt_libs(prebuilt_paths: list[Path], prefix: str) -> list[str]:
+    """Validates prebuilt library existence and rejects collisions with the bridge archive (R4-022)."""
+    bridge_lib_name = f"{prefix}_bridge"
+    bridge_base_prefix = f"lib{bridge_lib_name}."
+    seen_filenames: set[str] = set()
+    seen_link_names: set[str] = set()
+    link_names: list[str] = []
+
+    for lp in prebuilt_paths:
+        if not lp.is_file():
+            raise FileNotFoundError(f"prebuilt library not found: {lp}")
+        lname = infer_lib_name(lp)
+        if lname == bridge_lib_name or lp.name.startswith(bridge_base_prefix):
+            raise ValueError(
+                f"prebuilt library `{lp}` collides with generated bridge archive `lib{bridge_lib_name}.a` "
+                f"(link name `{bridge_lib_name}`); pass a distinct `--prefix` to disambiguate"
+            )
+        if lp.name in seen_filenames:
+            raise ValueError(f"duplicate prebuilt library filename: `{lp.name}`")
+        if lname in seen_link_names:
+            raise ValueError(f"duplicate prebuilt link library name `{lname}` (from `{lp}`)")
+        seen_filenames.add(lp.name)
+        seen_link_names.add(lname)
+        link_names.append(lname)
+    return link_names
+
+
+def sync_managed_prebuilts(lib_dir: Path, prebuilt_paths: list[Path], bridge_lib_name: str) -> None:
     """Stages prebuilt libs into `lib_dir` and removes ONLY obsolete kbind-managed staged libs."""
     manifest_path = lib_dir / ".kbind_managed_libs.json"
     prev_managed: list[str] = []
@@ -1309,9 +2503,14 @@ def sync_managed_prebuilts(lib_dir: Path, prebuilt_paths: list[Path]) -> None:
         except (OSError, json.JSONDecodeError):
             prev_managed = []
 
+    bridge_archive_name = f"lib{bridge_lib_name}.a"
     current_names: list[str] = []
     seen_names: set[str] = set()
     for lp in prebuilt_paths:
+        if lp.name == bridge_archive_name or infer_lib_name(lp) == bridge_lib_name:
+            raise ValueError(
+                f"prebuilt library `{lp}` collides with generated bridge archive `{bridge_archive_name}`"
+            )
         if lp.name in seen_names:
             raise ValueError(f"duplicate staged library filename: `{lp.name}`")
         seen_names.add(lp.name)
@@ -1319,7 +2518,7 @@ def sync_managed_prebuilts(lib_dir: Path, prebuilt_paths: list[Path]) -> None:
 
     lib_dir_real = lib_dir.resolve()
     for old_name in prev_managed:
-        if old_name in seen_names:
+        if old_name in seen_names or old_name == bridge_archive_name:
             continue
         if Path(old_name).name != old_name or old_name in ("", ".", ".."):
             continue
@@ -1332,6 +2531,8 @@ def sync_managed_prebuilts(lib_dir: Path, prebuilt_paths: list[Path]) -> None:
 
     for lp in prebuilt_paths:
         staged = lib_dir / lp.name
+        if staged.resolve() == lp.resolve():
+            continue
         if copy_if_changed(lp, staged):
             print(f"  staged prebuilt {staged}")
 
@@ -1424,9 +2625,10 @@ def build_static_lib(
     if sanitize:
         base_flags.extend(["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
 
+    resolved_incs = [inc.resolve() for inc in include_dirs]
     inc_flags: list[str] = []
-    for inc in include_dirs:
-        inc_flags.extend(["-I", str(inc.resolve())])
+    for inc in resolved_incs:
+        inc_flags.extend(["-I", str(inc)])
 
     fp_flag_meta = [
         compiler_ver,
@@ -1467,7 +2669,8 @@ def build_static_lib(
         if not force and obj.exists() and dep_path.exists() and obj_fp_path.exists():
             cached_deps = parse_depfile(dep_path, base_dir=compile_cwd)
             if cached_deps and all(d.is_file() for d in cached_deps):
-                expected_fp = compute_fingerprint("kbind-obj-v2", obj_meta, cached_deps)
+                res_snapshot = compute_include_resolution_snapshot(cached_deps, resolved_incs)
+                expected_fp = compute_fingerprint("kbind-obj-v3", obj_meta + res_snapshot, cached_deps)
                 if obj_fp_path.read_text(encoding="utf-8").strip() == expected_fp:
                     cache_hit = True
                     all_deps.update(cached_deps)
@@ -1486,7 +2689,8 @@ def build_static_lib(
             new_deps = parse_depfile(dep_path, base_dir=compile_cwd) if dep_path.exists() else [src]
             if src not in new_deps:
                 new_deps.append(src)
-            obj_fp = compute_fingerprint("kbind-obj-v2", obj_meta, new_deps)
+            res_snapshot = compute_include_resolution_snapshot(new_deps, resolved_incs)
+            obj_fp = compute_fingerprint("kbind-obj-v3", obj_meta + res_snapshot, new_deps)
             obj_fp_path.write_text(obj_fp + "\n", encoding="utf-8")
             all_deps.update(new_deps)
             obj_entries.append(f"{obj.name}:{obj_fp}")
@@ -1495,17 +2699,18 @@ def build_static_lib(
         objs.append(obj)
 
     lib_fp = compute_fingerprint(
-        "kbind-lib-v2",
+        "kbind-lib-v3",
         fp_flag_meta + [out_lib.name] + sorted(obj_entries),
         sorted(all_deps),
     )
     fp_path = out_lib.parent / f"{out_lib.name}.sha256"
     if not force and not any_recompiled and out_lib.exists() and fp_path.exists():
-        if fp_path.read_text(encoding="utf-8").strip() == lib_fp:
+        saved = fp_path.read_text(encoding="utf-8").strip().split()
+        if len(saved) == 2 and saved[0] == lib_fp and saved[1] == sha256_file_hex(out_lib):
             return False
 
     create_deterministic_archive(out_lib, objs)
-    fp_path.write_text(lib_fp + "\n", encoding="utf-8")
+    fp_path.write_text(f"{lib_fp} {sha256_file_hex(out_lib)}\n", encoding="utf-8")
     return True
 
 
@@ -1582,12 +2787,40 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--prefix", help="C symbol prefix (default: <name>_cpp)")
     parser.add_argument("--out-dir", required=True, help="Target Kova package directory")
     parser.add_argument("--include-dir", action="append", default=[], help="Extra C++ include dirs")
-    parser.add_argument("--cpp-src", action="append", default=[], help="C++ implementation .cpp files to compile into bridge static lib")
-    parser.add_argument("--prebuilt-lib", action="append", default=[], help="Path to precompiled C/C++ library (.a/.dylib/.so); staged into out-dir/lib* and linked automatically")
-    parser.add_argument("--link-lib", action="append", default=[], help="Extra library name to link via -l<name> (e.g. sqlite3, z)")
+    parser.add_argument(
+        "--cpp-src",
+        action="append",
+        default=[],
+        help="C++ implementation .cpp files to compile into bridge static lib",
+    )
+    parser.add_argument(
+        "--prebuilt-lib",
+        action="append",
+        default=[],
+        help="Path to precompiled C/C++ library (.a/.dylib/.so); staged into out-dir/lib* and linked automatically",
+    )
+    parser.add_argument(
+        "--link-lib",
+        action="append",
+        default=[],
+        help="Extra library name to link via -l<name> (e.g. sqlite3, z)",
+    )
     parser.add_argument("--std", default="c++20", help="C++ standard (default: c++20)")
-    parser.add_argument("--build", action="store_true", help="Compile static library lib<prefix>_bridge.a (cached via SHA-256)")
-    parser.add_argument("--sanitize", action="store_true", help="Compile static library with ASan+UBSan for `kova test --sanitize`")
+    parser.add_argument(
+        "--allow-borrowed-ctor-args",
+        action="store_true",
+        help="Allow constructors taking borrowed references or non-owning views (caller asserts non-retention)",
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Compile static library lib<prefix>_bridge.a (cached via SHA-256)",
+    )
+    parser.add_argument(
+        "--sanitize",
+        action="store_true",
+        help="Compile static library with ASan+UBSan for `kova test --sanitize`",
+    )
     parser.add_argument("--force", action="store_true", help="Bypass SHA-256 cache and force regeneration/rebuild")
     parser.add_argument("--report", help="Write JSON mapped/skipped signature report to this path")
     parser.add_argument("--strict", action="store_true", help="Fail (exit 2) if any non-ignored C++ signature is skipped")
@@ -1600,21 +2833,31 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     header = Path(args.header).resolve()
+    if not header.is_file():
+        print(f"kbind: header not found: {header}", file=sys.stderr)
+        return 2
+    header_real = Path(os.path.realpath(str(header)))
+    header_sha256 = sha256_file_hex(header)
+
     out_dir = Path(args.out_dir).resolve()
     pkg_name = args.name
     prefix = args.prefix or f"{pkg_name}_cpp"
-    include_dirs = [header.parent] + [Path(d).resolve() for d in args.include_dir]
+    include_dirs = [header.parent.resolve()] + [Path(d).resolve() for d in args.include_dir]
     user_cpp_sources = [Path(s).resolve() for s in args.cpp_src]
 
     src_roots = [str(header.parent)] + [str(s.parent) for s in user_cpp_sources]
     src_root = Path(os.path.commonpath(src_roots)).resolve()
 
     prebuilt_paths = [Path(p).resolve() for p in args.prebuilt_lib]
-    link_libs: list[str] = [f"{prefix}_bridge"]
-    for lp in prebuilt_paths:
-        if not lp.is_file():
-            raise FileNotFoundError(f"prebuilt library not found: {lp}")
-        lname = infer_lib_name(lp)
+    try:
+        prebuilt_link_names = validate_prebuilt_libs(prebuilt_paths, prefix)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"kbind: {exc}", file=sys.stderr)
+        return 2
+
+    bridge_lib_name = f"{prefix}_bridge"
+    link_libs: list[str] = [bridge_lib_name]
+    for lname in prebuilt_link_names:
         if lname not in link_libs:
             link_libs.append(lname)
     for lname in args.link_lib:
@@ -1625,9 +2868,6 @@ def main(argv: list[str]) -> int:
 
     gen_dir = out_dir / "cpp_gen"
     src_dir = out_dir / "src"
-    gen_dir.mkdir(parents=True, exist_ok=True)
-    src_dir.mkdir(parents=True, exist_ok=True)
-
     h_path = gen_dir / f"{prefix}_bridge.h"
     cpp_path = gen_dir / f"{prefix}_bridge.cpp"
     kova_path = src_dir / f"{pkg_name}.kova"
@@ -1637,6 +2877,16 @@ def main(argv: list[str]) -> int:
     gen_dep_path = gen_dir / ".kbind.d"
     default_report_path = gen_dir / f"{prefix}_report.json"
 
+    # Fail closed before modifying anything if target `.kova` exists and is unowned (R4-023)
+    try:
+        check_kova_target_ownership(gen_dir, kova_path)
+    except ValueError as exc:
+        print(f"kbind: {exc}", file=sys.stderr)
+        return 2
+
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    src_dir.mkdir(parents=True, exist_ok=True)
+
     compiler_ver, compiler_tgt = get_compiler_identity("clang++")
     gen_meta = [
         compiler_ver,
@@ -1644,7 +2894,11 @@ def main(argv: list[str]) -> int:
         pkg_name,
         prefix,
         args.std,
-        *[str(d) for d in include_dirs],
+        f"root_header={header}",
+        f"root_header_real={header_real}",
+        f"root_header_sha256={header_sha256}",
+        f"allow_borrowed_ctor_args={args.allow_borrowed_ctor_args}",
+        *[f"inc={d}" for d in include_dirs],
         *link_libs,
     ]
 
@@ -1662,10 +2916,11 @@ def main(argv: list[str]) -> int:
         and toml_path.exists()
     ):
         cached_hdr_deps = parse_depfile(gen_dep_path)
-        if cached_hdr_deps and all(d.is_file() for d in cached_hdr_deps):
+        if cached_hdr_deps and header in cached_hdr_deps and all(d.is_file() for d in cached_hdr_deps):
+            res_snapshot = compute_include_resolution_snapshot(cached_hdr_deps, include_dirs)
             expected_gen_fp = compute_fingerprint(
-                "kbind-gen-v2",
-                gen_meta,
+                "kbind-gen-v3",
+                gen_meta + res_snapshot,
                 cached_hdr_deps + [Path(__file__).resolve()],
             )
             if gen_fp_path.read_text(encoding="utf-8").strip() == expected_gen_fp:
@@ -1676,9 +2931,16 @@ def main(argv: list[str]) -> int:
                     gen_cached = False
 
     if gen_cached and report_data is not None:
+        sync_owned_kova_sources(gen_dir, src_dir, kova_path)
         print_report_summary(report_data, cached=True)
     else:
-        api = parse_cpp_header(header, include_dirs, std=args.std, dep_out=gen_dep_path)
+        api = parse_cpp_header(
+            header,
+            include_dirs,
+            std=args.std,
+            dep_out=gen_dep_path,
+            allow_borrowed_ctor_args=args.allow_borrowed_ctor_args,
+        )
         h_text, cpp_text, kova_text, mapped_records = generate_bridge_files(api, pkg_name, prefix)
         report_data = build_report_dict(api, pkg_name, prefix, mapped_records)
 
@@ -1691,15 +2953,18 @@ def main(argv: list[str]) -> int:
         toml_text = f'name = "{pkg_name}"\nversion = "0.1.0"\n\n[c]\nlibs = [{libs_toml}]\n'
         write_if_changed(toml_path, toml_text)
 
+        sync_owned_kova_sources(gen_dir, src_dir, kova_path)
+
         report_json_text = json.dumps(report_data, indent=2) + "\n"
         write_if_changed(default_report_path, report_json_text)
 
         hdr_deps = parse_depfile(gen_dep_path) if gen_dep_path.exists() else [header]
         if header not in hdr_deps:
             hdr_deps.append(header)
+        res_snapshot = compute_include_resolution_snapshot(hdr_deps, include_dirs)
         gen_fp = compute_fingerprint(
-            "kbind-gen-v2",
-            gen_meta,
+            "kbind-gen-v3",
+            gen_meta + res_snapshot,
             hdr_deps + [Path(__file__).resolve()],
         )
         gen_fp_path.write_text(gen_fp + "\n", encoding="utf-8")
@@ -1736,8 +3001,12 @@ def main(argv: list[str]) -> int:
         cpp_sources = [cpp_path] + user_cpp_sources
         lib_dir = out_dir / ("lib_san" if args.sanitize else "lib")
         lib_dir.mkdir(parents=True, exist_ok=True)
-        sync_managed_prebuilts(lib_dir, prebuilt_paths)
-        out_lib = lib_dir / f"lib{prefix}_bridge.a"
+        try:
+            sync_managed_prebuilts(lib_dir, prebuilt_paths, bridge_lib_name)
+        except ValueError as exc:
+            print(f"kbind: {exc}", file=sys.stderr)
+            return 2
+        out_lib = lib_dir / f"lib{bridge_lib_name}.a"
         rebuilt = build_static_lib(
             cpp_sources,
             include_dirs + [gen_dir],

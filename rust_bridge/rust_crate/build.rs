@@ -1,7 +1,10 @@
 use std::env;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 const EXPECTED_ABI_DEFINE: &str = "#define AQ_BRIDGE_ABI_VERSION UINT32_C(2)";
 const SUPPORTED_TARGET: &str = "aarch64-apple-darwin";
@@ -55,32 +58,88 @@ fn watch_kova_tree(dir: &Path) {
     }
 }
 
+fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_binary_path(bin: &str) -> Option<PathBuf> {
     let p = Path::new(bin);
     if p.is_absolute() || p.components().count() > 1 {
-        return p.is_file().then(|| p.to_path_buf());
+        return is_executable_file(p).then(|| p.to_path_buf());
     }
     let path_os = env::var_os("PATH")?;
     for entry in env::split_paths(&path_os) {
         let cand = entry.join(bin);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
     }
     None
 }
 
-fn watch_resolved_binary(bin: &str) {
-    if let Some(raw) = resolve_binary_path(bin) {
-        if raw.is_absolute() && raw.is_file() {
-            println!("cargo:rerun-if-changed={}", raw.display());
+fn file_identity_meta(p: &Path) -> String {
+    match fs::metadata(p) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
+                .unwrap_or_else(|| "0".to_string());
+            format!("len={},mtime={mtime}", meta.len())
         }
-        if let Ok(canon) = fs::canonicalize(&raw) {
-            if canon != raw && canon.is_absolute() && canon.is_file() {
-                println!("cargo:rerun-if-changed={}", canon.display());
-            }
-        }
+        Err(_) => "missing".to_string(),
     }
+}
+
+fn watch_resolved_binary(bin: &str) -> Option<(PathBuf, PathBuf)> {
+    let raw = resolve_binary_path(bin)?;
+    if raw.is_absolute() && raw.is_file() {
+        println!("cargo:rerun-if-changed={}", raw.display());
+    }
+    let canon = fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
+    if canon != raw && canon.is_absolute() && canon.is_file() {
+        println!("cargo:rerun-if-changed={}", canon.display());
+    }
+    Some((raw, canon))
+}
+
+fn query_binary_version(bin: &Path, label: &str) -> String {
+    let out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to execute `{label} --version` at `{}`: {e}", bin.display()));
+    if !out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        panic!(
+            "`{label} --version` at `{}` failed (status={}):\n{stdout}\n{stderr}",
+            bin.display(),
+            out.status
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -96,6 +155,7 @@ fn main() {
     validate_target(&target, &host);
 
     for var in [
+        "PATH",
         "AQ_KOVA_VERIFY",
         "AQ_KOVA_PROVED",
         "AQ_KOVA_SOLVER",
@@ -141,11 +201,62 @@ fn main() {
             .display()
             .to_string()
     });
-    watch_resolved_binary(&kprove_bin);
+    let resolved_kprove = watch_resolved_binary(&kprove_bin);
+
+    let kova_bin = if use_proved {
+        env::var("KOVA_PROVED_BIN").unwrap_or_else(|_| {
+            lang_root
+                .join("kova_fork/src_work/kova-out/release/kova_proved")
+                .display()
+                .to_string()
+        })
+    } else {
+        env::var("KOVA_BIN").unwrap_or_else(|_| "kova".to_string())
+    };
+    let (kova_raw, kova_canon) = watch_resolved_binary(&kova_bin).unwrap_or_else(|| {
+        panic!("could not locate executable `{kova_bin}` (check PATH / KOVA_BIN / KOVA_PROVED_BIN)")
+    });
+    let kova_version = query_binary_version(&kova_raw, &kova_bin);
+
+    let kprove_stamp = if run_verify {
+        let (kp_raw, kp_canon) = resolved_kprove.clone().unwrap_or_else(|| {
+            panic!("could not locate executable kprove `{kprove_bin}` (check PATH / KPROVE_BIN)")
+        });
+        format!(
+            "raw={};canon={};meta={}",
+            kp_raw.display(),
+            kp_canon.display(),
+            file_identity_meta(&kp_canon)
+        )
+    } else {
+        "inactive".to_string()
+    };
+
+    let toolchain_stamp = format!(
+        "target={target}\nprofile={profile}\nuse_proved={use_proved}\nrun_verify={run_verify}\nkova_input={kova_bin}\nkova_raw={}\nkova_canonical={}\nkova_version={kova_version}\nkova_meta={}\nkprove={kprove_stamp}\n",
+        kova_raw.display(),
+        kova_canon.display(),
+        file_identity_meta(&kova_canon),
+    );
+    let stamp_path = out_dir.join("toolchain.stamp");
+    let prev_stamp = fs::read_to_string(&stamp_path).ok();
+    if prev_stamp.as_deref() != Some(toolchain_stamp.as_str()) {
+        // Toolchain identity changed (e.g. PATH resolution switched compiler binary or version).
+        // Remove stale generated artifacts so the fresh build + ABI check cannot see leftovers.
+        for stale in [
+            kova_out_dir.join("aq_bridge.h"),
+            kova_out_dir.join("libaq_bridge.a"),
+            kova_out_dir.join("libaq_bridge.dylib"),
+            cert_path.clone(),
+        ] {
+            let _ = fs::remove_file(&stale);
+        }
+    }
 
     if run_verify {
+        let (kp_raw, _) = resolved_kprove.expect("validated kprove binary");
         let solver = env::var("AQ_KOVA_SOLVER").unwrap_or_else(|_| "z3".to_string());
-        let mut cmd = Command::new(&kprove_bin);
+        let mut cmd = Command::new(&kp_raw);
         cmd.arg("--package")
             .arg("--audit-callers")
             .arg(format!("--solver={solver}"));
@@ -155,7 +266,7 @@ fn main() {
         cmd.arg(&kova_ffi_dir);
 
         let output = cmd.output().unwrap_or_else(|e| {
-            panic!("failed to execute kprove at `{kprove_bin}`: {e}");
+            panic!("failed to execute kprove at `{}`: {e}", kp_raw.display());
         });
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -169,19 +280,7 @@ fn main() {
         }
     }
 
-    let kova_bin = if use_proved {
-        env::var("KOVA_PROVED_BIN").unwrap_or_else(|_| {
-            lang_root
-                .join("kova_fork/src_work/kova-out/release/kova_proved")
-                .display()
-                .to_string()
-        })
-    } else {
-        env::var("KOVA_BIN").unwrap_or_else(|_| "kova".to_string())
-    };
-    watch_resolved_binary(&kova_bin);
-
-    let mut build_cmd = Command::new(&kova_bin);
+    let mut build_cmd = Command::new(&kova_raw);
     build_cmd.current_dir(&kova_ffi_dir).arg("build");
     if is_release {
         build_cmd.arg("--release");
@@ -196,14 +295,15 @@ fn main() {
 
     let build_out = build_cmd.output().unwrap_or_else(|e| {
         panic!(
-            "failed to execute `{kova_bin} build` in `{}`: {e}",
+            "failed to execute `{} build` in `{}`: {e}",
+            kova_raw.display(),
             kova_ffi_dir.display()
         );
     });
     if !build_out.status.success() {
         let stdout = String::from_utf8_lossy(&build_out.stdout);
         let stderr = String::from_utf8_lossy(&build_out.stderr);
-        panic!("`{kova_bin} build` failed:\n{stdout}\n{stderr}");
+        panic!("`{} build` failed:\n{stdout}\n{stderr}", kova_raw.display());
     }
     if use_proved && env_truthy("KOVA_PROVED_LOG") {
         let stderr = String::from_utf8_lossy(&build_out.stderr);
@@ -228,6 +328,10 @@ fn main() {
         "ABI mismatch in `{}`: missing `{EXPECTED_ABI_DEFINE}`",
         header_path.display()
     );
+
+    let stamp_tmp = out_dir.join("toolchain.stamp.tmp");
+    fs::write(&stamp_tmp, &toolchain_stamp).expect("write OUT_DIR/toolchain.stamp.tmp");
+    fs::rename(&stamp_tmp, &stamp_path).expect("commit OUT_DIR/toolchain.stamp");
 
     println!("cargo:rustc-link-search=native={}", kova_out_dir.display());
     println!("cargo:rustc-link-lib=static=aq_bridge");

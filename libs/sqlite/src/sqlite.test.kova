@@ -322,3 +322,300 @@ test "S3 col_text preserves embedded NUL bytes, empty string, SQL NULL, and UTF-
 
     testing::expect(try sel->step() == StepStatus.Done)
 }
+
+fn run_r3_017_rollback_journal_reset(db_path: String) !SqlError {
+    // Connection 1 opens via public Db.open and switches to DELETE rollback journal mode.
+    var db1: Db = try Db.open(db_path)
+    try db1->exec("PRAGMA journal_mode = DELETE;")
+    try db1->set_busy_timeout(0)
+    try db1->exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);")
+    try db1->exec("INSERT INTO items(val) VALUES ('seed');")
+
+    // Connection 2 opens the same rollback-journal DB without switching back to WAL.
+    var db2: Db = try Db.open_internal(db_path, false)
+    try db2->set_busy_timeout(0)
+
+    var jm: Stmt = try db1->prepare("PRAGMA journal_mode;")
+    testing::expect(try jm->step() == StepStatus.Row)
+    testing::expect(jm->col_text(0) == "delete")
+    try jm->reset()
+
+    // Connection 2 holds a SHARED reader lock via an active SELECT returning Row.
+    var reader: Stmt = try db2->prepare("SELECT id FROM items;")
+    testing::expect(try reader->step() == StepStatus.Row)
+
+    // Connection 1 runs INSERT ... RETURNING id: acquires RESERVED lock and returns Row.
+    var ins: Stmt = try db1->prepare("INSERT INTO items(val) VALUES (?1) RETURNING id;")
+    try ins->bind_text(1, "blocked-write")
+    testing::expect(try ins->step() == StepStatus.Row)
+
+    // Calling reset() attempts to commit the implicit tx (RESERVED -> EXCLUSIVE), hits db2's
+    // SHARED lock -> SQLITE_BUSY must be surfaced AND parameter bindings must still be cleared.
+    let reset_res: !SqlError = ins->reset()
+    testing::expect(reset_res.error == SqlError.Busy)
+    let err_msg: String = db1->last_error_message()
+    testing::expect(err_msg.len() > 0 && err_msg != "not an error")
+
+    // Release connection 2's SHARED reader lock.
+    try reader->reset()
+
+    // Verify the blocked write was NOT committed (still only 'seed').
+    var cnt: Stmt = try db1->prepare("SELECT COUNT(*) FROM items;")
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 1)
+    try cnt->reset()
+
+    // Verify bindings WERE cleared: stepping without re-binding ?1 binds NULL into NOT NULL column.
+    let cleared_step: StepStatus!SqlError = ins->step()
+    testing::expect(cleared_step.error == SqlError.Constraint)
+
+    // Resetting after an already-surfaced step() error must succeed cleanly and allow reuse.
+    try ins->reset()
+    try ins->bind_text(1, "after-reset")
+    testing::expect(try ins->step() == StepStatus.Row)
+    try ins->reset()
+
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 2)
+    try cnt->reset()
+    try db2->close()
+    try db1->close()
+}
+
+test "R3-017 Stmt.reset surfaces deferred rollback-journal BUSY error, clears bindings, and resets cleanly after step error" (
+    io: std::Io,
+) {
+    let tmp_dir: String = try fs::mkdtemp(io)
+    let db_path: String = "${tmp_dir}/kova_sqlite_r3_017.db"
+    let res: !SqlError = run_r3_017_rollback_journal_reset(db_path)
+
+    let c1: !std::IoError = fs::remove(db_path, io)
+    let c2: !std::IoError = fs::remove("${db_path}-journal", io)
+    let c3: !std::IoError = fs::remove("${db_path}-wal", io)
+    let c4: !std::IoError = fs::remove("${db_path}-shm", io)
+    let c5: !std::IoError = fs::remove(tmp_dir, io)
+    if (
+        c1.error != null
+        || c2.error != null
+        || c3.error != null
+        || c4.error != null
+        || c5.error != null
+    ) {}
+    testing::expect(res.error == null)
+}
+
+test "S2 raw transaction-control SQL is rejected in exec/prepare and stale TxToken cannot commit replacement tx" {
+    var db: Db = try Db.open_memory()
+    try db->exec("CREATE TABLE items (v TEXT NOT NULL);")
+    try db->exec("CREATE TABLE uniq (id INTEGER PRIMARY KEY);")
+    try db->exec("INSERT INTO uniq(id) VALUES (1);")
+
+    // Raw transaction-control SQL rejected outside transactions too.
+    testing::expect(db->exec("BEGIN;").error == SqlError.InvalidSql)
+    testing::expect(
+        db->exec("  \t\n -- lead\n /* blk */ BeGiN IMMEDIATE;").error == SqlError.InvalidSql,
+    )
+    testing::expect(db->exec("SAVEPOINT sp1;").error == SqlError.InvalidSql)
+    testing::expect(db->exec("SAVEPOINT\"sp1\";").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("BEGIN").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("  -- c\n /* b */ commit;").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("END").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("ROLLBACK;").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("SAVEPOINT s1").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("RELEASE s1").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("SELECT 1; BEGIN").error == SqlError.InvalidSql)
+    testing::expect(!db->in_transaction())
+
+    // Active linear transaction cannot be replaced via generic exec or prepare.
+    let tx1: TxToken = try db->begin_tx()
+    try db->exec("INSERT INTO items(v) VALUES ('tx1-row');")
+
+    testing::expect(db->exec("COMMIT; BEGIN;").error == SqlError.InvalidSql)
+    testing::expect(db->exec("ROLLBACK").error == SqlError.InvalidSql)
+    testing::expect(db->exec("END TRANSACTION;").error == SqlError.InvalidSql)
+    testing::expect(db->exec("SELECT 1; COMMIT; BEGIN;").error == SqlError.InvalidSql)
+    testing::expect(db->exec("SELECT 1; ; -- x\n /* y */ ROLLBACK;").error == SqlError.InvalidSql)
+    testing::expect(db->exec("SELECT 1; BEGIN/*c*/TRANSACTION;").error == SqlError.InvalidSql)
+    testing::expect(db->exec("SELECT 1; RELEASE sp1;").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("COMMIT;").error == SqlError.InvalidSql)
+    testing::expect(db->in_transaction())
+
+    // Safe SQL containing transaction keywords in strings or CASE ... END must still succeed.
+    try db->exec("INSERT INTO items(v) VALUES ('BEGIN; COMMIT; ROLLBACK; END;');")
+    var case_q: Stmt = try db->prepare("SELECT CASE WHEN 1 = 1 THEN 'ok' ELSE 'no' END;")
+    testing::expect(try case_q->step() == StepStatus.Row)
+    testing::expect(case_q->col_text(0) == "ok")
+    try case_q->reset()
+
+    try db->commit_tx(tx1)
+    testing::expect(!db->in_transaction())
+
+    // Defense-in-depth: if SQLite itself ends an active tx (ON CONFLICT ROLLBACK),
+    // tx_gen must advance so the old TxToken can NEVER commit or roll back a replacement tx.
+    let tx_old: TxToken = try db->begin_tx()
+    try db->exec("INSERT INTO items(v) VALUES ('aborted-by-conflict');")
+    let conflict_rb: !SqlError = db->exec("INSERT OR ROLLBACK INTO uniq(id) VALUES (1);")
+    testing::expect(conflict_rb.error == SqlError.Constraint)
+    testing::expect(!db->in_transaction())
+
+    let tx_new: TxToken = try db->begin_tx()
+    try db->exec("INSERT INTO items(v) VALUES ('replacement-tx');")
+    testing::expect(db->commit_tx(tx_old).error == SqlError.InvalidToken)
+    testing::expect(db->rollback_tx(tx_old).error == SqlError.InvalidToken)
+    testing::expect(db->in_transaction())
+    try db->commit_tx(tx_new)
+
+    var cnt: Stmt = try db->prepare("SELECT COUNT(*) FROM items;")
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 3)
+}
+
+fn (db: mut Db)->tx_stmt_then_exec_missing_table() !SqlError {
+    var keep: Stmt = try db->prepare("SELECT COUNT(*) FROM kv;")
+    testing::expect(try keep->step() == StepStatus.Row)
+    try db->exec("INSERT INTO kv(k, v) VALUES ('rolled-back', 99);")
+    // Fails with "no such table: missing_exec_table"; early return triggers keep->cleanup()
+    // (sqlite3_finalize) which resets sqlite3_errmsg(db) to "not an error" before rollback!
+    try db->exec("INSERT INTO missing_exec_table VALUES (1);")
+}
+
+fn (db: mut Db)->tx_stmt_then_prepare_missing_table() !SqlError {
+    var keep: Stmt = try db->prepare("SELECT COUNT(*) FROM kv;")
+    testing::expect(try keep->step() == StepStatus.Row)
+    var bad: Stmt = try db->prepare("SELECT * FROM missing_prep_table;")
+    try bad->step()
+}
+
+fn (db: mut Db)->tx_stmt_then_step_constraint() !SqlError {
+    var keep: Stmt = try db->prepare("SELECT COUNT(*) FROM kv;")
+    testing::expect(try keep->step() == StepStatus.Row)
+    var dup: Stmt = try db->prepare("INSERT INTO kv(k, v) VALUES ('existing', 2);")
+    try dup->step()
+}
+
+test "R4-010 primary error diagnostic is preserved across Stmt cleanup and transaction rollback" {
+    var db: Db = try Db.open_memory()
+    try db->exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL);")
+    try db->exec("INSERT INTO kv(k, v) VALUES ('existing', 1);")
+
+    // Case 1: exec("no such table") inside db->transaction with an active Stmt whose cleanup runs.
+    let r1: !SqlError = db->transaction(Db.tx_stmt_then_exec_missing_table)
+    testing::expect(r1.error == SqlError.ExecFailed)
+    testing::expect(!db->in_transaction())
+    let m1: String = db.last_tx_error_message()
+    testing::expect(m1 != "not an error")
+    testing::expect(m1.contains("no such table"))
+    testing::expect(m1.contains("missing_exec_table"))
+    testing::expect(db->last_error_message().contains("no such table"))
+    testing::expect(db.last_rollback_error_message() == "")
+
+    // Case 2: prepare("no such table") inside db->transaction with an active Stmt.
+    let r2: !SqlError = db->transaction(Db.tx_stmt_then_prepare_missing_table)
+    testing::expect(r2.error == SqlError.PrepareFailed)
+    testing::expect(!db->in_transaction())
+    let m2: String = db.last_tx_error_message()
+    testing::expect(m2 != "not an error")
+    testing::expect(m2.contains("no such table"))
+    testing::expect(m2.contains("missing_prep_table"))
+    testing::expect(db.last_rollback_error_message() == "")
+
+    // Case 3: Stmt.step() UNIQUE constraint error with an earlier active Stmt whose cleanup runs.
+    let r3: !SqlError = db->transaction(Db.tx_stmt_then_step_constraint)
+    testing::expect(r3.error == SqlError.Constraint)
+    testing::expect(!db->in_transaction())
+    let m3: String = db.last_tx_error_message()
+    testing::expect(m3 != "not an error")
+    testing::expect(m3.contains("UNIQUE"))
+    testing::expect(db.last_rollback_error_message() == "")
+
+    // Case 4: Linear begin_tx + exec error + successful rollback_tx preserves primary message.
+    let tx: TxToken = try db->begin_tx()
+    var keep_lin: Stmt = try db->prepare("SELECT COUNT(*) FROM kv;")
+    testing::expect(try keep_lin->step() == StepStatus.Row)
+    let r4: !SqlError = db->exec("INSERT INTO missing_linear_table VALUES (1);")
+    testing::expect(r4.error == SqlError.ExecFailed)
+    try db->rollback_tx(tx)
+    let m4: String = db.last_tx_error_message()
+    testing::expect(m4 != "not an error")
+    testing::expect(m4.contains("no such table"))
+    testing::expect(m4.contains("missing_linear_table"))
+    testing::expect(db->last_error_message().contains("no such table"))
+    testing::expect(db.last_rollback_error_message() == "")
+
+    // Verify all failed transactions rolled back completely (still only 1 row).
+    var cnt: Stmt = try db->prepare("SELECT COUNT(*) FROM kv;")
+    testing::expect(try cnt->step() == StepStatus.Row)
+    testing::expect(cnt->col_i64(0) == 1)
+
+    // Case 5: Stmt outliving Db.close() frees retained KsqlDiag cleanly without leak or UAF.
+    var db_short: Db = try Db.open_memory()
+    var st_outlive: Stmt = try db_short->prepare("SELECT 42;")
+    try db_short->close()
+    testing::expect(st_outlive->column_count() == 1)
+}
+
+fn make_string_with_nul(prefix: String, suffix: String) String {
+    var buf: List<u8> = List<u8>.new()
+    let pb: []u8 = prefix.bytes()
+    var i: usize = 0
+    for i < pb.len() {
+        buf->push(pb[i])
+        i += 1
+    }
+    buf->push(0)
+    let sb: []u8 = suffix.bytes()
+    var j: usize = 0
+    for j < sb.len() {
+        buf->push(sb[j])
+        j += 1
+    }
+    return String.from(own buf)
+}
+
+test "R4-014 Db.prepare enforces single-statement contract and rejects embedded NUL bytes" {
+    var db: Db = try Db.open_memory()
+    try db->exec("CREATE TABLE guard_t (v INTEGER NOT NULL);")
+
+    // Valid single statements (with optional trailing semicolon, whitespace, and comments).
+    var s1: Stmt = try db->prepare("SELECT 1")
+    testing::expect(try s1->step() == StepStatus.Row && s1->col_i64(0) == 1)
+
+    var s2: Stmt = try db->prepare("SELECT 2;")
+    testing::expect(try s2->step() == StepStatus.Row && s2->col_i64(0) == 2)
+
+    var s3: Stmt = try db->prepare("  SELECT 3 ; \t\r\n -- trailing comment")
+    testing::expect(try s3->step() == StepStatus.Row && s3->col_i64(0) == 3)
+
+    var s4: Stmt = try db->prepare("SELECT 4; -- line comment\n  /* block comment */  ")
+    testing::expect(try s4->step() == StepStatus.Row && s4->col_i64(0) == 4)
+
+    var s5: Stmt = try db->prepare("-- lead\n /* blk */ SELECT '; SELECT 99' ; /* tail */ ")
+    testing::expect(try s5->step() == StepStatus.Row && s5->col_text(0) == "; SELECT 99")
+
+    // Multi-statement and trailing non-comment SQL must be rejected with InvalidSql (zero leaks).
+    testing::expect(db->prepare("SELECT 1; SELECT 2").error == SqlError.InvalidSql)
+    testing::expect(
+        db->prepare("INSERT INTO guard_t(v) VALUES (1); DROP TABLE guard_t").error
+        == SqlError.InvalidSql,
+    )
+    testing::expect(db->prepare("SELECT 1; -- ok\n SELECT 2").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("SELECT 1;;").error == SqlError.InvalidSql)
+    testing::expect(db->prepare("SELECT 1; /* unclosed").error == SqlError.InvalidSql)
+
+    // Embedded NUL bytes must be rejected before sqlite3_prepare_v2.
+    let nul_multi: String = make_string_with_nul("SELECT 1", "; DROP TABLE guard_t")
+    let nul_tail: String = make_string_with_nul("SELECT 1", "")
+    let nul_lead: String = make_string_with_nul("", "SELECT 1")
+    testing::expect(db->prepare(nul_multi).error == SqlError.InvalidSql)
+    testing::expect(db->prepare(nul_tail).error == SqlError.InvalidSql)
+    testing::expect(db->prepare(nul_lead).error == SqlError.InvalidSql)
+
+    // Empty / comment-only SQL must fail cleanly.
+    testing::expect(db->prepare("").error == SqlError.PrepareFailed)
+    testing::expect(db->prepare("   -- only comment\n").error == SqlError.PrepareFailed)
+
+    // Verify guard_t is completely untouched (still exists, 0 rows).
+    var chk: Stmt = try db->prepare("SELECT COUNT(*) FROM guard_t;")
+    testing::expect(try chk->step() == StepStatus.Row)
+    testing::expect(chk->col_i64(0) == 0)
+}
