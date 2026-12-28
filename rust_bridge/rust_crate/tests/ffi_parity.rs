@@ -1,0 +1,324 @@
+use std::hint::black_box;
+use std::time::Instant;
+
+use aq_kova_bridge::{
+    abi_version, authorize_action, budget_reached, dot_u32_simd, may_report, raw_authorize_tags,
+    raw_may_report_tag, shown_cents, validate_command_prefix, AgentAction, AgentKind,
+    AuthDenyReason, RunSpend, StepAttemptState, EXPECTED_ABI_VERSION,
+};
+
+fn rust_ref_dot_u32(a: &[u32], b: &[u32]) -> u64 {
+    let n = a.len().min(b.len());
+    let mut acc: u32 = 0;
+    for i in 0..n {
+        acc = acc.wrapping_add(a[i].wrapping_mul(b[i]));
+    }
+    acc as u64
+}
+
+#[test]
+fn abi_version_matches() {
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+}
+
+#[test]
+fn s12_may_report_full_matrix() {
+    let all_states = [
+        StepAttemptState::Entering,
+        StepAttemptState::Running,
+        StepAttemptState::Checking,
+        StepAttemptState::Waiting,
+        StepAttemptState::Completed,
+        StepAttemptState::Skipped,
+        StepAttemptState::Failed,
+        StepAttemptState::CancelledNotDelivered,
+        StepAttemptState::UnknownAfterRestart,
+    ];
+    for st in all_states {
+        for superseded in [false, true] {
+            for queued in [false, true] {
+                for assigned in [None, Some("exec-1"), Some("exec-2")] {
+                    for active in [None, Some("exec-1"), Some("exec-2")] {
+                        let expected = st == StepAttemptState::Running
+                            && !superseded
+                            && !queued
+                            && assigned == Some("exec-1")
+                            && active == Some("exec-1");
+                        let got = may_report(st, superseded, queued, assigned, active, "exec-1");
+                        assert_eq!(
+                            got, expected,
+                            "mismatch for st={st:?} sup={superseded} q={queued} asg={assigned:?} act={active:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ag233_authorize_action_matrix() {
+    assert_eq!(
+        authorize_action(
+            AgentKind::ProjectOrchestrator,
+            Some("proj-a"),
+            false,
+            AgentAction::DelegateTask,
+            Some("proj-a"),
+        ),
+        AuthDenyReason::Allowed
+    );
+    assert_eq!(
+        authorize_action(
+            AgentKind::ProjectOrchestrator,
+            Some("proj-a"),
+            true,
+            AgentAction::DelegateTask,
+            Some("proj-a"),
+        ),
+        AuthDenyReason::Archived
+    );
+    assert_eq!(
+        authorize_action(
+            AgentKind::ProjectOrchestrator,
+            Some("proj-a"),
+            false,
+            AgentAction::DelegateTask,
+            Some("proj-b"),
+        ),
+        AuthDenyReason::CrossProjectDenied
+    );
+    assert_eq!(
+        authorize_action(
+            AgentKind::ProjectOrchestrator,
+            Some("proj-a"),
+            false,
+            AgentAction::EndWorkerSession,
+            None,
+        ),
+        AuthDenyReason::NeedsProject
+    );
+    assert_eq!(
+        authorize_action(
+            AgentKind::Worker,
+            Some("proj-a"),
+            false,
+            AgentAction::DelegateTask,
+            Some("proj-a"),
+        ),
+        AuthDenyReason::InsufficientKind
+    );
+    assert_eq!(
+        authorize_action(
+            AgentKind::Worker,
+            Some("proj-a"),
+            false,
+            AgentAction::ReadProjectSummary,
+            Some("proj-a"),
+        ),
+        AuthDenyReason::Allowed
+    );
+    assert_eq!(
+        authorize_action(
+            AgentKind::PersonalAssistant,
+            None,
+            false,
+            AgentAction::CrossProjectRead,
+            Some("proj-b"),
+        ),
+        AuthDenyReason::Allowed
+    );
+}
+
+#[test]
+fn s40_validate_command_prefix_unicode_and_fences() {
+    assert!(validate_command_prefix("cargo test"));
+    assert!(!validate_command_prefix(""));
+    assert!(!validate_command_prefix("   \t  "));
+    assert!(!validate_command_prefix("git -c core.sshCommand=evil status"));
+    assert!(!validate_command_prefix("echo hi; rm -rf /"));
+    assert!(!validate_command_prefix("echo hi\0bad"));
+
+    // Finding #06 parity: 65 Unicode chars / 125 UTF-8 bytes must pass!
+    let unicode_65 = format!("echo {}", "é".repeat(60));
+    assert_eq!(unicode_65.chars().count(), 65);
+    assert_eq!(unicode_65.len(), 125);
+    assert!(validate_command_prefix(&unicode_65));
+
+    // Exact Unicode scalar boundaries: 119, 120 accepted; 121 rejected.
+    assert!(validate_command_prefix(&"é".repeat(119)));
+    assert!(validate_command_prefix(&"é".repeat(120)));
+    assert!(!validate_command_prefix(&"é".repeat(121)));
+}
+
+#[test]
+fn us75_run_spend_exact_boundaries() {
+    let units_per_cent: u64 = 10_000_000;
+    assert!(!budget_reached(
+        RunSpend {
+            units: 999_999_999,
+            partial: false,
+        },
+        0
+    ));
+    assert!(!budget_reached(
+        RunSpend {
+            units: units_per_cent - 1,
+            partial: false,
+        },
+        1
+    ));
+    assert!(budget_reached(
+        RunSpend {
+            units: units_per_cent,
+            partial: false,
+        },
+        1
+    ));
+    assert!(budget_reached(
+        RunSpend {
+            units: units_per_cent + 1,
+            partial: true,
+        },
+        1
+    ));
+    assert_eq!(
+        shown_cents(RunSpend {
+            units: 15_000_000,
+            partial: false,
+        }),
+        2
+    );
+    assert_eq!(
+        shown_cents(RunSpend {
+            units: 15_000_000,
+            partial: true,
+        }),
+        1
+    );
+}
+
+#[test]
+fn adversarial_invalid_ffi_tags_and_empty_slices_never_panic() {
+    for bad in [9u8, 42, 127, 255] {
+        assert!(!raw_may_report_tag(bad, "exec-1"));
+        assert!(!raw_may_report_tag(bad, ""));
+    }
+    assert_eq!(raw_authorize_tags(4, 0), 255);
+    assert_eq!(raw_authorize_tags(0, 13), 255);
+    assert_eq!(raw_authorize_tags(255, 255), 255);
+    assert_eq!(dot_u32_simd(&[], &[]), 0);
+    assert_eq!(dot_u32_simd(&[1, 2, 3], &[]), 0);
+    assert_eq!(dot_u32_simd(&[], &[1, 2, 3]), 0);
+}
+
+#[test]
+fn neon_dot_u32_simd_bit_exact_parity_and_perf() {
+    for len in [0usize, 1, 3, 4, 15, 16, 17, 31, 32, 33, 1024, 65_537] {
+        let a: Vec<u32> = (0..len)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761).wrapping_add(7))
+            .collect();
+        let b: Vec<u32> = (0..len)
+            .map(|i| (i as u32).wrapping_mul(1_013_904_223).wrapping_add(3))
+            .collect();
+        let expected = rust_ref_dot_u32(&a, &b);
+        let got = dot_u32_simd(&a, &b);
+        assert_eq!(got, expected, "SIMD dot mismatch at len={len}");
+    }
+    // Mismatched slice lengths must take min(a.len(), b.len()) safely.
+    let a: Vec<u32> = (1..=25).collect();
+    let b: Vec<u32> = (10..=28).collect();
+    assert_eq!(dot_u32_simd(&a, &b), rust_ref_dot_u32(&a, &b));
+
+    // Apples-to-apples timing diagnostic (visible with --nocapture, guarded with black_box).
+    let n = 1_000_000usize;
+    let iters = 50u32;
+    let a: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(3) ^ 0x5a5a).collect();
+    let b: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(7) ^ 0xa5a5).collect();
+    // Warm up both implementations so cache state is identical.
+    assert_eq!(dot_u32_simd(&a, &b), rust_ref_dot_u32(&a, &b));
+
+    let t0 = Instant::now();
+    let mut s_kova = 0u64;
+    for _ in 0..iters {
+        s_kova = s_kova.wrapping_add(dot_u32_simd(black_box(&a), black_box(&b)));
+    }
+    let dt_kova = t0.elapsed();
+
+    let t1 = Instant::now();
+    let mut s_rust = 0u64;
+    for _ in 0..iters {
+        s_rust = s_rust.wrapping_add(rust_ref_dot_u32(black_box(&a), black_box(&b)));
+    }
+    let dt_rust = t1.elapsed();
+    assert_eq!(black_box(s_kova), black_box(s_rust));
+
+    // L1/L2-hot compute-bound dot (65_536 u32 = 512 KB total working set, 2000 iters).
+    let n_hot = 65_536usize;
+    let iters_hot = 2000u32;
+    let ah = &a[..n_hot];
+    let bh = &b[..n_hot];
+    assert_eq!(dot_u32_simd(ah, bh), rust_ref_dot_u32(ah, bh));
+
+    let t2 = Instant::now();
+    let mut sh_kova = 0u64;
+    for _ in 0..iters_hot {
+        sh_kova = sh_kova.wrapping_add(dot_u32_simd(black_box(ah), black_box(bh)));
+    }
+    let dth_kova = t2.elapsed();
+
+    let t3 = Instant::now();
+    let mut sh_rust = 0u64;
+    for _ in 0..iters_hot {
+        sh_rust = sh_rust.wrapping_add(rust_ref_dot_u32(black_box(ah), black_box(bh)));
+    }
+    let dth_rust = t3.elapsed();
+    assert_eq!(black_box(sh_kova), black_box(sh_rust));
+
+    // Single-call FFI policy latency (1M calls to proved may_report and validate_command_prefix).
+    let calls = 1_000_000u32;
+    let t4 = Instant::now();
+    let mut ok_cnt = 0u64;
+    for _ in 0..calls {
+        if may_report(
+            black_box(StepAttemptState::Running),
+            false,
+            false,
+            Some(black_box("exec-1")),
+            Some(black_box("exec-1")),
+            black_box("exec-1"),
+        ) {
+            ok_cnt += 1;
+        }
+    }
+    let dt_policy = t4.elapsed();
+    assert_eq!(ok_cnt, u64::from(calls));
+
+    let t5 = Instant::now();
+    let mut cmd_ok = 0u64;
+    for _ in 0..calls {
+        if validate_command_prefix(black_box("cargo test --release")) {
+            cmd_ok += 1;
+        }
+    }
+    let dt_cmd = t5.elapsed();
+    assert_eq!(cmd_ok, u64::from(calls));
+
+    eprintln!(
+        "FFI dot 1M x {iters}: kova={:.2}ms vs rust={:.2}ms ({:.2}x)",
+        dt_kova.as_secs_f64() * 1000.0,
+        dt_rust.as_secs_f64() * 1000.0,
+        dt_kova.as_secs_f64() / dt_rust.as_secs_f64(),
+    );
+    eprintln!(
+        "FFI dot 64K x {iters_hot} (L2-hot): kova={:.2}ms vs rust={:.2}ms ({:.2}x)",
+        dth_kova.as_secs_f64() * 1000.0,
+        dth_rust.as_secs_f64() * 1000.0,
+        dth_kova.as_secs_f64() / dth_rust.as_secs_f64(),
+    );
+    eprintln!(
+        "FFI call latency (1M calls): may_report={:.1}ns/call, validate_command_prefix={:.1}ns/call",
+        dt_policy.as_secs_f64() * 1e9 / f64::from(calls),
+        dt_cmd.as_secs_f64() * 1e9 / f64::from(calls),
+    );
+}

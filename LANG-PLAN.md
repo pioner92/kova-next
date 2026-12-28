@@ -1,6 +1,6 @@
 # План: язык на базе Kova с контрактами и (при необходимости) мостом к C++
 
-Дата: 2026-12-28. Статус: **этапы 0–4 + фазы A, B, D и исправление всех 8 находок аудита завершены**. Корпус `kprove`: **124/124** (`0` ложных доказательств); `aq_pilot` — полноценный вертикальный срез AgentsQuarters (`aq_core` 45/45 `PROVED` на **Z3 5.5.0 + cvc5 1.5.0**, `580` VC, `33` сертификата `kprove-cert-v2`, `libs/sqlite` с линейным `TxToken`, `libs/yyjson` 0.13.0, loopback HTTP/1.1 сервер `489 KB` / `3.7–4.0 MiB RSS` / `8 000–9 764 req/s`, все 28/28 тестов под `--sanitize` и `--release`).
+Дата: 2026-12-28. Статус: **этапы 0–4 + фазы A, B, C, D, спринт инкрементальной верификации и исправление всех 8 находок аудита завершены**. Корпус `kprove`: **124/124** (`0` ложных доказательств); `aq_pilot` — полноценный вертикальный срез AgentsQuarters (`aq_core` 45/45 `PROVED` на **Z3 5.5.0 + cvc5 1.5.0**, `580` VC, `33` сертификата `kprove-cert-v2`, `libs/sqlite` с линейным `TxToken`, `libs/yyjson` 0.13.0, loopback HTTP/1.1 сервер `489 KB` / `3.7–4.0 MiB RSS` / `8 000–9 764 req/s`, все 28/28 тестов под `--sanitize` и `--release`); `rust_bridge` — автоматический мост Cargo `build.rs` → `export c fn` → `kova_proved` (`10/10` Z3+cvc5, `0` предупреждений `ffi-boundary-requires`, NEON `dot_u32_simd` **`0.92–1.02×` от Rust `-O3`** прямо через FFI).
 Главная целевая платформа: **Apple Silicon** (M3 Max: 10 P-ядер + 4 E-ядра, NEON 128 бит, без SVE/SME, линия кеша 128 байт).
 Проект отдельный от AgentsQuarters: код живёт в `~/Documents/lang`.
 
@@ -52,6 +52,7 @@ lang/
   libs/sqlite/       нативная обёртка SQLite3 (`import c`, WAL, `foreign_keys`, RAII, линейный `//@ must_consume TxToken`)
   libs/yyjson/       нативная обёртка MIT `yyjson 0.13.0` (`import c`, RAII `JsonDoc`/`JsonWriter`, `0` утечек под `--sanitize`)
   aq_pilot/          пилот AgentsQuarters (`core/` 45/45 Z3+cvc5, SQLite WAL, `ClientRegistry`, loopback HTTP/1.1, PILOT-REPORT.md)
+  rust_bridge/       автоматический мост Rust/Cargo (`build.rs` + Kova `export c fn` + `kprove-cert-v2` + `kova_proved`)
   kbind/             генератор моста C++ -> C ABI -> Kova (`clang++` AST JSON) + пример `kv_engine`
   corpus/            независимый корпус `124` файла (good/bad/unsupported/error + stage2)
   docs/contracts.md  язык контрактов, режимы CLI и архитектура kprove
@@ -190,7 +191,15 @@ lang/
 - **Фаза B (`libs/yyjson` + `aq_pilot` HTTP/1.1):** обёртка над MIT `yyjson 0.13.0` (`7/7` `--sanitize`, `31/31` `kprove --solver=both`), loopback HTTP/1.1 сервер (`GET /v1/health`, `POST /v1/authorize`, `POST /v1/report`, `POST /v1/message`, `10/10` функций `http_security.kova` доказаны Z3+cvc5), `ClientRegistry` для `LifecycleState`; релизный бинарник **`489 KB`**, пиковый RSS **`3.7–4.0 MiB`**, **`8 000–9 764 req/s`** по реальному loopback TCP + SQLite WAL.
 - **Фаза D (эргономика и документация):** `//@ modifies p.f1, p.f2` (фреймы для `mut`-структур внутри и у вызывающих), чистые предикаты в контрактах (`result.is_busy()`), обновлены `docs/contracts.md`, `docs/trust.md`, `aq_pilot/PILOT-REPORT.md`.
 - **Что осознанно НЕ делаем (чтобы не раздувать компилятор и не проседать по скорости):** свой model checker вместо Quint, алгебраические эффекты с runtime-хендлерами (оставляем zero-cost статические `//@ effects`), Kani-подобный BMC с float/unrolling, независимые proof-checkers / ARM64 translation validation и полную самоверификацию компилятора (P2-исследования, не для ежедневного флоу).
-- **Фаза C (отложена до реальной интеграции):** `build.rs` + C-ABI `export c fn` для смешанного проекта Rust + Kova.
+- **Фаза C (`rust_bridge/` — автоматическая интеграция с Cargo `build.rs` + `export c fn`) — ЗАВЕРШЕНА:**
+  - `rust_bridge/kova_ffi/` (`aq_bridge`): пакет Kova поверх `aq_pilot/core` без `fn main`, экспортирующий 7 C-ABI функций (`aq_bridge_abi_version`, S-12 `may_report`, AG-233 `authorize_action`, S-40 `validate_command_prefix`, US-75 `budget_reached` / `shown_cents`, M3 Max NEON `dot_u32_simd`) и 6 `export c const`; Kova сама собирает `libaq_bridge.a` (`609 KB`), `libaq_bridge.dylib` (`148 KB`) и `aq_bridge.h` (`3.1 KB`) с zero-copy `(ptr, len)` для `String` и `[]T`.
+  - **Формальная граница FFI (`10/10` Z3 + cvc5, `140` VC, `0` `ffi-boundary-requires`):** ни одна `export c fn` не имеет `//@ requires` — все функции доказаны для любых сырых входов со стороны C/Rust (включая невалидные `u8`-теги и пустые срезы); `kprove-cert-v2` (`2.6 KB`) запечатывает все 8 транзитивных файлов (`aq_bridge` + `aq_pilot/core`).
+  - `rust_bridge/rust_crate/` (`aq_kova_bridge`, 0 внешних крейтов): `build.rs` подписывается на `.kova`/`kova.toml` через `cargo:rerun-if-changed`, сверяет `#define AQ_BRIDGE_ABI_VERSION UINT32_C(1)` в сгенерированном `aq_bridge.h`, парсит линковочные флаги (`-lm`), поддерживает opt-in `AQ_KOVA_VERIFY=1` (`kprove --package --audit-callers`, жёстко роняет сборку при любом `AUDIT [ffi-boundary-requires]`) и `AQ_KOVA_PROVED=1` (`kova_proved` с `kprove-cert-v2`: **`verified=10 rejected_or_stale=0`**).
+  - **Инкрементальность (0 мс оверхеда на правки Rust):** правка `src/lib.rs` вообще не запускает `build.rs` (`0.35 с` чистый `rustc`); правка `bridge.kova` при `AQ_KOVA_PROVED=1` попадает в тёплый `kprove` fn-кеш и пересобирает + перелинковывает крейт за **`0.74 с`**.
+  - **Производительность через границу Rust → Kova FFI (`cargo test --release`, `black_box`, M3 Max, `7/7` parity-тестов и `clippy -D warnings`):**
+    - NEON `dot_u32_simd` (`1M × 50`): стоковая `kova` `17.13 мс` (`3.90×` Rust) → `kova_proved` **`3.72–3.97 мс`** vs Rust `-O3` **`3.66–3.88 мс`** (**`1.02×` Rust**, ускорение **`4.3–4.6×`**; цикл сжался с 91 до **20 ARM64-инструкций** с `4× mla.4s` и 0 проверок границ);
+    - NEON `dot_u32_simd` (`64K × 2000`, L2-hot): стоковая `kova` `38.41 мс` (`3.99×` Rust) → `kova_proved` **`9.52–10.51 мс`** vs Rust `-O3` **`10.36–11.06 мс`** (**`0.92–0.95×` — на 5–8% быстрее Rust `-O3` прямо через FFI!**);
+    - одиночный FFI-вызов политики (`1M` вызовов): `may_report` **`20.9 нс/вызов`**, `validate_command_prefix` **`24.4 нс/вызов`** (zero-copy `&str`, 0 аллокаций).
 
 ### Этап 5. Собственный компилятор
 

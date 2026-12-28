@@ -1,0 +1,179 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const EXPECTED_ABI_DEFINE: &str = "#define AQ_BRIDGE_ABI_VERSION UINT32_C(1)";
+
+fn watch_kova_tree(dir: &Path) {
+    let manifest = dir.join("kova.toml");
+    if manifest.is_file() {
+        println!("cargo:rerun-if-changed={}", manifest.display());
+    }
+    let src_dir = dir.join("src");
+    if let Ok(entries) = fs::read_dir(&src_dir) {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("kova"))
+            .collect();
+        paths.sort();
+        for p in paths {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
+}
+
+fn env_truthy(name: &str) -> bool {
+    matches!(
+        env::var(name).ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes")
+    )
+}
+
+fn main() {
+    for var in [
+        "AQ_KOVA_VERIFY",
+        "AQ_KOVA_PROVED",
+        "AQ_KOVA_SOLVER",
+        "KOVA_BIN",
+        "KOVA_PROVED_BIN",
+        "KOVA_PROVED_LOG",
+        "KPROVE_BIN",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let kova_ffi_dir = manifest_dir
+        .join("../kova_ffi")
+        .canonicalize()
+        .expect("locate rust_bridge/kova_ffi");
+    let aq_core_dir = manifest_dir
+        .join("../../aq_pilot/core")
+        .canonicalize()
+        .expect("locate aq_pilot/core");
+    let lang_root = manifest_dir
+        .join("../..")
+        .canonicalize()
+        .expect("locate lang root");
+
+    watch_kova_tree(&kova_ffi_dir);
+    watch_kova_tree(&aq_core_dir);
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let kova_out_dir = out_dir.join("kova_lib");
+    fs::create_dir_all(&kova_out_dir).expect("create OUT_DIR/kova_lib");
+
+    let use_proved = env_truthy("AQ_KOVA_PROVED");
+    let run_verify = use_proved || env_truthy("AQ_KOVA_VERIFY");
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    let is_release = profile == "release" || use_proved;
+
+    let cert_path = out_dir.join("aq_bridge.kproof");
+
+    if run_verify {
+        let kprove_bin = env::var("KPROVE_BIN").unwrap_or_else(|_| {
+            lang_root
+                .join("kprove/kova-out/release/kprove")
+                .display()
+                .to_string()
+        });
+        let solver = env::var("AQ_KOVA_SOLVER").unwrap_or_else(|_| "z3".to_string());
+        let mut cmd = Command::new(&kprove_bin);
+        cmd.arg("--package")
+            .arg("--audit-callers")
+            .arg(format!("--solver={solver}"));
+        if use_proved {
+            cmd.arg(format!("--emit-proof-cert={}", cert_path.display()));
+        }
+        cmd.arg(&kova_ffi_dir);
+
+        let output = cmd.output().unwrap_or_else(|e| {
+            panic!("failed to execute kprove at `{kprove_bin}`: {e}");
+        });
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            panic!("kprove verification failed for aq_bridge:\n{stdout}\n{stderr}");
+        }
+        if stdout.contains("AUDIT [ffi-boundary-requires]") {
+            panic!(
+                "kprove boundary audit found unproved FFI preconditions on export c fn:\n{stdout}"
+            );
+        }
+    }
+
+    let kova_bin = if use_proved {
+        env::var("KOVA_PROVED_BIN").unwrap_or_else(|_| {
+            lang_root
+                .join("kova_fork/src_work/kova-out/release/kova_proved")
+                .display()
+                .to_string()
+        })
+    } else {
+        env::var("KOVA_BIN").unwrap_or_else(|_| "kova".to_string())
+    };
+
+    let mut build_cmd = Command::new(&kova_bin);
+    build_cmd.current_dir(&kova_ffi_dir).arg("build");
+    if is_release {
+        build_cmd.arg("--release");
+    }
+    build_cmd.arg(format!("--out-dir={}", kova_out_dir.display()));
+    if use_proved {
+        build_cmd.env("KOVA_PROVED_CERT", &cert_path);
+        if env_truthy("KOVA_PROVED_LOG") {
+            build_cmd.env("KOVA_PROVED_LOG", "1");
+        }
+    }
+
+    let build_out = build_cmd.output().unwrap_or_else(|e| {
+        panic!("failed to execute `{kova_bin} build` in `{}`: {e}", kova_ffi_dir.display());
+    });
+    if !build_out.status.success() {
+        let stdout = String::from_utf8_lossy(&build_out.stdout);
+        let stderr = String::from_utf8_lossy(&build_out.stderr);
+        panic!("`{kova_bin} build` failed:\n{stdout}\n{stderr}");
+    }
+    if use_proved && env_truthy("KOVA_PROVED_LOG") {
+        let stderr = String::from_utf8_lossy(&build_out.stderr);
+        let verified_count = stderr
+            .lines()
+            .filter(|l| l.contains("kova-proved: verified cert"))
+            .count();
+        let rejected_count = stderr
+            .lines()
+            .filter(|l| l.contains("kova-proved:") && !l.contains("verified cert"))
+            .count();
+        println!(
+            "cargo:warning=kova_proved: verified={verified_count} rejected_or_stale={rejected_count}"
+        );
+    }
+
+    let header_path = kova_out_dir.join("aq_bridge.h");
+    let header_text = fs::read_to_string(&header_path)
+        .unwrap_or_else(|e| panic!("expected generated header `{}`: {e}", header_path.display()));
+    assert!(
+        header_text.contains(EXPECTED_ABI_DEFINE),
+        "ABI mismatch in `{}`: missing `{EXPECTED_ABI_DEFINE}`",
+        header_path.display()
+    );
+
+    println!("cargo:rustc-link-search=native={}", kova_out_dir.display());
+    println!("cargo:rustc-link-lib=static=aq_bridge");
+
+    // Forward any system libraries listed in the Kova header's `// Link libaq_bridge.a with ...` line.
+    for line in header_text.lines().take(5) {
+        if let Some(rest) = line.strip_prefix("// Link libaq_bridge.a with ") {
+            let before_comma = rest.split(',').next().unwrap_or(rest);
+            for tok in before_comma.split_whitespace() {
+                if let Some(lib) = tok.strip_prefix("-l") {
+                    let clean = lib.trim_end_matches('.');
+                    if !clean.is_empty() {
+                        println!("cargo:rustc-link-lib={clean}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,53 @@
+import std::testing
+
+test "aq_bridge exports match aq_core policies and reject invalid tags safely" {
+    testing::expect(aq_bridge_abi_version() == 1)
+
+    // S-12 may_report: state=1 (Running)
+    testing::expect(aq_bridge_may_report(1, false, false, true, "exec-1", true, "exec-1", "exec-1"))
+    testing::expect(!aq_bridge_may_report(1, true, false, true, "exec-1", true, "exec-1", "exec-1"))
+    testing::expect(
+        !aq_bridge_may_report(99, false, false, true, "exec-1", true, "exec-1", "exec-1"),
+    )
+
+    // AG-233 authorize_action: ProjectOrchestrator (1) -> DelegateTask (0) same project
+    testing::expect(
+        aq_bridge_authorize_action(1, true, "proj-a", false, 0, true, "proj-a")
+        == AQ_BRIDGE_AUTH_ALLOWED,
+    )
+    // Archived denied
+    testing::expect(
+        aq_bridge_authorize_action(1, true, "proj-a", true, 0, true, "proj-a")
+        == AQ_BRIDGE_AUTH_ARCHIVED,
+    )
+    // Cross-project denied for ProjectOrchestrator
+    testing::expect(
+        aq_bridge_authorize_action(1, true, "proj-a", false, 0, true, "proj-b")
+        == AQ_BRIDGE_AUTH_CROSS_PROJECT,
+    )
+    // Worker (2) cannot DelegateTask (0)
+    testing::expect(
+        aq_bridge_authorize_action(2, true, "proj-a", false, 0, true, "proj-a")
+        == AQ_BRIDGE_AUTH_INSUFFICIENT_KIND,
+    )
+    // Invalid tag safely returns 255
+    testing::expect(
+        aq_bridge_authorize_action(255, true, "proj-a", false, 0, true, "proj-a")
+        == AQ_BRIDGE_INVALID_TAG,
+    )
+
+    // S-40 validate_command_prefix (incl. Unicode)
+    testing::expect(aq_bridge_validate_command_prefix("cargo test".bytes()))
+    testing::expect(!aq_bridge_validate_command_prefix("git -c core.sshCommand=x".bytes()))
+    testing::expect(!aq_bridge_validate_command_prefix("".bytes()))
+
+    // US-75 RunSpend
+    testing::expect(!aq_bridge_budget_reached(9999999, false, 1))
+    testing::expect(aq_bridge_budget_reached(10000000, false, 1))
+    testing::expect(aq_bridge_shown_cents(15000000, false) == 2)
+
+    // NEON dot product (tail + SIMD loop)
+    let a: [5]u32 = [1, 2, 3, 4, 5]
+    let b: [5]u32 = [10, 20, 30, 40, 50]
+    testing::expect(aq_bridge_dot_u32_simd(a[0..], b[0..]) == 550)
+}

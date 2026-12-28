@@ -1,0 +1,246 @@
+//! C-ABI FFI bridge exporting Z3+cvc5-proved AgentsQuarters domain policies and a
+//! `kova_proved`-eligible M3 Max NEON kernel to Rust/Cargo (`Phase C`).
+//!
+//! Every `export c fn` in this module has ZERO `//@ requires` clauses and proves panic-freedom
+//! across ALL possible C/Rust inputs (including out-of-range raw tags and empty slices), so
+//! `kprove --audit-callers` reports zero `ffi-boundary-requires` obligations.
+
+import aq_core
+
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 1
+export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
+export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
+export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
+export c const AQ_BRIDGE_AUTH_NEEDS_PROJECT: u8 = 3
+export c const AQ_BRIDGE_AUTH_INSUFFICIENT_KIND: u8 = 4
+export c const AQ_BRIDGE_INVALID_TAG: u8 = 255
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == AQ_BRIDGE_ABI_VERSION
+export c fn aq_bridge_abi_version() u32 {
+    return AQ_BRIDGE_ABI_VERSION
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 8 ==> result == null
+//@ ensures tag <= 8 ==> result != null
+//@ ensures (result == StepAttemptState.Running) <==> (tag == 1)
+fn decode_attempt_state(tag: u8) ?aq_core::StepAttemptState {
+    match tag {
+        0 => return aq_core::StepAttemptState.Entering
+        1 => return aq_core::StepAttemptState.Running
+        2 => return aq_core::StepAttemptState.Checking
+        3 => return aq_core::StepAttemptState.Waiting
+        4 => return aq_core::StepAttemptState.Completed
+        5 => return aq_core::StepAttemptState.Skipped
+        6 => return aq_core::StepAttemptState.Failed
+        7 => return aq_core::StepAttemptState.CancelledNotDelivered
+        8 => return aq_core::StepAttemptState.UnknownAfterRestart
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 3 ==> result == null
+//@ ensures tag <= 3 ==> result != null
+fn decode_agent_kind(tag: u8) ?aq_core::AgentKind {
+    match tag {
+        0 => return aq_core::AgentKind.PersonalAssistant
+        1 => return aq_core::AgentKind.ProjectOrchestrator
+        2 => return aq_core::AgentKind.Worker
+        3 => return aq_core::AgentKind.Ephemeral
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 12 ==> result == null
+//@ ensures tag <= 12 ==> result != null
+fn decode_agent_action(tag: u8) ?aq_core::AgentAction {
+    match tag {
+        0 => return aq_core::AgentAction.DelegateTask
+        1 => return aq_core::AgentAction.SpawnWorker
+        2 => return aq_core::AgentAction.SetUpAgents
+        3 => return aq_core::AgentAction.DeleteTeam
+        4 => return aq_core::AgentAction.ChangeSettings
+        5 => return aq_core::AgentAction.KeepColumns
+        6 => return aq_core::AgentAction.ReviewLessons
+        7 => return aq_core::AgentAction.GuideUser
+        8 => return aq_core::AgentAction.RecoverAgent
+        9 => return aq_core::AgentAction.EndWorkerSession
+        10 => return aq_core::AgentAction.RelayQuestion
+        11 => return aq_core::AgentAction.CrossProjectRead
+        12 => return aq_core::AgentAction.ReadProjectSummary
+        _ => return null
+    }
+}
+
+/// S-12 report gate exported to C/Rust with zero caller preconditions.
+/// Invalid `state_tag > 8` safely returns `false`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag != 1 ==> !result
+//@ ensures superseded ==> !result
+//@ ensures queued ==> !result
+//@ ensures (!has_assigned || !has_active) ==> !result
+export c fn aq_bridge_may_report(
+    state_tag: u8,
+    superseded: bool,
+    queued: bool,
+    has_assigned: bool,
+    assigned: String,
+    has_active: bool,
+    active: String,
+    caller: String,
+) bool {
+    let st: ?aq_core::StepAttemptState = decode_attempt_state(state_tag)
+    if st == null {
+        return false
+    }
+    let opt_assigned: ?String
+    if has_assigned {
+        opt_assigned = assigned
+    } else {
+        opt_assigned = null
+    }
+    let opt_active: ?String
+    if has_active {
+        opt_active = active
+    } else {
+        opt_active = null
+    }
+    return st.may_report(superseded, queued, opt_assigned, opt_active, caller)
+}
+
+/// AG-233 / AG-245 / K-8 authorization matrix exported to C/Rust with zero caller preconditions.
+/// Returns `0` (Allowed), `1` (Archived), `2` (CrossProjectDenied), `3` (NeedsProject),
+/// `4` (InsufficientKind), or `255` (invalid raw tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (kind_tag > 3 || action_tag > 12) ==> result == AQ_BRIDGE_INVALID_TAG
+//@ ensures (kind_tag <= 3 && action_tag <= 12 && archived) ==> result == AQ_BRIDGE_AUTH_ARCHIVED
+export c fn aq_bridge_authorize_action(
+    kind_tag: u8,
+    has_actor_project: bool,
+    actor_project: String,
+    archived: bool,
+    action_tag: u8,
+    has_target_project: bool,
+    target_project: String,
+) u8 {
+    let kind: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    let action: ?aq_core::AgentAction = decode_agent_action(action_tag)
+    if kind == null || action == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    let opt_actor: ?String
+    if has_actor_project {
+        opt_actor = actor_project
+    } else {
+        opt_actor = null
+    }
+    let opt_target: ?String
+    if has_target_project {
+        opt_target = target_project
+    } else {
+        opt_target = null
+    }
+    let decision: aq_core::AuthDecision = kind.authorize_action(
+        opt_actor,
+        archived,
+        action,
+        opt_target,
+    )
+    match decision.code {
+        aq_core::AuthDenyReason.Allowed => return AQ_BRIDGE_AUTH_ALLOWED
+        aq_core::AuthDenyReason.Archived => return AQ_BRIDGE_AUTH_ARCHIVED
+        aq_core::AuthDenyReason.CrossProjectDenied => return AQ_BRIDGE_AUTH_CROSS_PROJECT
+        aq_core::AuthDenyReason.NeedsProject => return AQ_BRIDGE_AUTH_NEEDS_PROJECT
+        aq_core::AuthDenyReason.InsufficientKind => return AQ_BRIDGE_AUTH_INSUFFICIENT_KIND
+    }
+}
+
+/// S-40 command prefix validator (Unicode scalar count <= 120, `git -` fence, zero alloc).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cmd.len() == 0 ==> !result
+export c fn aq_bridge_validate_command_prefix(cmd: []u8) bool {
+    return aq_core::validate_command_prefix(cmd)
+}
+
+/// US-75 exact budget threshold check (`>=` boundary proved by Z3 + cvc5).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures budget_cents == 0 ==> !result
+export c fn aq_bridge_budget_reached(units: u64, partial: bool, budget_cents: u32) bool {
+    let spend = aq_core::RunSpend{ units: units, partial: partial }
+    return spend.budget_reached(budget_cents)
+}
+
+/// US-75 display rounding to whole cents.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_shown_cents(units: u64, partial: bool) u64 {
+    let spend = aq_core::RunSpend{ units: units, partial: partial }
+    return spend.shown_cents()
+}
+
+/// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.
+/// Handles arbitrary lengths (takes `min(a.len(), b.len())`), zero heap allocation, and qualifies
+/// for `kova_proved` Stage 4 proof-gated check elision + NEON `mla.4s` codegen.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (a.len() == 0 || b.len() == 0) ==> result == 0
+export c fn aq_bridge_dot_u32_simd(a: []u32, b: []u32) u64 {
+    var n: usize = a.len()
+    if b.len() < n {
+        n = b.len()
+    }
+    if n == 0 {
+        return 0
+    }
+    var acc0: u32x4 = u32x4.filled(0)
+    var acc1: u32x4 = u32x4.filled(0)
+    var acc2: u32x4 = u32x4.filled(0)
+    var acc3: u32x4 = u32x4.filled(0)
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for n >= 16 && i <= n - 16 {
+        let a0: u32x4 = u32x4.load(a[i..<(i + 4)])
+        let b0: u32x4 = u32x4.load(b[i..<(i + 4)])
+        acc0 = acc0 +% (a0 *% b0)
+        let a1: u32x4 = u32x4.load(a[(i + 4)..<(i + 8)])
+        let b1: u32x4 = u32x4.load(b[(i + 4)..<(i + 8)])
+        acc1 = acc1 +% (a1 *% b1)
+        let a2: u32x4 = u32x4.load(a[(i + 8)..<(i + 12)])
+        let b2: u32x4 = u32x4.load(b[(i + 8)..<(i + 12)])
+        acc2 = acc2 +% (a2 *% b2)
+        let a3: u32x4 = u32x4.load(a[(i + 12)..<(i + 16)])
+        let b3: u32x4 = u32x4.load(b[(i + 12)..<(i + 16)])
+        acc3 = acc3 +% (a3 *% b3)
+        i += 16
+    }
+    var total: u32 = u32.wrap(((acc0 +% acc1) +% (acc2 +% acc3)).sum())
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        total = total +% (a[i] *% b[i])
+        i += 1
+    }
+    return u64(total)
+}
