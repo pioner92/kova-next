@@ -1,0 +1,266 @@
+//! Real AgentsQuarters V5b tool-policy cascade, LockedDeny ceiling, CAS patch guard,
+//! and BW-3 limited-run fencing (S-29, AG-40, BW-3).
+//!
+//! Ported from `crates/core/src/tool_policy/mod.rs`.
+//! Every function here is `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, and
+//! SMT-verified by `kprove` (Z3 + cvc5).
+
+import std
+
+pub enum ToolGroup implements std::Equality {
+    Orchestration,
+    AgentManagement,
+    QuotasAndStats,
+    Backlog,
+    Ideas,
+    Knowledge,
+    Documents,
+    DevCommands,
+    Worktrees,
+    Teams,
+    Automations,
+    WorkspaceEdit,
+    Settings,
+    BugReports,
+    BugReportReview,
+    ErrorLog,
+    Browser,
+}
+
+pub enum ToolPermission implements std::Equality {
+    Inherit,
+    Allow,
+    Deny,
+    LockedDeny,
+}
+
+pub enum ToolPolicyDecisionSource implements std::Equality {
+    Default,
+    Global,
+    Folder,
+    Project,
+    Role,
+    Agent,
+    Task,
+    Step,
+    SecurityCeiling,
+}
+
+pub struct ResolvedGroupDecision implements std::Equality {
+    pub allowed: bool,
+    pub permission: ToolPermission,
+    pub decided_by: ToolPolicyDecisionSource,
+    pub locked: bool,
+}
+
+pub enum PatchTransitionVerdict implements std::Equality {
+    Ok,
+    StaleExpected,
+    UnlockRequiresConfirmation,
+}
+
+/// S-29 default tool-group permission table by `AgentKind`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (group == ToolGroup.BugReportReview || group == ToolGroup.Browser) ==> result == ToolPermission.Deny
+//@ ensures (group == ToolGroup.Teams || group == ToolGroup.BugReports || group == ToolGroup.ErrorLog) ==> (result == ToolPermission.Allow <==> (kind == AgentKind.PersonalAssistant || kind == AgentKind.ProjectOrchestrator))
+//@ ensures (group == ToolGroup.Ideas || group == ToolGroup.Automations || group == ToolGroup.Settings) ==> (result == ToolPermission.Allow <==> (kind != AgentKind.Ephemeral))
+//@ ensures result == ToolPermission.Allow || result == ToolPermission.Deny
+pub fn (kind: AgentKind).default_tool_permission(group: ToolGroup) ToolPermission {
+    let leads: bool = kind == AgentKind.PersonalAssistant || kind == AgentKind.ProjectOrchestrator
+    match group {
+        ToolGroup.BugReportReview, ToolGroup.Browser => return ToolPermission.Deny
+        ToolGroup.Teams, ToolGroup.BugReports, ToolGroup.ErrorLog => {
+            if leads {
+                return ToolPermission.Allow
+            }
+            return ToolPermission.Deny
+        }
+        ToolGroup.Ideas, ToolGroup.Automations, ToolGroup.Settings => {
+            if kind != AgentKind.Ephemeral {
+                return ToolPermission.Allow
+            }
+            return ToolPermission.Deny
+        }
+        _ => return ToolPermission.Allow
+    }
+}
+
+/// Decodes raw scope tag (`1..=7` -> Global..Step; unknown falls back to `Default`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn decode_scope_source(tag: u8) ToolPolicyDecisionSource {
+    match tag {
+        1 => return ToolPolicyDecisionSource.Global
+        2 => return ToolPolicyDecisionSource.Folder
+        3 => return ToolPolicyDecisionSource.Project
+        4 => return ToolPolicyDecisionSource.Role
+        5 => return ToolPolicyDecisionSource.Agent
+        6 => return ToolPolicyDecisionSource.Task
+        7 => return ToolPolicyDecisionSource.Step
+        8 => return ToolPolicyDecisionSource.SecurityCeiling
+        _ => return ToolPolicyDecisionSource.Default
+    }
+}
+
+/// Decodes raw permission tag (`0`=Inherit, `1`=Allow, `2`=Deny, `3`=LockedDeny; unknown=Inherit).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag == 3 <==> result == ToolPermission.LockedDeny
+//@ ensures tag == 1 <==> result == ToolPermission.Allow
+//@ ensures tag == 2 <==> result == ToolPermission.Deny
+fn decode_tool_permission(tag: u8) ToolPermission {
+    match tag {
+        1 => return ToolPermission.Allow
+        2 => return ToolPermission.Deny
+        3 => return ToolPermission.LockedDeny
+        _ => return ToolPermission.Inherit
+    }
+}
+
+/// Resolves the effective decision for a single `ToolGroup` across cascade layers
+/// ordered from broadest scope to narrowest.
+///
+/// Proved security invariants (S-29):
+/// - Archived agents are ALWAYS `LockedDeny` by `SecurityCeiling`.
+/// - If ANY cascade layer sets `LockedDeny` (`3`), narrower layers can NEVER override it.
+/// - `allowed <==> (!archived && permission == Allow)` and `locked <==> (archived || permission == LockedDeny)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures archived ==> (!result.allowed && result.locked && result.permission == ToolPermission.LockedDeny && result.decided_by == ToolPolicyDecisionSource.SecurityCeiling)
+//@ ensures result.allowed <==> (!archived && result.permission == ToolPermission.Allow)
+//@ ensures result.locked <==> (archived || result.permission == ToolPermission.LockedDeny)
+//@ ensures (layer_scopes.len() == layer_perms.len() && (exists k in 0..<layer_perms.len(): layer_perms[k] == 3)) ==> (!result.allowed && result.locked && result.permission == ToolPermission.LockedDeny)
+pub fn (kind: AgentKind).resolve_group_cascade(
+    archived: bool,
+    group: ToolGroup,
+    layer_scopes: []u8,
+    layer_perms: []u8,
+) ResolvedGroupDecision {
+    if archived {
+        return ResolvedGroupDecision{
+            allowed: false,
+            permission: ToolPermission.LockedDeny,
+            decided_by: ToolPolicyDecisionSource.SecurityCeiling,
+            locked: true,
+        }
+    }
+    var n: usize = layer_scopes.len()
+    if layer_perms.len() < n {
+        n = layer_perms.len()
+    }
+    var decided_by: ToolPolicyDecisionSource = ToolPolicyDecisionSource.Default
+    var perm: ToolPermission = kind.default_tool_permission(group)
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant perm != ToolPermission.LockedDeny
+    //@ invariant forall j in 0..<i: layer_perms[j] != 3
+    //@ decreases n - i
+    for i < n {
+        let p: ToolPermission = decode_tool_permission(layer_perms[i])
+        if p == ToolPermission.LockedDeny {
+            return ResolvedGroupDecision{
+                allowed: false,
+                permission: ToolPermission.LockedDeny,
+                decided_by: decode_scope_source(layer_scopes[i]),
+                locked: true,
+            }
+        }
+        if p != ToolPermission.Inherit {
+            decided_by = decode_scope_source(layer_scopes[i])
+            perm = p
+        }
+        i += 1
+    }
+    return ResolvedGroupDecision{
+        allowed: perm == ToolPermission.Allow,
+        permission: perm,
+        decided_by: decided_by,
+        locked: false,
+    }
+}
+
+/// AG-40 / S-29: merges a narrower permission layer onto `base`, never weakening `LockedDeny`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures base == ToolPermission.LockedDeny ==> result == ToolPermission.LockedDeny
+//@ ensures layer == ToolPermission.Inherit ==> result == base
+//@ ensures (base != ToolPermission.LockedDeny && layer != ToolPermission.Inherit) ==> result == layer
+pub fn (base: ToolPermission).merge_permission_preserving_lock(
+    layer: ToolPermission,
+) ToolPermission {
+    if layer == ToolPermission.Inherit {
+        return base
+    }
+    if base == ToolPermission.LockedDeny {
+        return ToolPermission.LockedDeny
+    }
+    return layer
+}
+
+/// S-29 CAS & revision-bound explicit unlock check for a single group in `apply_tool_policy_patch`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (cur != exp) ==> result == PatchTransitionVerdict.StaleExpected
+//@ ensures (cur == exp && cur == ToolPermission.LockedDeny && next != ToolPermission.LockedDeny && (!unlock_confirmed || !rev_matches)) ==> result == PatchTransitionVerdict.UnlockRequiresConfirmation
+//@ ensures result == PatchTransitionVerdict.Ok <==> (cur == exp && (cur != ToolPermission.LockedDeny || next == ToolPermission.LockedDeny || (unlock_confirmed && rev_matches)))
+pub fn (cur: ToolPermission).check_patch_group_transition(
+    exp: ToolPermission,
+    next: ToolPermission,
+    unlock_confirmed: bool,
+    rev_matches: bool,
+) PatchTransitionVerdict {
+    if cur != exp {
+        return PatchTransitionVerdict.StaleExpected
+    }
+    if cur == ToolPermission.LockedDeny && next != ToolPermission.LockedDeny {
+        if !unlock_confirmed || !rev_matches {
+            return PatchTransitionVerdict.UnlockRequiresConfirmation
+        }
+    }
+    return PatchTransitionVerdict.Ok
+}
+
+/// BW-3 / S-29: effective group allowance under `archived` and optional `RunLimits`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures archived ==> !result
+//@ ensures (has_limits && group == ToolGroup.Browser) ==> !result
+//@ ensures (has_limits && group == ToolGroup.WorkspaceEdit && !limits_allow_edits) ==> !result
+//@ ensures result <==> (!archived && group_allowed && !(has_limits && (group == ToolGroup.Browser || (group == ToolGroup.WorkspaceEdit && !limits_allow_edits))))
+pub fn is_group_allowed_with_limits(
+    archived: bool,
+    has_limits: bool,
+    limits_allow_edits: bool,
+    group: ToolGroup,
+    group_allowed: bool,
+) bool {
+    if archived {
+        return false
+    }
+    if has_limits {
+        if group == ToolGroup.Browser {
+            return false
+        }
+        if group == ToolGroup.WorkspaceEdit && !limits_allow_edits {
+            return false
+        }
+    }
+    return group_allowed
+}
+
+/// Validates that only a human operator may mutate tool policies.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> actor_is_human
+pub fn validate_policy_mutation(actor_is_human: bool) bool {
+    return actor_is_human
+}

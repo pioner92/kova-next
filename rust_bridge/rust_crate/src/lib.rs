@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 3;
+pub const EXPECTED_ABI_VERSION: u32 = 4;
 
 mod ffi {
     use std::ffi::c_char;
@@ -54,6 +54,39 @@ mod ffi {
             limits_allow_edits: bool,
         ) -> u8;
         pub fn aq_bridge_allows_writing_commands(access_tag: u8) -> bool;
+
+        pub fn aq_bridge_default_tool_permission(kind_tag: u8, group_tag: u8) -> u8;
+        pub fn aq_bridge_resolve_group_cascade(
+            kind_tag: u8,
+            archived: bool,
+            group_tag: u8,
+            layer_scopes: *const u8,
+            layer_scopes_len: usize,
+            layer_perms: *const u8,
+            layer_perms_len: usize,
+        ) -> u16;
+        pub fn aq_bridge_merge_permission(base_tag: u8, layer_tag: u8) -> u8;
+        pub fn aq_bridge_check_patch_transition(
+            cur_tag: u8,
+            exp_tag: u8,
+            next_tag: u8,
+            unlock_confirmed: bool,
+            rev_matches: bool,
+        ) -> u8;
+        pub fn aq_bridge_is_group_allowed_with_limits(
+            archived: bool,
+            has_limits: bool,
+            limits_allow_edits: bool,
+            group_tag: u8,
+            group_allowed: bool,
+        ) -> bool;
+        pub fn aq_bridge_validate_policy_mutation(actor_is_human: bool) -> bool;
+        pub fn aq_bridge_core_tool_binding(
+            trimmed: *const c_char,
+            trimmed_len: usize,
+            trimmed_bytes: *const u8,
+            trimmed_bytes_len: usize,
+        ) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -156,6 +189,73 @@ pub enum WorkspaceAccess {
     Review,
     ReadOnly,
     Limited { allow_edits: bool },
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolGroup {
+    Orchestration = 0,
+    AgentManagement = 1,
+    QuotasAndStats = 2,
+    Backlog = 3,
+    Ideas = 4,
+    Knowledge = 5,
+    Documents = 6,
+    DevCommands = 7,
+    Worktrees = 8,
+    Teams = 9,
+    Automations = 10,
+    WorkspaceEdit = 11,
+    Settings = 12,
+    BugReports = 13,
+    BugReportReview = 14,
+    ErrorLog = 15,
+    Browser = 16,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPermission {
+    Inherit = 0,
+    Allow = 1,
+    Deny = 2,
+    LockedDeny = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPolicyDecisionSource {
+    Default = 0,
+    Global = 1,
+    Folder = 2,
+    Project = 3,
+    Role = 4,
+    Agent = 5,
+    Task = 6,
+    Step = 7,
+    SecurityCeiling = 8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGroupDecision {
+    pub allowed: bool,
+    pub permission: ToolPermission,
+    pub decided_by: ToolPolicyDecisionSource,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchTransitionVerdict {
+    Ok,
+    StaleExpected,
+    UnlockRequiresConfirmation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreToolBinding {
+    AlwaysOnCore,
+    Group(ToolGroup),
+    Unregistered,
 }
 
 pub fn abi_version() -> u32 {
@@ -333,6 +433,160 @@ pub fn allows_writing_commands(access: WorkspaceAccess) -> bool {
         WorkspaceAccess::Limited { allow_edits: true } => 5,
     };
     unsafe { ffi::aq_bridge_allows_writing_commands(tag) }
+}
+
+fn decode_perm(code: u8) -> ToolPermission {
+    match code {
+        1 => ToolPermission::Allow,
+        2 => ToolPermission::Deny,
+        3 => ToolPermission::LockedDeny,
+        _ => ToolPermission::Inherit,
+    }
+}
+
+fn decode_source(code: u8) -> ToolPolicyDecisionSource {
+    match code {
+        1 => ToolPolicyDecisionSource::Global,
+        2 => ToolPolicyDecisionSource::Folder,
+        3 => ToolPolicyDecisionSource::Project,
+        4 => ToolPolicyDecisionSource::Role,
+        5 => ToolPolicyDecisionSource::Agent,
+        6 => ToolPolicyDecisionSource::Task,
+        7 => ToolPolicyDecisionSource::Step,
+        8 => ToolPolicyDecisionSource::SecurityCeiling,
+        _ => ToolPolicyDecisionSource::Default,
+    }
+}
+
+/// Calls the Z3+cvc5-proved S-29 default tool-group permission table in Kova.
+pub fn default_tool_permission(kind: AgentKind, group: ToolGroup) -> ToolPermission {
+    let code = unsafe { ffi::aq_bridge_default_tool_permission(kind as u8, group as u8) };
+    match code {
+        1 => ToolPermission::Allow,
+        _ => ToolPermission::Deny,
+    }
+}
+
+/// Calls the Z3+cvc5-proved S-29 cascade resolver (with `LockedDeny` & `SecurityCeiling` proofs).
+pub fn resolve_group_cascade(
+    kind: AgentKind,
+    archived: bool,
+    group: ToolGroup,
+    layer_scopes: &[u8],
+    layer_perms: &[u8],
+) -> ResolvedGroupDecision {
+    let packed = unsafe {
+        ffi::aq_bridge_resolve_group_cascade(
+            kind as u8,
+            archived,
+            group as u8,
+            layer_scopes.as_ptr(),
+            layer_scopes.len(),
+            layer_perms.as_ptr(),
+            layer_perms.len(),
+        )
+    };
+    let src = decode_source((packed >> 4) as u8);
+    let perm = decode_perm(((packed >> 1) & 0x7) as u8);
+    let allowed = (packed & 1) != 0;
+    ResolvedGroupDecision {
+        allowed,
+        permission: perm,
+        decided_by: src,
+        locked: perm == ToolPermission::LockedDeny,
+    }
+}
+
+/// Calls the Z3+cvc5-proved AG-40/S-29 lock-preserving permission merge in Kova.
+pub fn merge_permission_preserving_lock(
+    base: ToolPermission,
+    layer: ToolPermission,
+) -> ToolPermission {
+    let code = unsafe { ffi::aq_bridge_merge_permission(base as u8, layer as u8) };
+    decode_perm(code)
+}
+
+/// Calls the Z3+cvc5-proved S-29 CAS & revision-bound unlock transition check in Kova.
+pub fn check_patch_group_transition(
+    cur: ToolPermission,
+    exp: ToolPermission,
+    next: ToolPermission,
+    unlock_confirmed: bool,
+    rev_matches: bool,
+) -> PatchTransitionVerdict {
+    let code = unsafe {
+        ffi::aq_bridge_check_patch_transition(
+            cur as u8,
+            exp as u8,
+            next as u8,
+            unlock_confirmed,
+            rev_matches,
+        )
+    };
+    match code {
+        0 => PatchTransitionVerdict::Ok,
+        1 => PatchTransitionVerdict::StaleExpected,
+        _ => PatchTransitionVerdict::UnlockRequiresConfirmation,
+    }
+}
+
+/// Calls the Z3+cvc5-proved BW-3/S-29 limited-run group allowance check in Kova.
+pub fn is_group_allowed_with_limits(
+    archived: bool,
+    has_limits: bool,
+    limits_allow_edits: bool,
+    group: ToolGroup,
+    group_allowed: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_is_group_allowed_with_limits(
+            archived,
+            has_limits,
+            limits_allow_edits,
+            group as u8,
+            group_allowed,
+        )
+    }
+}
+
+/// Calls the Z3+cvc5-proved policy mutation operator check in Kova.
+pub fn validate_policy_mutation(actor_is_human: bool) -> bool {
+    unsafe { ffi::aq_bridge_validate_policy_mutation(actor_is_human) }
+}
+
+/// Calls the Z3+cvc5-proved fail-closed MCP tool-name classifier in Kova.
+pub fn core_tool_binding(tool_name: &str) -> CoreToolBinding {
+    let trimmed = tool_name.trim();
+    let bytes = trimmed.as_bytes();
+    let code = unsafe {
+        ffi::aq_bridge_core_tool_binding(
+            bytes.as_ptr().cast::<c_char>(),
+            bytes.len(),
+            bytes.as_ptr(),
+            bytes.len(),
+        )
+    };
+    match code {
+        0 => CoreToolBinding::Group(ToolGroup::Orchestration),
+        1 => CoreToolBinding::Group(ToolGroup::AgentManagement),
+        2 => CoreToolBinding::Group(ToolGroup::QuotasAndStats),
+        3 => CoreToolBinding::Group(ToolGroup::Backlog),
+        4 => CoreToolBinding::Group(ToolGroup::Ideas),
+        5 => CoreToolBinding::Group(ToolGroup::Knowledge),
+        6 => CoreToolBinding::Group(ToolGroup::Documents),
+        7 => CoreToolBinding::Group(ToolGroup::DevCommands),
+        8 => CoreToolBinding::Group(ToolGroup::Worktrees),
+        9 => CoreToolBinding::Group(ToolGroup::Teams),
+        10 => CoreToolBinding::Group(ToolGroup::Automations),
+        11 => CoreToolBinding::Group(ToolGroup::WorkspaceEdit),
+        12 => CoreToolBinding::Group(ToolGroup::Settings),
+        13 => CoreToolBinding::Group(ToolGroup::BugReports),
+        14 => CoreToolBinding::Group(ToolGroup::BugReportReview),
+        15 => CoreToolBinding::Group(ToolGroup::ErrorLog),
+        16 => CoreToolBinding::Group(ToolGroup::Browser),
+        17 => CoreToolBinding::AlwaysOnCore,
+        _ => CoreToolBinding::Unregistered,
+    }
 }
 
 /// Calls the Z3+cvc5-proved M3 Max 4-way NEON `u32x4` dot product in Kova.

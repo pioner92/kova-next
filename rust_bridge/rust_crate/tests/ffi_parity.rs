@@ -2,12 +2,16 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use aq_kova_bridge::{
-    abi_version, allows_writing_commands, authorize_action, budget_reached, dot_u32_simd,
-    looks_like_secret, may_report, permission_strictest, raw_authorize_tags, raw_may_report_tag,
-    raw_step_attempt_has_ended_tag, raw_team_run_is_terminal_tag, resolve_workspace_access,
-    shown_cents, step_attempt_has_ended, team_run_is_terminal, validate_command_prefix,
-    validate_secret_name, AgentAction, AgentKind, AuthDenyReason, PermissionMode, RunSpend,
-    SecretShape, StepAttemptState, TeamRunState, WorkspaceAccess, EXPECTED_ABI_VERSION,
+    abi_version, allows_writing_commands, authorize_action, budget_reached,
+    check_patch_group_transition, core_tool_binding, default_tool_permission, dot_u32_simd,
+    is_group_allowed_with_limits, looks_like_secret, may_report, merge_permission_preserving_lock,
+    permission_strictest, raw_authorize_tags, raw_may_report_tag, raw_step_attempt_has_ended_tag,
+    raw_team_run_is_terminal_tag, resolve_group_cascade, resolve_workspace_access, shown_cents,
+    step_attempt_has_ended, team_run_is_terminal, validate_command_prefix,
+    validate_policy_mutation, validate_secret_name, AgentAction, AgentKind, AuthDenyReason,
+    CoreToolBinding, PatchTransitionVerdict, PermissionMode, RunSpend, SecretShape,
+    StepAttemptState, TeamRunState, ToolGroup, ToolPermission, ToolPolicyDecisionSource,
+    WorkspaceAccess, EXPECTED_ABI_VERSION,
 };
 
 fn rust_ref_dot_u32(a: &[u32], b: &[u32]) -> u64 {
@@ -57,6 +61,75 @@ fn lb105_secret_shapes_and_run_limits_abi_v3() {
     assert!(allows_writing_commands(WorkspaceAccess::Limited {
         allow_edits: false
     }));
+}
+
+#[test]
+fn s29_tool_policy_cascade_and_catalog_abi_v4() {
+    assert_eq!(
+        default_tool_permission(AgentKind::Worker, ToolGroup::Teams),
+        ToolPermission::Deny
+    );
+    assert_eq!(
+        default_tool_permission(AgentKind::ProjectOrchestrator, ToolGroup::Teams),
+        ToolPermission::Allow
+    );
+    let locked = resolve_group_cascade(
+        AgentKind::Worker,
+        false,
+        ToolGroup::DevCommands,
+        &[1, 3, 5],
+        &[3, 1, 1],
+    );
+    assert!(!locked.allowed);
+    assert!(locked.locked);
+    assert_eq!(locked.permission, ToolPermission::LockedDeny);
+    assert_eq!(locked.decided_by, ToolPolicyDecisionSource::Global);
+
+    assert_eq!(
+        merge_permission_preserving_lock(ToolPermission::LockedDeny, ToolPermission::Allow),
+        ToolPermission::LockedDeny
+    );
+    assert_eq!(
+        check_patch_group_transition(
+            ToolPermission::LockedDeny,
+            ToolPermission::LockedDeny,
+            ToolPermission::Allow,
+            false,
+            true
+        ),
+        PatchTransitionVerdict::UnlockRequiresConfirmation
+    );
+    assert_eq!(
+        check_patch_group_transition(
+            ToolPermission::LockedDeny,
+            ToolPermission::LockedDeny,
+            ToolPermission::Allow,
+            true,
+            true
+        ),
+        PatchTransitionVerdict::Ok
+    );
+    assert!(!is_group_allowed_with_limits(
+        false,
+        true,
+        true,
+        ToolGroup::Browser,
+        true
+    ));
+    assert!(validate_policy_mutation(true));
+    assert!(!validate_policy_mutation(false));
+    assert_eq!(
+        core_tool_binding(" app_map "),
+        CoreToolBinding::AlwaysOnCore
+    );
+    assert_eq!(
+        core_tool_binding("backlog_list"),
+        CoreToolBinding::Group(ToolGroup::Backlog)
+    );
+    assert_eq!(
+        core_tool_binding("unknown_tool"),
+        CoreToolBinding::Unregistered
+    );
 }
 
 #[test]

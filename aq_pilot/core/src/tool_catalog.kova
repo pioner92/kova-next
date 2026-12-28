@@ -1,0 +1,268 @@
+//! Fail-closed MCP tool-name -> `CoreToolBinding` classifier.
+//!
+//! Ported from `crates/core/src/tool_policy/catalog.rs::core_tool_binding`.
+//! Zero heap allocations (`//@ no_alloc`), panic-free (`//@ no_panic`), pure (`//@ effects pure`),
+//! Unicode-whitespace trimmed, and 100% SMT-verified by `kprove` (Z3 + cvc5).
+
+import std
+
+pub enum CoreToolBinding implements std::Equality {
+    AlwaysOnCore,
+    Group {
+        group: ToolGroup,
+    },
+    Unregistered,
+}
+
+/// Checks whether `bs[lo..<hi]` starts with a 4-byte ASCII prefix `(a,b,c,d)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn pfx4(bs: []u8, lo: usize, hi: usize, a: u8, b: u8, c: u8, d: u8) bool {
+    return hi - lo >= 4 && bs[lo] == a && bs[lo + 1] == b && bs[lo + 2] == c && bs[lo + 3] == d
+}
+
+/// Checks whether `bs[lo..<hi]` starts with a 5-byte ASCII prefix.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn pfx5(bs: []u8, lo: usize, hi: usize, a: u8, b: u8, c: u8, d: u8, e: u8) bool {
+    return pfx4(bs, lo, hi, a, b, c, d) && hi - lo >= 5 && bs[lo + 4] == e
+}
+
+/// Checks whether `bs[lo..<hi]` starts with a 6-byte ASCII prefix.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn pfx6(bs: []u8, lo: usize, hi: usize, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) bool {
+    return pfx5(bs, lo, hi, a, b, c, d, e) && hi - lo >= 6 && bs[lo + 5] == f
+}
+
+/// Checks whether `bs[lo..<hi]` starts with a 7-byte ASCII prefix.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn pfx7(bs: []u8, lo: usize, hi: usize, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8) bool {
+    return pfx6(bs, lo, hi, a, b, c, d, e, f) && hi - lo >= 7 && bs[lo + 6] == g
+}
+
+/// Checks whether `bs[lo..<hi]` starts with an 8-byte ASCII prefix.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn pfx8(
+    bs: []u8,
+    lo: usize,
+    hi: usize,
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: u8,
+    g: u8,
+    h: u8,
+) bool {
+    return pfx7(bs, lo, hi, a, b, c, d, e, f, g) && hi - lo >= 8 && bs[lo + 7] == h
+}
+
+/// Exact tool-name matches (`AlwaysOnCore` allowlist and fixed named tools).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name == "" ==> result == null
+//@ ensures (name == "app_map" || name == "capabilities_get" || name == "session_update" || name == "roles_list" || name == "projects_list") ==> result == CoreToolBinding.AlwaysOnCore
+fn exact_core_tool_binding(name: String) ?CoreToolBinding {
+    if (
+        name == "app_map"
+        || name == "capabilities_get"
+        || name == "session_update"
+        || name == "roles_list"
+        || name == "projects_list"
+    ) {
+        return CoreToolBinding.AlwaysOnCore
+    }
+    if name == "quotas_get" || name == "project_stats_get" {
+        return CoreToolBinding.Group{ group: ToolGroup.QuotasAndStats }
+    }
+    if (
+        name == "agents_list_project"
+        || name == "agents_get"
+        || name == "agents_save"
+        || name == "agents_close"
+        || name == "agents_end_session"
+        || name == "agents_set_auto_end"
+        || name == "projects_save"
+        || name == "roles_get"
+        || name == "roles_save"
+        || name == "agents_recover"
+        || name == "assistants_list"
+        || name == "assistant_create"
+    ) {
+        return CoreToolBinding.Group{ group: ToolGroup.AgentManagement }
+    }
+    if name == "settings_get" || name == "settings_set" {
+        return CoreToolBinding.Group{ group: ToolGroup.Settings }
+    }
+    if (
+        name == "agents_restart_prepare"
+        || name == "agents_restart"
+        || name == "agents_restart_receipt"
+        || name == "agents_context"
+        || name == "delegate_task"
+        || name == "task_delegate"
+        || name == "delegation_status"
+        || name == "delegation_update"
+        || name == "delegations_list"
+        || name == "ask_user"
+        || name == "notify_user"
+        || name == "decisions_list"
+        || name == "decision_answer"
+        || name == "mail_send"
+        || name == "mail_inbox"
+        || name == "mail_reply"
+        || name == "agent_mail_send"
+        || name == "agent_mail_read"
+    ) {
+        return CoreToolBinding.Group{ group: ToolGroup.Orchestration }
+    }
+    if name == "view_present" || name == "window_open" {
+        return CoreToolBinding.Group{ group: ToolGroup.Documents }
+    }
+    if name == "secrets_list" {
+        return CoreToolBinding.Group{ group: ToolGroup.DevCommands }
+    }
+    if name == "bug_report_file" {
+        return CoreToolBinding.Group{ group: ToolGroup.BugReports }
+    }
+    if name == "bug_reports_list" || name == "bug_reports_get" || name == "bug_reports_settle" {
+        return CoreToolBinding.Group{ group: ToolGroup.BugReportReview }
+    }
+    if name == "errors_list" {
+        return CoreToolBinding.Group{ group: ToolGroup.ErrorLog }
+    }
+    if name == "pr_watch" || name == "pr_status" {
+        return CoreToolBinding.Group{ group: ToolGroup.Backlog }
+    }
+    return null
+}
+
+/// Prefix-family matches on already-trimmed bytes `bs[lo..<hi]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures hi - lo < 5 ==> result == CoreToolBinding.Unregistered
+fn prefix_core_tool_binding(bs: []u8, lo: usize, hi: usize) CoreToolBinding {
+    let len: usize = hi - lo
+    if len < 5 {
+        return CoreToolBinding.Unregistered
+    }
+    let b0: u8 = bs[lo]
+    if b0 == 98 {
+        // "backlog_"
+        if pfx8(bs, lo, hi, 98, 97, 99, 107, 108, 111, 103, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Backlog }
+        }
+    } else if b0 == 116 {
+        // "todos_", "team_", "trigger_"
+        if pfx6(bs, lo, hi, 116, 111, 100, 111, 115, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Backlog }
+        }
+        if pfx5(bs, lo, hi, 116, 101, 97, 109, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Teams }
+        }
+        if pfx8(bs, lo, hi, 116, 114, 105, 103, 103, 101, 114, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Automations }
+        }
+    } else if b0 == 105 {
+        // "ideas_"
+        if pfx6(bs, lo, hi, 105, 100, 101, 97, 115, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Ideas }
+        }
+    } else if b0 == 109 {
+        // "memory_"
+        if pfx7(bs, lo, hi, 109, 101, 109, 111, 114, 121, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Knowledge }
+        }
+    } else if b0 == 110 {
+        // "notes_"
+        if pfx6(bs, lo, hi, 110, 111, 116, 101, 115, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Knowledge }
+        }
+    } else if b0 == 112 {
+        // "prompts_"
+        if pfx8(bs, lo, hi, 112, 114, 111, 109, 112, 116, 115, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Knowledge }
+        }
+    } else if b0 == 115 {
+        // "skills_"
+        if pfx7(bs, lo, hi, 115, 107, 105, 108, 108, 115, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Knowledge }
+        }
+    } else if b0 == 108 {
+        // "library_", "lessons_"
+        if pfx8(bs, lo, hi, 108, 105, 98, 114, 97, 114, 121, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Knowledge }
+        }
+        if pfx8(bs, lo, hi, 108, 101, 115, 115, 111, 110, 115, 95) {
+            return CoreToolBinding.Group{ group: ToolGroup.Knowledge }
+        }
+    } else if b0 == 99 {
+        // "commands_" (9 bytes) or "conversations_" (14 bytes)
+        if len >= 9 && pfx8(bs, lo, hi, 99, 111, 109, 109, 97, 110, 100, 115) && bs[lo + 8] == 95 {
+            return CoreToolBinding.Group{ group: ToolGroup.DevCommands }
+        }
+        if (
+            len >= 14
+            && pfx8(bs, lo, hi, 99, 111, 110, 118, 101, 114, 115, 97)
+            && bs[lo + 8] == 116
+            && bs[lo + 9] == 105
+            && bs[lo + 10] == 111
+            && bs[lo + 11] == 110
+            && bs[lo + 12] == 115
+            && bs[lo + 13] == 95
+        ) {
+            return CoreToolBinding.Group{ group: ToolGroup.Knowledge }
+        }
+    } else if b0 == 100 {
+        // "documents_" (10 bytes)
+        if (
+            len >= 10
+            && pfx8(bs, lo, hi, 100, 111, 99, 117, 109, 101, 110, 116)
+            && bs[lo + 8] == 115
+            && bs[lo + 9] == 95
+        ) {
+            return CoreToolBinding.Group{ group: ToolGroup.Documents }
+        }
+    } else if b0 == 119 {
+        // "worktree_" (9 bytes)
+        if (
+            len >= 9 && pfx8(bs, lo, hi, 119, 111, 114, 107, 116, 114, 101, 101) && bs[lo + 8] == 95
+        ) {
+            return CoreToolBinding.Group{ group: ToolGroup.Worktrees }
+        }
+    }
+    return CoreToolBinding.Unregistered
+}
+
+/// Fail-closed MCP tool classifier given an already-trimmed tool name (`trimmed`, `trimmed_bytes`).
+/// Guarantees: empty names and unknown names fail closed to `CoreToolBinding.Unregistered`;
+/// the 5 introspection tools always map to `CoreToolBinding.AlwaysOnCore`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures trimmed_bytes.len() == 0 && trimmed == "" ==> result == CoreToolBinding.Unregistered
+//@ ensures (trimmed == "app_map" || trimmed == "capabilities_get" || trimmed == "session_update" || trimmed == "roles_list" || trimmed == "projects_list") ==> result == CoreToolBinding.AlwaysOnCore
+pub fn core_tool_binding_trimmed(trimmed: String, trimmed_bytes: []u8) CoreToolBinding {
+    let exact: ?CoreToolBinding = exact_core_tool_binding(trimmed)
+    if exact != null {
+        return exact
+    }
+    return prefix_core_tool_binding(trimmed_bytes, 0, trimmed_bytes.len())
+}

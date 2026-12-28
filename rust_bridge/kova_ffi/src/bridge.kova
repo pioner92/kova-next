@@ -7,7 +7,7 @@
 
 import aq_core
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 3
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 4
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -363,6 +363,248 @@ export c fn aq_bridge_allows_writing_commands(access_tag: u8) bool {
         4 => return aq_core::WorkspaceAccess.Limited{ allow_edits: false }.allows_writing_commands()
         5 => return aq_core::WorkspaceAccess.Limited{ allow_edits: true }.allows_writing_commands()
         _ => return false
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 16 ==> result == null
+//@ ensures tag <= 16 ==> result != null
+//@ ensures (result == ToolGroup.Browser) <==> (tag == 16)
+fn decode_tool_group(tag: u8) ?aq_core::ToolGroup {
+    match tag {
+        0 => return aq_core::ToolGroup.Orchestration
+        1 => return aq_core::ToolGroup.AgentManagement
+        2 => return aq_core::ToolGroup.QuotasAndStats
+        3 => return aq_core::ToolGroup.Backlog
+        4 => return aq_core::ToolGroup.Ideas
+        5 => return aq_core::ToolGroup.Knowledge
+        6 => return aq_core::ToolGroup.Documents
+        7 => return aq_core::ToolGroup.DevCommands
+        8 => return aq_core::ToolGroup.Worktrees
+        9 => return aq_core::ToolGroup.Teams
+        10 => return aq_core::ToolGroup.Automations
+        11 => return aq_core::ToolGroup.WorkspaceEdit
+        12 => return aq_core::ToolGroup.Settings
+        13 => return aq_core::ToolGroup.BugReports
+        14 => return aq_core::ToolGroup.BugReportReview
+        15 => return aq_core::ToolGroup.ErrorLog
+        16 => return aq_core::ToolGroup.Browser
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 16
+fn encode_tool_group(g: aq_core::ToolGroup) u8 {
+    match g {
+        aq_core::ToolGroup.Orchestration => return 0
+        aq_core::ToolGroup.AgentManagement => return 1
+        aq_core::ToolGroup.QuotasAndStats => return 2
+        aq_core::ToolGroup.Backlog => return 3
+        aq_core::ToolGroup.Ideas => return 4
+        aq_core::ToolGroup.Knowledge => return 5
+        aq_core::ToolGroup.Documents => return 6
+        aq_core::ToolGroup.DevCommands => return 7
+        aq_core::ToolGroup.Worktrees => return 8
+        aq_core::ToolGroup.Teams => return 9
+        aq_core::ToolGroup.Automations => return 10
+        aq_core::ToolGroup.WorkspaceEdit => return 11
+        aq_core::ToolGroup.Settings => return 12
+        aq_core::ToolGroup.BugReports => return 13
+        aq_core::ToolGroup.BugReportReview => return 14
+        aq_core::ToolGroup.ErrorLog => return 15
+        aq_core::ToolGroup.Browser => return 16
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 3 ==> result == null
+//@ ensures tag <= 3 ==> result != null
+//@ ensures (result == ToolPermission.LockedDeny) <==> (tag == 3)
+fn decode_bridge_perm(tag: u8) ?aq_core::ToolPermission {
+    match tag {
+        0 => return aq_core::ToolPermission.Inherit
+        1 => return aq_core::ToolPermission.Allow
+        2 => return aq_core::ToolPermission.Deny
+        3 => return aq_core::ToolPermission.LockedDeny
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (p == ToolPermission.LockedDeny) <==> (result == 3)
+fn encode_bridge_perm(p: aq_core::ToolPermission) u8 {
+    match p {
+        aq_core::ToolPermission.Inherit => return 0
+        aq_core::ToolPermission.Allow => return 1
+        aq_core::ToolPermission.Deny => return 2
+        aq_core::ToolPermission.LockedDeny => return 3
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 8
+fn encode_decision_source(s: aq_core::ToolPolicyDecisionSource) u8 {
+    match s {
+        aq_core::ToolPolicyDecisionSource.Default => return 0
+        aq_core::ToolPolicyDecisionSource.Global => return 1
+        aq_core::ToolPolicyDecisionSource.Folder => return 2
+        aq_core::ToolPolicyDecisionSource.Project => return 3
+        aq_core::ToolPolicyDecisionSource.Role => return 4
+        aq_core::ToolPolicyDecisionSource.Agent => return 5
+        aq_core::ToolPolicyDecisionSource.Task => return 6
+        aq_core::ToolPolicyDecisionSource.Step => return 7
+        aq_core::ToolPolicyDecisionSource.SecurityCeiling => return 8
+    }
+}
+
+/// S-29 default tool-group permission (`1`=Allow, `2`=Deny, `255`=invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (kind_tag > 3 || group_tag > 16) ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_default_tool_permission(kind_tag: u8, group_tag: u8) u8 {
+    let kind: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    let group: ?aq_core::ToolGroup = decode_tool_group(group_tag)
+    if kind == null || group == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    return encode_bridge_perm(kind.default_tool_permission(group))
+}
+
+/// S-29 tool-policy cascade resolver returning packed `(source << 4) | (perm << 1) | allowed`
+/// (or `0xFFFF` on invalid `kind_tag`/`group_tag`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (kind_tag > 3 || group_tag > 16) ==> result == 65535
+export c fn aq_bridge_resolve_group_cascade(
+    kind_tag: u8,
+    archived: bool,
+    group_tag: u8,
+    layer_scopes: []u8,
+    layer_perms: []u8,
+) u16 {
+    let kind: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    let group: ?aq_core::ToolGroup = decode_tool_group(group_tag)
+    if kind == null || group == null {
+        return 65535
+    }
+    let dec: aq_core::ResolvedGroupDecision = kind.resolve_group_cascade(
+        archived,
+        group,
+        layer_scopes,
+        layer_perms,
+    )
+    let src_u16: u16 = u16(encode_decision_source(dec.decided_by))
+    let perm_u16: u16 = u16(encode_bridge_perm(dec.permission))
+    let allow_u16: u16
+    if dec.allowed {
+        allow_u16 = 1
+    } else {
+        allow_u16 = 0
+    }
+    return src_u16 * 16 + perm_u16 * 2 + allow_u16
+}
+
+/// AG-40 / S-29 lock-preserving layer merge (`0..=3`, or `255` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (base_tag > 3 || layer_tag > 3) ==> result == AQ_BRIDGE_INVALID_TAG
+//@ ensures (base_tag == 3 && layer_tag <= 3) ==> result == 3
+export c fn aq_bridge_merge_permission(base_tag: u8, layer_tag: u8) u8 {
+    let base: ?aq_core::ToolPermission = decode_bridge_perm(base_tag)
+    let layer: ?aq_core::ToolPermission = decode_bridge_perm(layer_tag)
+    if base == null || layer == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    return encode_bridge_perm(base.merge_permission_preserving_lock(layer))
+}
+
+/// S-29 CAS + revision-bound unlock check (`0`=Ok, `1`=StaleExpected, `2`=UnlockRequiresConfirmation, `255`=invalid).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (cur_tag > 3 || exp_tag > 3 || next_tag > 3) ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_check_patch_transition(
+    cur_tag: u8,
+    exp_tag: u8,
+    next_tag: u8,
+    unlock_confirmed: bool,
+    rev_matches: bool,
+) u8 {
+    let cur: ?aq_core::ToolPermission = decode_bridge_perm(cur_tag)
+    let exp: ?aq_core::ToolPermission = decode_bridge_perm(exp_tag)
+    let next: ?aq_core::ToolPermission = decode_bridge_perm(next_tag)
+    if cur == null || exp == null || next == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match cur.check_patch_group_transition(exp, next, unlock_confirmed, rev_matches) {
+        aq_core::PatchTransitionVerdict.Ok => return 0
+        aq_core::PatchTransitionVerdict.StaleExpected => return 1
+        aq_core::PatchTransitionVerdict.UnlockRequiresConfirmation => return 2
+    }
+}
+
+/// BW-3 / S-29 effective group allowance under `archived` and optional `RunLimits`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures group_tag > 16 ==> !result
+//@ ensures archived ==> !result
+//@ ensures (has_limits && group_tag == 16) ==> !result
+export c fn aq_bridge_is_group_allowed_with_limits(
+    archived: bool,
+    has_limits: bool,
+    limits_allow_edits: bool,
+    group_tag: u8,
+    group_allowed: bool,
+) bool {
+    let group: ?aq_core::ToolGroup = decode_tool_group(group_tag)
+    if group == null {
+        return false
+    }
+    return aq_core::is_group_allowed_with_limits(
+        archived,
+        has_limits,
+        limits_allow_edits,
+        group,
+        group_allowed,
+    )
+}
+
+/// Validates that only a human operator may mutate tool policies.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> actor_is_human
+export c fn aq_bridge_validate_policy_mutation(actor_is_human: bool) bool {
+    return aq_core::validate_policy_mutation(actor_is_human)
+}
+
+/// Fail-closed MCP tool classifier (`0..=16` = ToolGroup, `17` = AlwaysOnCore, `18` = Unregistered).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 18
+export c fn aq_bridge_core_tool_binding(trimmed: String, trimmed_bytes: []u8) u8 {
+    let b: aq_core::CoreToolBinding = aq_core::core_tool_binding_trimmed(trimmed, trimmed_bytes)
+    match b {
+        aq_core::CoreToolBinding.AlwaysOnCore => return 17
+        aq_core::CoreToolBinding.Unregistered => return 18
+        aq_core::CoreToolBinding.Group => return encode_tool_group(b.group)
     }
 }
 

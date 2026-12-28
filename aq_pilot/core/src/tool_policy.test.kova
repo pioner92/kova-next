@@ -1,0 +1,202 @@
+//! Unit tests for S-29 tool_policy cascade, LockedDeny ceiling, CAS patch guard,
+//! BW-3 limited-run fencing, and fail-closed `core_tool_binding_trimmed`.
+
+import std::testing
+
+test "S-29 default tool policy table matches all 4 AgentKinds" {
+    testing::expect(
+        AgentKind.PersonalAssistant.default_tool_permission(ToolGroup.Teams)
+        == ToolPermission.Allow,
+    )
+    testing::expect(
+        AgentKind.PersonalAssistant.default_tool_permission(ToolGroup.BugReports)
+        == ToolPermission.Allow,
+    )
+    testing::expect(
+        AgentKind.PersonalAssistant.default_tool_permission(ToolGroup.ErrorLog)
+        == ToolPermission.Allow,
+    )
+    testing::expect(
+        AgentKind.PersonalAssistant.default_tool_permission(ToolGroup.BugReportReview)
+        == ToolPermission.Deny,
+    )
+    testing::expect(
+        AgentKind.PersonalAssistant.default_tool_permission(ToolGroup.Browser)
+        == ToolPermission.Deny,
+    )
+
+    testing::expect(
+        AgentKind.Worker.default_tool_permission(ToolGroup.Teams) == ToolPermission.Deny,
+    )
+    testing::expect(
+        AgentKind.Worker.default_tool_permission(ToolGroup.BugReports) == ToolPermission.Deny,
+    )
+    testing::expect(
+        AgentKind.Worker.default_tool_permission(ToolGroup.ErrorLog) == ToolPermission.Deny,
+    )
+    testing::expect(
+        AgentKind.Worker.default_tool_permission(ToolGroup.Ideas) == ToolPermission.Allow,
+    )
+    testing::expect(
+        AgentKind.Worker.default_tool_permission(ToolGroup.Automations) == ToolPermission.Allow,
+    )
+
+    testing::expect(
+        AgentKind.Ephemeral.default_tool_permission(ToolGroup.Ideas) == ToolPermission.Deny,
+    )
+    testing::expect(
+        AgentKind.Ephemeral.default_tool_permission(ToolGroup.Automations) == ToolPermission.Deny,
+    )
+    testing::expect(
+        AgentKind.Ephemeral.default_tool_permission(ToolGroup.Settings) == ToolPermission.Deny,
+    )
+    testing::expect(
+        AgentKind.Ephemeral.default_tool_permission(ToolGroup.Backlog) == ToolPermission.Allow,
+    )
+}
+
+test "S-29 cascade precedence, LockedDeny ceiling, archived SecurityCeiling, merge & CAS patch" {
+    let scopes: [4]u8 = [1, 3, 4, 5]
+    let perms: [4]u8 = [2, 1, 2, 1]
+    let d1: ResolvedGroupDecision = AgentKind.Worker.resolve_group_cascade(
+        false,
+        ToolGroup.DevCommands,
+        scopes[0..],
+        perms[0..],
+    )
+    testing::expect(d1.allowed)
+    testing::expect(!d1.locked)
+    testing::expect(d1.decided_by == ToolPolicyDecisionSource.Agent)
+
+    let lock_perms: [4]u8 = [3, 1, 1, 1]
+    let d2: ResolvedGroupDecision = AgentKind.Worker.resolve_group_cascade(
+        false,
+        ToolGroup.DevCommands,
+        scopes[0..],
+        lock_perms[0..],
+    )
+    testing::expect(!d2.allowed)
+    testing::expect(d2.locked)
+    testing::expect(d2.permission == ToolPermission.LockedDeny)
+    testing::expect(d2.decided_by == ToolPolicyDecisionSource.Global)
+
+    let d3: ResolvedGroupDecision = AgentKind.ProjectOrchestrator.resolve_group_cascade(
+        true,
+        ToolGroup.Knowledge,
+        scopes[0..],
+        perms[0..],
+    )
+    testing::expect(!d3.allowed)
+    testing::expect(d3.locked)
+    testing::expect(d3.decided_by == ToolPolicyDecisionSource.SecurityCeiling)
+
+    testing::expect(
+        ToolPermission.LockedDeny.merge_permission_preserving_lock(ToolPermission.Allow)
+        == ToolPermission.LockedDeny,
+    )
+    testing::expect(
+        ToolPermission.Allow.merge_permission_preserving_lock(ToolPermission.Inherit)
+        == ToolPermission.Allow,
+    )
+    testing::expect(
+        ToolPermission.Allow.merge_permission_preserving_lock(ToolPermission.Deny)
+        == ToolPermission.Deny,
+    )
+
+    testing::expect(
+        ToolPermission.Deny.check_patch_group_transition(
+            ToolPermission.Allow,
+            ToolPermission.Allow,
+            false,
+            true,
+        )
+        == PatchTransitionVerdict.StaleExpected,
+    )
+    testing::expect(
+        ToolPermission.LockedDeny.check_patch_group_transition(
+            ToolPermission.LockedDeny,
+            ToolPermission.Allow,
+            false,
+            true,
+        )
+        == PatchTransitionVerdict.UnlockRequiresConfirmation,
+    )
+    testing::expect(
+        ToolPermission.LockedDeny.check_patch_group_transition(
+            ToolPermission.LockedDeny,
+            ToolPermission.Allow,
+            true,
+            false,
+        )
+        == PatchTransitionVerdict.UnlockRequiresConfirmation,
+    )
+    testing::expect(
+        ToolPermission.LockedDeny.check_patch_group_transition(
+            ToolPermission.LockedDeny,
+            ToolPermission.Allow,
+            true,
+            true,
+        )
+        == PatchTransitionVerdict.Ok,
+    )
+
+    testing::expect(!is_group_allowed_with_limits(false, true, true, ToolGroup.Browser, true))
+    testing::expect(
+        !is_group_allowed_with_limits(false, true, false, ToolGroup.WorkspaceEdit, true),
+    )
+    testing::expect(is_group_allowed_with_limits(false, true, true, ToolGroup.WorkspaceEdit, true))
+    testing::expect(!is_group_allowed_with_limits(true, false, true, ToolGroup.Backlog, true))
+    testing::expect(validate_policy_mutation(true))
+    testing::expect(!validate_policy_mutation(false))
+}
+
+test "core_tool_binding_trimmed covers AlwaysOnCore, exact tools, prefixes, and fail-closed unknown" {
+    testing::expect(
+        core_tool_binding_trimmed("app_map", "app_map".bytes()) == CoreToolBinding.AlwaysOnCore,
+    )
+    testing::expect(
+        core_tool_binding_trimmed("projects_list", "projects_list".bytes())
+        == CoreToolBinding.AlwaysOnCore,
+    )
+    testing::expect(
+        core_tool_binding_trimmed("backlog_list", "backlog_list".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.Backlog },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("pr_status", "pr_status".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.Backlog },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("conversations_read", "conversations_read".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.Knowledge },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("commands_run", "commands_run".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.DevCommands },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("secrets_list", "secrets_list".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.DevCommands },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("worktree_list", "worktree_list".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.Worktrees },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("team_complete_step", "team_complete_step".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.Teams },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("trigger_save", "trigger_save".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.Automations },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("bug_reports_list", "bug_reports_list".bytes())
+        == CoreToolBinding.Group{ group: ToolGroup.BugReportReview },
+    )
+    testing::expect(
+        core_tool_binding_trimmed("unknown_evil_tool", "unknown_evil_tool".bytes())
+        == CoreToolBinding.Unregistered,
+    )
+    testing::expect(core_tool_binding_trimmed("", "".bytes()) == CoreToolBinding.Unregistered)
+}
