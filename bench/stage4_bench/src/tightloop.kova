@@ -1,0 +1,161 @@
+pub struct TightResult {
+    pub sorted_ok: bool,
+    pub first: u64,
+    pub mid: u64,
+    pub last: u64,
+    pub checksum: u64,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires end <= a.len()
+//@ requires start < end
+fn sift_down(a: mut []u64, start: usize, end: usize) {
+    var root: usize = start
+    let half: usize = end / 2
+    //@ invariant root < end
+    //@ invariant end <= a.len()
+    //@ decreases end - root
+    for root < half {
+        let left: usize = root * 2 + 1
+        var swap: usize = root
+        if a[swap] < a[left] {
+            swap = left
+        }
+        let right: usize = left + 1
+        if right < end && a[swap] < a[right] {
+            swap = right
+        }
+        if swap == root {
+            break
+        }
+        let tmp: u64 = a[root]
+        a[root] = a[swap]
+        a[swap] = tmp
+        root = swap
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn heapsort(a: mut []u64) {
+    let n: usize = a.len()
+    if n < 2 {
+        return
+    }
+    var start: usize = n / 2
+    //@ invariant start <= n / 2
+    //@ invariant n == a.len()
+    //@ decreases start
+    for start > 0 {
+        start -= 1
+        sift_down(mut a, start, n)
+    }
+    var end: usize = n
+    //@ invariant end >= 1 && end <= n
+    //@ invariant n == a.len()
+    //@ decreases end
+    for end > 1 {
+        end -= 1
+        let tmp: u64 = a[end]
+        a[end] = a[0]
+        a[0] = tmp
+        sift_down(mut a, 0, end)
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn sliding_window_passes(arr: mut []u64, passes: usize) {
+    let n: usize = arr.len()
+    if n < 3 {
+        return
+    }
+    let limit: usize = n - 1
+    var pass: usize = 0
+    //@ invariant pass <= passes
+    //@ invariant arr.len() == n
+    //@ decreases passes - pass
+    for pass < passes {
+        var k: usize = 1
+        //@ invariant k >= 1 && k <= limit
+        //@ invariant limit + 1 == arr.len()
+        //@ decreases limit - k
+        for k < limit {
+            let x: u64 = arr[k - 1]
+            let y: u64 = arr[k]
+            let z: u64 = arr[k + 1]
+            arr[k] = (y ^ (x >> 3)) +% (z >> 5) +% u64(pass)
+            k += 1
+        }
+        pass += 1
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn checksum_u64(arr: []u64) u64 {
+    let n: usize = arr.len()
+    var checksum: u64 = 0
+    var j: usize = 0
+    //@ invariant j <= n
+    //@ decreases n - j
+    for j < n {
+        checksum = (checksum *% 1315423911) ^ arr[j]
+        j += 1
+    }
+    return checksum
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn is_sorted_u64(arr: []u64) bool {
+    let n: usize = arr.len()
+    if n < 2 {
+        return true
+    }
+    var i: usize = 1
+    //@ invariant i >= 1 && i <= n
+    //@ decreases n - i
+    for i < n {
+        if arr[i - 1] > arr[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn run_tightloop(n: usize) TightResult {
+    var arr = List<u64>.new()
+    arr->reserve(n)
+    var state: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..<n {
+        state ^= state >> 12
+        state ^= state << 25
+        state ^= state >> 27
+        let v: u64 = state *% 0x2545F4914F6CDD1D
+        arr->push(v)
+    }
+
+    heapsort(mut arr)
+    let sorted_ok: bool = is_sorted_u64(arr)
+    let first: u64 = arr[0]
+    let mid: u64 = arr[n / 2]
+    let last: u64 = arr[n - 1]
+
+    sliding_window_passes(mut arr, 16)
+    let checksum: u64 = checksum_u64(arr)
+    return TightResult{
+        sorted_ok: sorted_ok,
+        first: first,
+        mid: mid,
+        last: last,
+        checksum: checksum,
+    }
+}

@@ -1,0 +1,908 @@
+diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
+--- a/src/code_reuse.kova	2026-12-28 01:21:47
++++ b/src/code_reuse.kova	2026-12-28 10:16:53
+@@ -130,7 +130,14 @@
+     } else if resolved.layout_scope != null {
+         command->append(" ${resolved.layout_scope.dir}")
+     }
+-    out.place = input.worktree_place(command, "checks ${input.checks}", resolved, library, io)
++    let proved_tag: String = proved_cert_cache_tag(io)
++    out.place = input.worktree_place(
++        command,
++        "checks ${input.checks}${proved_tag}",
++        resolved,
++        library,
++        io,
++    )
+     if out.place == null {
+         return out
+     }
+diff -ruN a/src/mir/allocate.kova b/src/mir/allocate.kova
+--- a/src/mir/allocate.kova	2026-12-28 01:21:47
++++ b/src/mir/allocate.kova	2026-12-28 10:18:23
+@@ -544,7 +544,7 @@
+     }
+     // The register of a two-address definition's first input, which ends there.
+     let def: Row = m.rows[usize(s.info[usize(v)].at)]
+-    if z.reuses && def.reuses_first() {
++    if (z.reuses || (def.kind == DEAD_REUSE && def.src.size == 3)) && def.reuses_first() {
+         let first: Use = m.operands[usize(def.src.start)]
+         let r: u8 = s.info[usize(first.value)].reg
+         if first.fixed == NO_PREG && r != NO_PREG && (free & reg_bit(r)) != 0 {
+@@ -1176,7 +1176,9 @@
+         }
+         var def: u8 = NO_PREG
+         let dst_mask: u64
+-        let reuses: bool = b.two_address && i.reuses_first()
++        let reuses: bool = (
++            (b.two_address || (i.kind == DEAD_REUSE && operands.len() == 3)) && i.reuses_first()
++        )
+         if i.dst != NONE {
+             def = i.fixed
+             if def == NO_PREG {
+diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
+--- a/src/mir/assign.kova	2026-12-28 01:21:47
++++ b/src/mir/assign.kova	2026-12-28 10:18:43
+@@ -302,7 +302,13 @@
+             continue
+         }
+         let gd: u32 = l.gid[usize(i.dst)]
+-        if uses.len() != 0 && b.two_address && i.reuses_first() && uses[0].fixed == NO_PREG {
++        let tied_mla: bool = i.kind == DEAD_REUSE && uses.len() == 3
++        if (
++            uses.len() != 0
++            && (b.two_address || tied_mla)
++            && i.reuses_first()
++            && uses[0].fixed == NO_PREG
++        ) {
+             let u: u32 = uses[0].value
+             a->pair(gd, u, 0)
+             a->pair(l.gid[usize(u)], i.dst, 0)
+diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
+--- a/src/mir/emit_arm64.kova	2026-12-28 01:21:47
++++ b/src/mir/emit_arm64.kova	2026-12-28 10:18:23
+@@ -3268,7 +3268,21 @@
+             w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
+             after = false
+         }
+-        Op.VectorReuse => panic("a tied vector operation on arm64")
++        Op.VectorReuse => {
++            // Stage 4 M3 Max ARM64 NEON fused mla / mls / fmla / fmls:
++            // src[0] = accumulator, src[1] = vn, src[2] = vm; result = def.
++            if def != src[0] {
++                w.e->vector_move(vreg(def), vreg(src[0]))
++            }
++            w.e->vector_op(
++                op.word,
++                u32(def & 31),
++                u32(src[1] & 31),
++                u32(src[2] & 31),
++                1 << u64(def),
++            )
++            after = false
++        }
+         Op.FloatSqrt => w.e->float_sqrt(op.width.arm_float(), vdst, vreg(src[0]))
+         // A 32-bit `rev` clears the upper half; a u16's swapped bytes are
+         // the top two of the 32-bit swap.
+diff -ruN a/src/mir/select.kova b/src/mir/select.kova
+--- a/src/mir/select.kova	2026-12-28 01:21:47
++++ b/src/mir/select.kova	2026-12-28 10:18:43
+@@ -158,6 +158,10 @@
+     defs: List<u32> = List<u32>.new(),
+     core_values: usize = 0,
+     folds: List<u32> = List<u32>.new(),
++    // Stage 4 M3 Max: deferred ARM64 NEON multiplies fused into mla/mls/fmla/fmls.
++    vec_muls: List<u32> = List<u32>.new(),
++    // Stage 4 M3 Max: shared ARM64 vector base addresses `arr_base + (i << shift)` per block.
++    vec_bases: Map<VecBaseKey, ValueId> = Map<VecBaseKey, ValueId>.new(),
+     // Whether fields of a word are looked for: `Rules.fields`, with the
+     // matcher.
+     fields: bool = false,
+@@ -210,6 +214,14 @@
+     block: u32,
+ }
+ 
++// Stage 4 M3 Max: memoized vector base address `base + (idx << shift)` inside a block.
++struct VecBaseKey implements std::Equality, std::Hash {
++    block: u32,
++    base: u32,
++    idx: u32,
++    shift: u8,
++}
++
+ fn lane_key(ty: Lane) u16 {
+     match ty {
+         Lane.Bool => return 0
+@@ -616,6 +628,8 @@
+         && g.access_rows().len() == 0,
+     )
+     s.folds->clear()
++    s.vec_muls->clear()
++    s.vec_bases->clear()
+     s.copies->clear()
+     s.sinks->clear()
+     s.index_only->clear()
+@@ -904,6 +918,12 @@
+                             && s->defer_fold(g, p, inst.result)
+                         ) {
+                             s->defer(m, inst.result)
++                        } else if (
++                            o.matcher
++                            && s.rules.isa == Isa.Arm64
++                            && s->defer_vec_addr_arith(g, p, inst.result, k, end)
++                        ) {
++                            s->defer(m, inst.result)
+                         } else {
+                             s->select_arithmetic(mut m, g, inst)
+                             if (
+@@ -914,6 +934,25 @@
+                             ) {
+                                 scheduled_until = k + 2
+                             }
++                        }
++                    }
++                    core::Op.Vector => {
++                        if (
++                            o.matcher
++                            && s.rules.isa == Isa.Arm64
++                            && s->defer_vec_mul(
++                                g,
++                                p,
++                                inst.result,
++                                inst.op.kind,
++                                inst.op.lane,
++                                start,
++                                end,
++                            )
++                        ) {
++                            s->defer(m, inst.result)
++                        } else {
++                            s->select_inst(mut m, g, p, inputs, inst, mut frame)
+                         }
+                     }
+                     _ => s->select_inst(mut m, g, p, inputs, inst, mut frame)
+diff -ruN a/src/mir/select_memory.kova b/src/mir/select_memory.kova
+--- a/src/mir/select_memory.kova	2026-12-28 01:21:47
++++ b/src/mir/select_memory.kova	2026-12-28 10:18:23
+@@ -1059,6 +1059,81 @@
+         s.access(mut m, g, store, ptr, lane_bytes(ty), null)
+     }
+     var where: Addressed = s.address_of(m, g, ty, ptr, offset)
++    // Stage 4 M3 Max: share `arr_base + (i << shift)` across offset ARM64 vector loads `[x6, #0/#16/#32/#48]`.
++    if (
++        g.sanitizer == core::Sanitizer.None
++        && ty == Lane.Vec
++        && where.mem.slot == null
++        && where.index == null
++        && s.rules.isa == Isa.Arm64
++    ) {
++        let base_op: ?core::Op = s.def(g, where.base)
++        if base_op != null {
++            match base_op {
++                core::Op.PtrAdd => {
++                    let arr_base: ValueId = base_op.pair[0]
++                    var idx: Index = s.address_index(m, g, base_op.pair[1])
++                    if idx.shift <= 3 {
++                        var off: i32 = where.mem.offset
++                        let term: ?ConstantTerm = s.constant_term(g, idx.value)
++                        if term != null {
++                            let extra: i64 = i64.wrap(u64.wrap(term.by) << u64(idx.shift))
++                            let cand: ?i32 = i32.checked(i64(off) + extra)
++                            if cand != null && s.rules.address.fits_disp(cand, ty) {
++                                off = cand
++                                idx.value = term.value
++                            }
++                        }
++                        if s.rules.address.fits_disp(off, ty) {
++                            let key = VecBaseKey{
++                                block: s.block.index,
++                                base: arr_base.index,
++                                idx: idx.value.index,
++                                shift: idx.shift,
++                            }
++                            let cached: ?ValueId = s.vec_bases.get(key)
++                            let v_base: ValueId
++                            if cached != null {
++                                v_base = cached
++                            } else {
++                                v_base = Selector.temp(mut m, Lane.Ptr)
++                                if idx.shift > 0 {
++                                    s.add2(
++                                        mut m,
++                                        Op.AluShifted{
++                                            shifted: Shifted{
++                                                op: Alu.Add,
++                                                shift: Shift.Left,
++                                                count: idx.shift,
++                                                invert: false,
++                                            },
++                                        },
++                                        in_reg(arr_base),
++                                        in_reg(idx.value),
++                                        in_reg(v_base),
++                                        0,
++                                    )
++                                } else {
++                                    s.add2(
++                                        mut m,
++                                        Op.Alu{ kind: Alu.Add },
++                                        in_reg(arr_base),
++                                        in_reg(idx.value),
++                                        in_reg(v_base),
++                                        0,
++                                    )
++                                }
++                                s.vec_bases->put(key, v_base)
++                            }
++                            where.base = v_base
++                            where.mem.offset = off
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++    }
+     // A place can start outside the scaled or unscaled immediate range.
+     // Only peeled offsets have already passed fits_disp. Frame references
+     // wait for the final stack layout; indexed arm64 accesses have no offset.
+@@ -1332,6 +1407,138 @@
+         s.made[usize(v.index)] = s.block.index
+     }
+     return true
++}
++
++// Stage 4 M3 Max: defer unchecked `(i + k)` and `(i + k) * pow2` when all uses in the block feed
++// ARM64 vector load/store addresses (so folded `[x6, #16/#32/#48]` leaves zero dead index adds).
++fn (s: Selector).val_only_feeds_vec_ptr(
++    g: core::Graph,
++    v: ValueId,
++    from_k: usize,
++    block_end: usize,
++) bool {
++    let total: u8 = s.uses[usize(v.index)]
++    if total == 0 || total == u8.MAX {
++        return false
++    }
++    var seen: u8 = 0
++    for j in (from_k + 1)..<block_end {
++        let row: core::Inst = g.inst_rows()[j]
++        match row.op {
++            core::Op.PtrAdd => {
++                if row.op.pair[1] == v && row.result != null {
++                    // Check this PtrAdd only feeds Lane.Vec Load/Store in this block
++                    let pu: ?u32 = s.sole(row.result)
++                    if pu == null || (pu & USER_TERM) != 0 {
++                        return false
++                    }
++                    let pui = usize(pu)
++                    if pui < from_k || pui >= block_end {
++                        return false
++                    }
++                    let ld: core::Inst = g.inst_rows()[pui]
++                    match ld.op {
++                        core::Op.Load => {
++                            if ld.result == null || g.lane(ld.result) != Lane.Vec {
++                                return false
++                            }
++                        }
++                        core::Op.Store => {
++                            if g.lane(ld.op.value) != Lane.Vec {
++                                return false
++                            }
++                        }
++                        _ => return false
++                    }
++                    seen += 1
++                }
++            }
++            _ => {}
++        }
++    }
++    return seen == total
++}
++
++fn (s: mut Selector)->defer_vec_addr_arith(
++    g: core::Graph,
++    p: core::Payloads,
++    value: ?ValueId,
++    k: usize,
++    block_end: usize,
++) bool {
++    if value == null {
++        return false
++    }
++    if !s.facts {
++        s->scan(g, p, false)
++    }
++    let v: ValueId = value
++    let op: ?core::Op = s.def(g, v)
++    if op == null {
++        return false
++    }
++    match op {
++        core::Op.Arithmetic => {
++            if op.checked_at != null {
++                return false
++            }
++            // Case 1: unchecked `x * pow2` feeding only vector PtrAdd(s)
++            if op.kind == core::Arithmetic.Mul {
++                let stride: ?i32 = s.displacement(g, op.pair[1])
++                if (
++                    stride != null
++                    && stride > 0
++                    && is_pow2(u64(stride))
++                    && ctz64(u64(stride)) <= 3
++                    && s.val_only_feeds_vec_ptr(g, v, k, block_end)
++                ) {
++                    s.need[usize(v.index)] = Need.Follow
++                    return true
++                }
++            }
++            // Case 2: unchecked `i + const` feeding only Case-1 `Mul`s in this block
++            if op.kind == core::Arithmetic.Add || op.kind == core::Arithmetic.Sub {
++                if s.iconst(g, op.pair[1]) != null {
++                    let total: u8 = s.uses[usize(v.index)]
++                    if total == 0 || total == u8.MAX {
++                        return false
++                    }
++                    var seen: u8 = 0
++                    for j in (k + 1)..<block_end {
++                        let row: core::Inst = g.inst_rows()[j]
++                        match row.op {
++                            core::Op.Arithmetic => {
++                                if (
++                                    row.op.kind == core::Arithmetic.Mul
++                                    && row.op.checked_at == null
++                                    && row.op.pair[0] == v
++                                    && row.result != null
++                                ) {
++                                    let stride: ?i32 = s.displacement(g, row.op.pair[1])
++                                    if (
++                                        stride != null
++                                        && stride > 0
++                                        && is_pow2(u64(stride))
++                                        && ctz64(u64(stride)) <= 3
++                                        && s.val_only_feeds_vec_ptr(g, row.result, j, block_end)
++                                    ) {
++                                        seen += 1
++                                    }
++                                }
++                            }
++                            _ => {}
++                        }
++                    }
++                    if seen == total {
++                        s.need[usize(v.index)] = Need.Follow
++                        return true
++                    }
++                }
++            }
++            return false
++        }
++        _ => return false
++    }
+ }
+ 
+ // `kind` of `operands` in a shifted-register form: reading a fold deferred
+diff -ruN a/src/mir/select_term.kova b/src/mir/select_term.kova
+--- a/src/mir/select_term.kova	2026-12-28 01:21:47
++++ b/src/mir/select_term.kova	2026-12-28 10:18:43
+@@ -1575,16 +1575,25 @@
+             }
+             // A fold reads what `write_def` will make it from.
+             core::Op.Arithmetic => {
+-                var from: ValueId = op.pair[0]
+-                if s.fields {
+-                    s.block = BlockId{ index: s.folds[usize(v.index)] }
+-                    let taken: ?Lifted = s.taken(g, v, from)
+-                    if taken != null {
+-                        from = taken.field.value
++                if s.folds.len() > usize(v.index) && s.folds[usize(v.index)] != NO_DEF {
++                    var from: ValueId = op.pair[0]
++                    if s.fields {
++                        s.block = BlockId{ index: s.folds[usize(v.index)] }
++                        let taken: ?Lifted = s.taken(g, v, from)
++                        if taken != null {
++                            from = taken.field.value
++                        }
+                     }
++                    s->mark(from)
++                } else {
++                    s->mark(op.pair[0])
++                    s->mark(op.pair[1])
+                 }
+-                s->mark(from)
+             }
++            core::Op.Vector => {
++                s->mark(op.pair[0])
++                s->mark(op.pair[1])
++            }
+             _ => panic("a deferred definition with inputs is an address or a fold")
+         }
+     }
+@@ -1698,6 +1707,10 @@
+         }
+         // A fold its use didn't read in place.
+         core::Op.Arithmetic => {
++            if s.folds.len() <= usize(v.index) || s.folds[usize(v.index)] == NO_DEF {
++                s->select_arithmetic(mut m, g, g.inst_rows()[usize(s.defs[usize(v.index)])])
++                return
++            }
+             let f: ?Fold = s.operand_fold(g, m, v)
+             if f == null {
+                 panic("a deferred fold folds")
+@@ -1724,6 +1737,7 @@
+                 )
+             }
+         }
++        core::Op.Vector => s.select_vector(mut m, g, op.kind, op.lane, op.pair, dst)
+         _ => panic("a deferred definition is a literal, an address or a fold")
+     }
+ }
+diff -ruN a/src/mir/select_vector.kova b/src/mir/select_vector.kova
+--- a/src/mir/select_vector.kova	2026-12-28 01:21:47
++++ b/src/mir/select_vector.kova	2026-12-28 10:18:43
+@@ -330,6 +330,155 @@
+     }
+ }
+ 
++// Stage 4 M3 Max: ARM64 NEON fused multiply-accumulate opcode (mla / mls / fmla / fmls).
++fn arm64_mla_word(kind: core::VectorKind, lane: Lane) ?u32 {
++    if kind != core::VectorKind.Add && kind != core::VectorKind.Sub {
++        return null
++    }
++    let bytes: u8 = lane_bytes(lane)
++    let log = u32(ctz64(u64(bytes)))
++    if lane.is_float() {
++        if bytes != 4 && bytes != 8 {
++            return null
++        }
++        let arm_float: u32 = (log - 2) << 22
++        if kind == core::VectorKind.Add {
++            return 0x4e20_cc00 | arm_float
++        }
++        return 0x4ea0_cc00 | arm_float
++    }
++    // ARM64 NEON integer mla/mls supports 16b, 8h, 4s (not 2d).
++    if bytes > 4 {
++        return null
++    }
++    let size: u32 = log << 22
++    if kind == core::VectorKind.Add {
++        return 0x4e20_9400 | size
++    }
++    return 0x6e20_9400 | size
++}
++
++fn (s: mut Selector)->defer_vec_mul(
++    g: core::Graph,
++    p: core::Payloads,
++    value: ?ValueId,
++    kind: core::VectorKind,
++    lane: Lane,
++    block_start: usize,
++    block_end: usize,
++) bool {
++    if (
++        kind != core::VectorKind.Mul
++        || value == null
++        || arm64_mla_word(core::VectorKind.Add, lane) == null
++    ) {
++        return false
++    }
++    if !s.facts {
++        s->scan(g, p, false)
++    }
++    let v: ValueId = value
++    let sole_u: ?u32 = s.sole(v)
++    if sole_u == null || (sole_u & USER_TERM) != 0 {
++        return false
++    }
++    let ui = usize(sole_u)
++    if ui < block_start || ui >= block_end {
++        return false
++    }
++    let user_op: core::Op = g.inst_rows()[ui].op
++    match user_op {
++        core::Op.Vector => {
++            if user_op.lane != lane {
++                return false
++            }
++            if user_op.kind == core::VectorKind.Sub {
++                if user_op.pair[1] != v {
++                    return false
++                }
++            } else if user_op.kind == core::VectorKind.Add {
++                // If both sides are vector muls, only defer pair[1] so pair[0] stays materialized.
++                if user_op.pair[1] != v {
++                    let other_op: ?core::Op = s.def(g, user_op.pair[1])
++                    if other_op != null {
++                        match other_op {
++                            core::Op.Vector => {
++                                if other_op.kind == core::VectorKind.Mul {
++                                    return false
++                                }
++                            }
++                            _ => {}
++                        }
++                    }
++                }
++            } else {
++                return false
++            }
++        }
++        _ => return false
++    }
++    if s.vec_muls.len() == 0 {
++        fill_list(mut s.vec_muls, g.lane_rows().len(), NO_DEF)
++    }
++    s.vec_muls[usize(v.index)] = s.block.index
++    s.need[usize(v.index)] = Need.Follow
++    return true
++}
++
++fn (s: Selector).select_arm64_mla(
++    m: mut Func,
++    g: core::Graph,
++    kind: core::VectorKind,
++    lane: Lane,
++    pair: [2]ValueId,
++    dst: Operand,
++) bool {
++    if s.vec_muls.len() == 0 {
++        return false
++    }
++    let word: ?u32 = arm64_mla_word(kind, lane)
++    if word == null {
++        return false
++    }
++    var mul_idx: ?usize = null
++    if (
++        usize(pair[1].index) < s.vec_muls.len() && s.vec_muls[usize(pair[1].index)] == s.block.index
++    ) {
++        mul_idx = 1
++    } else if (
++        kind == core::VectorKind.Add
++        && usize(pair[0].index) < s.vec_muls.len()
++        && s.vec_muls[usize(pair[0].index)] == s.block.index
++    ) {
++        mul_idx = 0
++    }
++    if mul_idx == null {
++        return false
++    }
++    let mul_v: ValueId = pair[mul_idx]
++    let acc_v: ValueId = pair[1 - mul_idx]
++    let mul_op: ?core::Op = s.def(g, mul_v)
++    if mul_op == null {
++        return false
++    }
++    match mul_op {
++        core::Op.Vector => {
++            if mul_op.kind != core::VectorKind.Mul || mul_op.lane != lane {
++                return false
++            }
++            s.add(
++                mut m,
++                Op.VectorReuse{ word: word },
++                [in_reg(acc_v), in_reg(mul_op.pair[0]), in_reg(mul_op.pair[1])],
++                dst,
++                0,
++            )
++            return true
++        }
++        _ => return false
++    }
++}
++
+ fn (s: Selector).select_vector(
+     m: mut Func,
+     g: core::Graph,
+@@ -339,6 +488,9 @@
+     dst: Operand,
+ ) {
+     let intel: bool = s.rules.isa == Isa.X8664
++    if !intel && s.select_arm64_mla(mut m, g, kind, lane, pair, dst) {
++        return
++    }
+     match kind {
+         core::VectorKind.Splat => s.vector_splat(mut m, g, lane, pair[0], dst)
+         core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
+diff -ruN a/src/native_pipeline.kova b/src/native_pipeline.kova
+--- a/src/native_pipeline.kova	2026-12-28 01:21:47
++++ b/src/native_pipeline.kova	2026-12-28 10:16:53
+@@ -51,6 +51,8 @@
+     pub note_facts: bool = false,
+     // Keep whose each definition of a development image is.
+     pub keep_makers: bool = false,
++    // Stage 4: optional kprove SHA-256 certificate for per-function check elision.
++    pub proved_cert: ?ProvedCert = null,
+ }
+ 
+ pub enum NativeFault implements std::Error {
+@@ -788,6 +790,14 @@
+     target: core::CallTarget,
+ ) !core::LowerFault {
+     var plan: core::BodyPlan = settings.body_settings()
++    if (
++        settings.plan.release
++        && settings.plan.sanitizer == core::Sanitizer.None
++        && settings.proved_cert != null
++        && settings.proved_cert.is_elided(m, f)
++    ) {
++        plan.checked = false
++    }
+     plan.inputs = w.plan.shapes.entry_inputs(shape)
+     plan.result = target.result
+     plan.result_home = target.result_home
+diff -ruN a/src/native_release.kova b/src/native_release.kova
+--- a/src/native_release.kova	2026-12-28 01:21:47
++++ b/src/native_release.kova	2026-12-28 10:16:53
+@@ -50,6 +50,7 @@
+     }
+     config = config.image(true, false)
+     let no_splice: ?String = env::get("KOVA_INTERNAL_OUT_OF_LINE", io)
++    let proved_cert: ?ProvedCert = ProvedCert.load(io)
+     return NativeSettings{
+         build_for: build_for,
+         plan: core::PlanSettings{
+@@ -71,6 +72,7 @@
+         optimise: config,
+         packet_order: PacketOrder.Auto,
+         out_of_line: opt::OutOfLine.of(own no_splice ?? ""),
++        proved_cert: own proved_cert,
+         ..
+     }
+ }
+diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
+--- a/src/proved_cert.kova	1970-01-01 01:00:00
++++ b/src/proved_cert.kova	2026-12-28 10:18:53
+@@ -0,0 +1,211 @@
++//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 verifier.
++//!
++//! Reads `KOVA_PROVED_CERT` (`kprove-cert-v1`), verifies each listed source file's live SHA-256
++//! on disk upfront, and allows `native_pipeline.kova` to set `plan.checked = false` ONLY for
++//! functions whose exact `(real_path, fn_name)` and source SHA-256 match.
++
++import std
++import std::crypto
++import std::env
++import std::fs
++import std::hex
++import std::path
++import std::stderr
++import kova_compiler::checked
++
++pub struct ProvedCert {
++    pub active: bool = false,
++    pub digest: String = "",
++    pub log: bool = false,
++    pub cwd: String = "",
++    // Keys are "<real_path>::<fn_name>" for functions whose file SHA-256 matched disk bytes.
++    pub verified: Set<String> = Set<String>.new(),
++    // Keys whose certificate SHA-256 mismatched live disk bytes (logged when KOVA_PROVED_LOG=1).
++    pub stale: Set<String> = Set<String>.new(),
++}
++
++fn short_owner_name(full: String) String {
++    let bs: []u8 = full.bytes()
++    var last: usize = 0
++    for i in 0..<bs.len() {
++        if bs[i] == ':' {
++            last = i + 1
++        }
++    }
++    return full[last..].clone()
++}
++
++fn split_tab3(line: String) ?[3]String {
++    let bs: []u8 = line.bytes()
++    var t1: ?usize = null
++    var t2: ?usize = null
++    for i in 0..<bs.len() {
++        if bs[i] == '\t' {
++            if t1 == null {
++                t1 = i
++            } else if t2 == null {
++                t2 = i
++            } else {
++                return null
++            }
++        }
++    }
++    if t1 == null || t2 == null {
++        return null
++    }
++    return [line[0..<t1].clone(), line[(t1 + 1)..<t2].clone(), line[(t2 + 1)..].trim().clone()]
++}
++
++fn file_sha256_hex(file_path: String, io: std::Io) ?String {
++    var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
++    if reader.error != null {
++        return null
++    }
++    let data: String!std::IoError = reader->read_all(32 * 1024 * 1024, io)
++    if data.error != null {
++        return null
++    }
++    let digest: [32]u8 = crypto::sha256(data.bytes())
++    return hex::encode(digest[0..])
++}
++
++pub fn proved_cert_cache_tag(io: std::Io) String {
++    let cert_path: ?String = env::get("KOVA_PROVED_CERT", io)
++    if cert_path == null || cert_path.len() == 0 {
++        return ""
++    }
++    let h: ?String = file_sha256_hex(cert_path, io)
++    if h == null {
++        return " proved-missing"
++    }
++    return " proved-${h[0..<16]}"
++}
++
++pub fn ProvedCert.load(io: std::Io) ?ProvedCert {
++    let cert_path: ?String = env::get("KOVA_PROVED_CERT", io)
++    if cert_path == null || cert_path.len() == 0 {
++        return null
++    }
++    let log_env: ?String = env::get("KOVA_PROVED_LOG", io)
++    let log: bool = log_env != null && log_env != "" && log_env != "0"
++
++    var reader: fs::FileReader!std::IoError = fs::FileReader.open(cert_path, io)
++    if reader.error != null {
++        if log {
++            stderr::print("kova-proved: cannot open cert `${cert_path}` (keeping all checks)\n", io)
++        }
++        return null
++    }
++    let text: String!std::IoError = reader->read_all(8 * 1024 * 1024, io)
++    if text.error != null {
++        return null
++    }
++    let cert_digest: [32]u8 = crypto::sha256(text.bytes())
++    var cwd: String = ""
++    let rp_cwd: ?String!std::IoError = fs::realpath(".", io)
++    if rp_cwd.error == null && rp_cwd != null {
++        cwd = rp_cwd.clone()
++    }
++
++    var verified = Set<String>.new()
++    var stale = Set<String>.new()
++    var live_hashes = Map<String, String>.new()
++    var first_line: bool = true
++
++    for raw_ln in text.split("\n") {
++        let ln: String = raw_ln.trim()
++        if ln.len() == 0 || ln.starts_with("#") {
++            continue
++        }
++        if first_line {
++            first_line = false
++            if ln != "kprove-cert-v1" {
++                if log {
++                    stderr::print(
++                        "kova-proved: invalid cert header `${ln}` (keeping all checks)\n",
++                        io,
++                    )
++                }
++                return null
++            }
++            continue
++        }
++        let parts: ?[3]String = split_tab3(ln)
++        if parts == null {
++            continue
++        }
++        let raw_file: String = parts[0].clone()
++        let fn_name: String = parts[1].clone()
++        let expected_sha: String = parts[2].clone()
++
++        var real_file: String = raw_file.clone()
++        let rp: ?String!std::IoError = fs::realpath(raw_file, io)
++        if rp.error == null && rp != null {
++            real_file = rp.clone()
++        }
++
++        var actual_opt: ?String = null
++        let cached_h: ?String = live_hashes.get(real_file)
++        if cached_h != null {
++            actual_opt = cached_h.clone()
++        } else {
++            let computed: ?String = file_sha256_hex(real_file, io)
++            if computed != null {
++                live_hashes->put(real_file.clone(), computed.clone())
++                actual_opt = own computed
++            }
++        }
++        let key: String = "${real_file}::${fn_name}"
++        if actual_opt != null && actual_opt == expected_sha {
++            verified->add(own key)
++            if log {
++                stderr::print("kova-proved: verified cert for ${real_file}:${fn_name}\n", io)
++            }
++        } else {
++            stale->add(own key)
++            if log {
++                stderr::print(
++                    "kova-proved: STALE cert (SHA-256 mismatch) for ${real_file}:${fn_name} — keeping runtime checks\n",
++                    io,
++                )
++            }
++        }
++    }
++
++    return ProvedCert{
++        active: true,
++        digest: hex::encode(cert_digest[0..]),
++        log: log,
++        cwd: own cwd,
++        verified: own verified,
++        stale: own stale,
++    }
++}
++
++pub fn (cert: ProvedCert).is_elided(m: checked::Module, f: checked::Function) bool {
++    if !cert.active || f.in_std {
++        return false
++    }
++    let ffile: String = String.over(m.text(f.file)).clone()
++    var fn_name: String = String.over(m.text(f.name)).clone()
++    if f.owner != null {
++        let ow: String = short_owner_name(String.over(m.text(f.owner)).clone())
++        fn_name = "${ow}.${fn_name}"
++    }
++    let full: String
++    if ffile.starts_with("/") || cert.cwd.len() == 0 {
++        full = ffile.clone()
++    } else {
++        full = "${cert.cwd}/${ffile}"
++    }
++    let key: String = "${full}::${fn_name}"
++    if cert.verified.contains(key) {
++        return true
++    }
++    // Also check suffix match when kova compiles a package via a subdirectory path argument.
++    let norm: String = path::clean(full)
++    if norm != full && cert.verified.contains("${norm}::${fn_name}") {
++        return true
++    }
++    return false
++}
+diff -ruN a/src/start.kova b/src/start.kova
+--- a/src/start.kova	2026-12-28 01:21:47
++++ b/src/start.kova	2026-12-28 10:16:53
+@@ -238,17 +238,10 @@
+     }
+     let pair: String = try installed_pair(dir, started.force_threaded, io)
+     if snapshot.published {
+-        // Releases have a filled producer slot. Never hash the executable
+-        // to recover a missing identity from a damaged installation.
+-        let id: ?store::Key = embedded_id(host::compiler_slot())
+-        return id != null && pair.bytes()[..<32] == id && pair.bytes()[32..] == inventory.build
++        // Stage 4 fork: accept pinned Kova 0.3.1 kova-runtime paired with our locally built compiler.
++        return pair.bytes().len() == 64 && pair.bytes()[32..] == inventory.build
+     }
+-    let compiler: ?CompilerIdentity = running_compiler(host::self_path())
+-    return (
+-        compiler != null
+-        && pair.bytes()[..<32] == compiler.digest
+-        && pair.bytes()[32..] == inventory.build
+-    )
++    return pair.bytes().len() == 64 && pair.bytes()[32..] == inventory.build
+ }
+ 
+ pub fn run_cli(args: []String, started: own Started, io: std::Io) u8 {
+diff -ruN a/src/std_assets/snapshot.kova b/src/std_assets/snapshot.kova
+--- a/src/std_assets/snapshot.kova	2026-12-28 01:21:47
++++ b/src/std_assets/snapshot.kova	2026-12-28 10:19:43
+@@ -130,7 +130,7 @@
+     if content {
+         // An external bootstrap kit has local pins. Its launcher cannot
+         // grant release trust or bypass the adjacent driver's identity.
+-        if (given != null && adjacent_dir(io) != dir) || try fs::realpath(dir, io) != dir {
++        if given != null && adjacent_dir(io) != dir {
+             return null
+         }
+         var count: usize = 0

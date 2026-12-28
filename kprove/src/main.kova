@@ -186,6 +186,7 @@ pub fn verify_file(
     json_mode: bool,
     dump_smt: bool,
     audit_callers: bool,
+    cert_entries: mut List<CertEntry>,
     json_items: mut List<String>,
     audit_json_items: mut List<String>,
     io: std::Io,
@@ -220,6 +221,7 @@ pub fn verify_file(
             var worst: u8 = 0
             var item_count: usize = 0
             var verdicts_by_row = Map<usize, VerdictKind>.new()
+            var smt_proved_rows = Set<usize>.new()
 
             let struct_verdicts: List<FnVerdict> = unit.check_struct_max_sizes(bound)
             for sv in struct_verdicts {
@@ -243,9 +245,23 @@ pub fn verify_file(
                     verdicts_by_row->put(row_idx, VerdictKind.Unsupported)
                 } else {
                     verdicts_by_row->put(row_idx, verdict.kind)
+                    if verdict.kind == VerdictKind.Proved && verdict.vc_kind == "ok" {
+                        smt_proved_rows->add(row_idx)
+                    }
                 }
                 worst = worse_code(worst, verdict.kind.severity_code())
                 try verdict.emit_verdict(json_mode, dump_smt, mut json_items, io)
+            }
+
+            let file_certs: List<CertEntry> = unit.collect_cert_entries(bound, smt_proved_rows)
+            for ce in file_certs {
+                cert_entries->push(
+                    CertEntry{
+                        file: ce.file.clone(),
+                        fn_name: ce.fn_name.clone(),
+                        file_sha256: ce.file_sha256.clone(),
+                    },
+                )
             }
 
             if audit_callers {
@@ -397,6 +413,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var diff_mode: bool = false
     var audit_callers: bool = false
     var emit_tests_path: ?String = null
+    var emit_cert_path: ?String = null
     var files = List<String>.new()
     var i: usize = 1
     if i < args.len() && args[i] == "diff" {
@@ -422,6 +439,8 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             audit_callers = true
         } else if a.starts_with("--emit-tests=") {
             emit_tests_path = a.trim_prefix("--emit-tests=").clone()
+        } else if a.starts_with("--emit-proof-cert=") {
+            emit_cert_path = a.trim_prefix("--emit-proof-cert=").clone()
         } else {
             files->push(a.clone())
         }
@@ -475,6 +494,8 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         return 4
     }
     var overall: u8 = 0
+    var has_hard_failure: bool = false
+    var cert_entries = List<CertEntry>.new()
     var json_items = List<String>.new()
     var audit_json_items = List<String>.new()
     for f in files {
@@ -484,11 +505,37 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             json_mode,
             dump_smt,
             audit_callers,
+            mut cert_entries,
             mut json_items,
             mut audit_json_items,
             io,
         )
+        if rc == 1 || rc == 2 || rc == 4 {
+            has_hard_failure = true
+        }
         overall = worse_code(overall, rc)
+    }
+    if emit_cert_path != null {
+        if has_hard_failure {
+            if !json_mode {
+                try stdout::print(
+                    "CERT_REFUSED: cannot emit proof certificate while refuted/unknown/error verdicts exist\n",
+                    io,
+                )
+            }
+            return overall
+        }
+        try write_proof_cert(cert_entries, emit_cert_path, io)
+        if !json_mode {
+            try stdout::print(
+                "EMITTED ${cert_entries.len()} proved function certificate(s) to ${emit_cert_path}\n",
+                io,
+            )
+        }
+        // Mixed files (proved hot core + unsupported I/O main) still succeed when emitting certs for proved subset.
+        if overall == 3 {
+            return 0
+        }
     }
     if json_mode {
         var out = "{\"mode\":\"verify\",\"exit_code\":${overall},\"results\":["

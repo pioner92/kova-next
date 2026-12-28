@@ -1,0 +1,123 @@
+//! Sound proof certificate emitter (`kprove --emit-proof-cert=<path.kproof>`, Stage 4).
+//!
+//! Emits `(file_path, fn_name, file_sha256)` ONLY for functions that:
+//!   1. Received a full Z3 SMT panic-freedom proof (`VerdictKind.Proved` with `vc_kind == "ok"`,
+//!      NEVER `static-effects`); AND
+//!   2. Are caller-sound:
+//!      - Either have ZERO `requires` and ZERO input struct invariants (panic-free for ALL callers),
+//!      - OR are private (neither `pub fn` nor `export c fn`) AND every direct caller of them in
+//!        this file was also proved with `vc_kind == "ok"`.
+
+import std
+import std::crypto
+import std::fs
+import std::hex
+import kova_compiler::checked
+
+pub struct CertEntry {
+    pub file: String,
+    pub fn_name: String,
+    pub file_sha256: String,
+}
+
+fn is_public_fn_line(lines: []String, line_1based: u32) bool {
+    if line_1based == 0 || usize(line_1based) > lines.len() {
+        return true
+    }
+    let trimmed: String = lines[usize(line_1based) - 1].trim()
+    return (
+        trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("pub fn(")
+        || trimmed.starts_with("pub export ")
+        || trimmed.starts_with("export ")
+    )
+}
+
+pub fn (unit: LoadedUnit).collect_cert_entries(
+    bound: BoundContracts,
+    smt_proved_rows: Set<usize>,
+) List<CertEntry> {
+    var out = List<CertEntry>.new()
+    let digest: [32]u8 = crypto::sha256(unit.text.bytes())
+    let file_sha256: String = hex::encode(digest[0..])
+    let lines: List<String> = split_lines(unit.text)
+    let all_fns: []checked::Function = unit.module.function_rows()
+
+    // Collect all callers per callee row in this file so we can verify private helpers with `requires`.
+    var callers_of = Map<usize, List<usize>>.new()
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let ffile: String = String.over(unit.module.text(f.file)).clone()
+        if ffile != unit.path {
+            continue
+        }
+        let body: checked::Body = unit.module.bodies.body(f.body)
+        var sites = List<DirectCallSite>.new()
+        unit.collect_direct_calls_stmts(body.stmts, mut sites)
+        for site in sites {
+            let existing: ?mut List<usize> = mut callers_of->get(site.target_row)
+            if existing != null {
+                existing->push(row_idx)
+            } else {
+                var lst = List<usize>.new()
+                lst->push(row_idx)
+                callers_of->put(site.target_row, own lst)
+            }
+        }
+    }
+
+    for row_idx, f in all_fns {
+        if !smt_proved_rows.contains(row_idx) || f.in_std || f.loc == null {
+            continue
+        }
+        let ffile: String = String.over(unit.module.text(f.file)).clone()
+        if ffile != unit.path {
+            continue
+        }
+        var fn_name: String = String.over(unit.module.text(f.name)).clone()
+        if f.owner != null {
+            let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
+            fn_name = "${ow}.${fn_name}"
+        }
+
+        let reqs: String = unit.fn_requires_summary(bound, row_idx)
+        var eligible: bool = reqs.len() == 0
+        if !eligible && f.exported == null && !is_public_fn_line(lines, f.loc.line) {
+            // Private helper with preconditions: eligible iff every caller in this file is also SMT-proved.
+            let cs: ?List<usize> = callers_of.get(row_idx)
+            var all_callers_proved: bool = true
+            if cs != null {
+                for caller_row in cs {
+                    if !smt_proved_rows.contains(caller_row) {
+                        all_callers_proved = false
+                        break
+                    }
+                }
+            }
+            eligible = all_callers_proved
+        }
+
+        if eligible {
+            out->push(
+                CertEntry{
+                    file: unit.path.clone(),
+                    fn_name: own fn_name,
+                    file_sha256: file_sha256.clone(),
+                },
+            )
+        }
+    }
+    return out
+}
+
+pub fn write_proof_cert(entries: []CertEntry, out_path: String, io: std::Io) !std::IoError {
+    var text = "kprove-cert-v1\n"
+    for e in entries {
+        text->append("${e.file}\t${e.fn_name}\t${e.file_sha256}\n")
+    }
+    var draft: fs::Draft = try fs::Draft.open(out_path, io)
+    try draft->write(text.bytes(), io)
+    try (own draft).finish(io)
+}

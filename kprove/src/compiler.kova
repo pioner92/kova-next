@@ -206,6 +206,9 @@ pub enum Ktype implements std::Equality {
         ok: ResPart,
         err: ResPart,
     },
+    Simd {
+        lanes: u8,
+    },
     Void,
     Unsupported {
         name: String,
@@ -352,6 +355,9 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
     }
     if ty == checked::VOID {
         return Ktype.Void
+    }
+    if ty.is_vector() && ty.lane_count() > 0 {
+        return Ktype.Simd{ lanes: ty.lane_count() }
     }
     let elem_ty: ?checked::Type = u.slice_elem(ty)
     if elem_ty != null {
@@ -632,9 +638,76 @@ pub enum CalleeKind {
         name: String,
     },
     SliceLen,
+    SimdFilled {
+        lanes: u8,
+    },
+    SimdLoad {
+        lanes: u8,
+    },
+    SimdLoadPadded {
+        lanes: u8,
+    },
+    SimdSum {
+        ret_kind: IntKind,
+    },
     UnsupportedCall {
         name: String,
     },
+}
+
+fn simd_lanes_from_owner(owner: String) ?u8 {
+    let short: String = short_type_name(owner)
+    match short {
+        "u8x16", "i8x16" => return 16
+        "u16x8", "i16x8" => return 8
+        "u32x4", "i32x4", "f32x4" => return 4
+        "u64x2", "i64x2", "f64x2" => return 2
+        _ => return null
+    }
+}
+
+fn simd_sum_ret_from_owner(owner: String) ?IntKind {
+    let short: String = short_type_name(owner)
+    match short {
+        "u8x16", "u16x8", "u32x4", "u64x2" => return IntKind.U64
+        "i8x16", "i16x8", "i32x4", "i64x2" => return IntKind.I64
+        _ => return null
+    }
+}
+
+fn simd_callee_from_spelling(sp: String) ?CalleeKind {
+    let bs: []u8 = sp.bytes()
+    var dot: ?usize = null
+    for i in 0..<bs.len() {
+        if bs[i] == '.' {
+            dot = i
+        }
+    }
+    if dot == null {
+        return null
+    }
+    let owner: String = sp[0..<dot].clone()
+    let meth: String = sp[(dot + 1)..].clone()
+    let lanes: ?u8 = simd_lanes_from_owner(owner)
+    if lanes == null {
+        return null
+    }
+    if meth == "filled" {
+        return CalleeKind.SimdFilled{ lanes: lanes }
+    }
+    if meth == "load" {
+        return CalleeKind.SimdLoad{ lanes: lanes }
+    }
+    if meth == "load_padded" {
+        return CalleeKind.SimdLoadPadded{ lanes: lanes }
+    }
+    if meth == "sum" {
+        let rk: ?IntKind = simd_sum_ret_from_owner(owner)
+        if rk != null {
+            return CalleeKind.SimdSum{ ret_kind: rk }
+        }
+    }
+    return null
 }
 
 pub fn (u: LoadedUnit).resolve_call(func_slot: u32) CalleeKind {
@@ -645,6 +718,10 @@ pub fn (u: LoadedUnit).resolve_call(func_slot: u32) CalleeKind {
             if sp.error == null {
                 if sp == "[]T.len" || sp == "Slice.len" || sp == "std::Slice.len" {
                     return CalleeKind.SliceLen
+                }
+                let sc: ?CalleeKind = simd_callee_from_spelling(sp)
+                if sc != null {
+                    return sc
                 }
                 return CalleeKind.UnsupportedCall{ name: sp.clone() }
             }
@@ -667,6 +744,10 @@ pub fn (u: LoadedUnit).resolve_call(func_slot: u32) CalleeKind {
                 let ow: String = String.over(u.module.text(f.owner)).clone()
                 full = "${ow}.${name}"
             }
+            let sc: ?CalleeKind = simd_callee_from_spelling(full)
+            if sc != null {
+                return sc
+            }
             if f.module != null {
                 let md: String = String.over(u.module.text(f.module)).clone()
                 full = "${md}::${full}"
@@ -686,6 +767,10 @@ pub fn (u: LoadedUnit).resolve_call(func_slot: u32) CalleeKind {
         if f.owner != null {
             let ow: String = String.over(u.module.text(f.owner)).clone()
             full = "${ow}.${name}"
+        }
+        let sc: ?CalleeKind = simd_callee_from_spelling(full)
+        if sc != null {
+            return sc
         }
         if f.module != null {
             let md: String = String.over(u.module.text(f.module)).clone()

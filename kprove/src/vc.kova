@@ -62,6 +62,9 @@ enum Sval {
         ok_val: ResVal,
         err_val: ResVal,
     },
+    Simd {
+        lanes: u8,
+    },
     Void,
 }
 
@@ -95,6 +98,7 @@ fn (v: Sval).clone_val() Sval {
                 err_val: v.err_val.clone_res_val(),
             }
         }
+        Sval.Simd => return Sval.Simd{ lanes: v.lanes }
         Sval.Void => return Sval.Void
     }
 }
@@ -122,7 +126,7 @@ fn (v: Sval).to_cval() Cval {
                 err_val: v.err_val.clone_res_val(),
             }
         }
-        Sval.Void => return Cval.Err
+        Sval.Simd, Sval.Void => return Cval.Err
     }
 }
 
@@ -1318,6 +1322,21 @@ fn (unit: LoadedUnit).expr_reaches_fn(
         checked::ExprKind.WrapConvert => {
             return unit.expr_reaches_fn(k.operand, target_row, mut visited)
         }
+        checked::ExprKind.ListSlice => {
+            if unit.expr_reaches_fn(k.slice.object, target_row, mut visited) {
+                return true
+            }
+            if (
+                k.slice.start != null
+                && unit.expr_reaches_fn(k.slice.start, target_row, mut visited)
+            ) {
+                return true
+            }
+            if k.slice.end != null && unit.expr_reaches_fn(k.slice.end, target_row, mut visited) {
+                return true
+            }
+            return false
+        }
         checked::ExprKind.ListIndex => {
             if unit.expr_reaches_fn(k.object, target_row, mut visited) {
                 return true
@@ -1402,6 +1421,24 @@ fn (ctx: mut VerifierCtx)->eval_binop(
         ast::BinOp.AddWrap, ast::BinOp.SubWrap, ast::BinOp.MulWrap => {
             let ik: IntKind
             match res_ty {
+                Ktype.Simd => {
+                    match lhs {
+                        Sval.Simd => {
+                            match rhs {
+                                Sval.Simd => return Sval.Simd{ lanes: res_ty.lanes }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        loc.line,
+                        loc.col,
+                        "mismatched SIMD wrapping op operands",
+                    )
+                    return Sval.Void
+                }
                 Ktype.Int => ik = res_ty.kind
                 _ => {
                     ctx->abort(
@@ -1620,6 +1657,63 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     return Sval.Void
                 }
             }
+        }
+        CalleeKind.SimdFilled => {
+            for a in arg_ids {
+                ctx->eval_expr(unit, contracts, a, mut env)
+                if ctx.fail_kind != null {
+                    return Sval.Void
+                }
+            }
+            return Sval.Simd{ lanes: callee.lanes }
+        }
+        CalleeKind.SimdLoad => {
+            if arg_ids.len() != 1 {
+                ctx->abort(VerdictKind.Unsupported, line, col, "unexpected SIMD `.load` arity")
+                return Sval.Void
+            }
+            let src: Sval = ctx->eval_expr(unit, contracts, arg_ids[0], mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match src {
+                Sval.Slice => {
+                    ctx->push_vc(
+                        "bounds",
+                        line,
+                        col,
+                        "SIMD load requires slice.len() >= ${callee.lanes}",
+                        env.path_cond,
+                        "(>= ${src.len} ${callee.lanes})",
+                    )
+                    return Sval.Simd{ lanes: callee.lanes }
+                }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "SIMD `.load` on non-slice")
+                    return Sval.Void
+                }
+            }
+        }
+        CalleeKind.SimdLoadPadded => {
+            for a in arg_ids {
+                ctx->eval_expr(unit, contracts, a, mut env)
+                if ctx.fail_kind != null {
+                    return Sval.Void
+                }
+            }
+            return Sval.Simd{ lanes: callee.lanes }
+        }
+        CalleeKind.SimdSum => {
+            for a in arg_ids {
+                ctx->eval_expr(unit, contracts, a, mut env)
+                if ctx.fail_kind != null {
+                    return Sval.Void
+                }
+            }
+            let sym: String = ctx->fresh("simd_sum")
+            ctx.decls->push("(declare-const ${sym} Int)")
+            ctx.facts->push(callee.ret_kind.smt_in_range(sym))
+            return Sval.Int{ smt: own sym, kind: callee.ret_kind }
         }
         CalleeKind.UnsupportedCall => {
             ctx->abort(
@@ -1860,6 +1954,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
             let ret_val: Sval
             match ret_ktype {
                 Ktype.Void => ret_val = Sval.Void
+                Ktype.Simd => ret_val = Sval.Simd{ lanes: ret_ktype.lanes }
                 Ktype.Int => {
                     let rname: String = ctx->fresh("call_${callee.name}")
                     ctx.decls->push("(declare-const ${rname} Int)")
@@ -2268,6 +2363,95 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         line,
                         col,
                         "unsupported wrapping conversion target",
+                    )
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.ListSlice => {
+            let sl: checked::Slicing = k.slice
+            let obj: Sval = ctx->eval_expr(unit, contracts, sl.object, mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match obj {
+                Sval.Slice => {
+                    var start_smt: String = "0"
+                    if sl.start != null {
+                        let sv: Sval = ctx->eval_expr(unit, contracts, sl.start, mut env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
+                        match sv {
+                            Sval.Int => start_smt = sv.smt.clone()
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    sl.loc.line,
+                                    sl.loc.col,
+                                    "non-integer slice start",
+                                )
+                                return Sval.Void
+                            }
+                        }
+                    }
+                    var end_smt: String = obj.len.clone()
+                    if sl.end != null {
+                        let ev: Sval = ctx->eval_expr(unit, contracts, sl.end, mut env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
+                        match ev {
+                            Sval.Int => {
+                                if sl.inclusive {
+                                    ctx->push_vc(
+                                        "overflow",
+                                        sl.loc.line,
+                                        sl.loc.col,
+                                        "inclusive slice end < usize.MAX",
+                                        env.path_cond,
+                                        "(< ${ev.smt} ${IntKind.Usize.int_max_smt()})",
+                                    )
+                                    end_smt = "(+ ${ev.smt} 1)"
+                                } else {
+                                    end_smt = ev.smt.clone()
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    sl.loc.line,
+                                    sl.loc.col,
+                                    "non-integer slice end",
+                                )
+                                return Sval.Void
+                            }
+                        }
+                    }
+                    ctx->push_vc(
+                        "bounds",
+                        sl.loc.line,
+                        sl.loc.col,
+                        "0 <= start && start <= end && end <= slice.len()",
+                        env.path_cond,
+                        "(and (<= 0 ${start_smt}) (<= ${start_smt} ${end_smt}) (<= ${end_smt} ${obj.len}))",
+                    )
+                    let sub_len: String = ctx->bind_int("sub_len", "(- ${end_smt} ${start_smt})")
+                    let sub_arr: String = ctx->fresh("sub_arr")
+                    let elem_sort: String
+                    match obj.elem {
+                        ElemType.Int => elem_sort = "Int"
+                        ElemType.Bool => elem_sort = "Bool"
+                    }
+                    ctx.decls->push("(declare-const ${sub_arr} (Array Int ${elem_sort}))")
+                    return Sval.Slice{ arr: own sub_arr, len: own sub_len, elem: obj.elem }
+                }
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        sl.loc.line,
+                        sl.loc.col,
+                        "sub-slicing non-slice value",
                     )
                     return Sval.Void
                 }
@@ -3646,6 +3830,12 @@ pub fn (unit: LoadedUnit).verify_function(
                     pname.clone(),
                     null,
                 )
+                env.locals->put(pi, sv.clone_val())
+                entry_param_list->push(sv.clone_val())
+                entry_params->put(own pname, own sv)
+            }
+            Ktype.Simd => {
+                let sv = Sval.Simd{ lanes: pty.lanes }
                 env.locals->put(pi, sv.clone_val())
                 entry_param_list->push(sv.clone_val())
                 entry_params->put(own pname, own sv)

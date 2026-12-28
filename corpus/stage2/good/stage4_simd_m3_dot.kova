@@ -1,0 +1,37 @@
+//! Stage 4 M3 Max 4-pipe NEON SIMD dot product proved 100% panic-free by `kprove`.
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn dot_simd_m3(a: []u32, b: []u32) u32 {
+    if a.len() != b.len() {
+        return 0
+    }
+    var v0 = u32x4.filled(0)
+    var v1 = u32x4.filled(0)
+    var v2 = u32x4.filled(0)
+    var v3 = u32x4.filled(0)
+    let n: usize = a.len()
+    let whole16: usize = n - (n % 16)
+    var i: usize = 0
+    //@ invariant i <= whole16
+    //@ invariant whole16 <= n
+    //@ invariant (i % 16) == 0
+    //@ invariant (whole16 % 16) == 0
+    //@ decreases whole16 - i
+    for i < whole16 {
+        v0 +%= u32x4.load(a[i..<(i + 4)]) *% u32x4.load(b[i..<(i + 4)])
+        v1 +%= u32x4.load(a[(i + 4)..<(i + 8)]) *% u32x4.load(b[(i + 4)..<(i + 8)])
+        v2 +%= u32x4.load(a[(i + 8)..<(i + 12)]) *% u32x4.load(b[(i + 8)..<(i + 12)])
+        v3 +%= u32x4.load(a[(i + 12)..<(i + 16)]) *% u32x4.load(b[(i + 12)..<(i + 16)])
+        i += 16
+    }
+    var acc: u32 = u32.wrap(((v0 +% v1) +% (v2 +% v3)).sum())
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        acc +%= a[i] *% b[i]
+        i += 1
+    }
+    return acc
+}

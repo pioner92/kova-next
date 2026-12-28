@@ -1,0 +1,267 @@
+pub struct Stats {
+    pub count: u64 = 0,
+    pub sum_lat: u64 = 0,
+    pub max_lat: u64 = 0,
+    pub sum_bytes: u64 = 0,
+    pub errors: u64 = 0,
+}
+
+pub struct Entry {
+    pub key: String,
+    pub stats: Stats,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn (s: mut Stats)->add(lat: u64, nbytes: u64, code: u64) {
+    if s.count < u64.MAX {
+        s.count += 1
+    }
+    if s.sum_lat <= u64.MAX - lat {
+        s.sum_lat += lat
+    } else {
+        s.sum_lat = u64.MAX
+    }
+    if lat > s.max_lat {
+        s.max_lat = lat
+    }
+    if s.sum_bytes <= u64.MAX - nbytes {
+        s.sum_bytes += nbytes
+    } else {
+        s.sum_bytes = u64.MAX
+    }
+    if code >= 500 && s.errors < u64.MAX {
+        s.errors += 1
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == null || result <= hay.len()
+pub fn find_bytes(hay: []u8, start: usize, needle: []u8) ?usize {
+    let nlen: usize = needle.len()
+    if nlen == 0 || start > hay.len() || nlen > hay.len() - start {
+        return null
+    }
+    let limit: usize = hay.len() - nlen
+    let first: u8 = needle[0]
+    var i: usize = start
+    //@ invariant i >= start && i <= limit + 1
+    //@ decreases limit + 1 - i
+    for i <= limit {
+        if hay[i] == first {
+            var j: usize = 1
+            //@ invariant j >= 1 && j <= nlen
+            //@ decreases nlen - j
+            for j < nlen && hay[i + j] == needle[j] {
+                j += 1
+            }
+            if j == nlen {
+                return i + nlen
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn parse_u64_at(line: []u8, pos: usize) u64 {
+    if pos > line.len() {
+        return 0
+    }
+    var i: usize = pos
+    var v: u64 = 0
+    //@ invariant i >= pos && i <= line.len()
+    //@ decreases line.len() - i
+    for i < line.len() {
+        let b: u8 = line[i]
+        if b < '0' || b > '9' {
+            break
+        }
+        let digit: u64 = u64(b - '0')
+        if v > (u64.MAX - digit) / 10 {
+            return u64.MAX
+        }
+        v = v * 10 + digit
+        i += 1
+    }
+    return v
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn bytes_eq(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= a.len()
+    //@ decreases a.len() - i
+    for i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn fnv1a_bytes(bs: []u8) u64 {
+    var h: u64 = 0xcbf29ce484222325
+    var i: usize = 0
+    //@ invariant i <= bs.len()
+    //@ decreases bs.len() - i
+    for i < bs.len() {
+        h ^= u64(bs[i])
+        h *%= 0x100000001b3
+        i += 1
+    }
+    return h
+}
+
+pub struct ParsedLine {
+    pub svc_start: usize,
+    pub svc_end: usize,
+    pub code: u64,
+    pub lat: u64,
+    pub nbytes: u64,
+    pub ok: bool,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !result.ok || (result.svc_start <= result.svc_end && result.svc_end <= line.len())
+pub fn parse_line_slices(
+    line: []u8,
+    k_svc: []u8,
+    k_code: []u8,
+    k_lat: []u8,
+    k_bytes: []u8,
+) ParsedLine {
+    let svc_pos: ?usize = find_bytes(line, 0, k_svc)
+    if svc_pos == null {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    var end: usize = svc_pos
+    //@ invariant end >= svc_pos && end <= line.len()
+    //@ decreases line.len() - end
+    for end < line.len() && line[end] != '"' {
+        end += 1
+    }
+    let code_pos: ?usize = find_bytes(line, end, k_code)
+    if code_pos == null {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    let code: u64 = parse_u64_at(line, code_pos)
+    let lat_pos: ?usize = find_bytes(line, code_pos, k_lat)
+    if lat_pos == null {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    let lat: u64 = parse_u64_at(line, lat_pos)
+    let bytes_pos: ?usize = find_bytes(line, lat_pos, k_bytes)
+    if bytes_pos == null {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    let nbytes: u64 = parse_u64_at(line, bytes_pos)
+    return ParsedLine{
+        svc_start: svc_pos,
+        svc_end: end,
+        code: code,
+        lat: lat,
+        nbytes: nbytes,
+        ok: true,
+    }
+}
+
+struct Slot {
+    used: bool = false,
+    hash: u64 = 0,
+    key: String = "",
+    stats: Stats = Stats{ .. },
+}
+
+pub fn aggregate_fnv_table(text: String) List<Entry> {
+    let raw: []u8 = text.bytes()
+    let k_svc: []u8 = "\"svc\":\"".bytes()
+    let k_code: []u8 = "\"code\":".bytes()
+    let k_lat: []u8 = "\"lat_us\":".bytes()
+    let k_bytes: []u8 = "\"bytes\":".bytes()
+    let cap: usize = 256
+    let mask: usize = cap - 1
+    var slots = List<Slot>.new()
+    slots->reserve(cap)
+    for _ in 0..<cap {
+        slots->push(Slot{ .. })
+    }
+    var start: usize = 0
+    var i: usize = 0
+    for i < raw.len() {
+        if raw[i] == '\n' {
+            let line: []u8 = raw[start..<i]
+            let parsed: ParsedLine = parse_line_slices(line, k_svc, k_code, k_lat, k_bytes)
+            if parsed.ok {
+                let svc_bytes: []u8 = line[parsed.svc_start..<parsed.svc_end]
+                let h: u64 = fnv1a_bytes(svc_bytes)
+                var idx: usize = usize(h) & mask
+                for {
+                    if !slots[idx].used {
+                        slots[idx].used = true
+                        slots[idx].hash = h
+                        slots[idx].key = text[(start + parsed.svc_start)..<(
+                            start + parsed.svc_end
+                        )].clone()
+                        slots[idx].stats = Stats{ .. }
+                        slots[idx].stats->add(parsed.lat, parsed.nbytes, parsed.code)
+                        break
+                    }
+                    if slots[idx].hash == h && bytes_eq(slots[idx].key.bytes(), svc_bytes) {
+                        slots[idx].stats->add(parsed.lat, parsed.nbytes, parsed.code)
+                        break
+                    }
+                    idx = (idx + 1) & mask
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    var entries = List<Entry>.new()
+    for s in slots {
+        if s.used {
+            entries->push(Entry{ key: s.key.clone(), stats: s.stats })
+        }
+    }
+    entries->sort_by(fn(a: Entry, b: Entry) bool {
+        return a.key < b.key
+    })
+    return entries
+}
+
+pub fn format_entries(entries: []Entry) String {
+    var out = ""
+    var total_count: u64 = 0
+    var total_lat: u64 = 0
+    var total_bytes: u64 = 0
+    var total_errors: u64 = 0
+    for e in entries {
+        out->append(
+            "${e.key} ${e.stats.count} ${e.stats.sum_lat} ${e.stats.max_lat} ${e.stats.sum_bytes} ${e.stats.errors}\n",
+        )
+        total_count += e.stats.count
+        total_lat += e.stats.sum_lat
+        total_bytes += e.stats.sum_bytes
+        total_errors += e.stats.errors
+    }
+    out->append("TOTAL ${total_count} ${total_lat} ${total_bytes} ${total_errors}\n")
+    return out
+}
