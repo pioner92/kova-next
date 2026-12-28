@@ -1,0 +1,285 @@
+import std::testing
+import yyjson
+
+test "exit codes for probe states and stop errors" {
+    testing::expect(ProbeState.Running.exit_code_for_probe() == 0)
+    testing::expect(ProbeState.Stopped.exit_code_for_probe() == 3)
+    testing::expect(ProbeState.Unreachable.exit_code_for_probe() == 4)
+
+    testing::expect(exit_code_for_stop_error(true) == 2)
+    testing::expect(exit_code_for_stop_error(false) == 1)
+}
+
+test "classify top-level CLI subcommands" {
+    testing::expect(classify_subcommand("status".bytes()) == CliCommand.Status)
+    testing::expect(classify_subcommand("stop".bytes()) == CliCommand.Stop)
+    testing::expect(classify_subcommand("pair".bytes()) == CliCommand.Pair)
+    testing::expect(classify_subcommand("ext".bytes()) == CliCommand.Ext)
+    testing::expect(classify_subcommand("remote".bytes()) == CliCommand.Remote)
+    testing::expect(classify_subcommand("--help".bytes()) == CliCommand.Help)
+    testing::expect(classify_subcommand("-h".bytes()) == CliCommand.Help)
+    testing::expect(classify_subcommand("help".bytes()) == CliCommand.Help)
+    testing::expect(classify_subcommand("--version".bytes()) == CliCommand.Version)
+    testing::expect(classify_subcommand("-V".bytes()) == CliCommand.Version)
+    testing::expect(classify_subcommand("version".bytes()) == CliCommand.Version)
+
+    testing::expect(classify_subcommand("".bytes()) == CliCommand.Invalid)
+    testing::expect(classify_subcommand("STATUS".bytes()) == CliCommand.Invalid)
+    testing::expect(classify_subcommand("unknown".bytes()) == CliCommand.Invalid)
+}
+
+test "classify remote subcommands" {
+    testing::expect(classify_remote_subcommand("status".bytes()) == RemoteOp.Status)
+    testing::expect(classify_remote_subcommand("enable".bytes()) == RemoteOp.Enable)
+    testing::expect(classify_remote_subcommand("resume".bytes()) == RemoteOp.Resume)
+    testing::expect(classify_remote_subcommand("disable".bytes()) == RemoteOp.Disable)
+    testing::expect(classify_remote_subcommand("pair-open".bytes()) == RemoteOp.PairOpen)
+    testing::expect(classify_remote_subcommand("approve".bytes()) == RemoteOp.Approve)
+    testing::expect(classify_remote_subcommand("reject".bytes()) == RemoteOp.Reject)
+    testing::expect(classify_remote_subcommand("devices".bytes()) == RemoteOp.Devices)
+    testing::expect(classify_remote_subcommand("revoke".bytes()) == RemoteOp.Revoke)
+    testing::expect(classify_remote_subcommand("kill-all".bytes()) == RemoteOp.KillAll)
+
+    testing::expect(classify_remote_subcommand("".bytes()) == RemoteOp.Invalid)
+    testing::expect(classify_remote_subcommand("pair_open".bytes()) == RemoteOp.Invalid)
+    testing::expect(classify_remote_subcommand("killall".bytes()) == RemoteOp.Invalid)
+}
+
+test "canonical remote transport and scope tags" {
+    testing::expect(canonical_remote_transport_tag("tailscale".bytes()) == 1)
+    testing::expect(canonical_remote_transport_tag("  TAILSCALE_DIRECT  ".bytes()) == 1)
+    testing::expect(canonical_remote_transport_tag("tailscale_direct_tls".bytes()) == 1)
+    testing::expect(canonical_remote_transport_tag("lan".bytes()) == 2)
+    testing::expect(canonical_remote_transport_tag("Direct_Lan".bytes()) == 2)
+    testing::expect(canonical_remote_transport_tag("direct_lan_tls".bytes()) == 2)
+    testing::expect(canonical_remote_transport_tag("fallback".bytes()) == 3)
+    testing::expect(canonical_remote_transport_tag("tailscale_serve".bytes()) == 3)
+    testing::expect(canonical_remote_transport_tag("TAILSCALE_SERVE_FALLBACK".bytes()) == 3)
+    testing::expect(canonical_remote_transport_tag("relay".bytes()) == 4)
+    testing::expect(canonical_remote_transport_tag("\te2ee_relay\n".bytes()) == 4)
+    testing::expect(canonical_remote_transport_tag("".bytes()) == 0)
+    testing::expect(canonical_remote_transport_tag("   ".bytes()) == 0)
+    testing::expect(canonical_remote_transport_tag("ssh".bytes()) == 0)
+
+    testing::expect(canonical_remote_scope_tag("owner".bytes()) == 1)
+    testing::expect(canonical_remote_scope_tag(" OWNER_FULL ".bytes()) == 1)
+    testing::expect(canonical_remote_scope_tag("observer".bytes()) == 2)
+    testing::expect(canonical_remote_scope_tag("ReadOnly".bytes()) == 2)
+    testing::expect(canonical_remote_scope_tag("observer_readonly".bytes()) == 2)
+    testing::expect(canonical_remote_scope_tag("".bytes()) == 0)
+    testing::expect(canonical_remote_scope_tag("admin".bytes()) == 0)
+}
+
+test "SAS code, profile name, control socket path, and reserved path guards" {
+    testing::expect(is_valid_sas_code("042819".bytes()))
+    testing::expect(is_valid_sas_code(" 000000 \n".bytes()))
+    testing::expect(!is_valid_sas_code("12345".bytes()))
+    testing::expect(!is_valid_sas_code("1234567".bytes()))
+    testing::expect(!is_valid_sas_code("12ab56".bytes()))
+    testing::expect(!is_valid_sas_code("".bytes()))
+    testing::expect(!is_valid_sas_code("      ".bytes()))
+
+    testing::expect(is_valid_profile_name("default".bytes()))
+    testing::expect(is_valid_profile_name("work-dev_01.a".bytes()))
+    testing::expect(is_valid_profile_name("a".repeat(64).bytes()))
+    testing::expect(!is_valid_profile_name("".bytes()))
+    testing::expect(!is_valid_profile_name("a".repeat(65).bytes()))
+    testing::expect(!is_valid_profile_name(".".bytes()))
+    testing::expect(!is_valid_profile_name("..".bytes()))
+    testing::expect(!is_valid_profile_name("a/b".bytes()))
+    testing::expect(!is_valid_profile_name("a\\b".bytes()))
+    let nul_name: [3]u8 = [97, 0, 98]
+    testing::expect(!is_valid_profile_name(nul_name))
+
+    testing::expect(is_direct_control_socket_path("control.sock".bytes()))
+    testing::expect(is_direct_control_socket_path("/tmp/aq/control.sock".bytes()))
+    testing::expect(!is_direct_control_socket_path("xcontrol.sock".bytes()))
+    testing::expect(!is_direct_control_socket_path("/tmp/aq/other.sock".bytes()))
+    testing::expect(!is_direct_control_socket_path("/tmp/aq/control.sock/".bytes()))
+    testing::expect(!is_direct_control_socket_path("".bytes()))
+    let nul_sock: [14]u8 = [0, 47, 99, 111, 110, 116, 114, 111, 108, 46, 115, 111, 99, 107]
+    testing::expect(!is_direct_control_socket_path(nul_sock))
+
+    testing::expect(is_reserved_profile_path("/tmp/.aq-preserve-isolated-v1".bytes()))
+    testing::expect(is_reserved_profile_path("/a/.AQ-PRESERVE-ISOLATED-V1/sub".bytes()))
+    testing::expect(!is_reserved_profile_path("/tmp/normal-profile".bytes()))
+    testing::expect(!is_reserved_profile_path("/tmp/.aq-preserve-isolated-v10".bytes()))
+}
+
+test "strict u64 parser, IPC classification, probe transition, and confirmation code" {
+    testing::expect(parse_u64_strict("0".bytes()) == 0)
+    testing::expect(parse_u64_strict("45".bytes()) == 45)
+    testing::expect(parse_u64_strict("18446744073709551615".bytes()) == u64.MAX)
+    testing::expect(parse_u64_strict("18446744073709551616".bytes()) == null)
+    testing::expect(parse_u64_strict("99999999999999999999".bytes()) == null)
+    testing::expect(parse_u64_strict("".bytes()) == null)
+    testing::expect(parse_u64_strict("-1".bytes()) == null)
+    testing::expect(parse_u64_strict("12x".bytes()) == null)
+    testing::expect(parse_u64_strict(" 42".bytes()) == null)
+
+    testing::expect(classify_ipc_result(0) == 0)
+    testing::expect(classify_ipc_result(1) == 1)
+    testing::expect(classify_ipc_result(6) == 6)
+    testing::expect(classify_ipc_result(-1) == 7)
+    testing::expect(classify_ipc_result(7) == 7)
+
+    testing::expect(probe_transition(0, false, false, false, false, false) == ProbeState.Stopped)
+    testing::expect(probe_transition(0, true, true, true, true, true) == ProbeState.Stopped)
+    testing::expect(probe_transition(-1, true, true, true, true, true) == ProbeState.Unreachable)
+    testing::expect(probe_transition(2, true, true, true, true, true) == ProbeState.Unreachable)
+    testing::expect(probe_transition(1, true, true, true, true, true) == ProbeState.Running)
+    testing::expect(probe_transition(1, false, true, true, true, true) == ProbeState.Unreachable)
+    testing::expect(probe_transition(1, true, false, true, true, true) == ProbeState.Unreachable)
+    testing::expect(probe_transition(1, true, true, false, true, true) == ProbeState.Unreachable)
+    testing::expect(probe_transition(1, true, true, true, false, true) == ProbeState.Unreachable)
+    testing::expect(probe_transition(1, true, true, true, true, false) == ProbeState.Unreachable)
+
+    testing::expect(is_confirmation_required_code("confirmation_required".bytes()))
+    testing::expect(!is_confirmation_required_code("CONFIRMATION_REQUIRED".bytes()))
+    testing::expect(!is_confirmation_required_code("conflict".bytes()))
+    testing::expect(!is_confirmation_required_code("".bytes()))
+
+    testing::expect(normalize_engine_phase_tag("running".bytes()) == 1)
+    testing::expect(normalize_engine_phase_tag("grace_shutdown".bytes()) == 2)
+    testing::expect(normalize_engine_phase_tag("stopping".bytes()) == 3)
+    testing::expect(normalize_engine_phase_tag("other".bytes()) == 0)
+}
+
+test "verified JSON field span, array scanning, and value validation" {
+    let raw = "{\"ok\":true,\"note\":\"escaped \\\"quote\\\" and {braces}\",\"status\":{\"profile\":\"dev\",\"pid\":42,\"arr\":[1,2,3]},\"data\":{\"devices\":[{\"device_id\":\"d1\"},{\"device_id\":\"d2\"}]}}"
+    let st_sp: JsonSpan = find_json_field_span(raw.bytes(), "status".bytes())
+    testing::expect(st_sp.found)
+    let st_slice: String = String.over(raw.bytes()[st_sp.start..<st_sp.end]).clone()
+    let st_doc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(st_slice)
+    testing::expect(try st_doc.get_req_str("profile") == "dev")
+    testing::expect(try st_doc.get_req_u64("pid") == 42)
+
+    let data_str: ?String = extract_json_field_slice(raw, "data")
+    testing::expect(data_str != null)
+    if data_str != null {
+        let devs_str: ?String = extract_json_field_slice(data_str, "devices")
+        testing::expect(devs_str != null)
+        if devs_str != null {
+            testing::expect(count_json_array_elements(devs_str.bytes()) == 2)
+
+            let e0: JsonSpan = find_json_array_elem_span(devs_str.bytes(), 0)
+            let e1: JsonSpan = find_json_array_elem_span(devs_str.bytes(), 1)
+            let e2: JsonSpan = find_json_array_elem_span(devs_str.bytes(), 2)
+            testing::expect(e0.found && e1.found && !e2.found)
+            let d1_doc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(
+                String.over(devs_str.bytes()[e1.start..<e1.end]).clone(),
+            )
+            testing::expect(try d1_doc.get_req_str("device_id") == "d2")
+        }
+    }
+
+    testing::expect(count_json_array_elements("[]".bytes()) == 0)
+    testing::expect(count_json_array_elements("{}".bytes()) == 0)
+
+    testing::expect(validate_json_payload("{}"))
+    testing::expect(validate_json_payload(" [1, \"a\", true, null] "))
+    testing::expect(validate_json_payload("42"))
+    testing::expect(validate_json_payload("\"hello\""))
+    testing::expect(!validate_json_payload(""))
+    testing::expect(!validate_json_payload("{bad}"))
+    testing::expect(!validate_json_payload("{]"))
+    testing::expect(!validate_json_payload("{} trailing"))
+    testing::expect(!validate_json_payload("1,\"x\":2"))
+}
+
+test "request builders and control response parsing round-trips" {
+    let r_status: yyjson::JsonDoc = try yyjson::JsonDoc.parse(build_status_request())
+    testing::expect(try r_status.get_req_str("op") == "status")
+
+    let r_stop: yyjson::JsonDoc = try yyjson::JsonDoc.parse(build_stop_request(true))
+    testing::expect(try r_stop.get_req_str("op") == "stop")
+    testing::expect(try r_stop.get_req_bool("force"))
+
+    let r_pair: yyjson::JsonDoc = try yyjson::JsonDoc.parse(build_mint_bootstrap_request(45))
+    testing::expect(try r_pair.get_req_str("op") == "mint_bootstrap")
+    testing::expect(try r_pair.get_req_u64("ttl_secs") == 45)
+
+    let ext_raw: String = build_extension_request("remote", "pair.approve", "{\"sas\":\"042819\"}")
+    let r_ext: yyjson::JsonDoc = try yyjson::JsonDoc.parse(ext_raw)
+    testing::expect(try r_ext.get_req_str("op") == "extension")
+    testing::expect(try r_ext.get_req_str("module") == "remote")
+    testing::expect(try r_ext.get_req_str("ext_op") == "pair.approve")
+    let pl_str: ?String = extract_json_field_slice(ext_raw, "payload")
+    testing::expect(pl_str != null)
+    if pl_str != null {
+        let pl_doc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(pl_str)
+        testing::expect(try pl_doc.get_req_str("sas") == "042819")
+    }
+
+    let ok_resp: ?ControlReply = parse_control_response(
+        "{\"ok\":true,\"status\":{\"profile\":\"test\",\"instance_id\":\"inst-9\",\"pid\":1234,\"phase\":\"grace_shutdown\",\"connected_clients\":3,\"http_addr\":\"127.0.0.1:49999\"},\"bootstrap_code\":null,\"error\":null}",
+    )
+    testing::expect(ok_resp != null)
+    if ok_resp != null {
+        testing::expect(ok_resp.ok && ok_resp.status != null)
+        if ok_resp.status != null {
+            testing::expect(ok_resp.status.profile == "test")
+            testing::expect(ok_resp.status.instance_id == "inst-9")
+            testing::expect(ok_resp.status.pid == 1234)
+            testing::expect(ok_resp.status.phase == "grace_shutdown")
+            testing::expect(ok_resp.status.connected_clients == 3)
+            testing::expect(ok_resp.status.http_addr == "127.0.0.1:49999")
+        }
+    }
+
+    let confirm_resp: ?ControlReply = parse_control_response(
+        "{\"ok\":false,\"error\":{\"code\":\"confirmation_required\",\"message\":\"active runs\",\"retryable\":false,\"details\":{\"active\":2}}}",
+    )
+    testing::expect(confirm_resp != null)
+    if confirm_resp != null {
+        testing::expect(!confirm_resp.ok && confirm_resp.cause != null)
+        if confirm_resp.cause != null {
+            testing::expect(is_confirmation_required_code(confirm_resp.cause.code.bytes()))
+            testing::expect(confirm_resp.cause.message == "active runs")
+            testing::expect(confirm_resp.cause.details_json == "{\"active\":2}")
+        }
+    }
+
+    let pair_resp: ?ControlReply = parse_control_response(
+        "{\"ok\":true,\"bootstrap_code\":\"pair-xyz-999\"}",
+    )
+    testing::expect(pair_resp != null)
+    if pair_resp != null {
+        testing::expect(pair_resp.ok)
+        testing::expect(pair_resp.bootstrap_code == "pair-xyz-999")
+    }
+}
+
+test "remote human formatting parity" {
+    let st_out: String = RemoteOp.Status.format_remote_human(
+        "{\"phase\":\"active\",\"enabled\":true,\"canonical_origin\":\"https://mac.ts.net:43443\",\"master_epoch\":7}",
+        "",
+    )
+    testing::expect(
+        st_out == "phase=active enabled=true origin=https://mac.ts.net:43443 master_epoch=7",
+    )
+
+    let empty_devs: String = RemoteOp.Devices.format_remote_human("{\"devices\":[]}", "")
+    testing::expect(empty_devs == "no paired devices")
+
+    let devs_out: String = RemoteOp.Devices.format_remote_human(
+        "{\"devices\":[{\"device_id\":\"d-1\",\"label\":\"Phone\",\"client_kind\":\"ios\",\"scope\":\"owner_full\",\"revoked_at_ms\":null},{\"device_id\":\"d-2\",\"label\":\"Tablet\",\"client_kind\":\"web\",\"scope\":\"observer_readonly\",\"revoked_at_ms\":1700000}]}",
+        "",
+    )
+    testing::expect(
+        devs_out
+        == "d-1\tactive\tios\towner_full\tPhone\nd-2\trevoked\tweb\tobserver_readonly\tTablet",
+    )
+
+    let rev_out: String = RemoteOp.Revoke.format_remote_human(
+        "{\"revoked_sessions\":[\"s1\",\"s2\"]}",
+        "d-1",
+    )
+    testing::expect(rev_out == "revoked device=d-1 sessions=2")
+
+    let kill_out: String = RemoteOp.KillAll.format_remote_human(
+        "{\"master_epoch\":9,\"revoked_sessions\":[\"s1\",\"s2\",\"s3\"]}",
+        "",
+    )
+    testing::expect(kill_out == "killed_all sessions=3 master_epoch=9")
+}

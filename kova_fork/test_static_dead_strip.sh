@@ -65,13 +65,13 @@ echo "=== 4. Verify ld64 -dead_strip eliminates unused exports & libs/* to zero 
 cat > "${TMPD}/probe.c" <<'EOF'
 extern unsigned int aq_bridge_abi_version(void);
 int main(void) {
-    return (int)aq_bridge_abi_version() - 10;
+    return (int)aq_bridge_abi_version() - 11;
 }
 EOF
 clang -O2 -Wl,-dead_strip "${TMPD}/probe.c" "$LIB_A" -o "${TMPD}/probe_strip"
 "${TMPD}/probe_strip"
 PROBE_SYMS="$(nm "${TMPD}/probe_strip")"
-for forbidden in looks_like_secret civil_from_days canonicalize_decimal_lexeme_bytes is_about_model_ascii check_engine_middleware validate_git_branch_name_bytes extract_cookie_value_span github_repository_lower_into normalize_live_status_ascii_into bfs_reach_csr slugify_ascii_key_into; do
+for forbidden in looks_like_secret civil_from_days canonicalize_decimal_lexeme_bytes is_about_model_ascii check_engine_middleware validate_git_branch_name_bytes extract_cookie_value_span github_repository_lower_into normalize_live_status_ascii_into bfs_reach_csr slugify_ascii_key_into utf16_byte_offset parse_prompt_category classify_setting_key; do
   if printf '%s\n' "$PROBE_SYMS" | grep -Fq "$forbidden"; then
     echo "FAIL: dead-stripped binary still contains unreferenced symbol: ${forbidden}" >&2
     exit 1

@@ -1,0 +1,1194 @@
+//! Standalone native Kova CLI for AgentsQuarters local engine control (`aq-cli`):
+//! `status`, `stop`, `pair`, `ext`, `remote`, `--help`, `--version`.
+
+import std
+import std::stdout
+import yyjson
+
+const CLI_VERSION: String = "0.1.0"
+const REMOTE_CONTROL_TIMEOUT_MS: u32 = 30000
+const STOP_WAIT_TIMEOUT_MS: u64 = 5000
+const STOP_POLL_INTERVAL_MS: u32 = 100
+
+//@ effects c, stdio
+fn write_out(text: String, io: std::Io) !std::IoError {
+    try stdout::print(text, io)
+}
+
+//@ effects c
+fn write_err(text: String) {
+    ipc_write_stderr(text)
+}
+
+//@ effects c
+fn phase_display_name(raw: String) String {
+    let tag: u8 = normalize_engine_phase_tag(raw.bytes())
+    match tag {
+        1 => return "Running"
+        2 => return "GraceShutdown"
+        3 => return "Stopping"
+        _ => return raw.clone()
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (tag == 0 || tag > 4) ==> result == null
+//@ ensures (tag >= 1 && tag <= 4) ==> result != null
+fn transport_name_for_tag(tag: u8) ?String {
+    match tag {
+        1 => return "tailscale_direct_tls"
+        2 => return "direct_lan_tls"
+        3 => return "tailscale_serve_fallback"
+        4 => return "e2ee_relay"
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (tag == 0 || tag > 2) ==> result == null
+//@ ensures (tag >= 1 && tag <= 2) ==> result != null
+fn scope_name_for_tag(tag: u8) ?String {
+    match tag {
+        1 => return "owner_full"
+        2 => return "observer_readonly"
+        _ => return null
+    }
+}
+
+//@ effects c
+fn json_quote(val: String) String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "\"\""
+    }
+    w->set_str("v", val)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return "\"\""
+    }
+    let quoted: ?String = extract_json_field_slice(encoded, "v")
+    if quoted == null {
+        return "\"\""
+    }
+    return quoted
+}
+
+//@ effects c
+pub fn build_status_request() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{\"op\":\"status\"}"
+    }
+    w->set_str("op", "status")
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{\"op\":\"status\"}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn build_stop_request(force: bool) String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        if force {
+            return "{\"op\":\"stop\",\"force\":true}"
+        }
+        return "{\"op\":\"stop\",\"force\":false}"
+    }
+    w->set_str("op", "stop")
+    w->set_bool("force", force)
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        if force {
+            return "{\"op\":\"stop\",\"force\":true}"
+        }
+        return "{\"op\":\"stop\",\"force\":false}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn build_mint_bootstrap_request(ttl_secs: u64) String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{\"op\":\"mint_bootstrap\",\"ttl_secs\":${ttl_secs}}"
+    }
+    w->set_str("op", "mint_bootstrap")
+    w->set_u64("ttl_secs", ttl_secs)
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{\"op\":\"mint_bootstrap\",\"ttl_secs\":${ttl_secs}}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn build_extension_request(module: String, ext_op: String, payload_json: String) String {
+    let mod_q: String = json_quote(module)
+    let op_q: String = json_quote(ext_op)
+    return "{\"op\":\"extension\",\"module\":${mod_q},\"ext_op\":${op_q},\"payload\":${payload_json}}"
+}
+
+//@ effects c
+pub fn validate_json_payload(raw: String) bool {
+    let trimmed: String = raw.trim().clone()
+    if !is_valid_json_value_bytes(trimmed.bytes()) {
+        return false
+    }
+    let wrapped: String = "{\"v\":${trimmed}}"
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(wrapped)
+    if doc.error != null {
+        return false
+    }
+    return doc.len() == 1 && doc.has_key("v")
+}
+
+//@ effects c
+fn (probe: ProbeReport).format_probe_json() String {
+    match probe.state {
+        ProbeState.Stopped => {
+            var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+            if w.error == null {
+                w->set_str("state", "stopped")
+                w->set_bool("stale_metadata", probe.stale_metadata)
+                let out: String!yyjson::JsonError = w.to_string()
+                if out.error == null {
+                    return out
+                }
+            }
+            if probe.stale_metadata {
+                return "{\"state\":\"stopped\",\"stale_metadata\":true}"
+            }
+            return "{\"state\":\"stopped\",\"stale_metadata\":false}"
+        }
+        ProbeState.Running => {
+            let st_json: String
+            if probe.status != null {
+                st_json = probe.status.raw_json.clone()
+            } else {
+                st_json = "{}"
+            }
+            let meta_json: String
+            if probe.metadata != null {
+                meta_json = probe.metadata.raw_json.clone()
+            } else {
+                meta_json = "{}"
+            }
+            return "{\"state\":\"running\",\"status\":${st_json},\"metadata\":${meta_json}}"
+        }
+        ProbeState.Unreachable => {
+            let meta_json: String
+            if probe.metadata != null {
+                meta_json = probe.metadata.raw_json.clone()
+            } else {
+                meta_json = "null"
+            }
+            let alive_str: String
+            if probe.pid_alive {
+                alive_str = "true"
+            } else {
+                alive_str = "false"
+            }
+            let reason_q: String = json_quote(probe.reason)
+            return "{\"state\":\"unreachable\",\"metadata\":${meta_json},\"pid_alive\":${alive_str},\"reason\":${reason_q}}"
+        }
+    }
+}
+
+//@ effects c, stdio
+fn print_usage(to_stderr: bool, io: std::Io) !std::IoError {
+    let text = "AgentsQuarters engine control CLI (Kova native)\n\nUsage: aq_cli <COMMAND> [OPTIONS]\n\nCommands:\n  status   Report the current engine state without starting anything\n  stop     Stop the running engine for this profile\n  pair     Mint a one-time pairing code for browser/session authentication\n  ext      Invoke a module control-socket extension operation\n  remote   Manage Remote Access over the local control socket\n  help     Print this help message\n  version  Print version information\n\nGlobal Flags:\n  -h, --help     Print help\n  -V, --version  Print version\n"
+    if to_stderr {
+        write_err(text)
+    } else {
+        try write_out(text, io)
+    }
+}
+
+//@ effects c
+fn take_flag_value(args: []String, idx: mut usize, flag_prefix: String) ?String {
+    let arg: String = args[idx]
+    if arg.starts_with(flag_prefix) {
+        return arg.trim_prefix(flag_prefix).clone()
+    }
+    if idx + 1 < args.len() {
+        idx.* += 1
+        return args[idx].clone()
+    }
+    return null
+}
+
+//@ effects c
+fn validate_profile_if_needed(profile: String, profile_dir: ?String) bool {
+    if profile_dir != null {
+        return true
+    }
+    if !is_valid_profile_name(profile.bytes()) {
+        write_err("invalid --profile name: ${profile}\n")
+        return false
+    }
+    return true
+}
+
+//@ effects c, stdio
+fn cmd_status(args: []String, io: std::Io) u8!std::IoError {
+    var profile: String = "default"
+    var profile_dir: ?String = null
+    var json_out: bool = false
+    var i: usize = 2
+    for i < args.len() {
+        let a: String = args[i]
+        if a == "--json" {
+            json_out = true
+        } else if a == "--profile" || a.starts_with("--profile=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile=")
+            if v == null {
+                write_err("missing value for --profile\n")
+                return 2
+            }
+            profile = own v
+        } else if a == "--profile-dir" || a.starts_with("--profile-dir=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile-dir=")
+            if v == null {
+                write_err("missing value for --profile-dir\n")
+                return 2
+            }
+            profile_dir = own v
+        } else if a == "--help" || a == "-h" {
+            try write_out(
+                "Usage: aq_cli status [--profile NAME] [--profile-dir DIR] [--json]\n",
+                io,
+            )
+            return 0
+        } else {
+            write_err("unexpected argument for status: ${a}\n")
+            return 2
+        }
+        i += 1
+    }
+
+    if !validate_profile_if_needed(profile, profile_dir) {
+        return 2
+    }
+    let dir: String = resolve_profile_dir(profile, profile_dir)
+    let probe: ProbeReport = probe_profile(dir)
+
+    if json_out {
+        try write_out("${probe.format_probe_json()}\n", io)
+    } else {
+        match probe.state {
+            ProbeState.Running => {
+                if probe.status != null {
+                    let st: EngineStatusData = probe.status
+                    let http_str: String
+                    if st.http_addr != null {
+                        http_str = st.http_addr.clone()
+                    } else {
+                        http_str = "disabled"
+                    }
+                    let ph: String = phase_display_name(st.phase)
+                    try write_out(
+                        "running profile=${st.profile} instance_id=${st.instance_id} pid=${st.pid} phase=${ph} clients=${st.connected_clients} http=${http_str}\n",
+                        io,
+                    )
+                }
+            }
+            ProbeState.Stopped => {
+                if probe.stale_metadata {
+                    try write_out("stopped (stale metadata present)\n", io)
+                } else {
+                    try write_out("stopped\n", io)
+                }
+            }
+            ProbeState.Unreachable => {
+                let alive_s: String
+                if probe.pid_alive {
+                    alive_s = "true"
+                } else {
+                    alive_s = "false"
+                }
+                try write_out("unreachable pid_alive=${alive_s} reason=${probe.reason}\n", io)
+            }
+        }
+    }
+    return probe.state.exit_code_for_probe()
+}
+
+//@ effects c, stdio
+fn cmd_stop(args: []String, io: std::Io) u8!std::IoError {
+    var profile: String = "default"
+    var profile_dir: ?String = null
+    var force: bool = false
+    var json_out: bool = false
+    var i: usize = 2
+    for i < args.len() {
+        let a: String = args[i]
+        if a == "--force" {
+            force = true
+        } else if a == "--json" {
+            json_out = true
+        } else if a == "--profile" || a.starts_with("--profile=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile=")
+            if v == null {
+                write_err("missing value for --profile\n")
+                return 2
+            }
+            profile = own v
+        } else if a == "--profile-dir" || a.starts_with("--profile-dir=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile-dir=")
+            if v == null {
+                write_err("missing value for --profile-dir\n")
+                return 2
+            }
+            profile_dir = own v
+        } else if a == "--help" || a == "-h" {
+            try write_out(
+                "Usage: aq_cli stop [--profile NAME] [--profile-dir DIR] [--force] [--json]\n",
+                io,
+            )
+            return 0
+        } else {
+            write_err("unexpected argument for stop: ${a}\n")
+            return 2
+        }
+        i += 1
+    }
+
+    if !validate_profile_if_needed(profile, profile_dir) {
+        return 2
+    }
+    let dir: String = resolve_profile_dir(profile, profile_dir)
+    let initial: ProbeReport = probe_profile(dir)
+    match initial.state {
+        ProbeState.Stopped => {
+            if json_out {
+                try write_out("{\"state\":\"stopped\",\"already_stopped\":true}\n", io)
+            } else {
+                try write_out("already stopped\n", io)
+            }
+            return 0
+        }
+        ProbeState.Unreachable => {
+            let alive_s: String
+            if initial.pid_alive {
+                alive_s = "true"
+            } else {
+                alive_s = "false"
+            }
+            write_err("engine unreachable (pid_alive=${alive_s}): ${initial.reason}\n")
+            return 4
+        }
+        ProbeState.Running => {}
+    }
+
+    let sock: String = join_path(dir, "control.sock")
+    let req: String = build_stop_request(force)
+    let rpc: RpcOutcome = send_control_json(sock, req, DEFAULT_CONTROL_TIMEOUT_MS)
+    if !rpc.ok || rpc.reply == null {
+        write_err("failed to send stop request: ${rpc.err_msg}\n")
+        return 1
+    }
+    let resp: ControlReply = rpc.reply
+    if !resp.ok {
+        if json_out {
+            try write_out("${resp.raw_json}\n", io)
+        }
+        if resp.cause != null {
+            let err: ControlErrorData = resp.cause
+            let is_confirm: bool = is_confirmation_required_code(err.code.bytes())
+            if is_confirm {
+                if !json_out {
+                    if err.details_json != null {
+                        write_err(
+                            "stop requires confirmation (${err.details_json}); re-run with --force\n",
+                        )
+                    } else {
+                        write_err("stop requires confirmation; re-run with --force\n")
+                    }
+                }
+                return exit_code_for_stop_error(true)
+            }
+            if !json_out {
+                write_err("stop failed: ${err.message}\n")
+            }
+        }
+        return exit_code_for_stop_error(false)
+    }
+
+    let start_ms: u64 = ipc_monotonic_ms()
+    for {
+        let cur: ProbeReport = probe_profile(dir)
+        if cur.state == ProbeState.Stopped {
+            if json_out {
+                try write_out("{\"state\":\"stopped\"}\n", io)
+            } else {
+                try write_out("stopped\n", io)
+            }
+            return 0
+        }
+        let now_ms: u64 = ipc_monotonic_ms()
+        if now_ms >= start_ms && now_ms - start_ms >= STOP_WAIT_TIMEOUT_MS {
+            write_err("timed out waiting for engine to stop\n")
+            return 4
+        }
+        ipc_sleep_ms(STOP_POLL_INTERVAL_MS)
+    }
+}
+
+//@ effects c, stdio
+fn cmd_pair(args: []String, io: std::Io) u8!std::IoError {
+    var profile: String = "default"
+    var profile_dir: ?String = null
+    var ttl_secs: u64 = 60
+    var i: usize = 2
+    for i < args.len() {
+        let a: String = args[i]
+        if a == "--profile" || a.starts_with("--profile=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile=")
+            if v == null {
+                write_err("missing value for --profile\n")
+                return 2
+            }
+            profile = own v
+        } else if a == "--profile-dir" || a.starts_with("--profile-dir=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile-dir=")
+            if v == null {
+                write_err("missing value for --profile-dir\n")
+                return 2
+            }
+            profile_dir = own v
+        } else if a == "--ttl-secs" || a.starts_with("--ttl-secs=") {
+            let v: ?String = take_flag_value(args, mut i, "--ttl-secs=")
+            if v == null {
+                write_err("missing value for --ttl-secs\n")
+                return 2
+            }
+            let parsed: ?u64 = parse_u64_strict(v.bytes())
+            if parsed == null {
+                write_err("invalid --ttl-secs value: ${v}\n")
+                return 2
+            }
+            ttl_secs = parsed
+        } else if a == "--help" || a == "-h" {
+            try write_out(
+                "Usage: aq_cli pair [--profile NAME] [--profile-dir DIR] [--ttl-secs N]\n",
+                io,
+            )
+            return 0
+        } else {
+            write_err("unexpected argument for pair: ${a}\n")
+            return 2
+        }
+        i += 1
+    }
+
+    if !validate_profile_if_needed(profile, profile_dir) {
+        return 2
+    }
+    let dir: String = resolve_profile_dir(profile, profile_dir)
+    let sock: String = join_path(dir, "control.sock")
+    let req: String = build_mint_bootstrap_request(ttl_secs)
+    let rpc: RpcOutcome = send_control_json(sock, req, DEFAULT_CONTROL_TIMEOUT_MS)
+    if !rpc.ok || rpc.reply == null {
+        write_err("failed to mint pairing code: ${rpc.err_msg}\n")
+        return 1
+    }
+    let resp: ControlReply = rpc.reply
+    if !resp.ok {
+        let msg: String
+        if resp.cause != null {
+            msg = resp.cause.message.clone()
+        } else {
+            msg = "unknown error"
+        }
+        write_err("failed to mint pairing code: ${msg}\n")
+        return 1
+    }
+    if resp.bootstrap_code != null {
+        try write_out("${resp.bootstrap_code}\n", io)
+        return 0
+    }
+    write_err("engine did not return a pairing code\n")
+    return 1
+}
+
+//@ effects c, stdio
+fn cmd_ext(args: []String, io: std::Io) u8!std::IoError {
+    var profile: String = "default"
+    var profile_dir: ?String = null
+    var timeout_secs: u64 = 30
+    var payload_raw: ?String = null
+    var module_opt: ?String = null
+    var op_opt: ?String = null
+
+    var i: usize = 2
+    for i < args.len() {
+        let a: String = args[i]
+        if a == "--profile" || a.starts_with("--profile=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile=")
+            if v == null {
+                write_err("missing value for --profile\n")
+                return 2
+            }
+            profile = own v
+        } else if a == "--profile-dir" || a.starts_with("--profile-dir=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile-dir=")
+            if v == null {
+                write_err("missing value for --profile-dir\n")
+                return 2
+            }
+            profile_dir = own v
+        } else if a == "--timeout-secs" || a.starts_with("--timeout-secs=") {
+            let v: ?String = take_flag_value(args, mut i, "--timeout-secs=")
+            if v == null {
+                write_err("missing value for --timeout-secs\n")
+                return 2
+            }
+            let parsed: ?u64 = parse_u64_strict(v.bytes())
+            if parsed == null {
+                write_err("invalid --timeout-secs value: ${v}\n")
+                return 2
+            }
+            timeout_secs = parsed
+        } else if a == "--json" || a.starts_with("--json=") {
+            let v: ?String = take_flag_value(args, mut i, "--json=")
+            if v == null {
+                write_err("missing value for --json\n")
+                return 2
+            }
+            payload_raw = own v
+        } else if a == "--help" || a == "-h" {
+            try write_out(
+                "Usage: aq_cli ext <module> <op> [--json PAYLOAD] [--profile NAME] [--profile-dir DIR] [--timeout-secs N]\n",
+                io,
+            )
+            return 0
+        } else if a.starts_with("-") {
+            write_err("unknown flag for ext: ${a}\n")
+            return 2
+        } else if module_opt == null {
+            module_opt = a.clone()
+        } else if op_opt == null {
+            op_opt = a.clone()
+        } else {
+            write_err("unexpected positional argument for ext: ${a}\n")
+            return 2
+        }
+        i += 1
+    }
+
+    if module_opt == null || op_opt == null {
+        write_err("Usage: aq_cli ext <module> <op> [--json PAYLOAD]\n")
+        return 2
+    }
+    if !validate_profile_if_needed(profile, profile_dir) {
+        return 2
+    }
+
+    let payload_json: String
+    if payload_raw != null {
+        if !validate_json_payload(payload_raw) {
+            write_err("invalid --json payload\n")
+            return 1
+        }
+        payload_json = payload_raw.trim().clone()
+    } else {
+        payload_json = "{}"
+    }
+
+    let eff_secs: u64
+    if timeout_secs == 0 {
+        eff_secs = 1
+    } else if timeout_secs > 3600 {
+        eff_secs = 3600
+    } else {
+        eff_secs = timeout_secs
+    }
+    let timeout_ms: u32 = u32(eff_secs * 1000)
+
+    let dir: String = resolve_profile_dir(profile, profile_dir)
+    let sock: String = join_path(dir, "control.sock")
+    let req: String = build_extension_request(module_opt, op_opt, payload_json)
+    let rpc: RpcOutcome = send_control_json(sock, req, timeout_ms)
+    if !rpc.ok || rpc.reply == null {
+        write_err("extension request failed: ${rpc.err_msg}\n")
+        return 1
+    }
+    let resp: ControlReply = rpc.reply
+    try write_out("${resp.raw_json}\n", io)
+    if resp.ok {
+        return 0
+    }
+    return 1
+}
+
+//@ effects c
+fn (op: RemoteOp).format_remote_human(data_json: String, target_id: String) String {
+    match op {
+        RemoteOp.Status, RemoteOp.Enable, RemoteOp.Resume, RemoteOp.Disable => {
+            let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(data_json)
+            if doc.error != null {
+                return "phase=unknown enabled=false origin=- master_epoch=0"
+            }
+            let ph_opt: ?String = doc.get_str("phase")
+            let phase: String
+            if ph_opt != null {
+                phase = ph_opt
+            } else {
+                phase = "unknown"
+            }
+            let en_opt: ?bool = doc.get_bool("enabled")
+            let en_str: String
+            if en_opt != null && en_opt {
+                en_str = "true"
+            } else {
+                en_str = "false"
+            }
+            let org_opt: ?String = doc.get_str("canonical_origin")
+            let origin: String
+            if org_opt != null {
+                origin = org_opt
+            } else {
+                origin = "-"
+            }
+            let ep_opt: ?u64 = doc.get_u64("master_epoch")
+            let epoch: u64
+            if ep_opt != null {
+                epoch = ep_opt
+            } else {
+                epoch = 0
+            }
+            return "phase=${phase} enabled=${en_str} origin=${origin} master_epoch=${epoch}"
+        }
+        RemoteOp.Devices => {
+            let arr_opt: ?String = extract_json_field_slice(data_json, "devices")
+            if arr_opt == null {
+                return "no paired devices"
+            }
+            let arr_bs: []u8 = arr_opt.bytes()
+            let count: usize = count_json_array_elements(arr_bs)
+            if count == 0 {
+                return "no paired devices"
+            }
+            var out: String = ""
+            var idx: usize = 0
+            for idx < count {
+                let sp: JsonSpan = find_json_array_elem_span(arr_bs, idx)
+                if sp.found {
+                    let elem: String = String.over(arr_bs[sp.start..<sp.end]).clone()
+                    let edoc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(elem)
+                    var id_s: String = "-"
+                    var label_s: String = "-"
+                    var kind_s: String = "-"
+                    var scope_s: String = "-"
+                    var state_s: String = "active"
+                    if edoc.error == null {
+                        let d_id: ?String = edoc.get_str("device_id")
+                        if d_id != null {
+                            id_s = own d_id
+                        }
+                        let d_lbl: ?String = edoc.get_str("label")
+                        if d_lbl != null {
+                            label_s = own d_lbl
+                        }
+                        let d_kind: ?String = edoc.get_str("client_kind")
+                        if d_kind != null {
+                            kind_s = own d_kind
+                        }
+                        let d_scope: ?String = edoc.get_str("scope")
+                        if d_scope != null {
+                            scope_s = own d_scope
+                        }
+                        if edoc.has_key("revoked_at_ms") && !edoc.is_null("revoked_at_ms") {
+                            state_s = "revoked"
+                        }
+                    }
+                    if idx > 0 {
+                        out->append("\n")
+                    }
+                    out->append("${id_s}\t${state_s}\t${kind_s}\t${scope_s}\t${label_s}")
+                }
+                idx += 1
+            }
+            return out
+        }
+        RemoteOp.Revoke => {
+            let arr_opt: ?String = extract_json_field_slice(data_json, "revoked_sessions")
+            let count: usize
+            if arr_opt != null {
+                count = count_json_array_elements(arr_opt.bytes())
+            } else {
+                count = 0
+            }
+            return "revoked device=${target_id} sessions=${count}"
+        }
+        RemoteOp.KillAll => {
+            let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(data_json)
+            var epoch: u64 = 0
+            if doc.error == null {
+                let ep_opt: ?u64 = doc.get_u64("master_epoch")
+                if ep_opt != null {
+                    epoch = ep_opt
+                }
+            }
+            let arr_opt: ?String = extract_json_field_slice(data_json, "revoked_sessions")
+            let count: usize
+            if arr_opt != null {
+                count = count_json_array_elements(arr_opt.bytes())
+            } else {
+                count = 0
+            }
+            return "killed_all sessions=${count} master_epoch=${epoch}"
+        }
+        _ => {
+            if data_json.len() > 0 {
+                return data_json.clone()
+            }
+            return "ok"
+        }
+    }
+}
+
+//@ effects c, stdio
+fn cmd_remote(args: []String, io: std::Io) u8!std::IoError {
+    var profile: String = "default"
+    var profile_dir: ?String = null
+    var json_out: bool = false
+    var sub_opt: ?String = null
+    var rest: List<String> = List<String>.new()
+
+    var i: usize = 2
+    for i < args.len() {
+        let a: String = args[i]
+        if a == "--json" {
+            json_out = true
+        } else if a == "--profile" || a.starts_with("--profile=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile=")
+            if v == null {
+                write_err("missing value for --profile\n")
+                return 2
+            }
+            profile = own v
+        } else if a == "--profile-dir" || a.starts_with("--profile-dir=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile-dir=")
+            if v == null {
+                write_err("missing value for --profile-dir\n")
+                return 2
+            }
+            profile_dir = own v
+        } else if sub_opt == null && (a == "--help" || a == "-h") {
+            try write_out(
+                "Usage: aq_cli remote <status|enable|resume|disable|pair-open|approve|reject|devices|revoke|kill-all> [OPTIONS]\n",
+                io,
+            )
+            return 0
+        } else if sub_opt == null && !a.starts_with("-") {
+            sub_opt = a.clone()
+        } else {
+            rest->push(a.clone())
+        }
+        i += 1
+    }
+
+    if sub_opt == null {
+        write_err(
+            "missing remote subcommand (expected status, enable, resume, disable, pair-open, approve, reject, devices, revoke, or kill-all)\n",
+        )
+        return 2
+    }
+    let op: RemoteOp = classify_remote_subcommand(sub_opt.bytes())
+    if op == RemoteOp.Invalid {
+        write_err("unknown remote subcommand: ${sub_opt}\n")
+        return 2
+    }
+    if !validate_profile_if_needed(profile, profile_dir) {
+        return 2
+    }
+
+    var ext_op: String = ""
+    var payload_json: String = "{}"
+    var target_id: String = ""
+
+    match op {
+        RemoteOp.Status => {
+            if rest.len() > 0 {
+                write_err("unexpected argument for remote status: ${rest[0]}\n")
+                return 2
+            }
+            ext_op = "status"
+        }
+        RemoteOp.Resume => {
+            if rest.len() > 0 {
+                write_err("unexpected argument for remote resume: ${rest[0]}\n")
+                return 2
+            }
+            ext_op = "resume"
+        }
+        RemoteOp.Disable => {
+            if rest.len() > 0 {
+                write_err("unexpected argument for remote disable: ${rest[0]}\n")
+                return 2
+            }
+            ext_op = "disable"
+        }
+        RemoteOp.PairOpen => {
+            if rest.len() > 0 {
+                write_err("unexpected argument for remote pair-open: ${rest[0]}\n")
+                return 2
+            }
+            ext_op = "pair.open"
+        }
+        RemoteOp.Devices => {
+            if rest.len() > 0 {
+                write_err("unexpected argument for remote devices: ${rest[0]}\n")
+                return 2
+            }
+            ext_op = "devices"
+        }
+        RemoteOp.KillAll => {
+            if rest.len() > 0 {
+                write_err("unexpected argument for remote kill-all: ${rest[0]}\n")
+                return 2
+            }
+            ext_op = "kill-all"
+        }
+        RemoteOp.Enable => {
+            var transport_opt: ?String = null
+            var origin_opt: ?String = null
+            var port_opt: ?u64 = null
+            var bind_ip_opt: ?String = null
+            var cert_opt: ?String = null
+            var key_opt: ?String = null
+            var allow_self_signed: bool = false
+            var r_idx: usize = 0
+            for r_idx < rest.len() {
+                let ra: String = rest[r_idx]
+                if ra == "--transport" || ra.starts_with("--transport=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--transport=")
+                    if v == null {
+                        write_err("missing value for --transport\n")
+                        return 2
+                    }
+                    let tag: u8 = canonical_remote_transport_tag(v.bytes())
+                    let canon: ?String = transport_name_for_tag(tag)
+                    if canon == null {
+                        write_err(
+                            "unsupported transport '${v}' (expected tailscale_direct_tls, direct_lan_tls, tailscale_serve_fallback, or e2ee_relay)\n",
+                        )
+                        return 2
+                    }
+                    transport_opt = own canon
+                } else if ra == "--origin" || ra.starts_with("--origin=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--origin=")
+                    if v == null {
+                        write_err("missing value for --origin\n")
+                        return 2
+                    }
+                    origin_opt = own v
+                } else if ra == "--port" || ra.starts_with("--port=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--port=")
+                    if v == null {
+                        write_err("missing value for --port\n")
+                        return 2
+                    }
+                    let p: ?u64 = parse_u64_strict(v.bytes())
+                    if p == null || p > 65535 {
+                        write_err("invalid --port value: ${v}\n")
+                        return 2
+                    }
+                    port_opt = p
+                } else if ra == "--bind-ip" || ra.starts_with("--bind-ip=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--bind-ip=")
+                    if v == null {
+                        write_err("missing value for --bind-ip\n")
+                        return 2
+                    }
+                    bind_ip_opt = own v
+                } else if ra == "--cert-path" || ra.starts_with("--cert-path=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--cert-path=")
+                    if v == null {
+                        write_err("missing value for --cert-path\n")
+                        return 2
+                    }
+                    cert_opt = own v
+                } else if ra == "--key-path" || ra.starts_with("--key-path=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--key-path=")
+                    if v == null {
+                        write_err("missing value for --key-path\n")
+                        return 2
+                    }
+                    key_opt = own v
+                } else if ra == "--allow-self-signed-native" {
+                    allow_self_signed = true
+                } else {
+                    write_err("unexpected argument for remote enable: ${ra}\n")
+                    return 2
+                }
+                r_idx += 1
+            }
+            var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+            if w.error != null {
+                write_err("failed to build remote enable payload\n")
+                return 1
+            }
+            w->set_opt_str("transport", transport_opt)
+            w->set_opt_str("origin", origin_opt)
+            if port_opt != null {
+                w->set_u64("port", port_opt)
+            } else {
+                w->set_null("port")
+            }
+            w->set_opt_str("bind_ip", bind_ip_opt)
+            w->set_opt_str("cert_path", cert_opt)
+            w->set_opt_str("key_path", key_opt)
+            w->set_bool("allow_self_signed_native", allow_self_signed)
+            let enc: String!yyjson::JsonError = w.to_string()
+            if enc.error != null {
+                write_err("failed to encode remote enable payload\n")
+                return 1
+            }
+            ext_op = "enable"
+            payload_json = own enc
+        }
+        RemoteOp.Approve => {
+            var req_id: ?String = null
+            var label_opt: ?String = null
+            var scope_val: String = "owner_full"
+            var sas_opt: ?String = null
+            var window_opt: ?String = null
+            var r_idx: usize = 0
+            for r_idx < rest.len() {
+                let ra: String = rest[r_idx]
+                if ra == "--sas" || ra.starts_with("--sas=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--sas=")
+                    if v == null {
+                        write_err("missing value for --sas\n")
+                        return 2
+                    }
+                    if !is_valid_sas_code(v.bytes()) {
+                        write_err("SAS must be exactly 6 ASCII digits\n")
+                        return 2
+                    }
+                    sas_opt = v.trim().clone()
+                } else if ra == "--scope" || ra.starts_with("--scope=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--scope=")
+                    if v == null {
+                        write_err("missing value for --scope\n")
+                        return 2
+                    }
+                    let stag: u8 = canonical_remote_scope_tag(v.bytes())
+                    let canon: ?String = scope_name_for_tag(stag)
+                    if canon == null {
+                        write_err(
+                            "unsupported scope '${v}' (expected owner_full or observer_readonly)\n",
+                        )
+                        return 2
+                    }
+                    scope_val = own canon
+                } else if ra == "--label" || ra.starts_with("--label=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--label=")
+                    if v == null {
+                        write_err("missing value for --label\n")
+                        return 2
+                    }
+                    label_opt = own v
+                } else if ra == "--window-id" || ra.starts_with("--window-id=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--window-id=")
+                    if v == null {
+                        write_err("missing value for --window-id\n")
+                        return 2
+                    }
+                    window_opt = own v
+                } else if ra.starts_with("-") {
+                    write_err("unknown flag for remote approve: ${ra}\n")
+                    return 2
+                } else if req_id == null {
+                    req_id = ra.clone()
+                } else {
+                    write_err("unexpected argument for remote approve: ${ra}\n")
+                    return 2
+                }
+                r_idx += 1
+            }
+            if req_id == null {
+                write_err("missing <request_id> for remote approve\n")
+                return 2
+            }
+            if sas_opt == null {
+                write_err("missing required --sas <6digits> for remote approve\n")
+                return 2
+            }
+            var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+            if w.error != null {
+                write_err("failed to build remote approve payload\n")
+                return 1
+            }
+            w->set_str("request_id", req_id)
+            w->set_opt_str("label", label_opt)
+            w->set_str("scope", scope_val)
+            w->set_str("sas", sas_opt)
+            w->set_opt_str("expected_window_id", window_opt)
+            let enc: String!yyjson::JsonError = w.to_string()
+            if enc.error != null {
+                write_err("failed to encode remote approve payload\n")
+                return 1
+            }
+            ext_op = "pair.approve"
+            payload_json = own enc
+        }
+        RemoteOp.Reject => {
+            var req_id: ?String = null
+            var window_opt: ?String = null
+            var r_idx: usize = 0
+            for r_idx < rest.len() {
+                let ra: String = rest[r_idx]
+                if ra == "--window-id" || ra.starts_with("--window-id=") {
+                    let v: ?String = take_flag_value(rest, mut r_idx, "--window-id=")
+                    if v == null {
+                        write_err("missing value for --window-id\n")
+                        return 2
+                    }
+                    window_opt = own v
+                } else if ra.starts_with("-") {
+                    write_err("unknown flag for remote reject: ${ra}\n")
+                    return 2
+                } else if req_id == null {
+                    req_id = ra.clone()
+                } else {
+                    write_err("unexpected argument for remote reject: ${ra}\n")
+                    return 2
+                }
+                r_idx += 1
+            }
+            if req_id == null {
+                write_err("missing <request_id> for remote reject\n")
+                return 2
+            }
+            var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+            if w.error != null {
+                write_err("failed to build remote reject payload\n")
+                return 1
+            }
+            w->set_str("request_id", req_id)
+            w->set_opt_str("expected_window_id", window_opt)
+            let enc: String!yyjson::JsonError = w.to_string()
+            if enc.error != null {
+                write_err("failed to encode remote reject payload\n")
+                return 1
+            }
+            ext_op = "pair.reject"
+            payload_json = own enc
+        }
+        RemoteOp.Revoke => {
+            if rest.len() != 1 || rest[0].starts_with("-") {
+                write_err("Usage: aq_cli remote revoke <device_id>\n")
+                return 2
+            }
+            target_id = rest[0].clone()
+            var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+            if w.error != null {
+                write_err("failed to build remote revoke payload\n")
+                return 1
+            }
+            w->set_str("device_id", target_id)
+            let enc: String!yyjson::JsonError = w.to_string()
+            if enc.error != null {
+                write_err("failed to encode remote revoke payload\n")
+                return 1
+            }
+            ext_op = "revoke-device"
+            payload_json = own enc
+        }
+        RemoteOp.Invalid => return 2
+    }
+
+    let dir: String = resolve_profile_dir(profile, profile_dir)
+    let probe: ProbeReport = probe_profile(dir)
+    match probe.state {
+        ProbeState.Running => {}
+        ProbeState.Stopped => {
+            write_err("engine is stopped for profile ${dir}\n")
+            return 3
+        }
+        ProbeState.Unreachable => {
+            let alive_s: String
+            if probe.pid_alive {
+                alive_s = "true"
+            } else {
+                alive_s = "false"
+            }
+            write_err("engine unreachable (pid_alive=${alive_s}): ${probe.reason}\n")
+            return 4
+        }
+    }
+
+    let sock: String = join_path(dir, "control.sock")
+    let req: String = build_extension_request("remote", ext_op, payload_json)
+    let rpc: RpcOutcome = send_control_json(sock, req, REMOTE_CONTROL_TIMEOUT_MS)
+    if !rpc.ok || rpc.reply == null {
+        write_err("${rpc.err_msg}\n")
+        return 1
+    }
+    let resp: ControlReply = rpc.reply
+    if !resp.ok {
+        if json_out {
+            try write_out("${resp.raw_json}\n", io)
+        } else {
+            let msg: String
+            if resp.cause != null {
+                msg = resp.cause.message.clone()
+            } else {
+                msg = "remote command failed"
+            }
+            write_err("${msg}\n")
+        }
+        return 1
+    }
+
+    let data_json: String
+    if resp.data_json != null {
+        data_json = resp.data_json.clone()
+    } else {
+        data_json = "null"
+    }
+    if json_out {
+        try write_out("${data_json}\n", io)
+    } else {
+        try write_out("${op.format_remote_human(data_json, target_id)}\n", io)
+    }
+    return 0
+}
+
+//@ effects c, stdio
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    if args.len() < 2 {
+        try print_usage(true, io)
+        return 2
+    }
+    let cmd: CliCommand = classify_subcommand(args[1].bytes())
+    match cmd {
+        CliCommand.Help => {
+            try print_usage(false, io)
+            return 0
+        }
+        CliCommand.Version => {
+            try write_out("aq-cli ${CLI_VERSION}\n", io)
+            return 0
+        }
+        CliCommand.Status => return try cmd_status(args, io)
+        CliCommand.Stop => return try cmd_stop(args, io)
+        CliCommand.Pair => return try cmd_pair(args, io)
+        CliCommand.Ext => return try cmd_ext(args, io)
+        CliCommand.Remote => return try cmd_remote(args, io)
+        CliCommand.Invalid => {
+            write_err("unknown command: ${args[1]}\n")
+            try print_usage(true, io)
+            return 2
+        }
+    }
+}

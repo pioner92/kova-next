@@ -1221,3 +1221,133 @@ fn abi_v10_dag_guard_slug_and_batch8_modules() {
     assert_eq!(check_column_name_len(80), ColumnNameVerdict::Ok);
     assert_eq!(check_column_name_len(81), ColumnNameVerdict::TooLong);
 }
+
+#[test]
+fn abi_v11_batch9_and_utf16_enum_codecs() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(EXPECTED_ABI_VERSION, 11);
+    assert_eq!(abi_version(), 11);
+
+    // 1. UTF-8 -> UTF-16 indexing & counting (including BMP & astral surrogate pairs)
+    let sample = "hi \u{00E9} \u{1F680} ok"; // h(1) i(1) ' '(1) é(1) ' '(1) 🚀(2) ' '(1) o(1) k(1) = 10 UTF-16 units
+    assert_eq!(count_utf16_units(sample), sample.encode_utf16().count());
+    for u in 0..=(sample.encode_utf16().count() + 2) {
+        let mut units = 0usize;
+        let mut expected = sample.len();
+        for (at, ch) in sample.char_indices() {
+            if units >= u {
+                expected = at;
+                break;
+            }
+            units += ch.len_utf16();
+        }
+        assert_eq!(utf16_byte_offset(sample, u), expected, "utf16 unit {u}");
+    }
+
+    // 2. knowledge/enums.rs codecs
+    assert_eq!(parse_visibility_scope_tag("shared"), Some(0));
+    assert_eq!(parse_visibility_scope_tag("personal"), Some(1));
+    assert_eq!(parse_visibility_scope_tag("other"), None);
+    assert_eq!(parse_knowledge_scope_kind_tag("global"), Some(0));
+    assert_eq!(parse_knowledge_scope_kind_tag("project"), Some(1));
+    assert_eq!(parse_note_scope_kind_tag("assistant"), Some(4));
+    assert_eq!(parse_note_scope_kind_tag("role"), None);
+    assert_eq!(parse_skills_delivery_tag("native"), Some(1));
+    assert_eq!(parse_memory_mode_tag("ask"), Some(2));
+    assert_eq!(parse_attachment_kind_tag("toolkit"), Some(1));
+    assert_eq!(parse_attachment_mode_tag("exclude"), Some(1));
+    assert_eq!(parse_prompt_category_tag("engineering"), Some(0));
+    assert_eq!(parse_prompt_category_tag("other"), Some(10));
+    assert_eq!(parse_prompt_category_tag("unknown"), None);
+    assert_eq!(parse_lesson_category_tag("process"), Some(3));
+    assert_eq!(parse_lesson_state_tag("refused"), Some(2));
+
+    // 3. provider_word ASCII formatter & setting key classifier
+    let mut pw = [0u8; 32];
+    assert!(format_provider_word_ascii_into("openai_compat", &mut pw));
+    assert_eq!(&pw[.."openai_compat".len()], b"Openai compat");
+    assert!(!format_provider_word_ascii_into("caf\u{00E9}", &mut pw));
+    assert_eq!(classify_setting_key("provider"), 1);
+    assert_eq!(classify_setting_key("env_vars"), 5);
+    assert_eq!(classify_setting_key("tickets.new_tickets_auto_merge"), 17);
+    assert_eq!(classify_setting_key("tickets.new_tickets_priority"), 19);
+    assert_eq!(classify_setting_key("unrelated"), 0);
+
+    // 4. prompt_parts policies
+    assert!(prompt_part_is_from_person(false, true, true, true));
+    assert!(!prompt_part_is_from_person(true, true, true, true));
+    assert!(is_direct_written_entry(false, false, false, false));
+    assert!(!is_direct_written_entry(true, false, true, true));
+    assert_eq!(
+        classify_wake_prompt_entry(true, true, false),
+        WakePromptEntryAction::NoticeChannelOrPolicy
+    );
+    assert_eq!(
+        classify_wake_prompt_entry(true, false, false),
+        WakePromptEntryAction::PersonNoNotice
+    );
+    assert!(message_file_belongs_to_part(true, None, 1));
+    assert!(!message_file_belongs_to_part(true, Some(2), 1));
+
+    // 5. NoteScopeKind rules (including fail-closed invalid tags)
+    assert_eq!(
+        note_scope_kind_to_scope_tag(NoteScopeKindTag::Project),
+        Some(2)
+    );
+    assert_eq!(
+        note_scope_kind_to_scope_tag(NoteScopeKindTag::Assistant),
+        None
+    );
+    assert!(assistant_note_move_needs_user_words(
+        NoteScopeKindTag::Assistant,
+        NoteScopeKindTag::Project
+    ));
+    assert!(!assistant_note_move_needs_user_words(
+        NoteScopeKindTag::Assistant,
+        NoteScopeKindTag::Agent
+    ));
+    assert!(raw_assistant_note_move_needs_user_words_tags(99, 1));
+
+    // 6. setting_kinds & setting_cards
+    let af = accepts_kind_flags(AcceptsKindTag::Variables);
+    assert!(af.is_map && !af.changes_by_entry && af.are_variables);
+    let bf = accepts_kind_flags(AcceptsKindTag::ByFolder);
+    assert!(bf.is_map && bf.changes_by_entry && !bf.are_variables);
+    assert!(brake_is_loosened(
+        BrakeKindTag::LowLimit,
+        false,
+        false,
+        false,
+        false,
+        Some(5),
+        Some(0),
+        false
+    ));
+    assert!(raw_brake_is_loosened_tag(99));
+    assert!(setting_is_kept_by_agent(true, "provider"));
+    assert!(!setting_is_kept_by_agent(true, "env_vars"));
+    assert!(setting_changed_by_agents_save(true, "env_vars"));
+    assert_eq!(
+        setting_reaches_kind(false, false, false, 2, "memory_enabled"),
+        SettingReachesKind::ProjectEveryAgent
+    );
+    assert_eq!(
+        setting_holds_from_kind("tickets.new_tickets_auto_merge", false),
+        SettingHoldsFromKind::NewTickets
+    );
+    assert_eq!(
+        setting_risk_kind("memory_enabled", true),
+        SettingRiskKind::MemoryEnabledOn
+    );
+
+    // 7. error_log/troubles
+    assert!(troubles_can_add_warning(9, false));
+    assert!(!troubles_can_add_warning(10, false));
+    assert!(troubles_should_record_said(1));
+    assert!(troubles_should_promote_on_told(true, true, false));
+    assert!(!troubles_should_promote_on_told(true, true, true));
+    assert!(troubles_should_keep_warning(true, false));
+    assert_eq!(troubles_promote_overcome_times(u64::MAX - 2, 10), u64::MAX);
+    assert_eq!(troubles_inc_open_times(u64::MAX), u64::MAX);
+}

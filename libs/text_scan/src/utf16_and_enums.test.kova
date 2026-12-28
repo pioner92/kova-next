@@ -1,0 +1,408 @@
+//! Comprehensive parity tests for `utf16_and_enums.kova`.
+//! Covers UTF-8 -> UTF-16 byte offsets and unit counting (ASCII, 2/3/4-byte scalars,
+//! surrogate-pair mid-unit indexing, truncated/invalid byte sequences), all 10 `knowledge/enums.rs`
+//! string codecs, `format_provider_word_ascii_into`, and `classify_setting_key`.
+
+import std::testing
+
+fn expect_provider_word(id: String, expected: String) {
+    var buf: [64]u8 = [64]u8.filled(0)
+    let ok: bool = format_provider_word_ascii_into(id.bytes(), mut buf[0..])
+    testing::expect(ok)
+    testing::expect(String.over(buf[0..<id.bytes().len()]) == expected)
+}
+
+test "utf16_byte_offset and count_utf16_units parity with prompt_parts.rs" {
+    // Empty input
+    testing::expect(count_utf16_units("".bytes()) == 0)
+    testing::expect(utf16_byte_offset("".bytes(), 0) == 0)
+    testing::expect(utf16_byte_offset("".bytes(), 1) == 0)
+    testing::expect(utf16_byte_offset("".bytes(), usize.MAX) == 0)
+
+    // Pure ASCII
+    let ascii: String = "hello world"
+    testing::expect(count_utf16_units(ascii.bytes()) == 11)
+    var u: usize = 0
+    for u <= 11 {
+        testing::expect(utf16_byte_offset(ascii.bytes(), u) == u)
+        u += 1
+    }
+    testing::expect(utf16_byte_offset(ascii.bytes(), 12) == 11)
+    testing::expect(utf16_byte_offset(ascii.bytes(), 1000) == 11)
+    testing::expect(utf16_byte_offset(ascii.bytes(), usize.MAX) == 11)
+
+    // 2-byte UTF-8 scalars (1 UTF-16 unit each)
+    let latin: String = "café"
+    testing::expect(latin.bytes().len() == 5)
+    testing::expect(count_utf16_units(latin.bytes()) == 4)
+    testing::expect(utf16_byte_offset(latin.bytes(), 0) == 0)
+    testing::expect(utf16_byte_offset(latin.bytes(), 1) == 1)
+    testing::expect(utf16_byte_offset(latin.bytes(), 2) == 2)
+    testing::expect(utf16_byte_offset(latin.bytes(), 3) == 3)
+    testing::expect(utf16_byte_offset(latin.bytes(), 4) == 5)
+    testing::expect(utf16_byte_offset(latin.bytes(), 5) == 5)
+
+    // 3-byte UTF-8 scalars (1 UTF-16 unit each)
+    let euro_cjk: String = "€中✓"
+    testing::expect(euro_cjk.bytes().len() == 9)
+    testing::expect(count_utf16_units(euro_cjk.bytes()) == 3)
+    testing::expect(utf16_byte_offset(euro_cjk.bytes(), 0) == 0)
+    testing::expect(utf16_byte_offset(euro_cjk.bytes(), 1) == 3)
+    testing::expect(utf16_byte_offset(euro_cjk.bytes(), 2) == 6)
+    testing::expect(utf16_byte_offset(euro_cjk.bytes(), 3) == 9)
+    testing::expect(utf16_byte_offset(euro_cjk.bytes(), 4) == 9)
+
+    // 4-byte UTF-8 scalars (surrogate pair = 2 UTF-16 units each)
+    let emoji: String = "😀a"
+    testing::expect(emoji.bytes().len() == 5)
+    testing::expect(count_utf16_units(emoji.bytes()) == 3)
+    testing::expect(utf16_byte_offset(emoji.bytes(), 0) == 0)
+    // Mid-surrogate unit 1 advances past the 4-byte scalar, matching Rust `byte_at`
+    testing::expect(utf16_byte_offset(emoji.bytes(), 1) == 4)
+    testing::expect(utf16_byte_offset(emoji.bytes(), 2) == 4)
+    testing::expect(utf16_byte_offset(emoji.bytes(), 3) == 5)
+    testing::expect(utf16_byte_offset(emoji.bytes(), 4) == 5)
+
+    // Single 4-byte scalar alone with mid-surrogate offset
+    let solo_emoji: String = "🚀"
+    testing::expect(count_utf16_units(solo_emoji.bytes()) == 2)
+    testing::expect(utf16_byte_offset(solo_emoji.bytes(), 0) == 0)
+    testing::expect(utf16_byte_offset(solo_emoji.bytes(), 1) == 4)
+    testing::expect(utf16_byte_offset(solo_emoji.bytes(), 2) == 4)
+
+    // Mixed 1 + 2 + 3 + 4 + 1 byte string: "aé€😀b" (11 bytes, 6 UTF-16 units)
+    let mixed: String = "aé€😀b"
+    testing::expect(mixed.bytes().len() == 11)
+    testing::expect(count_utf16_units(mixed.bytes()) == 6)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 0) == 0)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 1) == 1)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 2) == 3)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 3) == 6)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 4) == 10)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 5) == 10)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 6) == 11)
+    testing::expect(utf16_byte_offset(mixed.bytes(), 7) == 11)
+
+    // Max BMP (U+FFFF: 3 bytes, 1 unit) and max Unicode (U+10FFFF: 4 bytes, 2 units)
+    let max_bmp: [3]u8 = [0xEF, 0xBF, 0xBF]
+    testing::expect(count_utf16_units(max_bmp[0..]) == 1)
+    testing::expect(utf16_byte_offset(max_bmp[0..], 1) == 3)
+    let max_uni: [4]u8 = [0xF4, 0x8F, 0xBF, 0xBF]
+    testing::expect(count_utf16_units(max_uni[0..]) == 2)
+    testing::expect(utf16_byte_offset(max_uni[0..], 1) == 4)
+    testing::expect(utf16_byte_offset(max_uni[0..], 2) == 4)
+
+    // Truncated & stray continuation byte sequences never panic and clamp cleanly
+    let trunc2: [1]u8 = [0xC3]
+    testing::expect(count_utf16_units(trunc2[0..]) == 1)
+    testing::expect(utf16_byte_offset(trunc2[0..], 0) == 0)
+    testing::expect(utf16_byte_offset(trunc2[0..], 1) == 1)
+
+    let trunc3_a: [1]u8 = [0xE2]
+    testing::expect(count_utf16_units(trunc3_a[0..]) == 1)
+    testing::expect(utf16_byte_offset(trunc3_a[0..], 1) == 1)
+
+    let trunc3_b: [2]u8 = [0xE2, 0x82]
+    testing::expect(count_utf16_units(trunc3_b[0..]) == 1)
+    testing::expect(utf16_byte_offset(trunc3_b[0..], 1) == 2)
+
+    let trunc4_a: [1]u8 = [0xF0]
+    testing::expect(count_utf16_units(trunc4_a[0..]) == 1)
+    testing::expect(utf16_byte_offset(trunc4_a[0..], 1) == 1)
+
+    let trunc4_b: [2]u8 = [0xF0, 0x9F]
+    testing::expect(count_utf16_units(trunc4_b[0..]) == 1)
+    testing::expect(utf16_byte_offset(trunc4_b[0..], 1) == 2)
+
+    let trunc4_c: [3]u8 = [0xF0, 0x9F, 0x98]
+    testing::expect(count_utf16_units(trunc4_c[0..]) == 1)
+    testing::expect(utf16_byte_offset(trunc4_c[0..], 1) == 3)
+
+    let conts: [2]u8 = [0x80, 0xBF]
+    testing::expect(count_utf16_units(conts[0..]) == 2)
+    testing::expect(utf16_byte_offset(conts[0..], 1) == 1)
+    testing::expect(utf16_byte_offset(conts[0..], 2) == 2)
+
+    let ascii_trunc4: [3]u8 = [97, 0xF0, 0x9F]
+    testing::expect(count_utf16_units(ascii_trunc4[0..]) == 2)
+    testing::expect(utf16_byte_offset(ascii_trunc4[0..], 1) == 1)
+    testing::expect(utf16_byte_offset(ascii_trunc4[0..], 2) == 3)
+}
+
+test "knowledge/enums.rs string codecs exact parity" {
+    // 1. VisibilityScope
+    testing::expect(parse_visibility_scope("shared".bytes()) == 0)
+    testing::expect(parse_visibility_scope("personal".bytes()) == 1)
+    testing::expect(parse_visibility_scope("".bytes()) == ENUM_NONE)
+    testing::expect(parse_visibility_scope("Shared".bytes()) == ENUM_NONE)
+    testing::expect(parse_visibility_scope("sharex".bytes()) == ENUM_NONE)
+    testing::expect(parse_visibility_scope("personaX".bytes()) == ENUM_NONE)
+    testing::expect(parse_visibility_scope("shared ".bytes()) == ENUM_NONE)
+
+    // 2. KnowledgeScopeKind
+    testing::expect(parse_knowledge_scope_kind("global".bytes()) == 0)
+    testing::expect(parse_knowledge_scope_kind("project".bytes()) == 1)
+    testing::expect(parse_knowledge_scope_kind("".bytes()) == ENUM_NONE)
+    testing::expect(parse_knowledge_scope_kind("folder".bytes()) == ENUM_NONE)
+    testing::expect(parse_knowledge_scope_kind("Global".bytes()) == ENUM_NONE)
+    testing::expect(parse_knowledge_scope_kind("projecs".bytes()) == ENUM_NONE)
+
+    // 3. NoteScopeKind
+    testing::expect(parse_note_scope_kind("global".bytes()) == 0)
+    testing::expect(parse_note_scope_kind("folder".bytes()) == 1)
+    testing::expect(parse_note_scope_kind("project".bytes()) == 2)
+    testing::expect(parse_note_scope_kind("agent".bytes()) == 3)
+    testing::expect(parse_note_scope_kind("assistant".bytes()) == 4)
+    testing::expect(parse_note_scope_kind("".bytes()) == ENUM_NONE)
+    testing::expect(parse_note_scope_kind("agents".bytes()) == ENUM_NONE)
+    testing::expect(parse_note_scope_kind("floder".bytes()) == ENUM_NONE)
+    testing::expect(parse_note_scope_kind("globes".bytes()) == ENUM_NONE)
+    testing::expect(parse_note_scope_kind("assistanz".bytes()) == ENUM_NONE)
+    testing::expect(parse_note_scope_kind("Global".bytes()) == ENUM_NONE)
+
+    // 4. SkillsDelivery
+    testing::expect(parse_skills_delivery("both".bytes()) == 0)
+    testing::expect(parse_skills_delivery("native".bytes()) == 1)
+    testing::expect(parse_skills_delivery("text".bytes()) == 2)
+    testing::expect(parse_skills_delivery("".bytes()) == ENUM_NONE)
+    testing::expect(parse_skills_delivery("none".bytes()) == ENUM_NONE)
+    testing::expect(parse_skills_delivery("boat".bytes()) == ENUM_NONE)
+    testing::expect(parse_skills_delivery("test".bytes()) == ENUM_NONE)
+    testing::expect(parse_skills_delivery("nativx".bytes()) == ENUM_NONE)
+
+    // 5. MemoryMode
+    testing::expect(parse_memory_mode("inherit".bytes()) == 0)
+    testing::expect(parse_memory_mode("off".bytes()) == 1)
+    testing::expect(parse_memory_mode("ask".bytes()) == 2)
+    testing::expect(parse_memory_mode("read".bytes()) == 3)
+    testing::expect(parse_memory_mode("write".bytes()) == 4)
+    testing::expect(parse_memory_mode("".bytes()) == ENUM_NONE)
+    testing::expect(parse_memory_mode("on".bytes()) == ENUM_NONE)
+    testing::expect(parse_memory_mode("oft".bytes()) == ENUM_NONE)
+    testing::expect(parse_memory_mode("ash".bytes()) == ENUM_NONE)
+    testing::expect(parse_memory_mode("reed".bytes()) == ENUM_NONE)
+    testing::expect(parse_memory_mode("wrote".bytes()) == ENUM_NONE)
+    testing::expect(parse_memory_mode("inherix".bytes()) == ENUM_NONE)
+
+    // 6. AttachmentKind
+    testing::expect(parse_attachment_kind("skill".bytes()) == 0)
+    testing::expect(parse_attachment_kind("toolkit".bytes()) == 1)
+    testing::expect(parse_attachment_kind("".bytes()) == ENUM_NONE)
+    testing::expect(parse_attachment_kind("skills".bytes()) == ENUM_NONE)
+    testing::expect(parse_attachment_kind("skilx".bytes()) == ENUM_NONE)
+    testing::expect(parse_attachment_kind("toolkix".bytes()) == ENUM_NONE)
+
+    // 7. AttachmentMode
+    testing::expect(parse_attachment_mode("attach".bytes()) == 0)
+    testing::expect(parse_attachment_mode("exclude".bytes()) == 1)
+    testing::expect(parse_attachment_mode("".bytes()) == ENUM_NONE)
+    testing::expect(parse_attachment_mode("include".bytes()) == ENUM_NONE)
+    testing::expect(parse_attachment_mode("attacx".bytes()) == ENUM_NONE)
+    testing::expect(parse_attachment_mode("excludx".bytes()) == ENUM_NONE)
+
+    // 8. PromptCategory (all 11 variants)
+    testing::expect(parse_prompt_category("engineering".bytes()) == 0)
+    testing::expect(parse_prompt_category("review".bytes()) == 1)
+    testing::expect(parse_prompt_category("testing".bytes()) == 2)
+    testing::expect(parse_prompt_category("devops".bytes()) == 3)
+    testing::expect(parse_prompt_category("data".bytes()) == 4)
+    testing::expect(parse_prompt_category("design".bytes()) == 5)
+    testing::expect(parse_prompt_category("product".bytes()) == 6)
+    testing::expect(parse_prompt_category("writing".bytes()) == 7)
+    testing::expect(parse_prompt_category("marketing".bytes()) == 8)
+    testing::expect(parse_prompt_category("research".bytes()) == 9)
+    testing::expect(parse_prompt_category("other".bytes()) == 10)
+    let bad_cats: [_]String = [
+        "",
+        "date",
+        "othez",
+        "reviez",
+        "devopz",
+        "desigz",
+        "domain",
+        "testinx",
+        "producx",
+        "writinx",
+        "researcx",
+        "marketinx",
+        "engineerinx",
+        "Engineering",
+        "other ",
+        "unknown",
+    ]
+    for bad in bad_cats {
+        testing::expect(parse_prompt_category(bad.bytes()) == ENUM_NONE)
+    }
+
+    // 9. LessonCategory
+    testing::expect(parse_lesson_category("convention".bytes()) == 0)
+    testing::expect(parse_lesson_category("pitfall".bytes()) == 1)
+    testing::expect(parse_lesson_category("preference".bytes()) == 2)
+    testing::expect(parse_lesson_category("process".bytes()) == 3)
+    testing::expect(parse_lesson_category("".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_category("pitfalx".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_category("procesx".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_category("conventiox".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_category("preferencx".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_category("pattern".bytes()) == ENUM_NONE)
+
+    // 10. LessonState
+    testing::expect(parse_lesson_state("pending".bytes()) == 0)
+    testing::expect(parse_lesson_state("accepted".bytes()) == 1)
+    testing::expect(parse_lesson_state("refused".bytes()) == 2)
+    testing::expect(parse_lesson_state("".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_state("pendinx".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_state("refusex".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_state("acceptex".bytes()) == ENUM_NONE)
+    testing::expect(parse_lesson_state("rejected".bytes()) == ENUM_NONE)
+}
+
+test "format_provider_word_ascii_into parity with setting_cards.rs" {
+    expect_provider_word("", "")
+    expect_provider_word("claude", "Claude")
+    expect_provider_word("codex", "Codex")
+    expect_provider_word("openai_compat", "Openai compat")
+    expect_provider_word("my_custom_provider", "My custom provider")
+    expect_provider_word("_claude", " claude")
+    expect_provider_word("___", "   ")
+    expect_provider_word("Claude_AI", "Claude AI")
+    expect_provider_word("123_abc", "123 abc")
+    expect_provider_word("-foo_bar", "-foo bar")
+    expect_provider_word("a", "A")
+    expect_provider_word("z", "Z")
+    expect_provider_word("A", "A")
+    expect_provider_word("_", " ")
+
+    // Empty input with empty output buffer succeeds
+    var empty_out: [0]u8 = []
+    testing::expect(format_provider_word_ascii_into("".bytes(), mut empty_out[0..]))
+    testing::expect(!format_provider_word_ascii_into("a".bytes(), mut empty_out[0..]))
+
+    // Exact buffer fit succeeds; undersized fails
+    var exact: [6]u8 = [6]u8.filled(0)
+    testing::expect(format_provider_word_ascii_into("claude".bytes(), mut exact[0..]))
+    testing::expect(String.over(exact[0..]) == "Claude")
+    var short: [5]u8 = [5]u8.filled(0)
+    testing::expect(!format_provider_word_ascii_into("claude".bytes(), mut short[0..]))
+
+    // Non-ASCII bytes return false for Unicode fallback
+    var out64: [64]u8 = [64]u8.filled(0)
+    testing::expect(!format_provider_word_ascii_into("éclaude".bytes(), mut out64[0..]))
+    testing::expect(!format_provider_word_ascii_into("café".bytes(), mut out64[0..]))
+    testing::expect(!format_provider_word_ascii_into("claude_🚀".bytes(), mut out64[0..]))
+}
+
+test "classify_setting_key parity with setting_kinds.rs and setting_cards.rs" {
+    testing::expect(classify_setting_key("provider".bytes()) == SETTING_KEY_PROVIDER)
+    testing::expect(classify_setting_key("model".bytes()) == SETTING_KEY_MODEL)
+    testing::expect(
+        classify_setting_key("reasoning_effort".bytes()) == SETTING_KEY_REASONING_EFFORT,
+    )
+    testing::expect(classify_setting_key("memory_mode".bytes()) == SETTING_KEY_MEMORY_MODE)
+    testing::expect(classify_setting_key("env_vars".bytes()) == SETTING_KEY_ENV_VARS)
+    testing::expect(classify_setting_key("default_models".bytes()) == SETTING_KEY_DEFAULT_MODELS)
+    testing::expect(classify_setting_key("default_efforts".bytes()) == SETTING_KEY_DEFAULT_EFFORTS)
+    testing::expect(classify_setting_key("memory_enabled".bytes()) == SETTING_KEY_MEMORY_ENABLED)
+    testing::expect(
+        classify_setting_key("ask_user_enabled".bytes()) == SETTING_KEY_ASK_USER_ENABLED,
+    )
+    testing::expect(classify_setting_key("skills_delivery".bytes()) == SETTING_KEY_SKILLS_DELIVERY)
+    testing::expect(
+        classify_setting_key("assistant_tasks_to_one".bytes())
+        == SETTING_KEY_ASSISTANT_TASKS_TO_ONE,
+    )
+    testing::expect(
+        classify_setting_key("assistant_tasks_to_all".bytes())
+        == SETTING_KEY_ASSISTANT_TASKS_TO_ALL,
+    )
+    testing::expect(
+        classify_setting_key("chained_turns_limit".bytes()) == SETTING_KEY_CHAINED_TURNS_LIMIT,
+    )
+    testing::expect(
+        classify_setting_key("tickets.auto_launch_limit".bytes())
+        == SETTING_KEY_TICKETS_AUTO_LAUNCH_LIMIT,
+    )
+    testing::expect(
+        classify_setting_key("tickets.resume_after_unblock".bytes())
+        == SETTING_KEY_TICKETS_RESUME_AFTER_UNBLOCK,
+    )
+    testing::expect(
+        classify_setting_key("tickets.auto_cleanup_worktrees".bytes())
+        == SETTING_KEY_TICKETS_AUTO_CLEANUP_WORKTREES,
+    )
+    testing::expect(
+        classify_setting_key("tickets.new_tickets_auto_merge".bytes())
+        == SETTING_KEY_TICKETS_NEW_TICKETS_AUTO_MERGE,
+    )
+    testing::expect(
+        classify_setting_key("tickets.worktree_setup_commands".bytes())
+        == SETTING_KEY_TICKETS_WORKTREE_SETUP_COMMANDS,
+    )
+
+    // Verify exact numeric values 0..=19
+    testing::expect(SETTING_KEY_UNKNOWN == 0)
+    testing::expect(SETTING_KEY_PROVIDER == 1)
+    testing::expect(SETTING_KEY_MODEL == 2)
+    testing::expect(SETTING_KEY_REASONING_EFFORT == 3)
+    testing::expect(SETTING_KEY_MEMORY_MODE == 4)
+    testing::expect(SETTING_KEY_ENV_VARS == 5)
+    testing::expect(SETTING_KEY_DEFAULT_MODELS == 6)
+    testing::expect(SETTING_KEY_DEFAULT_EFFORTS == 7)
+    testing::expect(SETTING_KEY_MEMORY_ENABLED == 8)
+    testing::expect(SETTING_KEY_ASK_USER_ENABLED == 9)
+    testing::expect(SETTING_KEY_SKILLS_DELIVERY == 10)
+    testing::expect(SETTING_KEY_ASSISTANT_TASKS_TO_ONE == 11)
+    testing::expect(SETTING_KEY_ASSISTANT_TASKS_TO_ALL == 12)
+    testing::expect(SETTING_KEY_CHAINED_TURNS_LIMIT == 13)
+    testing::expect(SETTING_KEY_TICKETS_AUTO_LAUNCH_LIMIT == 14)
+    testing::expect(SETTING_KEY_TICKETS_RESUME_AFTER_UNBLOCK == 15)
+    testing::expect(SETTING_KEY_TICKETS_AUTO_CLEANUP_WORKTREES == 16)
+    testing::expect(SETTING_KEY_TICKETS_NEW_TICKETS_AUTO_MERGE == 17)
+    testing::expect(SETTING_KEY_TICKETS_WORKTREE_SETUP_COMMANDS == 18)
+    testing::expect(SETTING_KEY_NEW_TICKETS_OTHER == 19)
+
+    // Other `tickets.new_tickets_*` keys map to SETTING_KEY_NEW_TICKETS_OTHER (19)
+    let other_new_ticket_keys: [_]String = [
+        "tickets.new_tickets_",
+        "tickets.new_tickets_ab",
+        "tickets.new_tickets_12345",
+        "tickets.new_tickets_auto_start",
+        "tickets.new_tickets_auto_merge_2",
+        "tickets.new_tickets_worktree_mode",
+    ]
+    for k in other_new_ticket_keys {
+        testing::expect(classify_setting_key(k.bytes()) == SETTING_KEY_NEW_TICKETS_OTHER)
+    }
+
+    // Unknown and near-miss keys map to SETTING_KEY_UNKNOWN (0)
+    let unknown_keys: [_]String = [
+        "",
+        "a",
+        "mode",
+        "models",
+        "Provider",
+        "provider ",
+        "env_varx",
+        "memory_modx",
+        "default_modelx",
+        "memory_enablex",
+        "default_effortx",
+        "skills_deliverx",
+        "reasoning_efforx",
+        "ask_user_enablex",
+        "chained_turns_limix",
+        "assistant_tasks_to_two",
+        "assistant_tasks_to_any",
+        "tickets.new_tickets",
+        "tickets.new_ticket_foo",
+        "tickets.auto_launch_limix",
+        "tickets.resume_after_unblocx",
+        "tickets.auto_cleanup_worktreex",
+        "tickets.worktree_setup_commandx",
+        "tickets.something_else",
+        "notifications.quiet_hours",
+    ]
+    for k in unknown_keys {
+        testing::expect(classify_setting_key(k.bytes()) == SETTING_KEY_UNKNOWN)
+    }
+}

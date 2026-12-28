@@ -1,0 +1,620 @@
+//! Zero-allocation UTF-16 byte-offset scanners, `knowledge/enums.rs` string codecs,
+//! `setting_cards.rs::provider_word` ASCII formatter, and `setting_kinds.rs`/`setting_cards.rs`
+//! setting-key classifier.
+//!
+//! Ported from `crates/core/src/prompt_parts.rs`, `crates/core/src/knowledge/enums.rs`,
+//! `crates/core/src/setting_cards.rs`, and `crates/core/src/setting_kinds.rs`.
+//! Every `pub fn` here is `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, has zero `requires`
+//! (0 new `--audit-callers` audits), and is SMT-verified by `kprove` (Z3 + cvc5).
+
+pub const ENUM_NONE: u8 = 255
+
+pub const SETTING_KEY_UNKNOWN: u8 = 0
+pub const SETTING_KEY_PROVIDER: u8 = 1
+pub const SETTING_KEY_MODEL: u8 = 2
+pub const SETTING_KEY_REASONING_EFFORT: u8 = 3
+pub const SETTING_KEY_MEMORY_MODE: u8 = 4
+pub const SETTING_KEY_ENV_VARS: u8 = 5
+pub const SETTING_KEY_DEFAULT_MODELS: u8 = 6
+pub const SETTING_KEY_DEFAULT_EFFORTS: u8 = 7
+pub const SETTING_KEY_MEMORY_ENABLED: u8 = 8
+pub const SETTING_KEY_ASK_USER_ENABLED: u8 = 9
+pub const SETTING_KEY_SKILLS_DELIVERY: u8 = 10
+pub const SETTING_KEY_ASSISTANT_TASKS_TO_ONE: u8 = 11
+pub const SETTING_KEY_ASSISTANT_TASKS_TO_ALL: u8 = 12
+pub const SETTING_KEY_CHAINED_TURNS_LIMIT: u8 = 13
+pub const SETTING_KEY_TICKETS_AUTO_LAUNCH_LIMIT: u8 = 14
+pub const SETTING_KEY_TICKETS_RESUME_AFTER_UNBLOCK: u8 = 15
+pub const SETTING_KEY_TICKETS_AUTO_CLEANUP_WORKTREES: u8 = 16
+pub const SETTING_KEY_TICKETS_NEW_TICKETS_AUTO_MERGE: u8 = 17
+pub const SETTING_KEY_TICKETS_WORKTREE_SETUP_COMMANDS: u8 = 18
+pub const SETTING_KEY_NEW_TICKETS_OTHER: u8 = 19
+
+/// Exact byte-slice prefix check for literal prefixes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures hay.len() < prefix.len() ==> !result
+fn starts_with_bytes_lit(hay: []u8, prefix: []u8) bool {
+    let pn: usize = prefix.len()
+    if hay.len() < pn {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if hay[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Returns the UTF-8 byte offset where UTF-16 code unit `utf16_units` begins (or `utf8.len()` if
+/// `utf16_units` is at or past the end), matching `prompt_parts.rs::byte_at`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= utf8.len()
+//@ ensures utf16_units == 0 ==> result == 0
+pub fn utf16_byte_offset(utf8: []u8, utf16_units: usize) usize {
+    if utf16_units == 0 {
+        return 0
+    }
+    let n: usize = utf8.len()
+    var i: usize = 0
+    var units: usize = 0
+    //@ invariant i <= n && units <= i
+    //@ decreases n - i
+    for i < n {
+        if units >= utf16_units {
+            return i
+        }
+        let rem: usize = n - i
+        let b: u8 = utf8[i]
+        if b < 192 {
+            i += 1
+            units += 1
+        } else if b < 224 {
+            if rem >= 2 {
+                i += 2
+            } else {
+                i += rem
+            }
+            units += 1
+        } else if b < 240 {
+            if rem >= 3 {
+                i += 3
+            } else {
+                i += rem
+            }
+            units += 1
+        } else {
+            if rem >= 4 {
+                i += 4
+                units += 2
+            } else {
+                i += rem
+                units += 1
+            }
+        }
+    }
+    return n
+}
+
+/// Counts UTF-16 code units needed to encode `utf8`, matching `str::encode_utf16().count()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= utf8.len()
+//@ ensures utf8.len() == 0 ==> result == 0
+pub fn count_utf16_units(utf8: []u8) usize {
+    let n: usize = utf8.len()
+    var i: usize = 0
+    var units: usize = 0
+    //@ invariant i <= n && units <= i
+    //@ decreases n - i
+    for i < n {
+        let rem: usize = n - i
+        let b: u8 = utf8[i]
+        if b < 192 {
+            i += 1
+            units += 1
+        } else if b < 224 {
+            if rem >= 2 {
+                i += 2
+            } else {
+                i += rem
+            }
+            units += 1
+        } else if b < 240 {
+            if rem >= 3 {
+                i += 3
+            } else {
+                i += rem
+            }
+            units += 1
+        } else {
+            if rem >= 4 {
+                i += 4
+                units += 2
+            } else {
+                i += rem
+                units += 1
+            }
+        }
+    }
+    return units
+}
+
+/// Parses `VisibilityScope` (`"shared" => 0`, `"personal" => 1`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_visibility_scope(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 6 {
+        if eq_bytes_lit(s, "shared".bytes()) {
+            return 0
+        }
+        return ENUM_NONE
+    }
+    if n == 8 {
+        if eq_bytes_lit(s, "personal".bytes()) {
+            return 1
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `KnowledgeScopeKind` (`"global" => 0`, `"project" => 1`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_knowledge_scope_kind(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 6 {
+        if eq_bytes_lit(s, "global".bytes()) {
+            return 0
+        }
+        return ENUM_NONE
+    }
+    if n == 7 {
+        if eq_bytes_lit(s, "project".bytes()) {
+            return 1
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `NoteScopeKind` (`"global" => 0`, `"folder" => 1`, `"project" => 2`, `"agent" => 3`,
+/// `"assistant" => 4`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_note_scope_kind(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 5 {
+        if eq_bytes_lit(s, "agent".bytes()) {
+            return 3
+        }
+        return ENUM_NONE
+    }
+    if n == 6 {
+        let c0: u8 = s[0]
+        if c0 == 103 && eq_bytes_lit(s, "global".bytes()) {
+            return 0
+        }
+        if c0 == 102 && eq_bytes_lit(s, "folder".bytes()) {
+            return 1
+        }
+        return ENUM_NONE
+    }
+    if n == 7 {
+        if eq_bytes_lit(s, "project".bytes()) {
+            return 2
+        }
+        return ENUM_NONE
+    }
+    if n == 9 {
+        if eq_bytes_lit(s, "assistant".bytes()) {
+            return 4
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `SkillsDelivery` (`"both" => 0`, `"native" => 1`, `"text" => 2`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_skills_delivery(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 4 {
+        let c0: u8 = s[0]
+        if c0 == 98 && eq_bytes_lit(s, "both".bytes()) {
+            return 0
+        }
+        if c0 == 116 && eq_bytes_lit(s, "text".bytes()) {
+            return 2
+        }
+        return ENUM_NONE
+    }
+    if n == 6 {
+        if eq_bytes_lit(s, "native".bytes()) {
+            return 1
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `MemoryMode` (`"inherit" => 0`, `"off" => 1`, `"ask" => 2`, `"read" => 3`,
+/// `"write" => 4`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_memory_mode(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 3 {
+        let c0: u8 = s[0]
+        if c0 == 111 && eq_bytes_lit(s, "off".bytes()) {
+            return 1
+        }
+        if c0 == 97 && eq_bytes_lit(s, "ask".bytes()) {
+            return 2
+        }
+        return ENUM_NONE
+    }
+    if n == 4 {
+        if eq_bytes_lit(s, "read".bytes()) {
+            return 3
+        }
+        return ENUM_NONE
+    }
+    if n == 5 {
+        if eq_bytes_lit(s, "write".bytes()) {
+            return 4
+        }
+        return ENUM_NONE
+    }
+    if n == 7 {
+        if eq_bytes_lit(s, "inherit".bytes()) {
+            return 0
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `AttachmentKind` (`"skill" => 0`, `"toolkit" => 1`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_attachment_kind(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 5 {
+        if eq_bytes_lit(s, "skill".bytes()) {
+            return 0
+        }
+        return ENUM_NONE
+    }
+    if n == 7 {
+        if eq_bytes_lit(s, "toolkit".bytes()) {
+            return 1
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `AttachmentMode` (`"attach" => 0`, `"exclude" => 1`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_attachment_mode(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 6 {
+        if eq_bytes_lit(s, "attach".bytes()) {
+            return 0
+        }
+        return ENUM_NONE
+    }
+    if n == 7 {
+        if eq_bytes_lit(s, "exclude".bytes()) {
+            return 1
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `PromptCategory` (`"engineering" => 0`, `"review" => 1`, `"testing" => 2`,
+/// `"devops" => 3`, `"data" => 4`, `"design" => 5`, `"product" => 6`, `"writing" => 7`,
+/// `"marketing" => 8`, `"research" => 9`, `"other" => 10`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 10 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_prompt_category(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 4 {
+        if eq_bytes_lit(s, "data".bytes()) {
+            return 4
+        }
+        return ENUM_NONE
+    }
+    if n == 5 {
+        if eq_bytes_lit(s, "other".bytes()) {
+            return 10
+        }
+        return ENUM_NONE
+    }
+    if n == 6 {
+        let c0: u8 = s[0]
+        if c0 == 114 && eq_bytes_lit(s, "review".bytes()) {
+            return 1
+        }
+        if c0 == 100 {
+            let c2: u8 = s[2]
+            if c2 == 118 && eq_bytes_lit(s, "devops".bytes()) {
+                return 3
+            }
+            if c2 == 115 && eq_bytes_lit(s, "design".bytes()) {
+                return 5
+            }
+        }
+        return ENUM_NONE
+    }
+    if n == 7 {
+        let c0: u8 = s[0]
+        if c0 == 116 && eq_bytes_lit(s, "testing".bytes()) {
+            return 2
+        }
+        if c0 == 112 && eq_bytes_lit(s, "product".bytes()) {
+            return 6
+        }
+        if c0 == 119 && eq_bytes_lit(s, "writing".bytes()) {
+            return 7
+        }
+        return ENUM_NONE
+    }
+    if n == 8 {
+        if eq_bytes_lit(s, "research".bytes()) {
+            return 9
+        }
+        return ENUM_NONE
+    }
+    if n == 9 {
+        if eq_bytes_lit(s, "marketing".bytes()) {
+            return 8
+        }
+        return ENUM_NONE
+    }
+    if n == 11 {
+        if eq_bytes_lit(s, "engineering".bytes()) {
+            return 0
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `LessonCategory` (`"convention" => 0`, `"pitfall" => 1`, `"preference" => 2`,
+/// `"process" => 3`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_lesson_category(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 7 {
+        let c1: u8 = s[1]
+        if c1 == 105 && eq_bytes_lit(s, "pitfall".bytes()) {
+            return 1
+        }
+        if c1 == 114 && eq_bytes_lit(s, "process".bytes()) {
+            return 3
+        }
+        return ENUM_NONE
+    }
+    if n == 10 {
+        let c0: u8 = s[0]
+        if c0 == 99 && eq_bytes_lit(s, "convention".bytes()) {
+            return 0
+        }
+        if c0 == 112 && eq_bytes_lit(s, "preference".bytes()) {
+            return 2
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Parses `LessonState` (`"pending" => 0`, `"accepted" => 1`, `"refused" => 2`, else `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn parse_lesson_state(s: []u8) u8 {
+    let n: usize = s.len()
+    if n == 7 {
+        let c0: u8 = s[0]
+        if c0 == 112 && eq_bytes_lit(s, "pending".bytes()) {
+            return 0
+        }
+        if c0 == 114 && eq_bytes_lit(s, "refused".bytes()) {
+            return 2
+        }
+        return ENUM_NONE
+    }
+    if n == 8 {
+        if eq_bytes_lit(s, "accepted".bytes()) {
+            return 1
+        }
+        return ENUM_NONE
+    }
+    return ENUM_NONE
+}
+
+/// Zero-allocation ASCII fast path for `setting_cards.rs::provider_word`:
+/// uppercases `id[0]` if ASCII lowercase (`a..=z`) and replaces every `_` (95) with `' '` (32).
+/// Returns `false` if `id.len() > out.len()` or if any byte is non-ASCII (`>= 128`),
+/// signalling the caller to fall back to Unicode `char::to_uppercase`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> id.len() <= out.len()
+//@ ensures id.len() == 0 ==> result
+pub fn format_provider_word_ascii_into(id: []u8, out: mut []u8) bool {
+    let n: usize = id.len()
+    if n > out.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n && n <= out.len()
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = id[i]
+        if b >= 128 {
+            return false
+        }
+        if i == 0 && b >= 97 && b <= 122 {
+            out[0] = b - 32
+        } else if b == 95 {
+            out[i] = 32
+        } else {
+            out[i] = b
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Classifies setting keys used by `setting_kinds.rs` and `setting_cards.rs` into
+/// `SETTING_KEY_UNKNOWN` (0) through `SETTING_KEY_NEW_TICKETS_OTHER` (19).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 19
+//@ ensures key.len() == 0 ==> result == 0
+pub fn classify_setting_key(key: []u8) u8 {
+    let n: usize = key.len()
+    if n < 5 {
+        return SETTING_KEY_UNKNOWN
+    }
+    let c0: u8 = key[0]
+    if c0 == 116 {
+        if n < 20 {
+            return SETTING_KEY_UNKNOWN
+        }
+        if starts_with_bytes_lit(key, "tickets.new_tickets_".bytes()) {
+            if n == 30 && eq_bytes_lit(key, "tickets.new_tickets_auto_merge".bytes()) {
+                return SETTING_KEY_TICKETS_NEW_TICKETS_AUTO_MERGE
+            }
+            return SETTING_KEY_NEW_TICKETS_OTHER
+        }
+        if n == 25 && eq_bytes_lit(key, "tickets.auto_launch_limit".bytes()) {
+            return SETTING_KEY_TICKETS_AUTO_LAUNCH_LIMIT
+        }
+        if n == 28 && eq_bytes_lit(key, "tickets.resume_after_unblock".bytes()) {
+            return SETTING_KEY_TICKETS_RESUME_AFTER_UNBLOCK
+        }
+        if n == 30 && eq_bytes_lit(key, "tickets.auto_cleanup_worktrees".bytes()) {
+            return SETTING_KEY_TICKETS_AUTO_CLEANUP_WORKTREES
+        }
+        if n == 31 && eq_bytes_lit(key, "tickets.worktree_setup_commands".bytes()) {
+            return SETTING_KEY_TICKETS_WORKTREE_SETUP_COMMANDS
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 5 {
+        if eq_bytes_lit(key, "model".bytes()) {
+            return SETTING_KEY_MODEL
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 8 {
+        if c0 == 112 && eq_bytes_lit(key, "provider".bytes()) {
+            return SETTING_KEY_PROVIDER
+        }
+        if c0 == 101 && eq_bytes_lit(key, "env_vars".bytes()) {
+            return SETTING_KEY_ENV_VARS
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 11 {
+        if eq_bytes_lit(key, "memory_mode".bytes()) {
+            return SETTING_KEY_MEMORY_MODE
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 14 {
+        if c0 == 100 && eq_bytes_lit(key, "default_models".bytes()) {
+            return SETTING_KEY_DEFAULT_MODELS
+        }
+        if c0 == 109 && eq_bytes_lit(key, "memory_enabled".bytes()) {
+            return SETTING_KEY_MEMORY_ENABLED
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 15 {
+        if c0 == 100 && eq_bytes_lit(key, "default_efforts".bytes()) {
+            return SETTING_KEY_DEFAULT_EFFORTS
+        }
+        if c0 == 115 && eq_bytes_lit(key, "skills_delivery".bytes()) {
+            return SETTING_KEY_SKILLS_DELIVERY
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 16 {
+        if c0 == 114 && eq_bytes_lit(key, "reasoning_effort".bytes()) {
+            return SETTING_KEY_REASONING_EFFORT
+        }
+        if c0 == 97 && eq_bytes_lit(key, "ask_user_enabled".bytes()) {
+            return SETTING_KEY_ASK_USER_ENABLED
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 19 {
+        if eq_bytes_lit(key, "chained_turns_limit".bytes()) {
+            return SETTING_KEY_CHAINED_TURNS_LIMIT
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    if n == 22 {
+        if c0 == 97 {
+            let c19: u8 = key[19]
+            if c19 == 111 && eq_bytes_lit(key, "assistant_tasks_to_one".bytes()) {
+                return SETTING_KEY_ASSISTANT_TASKS_TO_ONE
+            }
+            if c19 == 97 && eq_bytes_lit(key, "assistant_tasks_to_all".bytes()) {
+                return SETTING_KEY_ASSISTANT_TASKS_TO_ALL
+            }
+        }
+        return SETTING_KEY_UNKNOWN
+    }
+    return SETTING_KEY_UNKNOWN
+}

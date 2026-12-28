@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 10;
+pub const EXPECTED_ABI_VERSION: u32 = 11;
 
 mod ffi {
     use std::ffi::c_char;
@@ -600,6 +600,116 @@ mod ffi {
         ) -> bool;
         pub fn aq_bridge_can_add_custom_column(custom_count: usize) -> bool;
         pub fn aq_bridge_check_column_name_len(char_count: usize) -> u8;
+
+        pub fn aq_bridge_utf16_byte_offset(
+            utf8: *const u8,
+            utf8_len: usize,
+            utf16_units: usize,
+        ) -> usize;
+        pub fn aq_bridge_count_utf16_units(utf8: *const u8, utf8_len: usize) -> usize;
+        pub fn aq_bridge_parse_visibility_scope(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_knowledge_scope_kind(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_note_scope_kind(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_skills_delivery(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_memory_mode(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_attachment_kind(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_attachment_mode(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_prompt_category(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_lesson_category(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_parse_lesson_state(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_format_provider_word_ascii_into(
+            id: *const u8,
+            id_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_classify_setting_key(key: *const u8, key_len: usize) -> u8;
+
+        pub fn aq_bridge_prompt_part_is_from_person(
+            has_channel: bool,
+            has_source: bool,
+            source_is_from_person: bool,
+            from_is_person: bool,
+        ) -> bool;
+        pub fn aq_bridge_is_direct_written_entry(
+            has_channel: bool,
+            has_policy: bool,
+            has_from_person: bool,
+            from_person_val: bool,
+        ) -> bool;
+        pub fn aq_bridge_classify_wake_prompt_entry(
+            source_is_from_person: bool,
+            is_channel_or_policy: bool,
+            is_command: bool,
+        ) -> u8;
+        pub fn aq_bridge_message_file_belongs_to_part(
+            is_message: bool,
+            file_has_msg_num: bool,
+            file_msg_num: u32,
+            part_msg_num: u32,
+        ) -> bool;
+        pub fn aq_bridge_note_scope_kind_to_scope_tag(note_scope_tag: u8) -> u8;
+        pub fn aq_bridge_assistant_note_move_needs_user_words(src_tag: u8, dest_tag: u8) -> bool;
+        pub fn aq_bridge_accepts_kind_flags(accepts_tag: u8) -> u8;
+        pub fn aq_bridge_brake_is_loosened(
+            brake_tag: u8,
+            held_is_true: bool,
+            held_is_false: bool,
+            holds_is_true: bool,
+            holds_is_false: bool,
+            held_has_u64: bool,
+            held_u64: u64,
+            holds_has_u64: bool,
+            holds_u64: u64,
+            any_command_changed: bool,
+        ) -> bool;
+        pub fn aq_bridge_setting_is_kept_by_agent(
+            scope_is_agent: bool,
+            key: *const u8,
+            key_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_setting_changed_by_agents_save(
+            scope_is_agent: bool,
+            key: *const u8,
+            key_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_setting_reaches_kind(
+            is_by_folder: bool,
+            page_is_assistant: bool,
+            page_is_backlog: bool,
+            scope_tag: u8,
+            key: *const u8,
+            key_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_setting_holds_from_kind(
+            key: *const u8,
+            key_len: usize,
+            page_is_backlog_or_assistant: bool,
+        ) -> u8;
+        pub fn aq_bridge_setting_risk_kind(
+            key: *const u8,
+            key_len: usize,
+            holds_is_true: bool,
+        ) -> u8;
+        pub fn aq_bridge_troubles_can_add_warning(
+            current_len: usize,
+            already_contains: bool,
+        ) -> bool;
+        pub fn aq_bridge_troubles_should_record_said(open_times: u64) -> bool;
+        pub fn aq_bridge_troubles_should_promote_on_told(
+            has_ended_with: bool,
+            said_trimmed_nonempty: bool,
+            end_contains_said: bool,
+        ) -> bool;
+        pub fn aq_bridge_troubles_should_keep_warning(
+            has_ended_with: bool,
+            end_contains_words: bool,
+        ) -> bool;
+        pub fn aq_bridge_troubles_promote_overcome_times(
+            overcome_times: u64,
+            open_times: u64,
+        ) -> u64;
+        pub fn aq_bridge_troubles_inc_open_times(open_times: u64) -> u64;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -3170,6 +3280,468 @@ pub fn check_column_name_len(char_count: usize) -> ColumnNameVerdict {
         2 => ColumnNameVerdict::TooLong,
         _ => ColumnNameVerdict::Ok,
     }
+}
+
+// ── ABI v11 (Batch Kova-9) safe Rust wrappers ────────────────────────────────────────────────
+
+/// UTF-8 byte offset at UTF-16 code-unit index (`prompt_parts::byte_at`).
+pub fn utf16_byte_offset(text: &str, utf16_units: usize) -> usize {
+    let b = text.as_bytes();
+    unsafe { ffi::aq_bridge_utf16_byte_offset(b.as_ptr(), b.len(), utf16_units) }
+}
+
+/// Counts UTF-16 code units in a UTF-8 string (`str::encode_utf16().count()`).
+pub fn count_utf16_units(text: &str) -> usize {
+    let b = text.as_bytes();
+    unsafe { ffi::aq_bridge_count_utf16_units(b.as_ptr(), b.len()) }
+}
+
+/// `VisibilityScope::from_str_scope` tag (`Some(0..=1)` or `None`).
+pub fn parse_visibility_scope_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_visibility_scope(b.as_ptr(), b.len()) };
+    (tag <= 1).then_some(tag)
+}
+
+/// `KnowledgeScopeKind::from_str_kind` tag (`Some(0..=1)` or `None`).
+pub fn parse_knowledge_scope_kind_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_knowledge_scope_kind(b.as_ptr(), b.len()) };
+    (tag <= 1).then_some(tag)
+}
+
+/// `NoteScopeKind::from_str_kind` tag (`Some(0..=4)` or `None`).
+pub fn parse_note_scope_kind_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_note_scope_kind(b.as_ptr(), b.len()) };
+    (tag <= 4).then_some(tag)
+}
+
+/// `SkillsDelivery::from_str_delivery` tag (`Some(0..=2)` or `None`).
+pub fn parse_skills_delivery_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_skills_delivery(b.as_ptr(), b.len()) };
+    (tag <= 2).then_some(tag)
+}
+
+/// `MemoryMode::from_str_mode` tag (`Some(0..=4)` or `None`).
+pub fn parse_memory_mode_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_memory_mode(b.as_ptr(), b.len()) };
+    (tag <= 4).then_some(tag)
+}
+
+/// `AttachmentKind::from_str_kind` tag (`Some(0..=1)` or `None`).
+pub fn parse_attachment_kind_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_attachment_kind(b.as_ptr(), b.len()) };
+    (tag <= 1).then_some(tag)
+}
+
+/// `AttachmentMode::from_str_mode` tag (`Some(0..=1)` or `None`).
+pub fn parse_attachment_mode_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_attachment_mode(b.as_ptr(), b.len()) };
+    (tag <= 1).then_some(tag)
+}
+
+/// `PromptCategory::from_str_category` tag (`Some(0..=10)` or `None`).
+pub fn parse_prompt_category_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_prompt_category(b.as_ptr(), b.len()) };
+    (tag <= 10).then_some(tag)
+}
+
+/// `LessonCategory::from_str_category` tag (`Some(0..=3)` or `None`).
+pub fn parse_lesson_category_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_lesson_category(b.as_ptr(), b.len()) };
+    (tag <= 3).then_some(tag)
+}
+
+/// `LessonState::from_str_state` tag (`Some(0..=2)` or `None`).
+pub fn parse_lesson_state_tag(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_lesson_state(b.as_ptr(), b.len()) };
+    (tag <= 2).then_some(tag)
+}
+
+/// Zero-alloc ASCII formatter for `setting_cards::provider_word`.
+/// Returns `true` and writes `id.len()` ASCII bytes into `out[..id.len()]` when `id` is pure ASCII
+/// and fits in `out`; otherwise returns `false` so caller uses Unicode fallback.
+pub fn format_provider_word_ascii_into(id: &str, out: &mut [u8]) -> bool {
+    let b = id.as_bytes();
+    unsafe {
+        ffi::aq_bridge_format_provider_word_ascii_into(
+            b.as_ptr(),
+            b.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    }
+}
+
+/// Setting-key classifier (`0..=19`).
+pub fn classify_setting_key(key: &str) -> u8 {
+    let b = key.as_bytes();
+    unsafe { ffi::aq_bridge_classify_setting_key(b.as_ptr(), b.len()) }
+}
+
+/// `PromptPart::is_from_person` (S-9, RFC-001 §3.6.1).
+pub fn prompt_part_is_from_person(
+    has_channel: bool,
+    has_source: bool,
+    source_is_from_person: bool,
+    from_is_person: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_prompt_part_is_from_person(
+            has_channel,
+            has_source,
+            source_is_from_person,
+            from_is_person,
+        )
+    }
+}
+
+/// `prompt_parts::is_direct_written_entry` (RFC-001 §3.6.1).
+pub fn is_direct_written_entry(
+    has_channel: bool,
+    has_policy: bool,
+    has_from_person: bool,
+    from_person_val: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_is_direct_written_entry(
+            has_channel,
+            has_policy,
+            has_from_person,
+            from_person_val,
+        )
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakePromptEntryAction {
+    PersonNoNotice = 0,
+    NoticeChannelOrPolicy = 1,
+    NoticeSource = 2,
+    CommandNoNotice = 3,
+}
+
+/// `render_wake_prompt` action selector (S-10, RFC-001 §3.6.1).
+pub fn classify_wake_prompt_entry(
+    source_is_from_person: bool,
+    is_channel_or_policy: bool,
+    is_command: bool,
+) -> WakePromptEntryAction {
+    match unsafe {
+        ffi::aq_bridge_classify_wake_prompt_entry(
+            source_is_from_person,
+            is_channel_or_policy,
+            is_command,
+        )
+    } {
+        0 => WakePromptEntryAction::PersonNoNotice,
+        1 => WakePromptEntryAction::NoticeChannelOrPolicy,
+        3 => WakePromptEntryAction::CommandNoNotice,
+        _ => WakePromptEntryAction::NoticeSource,
+    }
+}
+
+/// `prompt_parts` message-file ownership predicate.
+pub fn message_file_belongs_to_part(
+    is_message: bool,
+    file_msg_num: Option<u32>,
+    part_msg_num: u32,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_message_file_belongs_to_part(
+            is_message,
+            file_msg_num.is_some(),
+            file_msg_num.unwrap_or(0),
+            part_msg_num,
+        )
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteScopeKindTag {
+    Global = 0,
+    Folder = 1,
+    Project = 2,
+    Agent = 3,
+    Assistant = 4,
+}
+
+/// Projects `NoteScopeKind` to `ScopeKind` tag (`Some(0..=3)` or `None` for `Assistant`).
+pub fn note_scope_kind_to_scope_tag(kind: NoteScopeKindTag) -> Option<u8> {
+    let tag = unsafe { ffi::aq_bridge_note_scope_kind_to_scope_tag(kind as u8) };
+    (tag <= 3).then_some(tag)
+}
+
+/// LB-68 / AG-238 `NoteScopeKind::assistant_note_move_needs_user_words`.
+pub fn assistant_note_move_needs_user_words(src: NoteScopeKindTag, dest: NoteScopeKindTag) -> bool {
+    unsafe { ffi::aq_bridge_assistant_note_move_needs_user_words(src as u8, dest as u8) }
+}
+
+/// Raw adversarial helper verifying invalid `NoteScopeKind` tags fail closed (`true`).
+pub fn raw_assistant_note_move_needs_user_words_tags(src_tag: u8, dest_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_assistant_note_move_needs_user_words(src_tag, dest_tag) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptsKindTag {
+    OnOff = 0,
+    OneOf = 1,
+    Number = 2,
+    Limit = 3,
+    Provider = 4,
+    Model = 5,
+    Effort = 6,
+    ByProvider = 7,
+    ByFolder = 8,
+    Variables = 9,
+    VariablesByProvider = 10,
+    QuietHours = 11,
+    Percents = 12,
+    PercentsByLimit = 13,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptsKindFlags {
+    pub is_map: bool,
+    pub changes_by_entry: bool,
+    pub are_variables: bool,
+}
+
+/// `setting_kinds::Accepts` predicates (`is_map`, `changes_by_entry`, `are_variables`).
+pub fn accepts_kind_flags(kind: AcceptsKindTag) -> AcceptsKindFlags {
+    let bits = unsafe { ffi::aq_bridge_accepts_kind_flags(kind as u8) };
+    AcceptsKindFlags {
+        is_map: (bits & 1) != 0,
+        changes_by_entry: (bits & 2) != 0,
+        are_variables: (bits & 4) != 0,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrakeKindTag {
+    Off = 0,
+    On = 1,
+    LowLimit = 2,
+    NoCommand = 3,
+}
+
+/// S-35 `Brake::is_loosened`.
+#[allow(clippy::too_many_arguments)]
+pub fn brake_is_loosened(
+    brake: BrakeKindTag,
+    held_is_true: bool,
+    held_is_false: bool,
+    holds_is_true: bool,
+    holds_is_false: bool,
+    held_u64: Option<u64>,
+    holds_u64: Option<u64>,
+    any_command_changed: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_brake_is_loosened(
+            brake as u8,
+            held_is_true,
+            held_is_false,
+            holds_is_true,
+            holds_is_false,
+            held_u64.is_some(),
+            held_u64.unwrap_or(0),
+            holds_u64.is_some(),
+            holds_u64.unwrap_or(0),
+            any_command_changed,
+        )
+    }
+}
+
+/// Raw adversarial helper verifying invalid `BrakeKind` tags fail closed (`true`).
+pub fn raw_brake_is_loosened_tag(brake_tag: u8) -> bool {
+    unsafe {
+        ffi::aq_bridge_brake_is_loosened(
+            brake_tag, false, false, false, false, false, 0, false, 0, false,
+        )
+    }
+}
+
+/// AG-243/275 `SettingSpec::is_kept_by_agent`.
+pub fn setting_is_kept_by_agent(scope_is_agent: bool, key: &str) -> bool {
+    let b = key.as_bytes();
+    unsafe { ffi::aq_bridge_setting_is_kept_by_agent(scope_is_agent, b.as_ptr(), b.len()) }
+}
+
+/// AG-298 `SettingSpec::changed_by` override to `agents_save`.
+pub fn setting_changed_by_agents_save(scope_is_agent: bool, key: &str) -> bool {
+    let b = key.as_bytes();
+    unsafe { ffi::aq_bridge_setting_changed_by_agents_save(scope_is_agent, b.as_ptr(), b.len()) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingReachesKind {
+    None = 0,
+    WorktreeByFolder = 1,
+    EveryAssistant = 2,
+    GlobalTickets = 3,
+    GlobalAll = 4,
+    FolderTickets = 5,
+    FolderAll = 6,
+    ProjectTickets = 7,
+    ProjectEveryAgent = 8,
+    ProjectAgentsDefault = 9,
+}
+
+/// S-39 `setting_cards::reaches` kind.
+pub fn setting_reaches_kind(
+    is_by_folder: bool,
+    page_is_assistant: bool,
+    page_is_backlog: bool,
+    scope_tag: u8,
+    key: &str,
+) -> SettingReachesKind {
+    let b = key.as_bytes();
+    match unsafe {
+        ffi::aq_bridge_setting_reaches_kind(
+            is_by_folder,
+            page_is_assistant,
+            page_is_backlog,
+            scope_tag,
+            b.as_ptr(),
+            b.len(),
+        )
+    } {
+        1 => SettingReachesKind::WorktreeByFolder,
+        2 => SettingReachesKind::EveryAssistant,
+        3 => SettingReachesKind::GlobalTickets,
+        4 => SettingReachesKind::GlobalAll,
+        5 => SettingReachesKind::FolderTickets,
+        6 => SettingReachesKind::FolderAll,
+        7 => SettingReachesKind::ProjectTickets,
+        8 => SettingReachesKind::ProjectEveryAgent,
+        9 => SettingReachesKind::ProjectAgentsDefault,
+        _ => SettingReachesKind::None,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingHoldsFromKind {
+    AtOnce = 0,
+    NextTurn = 1,
+    NextConversation = 2,
+    NewTickets = 3,
+    NextSetup = 4,
+}
+
+/// S-39 `setting_cards::holds_from` kind.
+pub fn setting_holds_from_kind(
+    key: &str,
+    page_is_backlog_or_assistant: bool,
+) -> SettingHoldsFromKind {
+    let b = key.as_bytes();
+    match unsafe {
+        ffi::aq_bridge_setting_holds_from_kind(b.as_ptr(), b.len(), page_is_backlog_or_assistant)
+    } {
+        0 => SettingHoldsFromKind::AtOnce,
+        2 => SettingHoldsFromKind::NextConversation,
+        3 => SettingHoldsFromKind::NewTickets,
+        4 => SettingHoldsFromKind::NextSetup,
+        _ => SettingHoldsFromKind::NextTurn,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingRiskKind {
+    None = 0,
+    Provider = 1,
+    DefaultModels = 2,
+    DefaultEfforts = 3,
+    MemoryEnabledOn = 4,
+    MemoryEnabledOff = 5,
+    AskUserEnabledOn = 6,
+    AskUserEnabledOff = 7,
+    SkillsDelivery = 8,
+    AssistantTasks = 9,
+    ChainedTurnsLimit = 10,
+    AutoLaunchLimit = 11,
+    ResumeAfterUnblock = 12,
+    AutoCleanupWorktrees = 13,
+    NewTicketsAutoMerge = 14,
+    WorktreeSetupCommands = 15,
+}
+
+/// S-39 `setting_cards::risk` kind.
+pub fn setting_risk_kind(key: &str, holds_is_true: bool) -> SettingRiskKind {
+    let b = key.as_bytes();
+    match unsafe { ffi::aq_bridge_setting_risk_kind(b.as_ptr(), b.len(), holds_is_true) } {
+        1 => SettingRiskKind::Provider,
+        2 => SettingRiskKind::DefaultModels,
+        3 => SettingRiskKind::DefaultEfforts,
+        4 => SettingRiskKind::MemoryEnabledOn,
+        5 => SettingRiskKind::MemoryEnabledOff,
+        6 => SettingRiskKind::AskUserEnabledOn,
+        7 => SettingRiskKind::AskUserEnabledOff,
+        8 => SettingRiskKind::SkillsDelivery,
+        9 => SettingRiskKind::AssistantTasks,
+        10 => SettingRiskKind::ChainedTurnsLimit,
+        11 => SettingRiskKind::AutoLaunchLimit,
+        12 => SettingRiskKind::ResumeAfterUnblock,
+        13 => SettingRiskKind::AutoCleanupWorktrees,
+        14 => SettingRiskKind::NewTicketsAutoMerge,
+        15 => SettingRiskKind::WorktreeSetupCommands,
+        _ => SettingRiskKind::None,
+    }
+}
+
+/// ER-13 `TroublesOfTurn::warned` guard (`len < 10 && !contains`).
+pub fn troubles_can_add_warning(current_len: usize, already_contains: bool) -> bool {
+    unsafe { ffi::aq_bridge_troubles_can_add_warning(current_len, already_contains) }
+}
+
+/// ER-13 `TroublesOfTurn::said` guard (`open_times > 0`).
+pub fn troubles_should_record_said(open_times: u64) -> bool {
+    unsafe { ffi::aq_bridge_troubles_should_record_said(open_times) }
+}
+
+/// ER-13 `TroublesOfTurn::told` open-to-overcome promotion predicate.
+pub fn troubles_should_promote_on_told(
+    has_ended_with: bool,
+    said_trimmed_nonempty: bool,
+    end_contains_said: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_troubles_should_promote_on_told(
+            has_ended_with,
+            said_trimmed_nonempty,
+            end_contains_said,
+        )
+    }
+}
+
+/// ER-13 `TroublesOfTurn::told` warning filter predicate.
+pub fn troubles_should_keep_warning(has_ended_with: bool, end_contains_words: bool) -> bool {
+    unsafe { ffi::aq_bridge_troubles_should_keep_warning(has_ended_with, end_contains_words) }
+}
+
+/// ER-13 overflow-safe `overcome.times += open.times`.
+pub fn troubles_promote_overcome_times(overcome_times: u64, open_times: u64) -> u64 {
+    unsafe { ffi::aq_bridge_troubles_promote_overcome_times(overcome_times, open_times) }
+}
+
+/// ER-13 overflow-safe `open.times += 1`.
+pub fn troubles_inc_open_times(open_times: u64) -> u64 {
+    unsafe { ffi::aq_bridge_troubles_inc_open_times(open_times) }
 }
 
 /// Raw adversarial test entry points exposing invalid `u8` tags cleanly to integration tests.

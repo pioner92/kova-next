@@ -1,0 +1,534 @@
+//! Thin POSIX Unix-domain-socket IPC, profile probing, and `ControlResponse` decoding
+//! built over `c/unix_ipc.c`, `libs/yyjson`, and the formally verified `protocol.kova` rules.
+
+import c
+import yyjson
+
+pub const MAX_INSTANCE_FILE_BYTES: usize = 65536
+pub const MAX_CONTROL_RESPONSE_BYTES: usize = 1048576
+pub const DEFAULT_CONTROL_TIMEOUT_MS: u32 = 2000
+
+pub struct InstanceMeta {
+    pub profile: String,
+    pub instance_id: String,
+    pub pid: u32,
+    pub started_at_ms: u64,
+    pub http_addr: ?String,
+    pub control_socket: String,
+    pub raw_json: String,
+}
+
+pub struct EngineStatusData {
+    pub profile: String,
+    pub instance_id: String,
+    pub pid: u32,
+    pub phase: String,
+    pub connected_clients: u64,
+    pub http_addr: ?String,
+    pub raw_json: String,
+}
+
+pub struct ControlErrorData {
+    pub code: String,
+    pub message: String,
+    pub details_json: ?String,
+}
+
+pub struct ControlReply {
+    pub ok: bool,
+    pub raw_json: String,
+    pub status: ?EngineStatusData,
+    pub bootstrap_code: ?String,
+    pub data_json: ?String,
+    pub cause: ?ControlErrorData,
+}
+
+pub struct RpcOutcome {
+    pub ok: bool,
+    pub reply: ?ControlReply,
+    pub err_msg: String,
+}
+
+pub struct ProbeReport {
+    pub state: ProbeState,
+    pub stale_metadata: bool,
+    pub status: ?EngineStatusData,
+    pub metadata: ?InstanceMeta,
+    pub pid_alive: bool,
+    pub reason: String,
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_getenv(name: String) ?String {
+    let k: []u8 = name.bytes()
+    if k.len() == 0 {
+        return null
+    }
+    var buf: List<u8> = List<u8>.filled(4096, 0)
+    let n: i64 = c::aq_ipc_getenv(k, k.len(), mut buf, 4096)
+    if n < 0 {
+        return null
+    }
+    buf->keep_first(usize(n))
+    return String.from(own buf)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_path_exists(path: String) bool {
+    let p: []u8 = path.bytes()
+    if p.len() == 0 {
+        return false
+    }
+    return c::aq_ipc_path_exists(p, p.len())
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_try_lock_probe(lock_path: String) i32 {
+    let p: []u8 = lock_path.bytes()
+    if p.len() == 0 {
+        return -1
+    }
+    return c::aq_ipc_try_lock_probe(p, p.len())
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_is_pid_alive(pid: u32) bool {
+    return c::aq_ipc_is_pid_alive(pid)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_read_file(path: String, max_bytes: usize) ?String {
+    let p: []u8 = path.bytes()
+    if p.len() == 0 || max_bytes == 0 {
+        return null
+    }
+    var buf: List<u8> = List<u8>.filled(max_bytes, 0)
+    let n: i64 = c::aq_ipc_read_file(p, p.len(), mut buf, max_bytes)
+    if n < 0 {
+        return null
+    }
+    buf->keep_first(usize(n))
+    return String.from(own buf)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_sleep_ms(ms: u32) {
+    c::aq_ipc_sleep_ms(ms)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_monotonic_ms() u64 {
+    return c::aq_ipc_monotonic_ms()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn ipc_write_stderr(msg: String) {
+    let b: []u8 = msg.bytes()
+    if b.len() > 0 {
+        c::aq_ipc_write_stderr(b, b.len())
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn ipc_error_message(code: u8) String {
+    match code {
+        1 => {
+            return "ordinary control socket is missing, refused, or not a direct singular Unix socket"
+        }
+        2 => return "failed to connect to control socket"
+        3 => return "failed to write control request"
+        4 => return "failed to read control response (I/O error or timeout)"
+        5 => return "control socket closed without response"
+        6 => return "control response exceeded buffer limit"
+        _ => return "unknown control socket IPC error"
+    }
+}
+
+//@ effects c
+pub fn join_path(dir: String, leaf: String) String {
+    if dir.len() == 0 {
+        return leaf.clone()
+    }
+    if dir.ends_with("/") {
+        return "${dir}${leaf}"
+    }
+    return "${dir}/${leaf}"
+}
+
+//@ effects c
+pub fn resolve_profile_dir(profile: String, override_dir: ?String) String {
+    if override_dir != null {
+        return override_dir.clone()
+    }
+    let env_dir: ?String = ipc_getenv("AQ_PROFILE_DIR")
+    if env_dir != null && env_dir.len() > 0 {
+        return env_dir
+    }
+    let env_home: ?String = ipc_getenv("HOME")
+    let home: String
+    if env_home != null && env_home.len() > 0 {
+        home = env_home
+    } else {
+        home = "."
+    }
+    let primary: String = "${home}/.agentsquarters/profiles/${profile}"
+    if ipc_path_exists(primary) {
+        return primary
+    }
+    let legacy: String = "${home}/.agentsroom-custom/profiles/${profile}"
+    if ipc_path_exists(legacy) {
+        return legacy
+    }
+    return primary
+}
+
+//@ effects c
+pub fn extract_json_field_slice(raw: String, key: String) ?String {
+    let bs: []u8 = raw.bytes()
+    let span: JsonSpan = find_json_field_span(bs, key.bytes())
+    if !span.found {
+        return null
+    }
+    return String.over(bs[span.start..<span.end]).clone()
+}
+
+//@ effects c
+pub fn read_instance_metadata(profile_dir: String) ?InstanceMeta {
+    let path: String = join_path(profile_dir, "instance.json")
+    let raw: ?String = ipc_read_file(path, MAX_INSTANCE_FILE_BYTES)
+    if raw == null {
+        return null
+    }
+    let trimmed: String = raw.trim().clone()
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(trimmed)
+    if doc.error != null {
+        return null
+    }
+    let profile: ?String = doc.get_str("profile")
+    let instance_id: ?String = doc.get_str("instance_id")
+    let pid_u64: ?u64 = doc.get_u64("pid")
+    let started_at_ms: ?u64 = doc.get_u64("started_at_ms")
+    let control_socket: ?String = doc.get_str("control_socket")
+    if (
+        profile == null
+        || instance_id == null
+        || pid_u64 == null
+        || started_at_ms == null
+        || control_socket == null
+    ) {
+        return null
+    }
+    if pid_u64 > u64(u32.MAX) {
+        return null
+    }
+    let http_addr: ?String = doc.get_str("http_addr")
+    return InstanceMeta{
+        profile: own profile,
+        instance_id: own instance_id,
+        pid: u32(pid_u64),
+        started_at_ms: started_at_ms,
+        http_addr: own http_addr,
+        control_socket: own control_socket,
+        raw_json: own trimmed,
+    }
+}
+
+//@ effects c
+fn parse_engine_status(raw_status: String) ?EngineStatusData {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(raw_status)
+    if doc.error != null {
+        return null
+    }
+    let profile: ?String = doc.get_str("profile")
+    let instance_id: ?String = doc.get_str("instance_id")
+    let pid_u64: ?u64 = doc.get_u64("pid")
+    let phase: ?String = doc.get_str("phase")
+    let clients: ?u64 = doc.get_u64("connected_clients")
+    if (
+        profile == null
+        || instance_id == null
+        || pid_u64 == null
+        || phase == null
+        || clients == null
+    ) {
+        return null
+    }
+    if pid_u64 > u64(u32.MAX) {
+        return null
+    }
+    let http_addr: ?String = doc.get_str("http_addr")
+    return EngineStatusData{
+        profile: own profile,
+        instance_id: own instance_id,
+        pid: u32(pid_u64),
+        phase: own phase,
+        connected_clients: clients,
+        http_addr: own http_addr,
+        raw_json: raw_status.clone(),
+    }
+}
+
+//@ effects c
+fn parse_control_error(raw_err: String) ?ControlErrorData {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(raw_err)
+    if doc.error != null {
+        return null
+    }
+    let code: ?String = doc.get_str("code")
+    let message: ?String = doc.get_str("message")
+    if code == null || message == null {
+        return null
+    }
+    let raw_details: ?String = extract_json_field_slice(raw_err, "details")
+    var details_json: ?String = null
+    if raw_details != null && raw_details != "null" {
+        details_json = own raw_details
+    }
+    return ControlErrorData{ code: own code, message: own message, details_json: own details_json }
+}
+
+//@ effects c
+pub fn parse_control_response(raw: String) ?ControlReply {
+    let trimmed: String = raw.trim().clone()
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(trimmed)
+    if doc.error != null {
+        return null
+    }
+    let ok_val: ?bool = doc.get_bool("ok")
+    if ok_val == null {
+        return null
+    }
+    let bootstrap_code: ?String = doc.get_str("bootstrap_code")
+
+    var status_opt: ?EngineStatusData = null
+    let raw_status: ?String = extract_json_field_slice(trimmed, "status")
+    if raw_status != null && raw_status != "null" {
+        status_opt = parse_engine_status(raw_status)
+    }
+
+    var err_opt: ?ControlErrorData = null
+    let raw_err: ?String = extract_json_field_slice(trimmed, "error")
+    if raw_err != null && raw_err != "null" {
+        err_opt = parse_control_error(raw_err)
+    }
+
+    var data_opt: ?String = null
+    let raw_data: ?String = extract_json_field_slice(trimmed, "data")
+    if raw_data != null && raw_data != "null" {
+        data_opt = own raw_data
+    }
+
+    return ControlReply{
+        ok: ok_val,
+        raw_json: own trimmed,
+        status: own status_opt,
+        bootstrap_code: own bootstrap_code,
+        data_json: own data_opt,
+        cause: own err_opt,
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+fn raw_unix_request_line(
+    sock_path: String,
+    req_line: String,
+    timeout_ms: u32,
+    out_buf: mut List<u8>,
+    out_len: mut usize,
+) i32 {
+    let sp: []u8 = sock_path.bytes()
+    let rq: []u8 = req_line.bytes()
+    return c::aq_ipc_unix_request(
+        sp,
+        sp.len(),
+        rq,
+        rq.len(),
+        timeout_ms,
+        mut out_buf,
+        out_buf.len(),
+        mut out_len,
+    )
+}
+
+//@ effects c
+pub fn send_control_json(sock_path: String, req_json: String, timeout_ms: u32) RpcOutcome {
+    if !is_direct_control_socket_path(sock_path.bytes()) {
+        return RpcOutcome{
+            ok: false,
+            reply: null,
+            err_msg: "ordinary control socket requires direct terminal component control.sock",
+        }
+    }
+    let line: String
+    if req_json.ends_with("\n") {
+        line = req_json.clone()
+    } else {
+        line = "${req_json}\n"
+    }
+    var resp_buf: List<u8> = List<u8>.filled(MAX_CONTROL_RESPONSE_BYTES, 0)
+    var resp_len: usize = 0
+    let rc: i32 = raw_unix_request_line(sock_path, line, timeout_ms, mut resp_buf, mut resp_len)
+    let tag: u8 = classify_ipc_result(rc)
+    if tag != 0 {
+        return RpcOutcome{ ok: false, reply: null, err_msg: ipc_error_message(tag) }
+    }
+    resp_buf->keep_first(resp_len)
+    let resp_str: String = String.from(own resp_buf)
+    let parsed: ?ControlReply = parse_control_response(resp_str)
+    if parsed == null {
+        return RpcOutcome{ ok: false, reply: null, err_msg: "invalid control response JSON" }
+    }
+    return RpcOutcome{ ok: true, reply: own parsed, err_msg: "" }
+}
+
+//@ effects c
+pub fn probe_profile(profile_dir: String) ProbeReport {
+    if profile_dir.len() == 0 {
+        return ProbeReport{
+            state: ProbeState.Unreachable,
+            stale_metadata: false,
+            status: null,
+            metadata: null,
+            pid_alive: false,
+            reason: "profile directory path is empty",
+        }
+    }
+    if is_reserved_profile_path(profile_dir.bytes()) {
+        return ProbeReport{
+            state: ProbeState.Unreachable,
+            stale_metadata: false,
+            status: null,
+            metadata: null,
+            pid_alive: false,
+            reason: "reserved preserve-isolated profile",
+        }
+    }
+    let lock_file: String = join_path(profile_dir, "engine.lock")
+    let inst_file: String = join_path(profile_dir, "instance.json")
+    let sock_file: String = join_path(profile_dir, "control.sock")
+    let stale: bool = ipc_path_exists(inst_file) || ipc_path_exists(sock_file)
+
+    let lock_rc: i32 = ipc_try_lock_probe(lock_file)
+    if lock_rc == 0 {
+        let st: ProbeState = probe_transition(0, false, false, false, false, false)
+        return ProbeReport{
+            state: st,
+            stale_metadata: stale,
+            status: null,
+            metadata: null,
+            pid_alive: false,
+            reason: "",
+        }
+    }
+    if lock_rc != 1 {
+        let st: ProbeState = probe_transition(lock_rc, false, false, false, false, false)
+        return ProbeReport{
+            state: st,
+            stale_metadata: stale,
+            status: null,
+            metadata: null,
+            pid_alive: false,
+            reason: "profile lock is not a direct singular regular file or is unavailable",
+        }
+    }
+
+    let meta: ?InstanceMeta = read_instance_metadata(profile_dir)
+    var pid_alive: bool = false
+    if meta != null {
+        pid_alive = ipc_is_pid_alive(meta.pid)
+    }
+
+    let rpc: RpcOutcome = send_control_json(
+        sock_file,
+        "{\"op\":\"status\"}",
+        DEFAULT_CONTROL_TIMEOUT_MS,
+    )
+    if !rpc.ok || rpc.reply == null {
+        let st: ProbeState = probe_transition(1, meta != null, false, false, false, false)
+        return ProbeReport{
+            state: st,
+            stale_metadata: stale,
+            status: null,
+            metadata: own meta,
+            pid_alive: pid_alive,
+            reason: own rpc.err_msg,
+        }
+    }
+
+    let reply: ControlReply = own rpc.reply
+    if !reply.ok {
+        let err_reason: String
+        if reply.cause != null {
+            err_reason = reply.cause.message.clone()
+        } else {
+            err_reason = "control socket returned error"
+        }
+        let st: ProbeState = probe_transition(1, meta != null, true, false, false, false)
+        return ProbeReport{
+            state: st,
+            stale_metadata: stale,
+            status: null,
+            metadata: own meta,
+            pid_alive: pid_alive,
+            reason: own err_reason,
+        }
+    }
+
+    if reply.status == null {
+        let st: ProbeState = probe_transition(1, meta != null, true, true, false, false)
+        return ProbeReport{
+            state: st,
+            stale_metadata: stale,
+            status: null,
+            metadata: own meta,
+            pid_alive: pid_alive,
+            reason: "control socket returned ok without status payload",
+        }
+    }
+
+    let status_val: EngineStatusData = own reply.status
+    if meta == null {
+        let st: ProbeState = probe_transition(1, false, true, true, true, false)
+        return ProbeReport{
+            state: st,
+            stale_metadata: stale,
+            status: null,
+            metadata: null,
+            pid_alive: ipc_is_pid_alive(status_val.pid),
+            reason: "lock held and control socket responded, but instance.json is missing",
+        }
+    }
+
+    let matches: bool = meta.instance_id == status_val.instance_id
+    let final_state: ProbeState = probe_transition(1, true, true, true, true, matches)
+    if final_state == ProbeState.Running {
+        return ProbeReport{
+            state: ProbeState.Running,
+            stale_metadata: stale,
+            status: own status_val,
+            metadata: own meta,
+            pid_alive: true,
+            reason: "",
+        }
+    }
+    return ProbeReport{
+        state: ProbeState.Unreachable,
+        stale_metadata: stale,
+        status: null,
+        metadata: own meta,
+        pid_alive: pid_alive,
+        reason: "instance_id mismatch between instance.json and control socket",
+    }
+}

@@ -1,0 +1,184 @@
+//! Unit tests for Batch Kova-9 verified domain policies (`batch9.kova`).
+
+import std::testing
+
+test "prompt_parts person origin, direct entry, wake action, and file ownership" {
+    testing::expect(prompt_part_is_from_person(false, true, true, true))
+    testing::expect(!prompt_part_is_from_person(true, true, true, true))
+    testing::expect(!prompt_part_is_from_person(false, false, true, true))
+    testing::expect(!prompt_part_is_from_person(false, true, false, true))
+    testing::expect(!prompt_part_is_from_person(false, true, true, false))
+
+    testing::expect(is_direct_written_entry_rule(false, false, false, false))
+    testing::expect(is_direct_written_entry_rule(false, false, true, true))
+    testing::expect(!is_direct_written_entry_rule(false, false, true, false))
+    testing::expect(!is_direct_written_entry_rule(true, false, true, true))
+    testing::expect(!is_direct_written_entry_rule(false, true, true, true))
+
+    testing::expect(
+        classify_wake_prompt_entry(true, false, false) == WakePromptEntryAction.PersonNoNotice,
+    )
+    testing::expect(
+        classify_wake_prompt_entry(true, true, false)
+        == WakePromptEntryAction.NoticeChannelOrPolicy,
+    )
+    testing::expect(
+        classify_wake_prompt_entry(true, true, true) == WakePromptEntryAction.CommandNoNotice,
+    )
+    testing::expect(
+        classify_wake_prompt_entry(false, false, false) == WakePromptEntryAction.NoticeSource,
+    )
+    testing::expect(
+        classify_wake_prompt_entry(false, false, true) == WakePromptEntryAction.CommandNoNotice,
+    )
+
+    testing::expect(message_file_belongs_to_part(true, false, 0, 1))
+    testing::expect(message_file_belongs_to_part(true, true, 2, 2))
+    testing::expect(!message_file_belongs_to_part(true, true, 1, 2))
+    testing::expect(!message_file_belongs_to_part(false, false, 0, 1))
+}
+
+test "knowledge note scope projection and move boundary guard" {
+    testing::expect(NoteScopeKind.Global.scope_kind_tag() == 0)
+    testing::expect(NoteScopeKind.Folder.scope_kind_tag() == 1)
+    testing::expect(NoteScopeKind.Project.scope_kind_tag() == 2)
+    testing::expect(NoteScopeKind.Agent.scope_kind_tag() == 3)
+    testing::expect(NoteScopeKind.Assistant.scope_kind_tag() == 255)
+
+    // Global always needs user words.
+    testing::expect(NoteScopeKind.Global.assistant_note_move_needs_user_words(NoteScopeKind.Global))
+    testing::expect(
+        NoteScopeKind.Global.assistant_note_move_needs_user_words(NoteScopeKind.Project),
+    )
+    testing::expect(
+        NoteScopeKind.Assistant.assistant_note_move_needs_user_words(NoteScopeKind.Global),
+    )
+    // Private <-> shared crosses boundary -> needs user words.
+    testing::expect(
+        NoteScopeKind.Assistant.assistant_note_move_needs_user_words(NoteScopeKind.Project),
+    )
+    testing::expect(NoteScopeKind.Agent.assistant_note_move_needs_user_words(NoteScopeKind.Folder))
+    testing::expect(
+        NoteScopeKind.Project.assistant_note_move_needs_user_words(NoteScopeKind.Assistant),
+    )
+    // Same side non-global -> allowed without extra user words.
+    testing::expect(
+        !NoteScopeKind.Assistant.assistant_note_move_needs_user_words(NoteScopeKind.Agent),
+    )
+    testing::expect(
+        !NoteScopeKind.Folder.assistant_note_move_needs_user_words(NoteScopeKind.Project),
+    )
+}
+
+test "setting_kinds accepts, brake loosening, and agent overrides" {
+    testing::expect(!AcceptsKind.OnOff.is_map())
+    testing::expect(!AcceptsKind.OnOff.changes_by_entry())
+    testing::expect(AcceptsKind.ByProvider.is_map())
+    testing::expect(AcceptsKind.ByProvider.changes_by_entry())
+    testing::expect(AcceptsKind.ByFolder.changes_by_entry())
+    testing::expect(AcceptsKind.PercentsByLimit.changes_by_entry())
+    testing::expect(AcceptsKind.Variables.is_map())
+    testing::expect(!AcceptsKind.Variables.changes_by_entry())
+    testing::expect(AcceptsKind.VariablesByProvider.is_map())
+    testing::expect(!AcceptsKind.VariablesByProvider.changes_by_entry())
+
+    // Brake::Off
+    testing::expect(BrakeKind.Off.is_loosened(false, true, true, false, false, 0, false, 0, false))
+    testing::expect(!BrakeKind.Off.is_loosened(true, false, true, false, false, 0, false, 0, false))
+    // Brake::On
+    testing::expect(BrakeKind.On.is_loosened(true, false, false, true, false, 0, false, 0, false))
+    testing::expect(!BrakeKind.On.is_loosened(false, true, false, true, false, 0, false, 0, false))
+    // Brake::LowLimit (0 or None == u64.MAX)
+    testing::expect(
+        BrakeKind.LowLimit.is_loosened(false, false, false, false, true, 5, true, 10, false),
+    )
+    testing::expect(
+        BrakeKind.LowLimit.is_loosened(false, false, false, false, true, 5, true, 0, false),
+    )
+    testing::expect(
+        BrakeKind.LowLimit.is_loosened(false, false, false, false, true, 5, false, 0, false),
+    )
+    testing::expect(
+        !BrakeKind.LowLimit.is_loosened(false, false, false, false, true, 0, true, 10, false),
+    )
+    // Brake::NoCommand
+    testing::expect(
+        BrakeKind.NoCommand.is_loosened(false, false, false, false, false, 0, false, 0, true),
+    )
+    testing::expect(
+        !BrakeKind.NoCommand.is_loosened(false, false, false, false, false, 0, false, 0, false),
+    )
+
+    // Agent overrides
+    testing::expect(setting_is_kept_by_agent(true, 1))
+    testing::expect(setting_is_kept_by_agent(true, 4))
+    testing::expect(!setting_is_kept_by_agent(true, 5))
+    testing::expect(!setting_is_kept_by_agent(false, 1))
+    testing::expect(setting_changed_by_agents_save(true, 5))
+    testing::expect(!setting_changed_by_agents_save(false, 5))
+    testing::expect(!setting_changed_by_agents_save(true, 6))
+}
+
+test "setting_cards reaches, holds_from, and risk classifiers" {
+    testing::expect(
+        setting_reaches_kind(true, false, false, 4, 0) == SettingReachesKind.WorktreeByFolder,
+    )
+    testing::expect(
+        setting_reaches_kind(false, true, false, 4, 0) == SettingReachesKind.EveryAssistant,
+    )
+    testing::expect(
+        setting_reaches_kind(false, false, true, 0, 0) == SettingReachesKind.GlobalTickets,
+    )
+    testing::expect(
+        setting_reaches_kind(false, false, false, 2, 8) == SettingReachesKind.ProjectEveryAgent,
+    )
+    testing::expect(
+        setting_reaches_kind(false, false, false, 2, 13) == SettingReachesKind.ProjectEveryAgent,
+    )
+    testing::expect(
+        setting_reaches_kind(false, false, false, 2, 1) == SettingReachesKind.ProjectAgentsDefault,
+    )
+    testing::expect(setting_reaches_kind(false, false, false, 4, 1) == SettingReachesKind.None)
+
+    testing::expect(setting_holds_from_kind(1, false) == SettingHoldsFromKind.NextConversation)
+    testing::expect(setting_holds_from_kind(17, false) == SettingHoldsFromKind.NewTickets)
+    testing::expect(setting_holds_from_kind(19, false) == SettingHoldsFromKind.NewTickets)
+    testing::expect(setting_holds_from_kind(18, false) == SettingHoldsFromKind.NextSetup)
+    testing::expect(setting_holds_from_kind(13, false) == SettingHoldsFromKind.AtOnce)
+    testing::expect(setting_holds_from_kind(0, true) == SettingHoldsFromKind.AtOnce)
+    testing::expect(setting_holds_from_kind(0, false) == SettingHoldsFromKind.NextTurn)
+
+    testing::expect(setting_risk_kind(1, false) == SettingRiskKind.Provider)
+    testing::expect(setting_risk_kind(8, true) == SettingRiskKind.MemoryEnabledOn)
+    testing::expect(setting_risk_kind(8, false) == SettingRiskKind.MemoryEnabledOff)
+    testing::expect(setting_risk_kind(9, true) == SettingRiskKind.AskUserEnabledOn)
+    testing::expect(setting_risk_kind(9, false) == SettingRiskKind.AskUserEnabledOff)
+    testing::expect(setting_risk_kind(11, false) == SettingRiskKind.AssistantTasks)
+    testing::expect(setting_risk_kind(12, false) == SettingRiskKind.AssistantTasks)
+    testing::expect(setting_risk_kind(18, false) == SettingRiskKind.WorktreeSetupCommands)
+    testing::expect(setting_risk_kind(19, false) == SettingRiskKind.None)
+}
+
+test "error_log troubles rules" {
+    testing::expect(troubles_can_add_warning(0, false))
+    testing::expect(troubles_can_add_warning(9, false))
+    testing::expect(!troubles_can_add_warning(10, false))
+    testing::expect(!troubles_can_add_warning(3, true))
+
+    testing::expect(!troubles_should_record_said(0))
+    testing::expect(troubles_should_record_said(1))
+
+    testing::expect(troubles_should_promote_on_told(false, false, false))
+    testing::expect(troubles_should_promote_on_told(true, true, false))
+    testing::expect(!troubles_should_promote_on_told(true, true, true))
+    testing::expect(!troubles_should_promote_on_told(true, false, false))
+
+    testing::expect(troubles_should_keep_warning(false, true))
+    testing::expect(troubles_should_keep_warning(true, false))
+    testing::expect(!troubles_should_keep_warning(true, true))
+
+    testing::expect(troubles_promote_overcome_times(3, 4) == 7)
+    testing::expect(troubles_promote_overcome_times(u64.MAX - 1, 5) == u64.MAX)
+    testing::expect(troubles_inc_open_times(0) == 1)
+    testing::expect(troubles_inc_open_times(u64.MAX) == u64.MAX)
+}

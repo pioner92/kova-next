@@ -1,0 +1,552 @@
+//! Verified Batch Kova-9 domain policies:
+//!   - `prompt_parts.rs` (S-9..S-11, RFC-001 §3.6.1): person-origin authority, direct written
+//!     entry classification, wake-entry notice/sender gating, message-file ownership.
+//!   - `knowledge/enums.rs` (LB-68, AG-238): NoteScopeKind scope projection and assistant
+//!     note-move user-words boundary guard.
+//!   - `setting_kinds.rs` (S-31, S-34..S-36, AG-243/275/298): Accepts map/entry/variable
+//!     predicates, Brake::is_loosened, agent-kept and `agents_save` overrides.
+//!   - `setting_cards.rs` (S-39): SettingReachesKind, SettingHoldsFromKind, SettingRiskKind.
+//!   - `error_log/troubles.rs` (ER-13): warning cap/dedup, retry promotion, and `told` filters.
+
+import std
+
+// ── 1. prompt_parts.rs (S-9..S-11, RFC-001 §3.6.1) ──────────────────────────────────────────
+
+/// Action taken by `render_wake_prompt` for one wake entry.
+pub enum WakePromptEntryAction implements std::Equality {
+    /// Assign `Sender::Person` (only for direct human wakes, never channel/policy).
+    PersonNoNotice,
+    /// Prefix notice identifying the non-written channel or policy module.
+    NoticeChannelOrPolicy,
+    /// Prefix notice identifying the engine `WakeSource`.
+    NoticeSource,
+    /// Command wake: no `Sender::Person` override and no notice header.
+    CommandNoNotice,
+}
+
+/// Exact policy for `PromptPart::is_from_person` (S-9, RFC-001 §3.6.1):
+/// channel-sourced parts NEVER carry direct handwritten `Sender::Person` authority.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_channel ==> !result
+//@ ensures !has_source ==> !result
+//@ ensures !source_is_from_person ==> !result
+//@ ensures !from_is_person ==> !result
+//@ ensures result <==> (!has_channel && has_source && source_is_from_person && from_is_person)
+pub fn prompt_part_is_from_person(
+    has_channel: bool,
+    has_source: bool,
+    source_is_from_person: bool,
+    from_is_person: bool,
+) bool {
+    return !has_channel && has_source && source_is_from_person && from_is_person
+}
+
+/// Exact policy for `is_direct_written_entry` (RFC-001 §3.6.1):
+/// any entry carrying a non-null `channel` or `policy_module` is NEVER direct written input;
+/// otherwise defaults to `true` when `from_person` is absent.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (has_channel || has_policy) ==> !result
+//@ ensures (!has_channel && !has_policy && !has_from_person) ==> result
+//@ ensures (!has_channel && !has_policy && has_from_person) ==> (result == from_person_val)
+pub fn is_direct_written_entry_rule(
+    has_channel: bool,
+    has_policy: bool,
+    has_from_person: bool,
+    from_person_val: bool,
+) bool {
+    if has_channel || has_policy {
+        return false
+    }
+    if has_from_person {
+        return from_person_val
+    }
+    return true
+}
+
+/// Classifies how `render_wake_prompt` decorates a wake entry (S-10, RFC-001 §3.6.1).
+/// Security invariant: channel-sourced or policy-governed wakes NEVER obtain `PersonNoNotice`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_channel_or_policy ==> result != WakePromptEntryAction.PersonNoNotice
+//@ ensures (source_is_from_person && !is_channel_or_policy) ==> result == WakePromptEntryAction.PersonNoNotice
+//@ ensures (!(source_is_from_person && !is_channel_or_policy) && is_command) ==> result == WakePromptEntryAction.CommandNoNotice
+//@ ensures (!(source_is_from_person && !is_channel_or_policy) && !is_command && is_channel_or_policy) ==> result == WakePromptEntryAction.NoticeChannelOrPolicy
+//@ ensures (!(source_is_from_person && !is_channel_or_policy) && !is_command && !is_channel_or_policy) ==> result == WakePromptEntryAction.NoticeSource
+pub fn classify_wake_prompt_entry(
+    source_is_from_person: bool,
+    is_channel_or_policy: bool,
+    is_command: bool,
+) WakePromptEntryAction {
+    if source_is_from_person && !is_channel_or_policy {
+        return WakePromptEntryAction.PersonNoNotice
+    }
+    if is_command {
+        return WakePromptEntryAction.CommandNoNotice
+    }
+    if is_channel_or_policy {
+        return WakePromptEntryAction.NoticeChannelOrPolicy
+    }
+    return WakePromptEntryAction.NoticeSource
+}
+
+/// Whether `file` belongs to the current prompt part in `prompt_parts`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !is_message ==> !result
+//@ ensures (is_message && !file_has_msg_num) ==> result
+//@ ensures (is_message && file_has_msg_num) ==> (result <==> file_msg_num == part_msg_num)
+pub fn message_file_belongs_to_part(
+    is_message: bool,
+    file_has_msg_num: bool,
+    file_msg_num: u32,
+    part_msg_num: u32,
+) bool {
+    if !is_message {
+        return false
+    }
+    if !file_has_msg_num {
+        return true
+    }
+    return file_msg_num == part_msg_num
+}
+
+// ── 2. knowledge/enums.rs (LB-68, AG-238) ───────────────────────────────────────────────────
+
+/// Where a memory note or notebook page lives: one of the 4 scopes or the personal assistant.
+pub enum NoteScopeKind implements std::Equality {
+    Global,
+    Folder,
+    Project,
+    Agent,
+    Assistant,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (self == NoteScopeKind.Agent || self == NoteScopeKind.Assistant)
+pub fn (self: NoteScopeKind).is_private() bool {
+    return self == NoteScopeKind.Agent || self == NoteScopeKind.Assistant
+}
+
+/// Projects `NoteScopeKind` to `ScopeKind` tag (`0=Global, 1=Folder, 2=Project, 3=Agent`, `255=None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (self == NoteScopeKind.Assistant) <==> (result == 255)
+//@ ensures (self != NoteScopeKind.Assistant) ==> (result <= 3)
+pub fn (self: NoteScopeKind).scope_kind_tag() u8 {
+    match self {
+        NoteScopeKind.Global => return 0
+        NoteScopeKind.Folder => return 1
+        NoteScopeKind.Project => return 2
+        NoteScopeKind.Agent => return 3
+        NoteScopeKind.Assistant => return 255
+    }
+}
+
+/// Rules LB-68, AG-238: moving a note page needs the person's explicit words iff either side is
+/// `Global` or the move crosses the private (`Agent`/`Assistant`) <-> shared (`Folder`/`Project`)
+/// boundary.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (self == NoteScopeKind.Global || dest == NoteScopeKind.Global) ==> result
+//@ ensures (self == dest && self != NoteScopeKind.Global) ==> !result
+//@ ensures ((self == NoteScopeKind.Agent || self == NoteScopeKind.Assistant) && (dest == NoteScopeKind.Folder || dest == NoteScopeKind.Project)) ==> result
+//@ ensures ((dest == NoteScopeKind.Agent || dest == NoteScopeKind.Assistant) && (self == NoteScopeKind.Folder || self == NoteScopeKind.Project)) ==> result
+//@ ensures ((self == NoteScopeKind.Agent || self == NoteScopeKind.Assistant) && (dest == NoteScopeKind.Agent || dest == NoteScopeKind.Assistant)) ==> !result
+//@ ensures ((self == NoteScopeKind.Folder || self == NoteScopeKind.Project) && (dest == NoteScopeKind.Folder || dest == NoteScopeKind.Project)) ==> !result
+pub fn (self: NoteScopeKind).assistant_note_move_needs_user_words(dest: NoteScopeKind) bool {
+    if self == NoteScopeKind.Global || dest == NoteScopeKind.Global {
+        return true
+    }
+    return self.is_private() != dest.is_private()
+}
+
+// ── 3. setting_kinds.rs (S-31, S-34..S-36, AG-243/275/298) ──────────────────────────────────
+
+/// Tag mirror of `setting_kinds::Accepts` (payload-free variants).
+pub enum AcceptsKind implements std::Equality {
+    OnOff,
+    OneOf,
+    Number,
+    Limit,
+    Provider,
+    Model,
+    Effort,
+    ByProvider,
+    ByFolder,
+    Variables,
+    VariablesByProvider,
+    QuietHours,
+    Percents,
+    PercentsByLimit,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (self == AcceptsKind.Variables || self == AcceptsKind.VariablesByProvider)
+pub fn (self: AcceptsKind).are_variables() bool {
+    return self == AcceptsKind.Variables || self == AcceptsKind.VariablesByProvider
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (self == AcceptsKind.ByProvider || self == AcceptsKind.ByFolder || self == AcceptsKind.PercentsByLimit || self == AcceptsKind.Variables || self == AcceptsKind.VariablesByProvider)
+pub fn (self: AcceptsKind).is_map() bool {
+    if self.are_variables() {
+        return true
+    }
+    return (
+        self == AcceptsKind.ByProvider
+        || self == AcceptsKind.ByFolder
+        || self == AcceptsKind.PercentsByLimit
+    )
+}
+
+/// A map of which each entry is changed alone (S-34).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (self.is_map() && !self.are_variables())
+//@ ensures self.are_variables() ==> !result
+pub fn (self: AcceptsKind).changes_by_entry() bool {
+    return self.is_map() && !self.are_variables()
+}
+
+/// Which way of a setting holds work back (S-35).
+pub enum BrakeKind implements std::Equality {
+    Off,
+    On,
+    LowLimit,
+    NoCommand,
+}
+
+/// `None` or `Some(0)` represents "no limit" (`u64.MAX`) for `BrakeKind.LowLimit`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!has_u64 || val == 0) ==> result == u64.MAX
+//@ ensures (has_u64 && val > 0) ==> result == val
+pub fn effective_limit_u64(has_u64: bool, val: u64) u64 {
+    if !has_u64 || val == 0 {
+        return u64.MAX
+    }
+    return val
+}
+
+/// Exact policy for `Brake::is_loosened` (S-35):
+///   - `Off`: loosening means switching to `true` when previously not `true`;
+///   - `On`: loosening means switching to `false` when previously not `false`;
+///   - `LowLimit`: loosening means raising effective limit (`None | 0 => u64.MAX`);
+///   - `NoCommand`: loosening means any command entry in `holds` differs from `held`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (self == BrakeKind.Off) ==> (result <==> (holds_is_true && !held_is_true))
+//@ ensures (self == BrakeKind.On) ==> (result <==> (holds_is_false && !held_is_false))
+//@ ensures (self == BrakeKind.NoCommand) ==> (result <==> any_command_changed)
+//@ ensures (self == BrakeKind.LowLimit && (!held_has_u64 || held_u64 == 0)) ==> !result
+pub fn (self: BrakeKind).is_loosened(
+    held_is_true: bool,
+    held_is_false: bool,
+    holds_is_true: bool,
+    holds_is_false: bool,
+    held_has_u64: bool,
+    held_u64: u64,
+    holds_has_u64: bool,
+    holds_u64: u64,
+    any_command_changed: bool,
+) bool {
+    match self {
+        BrakeKind.Off => return holds_is_true && !held_is_true
+        BrakeKind.On => return holds_is_false && !held_is_false
+        BrakeKind.LowLimit => {
+            let held_lim: u64 = effective_limit_u64(held_has_u64, held_u64)
+            let holds_lim: u64 = effective_limit_u64(holds_has_u64, holds_u64)
+            return holds_lim > held_lim
+        }
+        BrakeKind.NoCommand => return any_command_changed
+    }
+}
+
+/// Setting keys kept by an agent's history (`provider`, `model`, `reasoning_effort`, `memory_mode`)
+/// using `text_scan::classify_setting_key` tags (`1..=4`, AG-243/AG-275).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !scope_is_agent ==> !result
+//@ ensures result <==> (scope_is_agent && key_tag >= 1 && key_tag <= 4)
+pub fn setting_is_kept_by_agent(scope_is_agent: bool, key_tag: u8) bool {
+    return scope_is_agent && key_tag >= 1 && key_tag <= 4
+}
+
+/// Whether `SettingSpec::changed_by` overrides to `ChangedBy::Tool("agents_save")`
+/// (kept agent keys `1..=4` plus agent `env_vars` tag `5`, AG-298).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !scope_is_agent ==> !result
+//@ ensures setting_is_kept_by_agent(scope_is_agent, key_tag) ==> result
+//@ ensures result <==> (scope_is_agent && key_tag >= 1 && key_tag <= 5)
+pub fn setting_changed_by_agents_save(scope_is_agent: bool, key_tag: u8) bool {
+    return setting_is_kept_by_agent(scope_is_agent, key_tag) || (scope_is_agent && key_tag == 5)
+}
+
+// ── 4. setting_cards.rs (S-39) ──────────────────────────────────────────────────────────────
+
+/// Classified `reaches` target for a setting change card (S-39).
+pub enum SettingReachesKind implements std::Equality {
+    None,
+    WorktreeByFolder,
+    EveryAssistant,
+    GlobalTickets,
+    GlobalAll,
+    FolderTickets,
+    FolderAll,
+    ProjectTickets,
+    ProjectEveryAgent,
+    ProjectAgentsDefault,
+}
+
+/// Exact classification for `setting_cards::reaches` (S-39).
+/// `scope_tag`: `0=Global, 1=Folder, 2=Project, 3=Role, 4=Agent, 5=Task`.
+/// `key_tag`: `text_scan::classify_setting_key` (`8=memory_enabled`, `13=chained_turns_limit`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_by_folder ==> result == SettingReachesKind.WorktreeByFolder
+//@ ensures (!is_by_folder && page_is_assistant) ==> result == SettingReachesKind.EveryAssistant
+//@ ensures (!is_by_folder && !page_is_assistant && scope_tag >= 3) ==> result == SettingReachesKind.None
+//@ ensures (!is_by_folder && !page_is_assistant && scope_tag == 2 && !page_is_backlog && (key_tag == 8 || key_tag == 13)) ==> result == SettingReachesKind.ProjectEveryAgent
+pub fn setting_reaches_kind(
+    is_by_folder: bool,
+    page_is_assistant: bool,
+    page_is_backlog: bool,
+    scope_tag: u8,
+    key_tag: u8,
+) SettingReachesKind {
+    if is_by_folder {
+        return SettingReachesKind.WorktreeByFolder
+    }
+    if page_is_assistant {
+        return SettingReachesKind.EveryAssistant
+    }
+    if scope_tag == 0 {
+        if page_is_backlog {
+            return SettingReachesKind.GlobalTickets
+        }
+        return SettingReachesKind.GlobalAll
+    }
+    if scope_tag == 1 {
+        if page_is_backlog {
+            return SettingReachesKind.FolderTickets
+        }
+        return SettingReachesKind.FolderAll
+    }
+    if scope_tag == 2 {
+        if page_is_backlog {
+            return SettingReachesKind.ProjectTickets
+        }
+        if key_tag == 8 || key_tag == 13 {
+            return SettingReachesKind.ProjectEveryAgent
+        }
+        return SettingReachesKind.ProjectAgentsDefault
+    }
+    return SettingReachesKind.None
+}
+
+/// Classified `HoldsFrom` timing for a setting change card (S-39).
+pub enum SettingHoldsFromKind implements std::Equality {
+    AtOnce,
+    NextTurn,
+    NextConversation,
+    NewTickets,
+    NextSetup,
+}
+
+/// Exact classification for `setting_cards::holds_from` (S-39).
+/// `key_tag`: `1=provider`, `13=chained_turns_limit`, `17|19=tickets.new_tickets_*`,
+/// `18=tickets.worktree_setup_commands`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures key_tag == 1 ==> result == SettingHoldsFromKind.NextConversation
+//@ ensures (key_tag == 17 || key_tag == 19) ==> result == SettingHoldsFromKind.NewTickets
+//@ ensures key_tag == 18 ==> result == SettingHoldsFromKind.NextSetup
+//@ ensures key_tag == 13 ==> result == SettingHoldsFromKind.AtOnce
+//@ ensures (key_tag != 1 && key_tag != 17 && key_tag != 19 && key_tag != 18 && key_tag != 13 && page_is_backlog_or_assistant) ==> result == SettingHoldsFromKind.AtOnce
+//@ ensures (key_tag != 1 && key_tag != 17 && key_tag != 19 && key_tag != 18 && key_tag != 13 && !page_is_backlog_or_assistant) ==> result == SettingHoldsFromKind.NextTurn
+pub fn setting_holds_from_kind(
+    key_tag: u8,
+    page_is_backlog_or_assistant: bool,
+) SettingHoldsFromKind {
+    if key_tag == 1 {
+        return SettingHoldsFromKind.NextConversation
+    }
+    if key_tag == 17 || key_tag == 19 {
+        return SettingHoldsFromKind.NewTickets
+    }
+    if key_tag == 18 {
+        return SettingHoldsFromKind.NextSetup
+    }
+    if key_tag == 13 || page_is_backlog_or_assistant {
+        return SettingHoldsFromKind.AtOnce
+    }
+    return SettingHoldsFromKind.NextTurn
+}
+
+/// Classified risk copy variant for `setting_cards::risk` (S-39).
+pub enum SettingRiskKind implements std::Equality {
+    None,
+    Provider,
+    DefaultModels,
+    DefaultEfforts,
+    MemoryEnabledOn,
+    MemoryEnabledOff,
+    AskUserEnabledOn,
+    AskUserEnabledOff,
+    SkillsDelivery,
+    AssistantTasks,
+    ChainedTurnsLimit,
+    AutoLaunchLimit,
+    ResumeAfterUnblock,
+    AutoCleanupWorktrees,
+    NewTicketsAutoMerge,
+    WorktreeSetupCommands,
+}
+
+/// Exact classification for `setting_cards::risk` (S-39).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (key_tag == 1) ==> result == SettingRiskKind.Provider
+//@ ensures (key_tag == 8 && holds_is_true) ==> result == SettingRiskKind.MemoryEnabledOn
+//@ ensures (key_tag == 8 && !holds_is_true) ==> result == SettingRiskKind.MemoryEnabledOff
+//@ ensures (key_tag == 9 && holds_is_true) ==> result == SettingRiskKind.AskUserEnabledOn
+//@ ensures (key_tag == 9 && !holds_is_true) ==> result == SettingRiskKind.AskUserEnabledOff
+//@ ensures (key_tag == 11 || key_tag == 12) ==> result == SettingRiskKind.AssistantTasks
+//@ ensures (key_tag == 0 || key_tag == 2 || key_tag == 3 || key_tag == 4 || key_tag == 5 || key_tag >= 19) ==> result == SettingRiskKind.None
+pub fn setting_risk_kind(key_tag: u8, holds_is_true: bool) SettingRiskKind {
+    match key_tag {
+        1 => return SettingRiskKind.Provider
+        6 => return SettingRiskKind.DefaultModels
+        7 => return SettingRiskKind.DefaultEfforts
+        8 => {
+            if holds_is_true {
+                return SettingRiskKind.MemoryEnabledOn
+            }
+            return SettingRiskKind.MemoryEnabledOff
+        }
+        9 => {
+            if holds_is_true {
+                return SettingRiskKind.AskUserEnabledOn
+            }
+            return SettingRiskKind.AskUserEnabledOff
+        }
+        10 => return SettingRiskKind.SkillsDelivery
+        11 => return SettingRiskKind.AssistantTasks
+        12 => return SettingRiskKind.AssistantTasks
+        13 => return SettingRiskKind.ChainedTurnsLimit
+        14 => return SettingRiskKind.AutoLaunchLimit
+        15 => return SettingRiskKind.ResumeAfterUnblock
+        16 => return SettingRiskKind.AutoCleanupWorktrees
+        17 => return SettingRiskKind.NewTicketsAutoMerge
+        18 => return SettingRiskKind.WorktreeSetupCommands
+        _ => return SettingRiskKind.None
+    }
+}
+
+// ── 5. error_log/troubles.rs (ER-13) ────────────────────────────────────────────────────────
+
+pub const TROUBLES_WARNINGS_AT_MOST: usize = 10
+
+/// Whether a distinct warning may be appended to `TroublesOfTurn::warnings` (ER-13 cap = 10).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures current_len >= TROUBLES_WARNINGS_AT_MOST ==> !result
+//@ ensures already_contains ==> !result
+//@ ensures result <==> (current_len < TROUBLES_WARNINGS_AT_MOST && !already_contains)
+pub fn troubles_can_add_warning(current_len: usize, already_contains: bool) bool {
+    return current_len < TROUBLES_WARNINGS_AT_MOST && !already_contains
+}
+
+/// Whether `TroublesOfTurn::said` should accumulate text (only after an open failure).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (open_times > 0)
+pub fn troubles_should_record_said(open_times: u64) bool {
+    return open_times > 0
+}
+
+/// Whether `TroublesOfTurn::told` promotes `open` failures into `overcome` retries.
+/// Matches `ended_with.is_none_or(|end| !said.is_empty() && !end.contains(said))`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_ended_with ==> result
+//@ ensures (has_ended_with && (!said_trimmed_nonempty || end_contains_said)) ==> !result
+//@ ensures (has_ended_with && said_trimmed_nonempty && !end_contains_said) ==> result
+pub fn troubles_should_promote_on_told(
+    has_ended_with: bool,
+    said_trimmed_nonempty: bool,
+    end_contains_said: bool,
+) bool {
+    if !has_ended_with {
+        return true
+    }
+    return said_trimmed_nonempty && !end_contains_said
+}
+
+/// Whether `TroublesOfTurn::told` keeps a warning (dropped if `ended_with` already contains it).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_ended_with ==> result
+//@ ensures (has_ended_with && end_contains_words) ==> !result
+//@ ensures (has_ended_with && !end_contains_words) ==> result
+pub fn troubles_should_keep_warning(has_ended_with: bool, end_contains_words: bool) bool {
+    if !has_ended_with {
+        return true
+    }
+    return !end_contains_words
+}
+
+/// Overflow-safe promotion of `open_times` into `overcome_times` during `goes_on`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures open_times == 0 ==> result == overcome_times
+//@ ensures result >= overcome_times
+//@ ensures result >= open_times
+pub fn troubles_promote_overcome_times(overcome_times: u64, open_times: u64) u64 {
+    if open_times > u64.MAX - overcome_times {
+        return u64.MAX
+    }
+    return overcome_times + open_times
+}
+
+/// Overflow-safe increment of `open_times` on `failed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures open_times < u64.MAX ==> result == open_times + 1
+//@ ensures open_times == u64.MAX ==> result == u64.MAX
+//@ ensures result >= open_times
+pub fn troubles_inc_open_times(open_times: u64) u64 {
+    if open_times == u64.MAX {
+        return u64.MAX
+    }
+    return open_times + 1
+}

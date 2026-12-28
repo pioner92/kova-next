@@ -13,7 +13,7 @@ import json_guard
 import path_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 10
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 11
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -2537,6 +2537,513 @@ export c fn aq_bridge_check_column_name_len(char_count: usize) u8 {
         aq_core::ColumnNameVerdict.Empty => return 1
         aq_core::ColumnNameVerdict.TooLong => return 2
     }
+}
+
+// ── ABI v11 (Batch Kova-9): UTF-16 indexing, knowledge enum codecs, setting cards/kinds,
+//    prompt_parts authority, and error_log/troubles ─────────────────────────────────────────
+
+/// UTF-8 byte offset at UTF-16 code-unit index (`prompt_parts::byte_at`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= utf8.len()
+//@ ensures utf16_units == 0 ==> result == 0
+export c fn aq_bridge_utf16_byte_offset(utf8: []u8, utf16_units: usize) usize {
+    return text_scan::utf16_byte_offset(utf8, utf16_units)
+}
+
+/// Counts UTF-16 code units in UTF-8 bytes (`str::encode_utf16().count()`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= utf8.len()
+export c fn aq_bridge_count_utf16_units(utf8: []u8) usize {
+    return text_scan::count_utf16_units(utf8)
+}
+
+/// `VisibilityScope::from_str_scope` (`0=shared, 1=personal, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_visibility_scope(s: []u8) u8 {
+    return text_scan::parse_visibility_scope(s)
+}
+
+/// `KnowledgeScopeKind::from_str_kind` (`0=global, 1=project, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_knowledge_scope_kind(s: []u8) u8 {
+    return text_scan::parse_knowledge_scope_kind(s)
+}
+
+/// `NoteScopeKind::from_str_kind` (`0=global..4=assistant, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_note_scope_kind(s: []u8) u8 {
+    return text_scan::parse_note_scope_kind(s)
+}
+
+/// `SkillsDelivery::from_str_delivery` (`0=both, 1=native, 2=text, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_skills_delivery(s: []u8) u8 {
+    return text_scan::parse_skills_delivery(s)
+}
+
+/// `MemoryMode::from_str_mode` (`0=inherit..4=write, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_memory_mode(s: []u8) u8 {
+    return text_scan::parse_memory_mode(s)
+}
+
+/// `AttachmentKind::from_str_kind` (`0=skill, 1=toolkit, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_attachment_kind(s: []u8) u8 {
+    return text_scan::parse_attachment_kind(s)
+}
+
+/// `AttachmentMode::from_str_mode` (`0=attach, 1=exclude, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_attachment_mode(s: []u8) u8 {
+    return text_scan::parse_attachment_mode(s)
+}
+
+/// `PromptCategory::from_str_category` (`0=engineering..10=other, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 10 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_prompt_category(s: []u8) u8 {
+    return text_scan::parse_prompt_category(s)
+}
+
+/// `LessonCategory::from_str_category` (`0=convention..3=process, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_lesson_category(s: []u8) u8 {
+    return text_scan::parse_lesson_category(s)
+}
+
+/// `LessonState::from_str_state` (`0=pending..2=refused, 255=none`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_parse_lesson_state(s: []u8) u8 {
+    return text_scan::parse_lesson_state(s)
+}
+
+/// ASCII zero-alloc formatter for `setting_cards::provider_word`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> id.len() <= out.len()
+export c fn aq_bridge_format_provider_word_ascii_into(id: []u8, out: mut []u8) bool {
+    return text_scan::format_provider_word_ascii_into(id, mut out)
+}
+
+/// Setting-key classifier (`0..=19`) shared by `setting_kinds` and `setting_cards`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 19
+export c fn aq_bridge_classify_setting_key(key: []u8) u8 {
+    return text_scan::classify_setting_key(key)
+}
+
+/// `PromptPart::is_from_person` (S-9, RFC-001 §3.6.1).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_channel ==> !result
+export c fn aq_bridge_prompt_part_is_from_person(
+    has_channel: bool,
+    has_source: bool,
+    source_is_from_person: bool,
+    from_is_person: bool,
+) bool {
+    return aq_core::prompt_part_is_from_person(
+        has_channel,
+        has_source,
+        source_is_from_person,
+        from_is_person,
+    )
+}
+
+/// `prompt_parts::is_direct_written_entry` (RFC-001 §3.6.1).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (has_channel || has_policy) ==> !result
+export c fn aq_bridge_is_direct_written_entry(
+    has_channel: bool,
+    has_policy: bool,
+    has_from_person: bool,
+    from_person_val: bool,
+) bool {
+    return aq_core::is_direct_written_entry_rule(
+        has_channel,
+        has_policy,
+        has_from_person,
+        from_person_val,
+    )
+}
+
+/// `render_wake_prompt` action (`0=PersonNoNotice, 1=NoticeChannelOrPolicy, 2=NoticeSource, 3=CommandNoNotice`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures is_channel_or_policy ==> result != 0
+export c fn aq_bridge_classify_wake_prompt_entry(
+    source_is_from_person: bool,
+    is_channel_or_policy: bool,
+    is_command: bool,
+) u8 {
+    match aq_core::classify_wake_prompt_entry(
+        source_is_from_person,
+        is_channel_or_policy,
+        is_command,
+    ) {
+        aq_core::WakePromptEntryAction.PersonNoNotice => return 0
+        aq_core::WakePromptEntryAction.NoticeChannelOrPolicy => return 1
+        aq_core::WakePromptEntryAction.NoticeSource => return 2
+        aq_core::WakePromptEntryAction.CommandNoNotice => return 3
+    }
+}
+
+/// `prompt_parts` message-file ownership predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !is_message ==> !result
+export c fn aq_bridge_message_file_belongs_to_part(
+    is_message: bool,
+    file_has_msg_num: bool,
+    file_msg_num: u32,
+    part_msg_num: u32,
+) bool {
+    return aq_core::message_file_belongs_to_part(
+        is_message,
+        file_has_msg_num,
+        file_msg_num,
+        part_msg_num,
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 4 ==> result == null
+//@ ensures tag <= 4 ==> result != null
+fn decode_note_scope_kind(tag: u8) ?aq_core::NoteScopeKind {
+    match tag {
+        0 => return aq_core::NoteScopeKind.Global
+        1 => return aq_core::NoteScopeKind.Folder
+        2 => return aq_core::NoteScopeKind.Project
+        3 => return aq_core::NoteScopeKind.Agent
+        4 => return aq_core::NoteScopeKind.Assistant
+        _ => return null
+    }
+}
+
+/// `NoteScopeKind::scope_kind` (`0..=3`, or `255` for `Assistant` / invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_note_scope_kind_to_scope_tag(note_scope_tag: u8) u8 {
+    let k: ?aq_core::NoteScopeKind = decode_note_scope_kind(note_scope_tag)
+    if k == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    return k.scope_kind_tag()
+}
+
+/// LB-68 / AG-238 `NoteScopeKind::assistant_note_move_needs_user_words` (fail-closed `true` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (src_tag > 4 || dest_tag > 4) ==> result
+export c fn aq_bridge_assistant_note_move_needs_user_words(src_tag: u8, dest_tag: u8) bool {
+    let s: ?aq_core::NoteScopeKind = decode_note_scope_kind(src_tag)
+    let d: ?aq_core::NoteScopeKind = decode_note_scope_kind(dest_tag)
+    if s == null || d == null {
+        return true
+    }
+    return s.assistant_note_move_needs_user_words(d)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 13 ==> result == null
+//@ ensures tag <= 13 ==> result != null
+fn decode_accepts_kind(tag: u8) ?aq_core::AcceptsKind {
+    match tag {
+        0 => return aq_core::AcceptsKind.OnOff
+        1 => return aq_core::AcceptsKind.OneOf
+        2 => return aq_core::AcceptsKind.Number
+        3 => return aq_core::AcceptsKind.Limit
+        4 => return aq_core::AcceptsKind.Provider
+        5 => return aq_core::AcceptsKind.Model
+        6 => return aq_core::AcceptsKind.Effort
+        7 => return aq_core::AcceptsKind.ByProvider
+        8 => return aq_core::AcceptsKind.ByFolder
+        9 => return aq_core::AcceptsKind.Variables
+        10 => return aq_core::AcceptsKind.VariablesByProvider
+        11 => return aq_core::AcceptsKind.QuietHours
+        12 => return aq_core::AcceptsKind.Percents
+        13 => return aq_core::AcceptsKind.PercentsByLimit
+        _ => return null
+    }
+}
+
+/// `Accepts` bitmask: bit 0=`is_map`, bit 1=`changes_by_entry`, bit 2=`are_variables`, `255`=invalid.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures accepts_tag > 13 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_accepts_kind_flags(accepts_tag: u8) u8 {
+    let k: ?aq_core::AcceptsKind = decode_accepts_kind(accepts_tag)
+    if k == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    var bits: u8 = 0
+    if k.is_map() {
+        bits += 1
+    }
+    if k.changes_by_entry() {
+        bits += 2
+    }
+    if k.are_variables() {
+        bits += 4
+    }
+    return bits
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 3 ==> result == null
+//@ ensures tag <= 3 ==> result != null
+fn decode_brake_kind(tag: u8) ?aq_core::BrakeKind {
+    match tag {
+        0 => return aq_core::BrakeKind.Off
+        1 => return aq_core::BrakeKind.On
+        2 => return aq_core::BrakeKind.LowLimit
+        3 => return aq_core::BrakeKind.NoCommand
+        _ => return null
+    }
+}
+
+/// S-35 `Brake::is_loosened` (fail-closed `true` on invalid `brake_tag`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures brake_tag > 3 ==> result
+export c fn aq_bridge_brake_is_loosened(
+    brake_tag: u8,
+    held_is_true: bool,
+    held_is_false: bool,
+    holds_is_true: bool,
+    holds_is_false: bool,
+    held_has_u64: bool,
+    held_u64: u64,
+    holds_has_u64: bool,
+    holds_u64: u64,
+    any_command_changed: bool,
+) bool {
+    let b: ?aq_core::BrakeKind = decode_brake_kind(brake_tag)
+    if b == null {
+        return true
+    }
+    return b.is_loosened(
+        held_is_true,
+        held_is_false,
+        holds_is_true,
+        holds_is_false,
+        held_has_u64,
+        held_u64,
+        holds_has_u64,
+        holds_u64,
+        any_command_changed,
+    )
+}
+
+/// AG-243/275 `SettingSpec::is_kept_by_agent` directly from setting key bytes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !scope_is_agent ==> !result
+export c fn aq_bridge_setting_is_kept_by_agent(scope_is_agent: bool, key: []u8) bool {
+    let kt: u8 = text_scan::classify_setting_key(key)
+    return aq_core::setting_is_kept_by_agent(scope_is_agent, kt)
+}
+
+/// AG-298 `SettingSpec::changed_by` override to `agents_save` directly from key bytes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !scope_is_agent ==> !result
+export c fn aq_bridge_setting_changed_by_agents_save(scope_is_agent: bool, key: []u8) bool {
+    let kt: u8 = text_scan::classify_setting_key(key)
+    return aq_core::setting_changed_by_agents_save(scope_is_agent, kt)
+}
+
+/// S-39 `setting_cards::reaches` kind (`0=None..9=ProjectAgentsDefault`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 9
+export c fn aq_bridge_setting_reaches_kind(
+    is_by_folder: bool,
+    page_is_assistant: bool,
+    page_is_backlog: bool,
+    scope_tag: u8,
+    key: []u8,
+) u8 {
+    let kt: u8 = text_scan::classify_setting_key(key)
+    match aq_core::setting_reaches_kind(
+        is_by_folder,
+        page_is_assistant,
+        page_is_backlog,
+        scope_tag,
+        kt,
+    ) {
+        aq_core::SettingReachesKind.None => return 0
+        aq_core::SettingReachesKind.WorktreeByFolder => return 1
+        aq_core::SettingReachesKind.EveryAssistant => return 2
+        aq_core::SettingReachesKind.GlobalTickets => return 3
+        aq_core::SettingReachesKind.GlobalAll => return 4
+        aq_core::SettingReachesKind.FolderTickets => return 5
+        aq_core::SettingReachesKind.FolderAll => return 6
+        aq_core::SettingReachesKind.ProjectTickets => return 7
+        aq_core::SettingReachesKind.ProjectEveryAgent => return 8
+        aq_core::SettingReachesKind.ProjectAgentsDefault => return 9
+    }
+}
+
+/// S-39 `setting_cards::holds_from` kind (`0=AtOnce..4=NextSetup`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_setting_holds_from_kind(key: []u8, page_is_backlog_or_assistant: bool) u8 {
+    let kt: u8 = text_scan::classify_setting_key(key)
+    match aq_core::setting_holds_from_kind(kt, page_is_backlog_or_assistant) {
+        aq_core::SettingHoldsFromKind.AtOnce => return 0
+        aq_core::SettingHoldsFromKind.NextTurn => return 1
+        aq_core::SettingHoldsFromKind.NextConversation => return 2
+        aq_core::SettingHoldsFromKind.NewTickets => return 3
+        aq_core::SettingHoldsFromKind.NextSetup => return 4
+    }
+}
+
+/// S-39 `setting_cards::risk` kind (`0=None..15=WorktreeSetupCommands`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15
+export c fn aq_bridge_setting_risk_kind(key: []u8, holds_is_true: bool) u8 {
+    let kt: u8 = text_scan::classify_setting_key(key)
+    match aq_core::setting_risk_kind(kt, holds_is_true) {
+        aq_core::SettingRiskKind.None => return 0
+        aq_core::SettingRiskKind.Provider => return 1
+        aq_core::SettingRiskKind.DefaultModels => return 2
+        aq_core::SettingRiskKind.DefaultEfforts => return 3
+        aq_core::SettingRiskKind.MemoryEnabledOn => return 4
+        aq_core::SettingRiskKind.MemoryEnabledOff => return 5
+        aq_core::SettingRiskKind.AskUserEnabledOn => return 6
+        aq_core::SettingRiskKind.AskUserEnabledOff => return 7
+        aq_core::SettingRiskKind.SkillsDelivery => return 8
+        aq_core::SettingRiskKind.AssistantTasks => return 9
+        aq_core::SettingRiskKind.ChainedTurnsLimit => return 10
+        aq_core::SettingRiskKind.AutoLaunchLimit => return 11
+        aq_core::SettingRiskKind.ResumeAfterUnblock => return 12
+        aq_core::SettingRiskKind.AutoCleanupWorktrees => return 13
+        aq_core::SettingRiskKind.NewTicketsAutoMerge => return 14
+        aq_core::SettingRiskKind.WorktreeSetupCommands => return 15
+    }
+}
+
+/// ER-13 `TroublesOfTurn::warned` guard (`len < 10 && !contains`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_troubles_can_add_warning(current_len: usize, already_contains: bool) bool {
+    return aq_core::troubles_can_add_warning(current_len, already_contains)
+}
+
+/// ER-13 `TroublesOfTurn::said` guard (`open_times > 0`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_troubles_should_record_said(open_times: u64) bool {
+    return aq_core::troubles_should_record_said(open_times)
+}
+
+/// ER-13 `TroublesOfTurn::told` open-to-overcome promotion predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_troubles_should_promote_on_told(
+    has_ended_with: bool,
+    said_trimmed_nonempty: bool,
+    end_contains_said: bool,
+) bool {
+    return aq_core::troubles_should_promote_on_told(
+        has_ended_with,
+        said_trimmed_nonempty,
+        end_contains_said,
+    )
+}
+
+/// ER-13 `TroublesOfTurn::told` warning filter predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_troubles_should_keep_warning(
+    has_ended_with: bool,
+    end_contains_words: bool,
+) bool {
+    return aq_core::troubles_should_keep_warning(has_ended_with, end_contains_words)
+}
+
+/// ER-13 overflow-safe `overcome.times += open.times`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= overcome_times && result >= open_times
+export c fn aq_bridge_troubles_promote_overcome_times(overcome_times: u64, open_times: u64) u64 {
+    return aq_core::troubles_promote_overcome_times(overcome_times, open_times)
+}
+
+/// ER-13 overflow-safe `open.times += 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= open_times
+export c fn aq_bridge_troubles_inc_open_times(open_times: u64) u64 {
+    return aq_core::troubles_inc_open_times(open_times)
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.
