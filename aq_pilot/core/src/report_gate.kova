@@ -40,6 +40,7 @@ pub enum TeamStallReason implements std::Equality {
     NoRoute,
     UnknownOutcome,
     TurnsHeld,
+    CheckInconclusive,
 }
 
 pub enum StepAttemptState implements std::Equality {
@@ -127,27 +128,33 @@ pub fn (state: StepAttemptState).is_held(waits_for: ?TeamStallReason) bool {
     return state == StepAttemptState.Waiting && waits_for == TeamStallReason.TurnsHeld
 }
 
-/// Nothing went wrong: the step goes on as soon as the person answers, approves, or releases holds.
+/// A decision reserved for the person, including answers, holds, approvals, and inconclusive checks.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (state == StepAttemptState.Waiting && (waits_for == null || waits_for == TeamStallReason.AwaitingInput || waits_for == TeamStallReason.TurnsHeld || waits_for == TeamStallReason.AwaitingApproval))
+//@ ensures result <==> (state == StepAttemptState.Waiting && (waits_for == null || waits_for == TeamStallReason.AwaitingInput || waits_for == TeamStallReason.TurnsHeld || waits_for == TeamStallReason.AwaitingApproval || waits_for == TeamStallReason.CheckInconclusive))
 pub fn (state: StepAttemptState).waits_for_the_person(waits_for: ?TeamStallReason) bool {
     if state.waits_for_an_answer(waits_for) || state.is_held(waits_for) {
         return true
     }
-    return state == StepAttemptState.Waiting && waits_for == TeamStallReason.AwaitingApproval
+    return (
+        state == StepAttemptState.Waiting
+        && (
+            waits_for == TeamStallReason.AwaitingApproval
+            || waits_for == TeamStallReason.CheckInconclusive
+        )
+    )
 }
 
 /// An agent outside of the run may repeat what went wrong (`Failed`, or `Waiting` for non-human
-/// reasons such as `CheckFailed`/`AgentSilent`). Questions, approvals, holds, and unknown outcomes
-/// are strictly for the person alone.
+/// reasons such as `CheckFailed`/`AgentSilent`). Questions, approvals, inconclusive checks, holds,
+/// and unknown outcomes are strictly for the person alone.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures result ==> (state == StepAttemptState.Failed || state == StepAttemptState.Waiting)
 //@ ensures state == StepAttemptState.UnknownAfterRestart ==> !result
-//@ ensures (state == StepAttemptState.Waiting && (waits_for == null || waits_for == TeamStallReason.AwaitingInput || waits_for == TeamStallReason.AwaitingApproval || waits_for == TeamStallReason.TurnsHeld)) ==> !result
+//@ ensures (state == StepAttemptState.Waiting && (waits_for == null || waits_for == TeamStallReason.AwaitingInput || waits_for == TeamStallReason.AwaitingApproval || waits_for == TeamStallReason.CheckInconclusive || waits_for == TeamStallReason.TurnsHeld)) ==> !result
 pub fn (state: StepAttemptState).may_be_repeated_by_agents(waits_for: ?TeamStallReason) bool {
     match state {
         StepAttemptState.Failed => return true

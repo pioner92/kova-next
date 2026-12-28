@@ -13,7 +13,7 @@ import json_guard
 import path_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 15
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 16
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -3250,15 +3250,18 @@ export c fn aq_bridge_team_step_who_works_flags(
     )
 }
 
-/// `teams/linter_steps::check_limits` bitmask (`0..=15`).
+/// `teams/linter_steps::check_limits` bitmask (`0..=127`, #140 / #141).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <= 15
+//@ ensures result <= 127
 export c fn aq_bridge_team_step_check_limits_flags(
     kind_tag: u8,
     has_check: bool,
     has_check_flag: bool,
+    has_check_failure_policy: bool,
+    has_check_recovery_policy: bool,
+    recovery_valid: bool,
     has_silence_limit: bool,
     silence_limit: u32,
     has_time_limit: bool,
@@ -3268,6 +3271,9 @@ export c fn aq_bridge_team_step_check_limits_flags(
         kind_tag,
         has_check,
         has_check_flag,
+        has_check_failure_policy,
+        has_check_recovery_policy,
+        recovery_valid,
         has_silence_limit,
         silence_limit,
         has_time_limit,
@@ -3509,8 +3515,8 @@ fn decode_tool_policy_source(tag: u8) ?aq_core::ToolPolicyDecisionSource {
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures tag > 8 ==> result == null
-//@ ensures tag <= 8 ==> result != null
+//@ ensures tag > 9 ==> result == null
+//@ ensures tag <= 9 ==> result != null
 fn decode_team_stall_reason(tag: u8) ?aq_core::TeamStallReason {
     match tag {
         0 => return aq_core::TeamStallReason.AwaitingInput
@@ -3522,6 +3528,7 @@ fn decode_team_stall_reason(tag: u8) ?aq_core::TeamStallReason {
         6 => return aq_core::TeamStallReason.NoRoute
         7 => return aq_core::TeamStallReason.UnknownOutcome
         8 => return aq_core::TeamStallReason.TurnsHeld
+        9 => return aq_core::TeamStallReason.CheckInconclusive
         _ => return null
     }
 }
@@ -4077,11 +4084,11 @@ export c fn aq_bridge_notice_turn_mode_tag(exec_state_tag: u8) u8 {
     return aq_core::notice_turn_mode_tag(exec_state_tag)
 }
 
-/// `notices/words::words_of_run` lead-line tag (`0..=12`; invalid run state tag -> `12`).
+/// `notices/words::words_of_run` lead-line tag (`0..=13`; invalid run state tag -> `12`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <= 12
+//@ ensures result <= 13
 export c fn aq_bridge_notice_run_what_tag(run_state_tag: u8, has_stall: bool, stall_tag: u8) u8 {
     let st: ?aq_core::TeamRunState = decode_team_run_state(run_state_tag)
     if st == null {
@@ -5122,6 +5129,222 @@ export c fn aq_bridge_default_classify_inside_ascii(inside: []u8, out_bounds: mu
         out_bounds[1] = p.text_start
     }
     return p.status
+}
+
+// ── Batch Kova-14 (ABI v16): #132/#140/#141/#142 teams/checks, settle, run_types, run_incidents, wakes
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_check_recovery_policy_valid(delays: []u32) bool {
+    return aq_core::check_recovery_policy_valid(delays)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (disp_tag == 0 || disp_tag == 1)
+export c fn aq_bridge_check_disposition_is_conclusive(disp_tag: u8) bool {
+    return aq_core::check_disposition_is_conclusive(disp_tag)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+export c fn aq_bridge_check_record_classify(
+    outcome_tag: u8,
+    has_exit_code: bool,
+    exit_code: i32,
+) u8 {
+    return aq_core::check_record_classify(outcome_tag, has_exit_code, exit_code)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_check_record_passed(outcome_tag: u8, has_disp: bool, disp_tag: u8) bool {
+    return aq_core::check_record_passed(outcome_tag, has_disp, disp_tag)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+export c fn aq_bridge_check_record_disposition_for_policy(
+    has_policy: bool,
+    outcome_tag: u8,
+    has_exit_code: bool,
+    exit_code: i32,
+) u8 {
+    return aq_core::check_record_disposition_for_policy(
+        has_policy,
+        outcome_tag,
+        has_exit_code,
+        exit_code,
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_settle_check_record_should_hold(
+    has_policy: bool,
+    has_disp: bool,
+    disp_tag: u8,
+) bool {
+    return aq_core::settle_check_record_should_hold(has_policy, has_disp, disp_tag)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_team_step_attempt_waits_for_person(
+    waits_for_answer: bool,
+    is_held: bool,
+    state_tag: u8,
+    has_waits_for: bool,
+    waits_for_tag: u8,
+) bool {
+    return aq_core::team_step_attempt_waits_for_person(
+        waits_for_answer,
+        is_held,
+        state_tag,
+        has_waits_for,
+        waits_for_tag,
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 255 || (result >= 3 && result <= 7)
+export c fn aq_bridge_incident_condition_from_held_check(disp_tag: u8, retry_scheduled: bool) u8 {
+    return aq_core::incident_condition_from_held_check(disp_tag, retry_scheduled)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_run_incident_id_valid(raw: []u8) bool {
+    return aq_core::run_incident_id_valid(raw)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_run_incident_is_open(cond_tag: u8) bool {
+    return aq_core::run_incident_is_open(cond_tag)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_run_incident_accepts(
+    cond_tag: u8,
+    keys_equal: bool,
+    cur_rev: u64,
+    next_rev: u64,
+) bool {
+    return aq_core::run_incident_accepts(cond_tag, keys_equal, cur_rev, next_rev)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_run_incident_can_deliver_again(
+    cond_tag: u8,
+    deliveries: u32,
+    has_last_settled: bool,
+    last_settled_ms: u64,
+    now_ms: u64,
+) bool {
+    return aq_core::run_incident_can_deliver_again(
+        cond_tag,
+        deliveries,
+        has_last_settled,
+        last_settled_ms,
+        now_ms,
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1023
+//@ ensures source_tag == 20 ==> (result == 256)
+export c fn aq_bridge_wake_source_flags_mask(source_tag: u8) u16 {
+    return aq_core::wake_source_flags_mask(source_tag)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_wake_lets_queue_go(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_root: bool,
+    has_released: bool,
+    is_by_person: bool,
+) bool {
+    return aq_core::wake_lets_queue_go(
+        is_policy,
+        is_channel,
+        source_tag,
+        is_root,
+        has_released,
+        is_by_person,
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_wake_has_agent_go_on(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_by_person: bool,
+) bool {
+    return aq_core::wake_has_agent_go_on(is_policy, is_channel, source_tag, is_by_person)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_wake_begins_at_once(
+    is_policy: bool,
+    source_tag: u8,
+    forced: bool,
+    has_released: bool,
+) bool {
+    return aq_core::wake_begins_at_once(is_policy, source_tag, forced, has_released)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_wake_is_wanted_since(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_root: bool,
+    has_released: bool,
+    released_at_ms: u64,
+    created_at_ms: u64,
+    paused_at_ms: u64,
+) bool {
+    return aq_core::wake_is_wanted_since(
+        is_policy,
+        is_channel,
+        source_tag,
+        is_root,
+        has_released,
+        released_at_ms,
+        created_at_ms,
+        paused_at_ms,
+    )
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

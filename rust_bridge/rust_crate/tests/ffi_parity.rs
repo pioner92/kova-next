@@ -1458,12 +1458,16 @@ fn abi_v12_batch10_looks_output_plain_linter_settings_tool_args() {
     // 5. teams/linter_steps.rs
     let wf = team_step_who_works_flags(4, false, false, false, false);
     assert!(wf.agent_missing_role && !wf.agent_and_role);
-    let lf = team_step_check_limits_flags(3, true, false, Some(0), Some(86_401));
+    let lf =
+        team_step_check_limits_flags(3, true, false, false, false, true, Some(0), Some(86_401));
     assert!(
         lf.await_check_unsupported
             && !lf.check_unsupported
             && lf.invalid_silence_limit
             && lf.invalid_time_limit
+            && !lf.check_recovery_without_typed_command
+            && !lf.invalid_check_retry_delays
+            && !lf.check_policy_without_command
     );
     assert!(team_step_entry_skip_target_valid(false, true, 4));
     assert!(!team_step_entry_skip_target_valid(false, true, 0));
@@ -1806,8 +1810,8 @@ fn abi_v14_batch12_documents_secrets_folders_variables_memory_lessons_roles_clos
 fn abi_v15_batch13_bug_reports_errors_triggers_tasks_backlog_portraits_roles_folders_defaults() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 15);
-    assert_eq!(abi_version(), 15);
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert!(abi_version() >= 15);
 
     // 1. bug_reports/{mod,rules}.rs
     assert!(!bug_standing_is_settled(0));
@@ -1984,4 +1988,96 @@ fn abi_v15_batch13_bug_reports_errors_triggers_tasks_backlog_portraits_roles_fol
         default_classify_inside_ascii("PW:?err"),
         DefaultInsidePlan::KeepNameOnly { name_end: 2 }
     );
+}
+
+#[test]
+fn abi_v16_batch14_checks_settle_incidents_wakes_and_updates() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(EXPECTED_ABI_VERSION, 16);
+    assert_eq!(abi_version(), 16);
+
+    // Batch 10 / 11 updates (#140, #141)
+    let lf = team_step_check_limits_flags(4, false, false, false, true, false, None, None);
+    assert!(!lf.await_check_unsupported && !lf.check_unsupported);
+    assert!(
+        lf.check_recovery_without_typed_command
+            && lf.invalid_check_retry_delays
+            && lf.check_policy_without_command
+    );
+    assert_eq!(notice_run_what_tag(0, Some(9)), 13);
+    assert_eq!(notice_run_what_tag(4, Some(9)), 0);
+
+    // 1. teams/checks.rs
+    assert!(check_recovery_policy_valid(&[]));
+    assert!(check_recovery_policy_valid(&[1, 60, 86_400]));
+    assert!(!check_recovery_policy_valid(&[0]));
+    assert!(!check_recovery_policy_valid(&[86_401]));
+    assert!(!check_recovery_policy_valid(&[1; 9]));
+    assert!(check_disposition_is_conclusive(0));
+    assert!(check_disposition_is_conclusive(1));
+    assert!(!check_disposition_is_conclusive(2));
+    assert_eq!(check_record_classify(0, Some(0)), 0);
+    assert_eq!(check_record_classify(0, Some(1)), 6);
+    assert_eq!(check_record_classify(1, Some(75)), 2);
+    assert_eq!(check_record_classify(1, Some(76)), 3);
+    assert_eq!(check_record_classify(1, Some(42)), 1);
+    assert_eq!(check_record_classify(1, Some(126)), 6);
+    assert_eq!(check_record_classify(2, None), 4);
+    assert_eq!(check_record_classify(3, None), 5);
+    assert!(!check_record_passed(0, Some(2)));
+    assert!(check_record_passed(1, Some(0)));
+    assert!(check_record_passed(0, None));
+    assert_eq!(check_record_disposition_for_policy(false, 0, Some(0)), None);
+    assert_eq!(
+        check_record_disposition_for_policy(true, 1, Some(75)),
+        Some(2)
+    );
+
+    // 2. teams/settle.rs & teams/run_types.rs
+    assert!(settle_check_record_should_hold(true, Some(2)));
+    assert!(settle_check_record_should_hold(true, None));
+    assert!(!settle_check_record_should_hold(true, Some(0)));
+    assert!(!settle_check_record_should_hold(false, None));
+    assert!(team_step_attempt_waits_for_person(false, false, 3, Some(1)));
+    assert!(team_step_attempt_waits_for_person(false, false, 3, Some(9)));
+    assert!(!team_step_attempt_waits_for_person(
+        false,
+        false,
+        3,
+        Some(4)
+    ));
+
+    // 3. run_incidents.rs
+    assert_eq!(incident_condition_from_held_check(0, false), None);
+    assert_eq!(incident_condition_from_held_check(2, false), Some(3));
+    assert_eq!(incident_condition_from_held_check(3, false), Some(4));
+    assert_eq!(incident_condition_from_held_check(4, false), Some(6));
+    assert_eq!(incident_condition_from_held_check(5, false), Some(5));
+    assert_eq!(incident_condition_from_held_check(6, false), Some(7));
+    assert_eq!(incident_condition_from_held_check(2, true), None);
+    assert!(run_incident_id_valid("step:att_1.a-Z9"));
+    assert!(!run_incident_id_valid(""));
+    assert!(!run_incident_id_valid("bad/path"));
+    assert!(!run_incident_id_valid(&"a".repeat(129)));
+    assert!(run_incident_is_open(3));
+    assert!(!run_incident_is_open(8));
+    assert!(run_incident_accepts(3, true, 5, 6));
+    assert!(!run_incident_accepts(8, true, 5, 6));
+    assert!(run_incident_can_deliver_again(3, 0, None, 0));
+    assert!(!run_incident_can_deliver_again(3, 3, None, 1_000_000));
+    assert!(!run_incident_can_deliver_again(3, 1, Some(500_000), 1_000));
+    assert!(run_incident_can_deliver_again(3, 1, Some(1_000), 301_000));
+
+    // 4. wakes.rs
+    assert_eq!(wake_source_flags_mask(20), 256);
+    assert_eq!(wake_source_flags_mask(23), 0);
+    assert!(wake_lets_queue_go(false, false, 10, true, false, false));
+    assert!(!wake_lets_queue_go(true, false, 0, true, true, true));
+    assert!(wake_has_agent_go_on(false, false, 4, true));
+    assert!(!wake_has_agent_go_on(false, false, 18, true));
+    assert!(wake_begins_at_once(false, 1, true, false));
+    assert!(!wake_begins_at_once(true, 1, true, false));
+    assert!(wake_is_wanted_since(false, false, 0, true, None, 100, 50));
+    assert!(!wake_is_wanted_since(false, false, 20, true, None, 100, 50));
 }

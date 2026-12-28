@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 15;
+pub const EXPECTED_ABI_VERSION: u32 = 16;
 
 mod ffi {
     use std::ffi::c_char;
@@ -775,6 +775,9 @@ mod ffi {
             kind_tag: u8,
             has_check: bool,
             has_check_flag: bool,
+            has_check_failure_policy: bool,
+            has_check_recovery_policy: bool,
+            recovery_valid: bool,
             has_silence_limit: bool,
             silence_limit: u32,
             has_time_limit: bool,
@@ -1320,6 +1323,85 @@ mod ffi {
             out_bounds: *mut usize,
             out_bounds_len: usize,
         ) -> u8;
+
+        pub fn aq_bridge_check_recovery_policy_valid(delays: *const u32, delays_len: usize)
+            -> bool;
+        pub fn aq_bridge_check_disposition_is_conclusive(disp_tag: u8) -> bool;
+        pub fn aq_bridge_check_record_classify(
+            outcome_tag: u8,
+            has_exit_code: bool,
+            exit_code: i32,
+        ) -> u8;
+        pub fn aq_bridge_check_record_passed(outcome_tag: u8, has_disp: bool, disp_tag: u8)
+            -> bool;
+        pub fn aq_bridge_check_record_disposition_for_policy(
+            has_policy: bool,
+            outcome_tag: u8,
+            has_exit_code: bool,
+            exit_code: i32,
+        ) -> u8;
+        pub fn aq_bridge_settle_check_record_should_hold(
+            has_policy: bool,
+            has_disp: bool,
+            disp_tag: u8,
+        ) -> bool;
+        pub fn aq_bridge_team_step_attempt_waits_for_person(
+            waits_for_answer: bool,
+            is_held: bool,
+            state_tag: u8,
+            has_waits_for: bool,
+            waits_for_tag: u8,
+        ) -> bool;
+        pub fn aq_bridge_incident_condition_from_held_check(
+            disp_tag: u8,
+            retry_scheduled: bool,
+        ) -> u8;
+        pub fn aq_bridge_run_incident_id_valid(raw: *const u8, raw_len: usize) -> bool;
+        pub fn aq_bridge_run_incident_is_open(cond_tag: u8) -> bool;
+        pub fn aq_bridge_run_incident_accepts(
+            cond_tag: u8,
+            keys_equal: bool,
+            cur_rev: u64,
+            next_rev: u64,
+        ) -> bool;
+        pub fn aq_bridge_run_incident_can_deliver_again(
+            cond_tag: u8,
+            deliveries: u32,
+            has_last_settled: bool,
+            last_settled_ms: u64,
+            now_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_wake_source_flags_mask(source_tag: u8) -> u16;
+        pub fn aq_bridge_wake_lets_queue_go(
+            is_policy: bool,
+            is_channel: bool,
+            source_tag: u8,
+            is_root: bool,
+            has_released: bool,
+            is_by_person: bool,
+        ) -> bool;
+        pub fn aq_bridge_wake_has_agent_go_on(
+            is_policy: bool,
+            is_channel: bool,
+            source_tag: u8,
+            is_by_person: bool,
+        ) -> bool;
+        pub fn aq_bridge_wake_begins_at_once(
+            is_policy: bool,
+            source_tag: u8,
+            forced: bool,
+            has_released: bool,
+        ) -> bool;
+        pub fn aq_bridge_wake_is_wanted_since(
+            is_policy: bool,
+            is_channel: bool,
+            source_tag: u8,
+            is_root: bool,
+            has_released: bool,
+            released_at_ms: u64,
+            created_at_ms: u64,
+            paused_at_ms: u64,
+        ) -> bool;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -4612,13 +4694,20 @@ pub struct TeamStepCheckLimitsFlags {
     pub check_unsupported: bool,
     pub invalid_silence_limit: bool,
     pub invalid_time_limit: bool,
+    pub check_recovery_without_typed_command: bool,
+    pub invalid_check_retry_delays: bool,
+    pub check_policy_without_command: bool,
 }
 
-/// `teams/linter_steps::check_limits` diagnostic flags.
+/// `teams/linter_steps::check_limits` diagnostic flags (#140 / #141).
+#[allow(clippy::too_many_arguments)]
 pub fn team_step_check_limits_flags(
     kind_tag: u8,
     has_check: bool,
     has_check_flag: bool,
+    has_check_failure_policy: bool,
+    has_check_recovery_policy: bool,
+    recovery_valid: bool,
     silence_limit: Option<u32>,
     time_limit: Option<u32>,
 ) -> TeamStepCheckLimitsFlags {
@@ -4627,6 +4716,9 @@ pub fn team_step_check_limits_flags(
             kind_tag,
             has_check,
             has_check_flag,
+            has_check_failure_policy,
+            has_check_recovery_policy,
+            recovery_valid,
             silence_limit.is_some(),
             silence_limit.unwrap_or(0),
             time_limit.is_some(),
@@ -4638,6 +4730,9 @@ pub fn team_step_check_limits_flags(
         check_unsupported: (f & 2) != 0,
         invalid_silence_limit: (f & 4) != 0,
         invalid_time_limit: (f & 8) != 0,
+        check_recovery_without_typed_command: (f & 16) != 0,
+        invalid_check_retry_delays: (f & 32) != 0,
+        check_policy_without_command: (f & 64) != 0,
     }
 }
 
@@ -6546,5 +6641,176 @@ pub fn default_classify_inside_ascii(inside: &str) -> DefaultInsidePlan {
             text_start: bounds[1],
         },
         _ => DefaultInsidePlan::NotDefault,
+    }
+}
+
+// ── Batch Kova-14 (ABI v16): #132/#140/#141/#142 ─────────────────────────────────────────────
+
+pub fn check_recovery_policy_valid(delays: &[u32]) -> bool {
+    unsafe { ffi::aq_bridge_check_recovery_policy_valid(delays.as_ptr(), delays.len()) }
+}
+
+pub fn check_disposition_is_conclusive(disp_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_check_disposition_is_conclusive(disp_tag) }
+}
+
+pub fn check_record_classify(outcome_tag: u8, exit_code: Option<i32>) -> u8 {
+    unsafe {
+        ffi::aq_bridge_check_record_classify(
+            outcome_tag,
+            exit_code.is_some(),
+            exit_code.unwrap_or(0),
+        )
+    }
+}
+
+pub fn check_record_passed(outcome_tag: u8, disp_tag: Option<u8>) -> bool {
+    unsafe {
+        ffi::aq_bridge_check_record_passed(outcome_tag, disp_tag.is_some(), disp_tag.unwrap_or(255))
+    }
+}
+
+pub fn check_record_disposition_for_policy(
+    has_policy: bool,
+    outcome_tag: u8,
+    exit_code: Option<i32>,
+) -> Option<u8> {
+    let tag = unsafe {
+        ffi::aq_bridge_check_record_disposition_for_policy(
+            has_policy,
+            outcome_tag,
+            exit_code.is_some(),
+            exit_code.unwrap_or(0),
+        )
+    };
+    (tag != 255).then_some(tag)
+}
+
+pub fn settle_check_record_should_hold(has_policy: bool, disp_tag: Option<u8>) -> bool {
+    unsafe {
+        ffi::aq_bridge_settle_check_record_should_hold(
+            has_policy,
+            disp_tag.is_some(),
+            disp_tag.unwrap_or(255),
+        )
+    }
+}
+
+pub fn team_step_attempt_waits_for_person(
+    waits_for_answer: bool,
+    is_held: bool,
+    state_tag: u8,
+    waits_for_tag: Option<u8>,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_team_step_attempt_waits_for_person(
+            waits_for_answer,
+            is_held,
+            state_tag,
+            waits_for_tag.is_some(),
+            waits_for_tag.unwrap_or(255),
+        )
+    }
+}
+
+pub fn incident_condition_from_held_check(disp_tag: u8, retry_scheduled: bool) -> Option<u8> {
+    let tag =
+        unsafe { ffi::aq_bridge_incident_condition_from_held_check(disp_tag, retry_scheduled) };
+    (tag != 255).then_some(tag)
+}
+
+pub fn run_incident_id_valid(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    unsafe { ffi::aq_bridge_run_incident_id_valid(b.as_ptr(), b.len()) }
+}
+
+pub fn run_incident_is_open(cond_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_run_incident_is_open(cond_tag) }
+}
+
+pub fn run_incident_accepts(cond_tag: u8, keys_equal: bool, cur_rev: u64, next_rev: u64) -> bool {
+    unsafe { ffi::aq_bridge_run_incident_accepts(cond_tag, keys_equal, cur_rev, next_rev) }
+}
+
+pub fn run_incident_can_deliver_again(
+    cond_tag: u8,
+    deliveries: u32,
+    last_settled_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_run_incident_can_deliver_again(
+            cond_tag,
+            deliveries,
+            last_settled_ms.is_some(),
+            last_settled_ms.unwrap_or(0),
+            now_ms,
+        )
+    }
+}
+
+pub fn wake_source_flags_mask(source_tag: u8) -> u16 {
+    unsafe { ffi::aq_bridge_wake_source_flags_mask(source_tag) }
+}
+
+pub fn wake_lets_queue_go(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_root: bool,
+    has_released: bool,
+    is_by_person: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_wake_lets_queue_go(
+            is_policy,
+            is_channel,
+            source_tag,
+            is_root,
+            has_released,
+            is_by_person,
+        )
+    }
+}
+
+pub fn wake_has_agent_go_on(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_by_person: bool,
+) -> bool {
+    unsafe { ffi::aq_bridge_wake_has_agent_go_on(is_policy, is_channel, source_tag, is_by_person) }
+}
+
+pub fn wake_begins_at_once(
+    is_policy: bool,
+    source_tag: u8,
+    forced: bool,
+    has_released: bool,
+) -> bool {
+    unsafe { ffi::aq_bridge_wake_begins_at_once(is_policy, source_tag, forced, has_released) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wake_is_wanted_since(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_root: bool,
+    released_at_ms: Option<u64>,
+    created_at_ms: u64,
+    paused_at_ms: u64,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_wake_is_wanted_since(
+            is_policy,
+            is_channel,
+            source_tag,
+            is_root,
+            released_at_ms.is_some(),
+            released_at_ms.unwrap_or(0),
+            created_at_ms,
+            paused_at_ms,
+        )
     }
 }

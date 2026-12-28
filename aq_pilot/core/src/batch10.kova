@@ -982,29 +982,41 @@ pub fn team_step_who_works_flags(
     return flags
 }
 
-/// Step check-limit diagnostics (`teams/linter_steps.rs::check_limits`):
-///   bit 0 (`1`): `node.await_check_unsupported`
-///   bit 1 (`2`): `node.check_unsupported`
-///   bit 2 (`4`): invalid `check_silence_limit_seconds`
-///   bit 3 (`8`): invalid `check_time_limit_seconds`
+/// Step check-limit diagnostics (`teams/linter_steps.rs::check_limits`, #140 / #141):
+///   bit 0 (`1`):  `node.await_check_unsupported`
+///   bit 1 (`2`):  `node.check_unsupported`
+///   bit 2 (`4`):  invalid `check_silence_limit_seconds`
+///   bit 3 (`8`):  invalid `check_time_limit_seconds`
+///   bit 4 (`16`): `node.check_recovery_without_typed_command`
+///   bit 5 (`32`): `node.invalid_check_retry_delays`
+///   bit 6 (`64`): `node.check_policy_without_command`
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <= 15
+//@ ensures result <= 127
 //@ ensures !((result % 2 == 1) && ((result / 2) % 2 == 1))
 //@ ensures kind_tag == 4 ==> (result % 4 == 0)
 //@ ensures (!has_silence_limit || (silence_limit >= 1 && silence_limit <= TEAM_MAX_CHECK_LIMIT_SECONDS)) ==> ((result / 4) % 2 == 0)
-//@ ensures (!has_time_limit || (time_limit >= 1 && time_limit <= TEAM_MAX_CHECK_LIMIT_SECONDS)) ==> ((result / 8) == 0)
+//@ ensures (!has_time_limit || (time_limit >= 1 && time_limit <= TEAM_MAX_CHECK_LIMIT_SECONDS)) ==> ((result / 8) % 2 == 0)
+//@ ensures ((result / 16) % 2 == 1) <==> (has_check_recovery_policy && (!has_check_failure_policy || !has_check))
+//@ ensures ((result / 32) % 2 == 1) <==> (has_check_recovery_policy && !recovery_valid)
+//@ ensures ((result / 64) % 2 == 1) <==> ((has_check_failure_policy || has_check_recovery_policy) && !has_check)
 pub fn team_step_check_limits_flags(
     kind_tag: u8,
     has_check: bool,
     has_check_flag: bool,
+    has_check_failure_policy: bool,
+    has_check_recovery_policy: bool,
+    recovery_valid: bool,
     has_silence_limit: bool,
     silence_limit: u32,
     has_time_limit: bool,
     time_limit: u32,
 ) u8 {
-    let has_any: bool = has_check || has_check_flag || has_silence_limit || has_time_limit
+    let has_check_policy: bool = has_check_failure_policy || has_check_recovery_policy
+    let has_any: bool = (
+        has_check || has_check_flag || has_silence_limit || has_time_limit || has_check_policy
+    )
     var flags: u8 = 0
     if kind_tag == 3 && has_any {
         flags = flags + 1
@@ -1016,6 +1028,15 @@ pub fn team_step_check_limits_flags(
     }
     if has_time_limit && (time_limit < 1 || time_limit > TEAM_MAX_CHECK_LIMIT_SECONDS) {
         flags = flags + 8
+    }
+    if has_check_recovery_policy && (!has_check_failure_policy || !has_check) {
+        flags = flags + 16
+    }
+    if has_check_recovery_policy && !recovery_valid {
+        flags = flags + 32
+    }
+    if has_check_policy && !has_check {
+        flags = flags + 64
     }
     return flags
 }

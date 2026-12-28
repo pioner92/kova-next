@@ -1,0 +1,581 @@
+//! Verified Batch Kova-14 domain policies (ABI v16 — synced onto `main` `1c01177c` `#132`/`#140`/`#141`/`#142`):
+//!   1. `teams/checks.rs` (#140, #141): `CheckRecoveryPolicy::valid` (`<= 8` delays in `1..=86400`),
+//!      `CheckDisposition::is_conclusive`, strict `CheckRecord::classify`, `CheckRecord::passed`,
+//!      and policy-governed `CheckRecord::for_policy` recomputation.
+//!   2. `teams/settle.rs` (#140): `settle_check_record` inconclusive-hold guard.
+//!   3. `teams/run_types.rs` (#140): `TeamStepAttempt::waits_for_the_person` (incl. `CheckInconclusive`).
+//!   4. `run_incidents.rs` (#142, T-142, T-143): `IncidentCondition::from_held_check`, canonical
+//!      opaque `RunIncidentKey` identifier validation (`1..=128` ASCII alnum / `-` `_` `.` `:`),
+//!      `RunIncident::open`, `RunIncident::accepts`, and overflow-free `RunIncident::can_deliver_again`.
+//!   5. `wakes.rs` (#142): exact 10-predicate bitmask across all 23 `WakeSource` variants (including
+//!      `RunIncident`) and `AgentWake::{lets_queue_go, has_agent_go_on, begins_at_once, is_wanted_since}`.
+
+// ── 1. teams/checks.rs (#140, #141) ─────────────────────────────────────────────────────────
+
+pub const CHECK_RECOVERY_MAX_DELAYS: usize = 8
+pub const CHECK_RECOVERY_MAX_DELAY_SECONDS: u32 = 86400
+
+/// #141 `CheckRecoveryPolicy::valid`: at most 8 retry delays, each within `1..=86400` seconds.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (delays.len() <= CHECK_RECOVERY_MAX_DELAYS && (forall i in 0..<delays.len(): delays[i] >= 1 && delays[i] <= CHECK_RECOVERY_MAX_DELAY_SECONDS))
+pub fn check_recovery_policy_valid(delays: []u32) bool {
+    if delays.len() > CHECK_RECOVERY_MAX_DELAYS {
+        return false
+    }
+    //@ invariant 0 <= i && i <= delays.len()
+    //@ invariant forall j in 0..<i: delays[j] >= 1 && delays[j] <= CHECK_RECOVERY_MAX_DELAY_SECONDS
+    for i, seconds in delays {
+        if i < delays.len() && (seconds < 1 || seconds > CHECK_RECOVERY_MAX_DELAY_SECONDS) {
+            return false
+        }
+    }
+    return true
+}
+
+/// #140 `CheckDisposition::is_conclusive`:
+/// Tags: `0=Passed, 1=CodeFailed, 2=RetryableInfra, 3=Incomplete, 4=CutOff, 5=NotRun, 6=Unknown`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (disp_tag == 0 || disp_tag == 1)
+pub fn check_disposition_is_conclusive(disp_tag: u8) bool {
+    return disp_tag == 0 || disp_tag == 1
+}
+
+/// #140 `CheckRecord::classify`: strict normalized exit protocol.
+/// `outcome_tag`: `0=Passed, 1=Failed, 2=CutOff, 3=NotRun`.
+/// Output: `0=Passed, 1=CodeFailed, 2=RetryableInfra, 3=Incomplete, 4=CutOff, 5=NotRun, 6=Unknown`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures (outcome_tag == 0 && has_exit_code && exit_code == 0) <==> (result == 0)
+//@ ensures (outcome_tag == 0 && (!has_exit_code || exit_code != 0)) ==> (result == 6)
+//@ ensures (outcome_tag == 1 && has_exit_code && exit_code == 75) <==> (result == 2)
+//@ ensures (outcome_tag == 1 && has_exit_code && exit_code == 76) <==> (result == 3)
+//@ ensures (outcome_tag == 1 && has_exit_code && exit_code >= 1 && exit_code <= 125 && exit_code != 75 && exit_code != 76) <==> (result == 1)
+//@ ensures (outcome_tag == 1 && (!has_exit_code || exit_code <= 0 || exit_code >= 126)) ==> (result == 6)
+//@ ensures (outcome_tag == 2 && !has_exit_code) <==> (result == 4)
+//@ ensures (outcome_tag == 2 && has_exit_code) ==> (result == 6)
+//@ ensures (outcome_tag == 3 && !has_exit_code) <==> (result == 5)
+//@ ensures (outcome_tag == 3 && has_exit_code) ==> (result == 6)
+//@ ensures outcome_tag > 3 ==> (result == 6)
+pub fn check_record_classify(outcome_tag: u8, has_exit_code: bool, exit_code: i32) u8 {
+    if outcome_tag == 0 {
+        if has_exit_code && exit_code == 0 {
+            return 0
+        }
+        return 6
+    }
+    if outcome_tag == 1 {
+        if !has_exit_code {
+            return 6
+        }
+        if exit_code == 75 {
+            return 2
+        }
+        if exit_code == 76 {
+            return 3
+        }
+        if exit_code >= 1 && exit_code <= 125 {
+            return 1
+        }
+        return 6
+    }
+    if outcome_tag == 2 {
+        if !has_exit_code {
+            return 4
+        }
+        return 6
+    }
+    if outcome_tag == 3 {
+        if !has_exit_code {
+            return 5
+        }
+        return 6
+    }
+    return 6
+}
+
+/// #140 `CheckRecord::passed`: when a typed disposition is present, ONLY `Passed (0)` returns true
+/// (inconclusive dispositions NEVER return true); otherwise legacy `outcome == Passed (0)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_disp ==> (result <==> (disp_tag == 0))
+//@ ensures !has_disp ==> (result <==> (outcome_tag == 0))
+//@ ensures (has_disp && !check_disposition_is_conclusive(disp_tag)) ==> !result
+pub fn check_record_passed(outcome_tag: u8, has_disp: bool, disp_tag: u8) bool {
+    if has_disp {
+        return disp_tag == 0
+    }
+    return outcome_tag == 0
+}
+
+/// #140 `CheckRecord::for_policy`: returns `255` (`None`) when `!has_policy`, otherwise always
+/// recomputes `check_record_classify(...)` (ignoring any supplied or stale disposition).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_policy ==> (result == 255)
+//@ ensures has_policy ==> (result <= 6 && result == check_record_classify(outcome_tag, has_exit_code, exit_code))
+pub fn check_record_disposition_for_policy(
+    has_policy: bool,
+    outcome_tag: u8,
+    has_exit_code: bool,
+    exit_code: i32,
+) u8 {
+    if !has_policy {
+        return 255
+    }
+    return check_record_classify(outcome_tag, has_exit_code, exit_code)
+}
+
+// ── 2. teams/settle.rs (#140) ───────────────────────────────────────────────────────────────
+
+/// #140 `settle_check_record` inconclusive-hold guard: holds whenever typed policy is active and
+/// no conclusive disposition (`Passed` or `CodeFailed`) is present.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_policy && !(has_disp && check_disposition_is_conclusive(disp_tag)))
+//@ ensures !has_policy ==> !result
+//@ ensures (has_policy && !has_disp) ==> result
+//@ ensures (has_policy && has_disp && (disp_tag == 0 || disp_tag == 1)) ==> !result
+//@ ensures (has_policy && has_disp && disp_tag > 1) ==> result
+pub fn settle_check_record_should_hold(has_policy: bool, has_disp: bool, disp_tag: u8) bool {
+    if !has_policy {
+        return false
+    }
+    if !has_disp {
+        return true
+    }
+    return !check_disposition_is_conclusive(disp_tag)
+}
+
+// ── 3. teams/run_types.rs (#140) ────────────────────────────────────────────────────────────
+
+/// #140 `TeamStepAttempt::waits_for_the_person`:
+/// `state_tag == 3` (`StepAttemptState::Waiting`), `waits_for_tag == 1` (`AwaitingApproval`) or
+/// `waits_for_tag == 9` (`CheckInconclusive`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (waits_for_answer || is_held || (state_tag == 3 && has_waits_for && (waits_for_tag == 1 || waits_for_tag == 9)))
+//@ ensures (state_tag == 3 && has_waits_for && waits_for_tag == 1) ==> result
+//@ ensures (state_tag == 3 && has_waits_for && waits_for_tag == 9) ==> result
+pub fn team_step_attempt_waits_for_person(
+    waits_for_answer: bool,
+    is_held: bool,
+    state_tag: u8,
+    has_waits_for: bool,
+    waits_for_tag: u8,
+) bool {
+    if waits_for_answer || is_held {
+        return true
+    }
+    return state_tag == 3 && has_waits_for && (waits_for_tag == 1 || waits_for_tag == 9)
+}
+
+// ── 4. run_incidents.rs (#142, T-142, T-143) ────────────────────────────────────────────────
+
+pub const RUN_INCIDENT_MAX_ID_LEN: usize = 128
+pub const INCIDENT_CONDITION_RECOVERED: u8 = 8
+pub const INCIDENT_DELIVERIES_PER_SEAT: u32 = 3
+pub const INCIDENT_REDELIVERY_MS: u64 = 300000
+
+/// #142 `IncidentCondition::from_held_check`:
+/// `IncidentCondition` tags: `0=Stalled, 1=NoProgress, 2=InfrastructureFailure, 3=RetryExhausted,
+/// 4=IncompleteResult, 5=NotStarted, 6=CutOff, 7=UnknownOutcome, 8=Recovered`; `255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 255 || (result >= 3 && result <= 7)
+//@ ensures retry_scheduled ==> (result == 255)
+//@ ensures check_disposition_is_conclusive(disp_tag) ==> (result == 255)
+//@ ensures (!retry_scheduled && disp_tag == 2) ==> (result == 3)
+//@ ensures (!retry_scheduled && disp_tag == 3) ==> (result == 4)
+//@ ensures (!retry_scheduled && disp_tag == 4) ==> (result == 6)
+//@ ensures (!retry_scheduled && disp_tag == 5) ==> (result == 5)
+//@ ensures (!retry_scheduled && disp_tag == 6) ==> (result == 7)
+//@ ensures (!retry_scheduled && disp_tag > 6) ==> (result == 255)
+pub fn incident_condition_from_held_check(disp_tag: u8, retry_scheduled: bool) u8 {
+    if retry_scheduled {
+        return 255
+    }
+    match disp_tag {
+        2 => return 3
+        3 => return 4
+        4 => return 6
+        5 => return 5
+        6 => return 7
+        _ => return 255
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 46 || b == 58)
+fn b14_is_incident_id_byte(b: u8) bool {
+    return (
+        (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 45
+        || b == 95
+        || b == 46
+        || b == 58
+    )
+}
+
+/// #142 `RunIncidentKey::valid` per-identifier canonical byte validator:
+/// `1 <= raw.len() <= 128` and every byte is ASCII alphanumeric or `-` (45), `_` (95), `.` (46), `:` (58).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (raw.len() >= 1 && raw.len() <= RUN_INCIDENT_MAX_ID_LEN && (forall i in 0..<raw.len(): (raw[i] >= 48 && raw[i] <= 57) || (raw[i] >= 65 && raw[i] <= 90) || (raw[i] >= 97 && raw[i] <= 122) || raw[i] == 45 || raw[i] == 95 || raw[i] == 46 || raw[i] == 58))
+pub fn run_incident_id_valid(raw: []u8) bool {
+    let n: usize = raw.len()
+    if n < 1 || n > RUN_INCIDENT_MAX_ID_LEN {
+        return false
+    }
+    //@ invariant 0 <= i && i <= n
+    //@ invariant forall j in 0..<i: (raw[j] >= 48 && raw[j] <= 57) || (raw[j] >= 65 && raw[j] <= 90) || (raw[j] >= 97 && raw[j] <= 122) || raw[j] == 45 || raw[j] == 95 || raw[j] == 46 || raw[j] == 58
+    for i, b in raw {
+        if i < n && !b14_is_incident_id_byte(b) {
+            return false
+        }
+    }
+    return true
+}
+
+/// #142 `RunIncident::open`: true iff condition is not `Recovered (8)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (cond_tag != INCIDENT_CONDITION_RECOVERED)
+pub fn run_incident_is_open(cond_tag: u8) bool {
+    return cond_tag != INCIDENT_CONDITION_RECOVERED
+}
+
+/// #142 `RunIncident::accepts`: requires open incident, equal key, and strictly newer revision.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (run_incident_is_open(cond_tag) && keys_equal && next_rev > cur_rev)
+//@ ensures cond_tag == INCIDENT_CONDITION_RECOVERED ==> !result
+//@ ensures !keys_equal ==> !result
+//@ ensures next_rev <= cur_rev ==> !result
+pub fn run_incident_accepts(cond_tag: u8, keys_equal: bool, cur_rev: u64, next_rev: u64) bool {
+    return run_incident_is_open(cond_tag) && keys_equal && next_rev > cur_rev
+}
+
+/// #142 `RunIncident::can_deliver_again`: requires open incident, `deliveries < 3`, and
+/// overflow-free saturating `now_ms - last_settled_ms >= 300_000` (returns `false` when `now_ms < last_settled_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !run_incident_is_open(cond_tag) ==> !result
+//@ ensures deliveries >= INCIDENT_DELIVERIES_PER_SEAT ==> !result
+//@ ensures (has_last_settled && now_ms < last_settled_ms) ==> !result
+//@ ensures result <==> (run_incident_is_open(cond_tag) && deliveries < INCIDENT_DELIVERIES_PER_SEAT && (!has_last_settled || (now_ms >= last_settled_ms && now_ms - last_settled_ms >= INCIDENT_REDELIVERY_MS)))
+pub fn run_incident_can_deliver_again(
+    cond_tag: u8,
+    deliveries: u32,
+    has_last_settled: bool,
+    last_settled_ms: u64,
+    now_ms: u64,
+) bool {
+    if !run_incident_is_open(cond_tag) || deliveries >= INCIDENT_DELIVERIES_PER_SEAT {
+        return false
+    }
+    if !has_last_settled {
+        return true
+    }
+    if now_ms < last_settled_ms {
+        return false
+    }
+    return (now_ms - last_settled_ms) >= INCIDENT_REDELIVERY_MS
+}
+
+// ── 5. wakes.rs (#142) ──────────────────────────────────────────────────────────────────────
+// `WakeSource` tags (`0..=22`):
+//   0=User, 1=OpenSpace, 2=Mail, 3=DecisionAnswer, 4=DelegationStart, 5=DelegationReturned,
+//   6=DelegationResult, 7=Trigger, 8=TeamStep, 9=TeamReminder, 10=TeamMessage, 11=TeamNews,
+//   12=LaneLaunch, 13=Handover, 14=FirstMessage, 15=Restart, 16=Recovery, 17=QuotaResume,
+//   18=Review, 19=TicketNews, 20=RunIncident, 21=WrapUp, 22=RoleChange.
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 0 || s == 1 || s == 2 || s == 3 || s == 13 || s == 14 || s == 15 || s == 17 || s == 21 || s == 22)
+fn b14_wake_is_asked_for(s: u8) bool {
+    return (
+        s == 0
+        || s == 1
+        || s == 2
+        || s == 3
+        || s == 13
+        || s == 14
+        || s == 15
+        || s == 17
+        || s == 21
+        || s == 22
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 0 || s == 1 || s == 14)
+fn b14_wake_is_from_person(s: u8) bool {
+    return s == 0 || s == 1 || s == 14
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 4 || s == 5 || s == 7 || s == 8 || s == 9 || s == 12 || s == 13 || s == 15 || s == 16 || s == 17 || s == 18 || s == 21)
+fn b14_wake_is_order(s: u8) bool {
+    return (
+        s == 4
+        || s == 5
+        || s == 7
+        || s == 8
+        || s == 9
+        || s == 12
+        || s == 13
+        || s == 15
+        || s == 16
+        || s == 17
+        || s == 18
+        || s == 21
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 8 || s == 9)
+fn b14_wake_has_own_limit(s: u8) bool {
+    return s == 8 || s == 9
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s <= 22 && s != 0 && s != 1 && s != 8 && s != 9 && s != 10 && s != 13 && s != 14 && s != 20)
+fn b14_wake_waits_for_ticket(s: u8) bool {
+    return (
+        s <= 22 && s != 0 && s != 1 && s != 8 && s != 9 && s != 10 && s != 13 && s != 14 && s != 20
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 4 || s == 5 || s == 7 || s == 8 || s == 9 || s == 12 || s == 18)
+fn b14_wake_brings_work(s: u8) bool {
+    return s == 4 || s == 5 || s == 7 || s == 8 || s == 9 || s == 12 || s == 18
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 0 || s == 1 || s == 13 || s == 14 || s == 15 || s == 16 || s == 17 || s == 21 || s == 22)
+fn b14_wake_goes_on(s: u8) bool {
+    return (
+        s == 0
+        || s == 1
+        || s == 13
+        || s == 14
+        || s == 15
+        || s == 16
+        || s == 17
+        || s == 21
+        || s == 22
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b14_wake_goes_on(s) || s == 19)
+fn b14_wake_keeps_ticket(s: u8) bool {
+    return b14_wake_goes_on(s) || s == 19
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 4 || s == 7 || s == 8 || s == 12 || s == 13 || s == 14 || s == 15 || s == 17 || s == 20 || s == 21)
+fn b14_wake_needs_own_turn(s: u8) bool {
+    return (
+        s == 4
+        || s == 7
+        || s == 8
+        || s == 12
+        || s == 13
+        || s == 14
+        || s == 15
+        || s == 17
+        || s == 20
+        || s == 21
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == 13 || s == 14 || s == 15 || s == 16 || s == 17)
+fn b14_wake_goes_first(s: u8) bool {
+    return s == 13 || s == 14 || s == 15 || s == 16 || s == 17
+}
+
+/// #142 `WakeSource` 10-predicate bitmask across all 23 variants (invalid `source_tag > 22` -> `0`):
+///   bit 0 (`1`):   `is_asked_for`
+///   bit 1 (`2`):   `is_from_person`
+///   bit 2 (`4`):   `is_order`
+///   bit 3 (`8`):   `has_own_limit`
+///   bit 4 (`16`):  `waits_for_ticket`
+///   bit 5 (`32`):  `brings_work`
+///   bit 6 (`64`):  `goes_on`
+///   bit 7 (`128`): `keeps_ticket`
+///   bit 8 (`256`): `needs_own_turn`
+///   bit 9 (`512`): `goes_first`
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1023
+//@ ensures source_tag > 22 ==> (result == 0)
+//@ ensures source_tag == 20 ==> (result == 256)
+//@ ensures ((result % 2) == 1) <==> b14_wake_is_asked_for(source_tag)
+//@ ensures (((result / 2) % 2) == 1) <==> b14_wake_is_from_person(source_tag)
+//@ ensures (((result / 4) % 2) == 1) <==> b14_wake_is_order(source_tag)
+//@ ensures (((result / 8) % 2) == 1) <==> b14_wake_has_own_limit(source_tag)
+//@ ensures (((result / 16) % 2) == 1) <==> b14_wake_waits_for_ticket(source_tag)
+//@ ensures (((result / 32) % 2) == 1) <==> b14_wake_brings_work(source_tag)
+//@ ensures (((result / 64) % 2) == 1) <==> b14_wake_goes_on(source_tag)
+//@ ensures (((result / 128) % 2) == 1) <==> b14_wake_keeps_ticket(source_tag)
+//@ ensures (((result / 256) % 2) == 1) <==> b14_wake_needs_own_turn(source_tag)
+//@ ensures (((result / 512) % 2) == 1) <==> b14_wake_goes_first(source_tag)
+pub fn wake_source_flags_mask(source_tag: u8) u16 {
+    if source_tag > 22 {
+        return 0
+    }
+    var mask: u16 = 0
+    if b14_wake_is_asked_for(source_tag) {
+        mask = mask + 1
+    }
+    if b14_wake_is_from_person(source_tag) {
+        mask = mask + 2
+    }
+    if b14_wake_is_order(source_tag) {
+        mask = mask + 4
+    }
+    if b14_wake_has_own_limit(source_tag) {
+        mask = mask + 8
+    }
+    if b14_wake_waits_for_ticket(source_tag) {
+        mask = mask + 16
+    }
+    if b14_wake_brings_work(source_tag) {
+        mask = mask + 32
+    }
+    if b14_wake_goes_on(source_tag) {
+        mask = mask + 64
+    }
+    if b14_wake_keeps_ticket(source_tag) {
+        mask = mask + 128
+    }
+    if b14_wake_needs_own_turn(source_tag) {
+        mask = mask + 256
+    }
+    if b14_wake_goes_first(source_tag) {
+        mask = mask + 512
+    }
+    return mask
+}
+
+/// E-2 `AgentWake::lets_queue_go`: policy/channel wakes NEVER release a held queue.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (is_policy || is_channel) ==> !result
+//@ ensures (!is_policy && !is_channel && has_released) ==> result
+//@ ensures (!is_policy && !is_channel && source_tag == 10 && is_root) ==> result
+//@ ensures result <==> (!is_policy && !is_channel && (has_released || (is_by_person && (source_tag == 0 || source_tag == 1 || source_tag == 3 || source_tag == 5 || source_tag == 14)) || (source_tag == 10 && is_root)))
+pub fn wake_lets_queue_go(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_root: bool,
+    has_released: bool,
+    is_by_person: bool,
+) bool {
+    if is_policy || is_channel {
+        return false
+    }
+    let is_wish: bool = (
+        source_tag == 0 || source_tag == 1 || source_tag == 3 || source_tag == 5 || source_tag == 14
+    )
+    let kept_answer_goes: bool = source_tag == 10 && is_root
+    return has_released || (is_by_person && is_wish) || kept_answer_goes
+}
+
+/// EP-4 `AgentWake::has_agent_go_on`: policy/channel wakes NEVER count; `Review` and `WrapUp` excluded.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (is_policy || is_channel || !is_by_person) ==> !result
+//@ ensures (source_tag == 18 || source_tag == 21) ==> !result
+//@ ensures result <==> (!is_policy && !is_channel && is_by_person && ((b14_wake_is_order(source_tag) && source_tag != 18 && source_tag != 21) || b14_wake_is_from_person(source_tag)))
+pub fn wake_has_agent_go_on(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_by_person: bool,
+) bool {
+    if is_policy || is_channel {
+        return false
+    }
+    let is_work: bool = b14_wake_is_order(source_tag) && source_tag != 18 && source_tag != 21
+    return is_by_person && (is_work || b14_wake_is_from_person(source_tag))
+}
+
+/// `AgentWake::begins_at_once`: non-policy forced `OpenSpace (1)` without `released_at_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_policy ==> !result
+//@ ensures result <==> (!is_policy && source_tag == 1 && forced && !has_released)
+pub fn wake_begins_at_once(is_policy: bool, source_tag: u8, forced: bool, has_released: bool) bool {
+    return !is_policy && source_tag == 1 && forced && !has_released
+}
+
+/// `AgentWake::is_wanted_since`: wanted despite project pause at `paused_at_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (is_policy || is_channel) ==> !result
+//@ ensures result <==> (!is_policy && !is_channel && ((has_released && released_at_ms >= paused_at_ms) || (is_root && b14_wake_is_asked_for(source_tag) && created_at_ms >= paused_at_ms)))
+pub fn wake_is_wanted_since(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    is_root: bool,
+    has_released: bool,
+    released_at_ms: u64,
+    created_at_ms: u64,
+    paused_at_ms: u64,
+) bool {
+    if is_policy || is_channel {
+        return false
+    }
+    let released: bool = has_released && released_at_ms >= paused_at_ms
+    let asked: bool = is_root && b14_wake_is_asked_for(source_tag)
+    return released || (asked && created_at_ms >= paused_at_ms)
+}
