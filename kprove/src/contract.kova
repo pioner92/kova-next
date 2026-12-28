@@ -1,0 +1,1039 @@
+//! Contract (`//@`) lexer, parser, and strict binder (Stages 1 & 2).
+
+import std
+import kova_compiler::checked
+
+pub enum ClauseKind implements std::Equality {
+    Requires,
+    Ensures,
+    Assert,
+    Invariant,
+    Decreases,
+    NoAlloc,
+    NoPanic,
+    MaxSize,
+    Effects,
+    Equivalent,
+}
+
+pub enum CbinOp implements std::Equality {
+    Iff,
+    Imp,
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+pub enum CunOp implements std::Equality {
+    Not,
+    Neg,
+}
+
+pub enum Cexpr {
+    IntLit {
+        text: String,
+    },
+    BoolLit {
+        value: bool,
+    },
+    Result,
+    Ident {
+        name: String,
+    },
+    TypeBound {
+        type_name: String,
+        is_max: bool,
+    },
+    Unary {
+        op: CunOp,
+        operand: usize,
+    },
+    Binary {
+        op: CbinOp,
+        lhs: usize,
+        rhs: usize,
+    },
+    Len {
+        target: usize,
+    },
+    Field {
+        target: usize,
+        field: String,
+    },
+    Index {
+        target: usize,
+        index: usize,
+    },
+}
+
+pub struct Carena {
+    pub nodes: List<Cexpr> = List<Cexpr>.new(),
+}
+
+pub fn (a: mut Carena)->add(node: own Cexpr) usize {
+    let idx: usize = a.nodes.len()
+    a.nodes->push(own node)
+    return idx
+}
+
+pub fn (a: Carena).expr_uses_result(id: usize) bool {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.Result => return true
+        Cexpr.Unary => return a.expr_uses_result(node.operand)
+        Cexpr.Binary => return a.expr_uses_result(node.lhs) || a.expr_uses_result(node.rhs)
+        Cexpr.Len => return a.expr_uses_result(node.target)
+        Cexpr.Field => return a.expr_uses_result(node.target)
+        Cexpr.Index => return a.expr_uses_result(node.target) || a.expr_uses_result(node.index)
+        _ => return false
+    }
+}
+
+pub struct ContractClause {
+    pub kind: ClauseKind,
+    pub line: u32,
+    pub col: u32,
+    pub raw: String,
+    pub expr: usize = 0,
+    pub int_arg: u64 = 0,
+    pub text_arg: String = "",
+    pub list_arg: List<String> = List<String>.new(),
+}
+
+pub struct FnContracts {
+    pub fn_row: usize,
+    pub requires: List<ContractClause> = List<ContractClause>.new(),
+    pub ensures: List<ContractClause> = List<ContractClause>.new(),
+    pub asserts: List<ContractClause> = List<ContractClause>.new(),
+    pub invariants: List<ContractClause> = List<ContractClause>.new(),
+    pub decreases: List<ContractClause> = List<ContractClause>.new(),
+    pub no_alloc: ?ContractClause = null,
+    pub no_panic: ?ContractClause = null,
+    pub effects: ?ContractClause = null,
+    pub equivalent: ?ContractClause = null,
+}
+
+pub struct StructContracts {
+    pub name: String,
+    pub line: u32,
+    pub col: u32,
+    pub invariants: List<ContractClause> = List<ContractClause>.new(),
+    pub max_size: ?ContractClause = null,
+}
+
+pub struct BoundContracts {
+    pub arena: Carena,
+    pub by_fn: Map<usize, FnContracts>,
+    pub by_struct: Map<String, StructContracts>,
+    pub errors: List<String>,
+}
+
+enum TokKind implements std::Equality {
+    Ident,
+    Int,
+    Lparen,
+    Rparen,
+    Lbracket,
+    Rbracket,
+    Dot,
+    Comma,
+    Iff,
+    Imp,
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    Eof,
+}
+
+struct Tok {
+    kind: TokKind,
+    text: String,
+    pos: usize,
+}
+
+fn is_ident_start(b: u8) bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_cont(b: u8) bool {
+    return is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+struct LexResult {
+    tokens: List<Tok>,
+    err: ?String,
+}
+
+fn lex_contract(src: String) LexResult {
+    let bs: []u8 = src.bytes()
+    var out = List<Tok>.new()
+    var i: usize = 0
+    for i < bs.len() {
+        let b: u8 = bs[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+            continue
+        }
+        if is_ident_start(b) {
+            let start: usize = i
+            i += 1
+            for i < bs.len() && is_ident_cont(bs[i]) {
+                i += 1
+            }
+            out->push(Tok{ kind: TokKind.Ident, text: src[start..<i].clone(), pos: start })
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let start: usize = i
+            var digits = ""
+            for i < bs.len() && ((bs[i] >= '0' && bs[i] <= '9') || bs[i] == '_') {
+                if bs[i] != '_' {
+                    digits->append(src[i..<(i + 1)])
+                }
+                i += 1
+            }
+            if i < bs.len() && is_ident_start(bs[i]) {
+                return LexResult{
+                    tokens: own out,
+                    err: "unexpected suffix after integer literal near `${src[start..<(i + 1)]}`",
+                }
+            }
+            out->push(Tok{ kind: TokKind.Int, text: own digits, pos: start })
+            continue
+        }
+        if (
+            b == '<' && i + 3 < bs.len() && bs[i + 1] == '=' && bs[i + 2] == '=' && bs[i + 3] == '>'
+        ) {
+            out->push(Tok{ kind: TokKind.Iff, text: "<==>", pos: i })
+            i += 4
+            continue
+        }
+        if b == '=' && i + 2 < bs.len() && bs[i + 1] == '=' && bs[i + 2] == '>' {
+            out->push(Tok{ kind: TokKind.Imp, text: "==>", pos: i })
+            i += 3
+            continue
+        }
+        if b == '|' && i + 1 < bs.len() && bs[i + 1] == '|' {
+            out->push(Tok{ kind: TokKind.Or, text: "||", pos: i })
+            i += 2
+            continue
+        }
+        if b == '&' && i + 1 < bs.len() && bs[i + 1] == '&' {
+            out->push(Tok{ kind: TokKind.And, text: "&&", pos: i })
+            i += 2
+            continue
+        }
+        if b == '=' && i + 1 < bs.len() && bs[i + 1] == '=' {
+            out->push(Tok{ kind: TokKind.Eq, text: "==", pos: i })
+            i += 2
+            continue
+        }
+        if b == '!' && i + 1 < bs.len() && bs[i + 1] == '=' {
+            out->push(Tok{ kind: TokKind.Ne, text: "!=", pos: i })
+            i += 2
+            continue
+        }
+        if b == '<' && i + 1 < bs.len() && bs[i + 1] == '=' {
+            out->push(Tok{ kind: TokKind.Le, text: "<=", pos: i })
+            i += 2
+            continue
+        }
+        if b == '>' && i + 1 < bs.len() && bs[i + 1] == '=' {
+            out->push(Tok{ kind: TokKind.Ge, text: ">=", pos: i })
+            i += 2
+            continue
+        }
+        if b == '<' {
+            out->push(Tok{ kind: TokKind.Lt, text: "<", pos: i })
+            i += 1
+            continue
+        }
+        if b == '>' {
+            out->push(Tok{ kind: TokKind.Gt, text: ">", pos: i })
+            i += 1
+            continue
+        }
+        if b == '(' {
+            out->push(Tok{ kind: TokKind.Lparen, text: "(", pos: i })
+            i += 1
+            continue
+        }
+        if b == ')' {
+            out->push(Tok{ kind: TokKind.Rparen, text: ")", pos: i })
+            i += 1
+            continue
+        }
+        if b == '[' {
+            out->push(Tok{ kind: TokKind.Lbracket, text: "[", pos: i })
+            i += 1
+            continue
+        }
+        if b == ']' {
+            out->push(Tok{ kind: TokKind.Rbracket, text: "]", pos: i })
+            i += 1
+            continue
+        }
+        if b == '.' {
+            out->push(Tok{ kind: TokKind.Dot, text: ".", pos: i })
+            i += 1
+            continue
+        }
+        if b == ',' {
+            out->push(Tok{ kind: TokKind.Comma, text: ",", pos: i })
+            i += 1
+            continue
+        }
+        if b == '+' {
+            out->push(Tok{ kind: TokKind.Plus, text: "+", pos: i })
+            i += 1
+            continue
+        }
+        if b == '-' {
+            out->push(Tok{ kind: TokKind.Minus, text: "-", pos: i })
+            i += 1
+            continue
+        }
+        if b == '*' {
+            out->push(Tok{ kind: TokKind.Star, text: "*", pos: i })
+            i += 1
+            continue
+        }
+        if b == '/' {
+            out->push(Tok{ kind: TokKind.Slash, text: "/", pos: i })
+            i += 1
+            continue
+        }
+        if b == '%' {
+            out->push(Tok{ kind: TokKind.Percent, text: "%", pos: i })
+            i += 1
+            continue
+        }
+        if b == '!' {
+            out->push(Tok{ kind: TokKind.Bang, text: "!", pos: i })
+            i += 1
+            continue
+        }
+        return LexResult{
+            tokens: own out,
+            err: "unexpected character `${src[i..<(i + 1)]}` in contract",
+        }
+    }
+    out->push(Tok{ kind: TokKind.Eof, text: "", pos: bs.len() })
+    return LexResult{ tokens: own out, err: null }
+}
+
+struct Cparser {
+    tokens: List<Tok>,
+    pos: usize = 0,
+    err: ?String = null,
+}
+
+fn (p: Cparser).peek() Tok {
+    return p.tokens[p.pos].clone()
+}
+
+fn (p: mut Cparser)->advance() Tok {
+    let t: Tok = p.tokens[p.pos].clone()
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+    return t
+}
+
+fn (p: mut Cparser)->fail(msg: String) usize {
+    if p.err == null {
+        p.err = msg.clone()
+    }
+    return 0
+}
+
+fn (p: mut Cparser)->expect(kind: TokKind, label: String) bool {
+    if p.peek().kind == kind {
+        p->advance()
+        return true
+    }
+    p->fail("expected ${label}, found `${p.peek().text}`")
+    return false
+}
+
+fn (p: mut Cparser)->parse_expr(arena: mut Carena) usize {
+    return p->parse_iff(mut arena)
+}
+
+fn (p: mut Cparser)->parse_iff(arena: mut Carena) usize {
+    var lhs: usize = p->parse_imp(mut arena)
+    for p.err == null && p.peek().kind == TokKind.Iff {
+        p->advance()
+        let rhs: usize = p->parse_imp(mut arena)
+        lhs = arena->add(Cexpr.Binary{ op: CbinOp.Iff, lhs: lhs, rhs: rhs })
+    }
+    return lhs
+}
+
+fn (p: mut Cparser)->parse_imp(arena: mut Carena) usize {
+    let lhs: usize = p->parse_or(mut arena)
+    if p.err == null && p.peek().kind == TokKind.Imp {
+        p->advance()
+        let rhs: usize = p->parse_imp(mut arena)
+        return arena->add(Cexpr.Binary{ op: CbinOp.Imp, lhs: lhs, rhs: rhs })
+    }
+    return lhs
+}
+
+fn (p: mut Cparser)->parse_or(arena: mut Carena) usize {
+    var lhs: usize = p->parse_and(mut arena)
+    for p.err == null && p.peek().kind == TokKind.Or {
+        p->advance()
+        let rhs: usize = p->parse_and(mut arena)
+        lhs = arena->add(Cexpr.Binary{ op: CbinOp.Or, lhs: lhs, rhs: rhs })
+    }
+    return lhs
+}
+
+fn (p: mut Cparser)->parse_and(arena: mut Carena) usize {
+    var lhs: usize = p->parse_cmp(mut arena)
+    for p.err == null && p.peek().kind == TokKind.And {
+        p->advance()
+        let rhs: usize = p->parse_cmp(mut arena)
+        lhs = arena->add(Cexpr.Binary{ op: CbinOp.And, lhs: lhs, rhs: rhs })
+    }
+    return lhs
+}
+
+fn (p: mut Cparser)->parse_cmp(arena: mut Carena) usize {
+    let lhs: usize = p->parse_add(mut arena)
+    if p.err != null {
+        return lhs
+    }
+    let k: TokKind = p.peek().kind
+    let op: ?CbinOp
+    match k {
+        TokKind.Eq => op = CbinOp.Eq
+        TokKind.Ne => op = CbinOp.Ne
+        TokKind.Lt => op = CbinOp.Lt
+        TokKind.Le => op = CbinOp.Le
+        TokKind.Gt => op = CbinOp.Gt
+        TokKind.Ge => op = CbinOp.Ge
+        _ => op = null
+    }
+    if op != null {
+        p->advance()
+        let rhs: usize = p->parse_add(mut arena)
+        return arena->add(Cexpr.Binary{ op: op, lhs: lhs, rhs: rhs })
+    }
+    return lhs
+}
+
+fn (p: mut Cparser)->parse_add(arena: mut Carena) usize {
+    var lhs: usize = p->parse_mul(mut arena)
+    for p.err == null {
+        let k: TokKind = p.peek().kind
+        if k == TokKind.Plus {
+            p->advance()
+            let rhs: usize = p->parse_mul(mut arena)
+            lhs = arena->add(Cexpr.Binary{ op: CbinOp.Add, lhs: lhs, rhs: rhs })
+        } else if k == TokKind.Minus {
+            p->advance()
+            let rhs: usize = p->parse_mul(mut arena)
+            lhs = arena->add(Cexpr.Binary{ op: CbinOp.Sub, lhs: lhs, rhs: rhs })
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+fn (p: mut Cparser)->parse_mul(arena: mut Carena) usize {
+    var lhs: usize = p->parse_unary(mut arena)
+    for p.err == null {
+        let k: TokKind = p.peek().kind
+        if k == TokKind.Star {
+            p->advance()
+            let rhs: usize = p->parse_unary(mut arena)
+            lhs = arena->add(Cexpr.Binary{ op: CbinOp.Mul, lhs: lhs, rhs: rhs })
+        } else if k == TokKind.Slash {
+            p->advance()
+            let rhs: usize = p->parse_unary(mut arena)
+            lhs = arena->add(Cexpr.Binary{ op: CbinOp.Div, lhs: lhs, rhs: rhs })
+        } else if k == TokKind.Percent {
+            p->advance()
+            let rhs: usize = p->parse_unary(mut arena)
+            lhs = arena->add(Cexpr.Binary{ op: CbinOp.Rem, lhs: lhs, rhs: rhs })
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+fn (p: mut Cparser)->parse_unary(arena: mut Carena) usize {
+    let k: TokKind = p.peek().kind
+    if k == TokKind.Bang {
+        p->advance()
+        let inner: usize = p->parse_unary(mut arena)
+        return arena->add(Cexpr.Unary{ op: CunOp.Not, operand: inner })
+    }
+    if k == TokKind.Minus {
+        p->advance()
+        let inner: usize = p->parse_unary(mut arena)
+        return arena->add(Cexpr.Unary{ op: CunOp.Neg, operand: inner })
+    }
+    return p->parse_postfix(mut arena)
+}
+
+fn (p: mut Cparser)->parse_postfix(arena: mut Carena) usize {
+    var node: usize = p->parse_primary(mut arena)
+    for p.err == null {
+        let k: TokKind = p.peek().kind
+        if k == TokKind.Dot {
+            p->advance()
+            let member: Tok = p->advance()
+            if member.kind != TokKind.Ident {
+                return p->fail("expected field or method name after `.`")
+            }
+            if member.text == "len" && p.peek().kind == TokKind.Lparen {
+                p->advance()
+                if !p->expect(TokKind.Rparen, "`)` after `.len(`") {
+                    return 0
+                }
+                node = arena->add(Cexpr.Len{ target: node })
+            } else {
+                node = arena->add(Cexpr.Field{ target: node, field: member.text.clone() })
+            }
+        } else if k == TokKind.Lbracket {
+            p->advance()
+            let idx: usize = p->parse_expr(mut arena)
+            if !p->expect(TokKind.Rbracket, "`]`") {
+                return 0
+            }
+            node = arena->add(Cexpr.Index{ target: node, index: idx })
+        } else {
+            break
+        }
+    }
+    return node
+}
+
+fn (p: mut Cparser)->parse_primary(arena: mut Carena) usize {
+    let t: Tok = p->advance()
+    if t.kind == TokKind.Int {
+        return arena->add(Cexpr.IntLit{ text: t.text.clone() })
+    }
+    if t.kind == TokKind.Lparen {
+        let inner: usize = p->parse_expr(mut arena)
+        p->expect(TokKind.Rparen, "`)`")
+        return inner
+    }
+    if t.kind == TokKind.Ident {
+        if t.text == "true" {
+            return arena->add(Cexpr.BoolLit{ value: true })
+        }
+        if t.text == "false" {
+            return arena->add(Cexpr.BoolLit{ value: false })
+        }
+        if t.text == "result" {
+            return arena->add(Cexpr.Result)
+        }
+        let int_kind: ?IntKind = IntKind.from_name(t.text)
+        if int_kind != null && p.peek().kind == TokKind.Dot {
+            p->advance()
+            let bound: Tok = p->advance()
+            if bound.kind == TokKind.Ident && bound.text == "MIN" {
+                return arena->add(Cexpr.TypeBound{ type_name: t.text.clone(), is_max: false })
+            }
+            if bound.kind == TokKind.Ident && bound.text == "MAX" {
+                return arena->add(Cexpr.TypeBound{ type_name: t.text.clone(), is_max: true })
+            }
+            return p->fail("expected `MIN` or `MAX` after `${t.text}.`")
+        }
+        return arena->add(Cexpr.Ident{ name: t.text.clone() })
+    }
+    return p->fail("unexpected token `${t.text}` in contract expression")
+}
+
+fn parse_u64_digits(s: String) ?u64 {
+    let bs: []u8 = s.bytes()
+    if bs.len() == 0 {
+        return null
+    }
+    var v: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' {
+            return null
+        }
+        v = v * 10 + u64(b - '0')
+    }
+    return v
+}
+
+fn is_valid_effect(name: String) bool {
+    return (
+        name == "pure"
+        || name == "fs.read"
+        || name == "fs.write"
+        || name == "stdio"
+        || name == "net"
+        || name == "process"
+        || name == "clock"
+        || name == "random"
+        || name == "env"
+        || name == "c"
+    )
+}
+
+pub fn parse_clause_line(
+    raw: String,
+    line: u32,
+    col: u32,
+    arena: mut Carena,
+) ?ContractClause!ParseClauseErr {
+    let body: String = raw.trim_prefix("//@").trim().clone()
+    if body.len() == 0 {
+        return ParseClauseErr{ msg: "empty contract clause `//@`" }
+    }
+    let lex: LexResult = lex_contract(body)
+    if lex.err != null {
+        return ParseClauseErr{ msg: lex.err.clone() }
+    }
+    if lex.tokens.len() < 2 || lex.tokens[0].kind != TokKind.Ident {
+        return ParseClauseErr{ msg: "expected contract keyword after `//@`" }
+    }
+    let kw: String = lex.tokens[0].text.clone()
+
+    if kw == "no_alloc" {
+        if lex.tokens[1].kind != TokKind.Eof {
+            return ParseClauseErr{ msg: "`no_alloc` takes no arguments" }
+        }
+        return ContractClause{
+            kind: ClauseKind.NoAlloc,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            ..
+        }
+    }
+    if kw == "no_panic" {
+        if lex.tokens[1].kind != TokKind.Eof {
+            return ParseClauseErr{ msg: "`no_panic` takes no arguments" }
+        }
+        return ContractClause{
+            kind: ClauseKind.NoPanic,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            ..
+        }
+    }
+    if kw == "max_size" {
+        if (
+            lex.tokens.len() != 3
+            || lex.tokens[1].kind != TokKind.Int
+            || lex.tokens[2].kind != TokKind.Eof
+        ) {
+            return ParseClauseErr{
+                msg: "`max_size` expects a single byte size integer, e.g. `//@ max_size 64`",
+            }
+        }
+        let n: ?u64 = parse_u64_digits(lex.tokens[1].text)
+        if n == null {
+            return ParseClauseErr{ msg: "invalid integer in `max_size`" }
+        }
+        return ContractClause{
+            kind: ClauseKind.MaxSize,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            int_arg: n,
+            ..
+        }
+    }
+    if kw == "equivalent" {
+        if (
+            lex.tokens.len() != 3
+            || lex.tokens[1].kind != TokKind.Ident
+            || lex.tokens[2].kind != TokKind.Eof
+        ) {
+            return ParseClauseErr{
+                msg: "`equivalent` expects a target function name, e.g. `//@ equivalent ref_fn`",
+            }
+        }
+        return ContractClause{
+            kind: ClauseKind.Equivalent,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            text_arg: lex.tokens[1].text.clone(),
+            ..
+        }
+    }
+    if kw == "effects" {
+        var effs = List<String>.new()
+        var ti: usize = 1
+        for ti < lex.tokens.len() && lex.tokens[ti].kind != TokKind.Eof {
+            if lex.tokens[ti].kind != TokKind.Ident {
+                return ParseClauseErr{ msg: "expected effect name in `//@ effects`" }
+            }
+            var ename: String = lex.tokens[ti].text.clone()
+            ti += 1
+            if ti < lex.tokens.len() && lex.tokens[ti].kind == TokKind.Dot {
+                ti += 1
+                if ti >= lex.tokens.len() || lex.tokens[ti].kind != TokKind.Ident {
+                    return ParseClauseErr{ msg: "expected sub-effect name after `.`" }
+                }
+                ename->append(".${lex.tokens[ti].text}")
+                ti += 1
+            }
+            if !is_valid_effect(ename) {
+                return ParseClauseErr{
+                    msg: "unknown effect `${ename}` (allowed: pure, fs.read, fs.write, stdio, net, process, clock, random, env, c)",
+                }
+            }
+            effs->push(own ename)
+            if ti < lex.tokens.len() && lex.tokens[ti].kind == TokKind.Comma {
+                ti += 1
+            } else if ti < lex.tokens.len() && lex.tokens[ti].kind != TokKind.Eof {
+                return ParseClauseErr{ msg: "expected `,` between effects in `//@ effects`" }
+            }
+        }
+        if effs.len() == 0 {
+            return ParseClauseErr{ msg: "`//@ effects` requires at least one effect (or `pure`)" }
+        }
+        return ContractClause{
+            kind: ClauseKind.Effects,
+            line: line,
+            col: col,
+            raw: body.clone(),
+            list_arg: own effs,
+            ..
+        }
+    }
+
+    let kind: ClauseKind
+    if kw == "requires" {
+        kind = ClauseKind.Requires
+    } else if kw == "ensures" {
+        kind = ClauseKind.Ensures
+    } else if kw == "assert" {
+        kind = ClauseKind.Assert
+    } else if kw == "invariant" {
+        kind = ClauseKind.Invariant
+    } else if kw == "decreases" {
+        kind = ClauseKind.Decreases
+    } else {
+        return ParseClauseErr{ msg: "unknown contract clause `${kw}`" }
+    }
+    var parser = Cparser{ tokens: own lex.tokens, pos: 1, err: null }
+    let expr_id: usize = parser->parse_expr(mut arena)
+    if parser.err != null {
+        return ParseClauseErr{ msg: parser.err.clone() }
+    }
+    if parser.peek().kind != TokKind.Eof {
+        return ParseClauseErr{
+            msg: "unexpected trailing token `${parser.peek().text}` in contract",
+        }
+    }
+    return ContractClause{ kind: kind, line: line, col: col, raw: body.clone(), expr: expr_id, .. }
+}
+
+pub struct ParseClauseErr implements std::Error, std::Format {
+    pub msg: String,
+}
+
+pub fn (e: ParseClauseErr).format(w: mut String) {
+    w->append(e.msg)
+}
+
+fn line_is_comment_only(lines: []String, line_1based: u32) bool {
+    if line_1based == 0 || usize(line_1based) > lines.len() {
+        return false
+    }
+    let trimmed: String = lines[usize(line_1based) - 1].trim()
+    return trimmed.starts_with("//")
+}
+
+fn is_contiguous_comment_block(lines: []String, from_line: u32, target_line: u32) bool {
+    if from_line >= target_line {
+        return false
+    }
+    var ln: u32 = from_line
+    for ln < target_line {
+        if !line_is_comment_only(lines, ln) {
+            return false
+        }
+        ln += 1
+    }
+    return true
+}
+
+fn split_lines(text: String) List<String> {
+    var out = List<String>.new()
+    let bs: []u8 = text.bytes()
+    var start: usize = 0
+    var i: usize = 0
+    for i < bs.len() {
+        if bs[i] == '\n' {
+            out->push(text[start..<i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= bs.len() {
+        out->push(text[start..].clone())
+    }
+    return out
+}
+
+pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
+    var arena = Carena{ .. }
+    var by_fn = Map<usize, FnContracts>.new()
+    var by_struct = Map<String, StructContracts>.new()
+    var errors = List<String>.new()
+    let src_lines: List<String> = split_lines(unit.text)
+
+    var fn_rows = List<usize>.new()
+    var fn_starts = List<u32>.new()
+    var fn_ends = List<u32>.new()
+    var fn_has_ret = List<bool>.new()
+
+    let all_fns: []checked::Function = unit.module.function_rows()
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let fname: String = String.over(unit.module.text(f.file)).clone()
+        if fname != unit.path {
+            continue
+        }
+        let body: checked::Body = unit.module.bodies.body(f.body)
+        var end_line: u32 = f.loc.line
+        if body.end != null {
+            end_line = body.end.line
+        }
+        fn_rows->push(row_idx)
+        fn_starts->push(f.loc.line)
+        fn_ends->push(end_line)
+        fn_has_ret->push(f.ret != null && f.ret != checked::VOID)
+        by_fn->put(row_idx, FnContracts{ fn_row: row_idx, .. })
+    }
+
+    for st in unit.structs {
+        by_struct->put(
+            st.name.clone(),
+            StructContracts{ name: st.name.clone(), line: st.line, col: st.col, .. },
+        )
+    }
+
+    for c in unit.comments {
+        if !c.is_contract {
+            continue
+        }
+        let parsed: ?ContractClause!ParseClauseErr = parse_clause_line(
+            c.text,
+            c.line,
+            c.col,
+            mut arena,
+        )
+        if parsed.error != null {
+            errors->push(
+                "${unit.path}:${c.line}:${c.col}: contract parse error: ${parsed.error.msg}",
+            )
+            continue
+        }
+        if parsed == null {
+            continue
+        }
+        let clause: ContractClause = own parsed
+
+        match clause.kind {
+            ClauseKind.Requires,
+            ClauseKind.Ensures,
+            ClauseKind.NoAlloc,
+            ClauseKind.NoPanic,
+            ClauseKind.Effects,
+            ClauseKind.Equivalent => {
+                var target_idx: ?usize = null
+                for fi in 0..<fn_rows.len() {
+                    if is_contiguous_comment_block(src_lines, c.line, fn_starts[fi]) {
+                        target_idx = fi
+                        break
+                    }
+                }
+                if target_idx == null {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: unattached `//@ ${clause.raw}` (must directly precede a `fn` declaration without blank lines)",
+                    )
+                    continue
+                }
+                if clause.kind == ClauseKind.Requires && arena.expr_uses_result(clause.expr) {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ requires`",
+                    )
+                    continue
+                }
+                if (
+                    clause.kind == ClauseKind.Ensures
+                    && !fn_has_ret[target_idx]
+                    && arena.expr_uses_result(clause.expr)
+                ) {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `result` used in `//@ ensures` of a void function",
+                    )
+                    continue
+                }
+                let row: usize = fn_rows[target_idx]
+                let entry: ?mut FnContracts = mut by_fn->get(row)
+                if entry != null {
+                    match clause.kind {
+                        ClauseKind.Requires => entry.requires->push(own clause)
+                        ClauseKind.Ensures => entry.ensures->push(own clause)
+                        ClauseKind.NoAlloc => entry.no_alloc = own clause
+                        ClauseKind.NoPanic => entry.no_panic = own clause
+                        ClauseKind.Effects => entry.effects = own clause
+                        ClauseKind.Equivalent => entry.equivalent = own clause
+                        _ => {}
+                    }
+                }
+            }
+            ClauseKind.MaxSize => {
+                var struct_target: ?String = null
+                for st in unit.structs {
+                    if is_contiguous_comment_block(src_lines, c.line, st.line) {
+                        struct_target = st.name.clone()
+                        break
+                    }
+                }
+                if struct_target == null {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `//@ max_size` must directly precede a `struct` declaration",
+                    )
+                    continue
+                }
+                let entry: ?mut StructContracts = mut by_struct->get(struct_target)
+                if entry != null {
+                    entry.max_size = own clause
+                }
+            }
+            ClauseKind.Invariant => {
+                if arena.expr_uses_result(clause.expr) {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ invariant`",
+                    )
+                    continue
+                }
+                // Can attach either directly above a `struct` declaration OR inside a function body (before a loop)
+                var struct_target: ?String = null
+                for st in unit.structs {
+                    if is_contiguous_comment_block(src_lines, c.line, st.line) {
+                        struct_target = st.name.clone()
+                        break
+                    }
+                }
+                if struct_target != null {
+                    let entry: ?mut StructContracts = mut by_struct->get(struct_target)
+                    if entry != null {
+                        entry.invariants->push(own clause)
+                    }
+                    continue
+                }
+                var owner_idx: ?usize = null
+                for fi in 0..<fn_rows.len() {
+                    if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
+                        owner_idx = fi
+                        break
+                    }
+                }
+                if owner_idx == null {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `//@ invariant` must directly precede a `struct` or appear before a `for` loop inside a function",
+                    )
+                    continue
+                }
+                let row: usize = fn_rows[owner_idx]
+                let entry: ?mut FnContracts = mut by_fn->get(row)
+                if entry != null {
+                    entry.invariants->push(own clause)
+                }
+            }
+            ClauseKind.Decreases => {
+                if arena.expr_uses_result(clause.expr) {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ decreases`",
+                    )
+                    continue
+                }
+                var owner_idx: ?usize = null
+                for fi in 0..<fn_rows.len() {
+                    if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
+                        owner_idx = fi
+                        break
+                    }
+                }
+                if owner_idx == null {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `//@ decreases` must appear before a `for` loop inside a function",
+                    )
+                    continue
+                }
+                let row: usize = fn_rows[owner_idx]
+                let entry: ?mut FnContracts = mut by_fn->get(row)
+                if entry != null {
+                    entry.decreases->push(own clause)
+                }
+            }
+            ClauseKind.Assert => {
+                if arena.expr_uses_result(clause.expr) {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ assert`",
+                    )
+                    continue
+                }
+                var owner_idx: ?usize = null
+                for fi in 0..<fn_rows.len() {
+                    if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
+                        owner_idx = fi
+                        break
+                    }
+                }
+                if owner_idx == null {
+                    errors->push(
+                        "${unit.path}:${c.line}:${c.col}: `//@ assert` must appear inside a function body",
+                    )
+                    continue
+                }
+                let row: usize = fn_rows[owner_idx]
+                let entry: ?mut FnContracts = mut by_fn->get(row)
+                if entry != null {
+                    entry.asserts->push(own clause)
+                }
+            }
+        }
+    }
+
+    return BoundContracts{
+        arena: own arena,
+        by_fn: own by_fn,
+        by_struct: own by_struct,
+        errors: own errors,
+    }
+}

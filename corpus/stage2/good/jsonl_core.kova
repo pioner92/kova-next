@@ -1,0 +1,167 @@
+//! Verified panic-free, zero-allocation, pure parsing core from `bench/kova/src/jsonl.kova`.
+
+//@ max_size 64
+pub struct Stats {
+    pub count: u64 = 0,
+    pub sum_lat: u64 = 0,
+    pub max_lat: u64 = 0,
+    pub sum_bytes: u64 = 0,
+    pub errors: u64 = 0,
+}
+
+//@ max_size 64
+//@ invariant !ok || svc_start <= svc_end
+pub struct ParsedLine {
+    pub svc_start: usize,
+    pub svc_end: usize,
+    pub code: u64,
+    pub lat: u64,
+    pub nbytes: u64,
+    pub ok: bool,
+}
+
+//@ max_size 16
+pub struct FindHit {
+    pub found: bool,
+    pub pos: usize,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !result.found || result.pos <= hay.len()
+pub fn find_bytes(hay: []u8, start: usize, needle: []u8) FindHit {
+    let nlen: usize = needle.len()
+    // Overflow-safe check (fixes `start + nlen > hay.len()` from bench/kova/src/jsonl.kova!)
+    if nlen == 0 || start > hay.len() || nlen > hay.len() - start {
+        return FindHit{ found: false, pos: 0 }
+    }
+    let limit: usize = hay.len() - nlen
+    let first: u8 = needle[0]
+    var i: usize = start
+    //@ invariant start <= i && i <= limit + 1
+    //@ decreases limit + 1 - i
+    for i <= limit {
+        if hay[i] == first {
+            var j: usize = 1
+            //@ invariant 1 <= j && j <= nlen
+            //@ decreases nlen - j
+            for j < nlen && hay[i + j] == needle[j] {
+                j += 1
+            }
+            if j == nlen {
+                return FindHit{ found: true, pos: i + nlen }
+            }
+        }
+        i += 1
+    }
+    return FindHit{ found: false, pos: 0 }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn parse_u64_at(line: []u8, pos: usize) u64 {
+    var i: usize = pos
+    var v: u64 = 0
+    if i > line.len() {
+        return 0
+    }
+    //@ invariant 0 <= i && i <= line.len()
+    //@ decreases line.len() - i
+    for i < line.len() {
+        let b: u8 = line[i]
+        if b < '0' || b > '9' {
+            break
+        }
+        let digit: u64 = u64(b - '0')
+        // Overflow-safe saturating guard (fixes unchecked `v * 10 + digit` in bench/kova/src/jsonl.kova!)
+        if v > (u64.MAX - digit) / 10 {
+            return u64.MAX
+        }
+        v = v * 10 + digit
+        i += 1
+    }
+    return v
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn bytes_eq(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant 0 <= i && i <= a.len()
+    //@ decreases a.len() - i
+    for i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn fnv1a_bytes(bs: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    var i: usize = 0
+    //@ invariant 0 <= i && i <= bs.len()
+    //@ decreases bs.len() - i
+    for i < bs.len() {
+        h ^= u64(bs[i])
+        h *%= 1099511628211
+        i += 1
+    }
+    return h
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !result.ok || (result.svc_start <= result.svc_end && result.svc_end <= line.len())
+pub fn parse_line_slices(
+    line: []u8,
+    svc_key: []u8,
+    code_key: []u8,
+    lat_key: []u8,
+    bytes_key: []u8,
+) ParsedLine {
+    let svc_hit: FindHit = find_bytes(line, 0, svc_key)
+    if !svc_hit.found {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    var end: usize = svc_hit.pos
+    //@ invariant svc_hit.pos <= end && end <= line.len()
+    //@ decreases line.len() - end
+    for end < line.len() && line[end] != '"' {
+        end += 1
+    }
+    let code_hit: FindHit = find_bytes(line, end, code_key)
+    if !code_hit.found {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    let code: u64 = parse_u64_at(line, code_hit.pos)
+    let lat_hit: FindHit = find_bytes(line, code_hit.pos, lat_key)
+    if !lat_hit.found {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    let lat: u64 = parse_u64_at(line, lat_hit.pos)
+    let bytes_hit: FindHit = find_bytes(line, lat_hit.pos, bytes_key)
+    if !bytes_hit.found {
+        return ParsedLine{ svc_start: 0, svc_end: 0, code: 0, lat: 0, nbytes: 0, ok: false }
+    }
+    let nbytes: u64 = parse_u64_at(line, bytes_hit.pos)
+    return ParsedLine{
+        svc_start: svc_hit.pos,
+        svc_end: end,
+        code: code,
+        lat: lat,
+        nbytes: nbytes,
+        ok: true,
+    }
+}

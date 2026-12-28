@@ -1,0 +1,768 @@
+//! Single adapter isolating `kova_compiler` (0.3.1) from the rest of `kprove`.
+
+import std
+import std::env
+import std::fs
+import std::mem
+import std::path
+import std::process
+import kova_compiler::checked
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::image
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::seam
+import kova_compiler::std_assets
+import kova_compiler::store
+import kova_compiler::tables
+import kova_compiler::target
+
+struct PrefixTemplates implements checker::StdTemplates {
+    callbacks: Map<u32, List<tables::PrefixEntry>> = Map<u32, List<tables::PrefixEntry>>.new(),
+    expressions: ?seam::PrefixExpressions = null,
+}
+
+fn (t: PrefixTemplates).callback_entries(slot: u32) []tables::PrefixEntry in t {
+    let rows: ?List<tables::PrefixEntry> = t.callbacks.get(slot)
+    if rows == null {
+        return []
+    }
+    return rows[0..]
+}
+
+fn (t: PrefixTemplates).expression(offset: u32) ?checked::ExprId {
+    if t.expressions == null {
+        return null
+    }
+    return t.expressions.expression(offset)
+}
+
+fn (t: mut PrefixTemplates)->load(
+    m: mut checked::Module,
+    library: tables::Prefix,
+    slot: u32,
+    pack: ?std_assets::Pack,
+) ?checked::Function {
+    let objects: []u8 = library.section(std_assets::PrefixSection.Objects)
+    let template: []u8!tables::RowError = library.row(
+        std_assets::PrefixSection.Templates,
+        usize(slot),
+        tables::row_kind("?checker.std_prefix.Template"),
+    )
+    if template.error != null {
+        return null
+    }
+    let stub: []u8!tables::RowError = library.row(
+        std_assets::PrefixSection.Stubs,
+        usize(slot),
+        tables::row_kind("checked.Function"),
+    )
+    if stub.error != null {
+        return null
+    }
+    let row: ?seam::PrefixRead!seam::WireError = seam::read_unpacked_function(
+        mut m,
+        objects,
+        stub,
+        template,
+        [],
+        pack,
+    )
+    if row.error != null || row == null {
+        return null
+    }
+    if row.entries.len() != 0 {
+        t.callbacks->put(slot, row.entries.clone())
+    }
+    t.expressions = own row.expressions
+    return row.function
+}
+
+pub struct RawComment {
+    pub line: u32,
+    pub col: u32,
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+    pub is_contract: bool,
+}
+
+pub struct StructLoc {
+    pub name: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub struct StructFieldInfo {
+    pub name: String,
+    pub ty: Ktype,
+}
+
+pub struct LoadedUnit {
+    pub path: String,
+    pub text: String,
+    pub comments: List<RawComment>,
+    pub structs: List<StructLoc>,
+    pub module: checked::Module,
+    pub library: ?tables::Prefix,
+}
+
+pub enum LoadResult {
+    Ok {
+        unit: LoadedUnit,
+    },
+    Err {
+        message: String,
+    },
+}
+
+pub enum IntKind implements std::Equality {
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+}
+
+pub enum ElemType implements std::Equality {
+    Int {
+        kind: IntKind,
+    },
+    Bool,
+}
+
+pub enum Ktype implements std::Equality {
+    Int {
+        kind: IntKind,
+    },
+    Bool,
+    Slice {
+        elem: ElemType,
+    },
+    Struct {
+        type_raw: u64,
+        name: String,
+    },
+    Void,
+    Unsupported {
+        name: String,
+    },
+}
+
+pub fn (k: IntKind).bits() u8 {
+    match k {
+        IntKind.U8, IntKind.I8 => return 8
+        IntKind.U16, IntKind.I16 => return 16
+        IntKind.U32, IntKind.I32 => return 32
+        IntKind.U64, IntKind.Usize, IntKind.I64, IntKind.Isize => return 64
+    }
+}
+
+pub fn (k: IntKind).is_signed() bool {
+    match k {
+        IntKind.I8, IntKind.I16, IntKind.I32, IntKind.I64, IntKind.Isize => return true
+        _ => return false
+    }
+}
+
+pub fn (k: IntKind).name() String {
+    match k {
+        IntKind.U8 => return "u8"
+        IntKind.U16 => return "u16"
+        IntKind.U32 => return "u32"
+        IntKind.U64 => return "u64"
+        IntKind.Usize => return "usize"
+        IntKind.I8 => return "i8"
+        IntKind.I16 => return "i16"
+        IntKind.I32 => return "i32"
+        IntKind.I64 => return "i64"
+        IntKind.Isize => return "isize"
+    }
+}
+
+pub fn IntKind.from_name(name: String) ?IntKind {
+    match name {
+        "u8" => return IntKind.U8
+        "u16" => return IntKind.U16
+        "u32" => return IntKind.U32
+        "u64" => return IntKind.U64
+        "usize" => return IntKind.Usize
+        "i8" => return IntKind.I8
+        "i16" => return IntKind.I16
+        "i32" => return IntKind.I32
+        "i64" => return IntKind.I64
+        "isize" => return IntKind.Isize
+        _ => return null
+    }
+}
+
+pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
+    if ty.is_optional() || ty.is_union() {
+        return Ktype.Unsupported{ name: "optional/error-union" }
+    }
+    if ty == checked::TYPE_U8 {
+        return Ktype.Int{ kind: IntKind.U8 }
+    }
+    if ty == checked::TYPE_U16 {
+        return Ktype.Int{ kind: IntKind.U16 }
+    }
+    if ty == checked::TYPE_U32 {
+        return Ktype.Int{ kind: IntKind.U32 }
+    }
+    if ty == checked::TYPE_U64 {
+        return Ktype.Int{ kind: IntKind.U64 }
+    }
+    if ty == checked::USIZE {
+        return Ktype.Int{ kind: IntKind.Usize }
+    }
+    if ty == checked::TYPE_I8 {
+        return Ktype.Int{ kind: IntKind.I8 }
+    }
+    if ty == checked::TYPE_I16 {
+        return Ktype.Int{ kind: IntKind.I16 }
+    }
+    if ty == checked::TYPE_I32 {
+        return Ktype.Int{ kind: IntKind.I32 }
+    }
+    if ty == checked::TYPE_I64 {
+        return Ktype.Int{ kind: IntKind.I64 }
+    }
+    if ty == checked::ISIZE {
+        return Ktype.Int{ kind: IntKind.Isize }
+    }
+    if ty == checked::BOOL {
+        return Ktype.Bool
+    }
+    if ty == checked::VOID {
+        return Ktype.Void
+    }
+    let elem_ty: ?checked::Type = u.slice_elem(ty)
+    if elem_ty != null {
+        let inner: Ktype = u.classify_type(elem_ty)
+        match inner {
+            Ktype.Int => return Ktype.Slice{ elem: ElemType.Int{ kind: inner.kind } }
+            Ktype.Bool => return Ktype.Slice{ elem: ElemType.Bool }
+            _ => return Ktype.Unsupported{ name: "slice-of-unsupported" }
+        }
+    }
+    // Check user-defined plain structs with scalar fields (Stage 2)
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if (
+        decl != null
+        && decl.slice == null
+        && decl.variants == null
+        && decl.list == null
+        && decl.array == null
+        && !decl.generic
+        && decl.interface_ == null
+        && decl.c_record == null
+        && decl.fields.count > 0
+    ) {
+        let fields: []checked::Field = u.module.field_run(decl.fields)
+        var all_scalar: bool = true
+        for fld in fields {
+            let fty: Ktype = u.classify_type(fld.type)
+            match fty {
+                Ktype.Int, Ktype.Bool => {}
+                _ => {
+                    all_scalar = false
+                    break
+                }
+            }
+        }
+        if all_scalar {
+            let sname: String = short_type_name(String.over(u.module.text(decl.name)).clone())
+            return Ktype.Struct{ type_raw: ty.word(), name: own sname }
+        }
+    }
+    return Ktype.Unsupported{ name: u.type_name(ty) }
+}
+
+fn short_type_name(full: String) String {
+    let bs: []u8 = full.bytes()
+    var last_colon: usize = 0
+    for i in 0..<bs.len() {
+        if bs[i] == ':' {
+            last_colon = i + 1
+        }
+    }
+    return full[last_colon..].clone()
+}
+
+pub fn (u: LoadedUnit).struct_fields(type_raw: u64) ?List<StructFieldInfo> {
+    let ty: checked::Type = checked::Type.of_word(type_raw)
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl == null {
+        return null
+    }
+    let fields: []checked::Field = u.module.field_run(decl.fields)
+    var out = List<StructFieldInfo>.new()
+    for fld in fields {
+        let fname: String = String.over(u.module.text(fld.name)).clone()
+        let fty: Ktype = u.classify_type(fld.type)
+        out->push(StructFieldInfo{ name: own fname, ty: own fty })
+    }
+    return out
+}
+
+pub fn (u: LoadedUnit).find_struct_decl_by_name(name: String) ?checked::TypeDecl {
+    for decl in u.module.type_rows() {
+        let full: String = String.over(u.module.text(decl.name)).clone()
+        if full == name || short_type_name(full) == name {
+            return decl
+        }
+    }
+    return null
+}
+
+fn (u: LoadedUnit).type_size_align(ty: checked::Type) ?[2]u64 {
+    if ty == checked::TYPE_U8 || ty == checked::TYPE_I8 || ty == checked::BOOL {
+        return [1, 1]
+    }
+    if ty == checked::TYPE_U16 || ty == checked::TYPE_I16 {
+        return [2, 2]
+    }
+    if ty == checked::TYPE_U32 || ty == checked::TYPE_I32 || ty == checked::TYPE_F32 {
+        return [4, 4]
+    }
+    if (
+        ty == checked::TYPE_U64
+        || ty == checked::TYPE_I64
+        || ty == checked::USIZE
+        || ty == checked::ISIZE
+        || ty == checked::TYPE_F64
+    ) {
+        return [8, 8]
+    }
+    if ty == checked::STRING {
+        return [24, 8]
+    }
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl != null {
+        if decl.layout != null {
+            return [decl.layout.size, decl.layout.align]
+        }
+        if decl.slice != null {
+            return [16, 8]
+        }
+        if decl.list != null {
+            return [24, 8]
+        }
+    }
+    return null
+}
+
+pub fn (u: LoadedUnit).struct_layout_by_name(name: String) ?[2]u64 {
+    let decl: ?checked::TypeDecl = u.find_struct_decl_by_name(name)
+    if decl == null {
+        return null
+    }
+    if decl.layout != null {
+        return [decl.layout.size, decl.layout.align]
+    }
+    var offset: u64 = 0
+    var max_align: u64 = 1
+    for fld in u.module.field_run(decl.fields) {
+        let sa: ?[2]u64 = u.type_size_align(fld.type)
+        if sa == null {
+            return null
+        }
+        let sz: u64 = sa[0]
+        let al: u64 = sa[1]
+        if al > max_align {
+            max_align = al
+        }
+        let rem: u64 = offset % al
+        if rem != 0 {
+            offset += al - rem
+        }
+        offset += sz
+    }
+    let tail: u64 = offset % max_align
+    if tail != 0 {
+        offset += max_align - tail
+    }
+    return [offset, max_align]
+}
+
+fn (u: LoadedUnit).slice_elem(ty: checked::Type) ?checked::Type {
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl != null && decl.slice != null {
+        return decl.slice
+    }
+    let idx: ?u32 = ty.named_index()
+    if idx != null && u.library != null {
+        let row: tables::TypeRow!tables::RowError = u.library.type_row(idx)
+        if row.error == null && row.name.starts_with("[]") && row.args.len() == 1 {
+            return row.args[0]
+        }
+    }
+    return null
+}
+
+pub fn (u: LoadedUnit).type_name(ty: checked::Type) String {
+    if ty == checked::TYPE_U8 {
+        return "u8"
+    }
+    if ty == checked::TYPE_U16 {
+        return "u16"
+    }
+    if ty == checked::TYPE_U32 {
+        return "u32"
+    }
+    if ty == checked::TYPE_U64 {
+        return "u64"
+    }
+    if ty == checked::USIZE {
+        return "usize"
+    }
+    if ty == checked::TYPE_I8 {
+        return "i8"
+    }
+    if ty == checked::TYPE_I16 {
+        return "i16"
+    }
+    if ty == checked::TYPE_I32 {
+        return "i32"
+    }
+    if ty == checked::TYPE_I64 {
+        return "i64"
+    }
+    if ty == checked::ISIZE {
+        return "isize"
+    }
+    if ty == checked::BOOL {
+        return "bool"
+    }
+    if ty == checked::STRING {
+        return "String"
+    }
+    if ty == checked::VOID {
+        return "void"
+    }
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl != null {
+        if decl.slice != null {
+            return "[]${u.type_name(decl.slice)}"
+        }
+        return String.over(u.module.text(decl.name)).clone()
+    }
+    let idx: ?u32 = ty.named_index()
+    if idx != null && u.library != null {
+        let row: tables::TypeRow!tables::RowError = u.library.type_row(idx)
+        if row.error == null {
+            return row.name.clone()
+        }
+    }
+    return "type#${ty.word()}"
+}
+
+pub enum CalleeKind {
+    UserFn {
+        row_index: usize,
+        name: String,
+    },
+    SliceLen,
+    UnsupportedCall {
+        name: String,
+    },
+}
+
+pub fn (u: LoadedUnit).resolve_call(func_slot: u32) CalleeKind {
+    let place: ?checked::FunctionPlace = u.module.function_place(func_slot)
+    if place == null {
+        if u.library != null {
+            let sp: String!tables::RowError = u.library.signature_spelling_at(func_slot)
+            if sp.error == null {
+                if sp == "[]T.len" || sp == "Slice.len" || sp == "std::Slice.len" {
+                    return CalleeKind.SliceLen
+                }
+                return CalleeKind.UnsupportedCall{ name: sp.clone() }
+            }
+        }
+        return CalleeKind.UnsupportedCall{ name: "slot#${func_slot}" }
+    }
+    if !place.prefix {
+        let rows: []checked::Function = u.module.function_run(place.at)
+        if rows.len() == 0 {
+            return CalleeKind.UnsupportedCall{ name: "slot#${func_slot}" }
+        }
+        let f: checked::Function = rows[0]
+        let name: String = String.over(u.module.text(f.name)).clone()
+        if f.in_std {
+            if name == "len" && f.params == 1 {
+                return CalleeKind.SliceLen
+            }
+            var full: String = name.clone()
+            if f.owner != null {
+                let ow: String = String.over(u.module.text(f.owner)).clone()
+                full = "${ow}.${name}"
+            }
+            if f.module != null {
+                let md: String = String.over(u.module.text(f.module)).clone()
+                full = "${md}::${full}"
+            }
+            return CalleeKind.UnsupportedCall{ name: own full }
+        }
+        return CalleeKind.UserFn{ row_index: usize(place.at), name: own name }
+    }
+    let prows: []checked::PrefixFunction = u.module.prefix_function_run(place.at)
+    if prows.len() > 0 {
+        let f: checked::Function = prows[0].function
+        let name: String = String.over(u.module.text(f.name)).clone()
+        if f.in_std && name == "len" && f.params == 1 {
+            return CalleeKind.SliceLen
+        }
+        var full: String = name.clone()
+        if f.owner != null {
+            let ow: String = String.over(u.module.text(f.owner)).clone()
+            full = "${ow}.${name}"
+        }
+        if f.module != null {
+            let md: String = String.over(u.module.text(f.module)).clone()
+            full = "${md}::${full}"
+        }
+        return CalleeKind.UnsupportedCall{ name: own full }
+    }
+    return CalleeKind.UnsupportedCall{ name: "prefix#${func_slot}" }
+}
+
+pub fn (u: LoadedUnit).call_full_name(func_slot: u32) String {
+    let place: ?checked::FunctionPlace = u.module.function_place(func_slot)
+    if place == null {
+        if u.library != null {
+            let sp: String!tables::RowError = u.library.signature_spelling_at(func_slot)
+            if sp.error == null {
+                return sp.clone()
+            }
+        }
+        return "slot#${func_slot}"
+    }
+    let f: checked::Function
+    if !place.prefix {
+        let rows: []checked::Function = u.module.function_run(place.at)
+        if rows.len() == 0 {
+            return "slot#${func_slot}"
+        }
+        f = rows[0]
+    } else {
+        let prows: []checked::PrefixFunction = u.module.prefix_function_run(place.at)
+        if prows.len() == 0 {
+            return "prefix#${func_slot}"
+        }
+        f = prows[0].function
+    }
+    var out: String = String.over(u.module.text(f.name)).clone()
+    if f.owner != null {
+        let ow: String = String.over(u.module.text(f.owner)).clone()
+        out = "${ow}.${out}"
+    }
+    if f.module != null {
+        let md: String = String.over(u.module.text(f.module)).clone()
+        out = "${md}::${out}"
+    }
+    return out
+}
+
+pub fn find_runtime_dir(io: std::Io) ?String {
+    let from_env: ?String = env::get("KOVA_RUNTIME_DIR", io)
+    if from_env != null && from_env.len() > 0 {
+        return from_env.clone()
+    }
+    let found: ?String!std::IoError = process::find_program("kova", io)
+    if found.error != null || found == null {
+        return null
+    }
+    var cur: String = found.clone()
+    var hops: usize = 0
+    for hops < 8 {
+        let link: ?String!std::IoError = fs::readlink(cur, io)
+        if link.error != null || link == null {
+            break
+        }
+        if link.starts_with("/") {
+            cur = link.clone()
+        } else {
+            let dir: String = path::dirname(cur)
+            cur = "${dir}/${link}"
+        }
+        hops += 1
+    }
+    let bin_dir: String = path::dirname(cur)
+    return "${bin_dir}/kova-runtime"
+}
+
+pub fn load_file(file_path: String, io: std::Io) LoadResult {
+    let runtime_dir: ?String = find_runtime_dir(io)
+    if runtime_dir == null {
+        return LoadResult.Err{
+            message: "cannot locate kova-runtime (set KOVA_RUNTIME_DIR or put `kova` on PATH)",
+        }
+    }
+    var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
+    if reader.error != null {
+        return LoadResult.Err{ message: "cannot open `${file_path}`: ${reader.error}" }
+    }
+    let text: String!std::IoError = reader->read_all(16 * 1024 * 1024, io)
+    if text.error != null {
+        return LoadResult.Err{ message: "cannot read `${file_path}`: ${text.error}" }
+    }
+    let src_text: String = own text
+
+    var src_lines = diag::Source.init(file_path.clone(), src_text.clone())
+    src_lines->find_lines()
+    let lexed: lexer::Lexed = lexer::tokenize(src_text)
+    var comments = List<RawComment>.new()
+    for c in lexed.comments {
+        let raw: String = src_text[usize(c.start)..<usize(c.end)]
+        let lc: diag::LineCol = src_lines.line_col(c.start)
+        comments->push(
+            RawComment{
+                line: lc.line,
+                col: lc.col,
+                start: c.start,
+                end: c.end,
+                text: raw.clone(),
+                is_contract: raw.starts_with("//@"),
+            },
+        )
+    }
+
+    // Record top-level struct declaration lines for struct invariants & //@ max_size
+    var structs = List<StructLoc>.new()
+    for ti in 0..<lexed.tokens.len() {
+        if (
+            lexed.tokens[ti].tag == lexer::Tag.KwStruct
+            && ti + 1 < lexed.tokens.len()
+            && lexed.tokens[ti + 1].tag == lexer::Tag.Ident
+        ) {
+            let name_tok: lexer::Token = lexed.tokens[ti + 1]
+            let sname: String = src_text[usize(name_tok.start)..<usize(name_tok.end)].clone()
+            let lc: diag::LineCol = src_lines.line_col(lexed.tokens[ti].start)
+            structs->push(StructLoc{ name: own sname, line: lc.line, col: lc.col })
+        }
+    }
+
+    let inv: std_assets::Inventory!std::IoError = std_assets::inventory(runtime_dir, io)
+    if inv.error != null {
+        return LoadResult.Err{
+            message: "cannot read std inventory from `${runtime_dir}`: ${inv.error}",
+        }
+    }
+    let machine: target::Target = host::running_target()
+    let stamp: store::Key = std_assets::prefix_stamp(inv.build, machine, machine, null, [])
+    let bytes: image::Backing!std::IoError = std_assets::read_asset(
+        "${runtime_dir}/${std_assets::PREFIX_IMAGE}",
+        io,
+    )
+    if bytes.error != null {
+        return LoadResult.Err{
+            message: "cannot read `${runtime_dir}/${std_assets::PREFIX_IMAGE}`: ${bytes.error}",
+        }
+    }
+    let opened: tables::Prefix!tables::RowError = tables::Prefix.decode(
+        own bytes,
+        stamp,
+        inv.paths(),
+    )
+    if opened.error != null {
+        return LoadResult.Err{ message: "cannot decode std-prefix.image" }
+    }
+    let library: tables::Prefix = own opened
+
+    var sources = List<diag::Source>.new()
+    var s0 = diag::Source.init(file_path.clone(), src_text.clone())
+    s0.source_index = 0
+    sources->push(own s0)
+    var s1 = diag::Source.init("__kprove_anchor.test.kova", "test \"__kprove_anchor\" {}\n")
+    s1.source_index = 1
+    sources->push(own s1)
+
+    var diags = diag::DiagnosticList{ .. }
+    var units: List<tables::Unit>!parser::Error = checker::read_units(mut sources, mut diags)
+    if units.error != null {
+        return LoadResult.Err{ message: format_diags(diags, "parse error") }
+    }
+
+    let request = tables::Request{
+        build_for: machine,
+        purpose: tables::Purpose.Complete,
+        require_std: true,
+        export_facts: true,
+        every: true,
+        emit: true,
+        builds: true,
+        std_modules: library.std_files().modules().clone(),
+        ..
+    }
+    var inventory = checker::CheckInventory{ .. }
+    var program = checker::PackageImage.new(true, true)
+    var templates = PrefixTemplates{ .. }
+    var typed = checker::Typed.new()
+    let gap: ?tables::CheckGap!tables::RowError = checker::check_package(
+        mut units,
+        request,
+        List<?tables::ForeignHeader>.new(),
+        false,
+        own library,
+        mut diags,
+        mut inventory,
+        mut program,
+        mut templates,
+        mut typed,
+    )
+    if gap.error != null {
+        return LoadResult.Err{ message: "internal checker row error" }
+    }
+    var has_real_error: bool = checker::has_error(diags.items)
+    if !has_real_error {
+        for d in diags.items {
+            if d.unreached != null {
+                has_real_error = true
+                break
+            }
+        }
+    }
+    if has_real_error {
+        return LoadResult.Err{ message: format_diags(diags, "typecheck error") }
+    }
+    if gap != null {
+        return LoadResult.Err{ message: "checker gap: ${gap.reason}" }
+    }
+    let saved_lib: ?tables::Prefix = mem::replace(mut program.library, null)
+    let finished: ?checked::Module = (own program).finish()
+    if finished == null {
+        return LoadResult.Err{ message: "compiler produced no checked module" }
+    }
+    return LoadResult.Ok{
+        unit: LoadedUnit{
+            path: file_path.clone(),
+            text: own src_text,
+            comments: own comments,
+            structs: own structs,
+            module: own finished,
+            library: own saved_lib,
+        },
+    }
+}
+
+fn format_diags(diags: diag::DiagnosticList, fallback: String) String {
+    if diags.items.len() == 0 {
+        return fallback.clone()
+    }
+    var out = ""
+    for d in diags.items {
+        if out.len() > 0 {
+            out->append("\n")
+        }
+        out->append("${d.file}:${d.line}:${d.col}: ${d.message}")
+    }
+    return out
+}

@@ -1,0 +1,467 @@
+//! Contract diff & weakening guard (`kprove diff <old.kova> <new.kova>`, Stage 1.7).
+
+import std
+import kova_compiler::checked
+
+pub enum DiffStatus implements std::Equality {
+    Unchanged,
+    Improved,
+    Regression,
+    SignatureChanged,
+    Added,
+    Removed,
+    Unknown,
+}
+
+pub struct FnDiffReport {
+    pub fn_name: String,
+    pub status: DiffStatus,
+    pub reason: String,
+    pub old_requires: List<String>,
+    pub new_requires: List<String>,
+    pub old_ensures: List<String>,
+    pub new_ensures: List<String>,
+    pub model: List<CounterexampleItem>,
+}
+
+fn (unit: LoadedUnit).collect_user_fns() Map<String, usize> {
+    var out = Map<String, usize>.new()
+    let all_fns: []checked::Function = unit.module.function_rows()
+    for row_idx, f in all_fns {
+        if f.in_std || f.loc == null {
+            continue
+        }
+        let ffile: String = String.over(unit.module.text(f.file)).clone()
+        if ffile != unit.path {
+            continue
+        }
+        let name: String = String.over(unit.module.text(f.name)).clone()
+        out->put(own name, row_idx)
+    }
+    return out
+}
+
+fn clauses_text(clauses: []ContractClause) List<String> {
+    var out = List<String>.new()
+    for c in clauses {
+        out->push(c.raw.clone())
+    }
+    return out
+}
+
+fn lists_equal(a: []String, b: []String) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..<a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn (unit: LoadedUnit).signatures_compatible(
+    old_row: usize,
+    new_unit: LoadedUnit,
+    new_row: usize,
+) bool {
+    let f1: checked::Function = unit.module.function_rows()[old_row]
+    let f2: checked::Function = new_unit.module.function_rows()[new_row]
+    if f1.params != f2.params {
+        return false
+    }
+    let b1: checked::Body = unit.module.bodies.body(f1.body)
+    let b2: checked::Body = new_unit.module.bodies.body(f2.body)
+    for i in 0..<f1.params {
+        let l1: checked::Local = unit.module.bodies.local(b1, i)
+        let l2: checked::Local = new_unit.module.bodies.local(b2, i)
+        let n1: String = String.over(unit.module.text(l1.name)).clone()
+        let n2: String = String.over(new_unit.module.text(l2.name)).clone()
+        if n1 != n2 {
+            return false
+        }
+        if unit.classify_type(l1.type) != new_unit.classify_type(l2.type) {
+            return false
+        }
+    }
+    var r1: Ktype = Ktype.Void
+    if f1.ret != null {
+        r1 = unit.classify_type(f1.ret)
+    }
+    var r2: Ktype = Ktype.Void
+    if f2.ret != null {
+        r2 = new_unit.classify_type(f2.ret)
+    }
+    return r1 == r2
+}
+
+pub fn (old_unit: LoadedUnit).diff_units(
+    old_bound: BoundContracts,
+    new_unit: LoadedUnit,
+    new_bound: BoundContracts,
+    cfg: SmtConfig,
+    io: std::Io,
+) List<FnDiffReport> {
+    var reports = List<FnDiffReport>.new()
+    let old_fns: Map<String, usize> = old_unit.collect_user_fns()
+    let new_fns: Map<String, usize> = new_unit.collect_user_fns()
+
+    for entry in old_fns.entries() {
+        let name: String = entry.key.clone()
+        let old_row: usize = entry.value
+        let old_fc: ?FnContracts = old_bound.by_fn.get(old_row)
+        var old_req_txt = List<String>.new()
+        var old_ens_txt = List<String>.new()
+        if old_fc != null {
+            old_req_txt = clauses_text(old_fc.requires)
+            old_ens_txt = clauses_text(old_fc.ensures)
+        }
+
+        let new_row_opt: ?usize = new_fns.get(name)
+        if new_row_opt == null {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Removed,
+                    reason: "function removed in new file",
+                    old_requires: own old_req_txt,
+                    new_requires: List<String>.new(),
+                    old_ensures: own old_ens_txt,
+                    new_ensures: List<String>.new(),
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+            continue
+        }
+        let new_row: usize = new_row_opt
+        let new_fc: ?FnContracts = new_bound.by_fn.get(new_row)
+        var new_req_txt = List<String>.new()
+        var new_ens_txt = List<String>.new()
+        if new_fc != null {
+            new_req_txt = clauses_text(new_fc.requires)
+            new_ens_txt = clauses_text(new_fc.ensures)
+        }
+
+        if lists_equal(old_req_txt, new_req_txt) && lists_equal(old_ens_txt, new_ens_txt) {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Unchanged,
+                    reason: "contracts unchanged",
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+            continue
+        }
+
+        if !old_unit.signatures_compatible(old_row, new_unit, new_row) {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.SignatureChanged,
+                    reason: "function signature changed; manual contract review required",
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+            continue
+        }
+
+        // Build shared parameter + result scope and check contract refinement via Z3:
+        // 1. Precondition strengthening check: old_requires ==> new_requires
+        // 2. Postcondition weakening check:    old_requires && new_ensures ==> old_ensures
+        let f: checked::Function = old_unit.module.function_rows()[old_row]
+        let body: checked::Body = old_unit.module.bodies.body(f.body)
+        var ctx = VerifierCtx{ cur_fn_row: old_row, cur_fn_name: name.clone(), cur_fn_line: 1, .. }
+        var scope = Map<String, Sval>.new()
+        for pi in 0..<f.params {
+            let loc: checked::Local = old_unit.module.bodies.local(body, pi)
+            let pname: String = String.over(old_unit.module.text(loc.name)).clone()
+            let pty: Ktype = old_unit.classify_type(loc.type)
+            match pty {
+                Ktype.Int => {
+                    let sym: String = "p_${pi}_${pname}"
+                    ctx.decls->push("(declare-const ${sym} Int)")
+                    ctx.facts->push(pty.kind.smt_in_range(sym))
+                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
+                    scope->put(own pname, Sval.Int{ smt: own sym, kind: pty.kind })
+                }
+                Ktype.Bool => {
+                    let sym: String = "p_${pi}_${pname}"
+                    ctx.decls->push("(declare-const ${sym} Bool)")
+                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
+                    scope->put(own pname, Sval.Bool{ smt: own sym })
+                }
+                Ktype.Slice => {
+                    let arr: String = "p_${pi}_${pname}__arr"
+                    let len: String = "p_${pi}_${pname}__len"
+                    let elem_sort: String
+                    match pty.elem {
+                        ElemType.Int => elem_sort = "Int"
+                        ElemType.Bool => elem_sort = "Bool"
+                    }
+                    ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
+                    ctx.decls->push("(declare-const ${len} Int)")
+                    ctx.facts->push(IntKind.Usize.smt_in_range(len))
+                    ctx.model_vars->push(
+                        ModelVar{ display: "${pname}.len()", smt_expr: len.clone() },
+                    )
+                    scope->put(own pname, Sval.Slice{ arr: own arr, len: own len, elem: pty.elem })
+                }
+                Ktype.Struct => {
+                    let sv: Sval = ctx->make_fresh_struct(
+                        old_unit,
+                        old_bound,
+                        pty.type_raw,
+                        pty.name,
+                        "p_${pi}_${pname}",
+                        pname.clone(),
+                        null,
+                    )
+                    scope->put(own pname, own sv)
+                }
+                _ => ctx->abort(VerdictKind.Unsupported, 1, 1, "unsupported param type in diff")
+            }
+        }
+        var res_val: ?Sval = null
+        if f.ret != null && f.ret != checked::VOID {
+            let rty: Ktype = old_unit.classify_type(f.ret)
+            match rty {
+                Ktype.Int => {
+                    ctx.decls->push("(declare-const diff_result Int)")
+                    ctx.facts->push(rty.kind.smt_in_range("diff_result"))
+                    ctx.model_vars->push(ModelVar{ display: "result", smt_expr: "diff_result" })
+                    res_val = Sval.Int{ smt: "diff_result", kind: rty.kind }
+                }
+                Ktype.Bool => {
+                    ctx.decls->push("(declare-const diff_result Bool)")
+                    ctx.model_vars->push(ModelVar{ display: "result", smt_expr: "diff_result" })
+                    res_val = Sval.Bool{ smt: "diff_result" }
+                }
+                Ktype.Struct => {
+                    res_val = ctx->make_fresh_struct(
+                        old_unit,
+                        old_bound,
+                        rty.type_raw,
+                        rty.name,
+                        "diff_result",
+                        "result",
+                        null,
+                    )
+                }
+                _ => ctx->abort(VerdictKind.Unsupported, 1, 1, "unsupported return type in diff")
+            }
+        }
+
+        var old_req_smt: String = "true"
+        if old_fc != null {
+            for c in old_fc.requires {
+                let s: ?String = ctx->eval_contract_bool(
+                    old_bound,
+                    c.expr,
+                    scope,
+                    null,
+                    c.line,
+                    c.col,
+                )
+                if s != null {
+                    old_req_smt = smt_and(old_req_smt, s)
+                }
+            }
+        }
+        var new_req_smt: String = "true"
+        if new_fc != null {
+            for c in new_fc.requires {
+                let s: ?String = ctx->eval_contract_bool(
+                    new_bound,
+                    c.expr,
+                    scope,
+                    null,
+                    c.line,
+                    c.col,
+                )
+                if s != null {
+                    new_req_smt = smt_and(new_req_smt, s)
+                }
+            }
+        }
+        var old_ens_smt: String = "true"
+        if old_fc != null {
+            for c in old_fc.ensures {
+                let s: ?String = ctx->eval_contract_bool(
+                    old_bound,
+                    c.expr,
+                    scope,
+                    res_val,
+                    c.line,
+                    c.col,
+                )
+                if s != null {
+                    old_ens_smt = smt_and(old_ens_smt, s)
+                }
+            }
+        }
+        var new_ens_smt: String = "true"
+        if new_fc != null {
+            for c in new_fc.ensures {
+                let s: ?String = ctx->eval_contract_bool(
+                    new_bound,
+                    c.expr,
+                    scope,
+                    res_val,
+                    c.line,
+                    c.col,
+                )
+                if s != null {
+                    new_ens_smt = smt_and(new_ens_smt, s)
+                }
+            }
+        }
+
+        if ctx.fail_kind != null {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Unknown,
+                    reason: ctx.fail_msg.clone(),
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+            continue
+        }
+
+        // Check 1: old_requires ==> new_requires (did the new version reject previously valid inputs?)
+        let req_check: SmtResult = check_vc(
+            ctx.decls,
+            ctx.facts,
+            old_req_smt,
+            new_req_smt,
+            ctx.model_vars,
+            cfg,
+            io,
+        )
+        if req_check.status == SmtStatus.Refuted {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Regression,
+                    reason: "strengthened-requires (new contract rejects inputs accepted by old contract)",
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: own req_check.model,
+                },
+            )
+            continue
+        }
+        if req_check.status == SmtStatus.Unknown {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Unknown,
+                    reason: "could not verify requires refinement: ${req_check.detail}",
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+            continue
+        }
+
+        // Check 2: old_requires && new_ensures ==> old_ensures (did the new version weaken guarantees?)
+        let ens_path: String = smt_and(old_req_smt, new_ens_smt)
+        let ens_check: SmtResult = check_vc(
+            ctx.decls,
+            ctx.facts,
+            ens_path,
+            old_ens_smt,
+            ctx.model_vars,
+            cfg,
+            io,
+        )
+        if ens_check.status == SmtStatus.Refuted {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Regression,
+                    reason: "weakened-ensures (new contract guarantees less than old contract)",
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: own ens_check.model,
+                },
+            )
+            continue
+        }
+        if ens_check.status == SmtStatus.Unknown {
+            reports->push(
+                FnDiffReport{
+                    fn_name: own name,
+                    status: DiffStatus.Unknown,
+                    reason: "could not verify ensures refinement: ${ens_check.detail}",
+                    old_requires: own old_req_txt,
+                    new_requires: own new_req_txt,
+                    old_ensures: own old_ens_txt,
+                    new_ensures: own new_ens_txt,
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+            continue
+        }
+
+        reports->push(
+            FnDiffReport{
+                fn_name: own name,
+                status: DiffStatus.Improved,
+                reason: "compatible refinement (requires equal/weaker, ensures equal/stronger)",
+                old_requires: own old_req_txt,
+                new_requires: own new_req_txt,
+                old_ensures: own old_ens_txt,
+                new_ensures: own new_ens_txt,
+                model: List<CounterexampleItem>.new(),
+            },
+        )
+    }
+
+    for entry in new_fns.entries() {
+        if !old_fns.contains(entry.key) {
+            let new_fc: ?FnContracts = new_bound.by_fn.get(entry.value)
+            var new_req_txt = List<String>.new()
+            var new_ens_txt = List<String>.new()
+            if new_fc != null {
+                new_req_txt = clauses_text(new_fc.requires)
+                new_ens_txt = clauses_text(new_fc.ensures)
+            }
+            reports->push(
+                FnDiffReport{
+                    fn_name: entry.key.clone(),
+                    status: DiffStatus.Added,
+                    reason: "new function added",
+                    old_requires: List<String>.new(),
+                    new_requires: own new_req_txt,
+                    old_ensures: List<String>.new(),
+                    new_ensures: own new_ens_txt,
+                    model: List<CounterexampleItem>.new(),
+                },
+            )
+        }
+    }
+
+    return reports
+}

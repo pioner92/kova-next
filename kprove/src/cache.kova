@@ -1,0 +1,305 @@
+//! Shared machine-wide SMT verdict cache and daemonless Z3 concurrency slot pool (Stage 2).
+
+import std
+import std::crypto
+import std::env
+import std::fs
+import std::process
+
+pub const CACHE_SCHEMA: String = "kprove-smt-v1"
+
+pub struct SmtConfig {
+    pub timeout_sec: u32 = 5,
+    pub use_cache: bool = true,
+    pub cache_dir: ?String = null,
+    pub z3_version: String = "",
+    pub z3_slots: usize = 6,
+}
+
+pub fn init_smt_config(timeout_sec: u32, use_cache: bool, io: std::Io) SmtConfig {
+    var slots: usize = 6
+    let env_slots: ?String = env::get("KPROVE_Z3_SLOTS", io)
+    if env_slots != null {
+        let parsed: ?u32 = parse_u32_simple(env_slots)
+        if parsed != null && parsed >= 1 && parsed <= 32 {
+            slots = usize(parsed)
+        }
+    }
+
+    var cache_dir: ?String = null
+    let env_cache: ?String = env::get("KPROVE_CACHE_DIR", io)
+    if env_cache != null && env_cache.len() > 0 {
+        cache_dir = env_cache.clone()
+    } else {
+        let xdg: ?String = env::get("XDG_CACHE_HOME", io)
+        if xdg != null && xdg.len() > 0 {
+            cache_dir = "${xdg}/kprove"
+        } else {
+            let home: ?String = env::get("HOME", io)
+            if home != null && home.len() > 0 {
+                cache_dir = "${home}/.cache/kprove"
+            }
+        }
+    }
+
+    if cache_dir != null {
+        ensure_dir(cache_dir, io)
+        ensure_dir("${cache_dir}/verdicts", io)
+        ensure_dir("${cache_dir}/slots", io)
+    }
+
+    var z3_ver: String = "z3-unknown"
+    let cmd = process::Command.new("z3", ["--version"])
+    let out: process::Output!std::IoError = cmd.run(process::Stdin.Empty, io.within(2s))
+    if out.error == null {
+        let line: String = first_nonempty_line(out.stdout)
+        if line.len() > 0 {
+            z3_ver = own line
+        }
+    }
+
+    return SmtConfig{
+        timeout_sec: timeout_sec,
+        use_cache: use_cache,
+        cache_dir: own cache_dir,
+        z3_version: own z3_ver,
+        z3_slots: slots,
+    }
+}
+
+fn ensure_dir(p: String, io: std::Io) {
+    // Create parent if missing (one level up) then target
+    let _res: !std::IoError = fs::mkdir(p, io)
+    if _res.error != null {
+        // Best effort: try creating parent first
+        let bs: []u8 = p.bytes()
+        var last_slash: usize = 0
+        for i in 0..<bs.len() {
+            if bs[i] == '/' {
+                last_slash = i
+            }
+        }
+        if last_slash > 0 {
+            let parent: String = p[0..<last_slash].clone()
+            let _p: !std::IoError = fs::mkdir(parent, io)
+            if _p.error == null {
+                let _r2: !std::IoError = fs::mkdir(p, io)
+                if _r2.error != null {
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn hex_of_digest(digest: [32]u8) String {
+    let hex_chars: String = "0123456789abcdef"
+    var out = ""
+    for b in digest {
+        let hi: usize = usize((b >> 4) & 0x0f)
+        let lo: usize = usize(b & 0x0f)
+        out->append(hex_chars[hi..<(hi + 1)])
+        out->append(hex_chars[lo..<(lo + 1)])
+    }
+    return out
+}
+
+pub fn (cfg: SmtConfig).verdict_key(
+    kind_tag: String,
+    script: String,
+    model_vars: []ModelVar,
+) String {
+    var h = crypto::Sha256.new()
+    h->update(CACHE_SCHEMA.bytes())
+    h->update("\n".bytes())
+    h->update(cfg.z3_version.bytes())
+    h->update("\n".bytes())
+    h->update(kind_tag.bytes())
+    h->update("\n".bytes())
+    h->update(script.bytes())
+    for mv in model_vars {
+        h->update("\nMV:".bytes())
+        h->update(mv.display.bytes())
+        h->update("=".bytes())
+        h->update(mv.smt_expr.bytes())
+    }
+    return hex_of_digest(h.digest())
+}
+
+pub fn (cfg: SmtConfig).cache_lookup(key: String, script: String, io: std::Io) ?SmtResult {
+    if !cfg.use_cache || cfg.cache_dir == null {
+        return null
+    }
+    let path: String = "${cfg.cache_dir}/verdicts/${key}.v1"
+    var reader: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if reader.error != null {
+        return null
+    }
+    let content: String!std::IoError = reader->read_all(65536, io)
+    if content.error != null {
+        return null
+    }
+    let lines: List<String> = split_lines_simple(content)
+    if lines.len() == 0 {
+        return null
+    }
+    let tag: String = lines[0].trim().clone()
+    if tag == "PROVED" {
+        return SmtResult{
+            status: SmtStatus.Proved,
+            detail: "cached(unsat)",
+            model: List<CounterexampleItem>.new(),
+            script: script.clone(),
+            from_cache: true,
+        }
+    }
+    if tag == "REFUTED" {
+        var model = List<CounterexampleItem>.new()
+        for i in 1..<lines.len() {
+            let ln: String = lines[i]
+            if ln.starts_with("M:") {
+                let body: String = ln.trim_prefix("M:").clone()
+                let eq_pos: ?usize = find_byte(body.bytes(), '=')
+                if eq_pos != null {
+                    let k: String = body[0..<eq_pos].clone()
+                    let v: String = body[(eq_pos + 1)..].clone()
+                    model->push(CounterexampleItem{ name: own k, value: own v })
+                }
+            }
+        }
+        return SmtResult{
+            status: SmtStatus.Refuted,
+            detail: "cached(sat)",
+            model: own model,
+            script: script.clone(),
+            from_cache: true,
+        }
+    }
+    return null
+}
+
+pub fn (cfg: SmtConfig).cache_store(key: String, res: SmtResult, io: std::Io) {
+    if !cfg.use_cache || cfg.cache_dir == null {
+        return
+    }
+    // NEVER cache Unknown / timeout!
+    if res.status == SmtStatus.Unknown {
+        return
+    }
+    let path: String = "${cfg.cache_dir}/verdicts/${key}.v1"
+    var payload = ""
+    if res.status == SmtStatus.Proved {
+        payload = "PROVED\n"
+    } else {
+        payload = "REFUTED\n"
+        for item in res.model {
+            payload->append("M:${item.name}=${item.value}\n")
+        }
+    }
+    var draft: fs::Draft!std::IoError = fs::Draft.open(path, io)
+    if draft.error != null {
+        return
+    }
+    let wr: !std::IoError = draft->write(payload.bytes(), io)
+    if wr.error != null {
+        (own draft).discard()
+        return
+    }
+    let fin: !std::IoError = (own draft).finish(io)
+    if fin.error != null {
+        return
+    }
+}
+
+// Acquire one of `cfg.z3_slots` advisory file locks (daemonless machine-wide pool)
+fn try_run_with_lock(
+    lock_path: String,
+    lock_timeout: std::Duration,
+    cmd: process::Command,
+    script: String,
+    deadline: std::Duration,
+    io: std::Io,
+) ?process::Output!std::IoError {
+    let held: fs::Lock!std::IoError = fs::Lock.open(lock_path, io.within(lock_timeout))
+    if held.error != null {
+        return null
+    }
+    hold own held {
+        return try cmd.run(process::Stdin.Bytes{ bytes: script.clone() }, io.within(deadline))
+    }
+}
+
+// Acquire one of `cfg.z3_slots` advisory file locks (daemonless machine-wide pool)
+// and run Z3 while holding it. Automatically released on exit or crash.
+pub fn (cfg: SmtConfig).run_z3_pooled(
+    key: String,
+    script: String,
+    io: std::Io,
+) process::Output!std::IoError {
+    var sec: u32 = cfg.timeout_sec
+    if sec == 0 {
+        sec = 5
+    }
+    let cmd = process::Command.new("z3", ["-in", "-T:${sec}", "-memory:512"])
+    let deadline: std::Duration = 1s * (i64(sec) + 2)
+
+    if cfg.cache_dir == null || cfg.z3_slots == 0 {
+        return try cmd.run(process::Stdin.Bytes{ bytes: script.clone() }, io.within(deadline))
+    }
+
+    let nslots: usize = cfg.z3_slots
+    var start_slot: usize = 0
+    if key.len() > 0 {
+        start_slot = usize(key.bytes()[0]) % nslots
+    }
+
+    // First try each slot non-blocking to pick any free slot immediately.
+    for offset in 0..<nslots {
+        let slot: usize = (start_slot + offset) % nslots
+        let lock_path: String = "${cfg.cache_dir}/slots/slot-${slot}.lock"
+        let got: ?process::Output = try try_run_with_lock(lock_path, 0s, cmd, script, deadline, io)
+        if got != null {
+            return got
+        }
+    }
+
+    // All slots busy: wait cleanly on our hashed slot (OS blocking lock, zero busy spin).
+    let wait_path: String = "${cfg.cache_dir}/slots/slot-${start_slot}.lock"
+    let waited: ?process::Output = try try_run_with_lock(
+        wait_path,
+        deadline,
+        cmd,
+        script,
+        deadline,
+        io,
+    )
+    if waited != null {
+        return waited
+    }
+    // Fallback if lock dir isn't writable: still run Z3 directly
+    return try cmd.run(process::Stdin.Bytes{ bytes: script.clone() }, io.within(deadline))
+}
+
+fn split_lines_simple(s: String) List<String> {
+    var out = List<String>.new()
+    let bs: []u8 = s.bytes()
+    var start: usize = 0
+    var i: usize = 0
+    for i <= bs.len() {
+        if i == bs.len() || bs[i] == '\n' {
+            out->push(s[start..<i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    return out
+}
+
+fn find_byte(bs: []u8, target: u8) ?usize {
+    for i in 0..<bs.len() {
+        if bs[i] == target {
+            return i
+        }
+    }
+    return null
+}

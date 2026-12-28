@@ -1,0 +1,127 @@
+import std
+import multi_kova::m06
+import multi_kova::m07
+import multi_kova::m08
+
+pub enum Mode09 implements std::Equality {
+    Fast,
+    Checked,
+    Strict,
+    Archive,
+}
+
+pub struct Record09 {
+    pub id: u64,
+    pub weight: u64,
+    pub mode: Mode09,
+    pub label: String,
+}
+
+pub struct Summary09 {
+    pub total: u64,
+    pub max_val: u64,
+    pub count: usize,
+    pub digest: u64,
+}
+
+pub fn (r: Record09).score(factor: u64) u64 {
+    var bonus: u64 = 1
+    match r.mode {
+        Mode09.Fast => bonus = 3
+        Mode09.Checked => bonus = 7
+        Mode09.Strict => bonus = 13
+        Mode09.Archive => bonus = 19
+    }
+    return (r.id *% bonus) +% (r.weight *% factor) +% u64(r.label.len())
+}
+
+pub fn build_records_09(seed: u64, n: usize) List<Record09> {
+    var out = List<Record09>.new()
+    out->reserve(n)
+    var s: u64 = seed ^ 11400714819323269756
+    for k in 0..<n {
+        s ^= s >> 12
+        s ^= s << 25
+        s ^= s >> 27
+        let v: u64 = s *% 0x2545F4914F6CDD1D
+        let m: Mode09
+        match v & 3 {
+            0 => m = Mode09.Fast
+            1 => m = Mode09.Checked
+            2 => m = Mode09.Strict
+            _ => m = Mode09.Archive
+        }
+        let bucket: u64 = (v >> 4) & 15
+        out->push(
+            Record09{
+                id: u64(k) +% 1,
+                weight: (v >> 8) & 1023,
+                mode: m,
+                label: "m09-item-${bucket}",
+            },
+        )
+    }
+    return out
+}
+
+pub fn summarize_09(items: []Record09, factor: u64) Summary09 {
+    var total: u64 = 0
+    var max_val: u64 = 0
+    var digest: u64 = 9000027
+    var by_label = Map<String, u64>.new()
+    for r in items {
+        let sc: u64 = r.score(factor)
+        total +%= sc
+        if sc > max_val {
+            max_val = sc
+        }
+        digest = (digest *% 1315423911) ^ sc
+        let cur: ?mut u64 = mut by_label->get(r.label)
+        if cur == null {
+            by_label->put(r.label.clone(), sc)
+        } else {
+            cur.* +%= sc
+        }
+    }
+    for e in by_label.entries() {
+        digest ^= e.value *% u64(e.key.len())
+    }
+    return Summary09{ total: total, max_val: max_val, count: items.len(), digest: digest }
+}
+
+pub fn transform_slice_09(xs: []u64) List<u64> {
+    var out = List<u64>.new()
+    out->reserve(xs.len())
+    var prev: u64 = 156
+    for x in xs {
+        let next: u64 = (x ^ (prev >> 3)) +% 124
+        out->push(next)
+        prev = next
+    }
+    out->sort()
+    return out
+}
+
+pub fn leaf_m09(seed: u64, limit: usize) u64 {
+    let items: List<Record09> = build_records_09(seed, limit)
+    let sum: Summary09 = summarize_09(items, 12)
+    var raw = List<u64>.new()
+    raw->reserve(limit)
+    for idx in 0..<limit {
+        raw->push((sum.digest +% u64(idx) *% 20) ^ seed)
+    }
+    let sorted: List<u64> = transform_slice_09(raw)
+    var acc: u64 = sum.total ^ sum.max_val ^ sum.digest
+    if sorted.len() > 0 {
+        acc +%= sorted[0] ^ sorted[sorted.len() - 1]
+    }
+    return acc
+}
+
+pub fn step_m09(seed: u64, limit: usize) u64 {
+    var acc: u64 = leaf_m09(seed, limit)
+    acc = (acc *% 31) +% m06::leaf_m06(seed +% 9, 8)
+    acc = (acc *% 31) +% m07::leaf_m07(seed +% 9, 8)
+    acc = (acc *% 31) +% m08::leaf_m08(seed +% 9, 8)
+    return acc
+}

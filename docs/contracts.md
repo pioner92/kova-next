@@ -1,0 +1,240 @@
+# `kprove` Contract Language & Architecture (Stages 1 & 2)
+
+Version: Stage 2 (loops, structs & type invariants, bitwise ops, static performance/effect checks, shared Z3 cache & slot pool, loop-free `//@ equivalent`).
+Target compiler: Kova `0.3.1` (`commit cf2205dfa6ee`), Apple Silicon (`arm64`) / 64-bit targets.
+
+## 1. Architectural Decisions (Stage 1.1)
+
+### Decision A: Verification IR — `kova_compiler::checked` (Typed HIR)
+- **Choice:** `kprove` verifies functions from `kova_compiler::checked` (`checked::Module`, `checked::Function`, `checked::Body`, `checked::Stmt`, `checked::Expr`, `checked::Type`) paired with comments extracted from `kova_compiler::lexer::tokenize(text).comments`.
+- **Why not raw `ast`:** Verifying raw AST would require re-implementing Kova's name resolution, type inference, integer literal typing, method resolution, and desugaring — creating a high risk of silent semantic drift (unsoundness).
+- **Why not `mir`:** Stage 0 inspection of Kova 0.3.1 proved that `kova_compiler::mir` is a low-level **Machine IR** (register allocation, stack frames, ARM64 instruction selection), not a high-level CFG IR.
+- **`checked` gives us both:** exact compiler-resolved types (`u8`..`u64`, `i8`..`i64`, `usize`, `isize`, `bool`, `[]T`), explicit checked vs wrapping operators (`+` vs `+%`, `Convert` vs `WrapConvert`), structured control flow (`If`, `Ret`, `Local`, `Assign`, `Call`), and exact source locations (`Loc { file, line, col }`).
+
+### Decision B: SMT Integer Encoding — Bounded Mathematical `Int` (with Exact Truncation & Shift Semantics)
+- **Choice:** Encode all Kova integer types (`u8`..`u64`, `i8`..`i64`, `usize`, `isize` on 64-bit target) as SMT-LIB `Int` with explicit range invariants `min(T) <= x <= max(T)`, using exact SMT helper definitions for Kova's truncating `/` and `%` and bit-exact shift semantics.
+- **Why not pure `BitVec`:** Pure `BitVec` handles bitwise ops natively, but Stage 2 introduces `forall` quantifiers over slice index ranges (`(Array Int Int)`). Z3's `LIA` + `Array Int Int` solver is dramatically faster and more stable under quantifiers than `BV` + `Array BV BV`, and produces human-readable decimal counterexamples.
+- **Critical soundness rules in `Int` encoding:**
+  1. **Checked arithmetic (`+`, `-`, `*`, unary `-`):** VC proves the exact mathematical result stays within `[min(T), max(T)]`.
+  2. **Wrapping arithmetic (`+%`, `-%`, `*%`, `T.wrap(x)`):** Exact modulo reduction `mod(v, 2^W)` (unsigned) or `mod(v + 2^(W-1), 2^W) - 2^(W-1)` (signed).
+  3. **Truncating division & remainder (`/`, `%`):** SMT-LIB `div`/`mod` is *Euclidean* (`(-7) div 2 == -4`), whereas Kova `/` *truncates toward zero* (`(-7) / 2 == -3`, `(-7) % 2 == -1`). `kprove` defines `kova_tdiv` / `kova_trem` explicitly to match Kova's exact semantics!
+     - Panic VCs: `rhs != 0`, and for signed types `!(lhs == min(T) && rhs == -1)`.
+  4. **Shifts (`<<`, `>>`):**
+     - Panic VC: `0 <= rhs && rhs < bit_width(T)`.
+     - Value semantics: exact `kova_pow2(rhs)` lookup for `0 <= rhs < 64`:
+       - unsigned `<<`: `mod(lhs * pow2(rhs), 2^W)`;
+       - signed `<<`: signed two's-complement wrap of `lhs * pow2(rhs)`;
+       - unsigned `>>`: `div(lhs, pow2(rhs))`;
+       - signed `>>` (arithmetic shift right): Euclidean `div(lhs, pow2(rhs))` (matches floor division by `2^rhs`, e.g. `-1 >> 1 == -1`, `-7 >> 1 == -4`).
+  5. **Narrowing/checked conversion `T(x)` (`Convert`):** In Kova, `T(x)` panics on out-of-range values. `kprove` emits a range VC `min(T) <= x <= max(T)` (except `bool` -> integer, which maps `false -> 0`, `true -> 1` and cannot panic).
+  6. **Bitwise `&`, `|`, `^`, `~` (Stage 2):** Encoded via Z3's exact fixed-width bridge `((_ int2bv W) x)` and `(bv2int ...)` (with signed two's-complement reconstruction for signed widths), plus explicit type-range facts so bitwise operations in hashes (e.g., FNV-1a) and masks verify cleanly without losing `Int` arithmetic reasoning. Complex bit-twiddling queries that exceed the Z3 timeout return `unknown` (exit `2`), never `proved`.
+  7. **Arithmetic inside contracts (`//@`):** Evaluated in unbounded mathematical integers (`Int`) so specifications like `//@ requires a + b <= u32.MAX` or `//@ ensures result == a + b` can be written naturally without spurious overflow inside the specification itself. Indexing `xs[i]` inside a contract is well-defined only when `0 <= i < xs.len()`; `kprove` checks contract well-formedness where applicable (Stage 1 checks bounds on contract indexing under preceding `requires` guards).
+
+---
+
+## 2. Supported Kova Subset (Stages 1 & 2)
+
+Any construct outside this subset produces outcome **`unsupported`** (never silently ignored, never `proved`), except for functions whose *only* contract is a non-`pure` I/O `//@ effects` boundary (which is verified statically over the call graph).
+
+- **Types:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit), `i8`, `i16`, `i32`, `i64`, `isize` (64-bit), `bool`, read-only slices `[]T` (where `T` is a supported integer or `bool`), and plain user-defined `struct`s with scalar (`Int`/`bool`) fields (including methods `fn (s: S).m(...)`).
+- **Statements:**
+  - `let x: T = expr` / `let x: T` / `var x: T = expr`
+  - Local variable assignment (`x = expr`, compound `+=`, `-=`, `*=`, `/=`, `%=`, `+%=`, `-%=`, `*%=`, `<<=`, `>>=`, `&=`, `|=`, `^=`) and single-level struct field assignment (`s.field = expr`, `s.field += expr`, re-checking struct `//@ invariant`s)
+  - `if cond { ... } else if cond2 { ... } else { ... }`
+  - `for cond { ... }` (`Stmt.Loop`) with `//@ invariant` and `//@ decreases`
+  - `for i in start..<end { ... }` and `for i in start..=end { ... }` (`Stmt.Range`) with automatic counter bounds/termination plus optional user `//@ invariant` and `//@ decreases`
+  - `break` and `continue` inside loops (`continue` proves invariant preservation and strict decrease; `break` merges into post-loop exit branches)
+  - `return expr` / `return`, nested blocks `{ ... }`, `panic(...)`
+- **Expressions:**
+  - Integer & character literals, `T.MIN`, `T.MAX`, `bool` literals
+  - Local variables & parameters, struct literals `S{ ... }`, zero-default records `S{ .. }`, struct field access `s.field`, struct equality `a == b` / `a != b`
+  - Unary `-`, `!`, `~`
+  - Binary `+`, `-`, `*`, `/`, `%`, `+%`, `-%`, `*%`, `<<`, `>>`, `&`, `|`, `^`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||` (exact short-circuiting)
+  - Conversions `T(x)` (checked), `T.wrap(x)` (wrapping)
+  - Read-only slice `.len()` and `xs[i]`
+  - Modular calls to user functions (checking callee `requires`, assuming callee `ensures` and returned struct invariants)
+
+Currently `unsupported` (returns exit `3`): `for x in collection` (`Stmt.Each`), `mut` parameters, recursion, enums/optionals/`T!E`, floats, strings (in SMT expressions; static `no_alloc`/`effects` inspect them), slicing `xs[a..b]`, generics, function pointers, C/std calls outside slice `.len()`, and `//@ equivalent` on functions containing loops.
+
+---
+
+## 3. Contract Grammar (`//@`)
+
+Contracts live in `//@` line comments immediately preceding a function declaration (optional regular `//` doc comments may appear above the `//@` block, and blank lines must not separate the `//@` block from the `fn` / `pub fn` header).
+
+An unattached `//@` comment (not directly above a `fn` declaration, or containing a syntax/type error) is a **hard error**, never silently skipped.
+
+### EBNF
+
+```ebnf
+contract_line ::= "//@" ws* clause eol
+clause        ::= "requires"   ws+ expr                       (* above fn *)
+                | "ensures"    ws+ expr                       (* above fn *)
+                | "assert"     ws+ expr                       (* inside fn body *)
+                | "invariant"  ws+ expr                       (* above struct OR before `for` loop *)
+                | "decreases"  ws+ expr                       (* before `for` loop *)
+                | "no_alloc"                                  (* above fn: zero-Z3 static check *)
+                | "no_panic"                                  (* above fn: requires full SMT panic proof *)
+                | "max_size"   ws+ INT                        (* above struct: zero-Z3 layout bound *)
+                | "effects"    ws+ eff ( "," ws* eff )*       (* above fn: zero-Z3 call-graph check *)
+                | "equivalent" ws+ IDENT                      (* above loop-free fn: Z3 equivalence *)
+
+eff           ::= "pure" | "fs.read" | "fs.write" | "stdio"
+                | "net" | "process" | "clock" | "random" | "env" | "c"
+
+expr          ::= iff_expr
+iff_expr      ::= imp_expr ( "<==>" imp_expr )*
+imp_expr      ::= or_expr  ( "==>" imp_expr )?        (* right-associative *)
+or_expr       ::= and_expr ( "||"  and_expr )*
+and_expr      ::= cmp_expr ( "&&"  cmp_expr )*
+cmp_expr      ::= add_expr ( ("==" | "!=" | "<" | "<=" | ">" | ">=") add_expr )?
+add_expr      ::= mul_expr ( ("+" | "-") mul_expr )*
+mul_expr      ::= unary    ( ("*" | "/" | "%") unary )*
+unary         ::= "!" unary
+                | "-" unary
+                | postfix
+postfix       ::= primary ( ".len()" | "." IDENT | "[" expr "]" )*
+primary       ::= INT
+                | "true" | "false"
+                | "result"                (* allowed only in `ensures` *)
+                | TYPE "." ("MIN" | "MAX")
+                | IDENT
+                | "(" expr ")"
+```
+
+### Clause Semantics & Examples
+
+1. **`//@ requires <bool-expr>`** — Precondition assumed on entry to the function and **proved** at every call site (with actual arguments substituted for parameters).
+   - Must not reference `result`.
+   - Multiple `requires` lines are conjoined (`P1 && P2 && ...`).
+   - Example:
+     ```kova
+     //@ requires b != 0
+     //@ requires !(a == i64.MIN && b == -1)
+     //@ ensures result == a / b
+     fn safe_div(a: i64, b: i64) i64 {
+         return a / b
+     }
+     ```
+
+2. **`//@ ensures <bool-expr>`** — Postcondition **proved** at every `return` path of the function and **assumed** by callers after a call returns.
+   - May reference parameters and `result` (the returned value, if the function returns a non-void value).
+   - Multiple `ensures` lines are conjoined.
+   - Example:
+     ```kova
+     //@ requires i < xs.len()
+     //@ ensures result == xs[i]
+     pub fn at(xs: []u32, i: usize) u32 {
+         return xs[i]
+     }
+     ```
+
+3. **`//@ assert <bool-expr>`** *(inside function body)* — Proved at the exact statement immediately following the comment (or at block end) under the current path condition, and then assumed for subsequent statements.
+   - Example:
+     ```kova
+     //@ requires a <= 100
+     //@ requires b <= 100
+     //@ ensures result <= 200
+     fn bounded_add(a: u32, b: u32) u32 {
+         let s: u32 = a + b
+         //@ assert s <= 200
+         return s
+     }
+     ```
+
+4. **Implication (`==>`) and Equivalence (`<==>`)**
+   - Example:
+     ```kova
+     //@ ensures result >= a && result >= b
+     //@ ensures (a >= b ==> result == a) && (b >= a ==> result == b)
+     fn max_u32(a: u32, b: u32) u32 {
+         if a >= b {
+             return a
+         }
+         return b
+     }
+     ```
+
+5. **Modular function calls**
+   - When `caller` calls `callee(e1, e2)`:
+     1. All safety VCs inside `e1`, `e2` are proved left-to-right.
+     2. Every `requires` clause of `callee` (with params substituted by `e1`, `e2`) is proved as a VC at the call site.
+     3. The return value is introduced as a fresh SMT symbol constrained by `callee`'s return type range AND every `ensures` clause of `callee`.
+   - Example:
+     ```kova
+     //@ requires x <= 100
+     //@ ensures result == x + 1
+     fn inc(x: u32) u32 {
+         return x + 1
+     }
+
+     //@ requires a <= 50
+     //@ ensures result == a + 2
+     fn inc2(a: u32) u32 {
+         let b: u32 = inc(a)
+         return inc(b)
+     }
+     ```
+
+---
+
+## 4. Verification Conditions Checked (Task 1.3 & 1.7)
+
+Even functions with **zero `//@` annotations** are automatically checked for panic-freedom (SPARK/Ada model). Contracts are only required when safety depends on caller preconditions or to express functional postconditions.
+
+For every function being verified, `kprove` checks:
+
+| VC Kind | Condition Proved |
+|---|---|
+| `vacuous-requires` | Preconditions (`requires` + parameter type bounds) are **satisfiable** (`sat`), rejecting contradictory preconditions from which anything would vacuously follow |
+| `bounds` | For `xs[i]`: `0 <= i && i < xs.len()` |
+| `overflow` | For checked `+`, `-`, `*`, unary `-`: `min(T) <= math_val <= max(T)` |
+| `div-zero` | For `/` and `%`: `rhs != 0` |
+| `div-overflow` | For signed `/` and `%`: `!(lhs == min(T) && rhs == -1)` |
+| `shift-range` | For `<<` and `>>`: `0 <= rhs && rhs < bit_width(T)` |
+| `convert-range` | For checked `T(x)`: `min(T) <= x <= max(T)` |
+| `panic-unreachable` | For explicit `panic(...)`: current path condition is unsatisfiable (`false`) |
+| `call-requires` | At every call `f(args...)`: `f`'s preconditions hold under current path condition |
+| `assert` | At `//@ assert P`: `P` holds under current path condition |
+| `ensures` | At every `return e`: function's postconditions hold with `result = e` |
+| `loop-invariant-entry` | Loop `//@ invariant` holds on entering the loop |
+| `loop-invariant-preserved` | Loop `//@ invariant` is preserved at end of body and before every `continue` |
+| `decreases-nonneg` | Loop `//@ decreases` variant is `>= 0` on entering each iteration |
+| `decreases-strict` | Loop `//@ decreases` variant strictly decreases at end of body and before `continue` |
+| `type-invariant` | Struct `//@ invariant` holds at every `StructLit`, `ZeroRecord`, and field mutation; assumed automatically on entry parameters and call returns |
+| `equivalent` | For `//@ equivalent ref_fn`: loop-free function returns the exact same value as `ref_fn` on all inputs satisfying `requires` |
+| `max-size` | *(Zero-Z3)* `sizeof(S) <= N` bytes from compiler layout |
+| `no-alloc` | *(Zero-Z3)* Transitive call graph contains no heap-allocating std/C calls or string interpolation/format/clone |
+| `effects` | *(Zero-Z3)* Transitive call graph uses only declared effects (`pure`, `fs.read`, `fs.write`, `stdio`, `net`, `process`, `clock`, `random`, `env`, `c`) |
+
+## 5. Outcomes, Caching, Z3 Pool, `--json`, and `kprove diff`
+
+### Shared Cache & Daemonless Z3 Pool (Stage 2)
+- **Cache (`~/.cache/kprove/verdicts/` or `$KPROVE_CACHE_DIR`):** Content-addressed SHA-256 key over schema version + `z3 --version` + normalized SMT script + queried model vars. Atomic writes via `fs::Draft`. Never caches `unknown`/timeouts. Bypass with `--no-cache`.
+- **Concurrency pool (`~/.cache/kprove/locks/`):** Daemonless `KPROVE_Z3_SLOTS` slot pool (default `6`) via non-blocking `fs::Lock.open` probe + blocking fallback, plus `-memory:512` per Z3 process so 16+ parallel agents cannot exhaust RAM or CPU cores.
+
+Each function yields one of five outcomes (file/project status is the worst across all verified functions):
+
+| Outcome | Meaning | Exit Code |
+|---|---|---:|
+| `proved` | `requires` is satisfiable AND every VC returned `unsat` from Z3 within timeout | `0` |
+| `refuted` | Contradictory `requires` (`vacuous-requires`) OR at least one VC returned `sat` with concrete counterexample | `1` |
+| `unknown` | Z3 returned `unknown`, timed out, or failed to respond (NEVER treated as proved!) | `2` |
+| `unsupported` | Function uses a construct outside Stage 1 subset (names exact construct and line) | `3` |
+| `error` | Invalid/unattached `//@` contract, parse error, or Kova typecheck error | `4` |
+| `contract-regression` | (`kprove diff` only) New version strengthened `requires` or weakened `ensures` | `5` |
+
+### CLI Modes
+- `kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] <file.kova>...` — verify files; `--json` emits machine-readable JSON diagnostics for agents.
+- `kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>` — lists every changed/added/removed contract separately from code changes, and checks via Z3 that `old_requires ==> new_requires` (no silent precondition strengthening) and `old_requires && new_ensures ==> old_ensures` (no silent postcondition weakening).
+
+### Text Diagnostic Format (Task 1.5)
+Every failure prints file, line, function name, VC kind, exact condition, and concrete parameter values from Z3's model so an agent can fix the bug in one turn:
+
+```text
+REFUTED src/math.kova:12:12 in fn safe_div [div-zero]
+  condition: b != 0
+  counterexample:
+    a = 0
+    b = 0
+```

@@ -1,0 +1,345 @@
+//! SMT-LIB2 encoding (bounded Int + exact truncating div/rem + shifts + wrap) and Z3 runner (Stage 1.4).
+
+import std
+import std::process
+
+pub enum SmtStatus implements std::Equality {
+    Proved,
+    Refuted,
+    Unknown,
+}
+
+pub struct CounterexampleItem {
+    pub name: String,
+    pub value: String,
+}
+
+pub struct SmtResult {
+    pub status: SmtStatus,
+    pub detail: String,
+    pub model: List<CounterexampleItem>,
+    pub script: String,
+    pub from_cache: bool = false,
+}
+
+pub fn (kind: IntKind).int_min_smt() String {
+    match kind {
+        IntKind.U8, IntKind.U16, IntKind.U32, IntKind.U64, IntKind.Usize => return "0"
+        IntKind.I8 => return "(- 128)"
+        IntKind.I16 => return "(- 32768)"
+        IntKind.I32 => return "(- 2147483648)"
+        IntKind.I64, IntKind.Isize => return "(- 9223372036854775808)"
+    }
+}
+
+pub fn (kind: IntKind).int_max_smt() String {
+    match kind {
+        IntKind.U8 => return "255"
+        IntKind.U16 => return "65535"
+        IntKind.U32 => return "4294967295"
+        IntKind.U64, IntKind.Usize => return "18446744073709551615"
+        IntKind.I8 => return "127"
+        IntKind.I16 => return "32767"
+        IntKind.I32 => return "2147483647"
+        IntKind.I64, IntKind.Isize => return "9223372036854775807"
+    }
+}
+
+pub fn (kind: IntKind).int_mod_smt() String {
+    match kind {
+        IntKind.U8, IntKind.I8 => return "256"
+        IntKind.U16, IntKind.I16 => return "65536"
+        IntKind.U32, IntKind.I32 => return "4294967296"
+        IntKind.U64, IntKind.Usize, IntKind.I64, IntKind.Isize => return "18446744073709551616"
+    }
+}
+
+pub fn (kind: IntKind).int_half_smt() String {
+    match kind {
+        IntKind.I8 => return "128"
+        IntKind.I16 => return "32768"
+        IntKind.I32 => return "2147483648"
+        IntKind.I64, IntKind.Isize => return "9223372036854775808"
+        _ => return "0"
+    }
+}
+
+pub fn (kind: IntKind).smt_in_range(expr: String) String {
+    let lo: String = kind.int_min_smt()
+    let hi: String = kind.int_max_smt()
+    return "(and (<= ${lo} ${expr}) (<= ${expr} ${hi}))"
+}
+
+pub fn (kind: IntKind).smt_wrap(expr: String) String {
+    let m: String = kind.int_mod_smt()
+    if kind.is_signed() {
+        let h: String = kind.int_half_smt()
+        return "(kova_wrap_s ${expr} ${h} ${m})"
+    }
+    return "(kova_wrap_u ${expr} ${m})"
+}
+
+pub fn smt_preamble() String {
+    var s = ""
+    s->append("(set-option :produce-models true)\n")
+    s->append("(set-logic ALL)\n")
+    // Truncating division toward zero (matches Kova `/` and `%`, NOT SMT Euclidean div/mod)
+    s->append("(define-fun kova_tdiv ((a Int) (b Int)) Int\n")
+    s->append("  (ite (>= a 0)\n")
+    s->append("    (ite (>= b 0) (div a b) (- (div a (- b))))\n")
+    s->append("    (ite (>= b 0) (- (div (- a) b)) (div (- a) (- b)))))\n")
+    s->append("(define-fun kova_trem ((a Int) (b Int)) Int (- a (* b (kova_tdiv a b))))\n")
+    // Exact two's-complement wrapping helpers
+    s->append("(define-fun kova_wrap_u ((v Int) (m Int)) Int (mod v m))\n")
+    s->append(
+        "(define-fun kova_wrap_s ((v Int) (half Int) (m Int)) Int (- (mod (+ v half) m) half))\n",
+    )
+    // Exact powers of two for shift amounts 0..63
+    s->append("(define-fun kova_pow2 ((k Int)) Int\n")
+    var p: u64 = 1
+    for i in 0..<64 {
+        s->append("  (ite (= k ${i}) ${p}\n")
+        if i < 63 {
+            p = p *% 2
+        }
+    }
+    s->append("  1")
+    for _ in 0..<64 {
+        s->append(")")
+    }
+    s->append(")\n")
+    return s
+}
+
+pub struct ModelVar {
+    pub display: String,
+    pub smt_expr: String,
+}
+
+pub fn check_vc(
+    decls: []String,
+    facts: []String,
+    path_cond: String,
+    vc_cond: String,
+    model_vars: []ModelVar,
+    cfg: SmtConfig,
+    io: std::Io,
+) SmtResult {
+    var base: String = smt_preamble()
+    for d in decls {
+        base->append(d)
+        base->append("\n")
+    }
+    for f in facts {
+        base->append("(assert ${f})\n")
+    }
+    base->append("(assert ${path_cond})\n")
+    base->append("(assert (not ${vc_cond}))\n")
+
+    let check_script = "${base}(check-sat)\n"
+    let key: String = cfg.verdict_key("vc", check_script, model_vars)
+    let cached: ?SmtResult = cfg.cache_lookup(key, check_script, io)
+    if cached != null {
+        return cached
+    }
+
+    let out: process::Output!std::IoError = cfg.run_z3_pooled(key, check_script, io)
+    if out.error != null {
+        return SmtResult{
+            status: SmtStatus.Unknown,
+            detail: "z3 execution failed or timed out: ${out.error}",
+            model: List<CounterexampleItem>.new(),
+            script: own check_script,
+            ..
+        }
+    }
+    let first_line: String = first_nonempty_line(out.stdout)
+    if first_line == "unsat" {
+        let res = SmtResult{
+            status: SmtStatus.Proved,
+            detail: "unsat",
+            model: List<CounterexampleItem>.new(),
+            script: own check_script,
+            ..
+        }
+        cfg.cache_store(key, res, io)
+        return res
+    }
+    if first_line == "sat" {
+        var model = List<CounterexampleItem>.new()
+        if model_vars.len() > 0 {
+            var model_script = "${base}(check-sat)\n"
+            for mv in model_vars {
+                model_script->append("(echo \"KV:${mv.display}\")\n")
+                model_script->append("(get-value (${mv.smt_expr}))\n")
+            }
+            let mout: process::Output!std::IoError = cfg.run_z3_pooled(key, model_script, io)
+            if mout.error == null {
+                model = parse_get_value_output(mout.stdout)
+            }
+        }
+        let res = SmtResult{
+            status: SmtStatus.Refuted,
+            detail: "sat",
+            model: own model,
+            script: own check_script,
+            ..
+        }
+        cfg.cache_store(key, res, io)
+        return res
+    }
+    var detail: String = first_line.clone()
+    if detail.len() == 0 {
+        detail = out.stderr.trim().clone()
+    }
+    if detail.len() == 0 {
+        detail = "unknown (empty solver response)"
+    }
+    return SmtResult{
+        status: SmtStatus.Unknown,
+        detail: own detail,
+        model: List<CounterexampleItem>.new(),
+        script: own check_script,
+        ..
+    }
+}
+
+pub fn check_satisfiable(decls: []String, facts: []String, cfg: SmtConfig, io: std::Io) SmtResult {
+    var base: String = smt_preamble()
+    for d in decls {
+        base->append(d)
+        base->append("\n")
+    }
+    for f in facts {
+        base->append("(assert ${f})\n")
+    }
+    let script = "${base}(check-sat)\n"
+    let key: String = cfg.verdict_key("sat", script, [])
+    let cached: ?SmtResult = cfg.cache_lookup(key, script, io)
+    if cached != null {
+        return cached
+    }
+    let out: process::Output!std::IoError = cfg.run_z3_pooled(key, script, io)
+    if out.error != null {
+        return SmtResult{
+            status: SmtStatus.Unknown,
+            detail: "z3 execution failed or timed out: ${out.error}",
+            model: List<CounterexampleItem>.new(),
+            script: own script,
+            ..
+        }
+    }
+    let first_line: String = first_nonempty_line(out.stdout)
+    if first_line == "sat" {
+        let res = SmtResult{
+            status: SmtStatus.Proved,
+            detail: "sat",
+            model: List<CounterexampleItem>.new(),
+            script: own script,
+            ..
+        }
+        cfg.cache_store(key, res, io)
+        return res
+    }
+    if first_line == "unsat" {
+        let res = SmtResult{
+            status: SmtStatus.Refuted,
+            detail: "unsat (contradictory preconditions)",
+            model: List<CounterexampleItem>.new(),
+            script: own script,
+            ..
+        }
+        cfg.cache_store(key, res, io)
+        return res
+    }
+    return SmtResult{
+        status: SmtStatus.Unknown,
+        detail: "unexpected z3 response: ${first_line}",
+        model: List<CounterexampleItem>.new(),
+        script: own script,
+        ..
+    }
+}
+
+fn first_nonempty_line(s: String) String {
+    let bs: []u8 = s.bytes()
+    var start: usize = 0
+    var i: usize = 0
+    for i <= bs.len() {
+        if i == bs.len() || bs[i] == '\n' {
+            let line: String = s[start..<i].trim()
+            if line.len() > 0 {
+                return line.clone()
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn parse_get_value_output(stdout: String) List<CounterexampleItem> {
+    var items = List<CounterexampleItem>.new()
+    let bs: []u8 = stdout.bytes()
+    var lines = List<String>.new()
+    var start: usize = 0
+    var i: usize = 0
+    for i <= bs.len() {
+        if i == bs.len() || bs[i] == '\n' {
+            lines->push(stdout[start..<i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    var li: usize = 0
+    for li < lines.len() {
+        let ln: String = lines[li]
+        if ln.starts_with("KV:") {
+            let name: String = ln.trim_prefix("KV:").clone()
+            if li + 1 < lines.len() {
+                let raw_val: String = extract_smt_value(lines[li + 1])
+                items->push(CounterexampleItem{ name: own name, value: own raw_val })
+                li += 2
+                continue
+            }
+        }
+        li += 1
+    }
+    return items
+}
+
+// Extracts `val` from `((expr val))`, normalizing `(- N)` to `-N`.
+fn extract_smt_value(line: String) String {
+    var s: String = line.trim().clone()
+    if s.starts_with("((") && s.ends_with("))") && s.len() > 4 {
+        s = s[2..<(s.len() - 2)].trim().clone()
+    }
+    // Skip first s-expr (the queried term), rest is value
+    let bs: []u8 = s.bytes()
+    var i: usize = 0
+    if i < bs.len() && bs[i] == '(' {
+        var depth: i32 = 0
+        for i < bs.len() {
+            if bs[i] == '(' {
+                depth += 1
+            } else if bs[i] == ')' {
+                depth -= 1
+                if depth == 0 {
+                    i += 1
+                    break
+                }
+            }
+            i += 1
+        }
+    } else {
+        for i < bs.len() && bs[i] != ' ' && bs[i] != '\t' {
+            i += 1
+        }
+    }
+    let val: String = s[i..].trim().clone()
+    if val.starts_with("(- ") && val.ends_with(")") && val.len() > 4 {
+        let mag: String = val[3..<(val.len() - 1)].trim()
+        return "-${mag}"
+    }
+    return val
+}

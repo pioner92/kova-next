@@ -1,0 +1,949 @@
+//! Zero-Z3 static checks over `checked::Module`: `//@ max_size`, `//@ no_alloc`, `//@ effects` (Stage 2).
+
+import kova_compiler::checked
+
+pub struct StaticIssue {
+    pub vc_kind: String,
+    pub line: u32,
+    pub col: u32,
+    pub condition: String,
+    pub detail: String,
+}
+
+// 1. Check `//@ max_size N` on all annotated structs using compiler layout info.
+pub fn (unit: LoadedUnit).check_struct_max_sizes(bound: BoundContracts) List<FnVerdict> {
+    var out = List<FnVerdict>.new()
+    for entry in bound.by_struct.entries() {
+        let sc: StructContracts = entry.value
+        if sc.max_size == null {
+            continue
+        }
+        let max_bytes: u64 = sc.max_size.int_arg
+        let layout: ?[2]u64 = unit.struct_layout_by_name(sc.name)
+        if layout == null {
+            out->push(
+                FnVerdict{
+                    fn_name: "struct ${sc.name}",
+                    file: unit.path.clone(),
+                    line: sc.max_size.line,
+                    col: sc.max_size.col,
+                    kind: VerdictKind.Unknown,
+                    vc_kind: "max-size",
+                    condition: "sizeof(${sc.name}) <= ${max_bytes}",
+                    detail: "could not determine layout of struct `${sc.name}`",
+                    vcs_checked: 1,
+                    model: List<CounterexampleItem>.new(),
+                    smt_script: "",
+                    ..
+                },
+            )
+            continue
+        }
+        let actual: u64 = layout[0]
+        let align: u64 = layout[1]
+        if actual > max_bytes {
+            out->push(
+                FnVerdict{
+                    fn_name: "struct ${sc.name}",
+                    file: unit.path.clone(),
+                    line: sc.max_size.line,
+                    col: sc.max_size.col,
+                    kind: VerdictKind.Refuted,
+                    vc_kind: "max-size",
+                    condition: "sizeof(${sc.name}) <= ${max_bytes}",
+                    detail: "struct `${sc.name}` is ${actual} bytes (align ${align}), exceeds limit ${max_bytes}",
+                    vcs_checked: 1,
+                    model: List<CounterexampleItem>.new(),
+                    smt_script: "",
+                    ..
+                },
+            )
+        } else {
+            out->push(
+                FnVerdict{
+                    fn_name: "struct ${sc.name}",
+                    file: unit.path.clone(),
+                    line: sc.line,
+                    col: sc.col,
+                    kind: VerdictKind.Proved,
+                    vc_kind: "max-size",
+                    condition: "sizeof(${sc.name}) <= ${max_bytes}",
+                    detail: "sizeof(${sc.name}) = ${actual} bytes (align ${align}) <= ${max_bytes}",
+                    vcs_checked: 1,
+                    model: List<CounterexampleItem>.new(),
+                    smt_script: "",
+                    ..
+                },
+            )
+        }
+    }
+    return out
+}
+
+fn call_name_allocates(full: String) bool {
+    if full.ends_with(".len") || full.ends_with(".is_empty") || full.ends_with(".cap") {
+        return false
+    }
+    return (
+        full.contains("List.")
+        || full.contains("List<")
+        || full.contains("Map.")
+        || full.contains("Map<")
+        || full.contains("Set.")
+        || full.contains("Set<")
+        || full.contains("HandleMap.")
+        || full.contains("HandleMap<")
+        || full.contains("String.append")
+        || full.contains("String.clone")
+        || full.contains("String.from")
+        || full.contains("String.repeat")
+        || full.contains("String.replace")
+        || full.contains("read_all")
+        || full.contains("readdir")
+        || full.contains("Format")
+        || full.contains("kova_alloc")
+        || full.contains("kova_resize")
+    )
+}
+
+fn classify_call_effect(full: String) ?String {
+    if (
+        full.starts_with("std::stdout")
+        || full.starts_with("stdout::")
+        || full.starts_with("std::stderr")
+        || full.starts_with("stderr::")
+        || full.contains("stdout::")
+        || full.contains("stderr::")
+    ) {
+        return "stdio"
+    }
+    if (
+        full.contains("FileWriter")
+        || full.contains("Draft.")
+        || full.contains("create_file")
+        || full.contains("create_dir")
+        || full.contains("remove_file")
+        || full.contains("remove_dir")
+        || full.contains("publish")
+        || full.contains("mkdir")
+        || full.contains("RandomAccessFile")
+        || full.contains("write_at")
+        || full.contains("LockedFile")
+    ) {
+        return "fs.write"
+    }
+    if (
+        full.contains("FileReader")
+        || full.contains("Dir.open")
+        || full.contains("open_reader")
+        || full.contains("readdir")
+        || full.contains("readlink")
+        || full.contains("stat")
+        || full.contains("std::fs::")
+        || full.starts_with("fs::")
+    ) {
+        return "fs.read"
+    }
+    if (
+        full.contains("std::net::")
+        || full.starts_with("net::")
+        || full.contains("std::http::")
+        || full.starts_with("http::")
+        || full.contains("std::tls::")
+        || full.starts_with("tls::")
+    ) {
+        return "net"
+    }
+    if (
+        full.contains("std::process::")
+        || full.starts_with("process::")
+        || full.contains("Command.")
+        || full.contains("Child.")
+    ) {
+        return "process"
+    }
+    if (
+        full.contains("std::time::")
+        || full.starts_with("time::")
+        || full.contains("Instant.")
+        || full.contains("Timestamp.")
+    ) {
+        return "clock"
+    }
+    if full.contains("std::random::") || full.starts_with("random::") {
+        return "random"
+    }
+    if full.contains("std::env::") || full.starts_with("env::") {
+        return "env"
+    }
+    return null
+}
+
+fn effect_is_allowed(eff: String, allowed: []String) bool {
+    for a in allowed {
+        if a == eff {
+            return true
+        }
+    }
+    return false
+}
+
+// 2. Check `//@ no_alloc` transitively over the call graph (zero Z3 cost).
+pub fn (unit: LoadedUnit).check_fn_no_alloc(fn_row: usize) ?StaticIssue {
+    var visited = Set<usize>.new()
+    return unit.scan_no_alloc_fn(fn_row, mut visited)
+}
+
+fn (unit: LoadedUnit).scan_no_alloc_fn(fn_row: usize, visited: mut Set<usize>) ?StaticIssue {
+    if visited.contains(fn_row) {
+        return null
+    }
+    visited->add(fn_row)
+    let all_fns: []checked::Function = unit.module.function_rows()
+    if fn_row >= all_fns.len() {
+        return null
+    }
+    let f: checked::Function = all_fns[fn_row]
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    var line: u32 = 1
+    if f.loc != null {
+        line = f.loc.line
+    }
+    if body.calls_c {
+        return StaticIssue{
+            vc_kind: "no-alloc",
+            line: line,
+            col: 1,
+            condition: "no heap allocation allowed (`//@ no_alloc`)",
+            detail: "calls C foreign function (may allocate)",
+        }
+    }
+    return unit.scan_no_alloc_stmts(body.stmts, line, mut visited)
+}
+
+fn (unit: LoadedUnit).scan_no_alloc_stmts(
+    stmts: checked::Run<checked::Stmt>,
+    fallback_line: u32,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    for s in unit.module.bodies.stmt_run(stmts) {
+        match s {
+            checked::Stmt.Local => {
+                if s.value != null {
+                    let iss: ?StaticIssue = unit.scan_no_alloc_expr(
+                        s.value,
+                        fallback_line,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            checked::Stmt.Assign => {
+                let iss: ?StaticIssue = unit.scan_no_alloc_expr(
+                    s.assign.value,
+                    s.assign.loc.line,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Call => {
+                let iss: ?StaticIssue = unit.scan_no_alloc_call(s.call, fallback_line, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Eval => {
+                let iss: ?StaticIssue = unit.scan_no_alloc_expr(s.value, fallback_line, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Ret => {
+                if s.value != null {
+                    let iss: ?StaticIssue = unit.scan_no_alloc_expr(
+                        s.value,
+                        s.loc.line,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            checked::Stmt.If => {
+                for c in unit.module.bodies.item_run(s.conds) {
+                    let iss: ?StaticIssue = unit.scan_no_alloc_expr(c, fallback_line, mut visited)
+                    if iss != null {
+                        return iss
+                    }
+                }
+                for b in unit.module.bodies.block_run(s.blocks) {
+                    let iss: ?StaticIssue = unit.scan_no_alloc_stmts(
+                        b.stmts,
+                        fallback_line,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            checked::Stmt.Loop => {
+                if s.cond != null {
+                    let iss: ?StaticIssue = unit.scan_no_alloc_expr(
+                        s.cond,
+                        fallback_line,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+                let iss: ?StaticIssue = unit.scan_no_alloc_stmts(s.body, fallback_line, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Range => {
+                let iss1: ?StaticIssue = unit.scan_no_alloc_expr(
+                    s.range.start,
+                    fallback_line,
+                    mut visited,
+                )
+                if iss1 != null {
+                    return iss1
+                }
+                let iss2: ?StaticIssue = unit.scan_no_alloc_expr(
+                    s.range.end,
+                    fallback_line,
+                    mut visited,
+                )
+                if iss2 != null {
+                    return iss2
+                }
+                let iss3: ?StaticIssue = unit.scan_no_alloc_stmts(
+                    s.range.body,
+                    fallback_line,
+                    mut visited,
+                )
+                if iss3 != null {
+                    return iss3
+                }
+            }
+            checked::Stmt.Each => {
+                let iss1: ?StaticIssue = unit.scan_no_alloc_expr(
+                    s.each.list,
+                    fallback_line,
+                    mut visited,
+                )
+                if iss1 != null {
+                    return iss1
+                }
+                let iss2: ?StaticIssue = unit.scan_no_alloc_stmts(
+                    s.each.body,
+                    fallback_line,
+                    mut visited,
+                )
+                if iss2 != null {
+                    return iss2
+                }
+            }
+            checked::Stmt.Block => {
+                let iss: ?StaticIssue = unit.scan_no_alloc_stmts(
+                    s.stmts,
+                    fallback_line,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Match => {
+                let iss1: ?StaticIssue = unit.scan_no_alloc_expr(
+                    s.match_.subject,
+                    fallback_line,
+                    mut visited,
+                )
+                if iss1 != null {
+                    return iss1
+                }
+                for b in unit.module.bodies.block_run(s.match_.blocks) {
+                    let iss: ?StaticIssue = unit.scan_no_alloc_stmts(
+                        b.stmts,
+                        fallback_line,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (unit: LoadedUnit).scan_no_alloc_call(
+    call: checked::Call,
+    fallback_line: u32,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    var line: u32 = fallback_line
+    var col: u32 = 1
+    if call.loc != null {
+        let lc: checked::Loc = unit.module.bodies.loc(call.loc)
+        line = lc.line
+        col = lc.col
+    }
+    for a in unit.module.bodies.item_run(call.args) {
+        let iss: ?StaticIssue = unit.scan_no_alloc_expr(a, line, mut visited)
+        if iss != null {
+            return iss
+        }
+    }
+    if call.through != null {
+        return StaticIssue{
+            vc_kind: "no-alloc",
+            line: line,
+            col: col,
+            condition: "no heap allocation allowed (`//@ no_alloc`)",
+            detail: "indirect function-value call cannot be proven allocation-free",
+        }
+    }
+    let callee: CalleeKind = unit.resolve_call(call.func)
+    match callee {
+        CalleeKind.SliceLen => return null
+        CalleeKind.UserFn => return unit.scan_no_alloc_fn(callee.row_index, mut visited)
+        CalleeKind.UnsupportedCall => {
+            let full: String = unit.call_full_name(call.func)
+            if call_name_allocates(full) {
+                return StaticIssue{
+                    vc_kind: "no-alloc",
+                    line: line,
+                    col: col,
+                    condition: "no heap allocation allowed (`//@ no_alloc`)",
+                    detail: "calls heap-allocating function `${full}`",
+                }
+            }
+            return null
+        }
+    }
+}
+
+fn (unit: LoadedUnit).scan_no_alloc_expr(
+    eid: checked::ExprId,
+    fallback_line: u32,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    let e: checked::Expr = unit.module.bodies.expr(eid)
+    var line: u32 = fallback_line
+    var col: u32 = 1
+    if e.origin != null {
+        let lc: checked::Loc = unit.module.bodies.loc(e.origin)
+        line = lc.line
+        col = lc.col
+    }
+    let k: checked::ExprKind = e.kind
+    match k {
+        checked::ExprKind.Interp,
+        checked::ExprKind.Format,
+        checked::ExprKind.Clone,
+        checked::ExprKind.ListStr,
+        checked::ExprKind.BytesStr => {
+            return StaticIssue{
+                vc_kind: "no-alloc",
+                line: line,
+                col: col,
+                condition: "no heap allocation allowed (`//@ no_alloc`)",
+                detail: "string interpolation/format/clone allocates on heap",
+            }
+        }
+        checked::ExprKind.ForeignCall, checked::ExprKind.PointerCall => {
+            return StaticIssue{
+                vc_kind: "no-alloc",
+                line: line,
+                col: col,
+                condition: "no heap allocation allowed (`//@ no_alloc`)",
+                detail: "foreign C call may allocate on heap",
+            }
+        }
+        checked::ExprKind.Call => return unit.scan_no_alloc_call(k.call, line, mut visited)
+        checked::ExprKind.Binary => {
+            let i1: ?StaticIssue = unit.scan_no_alloc_expr(k.lhs, k.loc.line, mut visited)
+            if i1 != null {
+                return i1
+            }
+            return unit.scan_no_alloc_expr(k.rhs, k.loc.line, mut visited)
+        }
+        checked::ExprKind.Neg => return unit.scan_no_alloc_expr(k.operand, k.loc.line, mut visited)
+        checked::ExprKind.Not => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
+        checked::ExprKind.Convert => {
+            return unit.scan_no_alloc_expr(k.operand, k.loc.line, mut visited)
+        }
+        checked::ExprKind.WrapConvert => {
+            return unit.scan_no_alloc_expr(k.operand, line, mut visited)
+        }
+        checked::ExprKind.ListIndex => {
+            let i1: ?StaticIssue = unit.scan_no_alloc_expr(k.object, k.at.loc.line, mut visited)
+            if i1 != null {
+                return i1
+            }
+            return unit.scan_no_alloc_expr(k.at.index, k.at.loc.line, mut visited)
+        }
+        checked::ExprKind.Field => return unit.scan_no_alloc_expr(k.object, line, mut visited)
+        checked::ExprKind.StructLit => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                let iss: ?StaticIssue = unit.scan_no_alloc_expr(f, k.loc.line, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            return null
+        }
+        checked::ExprKind.If => {
+            for c in unit.module.bodies.item_run(k.conds) {
+                let iss: ?StaticIssue = unit.scan_no_alloc_expr(c, line, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            for b in unit.module.bodies.block_run(k.blocks) {
+                let iss: ?StaticIssue = unit.scan_no_alloc_stmts(b.stmts, line, mut visited)
+                if iss != null {
+                    return iss
+                }
+                if b.value != null {
+                    let iv: ?StaticIssue = unit.scan_no_alloc_expr(b.value, line, mut visited)
+                    if iv != null {
+                        return iv
+                    }
+                }
+            }
+            return null
+        }
+        checked::ExprKind.Try => return unit.scan_no_alloc_expr(k.operand, k.loc.line, mut visited)
+        checked::ExprKind.Ok => {
+            if k.operand != null {
+                return unit.scan_no_alloc_expr(k.operand, line, mut visited)
+            }
+            return null
+        }
+        checked::ExprKind.Fail => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
+        checked::ExprKind.Wrap => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
+        checked::ExprKind.Default => {
+            let i1: ?StaticIssue = unit.scan_no_alloc_expr(k.optional, line, mut visited)
+            if i1 != null {
+                return i1
+            }
+            return unit.scan_no_alloc_expr(k.alt, line, mut visited)
+        }
+        _ => return null
+    }
+}
+
+// 3. Check `//@ effects ...` statically across the transitive call graph (zero Z3 cost).
+pub fn (unit: LoadedUnit).check_fn_effects(fn_row: usize, allowed: []String) ?StaticIssue {
+    var visited = Set<usize>.new()
+    return unit.scan_effects_fn(fn_row, allowed, mut visited)
+}
+
+fn (unit: LoadedUnit).scan_effects_fn(
+    fn_row: usize,
+    allowed: []String,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    if visited.contains(fn_row) {
+        return null
+    }
+    visited->add(fn_row)
+    let all_fns: []checked::Function = unit.module.function_rows()
+    if fn_row >= all_fns.len() {
+        return null
+    }
+    let f: checked::Function = all_fns[fn_row]
+    let body: checked::Body = unit.module.bodies.body(f.body)
+    var line: u32 = 1
+    if f.loc != null {
+        line = f.loc.line
+    }
+    if body.calls_c && !effect_is_allowed("c", allowed) {
+        return StaticIssue{
+            vc_kind: "effects",
+            line: line,
+            col: 1,
+            condition: "allowed effects violated",
+            detail: "performs undeclared effect `c` (foreign C call)",
+        }
+    }
+    return unit.scan_effects_stmts(body.stmts, line, allowed, mut visited)
+}
+
+fn (unit: LoadedUnit).scan_effects_stmts(
+    stmts: checked::Run<checked::Stmt>,
+    fallback_line: u32,
+    allowed: []String,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    for s in unit.module.bodies.stmt_run(stmts) {
+        match s {
+            checked::Stmt.Local => {
+                if s.value != null {
+                    let iss: ?StaticIssue = unit.scan_effects_expr(
+                        s.value,
+                        fallback_line,
+                        allowed,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            checked::Stmt.Assign => {
+                let iss: ?StaticIssue = unit.scan_effects_expr(
+                    s.assign.value,
+                    s.assign.loc.line,
+                    allowed,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Call => {
+                let iss: ?StaticIssue = unit.scan_effects_call(
+                    s.call,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Eval => {
+                let iss: ?StaticIssue = unit.scan_effects_expr(
+                    s.value,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Ret => {
+                if s.value != null {
+                    let iss: ?StaticIssue = unit.scan_effects_expr(
+                        s.value,
+                        s.loc.line,
+                        allowed,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            checked::Stmt.If => {
+                for c in unit.module.bodies.item_run(s.conds) {
+                    let iss: ?StaticIssue = unit.scan_effects_expr(
+                        c,
+                        fallback_line,
+                        allowed,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+                for b in unit.module.bodies.block_run(s.blocks) {
+                    let iss: ?StaticIssue = unit.scan_effects_stmts(
+                        b.stmts,
+                        fallback_line,
+                        allowed,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            checked::Stmt.Loop => {
+                if s.cond != null {
+                    let iss: ?StaticIssue = unit.scan_effects_expr(
+                        s.cond,
+                        fallback_line,
+                        allowed,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+                let iss: ?StaticIssue = unit.scan_effects_stmts(
+                    s.body,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Range => {
+                let i1: ?StaticIssue = unit.scan_effects_expr(
+                    s.range.start,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if i1 != null {
+                    return i1
+                }
+                let i2: ?StaticIssue = unit.scan_effects_expr(
+                    s.range.end,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if i2 != null {
+                    return i2
+                }
+                let i3: ?StaticIssue = unit.scan_effects_stmts(
+                    s.range.body,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if i3 != null {
+                    return i3
+                }
+            }
+            checked::Stmt.Each => {
+                let i1: ?StaticIssue = unit.scan_effects_expr(
+                    s.each.list,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if i1 != null {
+                    return i1
+                }
+                let i2: ?StaticIssue = unit.scan_effects_stmts(
+                    s.each.body,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if i2 != null {
+                    return i2
+                }
+            }
+            checked::Stmt.Block => {
+                let iss: ?StaticIssue = unit.scan_effects_stmts(
+                    s.stmts,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+            checked::Stmt.Match => {
+                let i1: ?StaticIssue = unit.scan_effects_expr(
+                    s.match_.subject,
+                    fallback_line,
+                    allowed,
+                    mut visited,
+                )
+                if i1 != null {
+                    return i1
+                }
+                for b in unit.module.bodies.block_run(s.match_.blocks) {
+                    let iss: ?StaticIssue = unit.scan_effects_stmts(
+                        b.stmts,
+                        fallback_line,
+                        allowed,
+                        mut visited,
+                    )
+                    if iss != null {
+                        return iss
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (unit: LoadedUnit).scan_effects_call(
+    call: checked::Call,
+    fallback_line: u32,
+    allowed: []String,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    var line: u32 = fallback_line
+    var col: u32 = 1
+    if call.loc != null {
+        let lc: checked::Loc = unit.module.bodies.loc(call.loc)
+        line = lc.line
+        col = lc.col
+    }
+    for a in unit.module.bodies.item_run(call.args) {
+        let iss: ?StaticIssue = unit.scan_effects_expr(a, line, allowed, mut visited)
+        if iss != null {
+            return iss
+        }
+    }
+    let callee: CalleeKind = unit.resolve_call(call.func)
+    match callee {
+        CalleeKind.SliceLen => return null
+        CalleeKind.UserFn => return unit.scan_effects_fn(callee.row_index, allowed, mut visited)
+        CalleeKind.UnsupportedCall => {
+            let full: String = unit.call_full_name(call.func)
+            let eff: ?String = classify_call_effect(full)
+            if eff != null && !effect_is_allowed(eff, allowed) {
+                return StaticIssue{
+                    vc_kind: "effects",
+                    line: line,
+                    col: col,
+                    condition: "effect `${eff}` is not permitted by `//@ effects`",
+                    detail: "calls `${full}` which requires effect `${eff}`",
+                }
+            }
+            return null
+        }
+    }
+}
+
+fn (unit: LoadedUnit).scan_effects_expr(
+    eid: checked::ExprId,
+    fallback_line: u32,
+    allowed: []String,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    let e: checked::Expr = unit.module.bodies.expr(eid)
+    var line: u32 = fallback_line
+    var col: u32 = 1
+    if e.origin != null {
+        let lc: checked::Loc = unit.module.bodies.loc(e.origin)
+        line = lc.line
+        col = lc.col
+    }
+    let k: checked::ExprKind = e.kind
+    match k {
+        checked::ExprKind.ForeignCall, checked::ExprKind.PointerCall => {
+            if !effect_is_allowed("c", allowed) {
+                return StaticIssue{
+                    vc_kind: "effects",
+                    line: line,
+                    col: col,
+                    condition: "effect `c` is not permitted by `//@ effects`",
+                    detail: "unannotated foreign C call has effect `c`",
+                }
+            }
+            return null
+        }
+        checked::ExprKind.Call => return unit.scan_effects_call(k.call, line, allowed, mut visited)
+        checked::ExprKind.Binary => {
+            let i1: ?StaticIssue = unit.scan_effects_expr(k.lhs, k.loc.line, allowed, mut visited)
+            if i1 != null {
+                return i1
+            }
+            return unit.scan_effects_expr(k.rhs, k.loc.line, allowed, mut visited)
+        }
+        checked::ExprKind.Neg => {
+            return unit.scan_effects_expr(k.operand, k.loc.line, allowed, mut visited)
+        }
+        checked::ExprKind.Not => {
+            return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
+        }
+        checked::ExprKind.Convert => {
+            return unit.scan_effects_expr(k.operand, k.loc.line, allowed, mut visited)
+        }
+        checked::ExprKind.WrapConvert => {
+            return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
+        }
+        checked::ExprKind.ListIndex => {
+            let i1: ?StaticIssue = unit.scan_effects_expr(
+                k.object,
+                k.at.loc.line,
+                allowed,
+                mut visited,
+            )
+            if i1 != null {
+                return i1
+            }
+            return unit.scan_effects_expr(k.at.index, k.at.loc.line, allowed, mut visited)
+        }
+        checked::ExprKind.Field => {
+            return unit.scan_effects_expr(k.object, line, allowed, mut visited)
+        }
+        checked::ExprKind.StructLit => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                let iss: ?StaticIssue = unit.scan_effects_expr(f, k.loc.line, allowed, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            return null
+        }
+        checked::ExprKind.Try => {
+            return unit.scan_effects_expr(k.operand, k.loc.line, allowed, mut visited)
+        }
+        checked::ExprKind.If => {
+            for c in unit.module.bodies.item_run(k.conds) {
+                let iss: ?StaticIssue = unit.scan_effects_expr(c, line, allowed, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            for b in unit.module.bodies.block_run(k.blocks) {
+                let iss: ?StaticIssue = unit.scan_effects_stmts(b.stmts, line, allowed, mut visited)
+                if iss != null {
+                    return iss
+                }
+                if b.value != null {
+                    let iv: ?StaticIssue = unit.scan_effects_expr(
+                        b.value,
+                        line,
+                        allowed,
+                        mut visited,
+                    )
+                    if iv != null {
+                        return iv
+                    }
+                }
+            }
+            return null
+        }
+        checked::ExprKind.Ok => {
+            if k.operand != null {
+                return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
+            }
+            return null
+        }
+        checked::ExprKind.Fail => {
+            return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
+        }
+        checked::ExprKind.Wrap => {
+            return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
+        }
+        checked::ExprKind.Default => {
+            let i1: ?StaticIssue = unit.scan_effects_expr(k.optional, line, allowed, mut visited)
+            if i1 != null {
+                return i1
+            }
+            return unit.scan_effects_expr(k.alt, line, allowed, mut visited)
+        }
+        _ => return null
+    }
+}

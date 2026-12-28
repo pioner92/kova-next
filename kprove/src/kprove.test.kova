@@ -1,0 +1,135 @@
+import std::testing
+
+test "contract parser accepts valid clauses" {
+    var arena = Carena{ .. }
+    let c1: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ requires i < xs.len() && !(a == i64.MIN && b == -1)",
+        1,
+        1,
+        mut arena,
+    )
+    testing::expect(c1.error == null && c1 != null && c1.kind == ClauseKind.Requires)
+
+    let c2: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures (a >= b ==> result == a) <==> true",
+        2,
+        1,
+        mut arena,
+    )
+    testing::expect(c2.error == null && c2 != null && c2.kind == ClauseKind.Ensures)
+    if c2.error == null && c2 != null {
+        testing::expect(arena.expr_uses_result(c2.expr))
+    }
+
+    let c3: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ assert x + y <= u32.MAX",
+        3,
+        1,
+        mut arena,
+    )
+    testing::expect(c3.error == null && c3 != null && c3.kind == ClauseKind.Assert)
+    if c3.error == null && c3 != null {
+        testing::expect(!arena.expr_uses_result(c3.expr))
+    }
+}
+
+test "contract parser accepts Stage 2 clauses" {
+    var arena = Carena{ .. }
+    let c1: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ invariant 0 <= i && i <= xs.len()",
+        1,
+        1,
+        mut arena,
+    )
+    testing::expect(c1.error == null && c1 != null && c1.kind == ClauseKind.Invariant)
+
+    let c2: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ decreases xs.len() - i",
+        2,
+        1,
+        mut arena,
+    )
+    testing::expect(c2.error == null && c2 != null && c2.kind == ClauseKind.Decreases)
+
+    let c3: ?ContractClause!ParseClauseErr = parse_clause_line("//@ no_alloc", 3, 1, mut arena)
+    testing::expect(c3.error == null && c3 != null && c3.kind == ClauseKind.NoAlloc)
+
+    let c4: ?ContractClause!ParseClauseErr = parse_clause_line("//@ no_panic", 4, 1, mut arena)
+    testing::expect(c4.error == null && c4 != null && c4.kind == ClauseKind.NoPanic)
+
+    let c5: ?ContractClause!ParseClauseErr = parse_clause_line("//@ max_size 64", 5, 1, mut arena)
+    testing::expect(
+        c5.error == null && c5 != null && c5.kind == ClauseKind.MaxSize && c5.int_arg == 64,
+    )
+
+    let c6: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ effects fs.read, stdio",
+        6,
+        1,
+        mut arena,
+    )
+    testing::expect(
+        c6.error == null && c6 != null && c6.kind == ClauseKind.Effects && c6.list_arg.len() == 2,
+    )
+
+    let c7: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ equivalent max_ref",
+        7,
+        1,
+        mut arena,
+    )
+    testing::expect(
+        c7.error == null
+        && c7 != null
+        && c7.kind == ClauseKind.Equivalent
+        && c7.text_arg == "max_ref",
+    )
+
+    let c8: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ ensures result.value <= 100",
+        8,
+        1,
+        mut arena,
+    )
+    testing::expect(c8.error == null && c8 != null && arena.expr_uses_result(c8.expr))
+}
+
+test "contract parser rejects invalid syntax" {
+    var arena = Carena{ .. }
+    let bad1: ?ContractClause!ParseClauseErr = parse_clause_line("//@", 1, 1, mut arena)
+    testing::expect(bad1.error != null)
+
+    let bad2: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ unknown_kw x > 0",
+        2,
+        1,
+        mut arena,
+    )
+    testing::expect(bad2.error != null)
+
+    let bad3: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ requires x ==",
+        3,
+        1,
+        mut arena,
+    )
+    testing::expect(bad3.error != null)
+
+    let bad4: ?ContractClause!ParseClauseErr = parse_clause_line(
+        "//@ effects warp_drive",
+        4,
+        1,
+        mut arena,
+    )
+    testing::expect(bad4.error != null)
+
+    let bad5: ?ContractClause!ParseClauseErr = parse_clause_line("//@ max_size", 5, 1, mut arena)
+    testing::expect(bad5.error != null)
+}
+
+test "smt bounds and json escaping" {
+    testing::expect(IntKind.I8.int_min_smt() == "(- 128)")
+    testing::expect(IntKind.I8.int_max_smt() == "127")
+    testing::expect(IntKind.U64.int_max_smt() == "18446744073709551615")
+    testing::expect(json_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd")
+}

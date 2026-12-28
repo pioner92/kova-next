@@ -1,0 +1,433 @@
+//! CLI entry point for `kprove` (Stage 1: verify, --json, diff).
+
+import std
+import std::stdout
+import kova_compiler::checked
+
+fn parse_u32_simple(s: String) ?u32 {
+    let bs: []u8 = s.bytes()
+    if bs.len() == 0 {
+        return null
+    }
+    var v: u32 = 0
+    for b in bs {
+        if b < '0' || b > '9' {
+            return null
+        }
+        v = v * 10 + u32(b - '0')
+    }
+    return v
+}
+
+fn (k: VerdictKind).severity_code() u8 {
+    match k {
+        VerdictKind.Proved => return 0
+        VerdictKind.Refuted => return 1
+        VerdictKind.Unknown => return 2
+        VerdictKind.Unsupported => return 3
+        VerdictKind.Error => return 4
+    }
+}
+
+fn (k: VerdictKind).label() String {
+    match k {
+        VerdictKind.Proved => return "proved"
+        VerdictKind.Refuted => return "refuted"
+        VerdictKind.Unknown => return "unknown"
+        VerdictKind.Unsupported => return "unsupported"
+        VerdictKind.Error => return "error"
+    }
+}
+
+fn (s: DiffStatus).label() String {
+    match s {
+        DiffStatus.Unchanged => return "unchanged"
+        DiffStatus.Improved => return "improved"
+        DiffStatus.Regression => return "regression"
+        DiffStatus.SignatureChanged => return "signature_changed"
+        DiffStatus.Added => return "added"
+        DiffStatus.Removed => return "removed"
+        DiffStatus.Unknown => return "unknown"
+    }
+}
+
+fn worse_code(a: u8, b: u8) u8 {
+    if a == 4 || b == 4 {
+        return 4
+    }
+    if a == 5 || b == 5 {
+        return 5
+    }
+    if a == 1 || b == 1 {
+        return 1
+    }
+    if a == 2 || b == 2 {
+        return 2
+    }
+    if a == 3 || b == 3 {
+        return 3
+    }
+    return 0
+}
+
+fn json_escape(s: String) String {
+    var out = ""
+    let bs: []u8 = s.bytes()
+    for i in 0..<bs.len() {
+        let b: u8 = bs[i]
+        if b == '"' {
+            out->append("\\\"")
+        } else if b == '\\' {
+            out->append("\\\\")
+        } else if b == '\n' {
+            out->append("\\n")
+        } else if b == '\r' {
+            out->append("\\r")
+        } else if b == '\t' {
+            out->append("\\t")
+        } else {
+            out->append(s[i..<(i + 1)])
+        }
+    }
+    return out
+}
+
+fn json_string_array(items: []String) String {
+    var out = "["
+    for i, item in items {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append("\"${json_escape(item)}\"")
+    }
+    out->append("]")
+    return out
+}
+
+fn json_model_object(items: []CounterexampleItem) String {
+    var out = "{"
+    for i, item in items {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append("\"${json_escape(item.name)}\":\"${json_escape(item.value)}\"")
+    }
+    out->append("}")
+    return out
+}
+
+fn (v: FnVerdict).format_verdict_json() String {
+    return "{\"file\":\"${json_escape(v.file)}\",\"line\":${v.line},\"col\":${v.col},\"function\":\"${json_escape(v.fn_name)}\",\"status\":\"${v.kind.label()}\",\"vc_kind\":\"${json_escape(v.vc_kind)}\",\"condition\":\"${json_escape(v.condition)}\",\"detail\":\"${json_escape(v.detail)}\",\"vcs_checked\":${v.vcs_checked},\"cache_hits\":${v.cache_hits},\"counterexample\":${json_model_object(v.model)}}"
+}
+
+fn (verdict: FnVerdict).emit_verdict(
+    json_mode: bool,
+    dump_smt: bool,
+    json_items: mut List<String>,
+    io: std::Io,
+) !std::IoError {
+    if json_mode {
+        json_items->push(verdict.format_verdict_json())
+        return
+    }
+    match verdict.kind {
+        VerdictKind.Proved => {
+            try stdout::print(
+                "PROVED ${verdict.file}:${verdict.line} ${verdict.fn_name} (${verdict.vcs_checked} VCs, ${verdict.cache_hits} cached)\n",
+                io,
+            )
+        }
+        VerdictKind.Refuted => {
+            try stdout::print(
+                "REFUTED ${verdict.file}:${verdict.line}:${verdict.col} in ${verdict.fn_name} [${verdict.vc_kind}]\n  condition: ${verdict.condition}\n",
+                io,
+            )
+            if verdict.detail.len() > 0 && verdict.detail != "counterexample found" {
+                try stdout::print("  detail: ${verdict.detail}\n", io)
+            }
+            if verdict.model.len() > 0 {
+                try stdout::print("  counterexample:\n", io)
+                for item in verdict.model {
+                    try stdout::print("    ${item.name} = ${item.value}\n", io)
+                }
+            }
+            if dump_smt && verdict.smt_script.len() > 0 {
+                try stdout::print("  --- smt ---\n${verdict.smt_script}  --- end ---\n", io)
+            }
+        }
+        VerdictKind.Unknown => {
+            try stdout::print(
+                "UNKNOWN ${verdict.file}:${verdict.line}:${verdict.col} in ${verdict.fn_name} [${verdict.vc_kind}]\n  condition: ${verdict.condition}\n  detail: ${verdict.detail}\n",
+                io,
+            )
+        }
+        VerdictKind.Unsupported => {
+            try stdout::print(
+                "UNSUPPORTED ${verdict.file}:${verdict.line}:${verdict.col} in ${verdict.fn_name}: ${verdict.detail}\n",
+                io,
+            )
+        }
+        VerdictKind.Error => {
+            try stdout::print(
+                "ERROR ${verdict.file}:${verdict.line}:${verdict.col} in ${verdict.fn_name}: ${verdict.detail}\n",
+                io,
+            )
+        }
+    }
+}
+
+pub fn verify_file(
+    file_path: String,
+    cfg: SmtConfig,
+    json_mode: bool,
+    dump_smt: bool,
+    json_items: mut List<String>,
+    io: std::Io,
+) u8!std::IoError {
+    let loaded: LoadResult = load_file(file_path, io)
+    match loaded {
+        LoadResult.Err => {
+            if json_mode {
+                json_items->push(
+                    "{\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"detail\":\"${json_escape(loaded.message)}\"}",
+                )
+            } else {
+                try stdout::print("ERROR ${file_path}: ${loaded.message}\n", io)
+            }
+            return 4
+        }
+        LoadResult.Ok => {
+            let unit: LoadedUnit = own loaded.unit
+            let bound: BoundContracts = unit.bind_contracts()
+            if bound.errors.len() > 0 {
+                for err in bound.errors {
+                    if json_mode {
+                        json_items->push(
+                            "{\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"detail\":\"${json_escape(err)}\"}",
+                        )
+                    } else {
+                        try stdout::print("ERROR ${err}\n", io)
+                    }
+                }
+                return 4
+            }
+            var worst: u8 = 0
+            var item_count: usize = 0
+
+            let struct_verdicts: List<FnVerdict> = unit.check_struct_max_sizes(bound)
+            for sv in struct_verdicts {
+                item_count += 1
+                worst = worse_code(worst, sv.kind.severity_code())
+                try sv.emit_verdict(json_mode, dump_smt, mut json_items, io)
+            }
+
+            let all_fns: []checked::Function = unit.module.function_rows()
+            for row_idx, f in all_fns {
+                if f.in_std || f.loc == null {
+                    continue
+                }
+                let ffile: String = String.over(unit.module.text(f.file)).clone()
+                if ffile != unit.path {
+                    continue
+                }
+                item_count += 1
+                let verdict: FnVerdict = unit.verify_function(bound, row_idx, cfg, io)
+                worst = worse_code(worst, verdict.kind.severity_code())
+                try verdict.emit_verdict(json_mode, dump_smt, mut json_items, io)
+            }
+            if item_count == 0 {
+                if json_mode {
+                    json_items->push(
+                        "{\"file\":\"${json_escape(file_path)}\",\"status\":\"error\",\"detail\":\"no functions or annotated structs found to verify\"}",
+                    )
+                } else {
+                    try stdout::print(
+                        "ERROR ${file_path}: no functions or annotated structs found to verify\n",
+                        io,
+                    )
+                }
+                return 4
+            }
+            return worst
+        }
+    }
+}
+
+fn run_diff(
+    old_path: String,
+    new_path: String,
+    cfg: SmtConfig,
+    json_mode: bool,
+    io: std::Io,
+) u8!std::IoError {
+    let old_loaded: LoadResult = load_file(old_path, io)
+    let old_unit: LoadedUnit
+    match old_loaded {
+        LoadResult.Err => {
+            try stdout::print("ERROR ${old_path}: ${old_loaded.message}\n", io)
+            return 4
+        }
+        LoadResult.Ok => old_unit = own old_loaded.unit
+    }
+    let new_loaded: LoadResult = load_file(new_path, io)
+    let new_unit: LoadedUnit
+    match new_loaded {
+        LoadResult.Err => {
+            try stdout::print("ERROR ${new_path}: ${new_loaded.message}\n", io)
+            return 4
+        }
+        LoadResult.Ok => new_unit = own new_loaded.unit
+    }
+    let old_bound: BoundContracts = old_unit.bind_contracts()
+    let new_bound: BoundContracts = new_unit.bind_contracts()
+    if old_bound.errors.len() > 0 || new_bound.errors.len() > 0 {
+        for e in old_bound.errors {
+            try stdout::print("ERROR ${e}\n", io)
+        }
+        for e in new_bound.errors {
+            try stdout::print("ERROR ${e}\n", io)
+        }
+        return 4
+    }
+
+    let reports: List<FnDiffReport> = old_unit.diff_units(old_bound, new_unit, new_bound, cfg, io)
+    var rc: u8 = 0
+    for r in reports {
+        if (
+            r.status == DiffStatus.Regression
+            || r.status == DiffStatus.Removed
+            || r.status == DiffStatus.SignatureChanged
+        ) {
+            rc = worse_code(rc, 5)
+        } else if r.status == DiffStatus.Unknown {
+            rc = worse_code(rc, 2)
+        }
+    }
+    if json_mode {
+        var out = "{\"mode\":\"diff\",\"old\":\"${json_escape(old_path)}\",\"new\":\"${json_escape(new_path)}\",\"exit_code\":${rc},\"functions\":["
+        for i, r in reports {
+            if i > 0 {
+                out->append(",")
+            }
+            out->append(
+                "{\"function\":\"${json_escape(r.fn_name)}\",\"status\":\"${r.status.label()}\",\"reason\":\"${json_escape(r.reason)}\",\"old_requires\":${json_string_array(r.old_requires)},\"new_requires\":${json_string_array(r.new_requires)},\"old_ensures\":${json_string_array(r.old_ensures)},\"new_ensures\":${json_string_array(r.new_ensures)},\"counterexample\":${json_model_object(r.model)}}",
+            )
+        }
+        out->append("]}\n")
+        try stdout::print(out, io)
+        return rc
+    }
+
+    for r in reports {
+        if r.status == DiffStatus.Unchanged {
+            try stdout::print("UNCHANGED fn ${r.fn_name}\n", io)
+        } else if r.status == DiffStatus.Improved {
+            try stdout::print("IMPROVED fn ${r.fn_name}: ${r.reason}\n", io)
+            for c in r.old_requires {
+                try stdout::print("  - //@ ${c}\n", io)
+            }
+            for c in r.new_requires {
+                try stdout::print("  + //@ ${c}\n", io)
+            }
+            for c in r.old_ensures {
+                try stdout::print("  - //@ ${c}\n", io)
+            }
+            for c in r.new_ensures {
+                try stdout::print("  + //@ ${c}\n", io)
+            }
+        } else if r.status == DiffStatus.Regression {
+            try stdout::print("CONTRACT_REGRESSION fn ${r.fn_name}: ${r.reason}\n", io)
+            for c in r.old_requires {
+                try stdout::print("  old: //@ ${c}\n", io)
+            }
+            for c in r.new_requires {
+                try stdout::print("  new: //@ ${c}\n", io)
+            }
+            for c in r.old_ensures {
+                try stdout::print("  old: //@ ${c}\n", io)
+            }
+            for c in r.new_ensures {
+                try stdout::print("  new: //@ ${c}\n", io)
+            }
+            if r.model.len() > 0 {
+                try stdout::print("  counterexample:\n", io)
+                for item in r.model {
+                    try stdout::print("    ${item.name} = ${item.value}\n", io)
+                }
+            }
+        } else {
+            try stdout::print("${r.status.label()} fn ${r.fn_name}: ${r.reason}\n", io)
+        }
+    }
+    return rc
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    var timeout_sec: u32 = 5
+    var use_cache: bool = true
+    var dump_smt: bool = false
+    var json_mode: bool = false
+    var diff_mode: bool = false
+    var files = List<String>.new()
+    var i: usize = 1
+    if i < args.len() && args[i] == "diff" {
+        diff_mode = true
+        i += 1
+    }
+    for i < args.len() {
+        let a: String = args[i]
+        if a.starts_with("--timeout=") {
+            let parsed: ?u32 = parse_u32_simple(a.trim_prefix("--timeout="))
+            if parsed == null || parsed == 0 {
+                try stdout::print("ERROR invalid --timeout value: ${a}\n", io)
+                return 4
+            }
+            timeout_sec = parsed
+        } else if a == "--no-cache" {
+            use_cache = false
+        } else if a == "--dump-smt" {
+            dump_smt = true
+        } else if a == "--json" {
+            json_mode = true
+        } else {
+            files->push(a.clone())
+        }
+        i += 1
+    }
+    let cfg: SmtConfig = init_smt_config(timeout_sec, use_cache, io)
+    if diff_mode {
+        if files.len() != 2 {
+            try stdout::print(
+                "usage: kprove diff [--timeout=5] [--no-cache] [--json] <old.kova> <new.kova>\n",
+                io,
+            )
+            return 4
+        }
+        return try run_diff(files[0], files[1], cfg, json_mode, io)
+    }
+    if files.len() == 0 {
+        try stdout::print(
+            "usage: kprove [--timeout=5] [--no-cache] [--json] [--dump-smt] <file.kova>...\n",
+            io,
+        )
+        return 4
+    }
+    var overall: u8 = 0
+    var json_items = List<String>.new()
+    for f in files {
+        let rc: u8 = try verify_file(f, cfg, json_mode, dump_smt, mut json_items, io)
+        overall = worse_code(overall, rc)
+    }
+    if json_mode {
+        var out = "{\"mode\":\"verify\",\"exit_code\":${overall},\"results\":["
+        for idx, item in json_items {
+            if idx > 0 {
+                out->append(",")
+            }
+            out->append(item)
+        }
+        out->append("]}\n")
+        try stdout::print(out, io)
+    }
+    return overall
+}

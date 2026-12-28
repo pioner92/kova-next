@@ -1,0 +1,127 @@
+import std
+import multi_kova::m17
+import multi_kova::m18
+import multi_kova::m19
+
+pub enum Mode20 implements std::Equality {
+    Fast,
+    Checked,
+    Strict,
+    Archive,
+}
+
+pub struct Record20 {
+    pub id: u64,
+    pub weight: u64,
+    pub mode: Mode20,
+    pub label: String,
+}
+
+pub struct Summary20 {
+    pub total: u64,
+    pub max_val: u64,
+    pub count: usize,
+    pub digest: u64,
+}
+
+pub fn (r: Record20).score(factor: u64) u64 {
+    var bonus: u64 = 1
+    match r.mode {
+        Mode20.Fast => bonus = 3
+        Mode20.Checked => bonus = 7
+        Mode20.Strict => bonus = 13
+        Mode20.Archive => bonus = 19
+    }
+    return (r.id *% bonus) +% (r.weight *% factor) +% u64(r.label.len())
+}
+
+pub fn build_records_20(seed: u64, n: usize) List<Record20> {
+    var out = List<Record20>.new()
+    out->reserve(n)
+    var s: u64 = seed ^ 11400714819323356865
+    for k in 0..<n {
+        s ^= s >> 12
+        s ^= s << 25
+        s ^= s >> 27
+        let v: u64 = s *% 0x2545F4914F6CDD1D
+        let m: Mode20
+        match v & 3 {
+            0 => m = Mode20.Fast
+            1 => m = Mode20.Checked
+            2 => m = Mode20.Strict
+            _ => m = Mode20.Archive
+        }
+        let bucket: u64 = (v >> 4) & 15
+        out->push(
+            Record20{
+                id: u64(k) +% 1,
+                weight: (v >> 8) & 1023,
+                mode: m,
+                label: "m20-item-${bucket}",
+            },
+        )
+    }
+    return out
+}
+
+pub fn summarize_20(items: []Record20, factor: u64) Summary20 {
+    var total: u64 = 0
+    var max_val: u64 = 0
+    var digest: u64 = 20000060
+    var by_label = Map<String, u64>.new()
+    for r in items {
+        let sc: u64 = r.score(factor)
+        total +%= sc
+        if sc > max_val {
+            max_val = sc
+        }
+        digest = (digest *% 1315423911) ^ sc
+        let cur: ?mut u64 = mut by_label->get(r.label)
+        if cur == null {
+            by_label->put(r.label.clone(), sc)
+        } else {
+            cur.* +%= sc
+        }
+    }
+    for e in by_label.entries() {
+        digest ^= e.value *% u64(e.key.len())
+    }
+    return Summary20{ total: total, max_val: max_val, count: items.len(), digest: digest }
+}
+
+pub fn transform_slice_20(xs: []u64) List<u64> {
+    var out = List<u64>.new()
+    out->reserve(xs.len())
+    var prev: u64 = 343
+    for x in xs {
+        let next: u64 = (x ^ (prev >> 3)) +% 267
+        out->push(next)
+        prev = next
+    }
+    out->sort()
+    return out
+}
+
+pub fn leaf_m20(seed: u64, limit: usize) u64 {
+    let items: List<Record20> = build_records_20(seed, limit)
+    let sum: Summary20 = summarize_20(items, 23)
+    var raw = List<u64>.new()
+    raw->reserve(limit)
+    for idx in 0..<limit {
+        raw->push((sum.digest +% u64(idx) *% 31) ^ seed)
+    }
+    let sorted: List<u64> = transform_slice_20(raw)
+    var acc: u64 = sum.total ^ sum.max_val ^ sum.digest
+    if sorted.len() > 0 {
+        acc +%= sorted[0] ^ sorted[sorted.len() - 1]
+    }
+    return acc
+}
+
+pub fn step_m20(seed: u64, limit: usize) u64 {
+    var acc: u64 = leaf_m20(seed, limit)
+    acc = (acc *% 31) +% m17::leaf_m17(seed +% 20, 8)
+    acc = (acc *% 31) +% m18::leaf_m18(seed +% 20, 8)
+    acc = (acc *% 31) +% m19::leaf_m19(seed +% 20, 8)
+    return acc
+}

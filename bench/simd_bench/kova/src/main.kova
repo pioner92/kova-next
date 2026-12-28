@@ -1,0 +1,111 @@
+import std
+import std::stdout
+
+fn sum_scalar(xs: []u32) u32 {
+    var acc: u32 = 0
+    for x in xs {
+        acc +%= x
+    }
+    return acc
+}
+
+fn sum_simd_128(xs: []u32) u32 {
+    var v0 = u32x4.filled(0)
+    var v1 = u32x4.filled(0)
+    let n: usize = xs.len()
+    let whole8: usize = n - (n % 8)
+    var i: usize = 0
+    for i < whole8 {
+        v0 +%= u32x4.load(xs[i..<(i + 4)])
+        v1 +%= u32x4.load(xs[(i + 4)..<(i + 8)])
+        i += 8
+    }
+    var acc: u32 = u32.wrap((v0 +% v1).sum())
+    for i < n {
+        acc +%= xs[i]
+        i += 1
+    }
+    return acc
+}
+
+fn sum_simd_chunks(xs: []u32) u32 {
+    var v = u32x4.filled(0)
+    let whole: usize = xs.len() - (xs.len() % 4)
+    for part in xs[0..<whole].chunks(4) {
+        v +%= u32x4.load(part)
+    }
+    v +%= u32x4.load_padded(xs[whole..], 0)
+    return u32.wrap(v.sum())
+}
+
+fn dot_scalar(a: []u32, b: []u32) u32 {
+    var acc: u32 = 0
+    let n: usize = a.len()
+    var i: usize = 0
+    for i < n {
+        acc +%= a[i] *% b[i]
+        i += 1
+    }
+    return acc
+}
+
+fn dot_simd(a: []u32, b: []u32) u32 {
+    var v0 = u32x4.filled(0)
+    var v1 = u32x4.filled(0)
+    let n: usize = a.len()
+    let whole8: usize = n - (n % 8)
+    var i: usize = 0
+    for i < whole8 {
+        v0 +%= u32x4.load(a[i..<(i + 4)]) *% u32x4.load(b[i..<(i + 4)])
+        v1 +%= u32x4.load(a[(i + 4)..<(i + 8)]) *% u32x4.load(b[(i + 4)..<(i + 8)])
+        i += 8
+    }
+    var acc: u32 = u32.wrap((v0 +% v1).sum())
+    for i < n {
+        acc +%= a[i] *% b[i]
+        i += 1
+    }
+    return acc
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let n: usize = 1000003
+    let passes: usize = 60
+    var a = List<u32>.new()
+    var b = List<u32>.new()
+    a->reserve(n)
+    b->reserve(n)
+    var s: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..<n {
+        s ^= s >> 12
+        s ^= s << 25
+        s ^= s >> 27
+        let r: u64 = s *% 0x2545F4914F6CDD1D
+        a->push(u32.wrap(r))
+        b->push(u32.wrap(r >> 32))
+    }
+    let mode: String = args[1]
+    var out: u32 = 0
+    if mode == "sum-scalar" {
+        for p in 0..<passes {
+            out +%= sum_scalar(a) +% u32.wrap(p)
+        }
+    } else if mode == "sum-simd" {
+        for p in 0..<passes {
+            out +%= sum_simd_128(a) +% u32.wrap(p)
+        }
+    } else if mode == "sum-chunks" {
+        for p in 0..<passes {
+            out +%= sum_simd_chunks(a) +% u32.wrap(p)
+        }
+    } else if mode == "dot-scalar" {
+        for p in 0..<passes {
+            out +%= dot_scalar(a, b) +% u32.wrap(p)
+        }
+    } else if mode == "dot-simd" {
+        for p in 0..<passes {
+            out +%= dot_simd(a, b) +% u32.wrap(p)
+        }
+    }
+    try stdout::print("${mode}=${out}\n", io)
+}

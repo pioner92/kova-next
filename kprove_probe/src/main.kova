@@ -1,0 +1,274 @@
+import std
+import std::fs
+import std::mem
+import std::stdout
+import kova_compiler::checked
+import kova_compiler::checker
+import kova_compiler::diag
+import kova_compiler::host
+import kova_compiler::image
+import kova_compiler::lexer
+import kova_compiler::parser
+import kova_compiler::seam
+import kova_compiler::std_assets
+import kova_compiler::store
+import kova_compiler::tables
+import kova_compiler::target
+
+struct PrefixTemplates implements checker::StdTemplates {
+    callbacks: Map<u32, List<tables::PrefixEntry>> = Map<u32, List<tables::PrefixEntry>>.new(),
+    expressions: ?seam::PrefixExpressions = null,
+}
+
+fn (t: PrefixTemplates).callback_entries(slot: u32) []tables::PrefixEntry in t {
+    let rows: ?List<tables::PrefixEntry> = t.callbacks.get(slot)
+    if rows == null {
+        return []
+    }
+    return rows[0..]
+}
+
+fn (t: PrefixTemplates).expression(offset: u32) ?checked::ExprId {
+    if t.expressions == null {
+        return null
+    }
+    return t.expressions.expression(offset)
+}
+
+fn (t: mut PrefixTemplates)->load(
+    m: mut checked::Module,
+    library: tables::Prefix,
+    slot: u32,
+    pack: ?std_assets::Pack,
+) ?checked::Function {
+    let objects: []u8 = library.section(std_assets::PrefixSection.Objects)
+    let template: []u8!tables::RowError = library.row(
+        std_assets::PrefixSection.Templates,
+        usize(slot),
+        tables::row_kind("?checker.std_prefix.Template"),
+    )
+    if template.error != null {
+        return null
+    }
+    let stub: []u8!tables::RowError = library.row(
+        std_assets::PrefixSection.Stubs,
+        usize(slot),
+        tables::row_kind("checked.Function"),
+    )
+    if stub.error != null {
+        return null
+    }
+    let row: ?seam::PrefixRead!seam::WireError = seam::read_unpacked_function(
+        mut m,
+        objects,
+        stub,
+        template,
+        [],
+        pack,
+    )
+    if row.error != null || row == null {
+        return null
+    }
+    if row.entries.len() != 0 {
+        t.callbacks->put(slot, row.entries.clone())
+    }
+    t.expressions = own row.expressions
+    return row.function
+}
+
+fn format_type(m: checked::Module, lib: ?tables::Prefix, ty: checked::Type) String {
+    if ty == checked::TYPE_U8 {
+        return "u8"
+    }
+    if ty == checked::TYPE_U16 {
+        return "u16"
+    }
+    if ty == checked::TYPE_U32 {
+        return "u32"
+    }
+    if ty == checked::TYPE_U64 {
+        return "u64"
+    }
+    if ty == checked::USIZE {
+        return "usize"
+    }
+    if ty == checked::TYPE_I8 {
+        return "i8"
+    }
+    if ty == checked::TYPE_I16 {
+        return "i16"
+    }
+    if ty == checked::TYPE_I32 {
+        return "i32"
+    }
+    if ty == checked::TYPE_I64 {
+        return "i64"
+    }
+    if ty == checked::ISIZE {
+        return "isize"
+    }
+    if ty == checked::BOOL {
+        return "bool"
+    }
+    if ty == checked::STRING {
+        return "String"
+    }
+    if ty == checked::VOID {
+        return "void"
+    }
+    let decl: ?checked::TypeDecl = m.declaration(ty)
+    if decl != null {
+        if decl.slice != null {
+            return "[]${format_type(m, lib, decl.slice)}"
+        }
+        return String.over(m.text(decl.name)).clone()
+    }
+    let idx: ?u32 = ty.named_index()
+    if idx != null && lib != null {
+        let row: tables::TypeRow!tables::RowError = lib.type_row(idx)
+        if row.error == null {
+            return row.name.clone()
+        }
+    }
+    return "type#${ty.word()}"
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 {
+        try stdout::print(
+            "usage: kprove_probe <kova-runtime-dir> <file1.kova> [file2.kova...]\n",
+            io,
+        )
+        return
+    }
+    let runtime_dir: String = args[1]
+    let path: String = args[2]
+    var reader: fs::FileReader = try fs::FileReader.open(path, io)
+    let text: String = try reader->read_all(16 * 1024 * 1024, io)
+
+    // 1. Lexer comments (check //@ extraction with byte offsets + line/col)
+    var src_for_lines = diag::Source.init(path.clone(), text.clone())
+    src_for_lines->find_lines()
+    let lexed: lexer::Lexed = lexer::tokenize(text)
+    try stdout::print("=== //@ COMMENTS ===\n", io)
+    for c in lexed.comments {
+        let raw: String = text[usize(c.start)..<usize(c.end)]
+        if raw.starts_with("//@") {
+            let lc: diag::LineCol = src_for_lines.line_col(c.start)
+            try stdout::print("line ${lc.line}:${lc.col} [${c.start}..${c.end}] ${raw}\n", io)
+        }
+    }
+
+    // 2. Load installed std-prefix.image
+    let inv: std_assets::Inventory = try std_assets::inventory(runtime_dir, io)
+    let machine: target::Target = host::running_target()
+    let stamp: store::Key = std_assets::prefix_stamp(inv.build, machine, machine, null, [])
+    let bytes: image::Backing = try std_assets::read_asset(
+        "${runtime_dir}/${std_assets::PREFIX_IMAGE}",
+        io,
+    )
+    let opened: tables::Prefix!tables::RowError = tables::Prefix.decode(
+        own bytes,
+        stamp,
+        inv.paths(),
+    )
+    if opened.error != null {
+        try stdout::print("PREFIX DECODE ERROR\n", io)
+        return
+    }
+    let library: tables::Prefix = own opened
+
+    // 3. Parse + typecheck into checked::Module
+    var sources = List<diag::Source>.new()
+    for arg_i in 2..<args.len() {
+        let p: String = args[arg_i]
+        var r: fs::FileReader = try fs::FileReader.open(p, io)
+        let t: String = try r->read_all(16 * 1024 * 1024, io)
+        var s = diag::Source.init(p.clone(), own t)
+        s.source_index = arg_i - 2
+        sources->push(own s)
+    }
+    var diags = diag::DiagnosticList{ .. }
+    var units: List<tables::Unit>!parser::Error = checker::read_units(mut sources, mut diags)
+    if units.error != null {
+        try stdout::print("PARSE ERROR\n", io)
+        return
+    }
+
+    let request = tables::Request{
+        build_for: machine,
+        require_std: true,
+        export_facts: true,
+        emit: true,
+        builds: true,
+        std_modules: library.std_files().modules().clone(),
+        ..
+    }
+    var inventory = checker::CheckInventory{ .. }
+    var program = checker::PackageImage.new(true, true)
+    var templates = PrefixTemplates{ .. }
+    var typed = checker::Typed.new()
+    let gap: ?tables::CheckGap!tables::RowError = checker::check_package(
+        mut units,
+        request,
+        List<?tables::ForeignHeader>.new(),
+        false,
+        own library,
+        mut diags,
+        mut inventory,
+        mut program,
+        mut templates,
+        mut typed,
+    )
+    if gap.error != null {
+        try stdout::print("ROW ERROR\n", io)
+        return
+    }
+    if gap != null {
+        try stdout::print("CHECK GAP: ${gap.reason}\n", io)
+    }
+    for d in diags.items {
+        try stdout::print("DIAG ${d.file}:${d.line}: ${d.message}\n", io)
+    }
+
+    try stdout::print(
+        "=== CHECKED FUNCTIONS (keep=${program.keep}, bodies=${program.module.bodies.body_count()}) ===\n",
+        io,
+    )
+    let saved_lib: ?tables::Prefix = mem::replace(mut program.library, null)
+    let finished: ?checked::Module = (own program).finish()
+    if finished == null {
+        try stdout::print("FINISH RETURNED NULL\n", io)
+        return
+    }
+    let m: checked::Module = own finished
+    for f in m.function_rows() {
+        if f.in_std {
+            continue
+        }
+        let name = String.over(m.text(f.name))
+        let body: checked::Body = m.bodies.body(f.body)
+        var line: u32 = 0
+        if f.loc != null {
+            line = f.loc.line
+        }
+        var sig = ""
+        for i in 0..<f.params {
+            let loc: checked::Local = m.bodies.local(body, i)
+            let pname = String.over(m.text(loc.name))
+            let pty: String = format_type(m, saved_lib, loc.type)
+            if i > 0 {
+                sig->append(", ")
+            }
+            sig->append("${pname}: ${pty}")
+        }
+        var ret_s = "void"
+        if f.ret != null {
+            ret_s = format_type(m, saved_lib, f.ret)
+        }
+        try stdout::print(
+            "fn ${name}(${sig}) -> ${ret_s} @ line ${line} (locals=${body.locals.count}, stmts=${body.stmts.count}, erred=${body.erred})\n",
+            io,
+        )
+    }
+}
