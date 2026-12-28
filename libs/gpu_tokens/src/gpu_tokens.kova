@@ -43,10 +43,8 @@ pub struct RenderPassToken {
 //@ no_panic
 //@ effects pure
 //@ ensures result.error == null ==> (result.slot < MAX_IN_FLIGHT && result.id == ring.frame_seq && !result.committed && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
-//@ ensures (result.error == null && result.slot == 0) ==> (!old(ring.slot0_busy) && ring.slot0_busy && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
-//@ ensures (result.error == null && result.slot == 1) ==> (!old(ring.slot1_busy) && ring.slot1_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot2_busy == old(ring.slot2_busy))
-//@ ensures (result.error == null && result.slot == 2) ==> (!old(ring.slot2_busy) && ring.slot2_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy))
-//@ ensures result.error != null ==> (result.error == GpuError.RingFull && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq))
+//@ ensures result.error == null ==> (!old(ring.busy)[result.slot] && ring.busy[result.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != result.slot ==> ring.busy[i] == old(ring.busy[i]))))
+//@ ensures result.error != null ==> (result.error == GpuError.RingFull && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq))
 pub fn (ring: mut FrameRingState)->begin_command_buffer() CommandBufferToken!GpuError {
     let slot: ?usize = ring->acquire_frame_slot()
     if slot == null {
@@ -113,10 +111,8 @@ pub fn (cmd: CommandBufferToken).commit_command_buffer() u64 {
 //@ effects pure
 //@ consumes cmd
 //@ ensures result ==> cmd.slot < MAX_IN_FLIGHT
-//@ ensures cmd.slot == 0 ==> (!ring.slot0_busy && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
-//@ ensures cmd.slot == 1 ==> (!ring.slot1_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot2_busy == old(ring.slot2_busy))
-//@ ensures cmd.slot == 2 ==> (!ring.slot2_busy && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy))
-//@ ensures cmd.slot >= MAX_IN_FLIGHT ==> (!result && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures cmd.slot < MAX_IN_FLIGHT ==> (!ring.busy[cmd.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != cmd.slot ==> ring.busy[i] == old(ring.busy[i]))))
+//@ ensures cmd.slot >= MAX_IN_FLIGHT ==> (!result && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
 //@ ensures ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq)
 pub fn (cmd: CommandBufferToken).abort_command_buffer(ring: mut FrameRingState) bool {
     return ring->complete_frame_slot(cmd.slot)
@@ -131,7 +127,7 @@ pub fn (cmd: CommandBufferToken).abort_command_buffer(ring: mut FrameRingState) 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures fail_mid_frame ==> (result.error != null && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures fail_mid_frame ==> (result.error != null && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
 //@ ensures result.error == null ==> (!fail_mid_frame && result == draw_count && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
 pub fn (ring: mut FrameRingState)->submit_verified_frame(
     draw_count: u32,

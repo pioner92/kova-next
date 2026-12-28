@@ -1,0 +1,1648 @@
+//! Verified Batch Kova-11 domain policies (ABI v13 — 100% zero-Backlog-collision modules):
+//!   1. `app_map/search.rs` (AG-331): ASCII suffix stemmer, `f64` word nearness (`1.0 / 0.9 /
+//!      0.7 / 0.0`), 80-word stop-word filter, object-stem classifier, disjoint-object penalty
+//!      (`0.7`), and `WORTH_SHOWING` (`0.55`) cutoff.
+//!   2. `text_likeness.rs`: `f64` Dice-Sorensen similarity coefficient (`[0.0, 1.0]` proved)
+//!      and `ALIKE_FROM` (`0.35`) threshold predicate.
+//!   3. `ideas/rules.rs` & `ideas/types.rs` (I-10, I-11, S-2, S-3, S-5, P-5): idea ownership,
+//!      state-transition reason rules, user-words history preservation (`rewrite`), and deleted
+//!      ticket state retention (`lost_ticket`).
+//!   4. `tool_policy/missing.rs` (S-38, BW-12, LB-150): MCP tool refusal & authorization verdict
+//!      engine composing directly with proved `authority.kova` and `tool_catalog.kova`.
+//!   5. `knowledge/prompt_links.rs` (LB-12, LB-109, LB-117): zero-alloc `{{prompt:name}}` byte
+//!      scanner, Markdown fence classifier (`Stmt.Each`), filled-character cap guard, and
+//!      verified recursive prompt-inclusion cycle detector over `[4]u32` (`PromptChain4`).
+//!   6. `notices/words.rs` (HM-87, HM-88): zero-alloc UUID validator/redactor over `[36]bool`
+//!      (`UuidDashMask` + `Stmt.Each`), agent-notice aggregation planner, command-duration
+//!      breakdown, provider display classifier, and turn/run/review notice classifiers.
+//!   7. `teams/router.rs`: best-specificity conditional route selector (`Stmt.Each`), branch
+//!      assignment validator, and inter-step message route validator.
+
+import std
+
+// ── Shared byte-level helpers (no_alloc, no_panic, pure) ────────────────────────────────────
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70))
+fn b11_is_hex_ascii(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 97 && b <= 122)
+fn b11_is_ascii_lower(b: u8) bool {
+    return b >= 97 && b <= 122
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b11_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b11_eq_bytes(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() < prefix.len() ==> !result
+fn b11_starts_with(bs: []u8, prefix: []u8) bool {
+    let pn: usize = prefix.len()
+    if bs.len() < pn {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if bs[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires a_len <= a.len() && b_len <= b.len()
+//@ ensures a_len != b_len ==> !result
+fn b11_eq_prefix(a: []u8, a_len: usize, b: []u8, b_len: usize) bool {
+    if a_len != b_len {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= a_len
+    //@ decreases a_len - i
+    for i < a_len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires long_len <= long_bs.len() && short_len <= short_bs.len()
+//@ ensures long_len < short_len ==> !result
+fn b11_prefix_starts_with(long_bs: []u8, long_len: usize, short_bs: []u8, short_len: usize) bool {
+    if long_len < short_len {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= short_len
+    //@ decreases short_len - i
+    for i < short_len {
+        if long_bs[i] != short_bs[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// ── 1. app_map/search.rs (AG-331) ───────────────────────────────────────────────────────────
+
+/// Exact byte-length after suffix stripping (`["ing", "ed", "es", "s", "e"]`, keeping >= 3 bytes).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= word.len()
+//@ ensures word.len() >= 3 ==> result >= 3
+//@ ensures word.len() < 4 ==> result == word.len()
+pub fn app_map_stem_len(word: []u8) usize {
+    let n: usize = word.len()
+    if n >= 6 && word[n - 3] == 105 && word[n - 2] == 110 && word[n - 1] == 103 {
+        return n - 3
+    }
+    if n >= 5 && word[n - 2] == 101 && word[n - 1] == 100 {
+        return n - 2
+    }
+    if n >= 5 && word[n - 2] == 101 && word[n - 1] == 115 {
+        return n - 2
+    }
+    if n >= 4 && word[n - 1] == 115 {
+        return n - 1
+    }
+    if n >= 4 && word[n - 1] == 101 {
+        return n - 1
+    }
+    return n
+}
+
+/// Overflow-free exact check for `short_len * 5 >= long_len * 3` across all `usize`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires short_len <= long_len
+//@ ensures short_len < 4 ==> !result
+fn b11_prefix_ratio_ok(short_len: usize, long_len: usize) bool {
+    if short_len < 4 {
+        return false
+    }
+    let q: usize = long_len / 5
+    let r: usize = long_len % 5
+    let need: usize = q * 3 + (r * 3 + 4) / 5
+    return short_len >= need
+}
+
+pub const B11_APP_MAP_NEAR_EXACT: f64 = 1.0
+pub const B11_APP_MAP_NEAR_STEM: f64 = 0.9
+pub const B11_APP_MAP_NEAR_PREFIX: f64 = 0.7
+pub const B11_APP_MAP_NEAR_NONE: f64 = 0.0
+
+/// AG-331 `app_map/search::nearness`: `1.0` exact, `0.9` same stem, `0.7` prefix (>= 4, >= 3/5),
+/// `0.0` otherwise.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.is_finite()
+//@ ensures result >= 0.0 && result <= 1.0
+//@ ensures result == 0.0 || result == 1.0 || (result >= 0.69 && result <= 0.71) || (result >= 0.89 && result <= 0.91)
+pub fn app_map_word_nearness(a: []u8, b: []u8) f64 {
+    if b11_eq_bytes(a, b) {
+        return B11_APP_MAP_NEAR_EXACT
+    }
+    let sa: usize = app_map_stem_len(a)
+    let sb: usize = app_map_stem_len(b)
+    if b11_eq_prefix(a, sa, b, sb) {
+        return B11_APP_MAP_NEAR_STEM
+    }
+    if sa < sb {
+        if b11_prefix_ratio_ok(sa, sb) && b11_prefix_starts_with(b, sb, a, sa) {
+            return B11_APP_MAP_NEAR_PREFIX
+        }
+        return B11_APP_MAP_NEAR_NONE
+    }
+    if b11_prefix_ratio_ok(sb, sa) && b11_prefix_starts_with(a, sa, b, sb) {
+        return B11_APP_MAP_NEAR_PREFIX
+    }
+    return B11_APP_MAP_NEAR_NONE
+}
+
+/// AG-331 stop-word filter for lowercase ASCII words (`app_map/search::EMPTY`, 80 words).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures word.len() == 0 || word.len() > 8 ==> !result
+pub fn app_map_is_empty_word(word: []u8) bool {
+    let n: usize = word.len()
+    if n == 1 {
+        let b0: u8 = word[0]
+        return b0 == 97 || b0 == 105
+    }
+    if n == 2 {
+        return (
+            b11_eq_bytes(word, "an".bytes())
+            || b11_eq_bytes(word, "as".bytes())
+            || b11_eq_bytes(word, "at".bytes())
+            || b11_eq_bytes(word, "be".bytes())
+            || b11_eq_bytes(word, "by".bytes())
+            || b11_eq_bytes(word, "do".bytes())
+            || b11_eq_bytes(word, "go".bytes())
+            || b11_eq_bytes(word, "if".bytes())
+            || b11_eq_bytes(word, "in".bytes())
+            || b11_eq_bytes(word, "is".bytes())
+            || b11_eq_bytes(word, "it".bytes())
+            || b11_eq_bytes(word, "me".bytes())
+            || b11_eq_bytes(word, "my".bytes())
+            || b11_eq_bytes(word, "of".bytes())
+            || b11_eq_bytes(word, "on".bytes())
+            || b11_eq_bytes(word, "or".bytes())
+            || b11_eq_bytes(word, "so".bytes())
+            || b11_eq_bytes(word, "to".bytes())
+            || b11_eq_bytes(word, "us".bytes())
+            || b11_eq_bytes(word, "we".bytes())
+        )
+    }
+    if n == 3 {
+        return (
+            b11_eq_bytes(word, "and".bytes())
+            || b11_eq_bytes(word, "any".bytes())
+            || b11_eq_bytes(word, "are".bytes())
+            || b11_eq_bytes(word, "can".bytes())
+            || b11_eq_bytes(word, "for".bytes())
+            || b11_eq_bytes(word, "get".bytes())
+            || b11_eq_bytes(word, "has".bytes())
+            || b11_eq_bytes(word, "how".bytes())
+            || b11_eq_bytes(word, "its".bytes())
+            || b11_eq_bytes(word, "let".bytes())
+            || b11_eq_bytes(word, "our".bytes())
+            || b11_eq_bytes(word, "the".bytes())
+            || b11_eq_bytes(word, "use".bytes())
+            || b11_eq_bytes(word, "who".bytes())
+            || b11_eq_bytes(word, "why".bytes())
+            || b11_eq_bytes(word, "you".bytes())
+            || b11_eq_bytes(word, "see".bytes())
+            || b11_eq_bytes(word, "app".bytes())
+            || b11_eq_bytes(word, "set".bytes())
+        )
+    }
+    if n == 4 {
+        return (
+            b11_eq_bytes(word, "does".bytes())
+            || b11_eq_bytes(word, "from".bytes())
+            || b11_eq_bytes(word, "give".bytes())
+            || b11_eq_bytes(word, "have".bytes())
+            || b11_eq_bytes(word, "into".bytes())
+            || b11_eq_bytes(word, "make".bytes())
+            || b11_eq_bytes(word, "some".bytes())
+            || b11_eq_bytes(word, "that".bytes())
+            || b11_eq_bytes(word, "them".bytes())
+            || b11_eq_bytes(word, "then".bytes())
+            || b11_eq_bytes(word, "they".bytes())
+            || b11_eq_bytes(word, "this".bytes())
+            || b11_eq_bytes(word, "want".bytes())
+            || b11_eq_bytes(word, "what".bytes())
+            || b11_eq_bytes(word, "when".bytes())
+            || b11_eq_bytes(word, "will".bytes())
+            || b11_eq_bytes(word, "with".bytes())
+            || b11_eq_bytes(word, "your".bytes())
+            || b11_eq_bytes(word, "find".bytes())
+            || b11_eq_bytes(word, "show".bytes())
+            || b11_eq_bytes(word, "menu".bytes())
+            || b11_eq_bytes(word, "page".bytes())
+        )
+    }
+    if n == 5 {
+        return (
+            b11_eq_bytes(word, "could".bytes())
+            || b11_eq_bytes(word, "their".bytes())
+            || b11_eq_bytes(word, "there".bytes())
+            || b11_eq_bytes(word, "where".bytes())
+            || b11_eq_bytes(word, "which".bytes())
+            || b11_eq_bytes(word, "would".bytes())
+            || b11_eq_bytes(word, "press".bytes())
+            || b11_eq_bytes(word, "click".bytes())
+            || b11_eq_bytes(word, "place".bytes())
+        )
+    }
+    if n == 6 {
+        return (
+            b11_eq_bytes(word, "please".bytes())
+            || b11_eq_bytes(word, "should".bytes())
+            || b11_eq_bytes(word, "button".bytes())
+            || b11_eq_bytes(word, "window".bytes())
+            || b11_eq_bytes(word, "option".bytes())
+            || b11_eq_bytes(word, "change".bytes())
+        )
+    }
+    if n == 7 {
+        return b11_eq_bytes(word, "setting".bytes())
+    }
+    if n == 8 {
+        return b11_eq_bytes(word, "settings".bytes())
+    }
+    return false
+}
+
+/// AG-331 domain-object stem classifier (`OBJECTS`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures stem.len() < 3 || stem.len() > 9 ==> !result
+pub fn app_map_is_object_stem(stem: []u8) bool {
+    return (
+        b11_eq_bytes(stem, "agent".bytes())
+        || b11_eq_bytes(stem, "project".bytes())
+        || b11_eq_bytes(stem, "assistant".bytes())
+        || b11_eq_bytes(stem, "ticket".bytes())
+        || b11_eq_bytes(stem, "rol".bytes())
+        || b11_eq_bytes(stem, "folder".bytes())
+        || b11_eq_bytes(stem, "team".bytes())
+    )
+}
+
+/// AG-331 disjoint-object penalty (`ANOTHER_OBJECT = 0.7`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !(has_about && has_own && disjoint) ==> (result.is_finite() == score.is_finite())
+//@ ensures (score.is_finite() && score >= 0.0 && has_about && has_own && disjoint) ==> (result.is_finite() && result >= 0.0 && result <= score)
+//@ ensures (score.is_finite() && !(has_about && has_own && disjoint)) ==> (result.is_finite() && result == score)
+pub fn app_map_adjust_score(score: f64, has_about: bool, has_own: bool, disjoint: bool) f64 {
+    if has_about && has_own && disjoint {
+        return score * 0.7
+    }
+    return score
+}
+
+/// AG-331 relevance cutoff threshold (`WORTH_SHOWING = 0.55`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (best.is_finite() && best >= 0.0) ==> (result.is_finite() && result >= 0.0 && result <= best)
+pub fn app_map_worth_showing_threshold(best: f64) f64 {
+    return best * 0.55
+}
+
+// ── 2. text_likeness.rs ─────────────────────────────────────────────────────────────────────
+
+/// Dice-Sorensen weighted similarity (`2.0 * inter_sum / (a_sum + b_sum)`).
+/// Proves finite result bounded strictly in `[0.0, 1.0]` for all valid finite weights.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (a_sum.is_finite() && b_sum.is_finite() && a_sum + b_sum == 0.0) ==> (result.is_finite() && result == 0.0)
+//@ ensures (inter_sum.is_finite() && a_sum.is_finite() && b_sum.is_finite() && inter_sum >= 0.0 && a_sum >= inter_sum && b_sum >= inter_sum && a_sum <= 1000000000.0 && b_sum <= 1000000000.0 && a_sum + b_sum > 0.0) ==> (result.is_finite() && result >= 0.0 && result <= 1.0)
+pub fn text_likeness_dice(inter_sum: f64, a_sum: f64, b_sum: f64) f64 {
+    let all: f64 = a_sum + b_sum
+    if all == 0.0 {
+        return 0.0
+    }
+    return (2.0 * inter_sum) / all
+}
+
+/// Threshold predicate for `text_likeness::ALIKE_FROM` (`0.35`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (score.is_finite() && score >= 0.35) ==> result
+//@ ensures (score.is_finite() && score < 0.3499999999) ==> !result
+pub fn text_likeness_is_alike(score: f64) bool {
+    return score >= 0.35
+}
+
+/// Minimum word length predicate (`text_likeness::MIN_WORD_CHARS = 3`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> char_count >= 3
+pub fn text_likeness_word_min_ok(char_count: usize) bool {
+    return char_count >= 3
+}
+
+// ── 3. ideas/rules.rs & ideas/types.rs (I-10, I-11, S-2, S-3, S-5, P-5) ────────────────────
+
+pub enum IdeaState implements std::Equality {
+    Open,
+    Later,
+    Dropped,
+    Ticket,
+}
+
+pub enum IdeaActor implements std::Equality {
+    Person,
+    OnTheirWords,
+    Agent,
+}
+
+pub enum IdeaCheckVerdict implements std::Equality {
+    Allowed,
+    NotYours,
+    NotNow,
+}
+
+pub struct IdeaStatePlan implements std::Equality {
+    /// `0 = Ok`, `1 = WrongBecomesTicket`, `2 = WrongReasonOnlySetAside`.
+    pub status: u8,
+    pub set_why_later: bool,
+    pub set_why_dropped: bool,
+}
+
+pub struct IdeaRewritePlan implements std::Equality {
+    pub noop: bool,
+    pub next_is_by_hand: bool,
+    /// `0 = KeepUnchanged`, `1 = Clear`, `2 = UpdateOlderMetadata`, `3 = ReplaceWithStood`.
+    pub before_action: u8,
+}
+
+/// `IdeaState::is_set_aside`: `Later` or `Dropped`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state == IdeaState.Later || state == IdeaState.Dropped)
+pub fn (state: IdeaState).is_set_aside() bool {
+    match state {
+        IdeaState.Later, IdeaState.Dropped => return true
+        _ => return false
+    }
+}
+
+/// I-11 `IdeaActor::check_writing`: user or agent quoting user words.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (actor == IdeaActor.Person || actor == IdeaActor.OnTheirWords)
+pub fn (actor: IdeaActor).can_write() bool {
+    match actor {
+        IdeaActor.Person, IdeaActor.OnTheirWords => return true
+        IdeaActor.Agent => return false
+    }
+}
+
+/// `Idea::check_change`: checks writer permission (I-11) before ticket ownership.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures actor == IdeaActor.Agent ==> result == IdeaCheckVerdict.NotYours
+//@ ensures (actor != IdeaActor.Agent && has_ticket) ==> result == IdeaCheckVerdict.NotNow
+//@ ensures (actor != IdeaActor.Agent && !has_ticket) ==> result == IdeaCheckVerdict.Allowed
+pub fn (actor: IdeaActor).idea_check_change(has_ticket: bool) IdeaCheckVerdict {
+    if !actor.can_write() {
+        return IdeaCheckVerdict.NotYours
+    }
+    if has_ticket {
+        return IdeaCheckVerdict.NotNow
+    }
+    return IdeaCheckVerdict.Allowed
+}
+
+/// `Idea::check_promotion`: an idea may not receive a second ticket.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> !has_ticket
+pub fn idea_check_promotion(has_ticket: bool) bool {
+    return !has_ticket
+}
+
+/// `Idea::check_deletion`: only the person may delete, and only when no ticket exists.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures actor != IdeaActor.Person ==> result == IdeaCheckVerdict.NotYours
+//@ ensures (actor == IdeaActor.Person && has_ticket) ==> result == IdeaCheckVerdict.NotNow
+//@ ensures (actor == IdeaActor.Person && !has_ticket) ==> result == IdeaCheckVerdict.Allowed
+pub fn (actor: IdeaActor).idea_check_deletion(has_ticket: bool) IdeaCheckVerdict {
+    if actor != IdeaActor.Person {
+        return IdeaCheckVerdict.NotYours
+    }
+    if has_ticket {
+        return IdeaCheckVerdict.NotNow
+    }
+    return IdeaCheckVerdict.Allowed
+}
+
+/// `ideas/rules::check_return`: rejects epics (`NotNow`) and agent-locked tickets for non-Person (`NotYours`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_epic ==> result == IdeaCheckVerdict.NotNow
+//@ ensures (!is_epic && actor != IdeaActor.Person && agent_locked) ==> result == IdeaCheckVerdict.NotYours
+//@ ensures (!is_epic && (actor == IdeaActor.Person || !agent_locked)) ==> result == IdeaCheckVerdict.Allowed
+pub fn idea_check_return(is_epic: bool, actor: IdeaActor, agent_locked: bool) IdeaCheckVerdict {
+    if is_epic {
+        return IdeaCheckVerdict.NotNow
+    }
+    if actor != IdeaActor.Person && agent_locked {
+        return IdeaCheckVerdict.NotYours
+    }
+    return IdeaCheckVerdict.Allowed
+}
+
+/// S-2 `Idea::change_state`: validates transition and computes `why_later` / `why_dropped` updates.
+/// Proves an empty reason clears `why_later` when moving to `Later`, and never clears `why_dropped`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.status <= 2
+//@ ensures (target == IdeaState.Ticket && current != IdeaState.Ticket) ==> result.status == 1
+//@ ensures (result.status != 0) ==> (!result.set_why_later && !result.set_why_dropped)
+//@ ensures (target == IdeaState.Dropped && !has_nonempty_reason) ==> !result.set_why_dropped
+//@ ensures (target == IdeaState.Later && has_reason) ==> (result.status == 0 && result.set_why_later)
+pub fn (current: IdeaState).idea_change_state_plan(
+    target: IdeaState,
+    has_reason: bool,
+    has_nonempty_reason: bool,
+) IdeaStatePlan {
+    if target == IdeaState.Ticket && current != IdeaState.Ticket {
+        return IdeaStatePlan{ status: 1, set_why_later: false, set_why_dropped: false }
+    }
+    if has_nonempty_reason && !target.is_set_aside() {
+        return IdeaStatePlan{ status: 2, set_why_later: false, set_why_dropped: false }
+    }
+    let set_later: bool = target == IdeaState.Later && has_reason
+    let set_dropped: bool = target == IdeaState.Dropped && has_nonempty_reason
+    return IdeaStatePlan{ status: 0, set_why_later: set_later, set_why_dropped: set_dropped }
+}
+
+/// I-10 `Idea::rewrite`: preserves what the user wrote last across repeated agent/ticket rewrites,
+/// and clears `before` while restoring `is_by_hand` when reverting to the saved user words.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.before_action <= 3
+//@ ensures same_content ==> (result.noop && result.next_is_by_hand == cur_is_by_hand && result.before_action == 0)
+//@ ensures (!same_content && !by_other) ==> (!result.noop && result.next_is_by_hand)
+//@ ensures (!same_content && by_other && has_before && before_is_by_hand && !cur_is_by_hand && !matches_old_before) ==> (!result.noop && !result.next_is_by_hand && result.before_action == 2)
+//@ ensures (!same_content && by_other && has_before && before_is_by_hand && !cur_is_by_hand && matches_old_before) ==> (!result.noop && result.next_is_by_hand && result.before_action == 1)
+pub fn idea_rewrite_plan(
+    same_content: bool,
+    by_other: bool,
+    cur_is_by_hand: bool,
+    has_before: bool,
+    before_is_by_hand: bool,
+    matches_old_before: bool,
+) IdeaRewritePlan {
+    if same_content {
+        return IdeaRewritePlan{ noop: true, next_is_by_hand: cur_is_by_hand, before_action: 0 }
+    }
+    if !by_other {
+        if has_before && matches_old_before {
+            return IdeaRewritePlan{ noop: false, next_is_by_hand: true, before_action: 1 }
+        }
+        return IdeaRewritePlan{ noop: false, next_is_by_hand: true, before_action: 0 }
+    }
+    let keep_older: bool = has_before && before_is_by_hand && !cur_is_by_hand
+    if keep_older {
+        if matches_old_before {
+            return IdeaRewritePlan{ noop: false, next_is_by_hand: true, before_action: 1 }
+        }
+        return IdeaRewritePlan{ noop: false, next_is_by_hand: false, before_action: 2 }
+    }
+    return IdeaRewritePlan{ noop: false, next_is_by_hand: false, before_action: 3 }
+}
+
+/// S-5 `Idea::lost_ticket`: what was done stays done; otherwise returns to `Open`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures was_done ==> result == current
+//@ ensures !was_done ==> result == IdeaState.Open
+pub fn (current: IdeaState).idea_lost_ticket_state(was_done: bool) IdeaState {
+    if was_done {
+        return current
+    }
+    return IdeaState.Open
+}
+
+// ── 4. tool_policy/missing.rs (S-38, BW-12, LB-150) ─────────────────────────────────────────
+
+pub enum ToolMissingCode implements std::Equality {
+    Allowed,
+    Archived,
+    NotNamedForRun,
+    NeverInRestrictedRun,
+    QuestionsOff,
+    MemoryOff,
+    MemoryOnlyRead,
+    OnlyInTeamRun,
+    OnlyInReview,
+    UnknownTool,
+    GroupClosed,
+    NotForKind,
+}
+
+pub struct ToolMissingVerdict implements std::Equality {
+    pub code: ToolMissingCode,
+    /// Valid `0..=16` when `code == GroupClosed`, `255` otherwise.
+    pub group_tag: u8,
+    /// Valid `0..=12` when `code == NotForKind`, `255` otherwise.
+    pub action_tag: u8,
+}
+
+/// `tool_policy/missing::writes_memory`: `memory_*` except `memory_list` / `memory_get`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !result || tool.len() >= 7
+pub fn tool_writes_memory(tool: []u8) bool {
+    if !b11_starts_with(tool, "memory_".bytes()) {
+        return false
+    }
+    if b11_eq_bytes(tool, "memory_list".bytes()) || b11_eq_bytes(tool, "memory_get".bytes()) {
+        return false
+    }
+    return true
+}
+
+/// `tool_policy/missing::is_team_member_tool`: the 6 tools for a team step member.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tool.len() < 12 ==> !result
+pub fn tool_is_team_member_tool(tool: []u8) bool {
+    return (
+        b11_eq_bytes(tool, "team_run_get".bytes())
+        || b11_eq_bytes(tool, "team_complete_step".bytes())
+        || b11_eq_bytes(tool, "team_post_note".bytes())
+        || b11_eq_bytes(tool, "team_read_notes".bytes())
+        || b11_eq_bytes(tool, "team_send_message".bytes())
+        || b11_eq_bytes(tool, "team_read_messages".bytes())
+    )
+}
+
+/// LB-150 review-only tools (`lessons_words`, `lessons_hand_in`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tool.len() < 13 ==> !result
+pub fn tool_is_review_tool(tool: []u8) bool {
+    return (
+        b11_eq_bytes(tool, "lessons_words".bytes()) || b11_eq_bytes(tool, "lessons_hand_in".bytes())
+    )
+}
+
+/// `ToolGroup::is_about_the_app`: `BugReports`, `BugReportReview`, `ErrorLog`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (group == ToolGroup.BugReports || group == ToolGroup.BugReportReview || group == ToolGroup.ErrorLog)
+pub fn (group: ToolGroup).tool_group_is_about_the_app() bool {
+    match group {
+        ToolGroup.BugReports, ToolGroup.BugReportReview, ToolGroup.ErrorLog => return true
+        _ => return false
+    }
+}
+
+/// `tool_policy/missing::place_of_groups`:
+/// `0 = folder/permissions`, `1 = project/permissions`, `2 = app/roles`,
+/// `3 = agent/permissions`, `4 = app/permissions`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures source == ToolPolicyDecisionSource.Folder ==> result == 0
+//@ ensures source == ToolPolicyDecisionSource.Project ==> result == 1
+//@ ensures source == ToolPolicyDecisionSource.Role ==> result == 2
+//@ ensures source == ToolPolicyDecisionSource.Global ==> result == 4
+pub fn (source: ToolPolicyDecisionSource).tool_place_of_groups(of_is_agent: bool) u8 {
+    match source {
+        ToolPolicyDecisionSource.Folder => return 0
+        ToolPolicyDecisionSource.Project => return 1
+        ToolPolicyDecisionSource.Role => return 2
+        ToolPolicyDecisionSource.Default,
+        ToolPolicyDecisionSource.Agent,
+        ToolPolicyDecisionSource.Task,
+        ToolPolicyDecisionSource.Step,
+        ToolPolicyDecisionSource.SecurityCeiling => {
+            if of_is_agent {
+                return 3
+            }
+            return 4
+        }
+        ToolPolicyDecisionSource.Global => return 4
+    }
+}
+
+/// `tool_policy/missing::closed_by_settings`:
+/// `memory_mode_tag`: `0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == ToolMissingCode.Allowed || result == ToolMissingCode.QuestionsOff || result == ToolMissingCode.MemoryOff || result == ToolMissingCode.MemoryOnlyRead
+pub fn tool_closed_by_settings(
+    tool: []u8,
+    ask_user_enabled: bool,
+    memory_mode_tag: u8,
+    reads_named_memory: bool,
+) ToolMissingCode {
+    if (
+        (b11_eq_bytes(tool, "ask_user".bytes()) || b11_eq_bytes(tool, "notify_user".bytes()))
+        && !ask_user_enabled
+    ) {
+        return ToolMissingCode.QuestionsOff
+    }
+    if !b11_starts_with(tool, "memory_".bytes()) {
+        return ToolMissingCode.Allowed
+    }
+    let reads: bool = !tool_writes_memory(tool)
+    // Write (4) or Ask (2) allow all memory tools.
+    if memory_mode_tag == 4 || memory_mode_tag == 2 {
+        return ToolMissingCode.Allowed
+    }
+    // Read (3) allows readers only.
+    if memory_mode_tag == 3 {
+        if reads {
+            return ToolMissingCode.Allowed
+        }
+        return ToolMissingCode.MemoryOnlyRead
+    }
+    // Off (1) allows readers only when `reads_named_memory` is set.
+    if memory_mode_tag == 1 {
+        if reads && reads_named_memory {
+            return ToolMissingCode.Allowed
+        }
+        return ToolMissingCode.MemoryOff
+    }
+    // Inherit (0) or invalid fails closed to MemoryOnlyRead (matches Rust wildcard arm).
+    return ToolMissingCode.MemoryOnlyRead
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 16
+fn (group: ToolGroup).b11_tool_group_tag() u8 {
+    match group {
+        ToolGroup.Orchestration => return 0
+        ToolGroup.AgentManagement => return 1
+        ToolGroup.QuotasAndStats => return 2
+        ToolGroup.Backlog => return 3
+        ToolGroup.Ideas => return 4
+        ToolGroup.Knowledge => return 5
+        ToolGroup.Documents => return 6
+        ToolGroup.DevCommands => return 7
+        ToolGroup.Worktrees => return 8
+        ToolGroup.Teams => return 9
+        ToolGroup.Automations => return 10
+        ToolGroup.WorkspaceEdit => return 11
+        ToolGroup.Settings => return 12
+        ToolGroup.BugReports => return 13
+        ToolGroup.BugReportReview => return 14
+        ToolGroup.ErrorLog => return 15
+        ToolGroup.Browser => return 16
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 12
+fn (action: AgentAction).b11_agent_action_tag() u8 {
+    match action {
+        AgentAction.DelegateTask => return 0
+        AgentAction.SpawnWorker => return 1
+        AgentAction.SetUpAgents => return 2
+        AgentAction.DeleteTeam => return 3
+        AgentAction.ChangeSettings => return 4
+        AgentAction.KeepColumns => return 5
+        AgentAction.ReviewLessons => return 6
+        AgentAction.GuideUser => return 7
+        AgentAction.RecoverAgent => return 8
+        AgentAction.EndWorkerSession => return 9
+        AgentAction.RelayQuestion => return 10
+        AgentAction.CrossProjectRead => return 11
+        AgentAction.ReadProjectSummary => return 12
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires bit <= 16
+fn b11_mask_has_bit(mask: u32, bit: u8) bool {
+    let shift: u32 = u32(bit)
+    return ((mask >> shift) & 1) != 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b11_action_sets_up(action: ?AgentAction) bool {
+    if action == null {
+        return false
+    }
+    match action {
+        AgentAction.SetUpAgents,
+        AgentAction.ChangeSettings,
+        AgentAction.KeepColumns,
+        AgentAction.EndWorkerSession => return true
+        _ => return false
+    }
+}
+
+/// S-38 / LB-150 `tool_policy/missing::why_closed` (kind-independent MCP tool gate).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures archived ==> result.code == ToolMissingCode.Archived
+//@ ensures result.code == ToolMissingCode.GroupClosed ==> result.group_tag <= 16
+//@ ensures result.code != ToolMissingCode.NotForKind
+pub fn tool_why_closed(
+    tool: String,
+    tool_bytes: []u8,
+    archived: bool,
+    has_limits: bool,
+    limits_allows_tool: bool,
+    ask_user_enabled: bool,
+    memory_mode_tag: u8,
+    reads_named_memory: bool,
+    in_team_run: bool,
+    group_allowed_mask: u32,
+    group_non_default_mask: u32,
+) ToolMissingVerdict {
+    if archived {
+        return ToolMissingVerdict{ code: ToolMissingCode.Archived, group_tag: 255, action_tag: 255 }
+    }
+    if tool_is_review_tool(tool_bytes) {
+        if has_limits && limits_allows_tool {
+            return ToolMissingVerdict{
+                code: ToolMissingCode.Allowed,
+                group_tag: 255,
+                action_tag: 255,
+            }
+        }
+        return ToolMissingVerdict{
+            code: ToolMissingCode.OnlyInReview,
+            group_tag: 255,
+            action_tag: 255,
+        }
+    }
+    if has_limits && tool_writes_memory(tool_bytes) {
+        return ToolMissingVerdict{
+            code: ToolMissingCode.NeverInRestrictedRun,
+            group_tag: 255,
+            action_tag: 255,
+        }
+    }
+    if has_limits && !limits_allows_tool {
+        return ToolMissingVerdict{
+            code: ToolMissingCode.NotNamedForRun,
+            group_tag: 255,
+            action_tag: 255,
+        }
+    }
+    let settings_why: ToolMissingCode = tool_closed_by_settings(
+        tool_bytes,
+        ask_user_enabled,
+        memory_mode_tag,
+        reads_named_memory,
+    )
+    if settings_why != ToolMissingCode.Allowed {
+        return ToolMissingVerdict{ code: settings_why, group_tag: 255, action_tag: 255 }
+    }
+    let binding: CoreToolBinding = core_tool_binding_trimmed(tool, tool_bytes)
+    let group: ToolGroup
+    match binding {
+        CoreToolBinding.AlwaysOnCore => {
+            return ToolMissingVerdict{
+                code: ToolMissingCode.Allowed,
+                group_tag: 255,
+                action_tag: 255,
+            }
+        }
+        CoreToolBinding.Unregistered => {
+            return ToolMissingVerdict{
+                code: ToolMissingCode.UnknownTool,
+                group_tag: 255,
+                action_tag: 255,
+            }
+        }
+        CoreToolBinding.Group => group = binding.group
+    }
+    let sets_up: bool = b11_action_sets_up(action_behind_tool(tool))
+    let looks_back: bool = b11_starts_with(tool_bytes, "conversations_".bytes())
+    if has_limits && (group.tool_group_is_about_the_app() || sets_up || looks_back) {
+        return ToolMissingVerdict{
+            code: ToolMissingCode.NeverInRestrictedRun,
+            group_tag: 255,
+            action_tag: 255,
+        }
+    }
+    let gtag: u8 = group.b11_tool_group_tag()
+    if b11_mask_has_bit(group_allowed_mask, gtag) {
+        return ToolMissingVerdict{ code: ToolMissingCode.Allowed, group_tag: 255, action_tag: 255 }
+    }
+    if tool_is_team_member_tool(tool_bytes) {
+        if in_team_run {
+            return ToolMissingVerdict{
+                code: ToolMissingCode.Allowed,
+                group_tag: 255,
+                action_tag: 255,
+            }
+        }
+        if b11_mask_has_bit(group_non_default_mask, gtag) {
+            return ToolMissingVerdict{
+                code: ToolMissingCode.GroupClosed,
+                group_tag: gtag,
+                action_tag: 255,
+            }
+        }
+        return ToolMissingVerdict{
+            code: ToolMissingCode.OnlyInTeamRun,
+            group_tag: 255,
+            action_tag: 255,
+        }
+    }
+    return ToolMissingVerdict{ code: ToolMissingCode.GroupClosed, group_tag: gtag, action_tag: 255 }
+}
+
+/// S-38 / LB-150 `tool_policy/missing::why_missing` (includes `AgentKind` capability check).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures archived ==> result.code == ToolMissingCode.Archived
+//@ ensures result.code == ToolMissingCode.GroupClosed ==> result.group_tag <= 16
+//@ ensures result.code == ToolMissingCode.NotForKind ==> result.action_tag <= 12
+pub fn (kind: AgentKind).tool_why_missing(
+    tool: String,
+    tool_bytes: []u8,
+    archived: bool,
+    has_limits: bool,
+    limits_allows_tool: bool,
+    ask_user_enabled: bool,
+    memory_mode_tag: u8,
+    reads_named_memory: bool,
+    in_team_run: bool,
+    group_allowed_mask: u32,
+    group_non_default_mask: u32,
+) ToolMissingVerdict {
+    let closed: ToolMissingVerdict = tool_why_closed(
+        tool,
+        tool_bytes,
+        archived,
+        has_limits,
+        limits_allows_tool,
+        ask_user_enabled,
+        memory_mode_tag,
+        reads_named_memory,
+        in_team_run,
+        group_allowed_mask,
+        group_non_default_mask,
+    )
+    if (
+        closed.code == ToolMissingCode.Archived
+        || closed.code == ToolMissingCode.NotNamedForRun
+        || closed.code == ToolMissingCode.NeverInRestrictedRun
+    ) {
+        return closed
+    }
+    let act: ?AgentAction = action_behind_tool(tool)
+    if act != null {
+        let caps: AgentCapabilities = kind.capabilities()
+        if !caps.allows(act) {
+            return ToolMissingVerdict{
+                code: ToolMissingCode.NotForKind,
+                group_tag: 255,
+                action_tag: act.b11_agent_action_tag(),
+            }
+        }
+    }
+    return closed
+}
+
+/// BW-12 `tool_policy/missing::why_no_browser`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures browser_allowed ==> result == ToolMissingCode.Allowed
+//@ ensures (!browser_allowed && archived) ==> result == ToolMissingCode.Archived
+//@ ensures (!browser_allowed && !archived && has_limits) ==> result == ToolMissingCode.NeverInRestrictedRun
+//@ ensures (!browser_allowed && !archived && !has_limits) ==> result == ToolMissingCode.GroupClosed
+pub fn tool_why_no_browser(
+    browser_allowed: bool,
+    archived: bool,
+    has_limits: bool,
+) ToolMissingCode {
+    if browser_allowed {
+        return ToolMissingCode.Allowed
+    }
+    if archived {
+        return ToolMissingCode.Archived
+    }
+    if has_limits {
+        return ToolMissingCode.NeverInRestrictedRun
+    }
+    return ToolMissingCode.GroupClosed
+}
+
+// ── 5. knowledge/prompt_links.rs (LB-12, LB-109, LB-117) ────────────────────────────────────
+
+pub const B11_MAX_FILLED_CHARS: usize = 1000000
+pub const B11_MIN_FENCE: usize = 3
+
+pub struct PromptLinkRawSpan implements std::Equality {
+    pub found: bool,
+    pub raw_name_start: usize,
+    pub raw_name_end: usize,
+    pub link_end: usize,
+}
+
+pub struct FenceLineInfo implements std::Equality {
+    pub ticks: usize,
+    pub all_ticks: bool,
+    pub has_trailing_tick: bool,
+    pub opens_fence: bool,
+}
+
+pub struct PromptChain4 implements std::Equality {
+    pub nodes: [4]u32,
+    pub len: usize,
+}
+
+pub struct PromptLoopSpan implements std::Equality {
+    pub found: bool,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// LB-12 `knowledge/prompt_links::link_at`: zero-alloc parser for `{{ prompt : name }}`.
+/// Returns raw byte bounds for `name` (caller trims Unicode whitespace) and `link_end`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start >= text.len() ==> !result.found
+//@ ensures result.found ==> (start < result.raw_name_start && result.raw_name_start <= result.raw_name_end && result.raw_name_end + 2 == result.link_end && result.link_end <= text.len())
+pub fn prompt_link_at(text: []u8, start: usize) PromptLinkRawSpan {
+    let n: usize = text.len()
+    let none: PromptLinkRawSpan = PromptLinkRawSpan{
+        found: false,
+        raw_name_start: 0,
+        raw_name_end: 0,
+        link_end: 0,
+    }
+    if start >= n || n - start < 11 {
+        return none
+    }
+    // Must begin with "{{"
+    if text[start] != 123 || text[start + 1] != 123 {
+        return none
+    }
+    var pos: usize = start + 2
+    //@ invariant start + 2 <= pos && pos <= n
+    //@ decreases n - pos
+    for pos < n && (text[pos] == 32 || text[pos] == 9) {
+        pos += 1
+    }
+    // Case-insensitive "prompt" (6 bytes: p r o m p t)
+    if n - pos < 6 {
+        return none
+    }
+    if (
+        b11_to_lower(text[pos]) != 112
+        || b11_to_lower(text[pos + 1]) != 114
+        || b11_to_lower(text[pos + 2]) != 111
+        || b11_to_lower(text[pos + 3]) != 109
+        || b11_to_lower(text[pos + 4]) != 112
+        || b11_to_lower(text[pos + 5]) != 116
+    ) {
+        return none
+    }
+    pos += 6
+    //@ invariant start + 8 <= pos && pos <= n
+    //@ decreases n - pos
+    for pos < n && (text[pos] == 32 || text[pos] == 9) {
+        pos += 1
+    }
+    // Must have ':'
+    if pos >= n || text[pos] != 58 {
+        return none
+    }
+    pos += 1
+    let name_start: usize = pos
+    // Scan for "}}", rejecting '{' (123) or '\n' (10) inside name
+    //@ invariant name_start <= pos && pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        let b: u8 = text[pos]
+        if b == 123 || b == 10 {
+            return none
+        }
+        if b == 125 && pos + 1 < n && text[pos + 1] == 125 {
+            return PromptLinkRawSpan{
+                found: true,
+                raw_name_start: name_start,
+                raw_name_end: pos,
+                link_end: pos + 2,
+            }
+        }
+        pos += 1
+    }
+    return none
+}
+
+/// LB-12 Markdown fence line classifier for `knowledge/prompt_links::code_in` (`bare = line.trim()`).
+/// Uses `Stmt.Each` (`for i, b in bare`) with proved invariants.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.ticks <= bare.len()
+//@ ensures result.all_ticks <==> (result.ticks == bare.len())
+//@ ensures result.opens_fence <==> (result.ticks >= B11_MIN_FENCE && !result.has_trailing_tick)
+pub fn prompt_fence_line_info(bare: []u8) FenceLineInfo {
+    var ticks: usize = 0
+    var in_prefix: bool = true
+    var has_trailing_tick: bool = false
+    //@ invariant 0 <= i && i <= bare.len()
+    //@ invariant ticks <= i
+    //@ invariant in_prefix ==> ticks == i
+    //@ invariant !in_prefix ==> ticks < i
+    for i, b in bare {
+        if in_prefix && ticks == i {
+            if b == 96 {
+                ticks += 1
+            } else {
+                in_prefix = false
+            }
+        } else {
+            if b == 96 {
+                has_trailing_tick = true
+            }
+        }
+    }
+    let all_ticks: bool = ticks == bare.len()
+    let opens_fence: bool = ticks >= B11_MIN_FENCE && !has_trailing_tick
+    return FenceLineInfo{
+        ticks: ticks,
+        all_ticks: all_ticks,
+        has_trailing_tick: has_trailing_tick,
+        opens_fence: opens_fence,
+    }
+}
+
+/// LB-117 overflow-safe `MAX_FILLED_CHARS` (1_000_000) check.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (current <= B11_MAX_FILLED_CHARS && added <= B11_MAX_FILLED_CHARS - current)
+pub fn prompt_check_filled_chars(current: usize, added: usize) bool {
+    return current <= B11_MAX_FILLED_CHARS && added <= B11_MAX_FILLED_CHARS - current
+}
+
+/// Verified recursive prefix lookup for prompt-inclusion cycle detection (LB-109).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires idx <= limit && limit <= 4
+//@ decreases limit - idx
+//@ ensures result <= limit
+//@ ensures result < limit ==> nodes[result] == target
+fn b11_chain_find_in_prefix(nodes: [4]u32, target: u32, idx: usize, limit: usize) usize {
+    if idx == limit {
+        return limit
+    }
+    if nodes[idx] == target {
+        return idx
+    }
+    return b11_chain_find_in_prefix(nodes, target, idx + 1, limit)
+}
+
+/// Verified recursive loop finder over `PromptChain4` (`MAX_PROMPTS_IN_A_ROW + 1 = 4`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires n <= 4 && end >= 1 && end <= n
+//@ decreases n - end
+//@ ensures result.found ==> (result.start < result.end && result.end < n && chain.nodes[result.start] == chain.nodes[result.end])
+fn (chain: PromptChain4).b11_chain_find_loop_from(n: usize, end: usize) PromptLoopSpan {
+    if end == n {
+        return PromptLoopSpan{ found: false, start: 0, end: 0 }
+    }
+    let start: usize = b11_chain_find_in_prefix(chain.nodes, chain.nodes[end], 0, end)
+    if start < end {
+        return PromptLoopSpan{ found: true, start: start, end: end }
+    }
+    return chain.b11_chain_find_loop_from(n, end + 1)
+}
+
+/// LB-109 finds the earliest cycle `(start..=end)` in a prompt chain of length `<= 4`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures chain.len < 2 ==> !result.found
+//@ ensures result.found ==> (result.start < result.end && result.end < 4 && result.end < chain.len && chain.nodes[result.start] == chain.nodes[result.end])
+pub fn (chain: PromptChain4).prompt_chain_find_loop() PromptLoopSpan {
+    var n: usize = chain.len
+    if n > 4 {
+        n = 4
+    }
+    if n < 2 {
+        return PromptLoopSpan{ found: false, start: 0, end: 0 }
+    }
+    return chain.b11_chain_find_loop_from(n, 1)
+}
+
+// ── 6. notices/words.rs (HM-87, HM-88) ──────────────────────────────────────────────────────
+
+pub struct UuidDashMask implements std::Equality {
+    pub dashes: [36]bool,
+}
+
+pub struct NoticeUuidSpan implements std::Equality {
+    pub found: bool,
+    pub keep_end: usize,
+    pub resume_at: usize,
+}
+
+pub struct AgentsTogetherPlan implements std::Equality {
+    /// `true` -> `NoticeKind::NeedsYou`, `false` -> `NoticeKind::Finished`.
+    pub is_needs_you: bool,
+    /// `0 = all need`, `1 = all done`, `2 = 1 needs + N done`, `3 = N need + 1 done`, `4 = N need + M done`.
+    pub title_variant: u8,
+    pub waiting: usize,
+    pub done: usize,
+}
+
+pub struct LongCommandParts implements std::Equality {
+    pub hours: u64,
+    pub minutes: u64,
+    /// `0 = "{minutes} min"`, `1 = "{hours} h"`, `2 = "{hours} h {minutes} min"`.
+    pub variant: u8,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b11_uuid_dash_mask() UuidDashMask {
+    return UuidDashMask{
+        dashes: [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ],
+    }
+}
+
+/// HM-87 / HM-88 exact 36-byte UUID shape validator (`8-4-4-4-12` hex + dashes) using
+/// fixed-size `[36]bool` struct field and `Stmt.Each`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (at > text.len() || text.len() - at < 36) ==> !result
+pub fn notice_is_uuid_at(text: []u8, at: usize) bool {
+    let n: usize = text.len()
+    if at > n || n - at < 36 {
+        return false
+    }
+    let mask: UuidDashMask = b11_uuid_dash_mask()
+    for i, is_dash in mask.dashes {
+        let b: u8 = text[at + i]
+        if is_dash {
+            if b != 45 {
+                return false
+            }
+        } else {
+            if !b11_is_hex_ascii(b) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// HM-87 / HM-88 next UUID span in `text` for `notices/words::without_ids`.
+/// When preceded by `-`, trims trailing lowercase ASCII / `-` / `_` prefix (e.g. `agt-<uuid>`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() < 36 ==> !result.found
+//@ ensures result.found ==> (result.keep_end <= result.resume_at && result.resume_at >= 36 && result.resume_at <= text.len())
+pub fn notice_next_uuid_span(text: []u8) NoticeUuidSpan {
+    let n: usize = text.len()
+    if n < 36 {
+        return NoticeUuidSpan{ found: false, keep_end: 0, resume_at: 0 }
+    }
+    let limit: usize = n - 36
+    var at: usize = 0
+    //@ invariant at <= limit + 1
+    //@ decreases (limit + 1) - at
+    for at <= limit {
+        if notice_is_uuid_at(text, at) {
+            var keep_end: usize = at
+            if at > 0 && text[at - 1] == 45 {
+                //@ invariant keep_end <= at
+                //@ decreases keep_end
+                for keep_end > 0 {
+                    let prev: u8 = text[keep_end - 1]
+                    if b11_is_ascii_lower(prev) || prev == 45 || prev == 95 {
+                        keep_end -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            return NoticeUuidSpan{ found: true, keep_end: keep_end, resume_at: at + 36 }
+        }
+        at += 1
+    }
+    return NoticeUuidSpan{ found: false, keep_end: 0, resume_at: 0 }
+}
+
+/// HM-87 `notices/words::agents_together` aggregation planner.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.title_variant <= 4
+//@ ensures result.waiting + result.done == total
+//@ ensures result.is_needs_you <==> (result.waiting > 0)
+pub fn notice_agents_together_plan(total: usize, waiting_in: usize) AgentsTogetherPlan {
+    var waiting: usize = waiting_in
+    if waiting > total {
+        waiting = total
+    }
+    let done: usize = total - waiting
+    let is_needs_you: bool = waiting > 0
+    var variant: u8 = 4
+    if done == 0 {
+        variant = 0
+    } else if waiting == 0 {
+        variant = 1
+    } else if waiting == 1 {
+        variant = 2
+    } else if done == 1 {
+        variant = 3
+    }
+    return AgentsTogetherPlan{
+        is_needs_you: is_needs_you,
+        title_variant: variant,
+        waiting: waiting,
+        done: done,
+    }
+}
+
+/// HM-87 `notices/words::words_of_long_command` hour/minute decomposition.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.variant <= 2
+//@ ensures result.minutes < 60
+//@ ensures result.hours == 0 ==> result.variant == 0
+//@ ensures (result.hours > 0 && result.minutes == 0) ==> result.variant == 1
+//@ ensures (result.hours > 0 && result.minutes > 0) ==> result.variant == 2
+pub fn notice_long_command_parts(took_ms: u64) LongCommandParts {
+    let total_minutes: u64 = took_ms / 60000
+    let hours: u64 = total_minutes / 60
+    let minutes: u64 = total_minutes % 60
+    var variant: u8 = 2
+    if hours == 0 {
+        variant = 0
+    } else if minutes == 0 {
+        variant = 1
+    }
+    return LongCommandParts{ hours: hours, minutes: minutes, variant: variant }
+}
+
+/// `notices/words::ProviderName` display tag:
+/// `0 = Claude`, `1 = Codex`, `2 = Antigravity`, `3 = OpenCode`, `4 = OpenAI-compatible`, `5 = Other`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn notice_provider_display_tag(provider: []u8) u8 {
+    if b11_eq_bytes(provider, "claude".bytes()) {
+        return 0
+    }
+    if b11_eq_bytes(provider, "codex".bytes()) {
+        return 1
+    }
+    if b11_eq_bytes(provider, "antigravity".bytes()) {
+        return 2
+    }
+    if b11_eq_bytes(provider, "opencode".bytes()) {
+        return 3
+    }
+    if b11_eq_bytes(provider, "openai_compat".bytes()) {
+        return 4
+    }
+    return 5
+}
+
+/// `notices/words::words_of_turn` mode tag from `ExecutionState`:
+/// Input tag: `0=Starting, 1=Running, 2=Completed, 3=Cancelled, 4=Failed, 5=UnknownOutcome, 6=RateLimited`.
+/// Output tag: `0=Failed, 1=RateLimited, 2=UnknownOutcome, 3=Cancelled, 4=AnswerOrDone`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures exec_state_tag == 4 ==> result == 0
+//@ ensures exec_state_tag == 6 ==> result == 1
+//@ ensures exec_state_tag == 5 ==> result == 2
+//@ ensures exec_state_tag == 3 ==> result == 3
+pub fn notice_turn_mode_tag(exec_state_tag: u8) u8 {
+    match exec_state_tag {
+        4 => return 0
+        6 => return 1
+        5 => return 2
+        3 => return 3
+        _ => return 4
+    }
+}
+
+/// `notices/words::words_of_run` lead-line classifier across `TeamRunState` and `TeamStallReason`.
+/// Output: `0=Done, 1=ReadyToAccept, 2=UsedUpRounds, 3..=11=stall reasons, 12=DefaultDecision`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 12
+//@ ensures state == TeamRunState.Completed ==> result == 0
+//@ ensures state == TeamRunState.AwaitingFinalization ==> result == 1
+//@ ensures state == TeamRunState.Blocked ==> result == 2
+pub fn (state: TeamRunState).notice_run_what_tag(stall: ?TeamStallReason) u8 {
+    match state {
+        TeamRunState.Completed => return 0
+        TeamRunState.AwaitingFinalization => return 1
+        TeamRunState.Blocked => return 2
+        _ => {}
+    }
+    if stall == null {
+        return 12
+    }
+    match stall {
+        TeamStallReason.AwaitingInput => return 3
+        TeamStallReason.AwaitingApproval => return 4
+        TeamStallReason.AgentSilent => return 5
+        TeamStallReason.StepFailed => return 6
+        TeamStallReason.CheckFailed => return 7
+        TeamStallReason.EntryCheckFailed => return 8
+        TeamStallReason.NoRoute => return 9
+        TeamStallReason.UnknownOutcome => return 10
+        TeamStallReason.TurnsHeld => return 11
+    }
+}
+
+/// `notices/words::words_of_failed_review` lead-line classifier.
+/// Input `outcome_tag`: `0=Running, 1=Completed, 2=Failed, 3=Missed, 4=Skipped, 5=Cancelled, 6=UnknownAfterRestart`.
+/// Output: `0=SwitchedOff, 1=Missed, 2=Cancelled, 3=UnknownAfterRestart, 4=Other`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures is_off ==> result == 0
+pub fn notice_failed_review_what_tag(outcome_tag: u8, is_off: bool) u8 {
+    if is_off {
+        return 0
+    }
+    match outcome_tag {
+        3 => return 1
+        5 => return 2
+        6 => return 3
+        _ => return 4
+    }
+}
+
+// ── 7. teams/router.rs ──────────────────────────────────────────────────────────────────────
+
+pub struct TeamBestEdge implements std::Equality {
+    pub found: bool,
+    pub index: usize,
+    pub specificity: usize,
+}
+
+pub enum TeamAssignVerdict implements std::Equality {
+    Ok,
+    StepDoesNotSplit,
+    UnknownEdgeId,
+    MissingBranchName,
+    UnknownBranchLabel,
+    AmbiguousBranchLabel,
+    DuplicateBranch,
+}
+
+pub enum TeamMessageRouteVerdict implements std::Equality {
+    Allowed,
+    SelfWrite,
+    SameAgent,
+    NoTeammate,
+    NotLinkedOrReplied,
+}
+
+/// `teams/router::choose_routes` best-specificity conditional edge selector (first wins on tie).
+/// Uses `Stmt.Each` (`for i, is_match in matched`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures matched.len() != specificity.len() ==> !result.found
+//@ ensures result.found ==> (result.index < matched.len() && result.index < specificity.len() && matched[result.index] && result.specificity == specificity[result.index])
+pub fn team_router_best_edge(matched: []bool, specificity: []usize) TeamBestEdge {
+    if matched.len() != specificity.len() {
+        return TeamBestEdge{ found: false, index: 0, specificity: 0 }
+    }
+    var found: bool = false
+    var best_idx: usize = 0
+    var best_spec: usize = 0
+    //@ invariant 0 <= i && i <= matched.len()
+    //@ invariant found ==> (best_idx < i && matched[best_idx] && best_spec == specificity[best_idx])
+    for i, is_match in matched {
+        if is_match {
+            let exactness: usize = specificity[i]
+            if !found || exactness > best_spec {
+                found = true
+                best_idx = i
+                best_spec = exactness
+            }
+        }
+    }
+    return TeamBestEdge{ found: found, index: best_idx, specificity: best_spec }
+}
+
+/// `teams/router::assigned` single-assignment validation state machine.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !assigns_branches ==> result == TeamAssignVerdict.StepDoesNotSplit
+//@ ensures (assigns_branches && has_edge_id && !edge_id_found) ==> result == TeamAssignVerdict.UnknownEdgeId
+//@ ensures (assigns_branches && !has_edge_id && label_empty) ==> result == TeamAssignVerdict.MissingBranchName
+//@ ensures (assigns_branches && !has_edge_id && !label_empty && label_matches == 0) ==> result == TeamAssignVerdict.UnknownBranchLabel
+//@ ensures (assigns_branches && !has_edge_id && !label_empty && label_matches > 1) ==> result == TeamAssignVerdict.AmbiguousBranchLabel
+pub fn team_router_check_assign_step(
+    assigns_branches: bool,
+    has_edge_id: bool,
+    edge_id_found: bool,
+    label_empty: bool,
+    label_matches: usize,
+    already_named: bool,
+) TeamAssignVerdict {
+    if !assigns_branches {
+        return TeamAssignVerdict.StepDoesNotSplit
+    }
+    if has_edge_id {
+        if !edge_id_found {
+            return TeamAssignVerdict.UnknownEdgeId
+        }
+    } else {
+        if label_empty {
+            return TeamAssignVerdict.MissingBranchName
+        }
+        if label_matches == 0 {
+            return TeamAssignVerdict.UnknownBranchLabel
+        }
+        if label_matches > 1 {
+            return TeamAssignVerdict.AmbiguousBranchLabel
+        }
+    }
+    if already_named {
+        return TeamAssignVerdict.DuplicateBranch
+    }
+    return TeamAssignVerdict.Ok
+}
+
+/// `teams/router::validate_team_message_route` 5-way message-routing authorization decision.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures same_node ==> result == TeamMessageRouteVerdict.SelfWrite
+//@ ensures (!same_node && same_agent) ==> result == TeamMessageRouteVerdict.SameAgent
+//@ ensures (!same_node && !same_agent && (!from_is_agent || !to_is_agent)) ==> result == TeamMessageRouteVerdict.NoTeammate
+//@ ensures (!same_node && !same_agent && from_is_agent && to_is_agent && (routing_is_open || linked || wrote_before)) ==> result == TeamMessageRouteVerdict.Allowed
+//@ ensures (!same_node && !same_agent && from_is_agent && to_is_agent && !routing_is_open && !linked && !wrote_before) ==> result == TeamMessageRouteVerdict.NotLinkedOrReplied
+pub fn team_router_validate_message(
+    same_node: bool,
+    same_agent: bool,
+    from_is_agent: bool,
+    to_is_agent: bool,
+    routing_is_open: bool,
+    linked: bool,
+    wrote_before: bool,
+) TeamMessageRouteVerdict {
+    if same_node {
+        return TeamMessageRouteVerdict.SelfWrite
+    }
+    if same_agent {
+        return TeamMessageRouteVerdict.SameAgent
+    }
+    if !from_is_agent || !to_is_agent {
+        return TeamMessageRouteVerdict.NoTeammate
+    }
+    if routing_is_open || linked || wrote_before {
+        return TeamMessageRouteVerdict.Allowed
+    }
+    return TeamMessageRouteVerdict.NotLinkedOrReplied
+}

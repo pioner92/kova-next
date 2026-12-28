@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 12;
+pub const EXPECTED_ABI_VERSION: u32 = 13;
 
 mod ffi {
     use std::ffi::c_char;
@@ -824,6 +824,174 @@ mod ffi {
             takes_array: bool,
             takes_object: bool,
             parsed_kind: u8,
+        ) -> u8;
+
+        // Batch Kova-11 (ABI v13)
+        pub fn aq_bridge_app_map_stem_len(word: *const u8, word_len: usize) -> usize;
+        pub fn aq_bridge_app_map_word_nearness(
+            a: *const u8,
+            a_len: usize,
+            b: *const u8,
+            b_len: usize,
+        ) -> f64;
+        pub fn aq_bridge_app_map_is_empty_word(word: *const u8, word_len: usize) -> bool;
+        pub fn aq_bridge_app_map_is_object_stem(stem: *const u8, stem_len: usize) -> bool;
+        pub fn aq_bridge_app_map_adjust_score(
+            score: f64,
+            has_about: bool,
+            has_own: bool,
+            disjoint: bool,
+        ) -> f64;
+        pub fn aq_bridge_app_map_worth_showing_threshold(best: f64) -> f64;
+
+        pub fn aq_bridge_text_likeness_dice(inter_sum: f64, a_sum: f64, b_sum: f64) -> f64;
+        pub fn aq_bridge_text_likeness_is_alike(score: f64) -> bool;
+        pub fn aq_bridge_text_likeness_word_min_ok(char_count: usize) -> bool;
+
+        pub fn aq_bridge_idea_state_is_set_aside(state_tag: u8) -> bool;
+        pub fn aq_bridge_idea_actor_can_write(actor_tag: u8) -> bool;
+        pub fn aq_bridge_idea_check_change(actor_tag: u8, has_ticket: bool) -> u8;
+        pub fn aq_bridge_idea_check_promotion(has_ticket: bool) -> bool;
+        pub fn aq_bridge_idea_check_deletion(actor_tag: u8, has_ticket: bool) -> u8;
+        pub fn aq_bridge_idea_check_return(is_epic: bool, actor_tag: u8, agent_locked: bool) -> u8;
+        pub fn aq_bridge_idea_change_state_plan(
+            current_tag: u8,
+            target_tag: u8,
+            has_reason: bool,
+            has_nonempty_reason: bool,
+        ) -> u8;
+        pub fn aq_bridge_idea_rewrite_plan(
+            same_content: bool,
+            by_other: bool,
+            cur_is_by_hand: bool,
+            has_before: bool,
+            before_is_by_hand: bool,
+            matches_old_before: bool,
+        ) -> u8;
+        pub fn aq_bridge_idea_lost_ticket_state(current_tag: u8, was_done: bool) -> u8;
+
+        pub fn aq_bridge_tool_writes_memory(tool: *const u8, tool_len: usize) -> bool;
+        pub fn aq_bridge_tool_is_team_member_tool(tool: *const u8, tool_len: usize) -> bool;
+        pub fn aq_bridge_tool_place_of_groups(source_tag: u8, of_is_agent: bool) -> u8;
+        pub fn aq_bridge_tool_why_closed(
+            tool: *const c_char,
+            tool_len: usize,
+            tool_bytes: *const u8,
+            tool_bytes_len: usize,
+            archived: bool,
+            has_limits: bool,
+            limits_allows_tool: bool,
+            ask_user_enabled: bool,
+            memory_mode_tag: u8,
+            reads_named_memory: bool,
+            in_team_run: bool,
+            group_allowed_mask: u32,
+            group_non_default_mask: u32,
+            out_extra: *mut u8,
+            out_extra_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_tool_why_missing(
+            kind_tag: u8,
+            tool: *const c_char,
+            tool_len: usize,
+            tool_bytes: *const u8,
+            tool_bytes_len: usize,
+            archived: bool,
+            has_limits: bool,
+            limits_allows_tool: bool,
+            ask_user_enabled: bool,
+            memory_mode_tag: u8,
+            reads_named_memory: bool,
+            in_team_run: bool,
+            group_allowed_mask: u32,
+            group_non_default_mask: u32,
+            out_extra: *mut u8,
+            out_extra_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_tool_why_no_browser(
+            browser_allowed: bool,
+            archived: bool,
+            has_limits: bool,
+        ) -> u8;
+
+        pub fn aq_bridge_prompt_link_at(
+            text: *const u8,
+            text_len: usize,
+            start: usize,
+            out_bounds: *mut usize,
+            out_bounds_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_prompt_fence_line_info(
+            bare: *const u8,
+            bare_len: usize,
+            out_ticks: *mut usize,
+            out_ticks_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_prompt_check_filled_chars(current: usize, added: usize) -> bool;
+        pub fn aq_bridge_prompt_chain_find_loop(
+            n0: u32,
+            n1: u32,
+            n2: u32,
+            n3: u32,
+            len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+
+        pub fn aq_bridge_notice_is_uuid_at(text: *const u8, text_len: usize, at: usize) -> bool;
+        pub fn aq_bridge_notice_next_uuid_span(
+            text: *const u8,
+            text_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_notice_agents_together_plan(
+            total: usize,
+            waiting: usize,
+            out_counts: *mut usize,
+            out_counts_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_notice_long_command_parts(
+            took_ms: u64,
+            out_hm: *mut u64,
+            out_hm_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_notice_provider_display_tag(
+            provider: *const u8,
+            provider_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_notice_turn_mode_tag(exec_state_tag: u8) -> u8;
+        pub fn aq_bridge_notice_run_what_tag(
+            run_state_tag: u8,
+            has_stall: bool,
+            stall_tag: u8,
+        ) -> u8;
+        pub fn aq_bridge_notice_failed_review_what_tag(outcome_tag: u8, is_off: bool) -> u8;
+
+        pub fn aq_bridge_team_router_best_edge(
+            matched: *const bool,
+            matched_len: usize,
+            specificity: *const usize,
+            specificity_len: usize,
+            out_best: *mut usize,
+            out_best_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_team_router_check_assign_step(
+            assigns_branches: bool,
+            has_edge_id: bool,
+            edge_id_found: bool,
+            label_empty: bool,
+            label_matches: usize,
+            already_named: bool,
+        ) -> u8;
+        pub fn aq_bridge_team_router_validate_message(
+            same_node: bool,
+            same_agent: bool,
+            from_is_agent: bool,
+            to_is_agent: bool,
+            routing_is_open: bool,
+            linked: bool,
+            wrote_before: bool,
         ) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
@@ -4325,6 +4493,636 @@ pub fn tool_arg_decode_string_action(
 /// Raw adversarial test entry points for invalid Batch 10 tags.
 pub fn raw_setting_shown_mode_tag(accepts_tag: u8, value_is_object: bool) -> u8 {
     unsafe { ffi::aq_bridge_setting_shown_mode(accepts_tag, value_is_object) }
+}
+
+// ── Batch Kova-11 (ABI v13) safe Rust wrappers ───────────────────────────────────────────────
+
+/// AG-331 `app_map/search::stem` byte length.
+pub fn app_map_stem_len(word: &str) -> usize {
+    let b = word.as_bytes();
+    unsafe { ffi::aq_bridge_app_map_stem_len(b.as_ptr(), b.len()) }
+}
+
+/// AG-331 `app_map/search::nearness` (`1.0`, `0.9`, `0.7`, or `0.0`).
+pub fn app_map_word_nearness(a: &str, b: &str) -> f64 {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    unsafe { ffi::aq_bridge_app_map_word_nearness(ab.as_ptr(), ab.len(), bb.as_ptr(), bb.len()) }
+}
+
+/// AG-331 `app_map/search::EMPTY` stop-word predicate.
+pub fn app_map_is_empty_word(word: &str) -> bool {
+    let b = word.as_bytes();
+    unsafe { ffi::aq_bridge_app_map_is_empty_word(b.as_ptr(), b.len()) }
+}
+
+/// AG-331 `app_map/search::OBJECTS` domain-object stem classifier.
+pub fn app_map_is_object_stem(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    unsafe { ffi::aq_bridge_app_map_is_object_stem(b.as_ptr(), b.len()) }
+}
+
+/// AG-331 disjoint-object penalty (`ANOTHER_OBJECT = 0.7`).
+pub fn app_map_adjust_score(score: f64, has_about: bool, has_own: bool, disjoint: bool) -> f64 {
+    unsafe { ffi::aq_bridge_app_map_adjust_score(score, has_about, has_own, disjoint) }
+}
+
+/// AG-331 relevance cutoff threshold (`WORTH_SHOWING = 0.55`).
+pub fn app_map_worth_showing_threshold(best: f64) -> f64 {
+    unsafe { ffi::aq_bridge_app_map_worth_showing_threshold(best) }
+}
+
+/// `text_likeness::WordWeights::likeness` Dice-Sorensen `f64` kernel.
+pub fn text_likeness_dice(inter_sum: f64, a_sum: f64, b_sum: f64) -> f64 {
+    unsafe { ffi::aq_bridge_text_likeness_dice(inter_sum, a_sum, b_sum) }
+}
+
+/// `text_likeness::ALIKE_FROM` (`0.35`) threshold predicate.
+pub fn text_likeness_is_alike(score: f64) -> bool {
+    unsafe { ffi::aq_bridge_text_likeness_is_alike(score) }
+}
+
+/// `text_likeness::MIN_WORD_CHARS` (`3`) predicate.
+pub fn text_likeness_word_min_ok(char_count: usize) -> bool {
+    unsafe { ffi::aq_bridge_text_likeness_word_min_ok(char_count) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdeaStateTag {
+    Open = 0,
+    Later = 1,
+    Dropped = 2,
+    Ticket = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdeaActorTag {
+    Person = 0,
+    OnTheirWords = 1,
+    Agent = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdeaCheckVerdict {
+    Allowed = 0,
+    NotYours = 1,
+    NotNow = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdeaStatePlan {
+    /// `0 = Ok`, `1 = WrongBecomesTicket`, `2 = WrongReasonOnlySetAside`.
+    pub status: u8,
+    pub set_why_later: bool,
+    pub set_why_dropped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdeaRewritePlan {
+    pub noop: bool,
+    pub next_is_by_hand: bool,
+    /// `0 = KeepUnchanged`, `1 = Clear`, `2 = UpdateOlderMetadata`, `3 = ReplaceWithStood`.
+    pub before_action: u8,
+}
+
+fn decode_idea_verdict(tag: u8) -> IdeaCheckVerdict {
+    match tag {
+        0 => IdeaCheckVerdict::Allowed,
+        2 => IdeaCheckVerdict::NotNow,
+        _ => IdeaCheckVerdict::NotYours,
+    }
+}
+
+pub fn idea_state_is_set_aside(state: IdeaStateTag) -> bool {
+    unsafe { ffi::aq_bridge_idea_state_is_set_aside(state as u8) }
+}
+
+pub fn idea_actor_can_write(actor: IdeaActorTag) -> bool {
+    unsafe { ffi::aq_bridge_idea_actor_can_write(actor as u8) }
+}
+
+pub fn idea_check_change(actor: IdeaActorTag, has_ticket: bool) -> IdeaCheckVerdict {
+    decode_idea_verdict(unsafe { ffi::aq_bridge_idea_check_change(actor as u8, has_ticket) })
+}
+
+pub fn idea_check_promotion(has_ticket: bool) -> bool {
+    unsafe { ffi::aq_bridge_idea_check_promotion(has_ticket) }
+}
+
+pub fn idea_check_deletion(actor: IdeaActorTag, has_ticket: bool) -> IdeaCheckVerdict {
+    decode_idea_verdict(unsafe { ffi::aq_bridge_idea_check_deletion(actor as u8, has_ticket) })
+}
+
+pub fn idea_check_return(
+    is_epic: bool,
+    actor: IdeaActorTag,
+    agent_locked: bool,
+) -> IdeaCheckVerdict {
+    decode_idea_verdict(unsafe {
+        ffi::aq_bridge_idea_check_return(is_epic, actor as u8, agent_locked)
+    })
+}
+
+pub fn idea_change_state_plan(
+    current: IdeaStateTag,
+    target: IdeaStateTag,
+    has_reason: bool,
+    has_nonempty_reason: bool,
+) -> IdeaStatePlan {
+    let bits = unsafe {
+        ffi::aq_bridge_idea_change_state_plan(
+            current as u8,
+            target as u8,
+            has_reason,
+            has_nonempty_reason,
+        )
+    };
+    IdeaStatePlan {
+        status: bits & 0x03,
+        set_why_later: (bits & 0x04) != 0,
+        set_why_dropped: (bits & 0x08) != 0,
+    }
+}
+
+pub fn idea_rewrite_plan(
+    same_content: bool,
+    by_other: bool,
+    cur_is_by_hand: bool,
+    has_before: bool,
+    before_is_by_hand: bool,
+    matches_old_before: bool,
+) -> IdeaRewritePlan {
+    let bits = unsafe {
+        ffi::aq_bridge_idea_rewrite_plan(
+            same_content,
+            by_other,
+            cur_is_by_hand,
+            has_before,
+            before_is_by_hand,
+            matches_old_before,
+        )
+    };
+    IdeaRewritePlan {
+        before_action: bits & 0x03,
+        noop: (bits & 0x04) != 0,
+        next_is_by_hand: (bits & 0x08) != 0,
+    }
+}
+
+pub fn idea_lost_ticket_state(current: IdeaStateTag, was_done: bool) -> IdeaStateTag {
+    match unsafe { ffi::aq_bridge_idea_lost_ticket_state(current as u8, was_done) } {
+        1 => IdeaStateTag::Later,
+        2 => IdeaStateTag::Dropped,
+        3 => IdeaStateTag::Ticket,
+        _ => IdeaStateTag::Open,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMissingCode {
+    Allowed = 0,
+    Archived = 1,
+    NotNamedForRun = 2,
+    NeverInRestrictedRun = 3,
+    QuestionsOff = 4,
+    MemoryOff = 5,
+    MemoryOnlyRead = 6,
+    OnlyInTeamRun = 7,
+    OnlyInReview = 8,
+    UnknownTool = 9,
+    GroupClosed = 10,
+    NotForKind = 11,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolMissingVerdict {
+    pub code: ToolMissingCode,
+    pub group: Option<ToolGroup>,
+    pub action: Option<AgentAction>,
+}
+
+fn decode_tool_missing_code(tag: u8) -> ToolMissingCode {
+    match tag {
+        0 => ToolMissingCode::Allowed,
+        1 => ToolMissingCode::Archived,
+        2 => ToolMissingCode::NotNamedForRun,
+        3 => ToolMissingCode::NeverInRestrictedRun,
+        4 => ToolMissingCode::QuestionsOff,
+        5 => ToolMissingCode::MemoryOff,
+        6 => ToolMissingCode::MemoryOnlyRead,
+        7 => ToolMissingCode::OnlyInTeamRun,
+        8 => ToolMissingCode::OnlyInReview,
+        10 => ToolMissingCode::GroupClosed,
+        11 => ToolMissingCode::NotForKind,
+        _ => ToolMissingCode::UnknownTool,
+    }
+}
+
+fn decode_opt_tool_group(tag: u8) -> Option<ToolGroup> {
+    match tag {
+        0 => Some(ToolGroup::Orchestration),
+        1 => Some(ToolGroup::AgentManagement),
+        2 => Some(ToolGroup::QuotasAndStats),
+        3 => Some(ToolGroup::Backlog),
+        4 => Some(ToolGroup::Ideas),
+        5 => Some(ToolGroup::Knowledge),
+        6 => Some(ToolGroup::Documents),
+        7 => Some(ToolGroup::DevCommands),
+        8 => Some(ToolGroup::Worktrees),
+        9 => Some(ToolGroup::Teams),
+        10 => Some(ToolGroup::Automations),
+        11 => Some(ToolGroup::WorkspaceEdit),
+        12 => Some(ToolGroup::Settings),
+        13 => Some(ToolGroup::BugReports),
+        14 => Some(ToolGroup::BugReportReview),
+        15 => Some(ToolGroup::ErrorLog),
+        16 => Some(ToolGroup::Browser),
+        _ => None,
+    }
+}
+
+fn decode_opt_agent_action(tag: u8) -> Option<AgentAction> {
+    match tag {
+        0 => Some(AgentAction::DelegateTask),
+        1 => Some(AgentAction::SpawnWorker),
+        2 => Some(AgentAction::SetUpAgents),
+        3 => Some(AgentAction::DeleteTeam),
+        4 => Some(AgentAction::ChangeSettings),
+        5 => Some(AgentAction::KeepColumns),
+        6 => Some(AgentAction::ReviewLessons),
+        7 => Some(AgentAction::GuideUser),
+        8 => Some(AgentAction::RecoverAgent),
+        9 => Some(AgentAction::EndWorkerSession),
+        10 => Some(AgentAction::RelayQuestion),
+        11 => Some(AgentAction::CrossProjectRead),
+        12 => Some(AgentAction::ReadProjectSummary),
+        _ => None,
+    }
+}
+
+pub fn tool_writes_memory(tool: &str) -> bool {
+    let b = tool.as_bytes();
+    unsafe { ffi::aq_bridge_tool_writes_memory(b.as_ptr(), b.len()) }
+}
+
+pub fn tool_is_team_member_tool(tool: &str) -> bool {
+    let b = tool.as_bytes();
+    unsafe { ffi::aq_bridge_tool_is_team_member_tool(b.as_ptr(), b.len()) }
+}
+
+pub fn tool_place_of_groups(source: ToolPolicyDecisionSource, of_is_agent: bool) -> u8 {
+    unsafe { ffi::aq_bridge_tool_place_of_groups(source as u8, of_is_agent) }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolPolicyMissingInput<'a> {
+    pub tool: &'a str,
+    pub archived: bool,
+    pub has_limits: bool,
+    pub limits_allows_tool: bool,
+    pub ask_user_enabled: bool,
+    pub memory_mode_tag: u8,
+    pub reads_named_memory: bool,
+    pub in_team_run: bool,
+    pub group_allowed_mask: u32,
+    pub group_non_default_mask: u32,
+}
+
+pub fn tool_why_closed(input: ToolPolicyMissingInput<'_>) -> ToolMissingVerdict {
+    let b = input.tool.as_bytes();
+    let mut extra = [255u8; 2];
+    let code = unsafe {
+        ffi::aq_bridge_tool_why_closed(
+            b.as_ptr().cast::<c_char>(),
+            b.len(),
+            b.as_ptr(),
+            b.len(),
+            input.archived,
+            input.has_limits,
+            input.limits_allows_tool,
+            input.ask_user_enabled,
+            input.memory_mode_tag,
+            input.reads_named_memory,
+            input.in_team_run,
+            input.group_allowed_mask,
+            input.group_non_default_mask,
+            extra.as_mut_ptr(),
+            extra.len(),
+        )
+    };
+    ToolMissingVerdict {
+        code: decode_tool_missing_code(code),
+        group: decode_opt_tool_group(extra[0]),
+        action: decode_opt_agent_action(extra[1]),
+    }
+}
+
+pub fn tool_why_missing(kind: AgentKind, input: ToolPolicyMissingInput<'_>) -> ToolMissingVerdict {
+    let b = input.tool.as_bytes();
+    let mut extra = [255u8; 2];
+    let code = unsafe {
+        ffi::aq_bridge_tool_why_missing(
+            kind as u8,
+            b.as_ptr().cast::<c_char>(),
+            b.len(),
+            b.as_ptr(),
+            b.len(),
+            input.archived,
+            input.has_limits,
+            input.limits_allows_tool,
+            input.ask_user_enabled,
+            input.memory_mode_tag,
+            input.reads_named_memory,
+            input.in_team_run,
+            input.group_allowed_mask,
+            input.group_non_default_mask,
+            extra.as_mut_ptr(),
+            extra.len(),
+        )
+    };
+    ToolMissingVerdict {
+        code: decode_tool_missing_code(code),
+        group: decode_opt_tool_group(extra[0]),
+        action: decode_opt_agent_action(extra[1]),
+    }
+}
+
+pub fn tool_why_no_browser(
+    browser_allowed: bool,
+    archived: bool,
+    has_limits: bool,
+) -> ToolMissingCode {
+    decode_tool_missing_code(unsafe {
+        ffi::aq_bridge_tool_why_no_browser(browser_allowed, archived, has_limits)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptFenceLineInfo {
+    pub ticks: usize,
+    pub all_ticks: bool,
+    pub has_trailing_tick: bool,
+    pub opens_fence: bool,
+}
+
+/// LB-12 `knowledge/prompt_links::link_at` -> `Some((raw_name_start, raw_name_end, link_end))`.
+pub fn prompt_link_at(text: &str, start: usize) -> Option<(usize, usize, usize)> {
+    let b = text.as_bytes();
+    let mut bounds = [0usize; 3];
+    let ok = unsafe {
+        ffi::aq_bridge_prompt_link_at(
+            b.as_ptr(),
+            b.len(),
+            start,
+            bounds.as_mut_ptr(),
+            bounds.len(),
+        )
+    };
+    ok.then_some((bounds[0], bounds[1], bounds[2]))
+}
+
+/// LB-12 `knowledge/prompt_links::code_in` fence line classifier.
+pub fn prompt_fence_line_info(bare: &str) -> PromptFenceLineInfo {
+    let b = bare.as_bytes();
+    let mut ticks = [0usize; 1];
+    let flags = unsafe {
+        ffi::aq_bridge_prompt_fence_line_info(b.as_ptr(), b.len(), ticks.as_mut_ptr(), ticks.len())
+    };
+    PromptFenceLineInfo {
+        ticks: ticks[0],
+        all_ticks: (flags & 0x01) != 0,
+        has_trailing_tick: (flags & 0x02) != 0,
+        opens_fence: (flags & 0x04) != 0,
+    }
+}
+
+/// LB-117 overflow-safe `MAX_FILLED_CHARS` check.
+pub fn prompt_check_filled_chars(current: usize, added: usize) -> bool {
+    unsafe { ffi::aq_bridge_prompt_check_filled_chars(current, added) }
+}
+
+/// LB-109 verified recursive loop finder over a prompt chain of length `<= 4`.
+pub fn prompt_chain_find_loop(nodes: [u32; 4], len: usize) -> Option<(usize, usize)> {
+    let mut span = [0usize; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_prompt_chain_find_loop(
+            nodes[0],
+            nodes[1],
+            nodes[2],
+            nodes[3],
+            len,
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    ok.then_some((span[0], span[1]))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentsTogetherPlan {
+    pub is_needs_you: bool,
+    pub title_variant: u8,
+    pub waiting: usize,
+    pub done: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongCommandParts {
+    pub hours: u64,
+    pub minutes: u64,
+    pub variant: u8,
+}
+
+pub fn notice_is_uuid_at(text: &[u8], at: usize) -> bool {
+    unsafe { ffi::aq_bridge_notice_is_uuid_at(text.as_ptr(), text.len(), at) }
+}
+
+pub fn notice_next_uuid_span(text: &str) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut span = [0usize; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_notice_next_uuid_span(b.as_ptr(), b.len(), span.as_mut_ptr(), span.len())
+    };
+    ok.then_some((span[0], span[1]))
+}
+
+pub fn notice_agents_together_plan(total: usize, waiting: usize) -> AgentsTogetherPlan {
+    let mut counts = [0usize; 2];
+    let bits = unsafe {
+        ffi::aq_bridge_notice_agents_together_plan(
+            total,
+            waiting,
+            counts.as_mut_ptr(),
+            counts.len(),
+        )
+    };
+    AgentsTogetherPlan {
+        is_needs_you: (bits & 0x08) != 0,
+        title_variant: bits & 0x07,
+        waiting: counts[0],
+        done: counts[1],
+    }
+}
+
+pub fn notice_long_command_parts(took_ms: u64) -> LongCommandParts {
+    let mut hm = [0u64; 2];
+    let variant =
+        unsafe { ffi::aq_bridge_notice_long_command_parts(took_ms, hm.as_mut_ptr(), hm.len()) };
+    LongCommandParts {
+        hours: hm[0],
+        minutes: hm[1],
+        variant,
+    }
+}
+
+pub fn notice_provider_display_tag(provider: &str) -> u8 {
+    let b = provider.as_bytes();
+    unsafe { ffi::aq_bridge_notice_provider_display_tag(b.as_ptr(), b.len()) }
+}
+
+pub fn notice_turn_mode_tag(exec_state_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_notice_turn_mode_tag(exec_state_tag) }
+}
+
+pub fn notice_run_what_tag(run_state_tag: u8, stall_tag: Option<u8>) -> u8 {
+    unsafe {
+        ffi::aq_bridge_notice_run_what_tag(
+            run_state_tag,
+            stall_tag.is_some(),
+            stall_tag.unwrap_or(255),
+        )
+    }
+}
+
+pub fn notice_failed_review_what_tag(outcome_tag: u8, is_off: bool) -> u8 {
+    unsafe { ffi::aq_bridge_notice_failed_review_what_tag(outcome_tag, is_off) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamAssignVerdict {
+    Ok = 0,
+    StepDoesNotSplit = 1,
+    UnknownEdgeId = 2,
+    MissingBranchName = 3,
+    UnknownBranchLabel = 4,
+    AmbiguousBranchLabel = 5,
+    DuplicateBranch = 6,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamMessageRouteVerdict {
+    Allowed = 0,
+    SelfWrite = 1,
+    SameAgent = 2,
+    NoTeammate = 3,
+    NotLinkedOrReplied = 4,
+}
+
+pub fn team_router_best_edge(matched: &[bool], specificity: &[usize]) -> Option<(usize, usize)> {
+    let mut best = [0usize; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_team_router_best_edge(
+            matched.as_ptr(),
+            matched.len(),
+            specificity.as_ptr(),
+            specificity.len(),
+            best.as_mut_ptr(),
+            best.len(),
+        )
+    };
+    ok.then_some((best[0], best[1]))
+}
+
+pub fn team_router_check_assign_step(
+    assigns_branches: bool,
+    has_edge_id: bool,
+    edge_id_found: bool,
+    label_empty: bool,
+    label_matches: usize,
+    already_named: bool,
+) -> TeamAssignVerdict {
+    match unsafe {
+        ffi::aq_bridge_team_router_check_assign_step(
+            assigns_branches,
+            has_edge_id,
+            edge_id_found,
+            label_empty,
+            label_matches,
+            already_named,
+        )
+    } {
+        0 => TeamAssignVerdict::Ok,
+        1 => TeamAssignVerdict::StepDoesNotSplit,
+        2 => TeamAssignVerdict::UnknownEdgeId,
+        3 => TeamAssignVerdict::MissingBranchName,
+        4 => TeamAssignVerdict::UnknownBranchLabel,
+        5 => TeamAssignVerdict::AmbiguousBranchLabel,
+        _ => TeamAssignVerdict::DuplicateBranch,
+    }
+}
+
+pub fn team_router_validate_message(
+    same_node: bool,
+    same_agent: bool,
+    from_is_agent: bool,
+    to_is_agent: bool,
+    routing_is_open: bool,
+    linked: bool,
+    wrote_before: bool,
+) -> TeamMessageRouteVerdict {
+    match unsafe {
+        ffi::aq_bridge_team_router_validate_message(
+            same_node,
+            same_agent,
+            from_is_agent,
+            to_is_agent,
+            routing_is_open,
+            linked,
+            wrote_before,
+        )
+    } {
+        0 => TeamMessageRouteVerdict::Allowed,
+        1 => TeamMessageRouteVerdict::SelfWrite,
+        2 => TeamMessageRouteVerdict::SameAgent,
+        3 => TeamMessageRouteVerdict::NoTeammate,
+        _ => TeamMessageRouteVerdict::NotLinkedOrReplied,
+    }
+}
+
+/// Raw adversarial test entry points for invalid Batch 11 tags.
+pub fn raw_idea_check_change_tag(actor_tag: u8, has_ticket: bool) -> u8 {
+    unsafe { ffi::aq_bridge_idea_check_change(actor_tag, has_ticket) }
+}
+
+pub fn raw_tool_why_missing_kind_tag(kind_tag: u8, tool: &str) -> u8 {
+    let b = tool.as_bytes();
+    let mut extra = [255u8; 2];
+    unsafe {
+        ffi::aq_bridge_tool_why_missing(
+            kind_tag,
+            b.as_ptr().cast::<c_char>(),
+            b.len(),
+            b.as_ptr(),
+            b.len(),
+            false,
+            false,
+            false,
+            true,
+            4,
+            false,
+            false,
+            0,
+            0,
+            extra.as_mut_ptr(),
+            extra.len(),
+        )
+    }
 }
 
 /// Raw adversarial test entry points exposing invalid `u8` tags cleanly to integration tests.

@@ -1,0 +1,237 @@
+import std::testing
+
+test "batch11 app_map search stem, nearness, stop words, objects, scores" {
+    testing::expect(app_map_stem_len("running".bytes()) == 4)
+    testing::expect(app_map_stem_len("edited".bytes()) == 4)
+    testing::expect(app_map_stem_len("roles".bytes()) == 3)
+    testing::expect(app_map_stem_len("agents".bytes()) == 5)
+    testing::expect(app_map_stem_len("role".bytes()) == 3)
+    testing::expect(app_map_stem_len("set".bytes()) == 3)
+    testing::expect(app_map_stem_len("ed".bytes()) == 2)
+
+    testing::expect(app_map_word_nearness("pause".bytes(), "pause".bytes()) == 1.0)
+    testing::expect(app_map_word_nearness("pausing".bytes(), "paused".bytes()) == 0.9)
+    testing::expect(app_map_word_nearness("auto".bytes(), "automations".bytes()) == 0.0)
+    testing::expect(app_map_word_nearness("autom".bytes(), "automate".bytes()) == 0.7)
+    testing::expect(app_map_word_nearness("model".bytes(), "models".bytes()) == 0.9)
+    testing::expect(app_map_word_nearness("abc".bytes(), "abcd".bytes()) == 0.0)
+
+    testing::expect(app_map_is_empty_word("a".bytes()))
+    testing::expect(app_map_is_empty_word("the".bytes()))
+    testing::expect(app_map_is_empty_word("settings".bytes()))
+    testing::expect(!app_map_is_empty_word("pause".bytes()))
+    testing::expect(!app_map_is_empty_word("".bytes()))
+
+    testing::expect(app_map_is_object_stem("agent".bytes()))
+    testing::expect(app_map_is_object_stem("rol".bytes()))
+    testing::expect(!app_map_is_object_stem("role".bytes()))
+
+    testing::expect(app_map_adjust_score(10.0, true, true, true) == 7.0)
+    testing::expect(app_map_adjust_score(10.0, true, true, false) == 10.0)
+    testing::expect(app_map_worth_showing_threshold(10.0) == 5.5)
+}
+
+test "batch11 text_likeness dice & threshold" {
+    testing::expect(text_likeness_dice(0.0, 0.0, 0.0) == 0.0)
+    testing::expect(text_likeness_dice(2.0, 2.0, 2.0) == 1.0)
+    testing::expect(text_likeness_dice(1.0, 2.0, 2.0) == 0.5)
+    testing::expect(text_likeness_is_alike(0.35))
+    testing::expect(!text_likeness_is_alike(0.34))
+    testing::expect(text_likeness_word_min_ok(3))
+    testing::expect(!text_likeness_word_min_ok(2))
+}
+
+test "batch11 ideas rules state machine" {
+    testing::expect(IdeaState.Later.is_set_aside())
+    testing::expect(IdeaState.Dropped.is_set_aside())
+    testing::expect(!IdeaState.Open.is_set_aside())
+    testing::expect(!IdeaState.Ticket.is_set_aside())
+
+    testing::expect(IdeaActor.Person.can_write())
+    testing::expect(IdeaActor.OnTheirWords.can_write())
+    testing::expect(!IdeaActor.Agent.can_write())
+
+    testing::expect(IdeaActor.Agent.idea_check_change(false) == IdeaCheckVerdict.NotYours)
+    testing::expect(IdeaActor.Person.idea_check_change(true) == IdeaCheckVerdict.NotNow)
+    testing::expect(IdeaActor.OnTheirWords.idea_check_change(false) == IdeaCheckVerdict.Allowed)
+
+    testing::expect(IdeaActor.OnTheirWords.idea_check_deletion(false) == IdeaCheckVerdict.NotYours)
+    testing::expect(IdeaActor.Person.idea_check_deletion(true) == IdeaCheckVerdict.NotNow)
+    testing::expect(IdeaActor.Person.idea_check_deletion(false) == IdeaCheckVerdict.Allowed)
+
+    testing::expect(idea_check_return(true, IdeaActor.Person, false) == IdeaCheckVerdict.NotNow)
+    testing::expect(
+        idea_check_return(false, IdeaActor.OnTheirWords, true) == IdeaCheckVerdict.NotYours,
+    )
+    testing::expect(idea_check_return(false, IdeaActor.Person, true) == IdeaCheckVerdict.Allowed)
+
+    let p1: IdeaStatePlan = IdeaState.Open.idea_change_state_plan(IdeaState.Ticket, false, false)
+    testing::expect(p1.status == 1)
+    let p2: IdeaStatePlan = IdeaState.Open.idea_change_state_plan(IdeaState.Open, true, true)
+    testing::expect(p2.status == 2)
+    let p3: IdeaStatePlan = IdeaState.Open.idea_change_state_plan(IdeaState.Later, true, false)
+    testing::expect(p3.status == 0 && p3.set_why_later && !p3.set_why_dropped)
+    let p4: IdeaStatePlan = IdeaState.Open.idea_change_state_plan(IdeaState.Dropped, true, false)
+    testing::expect(p4.status == 0 && !p4.set_why_later && !p4.set_why_dropped)
+
+    let r1: IdeaRewritePlan = idea_rewrite_plan(false, true, true, false, false, false)
+    testing::expect(!r1.noop && !r1.next_is_by_hand && r1.before_action == 3)
+    let r2: IdeaRewritePlan = idea_rewrite_plan(false, true, false, true, true, false)
+    testing::expect(!r2.noop && !r2.next_is_by_hand && r2.before_action == 2)
+    let r3: IdeaRewritePlan = idea_rewrite_plan(false, true, false, true, true, true)
+    testing::expect(!r3.noop && r3.next_is_by_hand && r3.before_action == 1)
+
+    testing::expect(IdeaState.Ticket.idea_lost_ticket_state(true) == IdeaState.Ticket)
+    testing::expect(IdeaState.Ticket.idea_lost_ticket_state(false) == IdeaState.Open)
+}
+
+test "batch11 tool_policy missing verdicts" {
+    testing::expect(tool_writes_memory("memory_save".bytes()))
+    testing::expect(!tool_writes_memory("memory_list".bytes()))
+    testing::expect(!tool_writes_memory("memory_get".bytes()))
+    testing::expect(tool_is_team_member_tool("team_complete_step".bytes()))
+    testing::expect(!tool_is_team_member_tool("team_list".bytes()))
+    testing::expect(tool_is_review_tool("lessons_words".bytes()))
+    testing::expect(ToolPolicyDecisionSource.Folder.tool_place_of_groups(true) == 0)
+    testing::expect(ToolPolicyDecisionSource.Default.tool_place_of_groups(true) == 3)
+    testing::expect(ToolPolicyDecisionSource.Default.tool_place_of_groups(false) == 4)
+
+    let v_arch: ToolMissingVerdict = AgentKind.Worker.tool_why_missing(
+        "backlog_list",
+        "backlog_list".bytes(),
+        true,
+        false,
+        false,
+        true,
+        4,
+        false,
+        false,
+        0,
+        0,
+    )
+    testing::expect(v_arch.code == ToolMissingCode.Archived)
+
+    let v_kind: ToolMissingVerdict = AgentKind.Worker.tool_why_missing(
+        "agents_save",
+        "agents_save".bytes(),
+        false,
+        false,
+        false,
+        true,
+        4,
+        false,
+        false,
+        0,
+        0,
+    )
+    testing::expect(v_kind.code == ToolMissingCode.NotForKind && v_kind.action_tag == 2)
+
+    let v_team: ToolMissingVerdict = AgentKind.Worker.tool_why_missing(
+        "team_complete_step",
+        "team_complete_step".bytes(),
+        false,
+        false,
+        false,
+        true,
+        4,
+        false,
+        false,
+        0,
+        0,
+    )
+    testing::expect(v_team.code == ToolMissingCode.OnlyInTeamRun)
+    testing::expect(tool_why_no_browser(true, false, false) == ToolMissingCode.Allowed)
+    testing::expect(tool_why_no_browser(false, false, true) == ToolMissingCode.NeverInRestrictedRun)
+}
+
+test "batch11 prompt_links scanner, fence info, and recursive loop finder" {
+    let s: []u8 = "hi {{ Prompt : my-name }} ok".bytes()
+    let span: PromptLinkRawSpan = prompt_link_at(s, 3)
+    testing::expect(
+        span.found && span.raw_name_start == 14 && span.raw_name_end == 23 && span.link_end == 25,
+    )
+
+    let bad: PromptLinkRawSpan = prompt_link_at("{{prompt:a{b}}".bytes(), 0)
+    testing::expect(!bad.found)
+
+    let fi1: FenceLineInfo = prompt_fence_line_info("```rust".bytes())
+    testing::expect(fi1.ticks == 3 && !fi1.all_ticks && !fi1.has_trailing_tick && fi1.opens_fence)
+    let fi2: FenceLineInfo = prompt_fence_line_info("````".bytes())
+    testing::expect(fi2.ticks == 4 && fi2.all_ticks && fi2.opens_fence)
+    let fi3: FenceLineInfo = prompt_fence_line_info("```a`b".bytes())
+    testing::expect(fi3.ticks == 3 && fi3.has_trailing_tick && !fi3.opens_fence)
+
+    testing::expect(prompt_check_filled_chars(1000000, 0))
+    testing::expect(!prompt_check_filled_chars(1000000, 1))
+
+    let cyc: PromptChain4 = PromptChain4{ nodes: [1, 2, 3, 2], len: 4 }
+    let lp: PromptLoopSpan = cyc.prompt_chain_find_loop()
+    testing::expect(lp.found && lp.start == 1 && lp.end == 3)
+
+    let acyc: PromptChain4 = PromptChain4{ nodes: [1, 2, 3, 4], len: 4 }
+    testing::expect(!acyc.prompt_chain_find_loop().found)
+}
+
+test "batch11 notices words uuid, aggregation, duration, tags" {
+    let sample: []u8 = "agent agt-0f8fad5b-d9cb-469f-a165-70867728950e failed".bytes()
+    testing::expect(notice_is_uuid_at(sample, 10))
+    testing::expect(!notice_is_uuid_at(sample, 9))
+    let sp: NoticeUuidSpan = notice_next_uuid_span(sample)
+    testing::expect(sp.found && sp.keep_end == 6 && sp.resume_at == 46)
+
+    let ag: AgentsTogetherPlan = notice_agents_together_plan(4, 1)
+    testing::expect(ag.is_needs_you && ag.title_variant == 2 && ag.waiting == 1 && ag.done == 3)
+
+    let dur1: LongCommandParts = notice_long_command_parts(125000)
+    testing::expect(dur1.hours == 0 && dur1.minutes == 2 && dur1.variant == 0)
+    let dur2: LongCommandParts = notice_long_command_parts(7200000)
+    testing::expect(dur2.hours == 2 && dur2.minutes == 0 && dur2.variant == 1)
+    let dur3: LongCommandParts = notice_long_command_parts(7500000)
+    testing::expect(dur3.hours == 2 && dur3.minutes == 5 && dur3.variant == 2)
+
+    testing::expect(notice_provider_display_tag("claude".bytes()) == 0)
+    testing::expect(notice_provider_display_tag("openai_compat".bytes()) == 4)
+    testing::expect(notice_provider_display_tag("custom".bytes()) == 5)
+    testing::expect(notice_turn_mode_tag(4) == 0)
+    testing::expect(TeamRunState.Completed.notice_run_what_tag(null) == 0)
+    testing::expect(TeamRunState.Running.notice_run_what_tag(TeamStallReason.TurnsHeld) == 11)
+    testing::expect(notice_failed_review_what_tag(3, false) == 1)
+    testing::expect(notice_failed_review_what_tag(3, true) == 0)
+}
+
+test "batch11 teams router best edge, assign step, message route" {
+    let m: [4]bool = [false, true, true, true]
+    let sp: [4]usize = [10, 2, 2, 5]
+    let best: TeamBestEdge = team_router_best_edge(m[0..], sp[0..])
+    testing::expect(best.found && best.index == 3 && best.specificity == 5)
+
+    let m2: [3]bool = [true, true, false]
+    let sp2: [3]usize = [2, 2, 9]
+    let tie: TeamBestEdge = team_router_best_edge(m2[0..], sp2[0..])
+    testing::expect(tie.found && tie.index == 0 && tie.specificity == 2)
+
+    testing::expect(
+        team_router_check_assign_step(false, false, false, false, 1, false)
+        == TeamAssignVerdict.StepDoesNotSplit,
+    )
+    testing::expect(
+        team_router_check_assign_step(true, false, false, false, 2, false)
+        == TeamAssignVerdict.AmbiguousBranchLabel,
+    )
+    testing::expect(
+        team_router_check_assign_step(true, true, true, true, 0, false) == TeamAssignVerdict.Ok,
+    )
+
+    testing::expect(
+        team_router_validate_message(true, false, true, true, true, true, true)
+        == TeamMessageRouteVerdict.SelfWrite,
+    )
+    testing::expect(
+        team_router_validate_message(false, false, true, true, false, false, false)
+        == TeamMessageRouteVerdict.NotLinkedOrReplied,
+    )
+    testing::expect(
+        team_router_validate_message(false, false, true, true, false, false, true)
+        == TeamMessageRouteVerdict.Allowed,
+    )
+}

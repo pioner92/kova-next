@@ -1,0 +1,232 @@
+//! Safe RAII Kova wrapper over the minimal POSIX + CommonCrypto C shim (`c/daemon_net.c`).
+
+import c
+import std
+
+pub const MAX_EVENT_BUF_BYTES: usize = 98304
+
+pub enum StartError implements std::Error, std::Equality {
+    LockBusy,
+    InvalidDir,
+    LockFailed,
+    UnixSocketFailed,
+    TcpBindFailed,
+    MetaWriteFailed,
+}
+
+pub enum PollEventKind implements std::Equality {
+    Timeout,
+    SignalStop,
+    ControlReq,
+    HttpReq,
+    HttpHeadTooLarge,
+    HttpBodyTooLarge,
+    Error,
+}
+
+pub struct PollEvent {
+    pub kind: PollEventKind,
+    pub client_fd: i32,
+    pub payload: String,
+}
+
+pub struct NetServer implements std::Cleanup {
+    raw: ?Ptr<c::AqNetServer>,
+    pub bound_port: u16,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures code == 1 ==> result == StartError.LockBusy
+//@ ensures code == 2 ==> result == StartError.InvalidDir
+//@ ensures code == 3 ==> result == StartError.LockFailed
+//@ ensures code == 4 ==> result == StartError.UnixSocketFailed
+//@ ensures code == 5 ==> result == StartError.TcpBindFailed
+//@ ensures code == 6 ==> result == StartError.MetaWriteFailed
+pub fn map_start_error(code: i32) StartError {
+    match code {
+        1 => return StartError.LockBusy
+        2 => return StartError.InvalidDir
+        3 => return StartError.LockFailed
+        4 => return StartError.UnixSocketFailed
+        5 => return StartError.TcpBindFailed
+        _ => return StartError.MetaWriteFailed
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures code == 0 ==> result == PollEventKind.Timeout
+//@ ensures code == 1 ==> result == PollEventKind.SignalStop
+//@ ensures code == 2 ==> result == PollEventKind.ControlReq
+//@ ensures code == 3 ==> result == PollEventKind.HttpReq
+//@ ensures code == 4 ==> result == PollEventKind.HttpHeadTooLarge
+//@ ensures code == 5 ==> result == PollEventKind.HttpBodyTooLarge
+pub fn map_poll_event_kind(code: i32) PollEventKind {
+    match code {
+        0 => return PollEventKind.Timeout
+        1 => return PollEventKind.SignalStop
+        2 => return PollEventKind.ControlReq
+        3 => return PollEventKind.HttpReq
+        4 => return PollEventKind.HttpHeadTooLarge
+        5 => return PollEventKind.HttpBodyTooLarge
+        _ => return PollEventKind.Error
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn NetServer.start(
+    profile_dir: String,
+    requested_port: u16,
+    version: String,
+) NetServer!StartError {
+    let dir_bs: []u8 = profile_dir.bytes()
+    let ver_bs: []u8 = version.bytes()
+    if dir_bs.len() == 0 || ver_bs.len() == 0 {
+        return StartError.InvalidDir
+    }
+    var status: i32 = 0
+    let raw: ?Ptr<c::AqNetServer> = c::aq_net_start(
+        dir_bs,
+        dir_bs.len(),
+        requested_port,
+        ver_bs,
+        ver_bs.len(),
+        mut status,
+    )
+    if raw == null || status != c::AQ_START_OK {
+        return map_start_error(status)
+    }
+    let port: u16 = c::aq_net_bound_port(raw)
+    return NetServer{ raw: raw, bound_port: port }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (srv: mut NetServer)->poll_next(timeout_ms: i32) PollEvent {
+    if srv.raw == null {
+        return PollEvent{ kind: PollEventKind.Error, client_fd: -1, payload: "" }
+    }
+    var buf: List<u8> = List<u8>.filled(MAX_EVENT_BUF_BYTES, 0)
+    var cfd: i32 = -1
+    var n: usize = 0
+    let ev: i32 = c::aq_net_poll_next(
+        srv.raw,
+        timeout_ms,
+        mut cfd,
+        mut buf,
+        MAX_EVENT_BUF_BYTES,
+        mut n,
+    )
+    let kind: PollEventKind = map_poll_event_kind(ev)
+    if n > MAX_EVENT_BUF_BYTES {
+        n = MAX_EVENT_BUF_BYTES
+    }
+    buf->keep_first(n)
+    return PollEvent{ kind: kind, client_fd: cfd, payload: String.from(own buf) }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (srv: mut NetServer)->stop() {
+    if srv.raw != null {
+        c::aq_net_stop_and_cleanup(srv.raw)
+        srv.raw = null
+    }
+}
+
+//@ effects c
+fn (srv: mut NetServer)->cleanup() {
+    srv->stop()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_send_and_close(client_fd: i32, payload: String) bool {
+    let bs: []u8 = payload.bytes()
+    return c::aq_net_send_and_close(client_fd, bs, bs.len()) == 0
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_close_fd(client_fd: i32) {
+    c::aq_net_close_fd(client_fd)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_pid() u32 {
+    return c::aq_net_pid()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_now_ms() u64 {
+    return c::aq_net_now_ms()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_write_file_atomic(path: String, content: String, mode: u32) bool {
+    let p: []u8 = path.bytes()
+    let d: []u8 = content.bytes()
+    if p.len() == 0 {
+        return false
+    }
+    return c::aq_net_write_file_atomic(p, p.len(), d, d.len(), mode) == 0
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_sha256_hex(input: String) ?String {
+    let bs: []u8 = input.bytes()
+    var out: List<u8> = List<u8>.filled(64, 0)
+    let ok: bool = c::aq_net_sha256_hex(bs, bs.len(), mut out)
+    if !ok {
+        return null
+    }
+    return String.from(own out)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_random_hex(num_bytes: usize) ?String {
+    if num_bytes == 0 || num_bytes > 64 {
+        return null
+    }
+    let hex_len: usize = num_bytes * 2
+    var out: List<u8> = List<u8>.filled(hex_len, 0)
+    let ok: bool = c::aq_net_random_hex(num_bytes, mut out, hex_len)
+    if !ok {
+        return null
+    }
+    return String.from(own out)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_getenv(name: String) ?String {
+    let k: []u8 = name.bytes()
+    if k.len() == 0 {
+        return null
+    }
+    var buf: List<u8> = List<u8>.filled(4096, 0)
+    let n: i64 = c::aq_net_getenv(k, k.len(), mut buf, 4096)
+    if n < 0 {
+        return null
+    }
+    buf->keep_first(usize(n))
+    return String.from(own buf)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_write_stderr(msg: String) {
+    let bs: []u8 = msg.bytes()
+    if bs.len() > 0 {
+        c::aq_net_write_stderr(bs, bs.len())
+    }
+}

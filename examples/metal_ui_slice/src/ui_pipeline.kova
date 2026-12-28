@@ -1,10 +1,12 @@
 //! Formally verified pure Kova UI scene, layout, staging, and linear GPU frame pipeline.
 //!
 //! Integrates all three verified UI/GPU libraries (`frame_arena`, `slot_arena`, `gpu_tokens`)
-//! together with `kprove` `direct-vir-v4` parametric/monomorphized generics (`KovaOpaque`) and
-//! pragmatic `f32`/`f64` verification (`.is_finite()`, float division, and `float -> int` range
-//! proofs). Every function here is `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, and
-//! total (`0` caller preconditions -> `audit=0`) under dual-solver Z3 + cvc5 verification.
+//! together with `kprove` `direct-vir-v5` capabilities: parametric/monomorphized generics
+//! (`KovaOpaque`), pragmatic `f32`/`f64` verification (`.is_finite()`, float division, and
+//! `float -> int` range proofs), `[N]T` struct arrays, `Stmt.Each` (`for x in xs`), and
+//! verified direct self-recursion (`//@ decreases`). Every function here is `//@ no_alloc`,
+//! `//@ no_panic`, `//@ effects pure`, and total (`0` caller preconditions -> `audit=0`)
+//! under dual-solver Z3 + cvc5 verification.
 
 import std
 import frame_arena
@@ -88,6 +90,120 @@ pub fn bounded_count<T>(xs: []T, limit: usize) usize {
         return xs.len()
     }
     return limit
+}
+
+/// Computes the bounded ancestor depth of `node` in a SoA widget parent tree (`SLOT_NONE` = root).
+///
+/// Direct self-recursive function verified via `//@ decreases fuel`: total, overflow-free,
+/// and cycle-safe across arbitrary parent tables.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ decreases fuel
+//@ ensures result <= fuel
+//@ ensures (fuel == 0 || node >= parents.len()) ==> result == 0
+pub fn widget_tree_depth(parents: []u32, node: usize, fuel: usize) usize {
+    if fuel == 0 || node >= parents.len() {
+        return 0
+    }
+    let parent_raw: u32 = parents[node]
+    if parent_raw == SLOT_NONE {
+        return 0
+    }
+    let parent_idx: usize = usize(parent_raw)
+    if parent_idx == node || parent_idx >= parents.len() {
+        return 0
+    }
+    return 1 + widget_tree_depth(parents, parent_idx, fuel - 1)
+}
+
+/// Initializes the canonical 3-level SoA parent hierarchy for the 64-widget UI scene:
+/// roots `0..2` (`SLOT_NONE`), dashboard tiles `3..62` under hero `2`, and status pill `63`
+/// under tile `62` (depth 2).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures parents.len() == old(parents.len())
+//@ ensures result == parents.len()
+pub fn init_ui_parents(parents: mut []u32) usize {
+    let n: usize = parents.len()
+    var i: usize = 0
+    //@ invariant i <= n && parents.len() == n
+    //@ decreases n - i
+    for i < n {
+        if i < 3 {
+            parents[i] = SLOT_NONE
+        } else if i == 63 && n > 62 {
+            parents[i] = 62
+        } else {
+            parents[i] = 2
+        }
+        i += 1
+    }
+    return n
+}
+
+/// Computes the maximum ancestor depth across all widgets in `parents`, capped at `MAX_WIDGETS`.
+///
+/// Combines `Stmt.Each` traversal (`for i, p in parents`) with verified recursive
+/// `widget_tree_depth` (`//@ decreases fuel`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= MAX_WIDGETS
+pub fn max_widget_tree_depth(parents: []u32) usize {
+    var fuel: usize = parents.len()
+    if fuel > MAX_WIDGETS {
+        fuel = MAX_WIDGETS
+    }
+    var max_d: usize = 0
+    //@ invariant 0 <= i && i <= parents.len()
+    //@ invariant max_d <= fuel && fuel <= MAX_WIDGETS
+    for i, p in parents {
+        if p != SLOT_NONE {
+            let d: usize = widget_tree_depth(parents, i, fuel)
+            if d > max_d {
+                max_d = d
+            }
+        }
+    }
+    return max_d
+}
+
+/// Verifies every widget flag in `flags` belongs to the defined UI layer range `1..=5`
+/// using index-free `Stmt.Each` (`for flg in flags`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (forall i in 0..<flags.len(): flags[i] >= 1 && flags[i] <= 5) ==> result
+pub fn all_widget_flags_valid(flags: []u32) bool {
+    for flg in flags {
+        if flg == 0 || flg > 5 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Counts live occupied widget slots in `occupied` using `Stmt.Each`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= occupied.len()
+//@ ensures (forall k in 0..<occupied.len(): !occupied[k]) ==> result == 0
+//@ ensures (forall k in 0..<occupied.len(): occupied[k]) ==> result == occupied.len()
+pub fn count_occupied_widgets(occupied: []bool) usize {
+    var live: usize = 0
+    //@ invariant 0 <= i && i <= occupied.len()
+    //@ invariant live <= i
+    //@ invariant (forall k in 0..<i: !occupied[k]) ==> live == 0
+    //@ invariant (forall k in 0..<i: occupied[k]) ==> live == i
+    for i, occ in occupied {
+        if occ && i < occupied.len() {
+            live += 1
+        }
+    }
+    return live
 }
 
 /// Finite-safe `f32` unit-interval clamp into `[0.0, 1.0]`.
@@ -569,6 +685,7 @@ pub fn stage_ui_frame(
         || arena.cap < 4096
         || viewport.w <= 0
         || viewport.h <= 0
+        || !all_widget_flags_valid(flags)
     ) {
         return empty_fail
     }
@@ -740,7 +857,7 @@ pub struct EncodedFrameSlot implements std::Equality {
 //@ no_panic
 //@ effects pure
 //@ ensures result.error == null ==> (result.slot < MAX_IN_FLIGHT && result.draw_calls == 1 && !abort_before_commit && quad_count > 0)
-//@ ensures (abort_before_commit || quad_count == 0) ==> (result.error != null && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+//@ ensures (abort_before_commit || quad_count == 0) ==> (result.error != null && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
 pub fn submit_command_buffer(
     ring: mut gpu_tokens::FrameRingState,
     quad_count: u32,

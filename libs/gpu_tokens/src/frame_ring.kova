@@ -10,15 +10,9 @@ pub const MAX_IN_FLIGHT: usize = 3
 /// Metal constant-buffer offset/stride alignment in bytes on Apple Silicon.
 pub const METAL_BUFFER_ALIGN: usize = 256
 
-/// Pure triple-buffered frame-ring occupancy state.
-///
-/// Note: `slot0_busy`, `slot1_busy`, and `slot2_busy` encode the 3 in-flight frame slots
-/// as scalar booleans so the entire state machine stays inside `kprove`'s SMT struct subset
-/// (fixed-size array struct fields `[3]bool` are currently outside `kprove` SMT lowering).
+/// Pure triple-buffered frame-ring occupancy state backed by a fixed-size `[3]bool` array.
 pub struct FrameRingState {
-    pub slot0_busy: bool,
-    pub slot1_busy: bool,
-    pub slot2_busy: bool,
+    pub busy: [3]bool,
     pub next_slot: usize,
     pub frame_seq: u64,
 }
@@ -27,16 +21,10 @@ pub struct FrameRingState {
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures !result.slot0_busy && !result.slot1_busy && !result.slot2_busy
+//@ ensures forall i in 0..<MAX_IN_FLIGHT: !result.busy[i]
 //@ ensures result.next_slot == 0 && result.frame_seq == 0
 pub fn FrameRingState.new() FrameRingState {
-    return FrameRingState{
-        slot0_busy: false,
-        slot1_busy: false,
-        slot2_busy: false,
-        next_slot: 0,
-        frame_seq: 0,
-    }
+    return FrameRingState{ busy: [3]bool.filled(false), next_slot: 0, frame_seq: 0 }
 }
 
 /// Returns `true` iff `slot` is in range `0..<3` and currently occupied by an in-flight frame.
@@ -44,20 +32,12 @@ pub fn FrameRingState.new() FrameRingState {
 //@ no_panic
 //@ effects pure
 //@ ensures slot >= MAX_IN_FLIGHT ==> !result
-//@ ensures slot == 0 ==> (result <==> r.slot0_busy)
-//@ ensures slot == 1 ==> (result <==> r.slot1_busy)
-//@ ensures slot == 2 ==> (result <==> r.slot2_busy)
+//@ ensures slot < MAX_IN_FLIGHT ==> (result <==> r.busy[slot])
 pub fn (r: FrameRingState).is_slot_busy(slot: usize) bool {
-    if slot == 0 {
-        return r.slot0_busy
+    if slot >= MAX_IN_FLIGHT {
+        return false
     }
-    if slot == 1 {
-        return r.slot1_busy
-    }
-    if slot == 2 {
-        return r.slot2_busy
-    }
-    return false
+    return r.busy[slot]
 }
 
 /// Returns the number of currently in-flight frame slots (always in `0..=3`).
@@ -65,18 +45,18 @@ pub fn (r: FrameRingState).is_slot_busy(slot: usize) bool {
 //@ no_panic
 //@ effects pure
 //@ ensures result <= MAX_IN_FLIGHT
-//@ ensures (!r.slot0_busy && !r.slot1_busy && !r.slot2_busy) ==> result == 0
-//@ ensures (r.slot0_busy && r.slot1_busy && r.slot2_busy) ==> result == MAX_IN_FLIGHT
+//@ ensures (forall i in 0..<MAX_IN_FLIGHT: !r.busy[i]) ==> result == 0
+//@ ensures (forall i in 0..<MAX_IN_FLIGHT: r.busy[i]) ==> result == MAX_IN_FLIGHT
 pub fn (r: FrameRingState).in_flight_count() usize {
     var count: usize = 0
-    if r.slot0_busy {
-        count += 1
-    }
-    if r.slot1_busy {
-        count += 1
-    }
-    if r.slot2_busy {
-        count += 1
+    //@ invariant 0 <= i && i <= MAX_IN_FLIGHT
+    //@ invariant count <= i
+    //@ invariant (forall k in 0..<i: !r.busy[k]) ==> count == 0
+    //@ invariant (forall k in 0..<i: r.busy[k]) ==> count == i
+    for i, occupied in r.busy {
+        if occupied && i < MAX_IN_FLIGHT {
+            count += 1
+        }
     }
     return count
 }
@@ -87,20 +67,12 @@ pub fn (r: FrameRingState).in_flight_count() usize {
 //@ effects pure
 //@ ensures result ==> slot < MAX_IN_FLIGHT
 //@ ensures slot >= MAX_IN_FLIGHT ==> !result
-//@ ensures slot == 0 ==> (result <==> !r.slot0_busy)
-//@ ensures slot == 1 ==> (result <==> !r.slot1_busy)
-//@ ensures slot == 2 ==> (result <==> !r.slot2_busy)
+//@ ensures slot < MAX_IN_FLIGHT ==> (result <==> !r.busy[slot])
 pub fn (r: FrameRingState).can_write_slot(slot: usize) bool {
-    if slot == 0 {
-        return !r.slot0_busy
+    if slot >= MAX_IN_FLIGHT {
+        return false
     }
-    if slot == 1 {
-        return !r.slot1_busy
-    }
-    if slot == 2 {
-        return !r.slot2_busy
-    }
-    return false
+    return !r.busy[slot]
 }
 
 /// Acquires the next triple-buffer slot iff it is currently free.
@@ -114,28 +86,14 @@ pub fn (r: FrameRingState).can_write_slot(slot: usize) bool {
 //@ ensures result != null ==> result < MAX_IN_FLIGHT
 //@ ensures result != null ==> r.next_slot < MAX_IN_FLIGHT
 //@ ensures result != null ==> r.frame_seq >= old(r.frame_seq)
-//@ ensures (result != null && result == 0) ==> (!old(r.slot0_busy) && r.slot0_busy && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy))
-//@ ensures (result != null && result == 1) ==> (!old(r.slot1_busy) && r.slot1_busy && r.slot0_busy == old(r.slot0_busy) && r.slot2_busy == old(r.slot2_busy))
-//@ ensures (result != null && result == 2) ==> (!old(r.slot2_busy) && r.slot2_busy && r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy))
-//@ ensures result == null ==> (r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq))
+//@ ensures result != null ==> (!old(r.busy)[result] && r.busy[result] && (forall i in 0..<MAX_IN_FLIGHT: (i != result ==> r.busy[i] == old(r.busy[i]))))
+//@ ensures result == null ==> ((forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i])) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq))
 pub fn (r: mut FrameRingState)->acquire_frame_slot() ?usize {
     let slot: usize = r.next_slot % MAX_IN_FLIGHT
-    if slot == 0 {
-        if r.slot0_busy {
-            return null
-        }
-        r.slot0_busy = true
-    } else if slot == 1 {
-        if r.slot1_busy {
-            return null
-        }
-        r.slot1_busy = true
-    } else {
-        if r.slot2_busy {
-            return null
-        }
-        r.slot2_busy = true
+    if r.busy[slot] {
+        return null
     }
+    r.busy[slot] = true
     r.next_slot = (slot + 1) % MAX_IN_FLIGHT
     if r.frame_seq < u64.MAX {
         r.frame_seq += 1
@@ -150,34 +108,18 @@ pub fn (r: mut FrameRingState)->acquire_frame_slot() ?usize {
 //@ no_panic
 //@ effects pure
 //@ ensures result ==> slot < MAX_IN_FLIGHT
-//@ ensures slot >= MAX_IN_FLIGHT ==> (!result && r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy))
-//@ ensures slot == 0 ==> ((result <==> old(r.slot0_busy)) && !r.slot0_busy && r.slot1_busy == old(r.slot1_busy) && r.slot2_busy == old(r.slot2_busy))
-//@ ensures slot == 1 ==> ((result <==> old(r.slot1_busy)) && !r.slot1_busy && r.slot0_busy == old(r.slot0_busy) && r.slot2_busy == old(r.slot2_busy))
-//@ ensures slot == 2 ==> ((result <==> old(r.slot2_busy)) && !r.slot2_busy && r.slot0_busy == old(r.slot0_busy) && r.slot1_busy == old(r.slot1_busy))
+//@ ensures slot >= MAX_IN_FLIGHT ==> (!result && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i])))
+//@ ensures slot < MAX_IN_FLIGHT ==> ((result <==> old(r.busy[slot])) && !r.busy[slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != slot ==> r.busy[i] == old(r.busy[i]))))
 //@ ensures r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq)
 pub fn (r: mut FrameRingState)->complete_frame_slot(slot: usize) bool {
-    if slot == 0 {
-        if !r.slot0_busy {
-            return false
-        }
-        r.slot0_busy = false
-        return true
+    if slot >= MAX_IN_FLIGHT {
+        return false
     }
-    if slot == 1 {
-        if !r.slot1_busy {
-            return false
-        }
-        r.slot1_busy = false
-        return true
+    if !r.busy[slot] {
+        return false
     }
-    if slot == 2 {
-        if !r.slot2_busy {
-            return false
-        }
-        r.slot2_busy = false
-        return true
-    }
-    return false
+    r.busy[slot] = false
+    return true
 }
 
 /// Overflow-free Metal constant-buffer alignment and bounds check.

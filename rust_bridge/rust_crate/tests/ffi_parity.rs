@@ -1356,8 +1356,8 @@ fn abi_v11_batch9_and_utf16_enum_codecs() {
 fn abi_v12_batch10_looks_output_plain_linter_settings_tool_args() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 12);
-    assert_eq!(abi_version(), 12);
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert!(abi_version() >= 12);
 
     // 1. looks/picture.rs
     assert_eq!(parse_picture_type_tag("image/webp"), Some(0));
@@ -1505,5 +1505,140 @@ fn abi_v12_batch10_looks_output_plain_linter_settings_tool_args() {
     assert_eq!(
         tool_arg_decode_string_action(false, true, false, 1),
         ToolArgDecodeAction::UseParsedArray
+    );
+}
+
+#[test]
+fn abi_v13_batch11_search_likeness_ideas_missing_links_notices_router() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(EXPECTED_ABI_VERSION, 13);
+    assert_eq!(abi_version(), 13);
+
+    // 1. app_map/search.rs (f64 + suffix stem + stop words)
+    assert_eq!(app_map_stem_len("running"), 4);
+    assert_eq!(app_map_stem_len("roles"), 3);
+    assert_eq!(app_map_stem_len("set"), 3);
+    assert_eq!(app_map_word_nearness("pause", "pause"), 1.0);
+    assert_eq!(app_map_word_nearness("pausing", "paused"), 0.9);
+    assert_eq!(app_map_word_nearness("autom", "automate"), 0.7);
+    assert_eq!(app_map_word_nearness("auto", "automations"), 0.0);
+    assert!(app_map_is_empty_word("settings"));
+    assert!(!app_map_is_empty_word("pause"));
+    assert!(app_map_is_object_stem("rol"));
+    assert_eq!(app_map_adjust_score(10.0, true, true, true), 7.0);
+    assert_eq!(app_map_worth_showing_threshold(10.0), 5.5);
+
+    // 2. text_likeness.rs (f64 Dice similarity)
+    assert_eq!(text_likeness_dice(0.0, 0.0, 0.0), 0.0);
+    assert_eq!(text_likeness_dice(1.0, 2.0, 2.0), 0.5);
+    assert!(text_likeness_is_alike(0.35));
+    assert!(!text_likeness_is_alike(0.34));
+    assert!(text_likeness_word_min_ok(3));
+    assert!(!text_likeness_word_min_ok(2));
+
+    // 3. ideas/rules.rs & ideas/types.rs
+    assert!(idea_state_is_set_aside(IdeaStateTag::Later));
+    assert!(!idea_state_is_set_aside(IdeaStateTag::Open));
+    assert!(idea_actor_can_write(IdeaActorTag::OnTheirWords));
+    assert!(!idea_actor_can_write(IdeaActorTag::Agent));
+    assert_eq!(
+        idea_check_change(IdeaActorTag::Agent, false),
+        IdeaCheckVerdict::NotYours
+    );
+    assert_eq!(raw_idea_check_change_tag(99, false), 1);
+    assert_eq!(
+        idea_check_deletion(IdeaActorTag::Person, true),
+        IdeaCheckVerdict::NotNow
+    );
+    assert_eq!(
+        idea_check_return(true, IdeaActorTag::Person, false),
+        IdeaCheckVerdict::NotNow
+    );
+    let sp = idea_change_state_plan(IdeaStateTag::Open, IdeaStateTag::Later, true, false);
+    assert_eq!(sp.status, 0);
+    assert!(sp.set_why_later && !sp.set_why_dropped);
+    let rp = idea_rewrite_plan(false, true, false, true, true, true);
+    assert!(!rp.noop && rp.next_is_by_hand && rp.before_action == 1);
+    assert_eq!(
+        idea_lost_ticket_state(IdeaStateTag::Ticket, true),
+        IdeaStateTag::Ticket
+    );
+    assert_eq!(
+        idea_lost_ticket_state(IdeaStateTag::Ticket, false),
+        IdeaStateTag::Open
+    );
+
+    // 4. tool_policy/missing.rs
+    assert!(tool_writes_memory("memory_save"));
+    assert!(!tool_writes_memory("memory_list"));
+    assert!(tool_is_team_member_tool("team_complete_step"));
+    assert_eq!(
+        tool_place_of_groups(ToolPolicyDecisionSource::Folder, true),
+        0
+    );
+    let vm = tool_why_missing(
+        AgentKind::Worker,
+        ToolPolicyMissingInput {
+            tool: "agents_save",
+            archived: false,
+            has_limits: false,
+            limits_allows_tool: false,
+            ask_user_enabled: true,
+            memory_mode_tag: 4,
+            reads_named_memory: false,
+            in_team_run: false,
+            group_allowed_mask: 0,
+            group_non_default_mask: 0,
+        },
+    );
+    assert_eq!(vm.code, ToolMissingCode::NotForKind);
+    assert_eq!(vm.action, Some(AgentAction::SetUpAgents));
+    assert_eq!(raw_tool_why_missing_kind_tag(99, "backlog_list"), 9);
+    assert_eq!(
+        tool_why_no_browser(false, false, true),
+        ToolMissingCode::NeverInRestrictedRun
+    );
+
+    // 5. knowledge/prompt_links.rs
+    assert_eq!(
+        prompt_link_at("hi {{ Prompt : my-name }} ok", 3),
+        Some((14, 23, 25))
+    );
+    assert_eq!(prompt_link_at("{{prompt:a{b}}", 0), None);
+    let fi = prompt_fence_line_info("```rust");
+    assert_eq!(fi.ticks, 3);
+    assert!(fi.opens_fence && !fi.all_ticks && !fi.has_trailing_tick);
+    assert!(prompt_check_filled_chars(1_000_000, 0));
+    assert!(!prompt_check_filled_chars(1_000_000, 1));
+    assert_eq!(prompt_chain_find_loop([1, 2, 3, 2], 4), Some((1, 3)));
+    assert_eq!(prompt_chain_find_loop([1, 2, 3, 4], 4), None);
+
+    // 6. notices/words.rs
+    let sample = "agent agt-0f8fad5b-d9cb-469f-a165-70867728950e failed";
+    assert!(notice_is_uuid_at(sample.as_bytes(), 10));
+    assert_eq!(notice_next_uuid_span(sample), Some((6, 46)));
+    let ag = notice_agents_together_plan(4, 1);
+    assert!(ag.is_needs_you && ag.title_variant == 2 && ag.waiting == 1 && ag.done == 3);
+    let lc = notice_long_command_parts(7_500_000);
+    assert_eq!((lc.hours, lc.minutes, lc.variant), (2, 5, 2));
+    assert_eq!(notice_provider_display_tag("openai_compat"), 4);
+    assert_eq!(notice_turn_mode_tag(6), 1);
+    assert_eq!(notice_run_what_tag(0, Some(8)), 11);
+    assert_eq!(notice_failed_review_what_tag(3, false), 1);
+
+    // 7. teams/router.rs
+    assert_eq!(
+        team_router_best_edge(&[false, true, true, true], &[10, 2, 2, 5]),
+        Some((3, 5))
+    );
+    assert_eq!(team_router_best_edge(&[true, true], &[2, 2]), Some((0, 2)));
+    assert_eq!(
+        team_router_check_assign_step(true, false, false, false, 2, false),
+        TeamAssignVerdict::AmbiguousBranchLabel
+    );
+    assert_eq!(
+        team_router_validate_message(false, false, true, true, false, false, true),
+        TeamMessageRouteVerdict::Allowed
     );
 }

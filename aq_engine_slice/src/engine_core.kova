@@ -1,0 +1,1198 @@
+//! Formally verified pure decision, HTTP/1.1 framing, middleware, MCP auth, JSON-RPC,
+//! SSE, task validation, and control-socket protocol core for `aq_engine_slice`.
+//!
+//! Every function in this module is `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`,
+//! with zero `//@ requires` on `pub fn`, proved 100% under both Z3 and cvc5 via `kprove`.
+
+import dag_guard
+import http_wire
+import path_guard
+import std
+
+pub enum HttpMethod implements std::Equality {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+    Other,
+}
+
+pub enum HttpRoute implements std::Equality {
+    V1Status,
+    V1Tasks,
+    V1Events,
+    McpControl,
+    NotFound,
+}
+
+pub enum McpAuthVerdict implements std::Equality {
+    Allow,
+    ForbiddenOrigin,
+    ForbiddenMissingToken,
+    ForbiddenInvalidToken,
+    ForbiddenRevokedOrExpired,
+}
+
+pub enum McpMethod implements std::Equality {
+    Initialize,
+    ToolsList,
+    ToolsCall,
+    Notification,
+    Unknown,
+}
+
+pub enum McpTool implements std::Equality {
+    AqStatus,
+    AqTaskCreate,
+    AqTaskList,
+    Unknown,
+}
+
+pub enum ControlOp implements std::Equality {
+    Status,
+    Stop,
+    MintBootstrap,
+    Extension,
+    MintExecutionToken,
+    RevokeExecutionToken,
+    Unknown,
+}
+
+pub enum TaskValidateVerdict implements std::Equality {
+    Ok,
+    InvalidTitle,
+    InvalidWorkspacePath,
+    InvalidBranchDecision,
+    InvalidNodeKind,
+}
+
+pub struct Span implements std::Equality {
+    pub found: bool,
+    pub lo: usize,
+    pub hi: usize,
+}
+
+pub struct RequestLineSpan implements std::Equality {
+    pub ok: bool,
+    pub method_lo: usize,
+    pub method_hi: usize,
+    pub path_lo: usize,
+    pub path_hi: usize,
+}
+
+struct JsonScanPos {
+    ok: bool,
+    next: usize,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn is_ascii_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 97 && b <= 102))
+fn is_lower_hex_byte(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 32 || b == 9 || b == 10 || b == 13)
+fn is_json_ws(b: u8) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 32 || b == 9)
+fn is_http_ows(b: u8) bool {
+    return b == 32 || b == 9
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures !(b >= 65 && b <= 90) ==> result == b
+fn ascii_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures result ==> (hi - lo == lit.len())
+fn eq_exact_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    let m: usize = lit.len()
+    if hi - lo != m {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= m
+    //@ decreases m - i
+    for i < m {
+        if bs[lo + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures result ==> (hi - lo == lower_lit.len())
+fn eq_ci_range(bs: []u8, lo: usize, hi: usize, lower_lit: []u8) bool {
+    let m: usize = lower_lit.len()
+    if hi - lo != m {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= m
+    //@ decreases m - i
+    for i < m {
+        if ascii_lower(bs[lo + i]) != lower_lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures result ==> (hi - lo >= lit.len())
+fn starts_with_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    let m: usize = lit.len()
+    if hi - lo < m {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= m
+    //@ decreases m - i
+    for i < m {
+        if bs[lo + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Validates an exact 64-byte lowercase hexadecimal SHA-256 digest string.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() != 64 ==> !result
+//@ ensures result ==> (bs.len() == 64 && (forall i in 0..<64: (bs[i] >= 48 && bs[i] <= 57) || (bs[i] >= 97 && bs[i] <= 102)))
+pub fn is_valid_sha256_hex(bs: []u8) bool {
+    if bs.len() != 64 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= 64
+    //@ invariant forall j in 0..<i: (bs[j] >= 48 && bs[j] <= 57) || (bs[j] >= 97 && bs[j] <= 102)
+    //@ decreases 64 - i
+    for i < 64 {
+        if !is_lower_hex_byte(bs[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Strict overflow-checked unsigned base-10 integer parser (`0..=u64.MAX`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() == 0 ==> result == null
+//@ ensures bs.len() > 20 ==> result == null
+pub fn parse_u64_strict(bs: []u8) ?u64 {
+    let n: usize = bs.len()
+    if n == 0 || n > 20 {
+        return null
+    }
+    var i: usize = 0
+    var acc: u64 = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = bs[i]
+        if !is_ascii_digit(b) {
+            return null
+        }
+        let d: u64 = u64(b - 48)
+        if acc > 1844674407370955161 || (acc == 1844674407370955161 && d > 5) {
+            return null
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    return acc
+}
+
+/// Parses the HTTP/1.1 request line `METHOD SP TARGET SP HTTP/1.x CRLF` inside `raw[0..<head_end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.ok ==> (result.method_lo < result.method_hi && result.method_hi < result.path_lo && result.path_lo < result.path_hi && result.path_hi <= raw.len())
+//@ ensures !result.ok ==> (result.method_lo == 0 && result.method_hi == 0 && result.path_lo == 0 && result.path_hi == 0)
+pub fn parse_http_request_line(raw: []u8, head_end: usize) RequestLineSpan {
+    let bad = RequestLineSpan{ ok: false, method_lo: 0, method_hi: 0, path_lo: 0, path_hi: 0 }
+    if head_end > raw.len() || head_end < 14 {
+        return bad
+    }
+    let limit: usize = head_end - 1
+    // Find first CRLF within head_end.
+    var line_end: usize = 0
+    //@ invariant line_end <= limit
+    //@ decreases limit - line_end
+    for line_end < limit {
+        if raw[line_end] == 13 && raw[line_end + 1] == 10 {
+            break
+        }
+        line_end += 1
+    }
+    if line_end >= limit || raw[line_end] != 13 || raw[line_end + 1] != 10 {
+        return bad
+    }
+    // First space separates method and target.
+    var sp1: usize = 0
+    //@ invariant sp1 <= line_end
+    //@ decreases line_end - sp1
+    for sp1 < line_end && raw[sp1] != 32 {
+        sp1 += 1
+    }
+    if sp1 == 0 || sp1 >= line_end {
+        return bad
+    }
+    let path_lo: usize = sp1 + 1
+    var sp2: usize = path_lo
+    //@ invariant path_lo <= sp2 && sp2 <= line_end
+    //@ decreases line_end - sp2
+    for sp2 < line_end && raw[sp2] != 32 {
+        sp2 += 1
+    }
+    if sp2 <= path_lo || sp2 >= line_end {
+        return bad
+    }
+    let ver_lo: usize = sp2 + 1
+    if !starts_with_range(raw, ver_lo, line_end, "HTTP/1.".bytes()) || line_end - ver_lo != 8 {
+        return bad
+    }
+    let minor: u8 = raw[ver_lo + 7]
+    if minor != 48 && minor != 49 {
+        return bad
+    }
+    return RequestLineSpan{ ok: true, method_lo: 0, method_hi: sp1, path_lo: path_lo, path_hi: sp2 }
+}
+
+/// Classifies an HTTP method byte slice.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures method.len() < 3 ==> result == HttpMethod.Other
+pub fn classify_http_method(method: []u8) HttpMethod {
+    let n: usize = method.len()
+    if n == 3 {
+        if eq_exact_range(method, 0, n, "GET".bytes()) {
+            return HttpMethod.Get
+        }
+        if eq_exact_range(method, 0, n, "PUT".bytes()) {
+            return HttpMethod.Put
+        }
+        return HttpMethod.Other
+    }
+    if n == 4 {
+        if eq_exact_range(method, 0, n, "POST".bytes()) {
+            return HttpMethod.Post
+        }
+        if eq_exact_range(method, 0, n, "HEAD".bytes()) {
+            return HttpMethod.Head
+        }
+        return HttpMethod.Other
+    }
+    if n == 5 && eq_exact_range(method, 0, n, "PATCH".bytes()) {
+        return HttpMethod.Patch
+    }
+    if n == 6 && eq_exact_range(method, 0, n, "DELETE".bytes()) {
+        return HttpMethod.Delete
+    }
+    if n == 7 && eq_exact_range(method, 0, n, "OPTIONS".bytes()) {
+        return HttpMethod.Options
+    }
+    return HttpMethod.Other
+}
+
+/// Returns `true` iff `m` is a state-mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (m == HttpMethod.Post || m == HttpMethod.Put || m == HttpMethod.Patch || m == HttpMethod.Delete)
+pub fn (m: HttpMethod).http_method_is_mutating() bool {
+    match m {
+        HttpMethod.Post, HttpMethod.Put, HttpMethod.Patch, HttpMethod.Delete => return true
+        _ => return false
+    }
+}
+
+/// Returns the end offset of the path component before any `?` query string.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= target.len()
+pub fn strip_query_len(target: []u8) usize {
+    let n: usize = target.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n && target[i] != 63 {
+        i += 1
+    }
+    return i
+}
+
+/// Classifies the route path (ignoring any `?query` suffix).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures path.len() == 0 ==> result == HttpRoute.NotFound
+pub fn classify_http_route(path: []u8) HttpRoute {
+    let plen: usize = strip_query_len(path)
+    if plen == 0 {
+        return HttpRoute.NotFound
+    }
+    if eq_exact_range(path, 0, plen, "/v1/status".bytes()) {
+        return HttpRoute.V1Status
+    }
+    if eq_exact_range(path, 0, plen, "/v1/tasks".bytes()) {
+        return HttpRoute.V1Tasks
+    }
+    if eq_exact_range(path, 0, plen, "/v1/events".bytes()) {
+        return HttpRoute.V1Events
+    }
+    if eq_exact_range(path, 0, plen, "/mcp/control".bytes()) {
+        return HttpRoute.McpControl
+    }
+    return HttpRoute.NotFound
+}
+
+/// Validates allowed HTTP methods per route: returns `200` if allowed, `404` for unknown route,
+/// or `405` for disallowed method.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures route == HttpRoute.NotFound ==> result == 404
+//@ ensures (route == HttpRoute.McpControl && method != HttpMethod.Post) ==> result == 405
+//@ ensures (route == HttpRoute.V1Status && method == HttpMethod.Get) ==> result == 200
+//@ ensures (route == HttpRoute.V1Events && method == HttpMethod.Get) ==> result == 200
+//@ ensures result != 401
+pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
+    match route {
+        HttpRoute.V1Status => {
+            if method == HttpMethod.Get {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1Tasks => {
+            if method == HttpMethod.Get || method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1Events => {
+            if method == HttpMethod.Get {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.McpControl => {
+            if method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.NotFound => return 404
+    }
+}
+
+/// Finds the trimmed value byte span of the first HTTP header matching `lower_name`
+/// (case-insensitive ASCII) inside `raw[0..<head_end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.found ==> (result.lo <= result.hi && result.hi <= raw.len())
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn find_http_header_span(raw: []u8, head_end: usize, lower_name: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    if head_end > raw.len() || head_end < 4 || lower_name.len() == 0 {
+        return none
+    }
+    let limit: usize = head_end - 1
+    // Skip request line up to first CRLF.
+    var pos: usize = 0
+    //@ invariant pos <= limit
+    //@ decreases limit - pos
+    for pos < limit {
+        if raw[pos] == 13 && raw[pos + 1] == 10 {
+            break
+        }
+        pos += 1
+    }
+    if head_end - pos <= 2 {
+        return none
+    }
+    pos += 2
+
+    //@ invariant pos <= head_end
+    //@ decreases head_end - pos
+    for pos < limit {
+        var line_end: usize = pos
+        //@ invariant pos <= line_end && line_end <= limit
+        //@ decreases limit - line_end
+        for line_end < limit {
+            if raw[line_end] == 13 && raw[line_end + 1] == 10 {
+                break
+            }
+            line_end += 1
+        }
+        if line_end == pos {
+            return none
+        }
+        var colon: usize = pos
+        //@ invariant pos <= colon && colon <= line_end
+        //@ decreases line_end - colon
+        for colon < line_end && raw[colon] != 58 {
+            colon += 1
+        }
+        if colon < line_end && eq_ci_range(raw, pos, colon, lower_name) {
+            var vlo: usize = colon + 1
+            //@ invariant colon + 1 <= vlo && vlo <= line_end
+            //@ decreases line_end - vlo
+            for vlo < line_end && is_http_ows(raw[vlo]) {
+                vlo += 1
+            }
+            var vhi: usize = line_end
+            //@ invariant vlo <= vhi && vhi <= line_end
+            //@ decreases vhi - vlo
+            for vhi > vlo && is_http_ows(raw[vhi - 1]) {
+                vhi -= 1
+            }
+            return Span{ found: true, lo: vlo, hi: vhi }
+        }
+        if head_end - line_end >= 2 {
+            pos = line_end + 2
+        } else {
+            return none
+        }
+    }
+    return none
+}
+
+/// Checks whether an `X-Requested-With` header value equals `"AgentsQuarters"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures val.len() != 14 ==> !result
+pub fn is_xrw_agentsquarters(val: []u8) bool {
+    return eq_exact_range(val, 0, val.len(), "AgentsQuarters".bytes())
+}
+
+/// Delegates loopback Host + Origin + CSRF validation directly to `http_wire::check_engine_middleware`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_host ==> result == MiddlewareVerdict.InvalidHost
+pub fn evaluate_loopback_middleware(
+    has_host: bool,
+    host: []u8,
+    bound_port: u16,
+    has_origin: bool,
+    origin: []u8,
+    method: HttpMethod,
+    path: []u8,
+    has_sec_fetch_site: bool,
+    sec_fetch_site: []u8,
+    has_xrw_aq: bool,
+    has_auth: bool,
+    has_engine_token: bool,
+) http_wire::MiddlewareVerdict {
+    let is_mutating: bool = method.http_method_is_mutating()
+    let is_post: bool = method == HttpMethod.Post
+    return http_wire::check_engine_middleware(
+        has_host,
+        host,
+        bound_port,
+        has_origin,
+        origin,
+        is_mutating,
+        is_post,
+        path,
+        has_sec_fetch_site,
+        sec_fetch_site,
+        has_xrw_aq,
+        has_auth,
+        has_engine_token,
+    )
+}
+
+/// Maps middleware verdicts to HTTP status codes: `200` on Allow, `403` on every rejection (NEVER `401`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures v == MiddlewareVerdict.Allow ==> result == 200
+//@ ensures v != MiddlewareVerdict.Allow ==> result == 403
+//@ ensures result != 401
+pub fn middleware_verdict_http_status(v: http_wire::MiddlewareVerdict) u16 {
+    match v {
+        http_wire::MiddlewareVerdict.Allow => return 200
+        _ => return 403
+    }
+}
+
+/// Validates HTTP body size against `http_wire::MAX_HTTP_BODY_BYTES`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures content_len > 65536 ==> result == 413
+//@ ensures actual_len > 65536 ==> result == 413
+//@ ensures result != 401
+pub fn validate_http_body_len(content_len: u64, actual_len: usize) u16 {
+    if !http_wire::check_body_size(content_len, http_wire::MAX_HTTP_BODY_BYTES) {
+        return 413
+    }
+    if !http_wire::check_body_size(u64(actual_len), http_wire::MAX_HTTP_BODY_BYTES) {
+        return 413
+    }
+    if u64(actual_len) < content_len {
+        return 400
+    }
+    return 200
+}
+
+/// Control-Plane MCP pre-auth gate (`POST /mcp/control`):
+/// - ANY `Origin` header (even same-origin) is strictly rejected!
+/// - Extracts the bearer token span via `http_wire::extract_bearer_token_span`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_origin ==> !result.found
+//@ ensures !has_auth ==> !result.found
+//@ ensures result.found ==> (result.lo < result.hi && result.hi <= auth_val.len())
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn check_mcp_origin_and_bearer(has_origin: bool, has_auth: bool, auth_val: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    if has_origin || !has_auth {
+        return none
+    }
+    let sp: ?http_wire::ByteSpan = http_wire::extract_bearer_token_span(auth_val)
+    if sp == null {
+        return none
+    }
+    return Span{ found: true, lo: sp.lo, hi: sp.hi }
+}
+
+/// Authoritative Control-Plane MCP token verification gate:
+/// - Rejects ANY `Origin` header (`ForbiddenOrigin`).
+/// - Rejects missing bearer token (`ForbiddenMissingToken`).
+/// - Rejects missing DB row or constant-time SHA-256 mismatch (`ForbiddenInvalidToken`),
+///   delegating directly to `http_wire::constant_time_eq`.
+/// - Rejects revoked or expired tokens (`ForbiddenRevokedOrExpired`),
+///   delegating directly to `http_wire::is_session_active`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_origin ==> result == McpAuthVerdict.ForbiddenOrigin
+//@ ensures (!has_origin && !has_bearer) ==> result == McpAuthVerdict.ForbiddenMissingToken
+//@ ensures (!has_origin && has_bearer && !row_found) ==> result == McpAuthVerdict.ForbiddenInvalidToken
+//@ ensures (result == McpAuthVerdict.Allow) ==> (!has_origin && has_bearer && row_found && !is_revoked && now_ms < expires_at_ms && computed_sha256_hex.len() == 64 && stored_sha256_hex.len() == 64)
+pub fn verify_mcp_token_hash_and_state(
+    has_origin: bool,
+    has_bearer: bool,
+    row_found: bool,
+    computed_sha256_hex: []u8,
+    stored_sha256_hex: []u8,
+    is_revoked: bool,
+    now_ms: u64,
+    expires_at_ms: u64,
+) McpAuthVerdict {
+    if has_origin {
+        return McpAuthVerdict.ForbiddenOrigin
+    }
+    if !has_bearer {
+        return McpAuthVerdict.ForbiddenMissingToken
+    }
+    let computed_valid: bool = is_valid_sha256_hex(computed_sha256_hex)
+    let stored_valid: bool = is_valid_sha256_hex(stored_sha256_hex)
+    let hash_eq: bool = http_wire::constant_time_eq(computed_sha256_hex, stored_sha256_hex)
+    if !row_found || !computed_valid || !stored_valid || !hash_eq {
+        return McpAuthVerdict.ForbiddenInvalidToken
+    }
+    if is_revoked || !http_wire::is_session_active(now_ms, expires_at_ms) {
+        return McpAuthVerdict.ForbiddenRevokedOrExpired
+    }
+    return McpAuthVerdict.Allow
+}
+
+/// Maps MCP authentication verdicts to HTTP status codes: ALWAYS `403` on failure, NEVER `401`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures v == McpAuthVerdict.Allow ==> result == 200
+//@ ensures v != McpAuthVerdict.Allow ==> result == 403
+//@ ensures result != 401
+pub fn (v: McpAuthVerdict).mcp_auth_http_status() u16 {
+    match v {
+        McpAuthVerdict.Allow => return 200
+        _ => return 403
+    }
+}
+
+/// Classifies an MCP JSON-RPC 2.0 method string.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures method.len() == 0 ==> result == McpMethod.Unknown
+pub fn classify_mcp_method(method: []u8) McpMethod {
+    let n: usize = method.len()
+    if n == 0 {
+        return McpMethod.Unknown
+    }
+    if eq_exact_range(method, 0, n, "initialize".bytes()) {
+        return McpMethod.Initialize
+    }
+    if eq_exact_range(method, 0, n, "tools/list".bytes()) {
+        return McpMethod.ToolsList
+    }
+    if eq_exact_range(method, 0, n, "tools/call".bytes()) {
+        return McpMethod.ToolsCall
+    }
+    if starts_with_range(method, 0, n, "notifications/".bytes()) {
+        return McpMethod.Notification
+    }
+    return McpMethod.Unknown
+}
+
+/// Classifies an MCP `tools/call` tool name.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() == 0 ==> result == McpTool.Unknown
+pub fn classify_mcp_tool(name: []u8) McpTool {
+    let n: usize = name.len()
+    if n == 0 {
+        return McpTool.Unknown
+    }
+    if eq_exact_range(name, 0, n, "aq_status".bytes()) {
+        return McpTool.AqStatus
+    }
+    if eq_exact_range(name, 0, n, "aq_task_create".bytes()) {
+        return McpTool.AqTaskCreate
+    }
+    if eq_exact_range(name, 0, n, "aq_task_list".bytes()) {
+        return McpTool.AqTaskList
+    }
+    return McpTool.Unknown
+}
+
+/// Classifies a local `control.sock` operation string.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures op.len() == 0 ==> result == ControlOp.Unknown
+pub fn classify_control_op(op: []u8) ControlOp {
+    let n: usize = op.len()
+    if n == 0 {
+        return ControlOp.Unknown
+    }
+    if eq_exact_range(op, 0, n, "status".bytes()) {
+        return ControlOp.Status
+    }
+    if eq_exact_range(op, 0, n, "stop".bytes()) {
+        return ControlOp.Stop
+    }
+    if eq_exact_range(op, 0, n, "mint_bootstrap".bytes()) {
+        return ControlOp.MintBootstrap
+    }
+    if eq_exact_range(op, 0, n, "extension".bytes()) {
+        return ControlOp.Extension
+    }
+    if eq_exact_range(op, 0, n, "mint_execution_token".bytes()) {
+        return ControlOp.MintExecutionToken
+    }
+    if eq_exact_range(op, 0, n, "revoke_execution_token".bytes()) {
+        return ControlOp.RevokeExecutionToken
+    }
+    return ControlOp.Unknown
+}
+
+/// Returns `true` iff `stop` requires `--force` confirmation because executions are active.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (active_executions > 0 && !force)
+pub fn should_confirm_stop(active_executions: u64, force: bool) bool {
+    return active_executions > 0 && !force
+}
+
+/// Clamps bootstrap/token TTL seconds into `[1, 3600]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= 3600
+pub fn clamp_ttl_secs(ttl: u64) u64 {
+    if ttl == 0 {
+        return 1
+    }
+    if ttl > 3600 {
+        return 3600
+    }
+    return ttl
+}
+
+/// Clamps requested SSE event count into `[1, 16]` for bounded testability.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= 16
+pub fn clamp_sse_count(requested: u64) u64 {
+    if requested == 0 {
+        return 1
+    }
+    if requested > 16 {
+        return 16
+    }
+    return requested
+}
+
+/// Validates task creation inputs using `path_guard` (relative path + traversal + `.git` defense)
+/// and `dag_guard` (branch split prohibition + work node kind validation).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (title.len() == 0 || title.len() > 256) ==> result == TaskValidateVerdict.InvalidTitle
+//@ ensures (stay_count > 1 || (stay_count > 0 && leave_count > 0)) ==> result != TaskValidateVerdict.Ok
+//@ ensures (node_kind_tag != 1 && node_kind_tag != 2) ==> result != TaskValidateVerdict.Ok
+pub fn validate_task_inputs(
+    title: []u8,
+    workspace_rel: []u8,
+    stay_count: usize,
+    leave_count: usize,
+    node_kind_tag: u8,
+) TaskValidateVerdict {
+    let tn: usize = title.len()
+    if tn == 0 || tn > 256 {
+        return TaskValidateVerdict.InvalidTitle
+    }
+    var has_non_ws: bool = false
+    var i: usize = 0
+    //@ invariant i <= tn
+    //@ decreases tn - i
+    for i < tn {
+        let b: u8 = title[i]
+        if b < 32 || b == 127 {
+            return TaskValidateVerdict.InvalidTitle
+        }
+        if b != 32 {
+            has_non_ws = true
+        }
+        i += 1
+    }
+    if !has_non_ws {
+        return TaskValidateVerdict.InvalidTitle
+    }
+
+    if !path_guard::is_safe_workspace_rel_path(workspace_rel) {
+        return TaskValidateVerdict.InvalidWorkspacePath
+    }
+    let cwd_v: path_guard::CwdVerdict = path_guard::validate_relative_cwd_bytes(workspace_rel)
+    if (
+        cwd_v == path_guard::CwdVerdict.ErrNotRelative
+        || cwd_v == path_guard::CwdVerdict.ErrTraversal
+    ) {
+        return TaskValidateVerdict.InvalidWorkspacePath
+    }
+
+    let br_v: dag_guard::BranchDecisionVerdict = dag_guard::classify_branch_decision(
+        stay_count,
+        leave_count,
+    )
+    if br_v == dag_guard::BranchDecisionVerdict.BranchSplits {
+        return TaskValidateVerdict.InvalidBranchDecision
+    }
+
+    if !dag_guard::is_work_node_kind_tag(node_kind_tag) {
+        return TaskValidateVerdict.InvalidNodeKind
+    }
+
+    return TaskValidateVerdict.Ok
+}
+
+/// Verifies that an emitted SSE wire line (without trailing `\r`/`\n`) is a valid SSE frame
+/// via `http_wire::classify_sse_line`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() == 0 ==> result
+pub fn validate_sse_wire_line(line: []u8) bool {
+    let kind: http_wire::SseLineKind = http_wire::classify_sse_line(line)
+    return kind != http_wire::SseLineKind.Unknown
+}
+
+// --- Zero-allocation verified JSON scanning & zero-secrets status guard ---
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires pos <= raw.len()
+//@ ensures result >= pos && result <= raw.len()
+fn skip_jws(raw: []u8, pos: usize) usize {
+    let n: usize = raw.len()
+    var i: usize = pos
+    //@ invariant i >= pos && i <= n
+    //@ decreases n - i
+    for i < n && is_json_ws(raw[i]) {
+        i += 1
+    }
+    return i
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires start <= raw.len()
+//@ ensures result.ok ==> (result.next >= start + 2 && result.next <= raw.len())
+//@ ensures !result.ok ==> result.next == start
+fn scan_jstr_end(raw: []u8, start: usize) JsonScanPos {
+    let bad = JsonScanPos{ ok: false, next: start }
+    let n: usize = raw.len()
+    if start >= n || raw[start] != 34 {
+        return bad
+    }
+    var i: usize = start + 1
+    //@ invariant i >= start + 1 && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if b == 34 {
+            return JsonScanPos{ ok: true, next: i + 1 }
+        }
+        if b < 32 {
+            return bad
+        }
+        if b == 92 {
+            if n - i < 2 {
+                return bad
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return bad
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires start <= raw.len()
+//@ ensures result.ok ==> (result.next >= start + 2 && result.next <= raw.len())
+//@ ensures !result.ok ==> result.next == start
+fn scan_jcontainer_end(raw: []u8, start: usize) JsonScanPos {
+    let bad = JsonScanPos{ ok: false, next: start }
+    let n: usize = raw.len()
+    if start >= n || (raw[start] != 123 && raw[start] != 91) {
+        return bad
+    }
+    var i: usize = start + 1
+    var depth: usize = 1
+    var in_str: bool = false
+    var escaped: bool = false
+    //@ invariant i >= start + 1 && i <= n
+    //@ invariant depth >= 1 && depth <= 128
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            } else if b < 32 {
+                return bad
+            }
+        } else {
+            if b == 34 {
+                in_str = true
+            } else if b == 123 || b == 91 {
+                if depth >= 128 {
+                    return bad
+                }
+                depth += 1
+            } else if b == 125 || b == 93 {
+                depth -= 1
+                if depth == 0 {
+                    return JsonScanPos{ ok: true, next: i + 1 }
+                }
+            }
+        }
+        i += 1
+    }
+    return bad
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires start <= raw.len()
+//@ ensures result.ok ==> (result.next > start && result.next <= raw.len())
+//@ ensures !result.ok ==> result.next == start
+fn scan_jnum_end(raw: []u8, start: usize) JsonScanPos {
+    let bad = JsonScanPos{ ok: false, next: start }
+    let n: usize = raw.len()
+    if start >= n {
+        return bad
+    }
+    var i: usize = start
+    if raw[i] == 45 {
+        i += 1
+        if i >= n {
+            return bad
+        }
+    }
+    let first: u8 = raw[i]
+    if first == 48 {
+        i += 1
+    } else if first >= 49 && first <= 57 {
+        i += 1
+        //@ invariant i > start && i <= n
+        //@ decreases n - i
+        for i < n && is_ascii_digit(raw[i]) {
+            i += 1
+        }
+    } else {
+        return bad
+    }
+    if i < n && raw[i] == 46 {
+        i += 1
+        if i >= n || !is_ascii_digit(raw[i]) {
+            return bad
+        }
+        i += 1
+        //@ invariant i > start && i <= n
+        //@ decreases n - i
+        for i < n && is_ascii_digit(raw[i]) {
+            i += 1
+        }
+    }
+    if i < n && (raw[i] == 101 || raw[i] == 69) {
+        i += 1
+        if i < n && (raw[i] == 43 || raw[i] == 45) {
+            i += 1
+        }
+        if i >= n || !is_ascii_digit(raw[i]) {
+            return bad
+        }
+        i += 1
+        //@ invariant i > start && i <= n
+        //@ decreases n - i
+        for i < n && is_ascii_digit(raw[i]) {
+            i += 1
+        }
+    }
+    return JsonScanPos{ ok: true, next: i }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires start <= raw.len()
+//@ ensures result.ok ==> (result.next > start && result.next <= raw.len())
+//@ ensures !result.ok ==> result.next == start
+fn scan_jval_end(raw: []u8, start: usize) JsonScanPos {
+    let bad = JsonScanPos{ ok: false, next: start }
+    let n: usize = raw.len()
+    if start >= n {
+        return bad
+    }
+    let b: u8 = raw[start]
+    if b == 34 {
+        return scan_jstr_end(raw, start)
+    }
+    if b == 123 || b == 91 {
+        return scan_jcontainer_end(raw, start)
+    }
+    if b == 45 || is_ascii_digit(b) {
+        return scan_jnum_end(raw, start)
+    }
+    if n - start >= 4 {
+        if eq_exact_range(raw, start, start + 4, "true".bytes()) {
+            return JsonScanPos{ ok: true, next: start + 4 }
+        }
+        if eq_exact_range(raw, start, start + 4, "null".bytes()) {
+            return JsonScanPos{ ok: true, next: start + 4 }
+        }
+    }
+    if n - start >= 5 {
+        if eq_exact_range(raw, start, start + 5, "false".bytes()) {
+            return JsonScanPos{ ok: true, next: start + 5 }
+        }
+    }
+    return bad
+}
+
+/// Finds the byte span `[lo, hi)` of top-level member `key` in a JSON object `raw`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.found ==> (result.lo < result.hi && result.hi <= raw.len())
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn find_json_field_span(raw: []u8, key: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    let n: usize = raw.len()
+    var i: usize = skip_jws(raw, 0)
+    if i >= n || raw[i] != 123 {
+        return none
+    }
+    i = skip_jws(raw, i + 1)
+    if i >= n || raw[i] == 125 {
+        return none
+    }
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if raw[i] != 34 {
+            return none
+        }
+        let ks: JsonScanPos = scan_jstr_end(raw, i)
+        if !ks.ok {
+            return none
+        }
+        let k_lo: usize = i + 1
+        let k_hi: usize = ks.next - 1
+        let matched: bool = eq_exact_range(raw, k_lo, k_hi, key)
+        let colon_pos: usize = skip_jws(raw, ks.next)
+        if colon_pos >= n || raw[colon_pos] != 58 {
+            return none
+        }
+        let val_start: usize = skip_jws(raw, colon_pos + 1)
+        let vs: JsonScanPos = scan_jval_end(raw, val_start)
+        if !vs.ok {
+            return none
+        }
+        if matched {
+            return Span{ found: true, lo: val_start, hi: vs.next }
+        }
+        let after: usize = skip_jws(raw, vs.next)
+        if after >= n {
+            return none
+        }
+        if raw[after] == 44 {
+            i = skip_jws(raw, after + 1)
+        } else {
+            return none
+        }
+    }
+    return none
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= raw.len()
+fn is_forbidden_status_key(raw: []u8, lo: usize, hi: usize) bool {
+    return (
+        eq_ci_range(raw, lo, hi, "token".bytes())
+        || eq_ci_range(raw, lo, hi, "token_hash".bytes())
+        || eq_ci_range(raw, lo, hi, "token_sha256".bytes())
+        || eq_ci_range(raw, lo, hi, "secret".bytes())
+        || eq_ci_range(raw, lo, hi, "secrets".bytes())
+        || eq_ci_range(raw, lo, hi, "password".bytes())
+        || eq_ci_range(raw, lo, hi, "authorization".bytes())
+        || eq_ci_range(raw, lo, hi, "api_key".bytes())
+        || eq_ci_range(raw, lo, hi, "private_key".bytes())
+        || eq_ci_range(raw, lo, hi, "bootstrap_code".bytes())
+    )
+}
+
+/// Verifies that a top-level `/v1/status` JSON object is syntactically valid and contains
+/// ZERO secret-bearing keys (`token`, `token_sha256`, `secret`, `password`, `authorization`, etc.).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() < 2 ==> !result
+pub fn status_json_has_no_secret_keys(raw: []u8) bool {
+    let n: usize = raw.len()
+    var i: usize = skip_jws(raw, 0)
+    if i >= n || raw[i] != 123 {
+        return false
+    }
+    i = skip_jws(raw, i + 1)
+    if i >= n {
+        return false
+    }
+    if raw[i] == 125 {
+        return skip_jws(raw, i + 1) == n
+    }
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if raw[i] != 34 {
+            return false
+        }
+        let ks: JsonScanPos = scan_jstr_end(raw, i)
+        if !ks.ok {
+            return false
+        }
+        let k_lo: usize = i + 1
+        let k_hi: usize = ks.next - 1
+        if is_forbidden_status_key(raw, k_lo, k_hi) {
+            return false
+        }
+        let colon_pos: usize = skip_jws(raw, ks.next)
+        if colon_pos >= n || raw[colon_pos] != 58 {
+            return false
+        }
+        let val_start: usize = skip_jws(raw, colon_pos + 1)
+        let vs: JsonScanPos = scan_jval_end(raw, val_start)
+        if !vs.ok {
+            return false
+        }
+        let after: usize = skip_jws(raw, vs.next)
+        if after >= n {
+            return false
+        }
+        if raw[after] == 125 {
+            return skip_jws(raw, after + 1) == n
+        }
+        if raw[after] == 44 {
+            i = skip_jws(raw, after + 1)
+        } else {
+            return false
+        }
+    }
+    return false
+}

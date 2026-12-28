@@ -1,0 +1,238 @@
+//! Standalone native Kova AgentsQuarters Engine Core Vertical Slice daemon (`aq_engine_slice`).
+//!
+//! Runs a single-process `poll()` multiplex loop serving BOTH `0600 control.sock` (compatible
+//! with native Kova `aq_cli`) AND loopback-only HTTP/1.1 (`127.0.0.1:<port>`) backed by SQLite WAL.
+//! Never defaults to `~/.agentsroom-custom` or port `43120`.
+
+import std
+import std::stdout
+
+//@ effects c
+fn join_path(dir: String, leaf: String) String {
+    if dir.len() == 0 {
+        return leaf.clone()
+    }
+    if dir.ends_with("/") {
+        return "${dir}${leaf}"
+    }
+    return "${dir}/${leaf}"
+}
+
+//@ effects c
+fn take_flag_value(args: []String, idx: mut usize, prefix: String) ?String {
+    let a: String = args[idx]
+    if a.starts_with(prefix) {
+        return a.trim_prefix(prefix).clone()
+    }
+    if idx + 1 < args.len() {
+        idx.* += 1
+        return args[idx].clone()
+    }
+    return null
+}
+
+//@ effects c, stdio
+fn print_usage(to_stderr: bool, io: std::Io) !std::IoError {
+    let text = "AgentsQuarters Engine Core Vertical Slice (Kova native)\n\nUsage: aq_engine_slice --profile-dir <DIR> [OPTIONS]\n\nOptions:\n  --profile-dir <DIR>    Isolated profile directory for lockfile, control.sock, and state.db\n  --profile <NAME>       Profile label reported in status (default: isolated)\n  --port <0..65535>      Loopback TCP port on 127.0.0.1 (default: 0 = OS auto-assign)\n  --instance-id <ID>     Explicit instance identifier (default: generated)\n  -V, --version          Print version\n  -h, --help             Print help\n"
+    if to_stderr {
+        net_write_stderr(text)
+    } else {
+        try stdout::print(text, io)
+    }
+}
+
+//@ effects c, stdio
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    var profile_dir: ?String = null
+    var profile_name: String = "isolated"
+    var requested_port: u16 = 0
+    var instance_id_opt: ?String = null
+
+    var i: usize = 1
+    for i < args.len() {
+        let a: String = args[i]
+        if a == "--help" || a == "-h" {
+            try print_usage(false, io)
+            return 0
+        } else if a == "--version" || a == "-V" {
+            try stdout::print("aq-engine-slice ${ENGINE_VERSION}\n", io)
+            return 0
+        } else if a == "--profile-dir" || a.starts_with("--profile-dir=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile-dir=")
+            if v == null {
+                net_write_stderr("missing value for --profile-dir\n")
+                return 2
+            }
+            profile_dir = own v
+        } else if a == "--profile" || a.starts_with("--profile=") {
+            let v: ?String = take_flag_value(args, mut i, "--profile=")
+            if v == null {
+                net_write_stderr("missing value for --profile\n")
+                return 2
+            }
+            profile_name = own v
+        } else if a == "--port" || a.starts_with("--port=") {
+            let v: ?String = take_flag_value(args, mut i, "--port=")
+            if v == null {
+                net_write_stderr("missing value for --port\n")
+                return 2
+            }
+            let parsed: ?u64 = parse_u64_strict(v.bytes())
+            if parsed == null || parsed > 65535 {
+                net_write_stderr("invalid --port value: ${v}\n")
+                return 2
+            }
+            requested_port = u16(parsed)
+        } else if a == "--instance-id" || a.starts_with("--instance-id=") {
+            let v: ?String = take_flag_value(args, mut i, "--instance-id=")
+            if v == null {
+                net_write_stderr("missing value for --instance-id\n")
+                return 2
+            }
+            instance_id_opt = own v
+        } else {
+            net_write_stderr("unexpected argument: ${a}\n")
+            try print_usage(true, io)
+            return 2
+        }
+        i += 1
+    }
+
+    if profile_dir == null {
+        let env_dir: ?String = net_getenv("AQ_ENGINE_SLICE_PROFILE_DIR")
+        if env_dir != null && env_dir.len() > 0 {
+            profile_dir = own env_dir
+        }
+    }
+    if profile_dir == null || profile_dir.len() == 0 {
+        net_write_stderr(
+            "error: --profile-dir <DIR> is required (never defaults to live profile)\n",
+        )
+        return 2
+    }
+    let dir: String = own profile_dir
+
+    // 1. Acquire 0600 flock on engine.lock, bind 127.0.0.1:<port> and 0600 control.sock.
+    let srv_res: NetServer!StartError = NetServer.start(dir, requested_port, ENGINE_VERSION)
+    if srv_res.error != null {
+        match srv_res.error {
+            StartError.LockBusy => {
+                net_write_stderr("error: engine.lock is already held by another running instance\n")
+            }
+            StartError.InvalidDir => {
+                net_write_stderr("error: invalid or inaccessible profile directory\n")
+            }
+            StartError.LockFailed => net_write_stderr("error: failed to acquire 0600 engine.lock\n")
+            StartError.UnixSocketFailed => {
+                net_write_stderr("error: failed to bind 0600 control.sock\n")
+            }
+            StartError.TcpBindFailed => {
+                net_write_stderr("error: failed to bind loopback TCP listener\n")
+            }
+            StartError.MetaWriteFailed => {
+                net_write_stderr("error: failed to write engine.lock metadata\n")
+            }
+        }
+        return 1
+    }
+    var srv: NetServer = own srv_res
+
+    // 2. Open SQLite WAL state database inside profile directory.
+    let db_path: String = join_path(dir, "state.db")
+    let store_res: EngineStore!StoreError = EngineStore.open(db_path)
+    if store_res.error != null {
+        srv->stop()
+        net_write_stderr("error: failed to open SQLite WAL database at ${db_path}\n")
+        return 1
+    }
+
+    let pid: u32 = net_pid()
+    let started_ms: u64 = net_now_ms()
+    let instance_id: String
+    if instance_id_opt != null && instance_id_opt.len() > 0 {
+        instance_id = own instance_id_opt
+    } else {
+        let rhex: ?String = net_random_hex(8)
+        if rhex != null {
+            instance_id = "inst-kova-${rhex}"
+        } else {
+            instance_id = "inst-kova-${pid}"
+        }
+    }
+
+    let sock_path: String = join_path(dir, "control.sock")
+    let inst_path: String = join_path(dir, "instance.json")
+    let http_addr: String = "127.0.0.1:${srv.bound_port}"
+
+    var rt = EngineRuntime{
+        profile: own profile_name,
+        instance_id: own instance_id,
+        pid: pid,
+        started_at_ms: started_ms,
+        bound_port: srv.bound_port,
+        http_addr: own http_addr,
+        control_socket: own sock_path,
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        store: own store_res,
+    }
+
+    // 3. Write 0600 instance.json atomically for native aq_cli discovery.
+    let inst_json: String = rt.format_instance_json()
+    if !net_write_file_atomic(inst_path, inst_json, 384) {
+        let cl: !StoreError = rt.store->close()
+        if cl.error != null {}
+        srv->stop()
+        net_write_stderr("error: failed to write instance.json\n")
+        return 1
+    }
+
+    // 4. Single-process poll() multiplex loop serving control.sock + loopback HTTP/1.1.
+    for {
+        let ev: PollEvent = srv->poll_next(100)
+        match ev.kind {
+            PollEventKind.Timeout => {}
+            PollEventKind.SignalStop => break
+            PollEventKind.ControlReq => {
+                let out: ControlDispatchOutcome = rt->dispatch_control_line(ev.payload)
+                net_send_and_close(ev.client_fd, out.response_line)
+                if out.should_stop {
+                    break
+                }
+            }
+            PollEventKind.HttpReq => {
+                let resp: String = rt->dispatch_http_raw(ev.payload)
+                net_send_and_close(ev.client_fd, resp)
+            }
+            PollEventKind.HttpHeadTooLarge => {
+                let resp: String = build_http_error_json(
+                    400,
+                    "bad_request",
+                    "HTTP headers exceeded maximum limit",
+                )
+                net_send_and_close(ev.client_fd, resp)
+            }
+            PollEventKind.HttpBodyTooLarge => {
+                let resp: String = build_http_error_json(
+                    413,
+                    "payload_too_large",
+                    "HTTP body exceeded maximum limit",
+                )
+                net_send_and_close(ev.client_fd, resp)
+            }
+            PollEventKind.Error => {
+                if ev.client_fd >= 0 {
+                    net_close_fd(ev.client_fd)
+                }
+                break
+            }
+        }
+    }
+
+    // 5. Graceful cleanup: close SQLite WAL, unlink control.sock / instance.json / engine.lock.
+    let cl: !StoreError = rt.store->close()
+    if cl.error != null {}
+    srv->stop()
+    return 0
+}

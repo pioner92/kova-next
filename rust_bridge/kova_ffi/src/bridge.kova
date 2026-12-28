@@ -13,7 +13,7 @@ import json_guard
 import path_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 12
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 13
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -3451,6 +3451,741 @@ export c fn aq_bridge_tool_arg_decode_string_action(
         aq_core::ToolArgDecodeAction.KeepString => return 0
         aq_core::ToolArgDecodeAction.UseParsedArray => return 1
         aq_core::ToolArgDecodeAction.UseParsedObject => return 2
+    }
+}
+
+// ── Batch Kova-11 (ABI v13) exports: app_map/search, text_likeness, ideas, tool_policy/missing,
+//    knowledge/prompt_links, notices/words, teams/router ──────────────────────────────────────
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 3 ==> result == null
+//@ ensures tag <= 3 ==> result != null
+fn decode_idea_state(tag: u8) ?aq_core::IdeaState {
+    match tag {
+        0 => return aq_core::IdeaState.Open
+        1 => return aq_core::IdeaState.Later
+        2 => return aq_core::IdeaState.Dropped
+        3 => return aq_core::IdeaState.Ticket
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 2 ==> result == null
+//@ ensures tag <= 2 ==> result != null
+fn decode_idea_actor(tag: u8) ?aq_core::IdeaActor {
+    match tag {
+        0 => return aq_core::IdeaActor.Person
+        1 => return aq_core::IdeaActor.OnTheirWords
+        2 => return aq_core::IdeaActor.Agent
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 8 ==> result == null
+//@ ensures tag <= 8 ==> result != null
+fn decode_tool_policy_source(tag: u8) ?aq_core::ToolPolicyDecisionSource {
+    match tag {
+        0 => return aq_core::ToolPolicyDecisionSource.Default
+        1 => return aq_core::ToolPolicyDecisionSource.Global
+        2 => return aq_core::ToolPolicyDecisionSource.Folder
+        3 => return aq_core::ToolPolicyDecisionSource.Project
+        4 => return aq_core::ToolPolicyDecisionSource.Role
+        5 => return aq_core::ToolPolicyDecisionSource.Agent
+        6 => return aq_core::ToolPolicyDecisionSource.Task
+        7 => return aq_core::ToolPolicyDecisionSource.Step
+        8 => return aq_core::ToolPolicyDecisionSource.SecurityCeiling
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 8 ==> result == null
+//@ ensures tag <= 8 ==> result != null
+fn decode_team_stall_reason(tag: u8) ?aq_core::TeamStallReason {
+    match tag {
+        0 => return aq_core::TeamStallReason.AwaitingInput
+        1 => return aq_core::TeamStallReason.AwaitingApproval
+        2 => return aq_core::TeamStallReason.AgentSilent
+        3 => return aq_core::TeamStallReason.StepFailed
+        4 => return aq_core::TeamStallReason.CheckFailed
+        5 => return aq_core::TeamStallReason.EntryCheckFailed
+        6 => return aq_core::TeamStallReason.NoRoute
+        7 => return aq_core::TeamStallReason.UnknownOutcome
+        8 => return aq_core::TeamStallReason.TurnsHeld
+        _ => return null
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+fn encode_idea_check_verdict(v: aq_core::IdeaCheckVerdict) u8 {
+    match v {
+        aq_core::IdeaCheckVerdict.Allowed => return 0
+        aq_core::IdeaCheckVerdict.NotYours => return 1
+        aq_core::IdeaCheckVerdict.NotNow => return 2
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 11
+fn encode_tool_missing_code(c: aq_core::ToolMissingCode) u8 {
+    match c {
+        aq_core::ToolMissingCode.Allowed => return 0
+        aq_core::ToolMissingCode.Archived => return 1
+        aq_core::ToolMissingCode.NotNamedForRun => return 2
+        aq_core::ToolMissingCode.NeverInRestrictedRun => return 3
+        aq_core::ToolMissingCode.QuestionsOff => return 4
+        aq_core::ToolMissingCode.MemoryOff => return 5
+        aq_core::ToolMissingCode.MemoryOnlyRead => return 6
+        aq_core::ToolMissingCode.OnlyInTeamRun => return 7
+        aq_core::ToolMissingCode.OnlyInReview => return 8
+        aq_core::ToolMissingCode.UnknownTool => return 9
+        aq_core::ToolMissingCode.GroupClosed => return 10
+        aq_core::ToolMissingCode.NotForKind => return 11
+    }
+}
+
+/// AG-331 `app_map/search::stem` byte length.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= word.len()
+export c fn aq_bridge_app_map_stem_len(word: []u8) usize {
+    return aq_core::app_map_stem_len(word)
+}
+
+/// AG-331 `app_map/search::nearness` (`1.0`, `0.9`, `0.7`, or `0.0`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.is_finite()
+//@ ensures result >= 0.0 && result <= 1.0
+export c fn aq_bridge_app_map_word_nearness(a: []u8, b: []u8) f64 {
+    return aq_core::app_map_word_nearness(a, b)
+}
+
+/// AG-331 `app_map/search::EMPTY` stop-word predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_app_map_is_empty_word(word: []u8) bool {
+    return aq_core::app_map_is_empty_word(word)
+}
+
+/// AG-331 `app_map/search::OBJECTS` domain-object stem classifier.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_app_map_is_object_stem(stem: []u8) bool {
+    return aq_core::app_map_is_object_stem(stem)
+}
+
+/// AG-331 disjoint-object penalty (`ANOTHER_OBJECT = 0.7`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_app_map_adjust_score(
+    score: f64,
+    has_about: bool,
+    has_own: bool,
+    disjoint: bool,
+) f64 {
+    return aq_core::app_map_adjust_score(score, has_about, has_own, disjoint)
+}
+
+/// AG-331 relevance cutoff threshold (`WORTH_SHOWING = 0.55`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_app_map_worth_showing_threshold(best: f64) f64 {
+    return aq_core::app_map_worth_showing_threshold(best)
+}
+
+/// `text_likeness::WordWeights::likeness` Dice-Sorensen `f64` kernel.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_text_likeness_dice(inter_sum: f64, a_sum: f64, b_sum: f64) f64 {
+    return aq_core::text_likeness_dice(inter_sum, a_sum, b_sum)
+}
+
+/// `text_likeness::ALIKE_FROM` (`0.35`) threshold predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_text_likeness_is_alike(score: f64) bool {
+    return aq_core::text_likeness_is_alike(score)
+}
+
+/// `text_likeness::MIN_WORD_CHARS` (`3`) predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> char_count >= 3
+export c fn aq_bridge_text_likeness_word_min_ok(char_count: usize) bool {
+    return aq_core::text_likeness_word_min_ok(char_count)
+}
+
+/// `IdeaState::is_set_aside` (`false` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_idea_state_is_set_aside(state_tag: u8) bool {
+    let st: ?aq_core::IdeaState = decode_idea_state(state_tag)
+    if st == null {
+        return false
+    }
+    return st.is_set_aside()
+}
+
+/// I-11 `IdeaActor::check_writing` (`false` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_idea_actor_can_write(actor_tag: u8) bool {
+    let a: ?aq_core::IdeaActor = decode_idea_actor(actor_tag)
+    if a == null {
+        return false
+    }
+    return a.can_write()
+}
+
+/// `Idea::check_change`: `0=Allowed, 1=NotYours, 2=NotNow` (invalid actor fails closed to `1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_idea_check_change(actor_tag: u8, has_ticket: bool) u8 {
+    let a: ?aq_core::IdeaActor = decode_idea_actor(actor_tag)
+    if a == null {
+        return 1
+    }
+    return encode_idea_check_verdict(a.idea_check_change(has_ticket))
+}
+
+/// `Idea::check_promotion`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> !has_ticket
+export c fn aq_bridge_idea_check_promotion(has_ticket: bool) bool {
+    return aq_core::idea_check_promotion(has_ticket)
+}
+
+/// `Idea::check_deletion`: `0=Allowed, 1=NotYours, 2=NotNow` (invalid actor fails closed to `1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_idea_check_deletion(actor_tag: u8, has_ticket: bool) u8 {
+    let a: ?aq_core::IdeaActor = decode_idea_actor(actor_tag)
+    if a == null {
+        return 1
+    }
+    return encode_idea_check_verdict(a.idea_check_deletion(has_ticket))
+}
+
+/// `ideas/rules::check_return`: `0=Allowed, 1=NotYours, 2=NotNow`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_idea_check_return(is_epic: bool, actor_tag: u8, agent_locked: bool) u8 {
+    let a: ?aq_core::IdeaActor = decode_idea_actor(actor_tag)
+    if a == null {
+        return 1
+    }
+    return encode_idea_check_verdict(aq_core::idea_check_return(is_epic, a, agent_locked))
+}
+
+/// S-2 `Idea::change_state`: bit-packed `status (0..2) | (set_why_later << 2) | (set_why_dropped << 3)`.
+/// Invalid state tags fail closed to `status=1` (no mutations).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15
+export c fn aq_bridge_idea_change_state_plan(
+    current_tag: u8,
+    target_tag: u8,
+    has_reason: bool,
+    has_nonempty_reason: bool,
+) u8 {
+    let cur: ?aq_core::IdeaState = decode_idea_state(current_tag)
+    let tgt: ?aq_core::IdeaState = decode_idea_state(target_tag)
+    if cur == null || tgt == null {
+        return 1
+    }
+    let p: aq_core::IdeaStatePlan = cur.idea_change_state_plan(tgt, has_reason, has_nonempty_reason)
+    var bits: u8 = p.status
+    if p.set_why_later {
+        bits = bits + 4
+    }
+    if p.set_why_dropped {
+        bits = bits + 8
+    }
+    return bits
+}
+
+/// I-10 `Idea::rewrite`: bit-packed `before_action (0..3) | (noop << 2) | (next_is_by_hand << 3)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15
+export c fn aq_bridge_idea_rewrite_plan(
+    same_content: bool,
+    by_other: bool,
+    cur_is_by_hand: bool,
+    has_before: bool,
+    before_is_by_hand: bool,
+    matches_old_before: bool,
+) u8 {
+    let p: aq_core::IdeaRewritePlan = aq_core::idea_rewrite_plan(
+        same_content,
+        by_other,
+        cur_is_by_hand,
+        has_before,
+        before_is_by_hand,
+        matches_old_before,
+    )
+    var bits: u8 = p.before_action
+    if p.noop {
+        bits = bits + 4
+    }
+    if p.next_is_by_hand {
+        bits = bits + 8
+    }
+    return bits
+}
+
+/// S-5 `Idea::lost_ticket` resulting state tag (`0=Open, 1=Later, 2=Dropped, 3=Ticket`; invalid -> `0`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_idea_lost_ticket_state(current_tag: u8, was_done: bool) u8 {
+    let cur: ?aq_core::IdeaState = decode_idea_state(current_tag)
+    if cur == null {
+        return 0
+    }
+    match cur.idea_lost_ticket_state(was_done) {
+        aq_core::IdeaState.Open => return 0
+        aq_core::IdeaState.Later => return 1
+        aq_core::IdeaState.Dropped => return 2
+        aq_core::IdeaState.Ticket => return 3
+    }
+}
+
+/// `tool_policy/missing::writes_memory`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_tool_writes_memory(tool: []u8) bool {
+    return aq_core::tool_writes_memory(tool)
+}
+
+/// `tool_policy/missing::is_team_member_tool`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_tool_is_team_member_tool(tool: []u8) bool {
+    return aq_core::tool_is_team_member_tool(tool)
+}
+
+/// `tool_policy/missing::place_of_groups` (`0..=4`; invalid source tag -> `4` app/permissions).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_tool_place_of_groups(source_tag: u8, of_is_agent: bool) u8 {
+    let s: ?aq_core::ToolPolicyDecisionSource = decode_tool_policy_source(source_tag)
+    if s == null {
+        return 4
+    }
+    return s.tool_place_of_groups(of_is_agent)
+}
+
+/// S-38 / LB-150 `tool_policy/missing::why_closed` (`0..=10`; writes `[group_tag, action_tag]` into `out_extra`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 11
+export c fn aq_bridge_tool_why_closed(
+    tool: String,
+    tool_bytes: []u8,
+    archived: bool,
+    has_limits: bool,
+    limits_allows_tool: bool,
+    ask_user_enabled: bool,
+    memory_mode_tag: u8,
+    reads_named_memory: bool,
+    in_team_run: bool,
+    group_allowed_mask: u32,
+    group_non_default_mask: u32,
+    out_extra: mut []u8,
+) u8 {
+    let v: aq_core::ToolMissingVerdict = aq_core::tool_why_closed(
+        tool,
+        tool_bytes,
+        archived,
+        has_limits,
+        limits_allows_tool,
+        ask_user_enabled,
+        memory_mode_tag,
+        reads_named_memory,
+        in_team_run,
+        group_allowed_mask,
+        group_non_default_mask,
+    )
+    if out_extra.len() >= 2 {
+        out_extra[0] = v.group_tag
+        out_extra[1] = v.action_tag
+    }
+    return encode_tool_missing_code(v.code)
+}
+
+/// S-38 / LB-150 `tool_policy/missing::why_missing` (`0..=11`; invalid `kind_tag` fails closed to `9` UnknownTool).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 11
+export c fn aq_bridge_tool_why_missing(
+    kind_tag: u8,
+    tool: String,
+    tool_bytes: []u8,
+    archived: bool,
+    has_limits: bool,
+    limits_allows_tool: bool,
+    ask_user_enabled: bool,
+    memory_mode_tag: u8,
+    reads_named_memory: bool,
+    in_team_run: bool,
+    group_allowed_mask: u32,
+    group_non_default_mask: u32,
+    out_extra: mut []u8,
+) u8 {
+    let k: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    if k == null {
+        if out_extra.len() >= 2 {
+            out_extra[0] = 255
+            out_extra[1] = 255
+        }
+        return 9
+    }
+    let v: aq_core::ToolMissingVerdict = k.tool_why_missing(
+        tool,
+        tool_bytes,
+        archived,
+        has_limits,
+        limits_allows_tool,
+        ask_user_enabled,
+        memory_mode_tag,
+        reads_named_memory,
+        in_team_run,
+        group_allowed_mask,
+        group_non_default_mask,
+    )
+    if out_extra.len() >= 2 {
+        out_extra[0] = v.group_tag
+        out_extra[1] = v.action_tag
+    }
+    return encode_tool_missing_code(v.code)
+}
+
+/// BW-12 `tool_policy/missing::why_no_browser` (`0=Allowed, 1=Archived, 3=NeverInRestrictedRun, 10=GroupClosed`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 11
+export c fn aq_bridge_tool_why_no_browser(
+    browser_allowed: bool,
+    archived: bool,
+    has_limits: bool,
+) u8 {
+    return encode_tool_missing_code(
+        aq_core::tool_why_no_browser(browser_allowed, archived, has_limits),
+    )
+}
+
+/// LB-12 `knowledge/prompt_links::link_at`: writes `[raw_name_start, raw_name_end, link_end]` to `out_bounds`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_prompt_link_at(text: []u8, start: usize, out_bounds: mut []usize) bool {
+    let sp: aq_core::PromptLinkRawSpan = aq_core::prompt_link_at(text, start)
+    if !sp.found {
+        return false
+    }
+    if out_bounds.len() < 3 {
+        return false
+    }
+    out_bounds[0] = sp.raw_name_start
+    out_bounds[1] = sp.raw_name_end
+    out_bounds[2] = sp.link_end
+    return true
+}
+
+/// LB-12 `knowledge/prompt_links::code_in` fence classifier: writes `[ticks]` to `out_ticks` and returns
+/// bit flags `all_ticks (1) | has_trailing_tick (2) | opens_fence (4)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7
+export c fn aq_bridge_prompt_fence_line_info(bare: []u8, out_ticks: mut []usize) u8 {
+    let info: aq_core::FenceLineInfo = aq_core::prompt_fence_line_info(bare)
+    if out_ticks.len() >= 1 {
+        out_ticks[0] = info.ticks
+    }
+    var flags: u8 = 0
+    if info.all_ticks {
+        flags = flags + 1
+    }
+    if info.has_trailing_tick {
+        flags = flags + 2
+    }
+    if info.opens_fence {
+        flags = flags + 4
+    }
+    return flags
+}
+
+/// LB-117 overflow-safe `MAX_FILLED_CHARS` (1_000_000) check.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_prompt_check_filled_chars(current: usize, added: usize) bool {
+    return aq_core::prompt_check_filled_chars(current, added)
+}
+
+/// LB-109 verified recursive prompt-chain cycle finder over `PromptChain4` (`len <= 4`).
+/// Writes `[start, end]` into `out_span` when a cycle is found.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_prompt_chain_find_loop(
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    n3: u32,
+    len: usize,
+    out_span: mut []usize,
+) bool {
+    let chain: aq_core::PromptChain4 = aq_core::PromptChain4{ nodes: [n0, n1, n2, n3], len: len }
+    let sp: aq_core::PromptLoopSpan = chain.prompt_chain_find_loop()
+    if !sp.found {
+        return false
+    }
+    if out_span.len() < 2 {
+        return false
+    }
+    out_span[0] = sp.start
+    out_span[1] = sp.end
+    return true
+}
+
+/// HM-87 / HM-88 exact 36-byte UUID validator at byte offset `at`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_notice_is_uuid_at(text: []u8, at: usize) bool {
+    return aq_core::notice_is_uuid_at(text, at)
+}
+
+/// HM-87 / HM-88 next UUID redaction span in `text`: writes `[keep_end, resume_at]` to `out_span`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_notice_next_uuid_span(text: []u8, out_span: mut []usize) bool {
+    let sp: aq_core::NoticeUuidSpan = aq_core::notice_next_uuid_span(text)
+    if !sp.found {
+        return false
+    }
+    if out_span.len() < 2 {
+        return false
+    }
+    out_span[0] = sp.keep_end
+    out_span[1] = sp.resume_at
+    return true
+}
+
+/// HM-87 `notices/words::agents_together` planner: writes `[waiting, done]` into `out_counts`,
+/// returns `title_variant (0..4) | (is_needs_you << 3)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 12
+export c fn aq_bridge_notice_agents_together_plan(
+    total: usize,
+    waiting: usize,
+    out_counts: mut []usize,
+) u8 {
+    let p: aq_core::AgentsTogetherPlan = aq_core::notice_agents_together_plan(total, waiting)
+    if out_counts.len() >= 2 {
+        out_counts[0] = p.waiting
+        out_counts[1] = p.done
+    }
+    var bits: u8 = p.title_variant
+    if p.is_needs_you {
+        bits = bits + 8
+    }
+    return bits
+}
+
+/// HM-87 `notices/words::words_of_long_command` duration decomposition: writes `[hours, minutes]`
+/// into `out_hm`, returns variant (`0=min, 1=h, 2=h+min`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_notice_long_command_parts(took_ms: u64, out_hm: mut []u64) u8 {
+    let p: aq_core::LongCommandParts = aq_core::notice_long_command_parts(took_ms)
+    if out_hm.len() >= 2 {
+        out_hm[0] = p.hours
+        out_hm[1] = p.minutes
+    }
+    return p.variant
+}
+
+/// `notices/words::ProviderName` display tag (`0..=5`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+export c fn aq_bridge_notice_provider_display_tag(provider: []u8) u8 {
+    return aq_core::notice_provider_display_tag(provider)
+}
+
+/// `notices/words::words_of_turn` mode tag (`0..=4`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_notice_turn_mode_tag(exec_state_tag: u8) u8 {
+    return aq_core::notice_turn_mode_tag(exec_state_tag)
+}
+
+/// `notices/words::words_of_run` lead-line tag (`0..=12`; invalid run state tag -> `12`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 12
+export c fn aq_bridge_notice_run_what_tag(run_state_tag: u8, has_stall: bool, stall_tag: u8) u8 {
+    let st: ?aq_core::TeamRunState = decode_team_run_state(run_state_tag)
+    if st == null {
+        return 12
+    }
+    let stall: ?aq_core::TeamStallReason
+    if has_stall {
+        stall = decode_team_stall_reason(stall_tag)
+    } else {
+        stall = null
+    }
+    return st.notice_run_what_tag(stall)
+}
+
+/// `notices/words::words_of_failed_review` lead-line tag (`0..=4`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_notice_failed_review_what_tag(outcome_tag: u8, is_off: bool) u8 {
+    return aq_core::notice_failed_review_what_tag(outcome_tag, is_off)
+}
+
+/// `teams/router::choose_routes` best-specificity conditional edge selector: writes
+/// `[index, specificity]` to `out_best` when a matching conditional edge exists.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_team_router_best_edge(
+    matched: []bool,
+    specificity: []usize,
+    out_best: mut []usize,
+) bool {
+    let res: aq_core::TeamBestEdge = aq_core::team_router_best_edge(matched, specificity)
+    if !res.found {
+        return false
+    }
+    if out_best.len() < 2 {
+        return false
+    }
+    out_best[0] = res.index
+    out_best[1] = res.specificity
+    return true
+}
+
+/// `teams/router::assigned` single-assignment validation verdict (`0..=6`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+export c fn aq_bridge_team_router_check_assign_step(
+    assigns_branches: bool,
+    has_edge_id: bool,
+    edge_id_found: bool,
+    label_empty: bool,
+    label_matches: usize,
+    already_named: bool,
+) u8 {
+    match aq_core::team_router_check_assign_step(
+        assigns_branches,
+        has_edge_id,
+        edge_id_found,
+        label_empty,
+        label_matches,
+        already_named,
+    ) {
+        aq_core::TeamAssignVerdict.Ok => return 0
+        aq_core::TeamAssignVerdict.StepDoesNotSplit => return 1
+        aq_core::TeamAssignVerdict.UnknownEdgeId => return 2
+        aq_core::TeamAssignVerdict.MissingBranchName => return 3
+        aq_core::TeamAssignVerdict.UnknownBranchLabel => return 4
+        aq_core::TeamAssignVerdict.AmbiguousBranchLabel => return 5
+        aq_core::TeamAssignVerdict.DuplicateBranch => return 6
+    }
+}
+
+/// `teams/router::validate_team_message_route` 5-way message-routing verdict (`0..=4`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_team_router_validate_message(
+    same_node: bool,
+    same_agent: bool,
+    from_is_agent: bool,
+    to_is_agent: bool,
+    routing_is_open: bool,
+    linked: bool,
+    wrote_before: bool,
+) u8 {
+    match aq_core::team_router_validate_message(
+        same_node,
+        same_agent,
+        from_is_agent,
+        to_is_agent,
+        routing_is_open,
+        linked,
+        wrote_before,
+    ) {
+        aq_core::TeamMessageRouteVerdict.Allowed => return 0
+        aq_core::TeamMessageRouteVerdict.SelfWrite => return 1
+        aq_core::TeamMessageRouteVerdict.SameAgent => return 2
+        aq_core::TeamMessageRouteVerdict.NoTeammate => return 3
+        aq_core::TeamMessageRouteVerdict.NotLinkedOrReplied => return 4
     }
 }
 
