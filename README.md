@@ -44,7 +44,7 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 | [tools/m3_prof/](tools/m3_prof/) | Apple Silicon M3 Max profiler (`m3_prof.py`): `sysctl` topology, `otool -tV` inner-loop profiler, zero-alloc binary audit, and hardware benchmarks |
 | [specs/](specs/) | Tier 2 Quint protocol specs (`aq_report_gate.qnt`) and gate manifest ([quint-manifest.tsv](specs/quint-manifest.tsv)) |
 | [corpus/](corpus/) | Positive & negative `kprove` verification test corpus (Stages 1–4) |
-| [bench/](bench/) | Benchmarks & CI gates: [worktree_scale.sh](bench/worktree_scale.sh), [aq_hybrid_pilot.sh](bench/aq_hybrid_pilot.sh), and reports under [bench/results/](bench/results/) |
+| [bench/](bench/) | Benchmarks & CI gates: [worktree_scale.sh](bench/worktree_scale.sh), [aq_hybrid_pilot.sh](bench/aq_hybrid_pilot.sh), [stage6_vir_ab.py](bench/stage6_vir_ab.py), [stage6_vir_full_gate.py](bench/stage6_vir_full_gate.py), and reports under [bench/results/](bench/results/) |
 | [docs/](docs/) | Contract reference ([contracts.md](docs/contracts.md)) and trust/TCB model ([trust.md](docs/trust.md)) |
 
 ---
@@ -140,6 +140,7 @@ Measured on **Apple M3 Max** (10 P-cores + 4 E-cores, 128-byte cache line, 128 K
 | **Zero-Alloc Audit** | Static `otool -tV` audit of `//@ no_alloc` hot fns | **14 / 14 PASS** (`0` allocator calls) | `aq_pilot` + `libaq_bridge.dylib` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
 | **128B Cache Locality** | SoA vs 128B AoS / 128B vs 64B atomic stride | **8.38x–19.82x** / **1.68x–1.80x** | Empirical M3 Max `hw.cachelinesize=128` | [M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) |
 | **AQ Production Oracle** | `aq_kova_bridge` vs real `aq-core` (`Z3+cvc5`) | **1,951 / 1,951 PASS (`0` divergences)** | `13/13` verified certs, feature-OFF rollback PASS | [AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) |
+| **Direct VIR Engine (Stage 6)** | `kprove` cold-build RSS (15-pair ABBA) & 64-branch `else if` A/B vs `5076129` | **1,298 -> 1,319 MiB (+1.6% med, +0.34% mean)**; 64-br **+0.35% wall / 0.00% SMT B / 3 decls** | Supersedes early single-run `+17.3%` RSS blip; bit-exact Mach-O/`__text` parity (no unintended artifact drift) | [stage6-vir-ab-full.json](bench/results/stage6-vir-ab-full.json), [stage6-vir-elseif-ab.json](bench/results/stage6-vir-elseif-ab.json) |
 
 ---
 
@@ -152,3 +153,4 @@ Measured on **Apple M3 Max** (10 P-cores + 4 E-cores, 128-byte cache line, 128 K
 - [bench/results/WORKTREE-SCALE-REPORT.md](bench/results/WORKTREE-SCALE-REPORT.md) — Parallel git worktree scaling (1–10 agents) & performance budget gate
 - [bench/results/M3-MAX-PROFILE-REPORT.md](bench/results/M3-MAX-PROFILE-REPORT.md) — M3 Max hardware topology, ARM64 disassembly, cache hierarchy, and allocation audit
 - [bench/results/AQ-HYBRID-PILOT-REPORT.md](bench/results/AQ-HYBRID-PILOT-REPORT.md) — Isolated AgentsQuarters hybrid Rust + Kova differential oracle & workflow latency study
+- [bench/stage6_vir_ab.py](bench/stage6_vir_ab.py) & [bench/stage6_vir_full_gate.py](bench/stage6_vir_full_gate.py) — Reproducible Stage 6 Direct VIR A/B harnesses and raw JSON outputs ([stage6-vir-ab-full.json](bench/results/stage6-vir-ab-full.json), [stage6-vir-elseif-ab.json](bench/results/stage6-vir-elseif-ab.json))

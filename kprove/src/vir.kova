@@ -305,7 +305,7 @@ fn (b: mut VirBuilder)->lower_stmts(
                     if s.body_end != null {
                         max_scan = s.body_end.line
                     }
-                    sline = unit.find_for_line(cursor, max_scan)
+                    sline = unit.find_for_line(fn_file, cursor, max_scan)
                 }
             }
             _ => {}
@@ -802,7 +802,10 @@ fn (b: mut VirBuilder)->lower_stmts(
         }
     }
     if end_line != null && end_line >= cursor {
-        b->attach_proof_stmts(bb, fcs, depth, cursor, end_line)
+        match b.blocks[bb].term {
+            VirTerm.Fallthrough => b->attach_proof_stmts(bb, fcs, depth, cursor, end_line)
+            _ => {}
+        }
     }
     return bb
 }
@@ -1195,17 +1198,28 @@ pub fn (vf: VirFunction).format_dump(unit: LoadedUnit, bound: BoundContracts) St
                 VirInstr.Assign => {
                     var is_f: bool = false
                     var is_e: bool = false
+                    var target_suffix: String = ""
                     if ins.assign.path.count == 1 {
                         let stp: checked::PathStep = unit.module.bodies.step_run(ins.assign.path)[0]
                         match stp {
-                            checked::PathStep.Field => is_f = true
-                            checked::PathStep.Item => is_e = true
+                            checked::PathStep.Field => {
+                                is_f = true
+                                target_suffix = ".#${stp.field}"
+                            }
+                            checked::PathStep.Item => {
+                                is_e = true
+                                target_suffix = "[${unit.format_expr_brief(body, stp.at.index, 0)}]"
+                            }
                             _ => {}
                         }
                     }
                     let rhs: String = unit.format_expr_brief(body, ins.assign.value, 0)
+                    var assign_op: String = "="
+                    if ins.assign.op != null {
+                        assign_op = "${binop_symbol(ins.assign.op)}="
+                    }
                     out->append(
-                        "    assign %${ins.assign.local} = ${rhs} (field=${is_f}, elem=${is_e}, op=${ins.assign.op != null}) @L${ins.line}\n",
+                        "    assign %${ins.assign.local}${target_suffix} ${assign_op} ${rhs} (field=${is_f}, elem=${is_e}, op=${assign_op}) @L${ins.line}\n",
                     )
                 }
                 VirInstr.Call => {
@@ -1290,7 +1304,11 @@ pub fn (vf: VirFunction).format_dump(unit: LoadedUnit, bound: BoundContracts) St
                 } else if blk.term.range != null {
                     let rs: String = unit.format_expr_brief(body, blk.term.range.start, 0)
                     let re: String = unit.format_expr_brief(body, blk.term.range.end, 0)
-                    cond_s = " range=${rs}..${re}"
+                    var rsep: String = "..<"
+                    if blk.term.range.inclusive {
+                        rsep = "..="
+                    }
+                    cond_s = " range=${rs}${rsep}${re}"
                 }
                 out->append(
                     "    -> loop_hdr${cond_s} body=bb${blk.term.body_bb} exit=bb${blk.term.exit_bb} mod_locals=${nmod} mod_ghosts=${blk.term.mod_ghosts.len()} invs=${blk.term.inv_indices.len()} decs=${blk.term.dec_indices.len()}\n",

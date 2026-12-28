@@ -188,11 +188,6 @@ struct VerifierCtx {
     model_vars: List<ModelVar> = List<ModelVar>.new(),
     vcs: List<VcItem> = List<VcItem>.new(),
     next_id: usize = 0,
-    consumed_asserts: Set<usize> = Set<usize>.new(),
-    consumed_ghosts: Set<usize> = Set<usize>.new(),
-    consumed_uses: Set<usize> = Set<usize>.new(),
-    consumed_invariants: Set<usize> = Set<usize>.new(),
-    consumed_decreases: Set<usize> = Set<usize>.new(),
     loop_stack: List<LoopFrame> = List<LoopFrame>.new(),
     ret_paths: List<RetPath> = List<RetPath>.new(),
     entry_scope: Map<String, Sval> = Map<String, Sval>.new(),
@@ -4462,7 +4457,6 @@ fn (ctx: mut VerifierCtx)->exec_vir_block(
                 VirInstr.Eval => ctx->eval_expr(unit, contracts, ins.expr, mut env)
                 VirInstr.Assert => {
                     if !ctx.in_equiv_ref {
-                        ctx.consumed_asserts->add(ins.clause_idx)
                         let fcs_a: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                         if fcs_a != null && ins.clause_idx < fcs_a.asserts.len() {
                             let clause: ContractClause = fcs_a.asserts[ins.clause_idx]
@@ -4494,7 +4488,6 @@ fn (ctx: mut VerifierCtx)->exec_vir_block(
                 }
                 VirInstr.GhostLet => {
                     if !ctx.in_equiv_ref {
-                        ctx.consumed_ghosts->add(ins.clause_idx)
                         let fcs_g: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                         if fcs_g != null && ins.clause_idx < fcs_g.ghost_ops.len() {
                             ctx->exec_ghost_clause(
@@ -4509,7 +4502,6 @@ fn (ctx: mut VerifierCtx)->exec_vir_block(
                 }
                 VirInstr.GhostSet => {
                     if !ctx.in_equiv_ref {
-                        ctx.consumed_ghosts->add(ins.clause_idx)
                         let fcs_g: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                         if fcs_g != null && ins.clause_idx < fcs_g.ghost_ops.len() {
                             ctx->exec_ghost_clause(
@@ -4524,7 +4516,6 @@ fn (ctx: mut VerifierCtx)->exec_vir_block(
                 }
                 VirInstr.LemmaUse => {
                     if !ctx.in_equiv_ref {
-                        ctx.consumed_uses->add(ins.clause_idx)
                         let fcs_u: ?FnContracts = contracts.by_fn.get(ctx.cur_fn_row)
                         if fcs_u != null && ins.clause_idx < fcs_u.lemma_uses.len() {
                             ctx->exec_lemma_use_clause(
@@ -4574,63 +4565,93 @@ fn (ctx: mut VerifierCtx)->exec_vir_block(
                 break
             }
             VirTerm.Branch => {
-                var cond_env: SymEnv = env.clone_env()
-                let cond_val: Sval = ctx->eval_expr(unit, contracts, blk.term.cond, mut cond_env)
-                if ctx.fail_kind != null {
-                    return
-                }
-                let cond_smt: String
-                match cond_val {
-                    Sval.Bool => cond_smt = cond_val.smt.clone()
-                    _ => {
-                        ctx->abort(
-                            VerdictKind.Unsupported,
-                            blk.term.line,
-                            1,
-                            "non-bool `if` condition",
-                        )
+                // VIR6-003: Flatten `else if` chains sharing the same `outer_join` with empty
+                // intermediate blocks so `merge_live_branches` runs ONCE at `outer_join` instead
+                // of emitting nested per-hop merge declarations and `ite` chains.
+                let outer_join: usize = blk.term.join_bb
+                var live_branches = List<SymEnv>.new()
+                var cur_cond_env: SymEnv = env.clone_env()
+                var cur_cond: checked::ExprId = blk.term.cond
+                var cur_then_bb: usize = blk.term.then_bb
+                var cur_else_bb: usize = blk.term.else_bb
+                var cur_line: u32 = blk.term.line
+                for !cur_cond_env.terminated && ctx.fail_kind == null {
+                    let cond_val: Sval = ctx->eval_expr(unit, contracts, cur_cond, mut cur_cond_env)
+                    if ctx.fail_kind != null {
                         return
                     }
-                }
-                var live_branches = List<SymEnv>.new()
-                var then_env: SymEnv = cond_env.clone_env()
-                then_env.path_cond = smt_and(cond_env.path_cond, cond_smt)
-                ctx->exec_vir_block(
-                    unit,
-                    contracts,
-                    entry_params,
-                    body,
-                    vir_fn,
-                    blk.term.then_bb,
-                    blk.term.join_bb,
-                    mut then_env,
-                )
-                if ctx.fail_kind != null {
-                    return
-                }
-                if !then_env.terminated {
-                    live_branches->push(own then_env)
-                }
-                var else_env: SymEnv = cond_env.clone_env()
-                else_env.path_cond = smt_and(cond_env.path_cond, "(not ${cond_smt})")
-                ctx->exec_vir_block(
-                    unit,
-                    contracts,
-                    entry_params,
-                    body,
-                    vir_fn,
-                    blk.term.else_bb,
-                    blk.term.join_bb,
-                    mut else_env,
-                )
-                if ctx.fail_kind != null {
-                    return
-                }
-                if !else_env.terminated {
-                    live_branches->push(own else_env)
+                    let cond_smt: String
+                    match cond_val {
+                        Sval.Bool => cond_smt = cond_val.smt.clone()
+                        _ => {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                cur_line,
+                                1,
+                                "non-bool `if` condition",
+                            )
+                            return
+                        }
+                    }
+                    var then_env: SymEnv = cur_cond_env.clone_env()
+                    then_env.path_cond = smt_and(cur_cond_env.path_cond, cond_smt)
+                    ctx->exec_vir_block(
+                        unit,
+                        contracts,
+                        entry_params,
+                        body,
+                        vir_fn,
+                        cur_then_bb,
+                        outer_join,
+                        mut then_env,
+                    )
+                    if ctx.fail_kind != null {
+                        return
+                    }
+                    if !then_env.terminated {
+                        live_branches->push(own then_env)
+                    }
+                    cur_cond_env.path_cond = smt_and(cur_cond_env.path_cond, "(not ${cond_smt})")
+                    var stepped: bool = false
+                    if cur_else_bb != outer_join {
+                        let next_blk: VirBlock = vir_fn.blocks[cur_else_bb]
+                        if next_blk.instrs.len() == 0 {
+                            match next_blk.term {
+                                VirTerm.Branch => {
+                                    if next_blk.term.join_bb == outer_join {
+                                        cur_cond = next_blk.term.cond
+                                        cur_then_bb = next_blk.term.then_bb
+                                        cur_else_bb = next_blk.term.else_bb
+                                        cur_line = next_blk.term.line
+                                        stepped = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !stepped {
+                        ctx->exec_vir_block(
+                            unit,
+                            contracts,
+                            entry_params,
+                            body,
+                            vir_fn,
+                            cur_else_bb,
+                            outer_join,
+                            mut cur_cond_env,
+                        )
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        if !cur_cond_env.terminated {
+                            live_branches->push(own cur_cond_env)
+                        }
+                        break
+                    }
                 }
                 ctx->merge_live_branches(body, live_branches, mut env)
-                cur = blk.term.join_bb
+                cur = outer_join
             }
             VirTerm.Switch => {
                 ctx->exec_vir_switch(
@@ -5318,71 +5339,9 @@ pub fn (unit: LoadedUnit).verify_function(
         ctx->check_equivalent_clause(unit, contracts, fn_row, fcs_opt.equivalent, entry_param_list)
     }
 
-    if ctx.fail_kind == null && fcs_opt != null {
-        for ai, c in fcs_opt.asserts {
-            if !ctx.consumed_asserts.contains(ai) {
-                ctx->abort(
-                    VerdictKind.Error,
-                    c.line,
-                    c.col,
-                    "unplaced `//@ assert` could not be bound to any statement",
-                )
-                break
-            }
-        }
-    }
-    if ctx.fail_kind == null && fcs_opt != null {
-        for gi, c in fcs_opt.ghost_ops {
-            if !ctx.consumed_ghosts.contains(gi) {
-                ctx->abort(
-                    VerdictKind.Error,
-                    c.line,
-                    c.col,
-                    "unplaced `//@ ghost` could not be bound to any statement",
-                )
-                break
-            }
-        }
-    }
-    if ctx.fail_kind == null && fcs_opt != null {
-        for ui, c in fcs_opt.lemma_uses {
-            if !ctx.consumed_uses.contains(ui) {
-                ctx->abort(
-                    VerdictKind.Error,
-                    c.line,
-                    c.col,
-                    "unplaced `//@ use` could not be bound to any statement",
-                )
-                break
-            }
-        }
-    }
-    if ctx.fail_kind == null && fcs_opt != null {
-        for ii, c in fcs_opt.invariants {
-            if !ctx.consumed_invariants.contains(ii) {
-                ctx->abort(
-                    VerdictKind.Error,
-                    c.line,
-                    c.col,
-                    "unplaced `//@ invariant` could not be bound to any `for` loop",
-                )
-                break
-            }
-        }
-    }
-    if ctx.fail_kind == null && fcs_opt != null {
-        for di, c in fcs_opt.decreases {
-            if !ctx.consumed_decreases.contains(di) {
-                ctx->abort(
-                    VerdictKind.Error,
-                    c.line,
-                    c.col,
-                    "unplaced `//@ decreases` could not be bound to any `for` loop",
-                )
-                break
-            }
-        }
-    }
+    // VIR6-002: Structural placement of `//@ assert`, `//@ ghost`, `//@ use`, `//@ invariant`,
+    // and `//@ decreases` is validated once by `vir_fn.validation_errors` before symbolic
+    // execution, cleanly decoupled from dynamic CFG reachability (`env.terminated`).
 
     if ctx.fail_kind != null {
         if ctx.fail_kind == VerdictKind.Unsupported && static_eff_ok {
