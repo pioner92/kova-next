@@ -62,10 +62,15 @@ fi
 echo "PASS: libaq_bridge.a exports omit N_NO_DEAD_STRIP"
 
 echo "=== 4. Verify ld64 -dead_strip eliminates unused exports & libs/* to zero ==="
-cat > "${TMPD}/probe.c" <<'EOF'
+EXPECTED_ABI="$(sed -nE 's/^export c const AQ_BRIDGE_ABI_VERSION: u32 = ([0-9]+).*/\1/p' "${LANG_ROOT}/rust_bridge/kova_ffi/src/bridge.kova" | head -n 1)"
+if [[ -z "$EXPECTED_ABI" ]]; then
+  echo "FAIL: could not parse AQ_BRIDGE_ABI_VERSION from bridge.kova" >&2
+  exit 1
+fi
+cat > "${TMPD}/probe.c" <<EOF
 extern unsigned int aq_bridge_abi_version(void);
 int main(void) {
-    return (int)aq_bridge_abi_version() - 11;
+    return (int)aq_bridge_abi_version() - ${EXPECTED_ABI};
 }
 EOF
 clang -O2 -Wl,-dead_strip "${TMPD}/probe.c" "$LIB_A" -o "${TMPD}/probe_strip"

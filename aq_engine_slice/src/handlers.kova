@@ -1,8 +1,8 @@
-//! Loopback HTTP/1.1 API v1, Embedded Control-Plane MCP (`POST /mcp/control`),
-//! and local Unix `control.sock` protocol handlers for `aq_engine_slice`.
+//! Loopback HTTP/1.1 API v1, Bootstrap/Cookie Auth, Projects & Agents CRUD, Live SSE Push,
+//! Embedded Control-Plane MCP (`POST /mcp/control`), and local Unix `control.sock` handlers
+//! for `aq_engine_slice`.
 
 import http_wire
-import std
 import yyjson
 
 pub const ENGINE_VERSION: String = "0.1.0"
@@ -20,12 +20,59 @@ pub struct EngineRuntime {
     pub active_executions: u64,
     pub connected_clients: u64,
     pub master_epoch: u64,
+    pub require_auth: bool,
     pub store: EngineStore,
+}
+
+pub struct HttpDispatchOutcome {
+    pub response: String,
+    pub is_sse_stream: bool,
+    pub broadcast_sse_frame: ?String,
 }
 
 pub struct ControlDispatchOutcome {
     pub response_line: String,
     pub should_stop: bool,
+}
+
+//@ effects c
+fn http_outcome(resp: String) HttpDispatchOutcome {
+    return HttpDispatchOutcome{
+        response: resp.clone(),
+        is_sse_stream: false,
+        broadcast_sse_frame: null,
+    }
+}
+
+//@ effects c
+pub fn (ev: JournalEventRow).format_sse_event_frame() ?String {
+    if (
+        !is_safe_sse_payload_single_line(ev.event_type.bytes())
+        || !is_safe_sse_payload_single_line(ev.payload_json.bytes())
+    ) {
+        return null
+    }
+    let id_line: String = "id: ${ev.seq}"
+    let ev_line: String = "event: ${ev.event_type}"
+    let data_line: String = "data: ${ev.payload_json}"
+    if (
+        !validate_sse_wire_line(id_line.bytes())
+        || !validate_sse_wire_line(ev_line.bytes())
+        || !validate_sse_wire_line(data_line.bytes())
+    ) {
+        return null
+    }
+    return "${id_line}\n${ev_line}\n${data_line}\n\n"
+}
+
+//@ effects c
+fn http_outcome_with_event(resp: String, ev: JournalEventRow) HttpDispatchOutcome {
+    let frame: ?String = ev.format_sse_event_frame()
+    return HttpDispatchOutcome{
+        response: resp.clone(),
+        is_sse_stream: false,
+        broadcast_sse_frame: own frame,
+    }
 }
 
 //@ effects c
@@ -77,23 +124,32 @@ pub fn (rt: EngineRuntime).format_instance_json() String {
 }
 
 //@ effects c
-fn (t: TaskRow).format_task_json() String {
-    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
-    if w.error != null {
-        return "{}"
+fn format_projects_array_json(projects: []ProjectRow) String {
+    var out: String = "["
+    var i: usize = 0
+    for i < projects.len() {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append(projects[i].format_project_json())
+        i += 1
     }
-    w->set_str("id", t.id)
-    w->set_str("title", t.title)
-    w->set_str("workspace_rel", t.workspace_rel)
-    w->set_str("node_kind", t.node_kind)
-    w->set_str("status", t.status)
-    w->set_opt_str("created_by_exec_id", t.created_by_exec_id)
-    w->set_opt_str("created_by_agent_id", t.created_by_agent_id)
-    w->set_u64("created_at_ms", t.created_at_ms)
-    let out: String!yyjson::JsonError = w.to_string()
-    if out.error != null {
-        return "{}"
+    out->append("]")
+    return out
+}
+
+//@ effects c
+fn format_agents_array_json(agents: []AgentRow) String {
+    var out: String = "["
+    var i: usize = 0
+    for i < agents.len() {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append(agents[i].format_agent_json())
+        i += 1
     }
+    out->append("]")
     return out
 }
 
@@ -151,6 +207,16 @@ pub fn build_http_error_json(status: u16, code: String, message: String) String 
 
 //@ effects c
 fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
+    var project_count: u64 = 0
+    let pc: u64!StoreError = rt.store->count_projects()
+    if pc.error == null {
+        project_count = pc
+    }
+    var agent_count: u64 = 0
+    let ac: u64!StoreError = rt.store->count_agents()
+    if ac.error == null {
+        agent_count = ac
+    }
     var task_count: u64 = 0
     let tc: u64!StoreError = rt.store->count_tasks()
     if tc.error == null {
@@ -166,6 +232,11 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     if jm.error == null {
         jmode = own jm
     }
+    var fk_on: bool = true
+    let fk: bool!StoreError = rt.store->foreign_keys_enabled()
+    if fk.error == null {
+        fk_on = fk
+    }
 
     var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
     if w.error != null {
@@ -179,10 +250,14 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     w->set_u64("pid", u64(rt.pid))
     w->set_str("phase", "running")
     w->set_str("http_addr", rt.http_addr)
+    w->set_u64("projects_count", project_count)
+    w->set_u64("agents_count", agent_count)
     w->set_u64("queued_tasks", task_count)
     w->set_u64("active_executions", rt.active_executions)
+    w->set_u64("connected_clients", rt.connected_clients)
     w->set_u64("latest_seq", seq)
     w->set_str("journal_mode", jmode)
+    w->set_bool("foreign_keys", fk_on)
     let encoded: String!yyjson::JsonError = w.to_string()
     if encoded.error != null {
         return "{\"ok\":true,\"service\":\"aq_engine_slice\"}"
@@ -191,37 +266,24 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
 }
 
 //@ effects c
-fn parse_sse_count_from_target(target: String) u64 {
-    let q_cut: ?std::Cut = target.cut("?")
-    if q_cut == null {
-        return 1
+fn (rt: mut EngineRuntime)->handle_v1_events(
+    target: String,
+    last_event_id_opt: ?String,
+) HttpDispatchOutcome {
+    let q: SseQuerySpec = parse_sse_query_bytes(target.bytes())
+    var has_after: bool = q.has_after_seq
+    var after_seq: u64 = q.after_seq
+    if !has_after && last_event_id_opt != null {
+        let parsed_hdr: ?u64 = parse_u64_strict(last_event_id_opt.bytes())
+        if parsed_hdr != null {
+            has_after = true
+            after_seq = parsed_hdr
+        }
     }
-    let query: String = q_cut.after.clone()
-    let c_cut: ?std::Cut = query.cut("count=")
-    if c_cut == null {
-        return 1
-    }
-    let rest: String = c_cut.after.clone()
-    let amp: ?std::Cut = rest.cut("&")
-    let num_s: String
-    if amp != null {
-        num_s = amp.before.clone()
-    } else {
-        num_s = own rest
-    }
-    let parsed: ?u64 = parse_u64_strict(num_s.bytes())
-    if parsed == null {
-        return 1
-    }
-    return clamp_sse_count(parsed)
-}
 
-//@ effects c
-fn (rt: mut EngineRuntime)->handle_v1_events(target: String) String {
-    let count: u64 = parse_sse_count_from_target(target)
     let snap: String = rt->build_v1_status_payload()
     if !status_json_has_no_secret_keys(snap.bytes()) {
-        return build_http_error_json(500, "internal", "status invariant violation")
+        return http_outcome(build_http_error_json(500, "internal", "status invariant violation"))
     }
     var seq: u64 = 0
     let sq: u64!StoreError = rt.store->latest_journal_seq()
@@ -234,25 +296,219 @@ fn (rt: mut EngineRuntime)->handle_v1_events(target: String) String {
     if validate_sse_wire_line(retry_line.bytes()) {
         body->append("${retry_line}\n")
     }
-    var i: u64 = 0
-    for i < count {
-        let ev_id: u64 = seq + i + 1
-        let id_line: String = "id: ${ev_id}"
+
+    if has_after {
+        let missed: List<JournalEventRow>!StoreError = rt.store->list_journal_events_after(
+            after_seq,
+            1000,
+        )
+        if missed.error == null {
+            var mi: usize = 0
+            for mi < missed.len() {
+                let fopt: ?String = missed[mi].format_sse_event_frame()
+                if fopt != null {
+                    body->append(fopt)
+                }
+                mi += 1
+            }
+        }
         let ev_line: String = "event: status"
         let data_line: String = "data: ${snap}"
-        if (
-            validate_sse_wire_line(id_line.bytes())
-            && validate_sse_wire_line(ev_line.bytes())
-            && validate_sse_wire_line(data_line.bytes())
-        ) {
-            body->append("${id_line}\n${ev_line}\n${data_line}\n\n")
+        if validate_sse_wire_line(ev_line.bytes()) && validate_sse_wire_line(data_line.bytes()) {
+            body->append("${ev_line}\n${data_line}\n\n")
         }
-        i += 1
+    } else if q.is_live {
+        let ev_line: String = "event: status"
+        let data_line: String = "data: ${snap}"
+        if validate_sse_wire_line(ev_line.bytes()) && validate_sse_wire_line(data_line.bytes()) {
+            body->append("${ev_line}\n${data_line}\n\n")
+        }
+    } else {
+        var i: u64 = 0
+        for i < q.count {
+            let ev_id: u64 = seq + i + 1
+            let id_line: String = "id: ${ev_id}"
+            let ev_line: String = "event: status"
+            let data_line: String = "data: ${snap}"
+            if (
+                validate_sse_wire_line(id_line.bytes())
+                && validate_sse_wire_line(ev_line.bytes())
+                && validate_sse_wire_line(data_line.bytes())
+            ) {
+                body->append("${id_line}\n${ev_line}\n${data_line}\n\n")
+            }
+            i += 1
+        }
     }
 
-    var resp: String = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    let conn_hdr: String
+    if q.is_live {
+        conn_hdr = "keep-alive"
+    } else {
+        conn_hdr = "close"
+    }
+    var resp: String = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: ${conn_hdr}\r\n\r\n"
     resp->append(body)
-    return resp
+    return HttpDispatchOutcome{
+        response: own resp,
+        is_sse_stream: q.is_live,
+        broadcast_sse_frame: null,
+    }
+}
+
+// --- Bootstrap Exchange, Session Auth, & Logout ---
+
+//@ effects c
+fn (rt: mut EngineRuntime)->handle_v1_auth_exchange(body: String) HttpDispatchOutcome {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc.error != null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+        )
+    }
+    var code_opt: ?String = doc.get_str("code")
+    if code_opt == null {
+        code_opt = doc.get_str("bootstrap_code")
+    }
+    if code_opt == null || code_opt.len() == 0 {
+        return http_outcome(
+            build_http_error_json(403, "unauthorized", "missing or invalid bootstrap code"),
+        )
+    }
+    let code_str: String = own code_opt
+
+    var ttl_secs: u64 = 86400
+    let ttl_opt: ?u64 = doc.get_u64("session_ttl_secs")
+    if ttl_opt != null {
+        ttl_secs = clamp_session_ttl_secs(ttl_opt)
+    }
+
+    let code_sha_opt: ?String = net_sha256_hex(code_str)
+    let sid_rand: ?String = net_random_hex(8)
+    let ses_rand: ?String = net_random_hex(32)
+    let csrf_rand: ?String = net_random_hex(24)
+    if code_sha_opt == null || sid_rand == null || ses_rand == null || csrf_rand == null {
+        return http_outcome(build_http_error_json(500, "internal", "CSPRNG or SHA-256 failure"))
+    }
+    let session_id: String = "sess-${sid_rand}"
+    let cookie_token: String = "aqses_${ses_rand}"
+    let csrf_token: String = "aqcsrf_${csrf_rand}"
+    let ses_sha_opt: ?String = net_sha256_hex(cookie_token)
+    let csrf_sha_opt: ?String = net_sha256_hex(csrf_token)
+    if ses_sha_opt == null || csrf_sha_opt == null {
+        return http_outcome(build_http_error_json(500, "internal", "SHA-256 failure"))
+    }
+
+    let now_ms: u64 = net_now_ms()
+    let expires_at_ms: u64 = now_ms + ttl_secs * 1000
+    let ex_res: AuthVerdict!StoreError = rt.store->consume_bootstrap_and_create_session(
+        code_sha_opt,
+        session_id,
+        ses_sha_opt,
+        csrf_sha_opt,
+        expires_at_ms,
+        now_ms,
+    )
+    if ex_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "session exchange failed"))
+    }
+    if ex_res != AuthVerdict.Allow {
+        let code: u16 = ex_res.auth_http_status()
+        return http_outcome(
+            build_http_error_json(
+                code,
+                "unauthorized",
+                "Invalid, consumed, or expired bootstrap token",
+            ),
+        )
+    }
+
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return http_outcome(build_http_error_json(500, "internal", "encode failure"))
+    }
+    w->set_bool("ok", true)
+    w->set_str("session_id", session_id)
+    w->set_str("csrf_token", csrf_token)
+    w->set_u64("expires_at_ms", expires_at_ms)
+    let out_json: String!yyjson::JsonError = w.to_string()
+    if out_json.error != null {
+        return http_outcome(build_http_error_json(500, "internal", "encode failure"))
+    }
+    let set_cookie: String = "Set-Cookie: aq_session=${cookie_token}; HttpOnly; SameSite=Strict; Path=/"
+    return http_outcome(build_http_json_response(200, out_json, set_cookie))
+}
+
+//@ effects c
+fn (session: WebSessionRow).handle_v1_auth_me() HttpDispatchOutcome {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return http_outcome(build_http_error_json(500, "internal", "encode failure"))
+    }
+    w->set_bool("ok", true)
+    w->set_bool("authenticated", true)
+    w->set_str("session_id", session.session_id)
+    w->set_u64("expires_at_ms", session.expires_at_ms)
+    let out_json: String!yyjson::JsonError = w.to_string()
+    if out_json.error != null {
+        return http_outcome(build_http_error_json(500, "internal", "encode failure"))
+    }
+    if !status_json_has_no_secret_keys(out_json.bytes()) {
+        return http_outcome(build_http_error_json(500, "internal", "secret invariant violation"))
+    }
+    return http_outcome(build_http_json_response(200, out_json, null))
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->handle_v1_auth_logout(session: WebSessionRow) HttpDispatchOutcome {
+    let rev: bool!StoreError = rt.store->revoke_web_session_by_hash(session.token_sha256)
+    if rev.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to revoke session"))
+    }
+    let clear_cookie = "Set-Cookie: aq_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    return http_outcome(
+        build_http_json_response(200, "{\"ok\":true,\"logged_out\":true}", clear_cookie),
+    )
+}
+
+// --- Projects, Agents, & Tasks CRUD Handlers ---
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+fn (v: ProjectValidateVerdict).project_validate_error_message() String {
+    match v {
+        ProjectValidateVerdict.InvalidName => {
+            return "invalid project name (must be 1..=128 printable bytes)"
+        }
+        ProjectValidateVerdict.InvalidWorkspacePath => {
+            return "invalid workspace_rel_path (must be relative without traversal, .git, or NUL)"
+        }
+        ProjectValidateVerdict.Ok => return "ok"
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+fn (v: AgentValidateVerdict).agent_validate_error_message() String {
+    match v {
+        AgentValidateVerdict.InvalidProjectId => {
+            return "invalid project_id (must be 1..=128 non-whitespace ASCII bytes)"
+        }
+        AgentValidateVerdict.InvalidName => {
+            return "invalid agent name (must be 1..=128 printable bytes)"
+        }
+        AgentValidateVerdict.InvalidKind => {
+            return "invalid agent kind (must be 1..=64 lowercase [a-z0-9_-] bytes)"
+        }
+        AgentValidateVerdict.InvalidState => {
+            return "invalid agent state (must be idle, running, paused, stopped, or error)"
+        }
+        AgentValidateVerdict.Ok => return "ok"
+    }
 }
 
 //@ no_alloc
@@ -278,14 +534,164 @@ fn (v: TaskValidateVerdict).task_validate_error_message() String {
 }
 
 //@ effects c
-fn (rt: mut EngineRuntime)->handle_v1_tasks_post(body: String) String {
+fn (rt: mut EngineRuntime)->handle_v1_projects_post(body: String) HttpDispatchOutcome {
     let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
     if doc.error != null {
-        return build_http_error_json(400, "invalid_json", "request body must be a JSON object")
+        return http_outcome(
+            build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+        )
+    }
+    let name: ?String = doc.get_str("name")
+    if name == null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "missing required string field 'name'"),
+        )
+    }
+    let has_ws_field: bool = extract_json_field(body, "workspace_rel_path") != null
+    let ws_opt: ?String = doc.get_str("workspace_rel_path")
+    let ws_rel: String
+    if ws_opt != null {
+        ws_rel = own ws_opt
+    } else if has_ws_field {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "workspace_rel_path must be a string"),
+        )
+    } else {
+        ws_rel = "."
+    }
+
+    let verdict: ProjectValidateVerdict = validate_project_inputs(name.bytes(), ws_rel.bytes())
+    if verdict != ProjectValidateVerdict.Ok {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", verdict.project_validate_error_message()),
+        )
+    }
+
+    let created: ProjectCreateResult!StoreError = rt.store->create_project(
+        name,
+        ws_rel,
+        net_now_ms(),
+    )
+    if created.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to persist project"))
+    }
+    let proj_json: String = created.project.format_project_json()
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"project\":${proj_json},\"seq\":${created.event.seq}}",
+        null,
+    )
+    return http_outcome_with_event(resp, created.event)
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->handle_v1_agents_get(target: String) HttpDispatchOutcome {
+    let tbs: []u8 = target.bytes()
+    let pid_sp: Span = find_query_param_span(tbs, "project_id".bytes())
+    var pid_filter: ?String = null
+    if pid_sp.found && pid_sp.lo < pid_sp.hi {
+        pid_filter = String.over(tbs[pid_sp.lo..<pid_sp.hi]).clone()
+    }
+    let agents: List<AgentRow>!StoreError = rt.store->list_agents(pid_filter)
+    if agents.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "Failed to read agents"))
+    }
+    let arr: String = format_agents_array_json(agents)
+    return http_outcome(build_http_json_response(200, "{\"ok\":true,\"agents\":${arr}}", null))
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->handle_v1_agents_post(body: String) HttpDispatchOutcome {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc.error != null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+        )
+    }
+    let project_id: ?String = doc.get_str("project_id")
+    if project_id == null {
+        return http_outcome(
+            build_http_error_json(
+                400,
+                "invalid_input",
+                "missing required string field 'project_id'",
+            ),
+        )
+    }
+    let name: ?String = doc.get_str("name")
+    if name == null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "missing required string field 'name'"),
+        )
+    }
+    let kind_opt: ?String = doc.get_str("kind")
+    let kind: String
+    if kind_opt != null {
+        kind = own kind_opt
+    } else {
+        kind = "general"
+    }
+    let state_opt: ?String = doc.get_str("state")
+    let state: String
+    if state_opt != null {
+        state = own state_opt
+    } else {
+        state = "idle"
+    }
+
+    let verdict: AgentValidateVerdict = validate_agent_inputs(
+        project_id.bytes(),
+        name.bytes(),
+        kind.bytes(),
+        state.bytes(),
+    )
+    if verdict != AgentValidateVerdict.Ok {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", verdict.agent_validate_error_message()),
+        )
+    }
+
+    let created: AgentCreateResult!StoreError = rt.store->create_agent(
+        project_id,
+        name,
+        kind,
+        state,
+        net_now_ms(),
+    )
+    if created.error != null {
+        if created.error == StoreError.Constraint {
+            return http_outcome(
+                build_http_error_json(
+                    400,
+                    "foreign_key_violation",
+                    "referenced project_id does not exist",
+                ),
+            )
+        }
+        return http_outcome(build_http_error_json(500, "store_error", "failed to persist agent"))
+    }
+    let agent_json: String = created.agent.format_agent_json()
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"agent\":${agent_json},\"seq\":${created.event.seq}}",
+        null,
+    )
+    return http_outcome_with_event(resp, created.event)
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->handle_v1_tasks_post(body: String) HttpDispatchOutcome {
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc.error != null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+        )
     }
     let title: ?String = doc.get_str("title")
     if title == null {
-        return build_http_error_json(400, "invalid_input", "missing required string field 'title'")
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "missing required string field 'title'"),
+        )
     }
     let ws_opt: ?String = doc.get_str("workspace_rel")
     let ws_rel: String
@@ -322,10 +728,12 @@ fn (rt: mut EngineRuntime)->handle_v1_tasks_post(body: String) String {
         node_kind_tag,
     )
     if verdict != TaskValidateVerdict.Ok {
-        return build_http_error_json(400, "invalid_input", verdict.task_validate_error_message())
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", verdict.task_validate_error_message()),
+        )
     }
 
-    let created: TaskRow!StoreError = rt.store->create_task(
+    let created: TaskCreateResult!StoreError = rt.store->create_task(
         title,
         ws_rel,
         node_kind_tag,
@@ -334,11 +742,18 @@ fn (rt: mut EngineRuntime)->handle_v1_tasks_post(body: String) String {
         net_now_ms(),
     )
     if created.error != null {
-        return build_http_error_json(500, "store_error", "failed to persist task")
+        return http_outcome(build_http_error_json(500, "store_error", "failed to persist task"))
     }
-    let task_json: String = created.format_task_json()
-    return build_http_json_response(200, "{\"ok\":true,\"task\":${task_json}}", null)
+    let task_json: String = created.task.format_task_json()
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"task\":${task_json},\"seq\":${created.event.seq}}",
+        null,
+    )
+    return http_outcome_with_event(resp, created.event)
 }
+
+// --- Embedded Control-Plane MCP (`POST /mcp/control`) ---
 
 //@ effects c
 fn jsonrpc_ok(id_raw: String, result_json: String, session_id: ?String) String {
@@ -384,17 +799,21 @@ fn (rt: mut EngineRuntime)->handle_mcp_tool_call(
     caller: TokenRow,
     id_raw: String,
     params_raw: String,
-) String {
+) HttpDispatchOutcome {
     let pdoc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(params_raw)
     if pdoc.error != null {
-        return mcp_tool_result(id_raw, true, "{\"error\":\"params must be a JSON object\"}")
+        return http_outcome(
+            mcp_tool_result(id_raw, true, "{\"error\":\"params must be a JSON object\"}"),
+        )
     }
     let name: ?String = pdoc.get_str("name")
     if name == null {
-        return mcp_tool_result(
-            id_raw,
-            true,
-            "{\"error\":\"tools/call requires string field 'name'\"}",
+        return http_outcome(
+            mcp_tool_result(
+                id_raw,
+                true,
+                "{\"error\":\"tools/call requires string field 'name'\"}",
+            ),
         )
     }
     let args_opt: ?String = extract_json_field(params_raw, "arguments")
@@ -420,7 +839,7 @@ fn (rt: mut EngineRuntime)->handle_mcp_tool_call(
             }
             var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
             if w.error != null {
-                return mcp_tool_result(id_raw, true, "{\"error\":\"encode failed\"}")
+                return http_outcome(mcp_tool_result(id_raw, true, "{\"error\":\"encode failed\"}"))
             }
             w->set_str("phase", "running")
             w->set_u64("queued_tasks", task_count)
@@ -430,25 +849,29 @@ fn (rt: mut EngineRuntime)->handle_mcp_tool_call(
             w->set_str("caller_project_id", caller.project_id)
             let out: String!yyjson::JsonError = w.to_string()
             if out.error != null {
-                return mcp_tool_result(id_raw, true, "{\"error\":\"encode failed\"}")
+                return http_outcome(mcp_tool_result(id_raw, true, "{\"error\":\"encode failed\"}"))
             }
-            return mcp_tool_result(id_raw, false, out)
+            return http_outcome(mcp_tool_result(id_raw, false, out))
         }
         McpTool.AqTaskCreate => {
             let adoc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(args_raw)
             if adoc.error != null {
-                return mcp_tool_result(
-                    id_raw,
-                    true,
-                    "{\"error\":\"arguments must be a JSON object\"}",
+                return http_outcome(
+                    mcp_tool_result(
+                        id_raw,
+                        true,
+                        "{\"error\":\"arguments must be a JSON object\"}",
+                    ),
                 )
             }
             let title: ?String = adoc.get_str("title")
             if title == null {
-                return mcp_tool_result(
-                    id_raw,
-                    true,
-                    "{\"error\":\"aq_task_create requires string field 'title'\"}",
+                return http_outcome(
+                    mcp_tool_result(
+                        id_raw,
+                        true,
+                        "{\"error\":\"aq_task_create requires string field 'title'\"}",
+                    ),
                 )
             }
             let ws_opt: ?String = adoc.get_str("workspace_rel")
@@ -487,12 +910,12 @@ fn (rt: mut EngineRuntime)->handle_mcp_tool_call(
             )
             if v != TaskValidateVerdict.Ok {
                 let mq: String = json_quote(v.task_validate_error_message())
-                return mcp_tool_result(id_raw, true, "{\"error\":${mq}}")
+                return http_outcome(mcp_tool_result(id_raw, true, "{\"error\":${mq}}"))
             }
 
             // SECURITY INVARIANT: caller identity comes EXCLUSIVELY from the authenticated
             // SQLite execution_tokens row — NEVER from JSON-RPC tool arguments!
-            let created: TaskRow!StoreError = rt.store->create_task(
+            let created: TaskCreateResult!StoreError = rt.store->create_task(
                 title,
                 ws_rel,
                 node_kind_tag,
@@ -501,34 +924,41 @@ fn (rt: mut EngineRuntime)->handle_mcp_tool_call(
                 net_now_ms(),
             )
             if created.error != null {
-                return mcp_tool_result(id_raw, true, "{\"error\":\"failed to persist task\"}")
+                return http_outcome(
+                    mcp_tool_result(id_raw, true, "{\"error\":\"failed to persist task\"}"),
+                )
             }
-            let tjson: String = created.format_task_json()
+            let tjson: String = created.task.format_task_json()
             let eq: String = json_quote(caller.execution_id)
             let aq: String = json_quote(caller.agent_id)
-            return mcp_tool_result(
+            let resp: String = mcp_tool_result(
                 id_raw,
                 false,
-                "{\"ok\":true,\"caller_execution_id\":${eq},\"caller_agent_id\":${aq},\"task\":${tjson}}",
+                "{\"ok\":true,\"caller_execution_id\":${eq},\"caller_agent_id\":${aq},\"seq\":${created.event.seq},\"task\":${tjson}}",
             )
+            return http_outcome_with_event(resp, created.event)
         }
         McpTool.AqTaskList => {
             let tasks: List<TaskRow>!StoreError = rt.store->list_tasks()
             if tasks.error != null {
-                return mcp_tool_result(id_raw, true, "{\"error\":\"failed to list tasks\"}")
+                return http_outcome(
+                    mcp_tool_result(id_raw, true, "{\"error\":\"failed to list tasks\"}"),
+                )
             }
             let arr: String = format_tasks_array_json(tasks)
             let eq: String = json_quote(caller.execution_id)
             let aq: String = json_quote(caller.agent_id)
-            return mcp_tool_result(
-                id_raw,
-                false,
-                "{\"ok\":true,\"caller_execution_id\":${eq},\"caller_agent_id\":${aq},\"tasks\":${arr}}",
+            return http_outcome(
+                mcp_tool_result(
+                    id_raw,
+                    false,
+                    "{\"ok\":true,\"caller_execution_id\":${eq},\"caller_agent_id\":${aq},\"tasks\":${arr}}",
+                ),
             )
         }
         McpTool.Unknown => {
             let nq: String = json_quote("unknown tool: ${name}")
-            return mcp_tool_result(id_raw, true, "{\"error\":${nq}}")
+            return http_outcome(mcp_tool_result(id_raw, true, "{\"error\":${nq}}"))
         }
     }
 }
@@ -539,14 +969,16 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
     has_auth: bool,
     auth_val: String,
     body: String,
-) String {
+) HttpDispatchOutcome {
     // 1. Strict Origin rejection + bearer token extraction (verified pure gate).
     if has_origin {
         let code: u16 = McpAuthVerdict.ForbiddenOrigin.mcp_auth_http_status()
-        return build_http_error_json(
-            code,
-            "forbidden",
-            "Origin header is forbidden on MCP control plane",
+        return http_outcome(
+            build_http_error_json(
+                code,
+                "forbidden",
+                "Origin header is forbidden on MCP control plane",
+            ),
         )
     }
 
@@ -554,10 +986,12 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
     let tok_sp: Span = check_mcp_origin_and_bearer(has_origin, has_auth, auth_bs)
     if !tok_sp.found {
         let code: u16 = McpAuthVerdict.ForbiddenMissingToken.mcp_auth_http_status()
-        return build_http_error_json(
-            code,
-            "unauthorized",
-            "Missing, invalid, or revoked MCP bearer token",
+        return http_outcome(
+            build_http_error_json(
+                code,
+                "unauthorized",
+                "Missing, invalid, or revoked MCP bearer token",
+            ),
         )
     }
 
@@ -565,7 +999,9 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
     let bearer_tok: String = String.over(auth_bs[tok_sp.lo..<tok_sp.hi]).clone()
     let computed_opt: ?String = net_sha256_hex(bearer_tok)
     if computed_opt == null {
-        return build_http_error_json(403, "unauthorized", "Token digest computation failed")
+        return http_outcome(
+            build_http_error_json(403, "unauthorized", "Token digest computation failed"),
+        )
     }
     let computed_hex: String = own computed_opt
 
@@ -596,10 +1032,12 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
     )
     if verdict != McpAuthVerdict.Allow || caller_opt == null {
         let code: u16 = verdict.mcp_auth_http_status()
-        return build_http_error_json(
-            code,
-            "unauthorized",
-            "Missing, invalid, or revoked MCP bearer token",
+        return http_outcome(
+            build_http_error_json(
+                code,
+                "unauthorized",
+                "Missing, invalid, or revoked MCP bearer token",
+            ),
         )
     }
     let caller: TokenRow = own caller_opt
@@ -608,7 +1046,7 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
     let trimmed: String = body.trim().clone()
     let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(trimmed)
     if doc.error != null {
-        return jsonrpc_err("null", -32700, "Parse error: invalid JSON")
+        return http_outcome(jsonrpc_err("null", -32700, "Parse error: invalid JSON"))
     }
     let id_opt: ?String = extract_json_field(trimmed, "id")
     let id_raw: String
@@ -619,24 +1057,28 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
     }
     let method_opt: ?String = doc.get_str("method")
     if method_opt == null {
-        return jsonrpc_err(id_raw, -32600, "Missing method")
+        return http_outcome(jsonrpc_err(id_raw, -32600, "Missing method"))
     }
     let method: String = own method_opt
 
     let mkind: McpMethod = classify_mcp_method(method.bytes())
     match mkind {
-        McpMethod.Notification => return build_http_json_response(200, "{\"ok\":true}", null)
+        McpMethod.Notification => {
+            return http_outcome(build_http_json_response(200, "{\"ok\":true}", null))
+        }
         McpMethod.Initialize => {
             let ver_q: String = json_quote(ENGINE_VERSION)
-            return jsonrpc_ok(
-                id_raw,
-                "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"aq_engine_slice\",\"version\":${ver_q}}}",
-                caller.execution_id,
+            return http_outcome(
+                jsonrpc_ok(
+                    id_raw,
+                    "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"aq_engine_slice\",\"version\":${ver_q}}}",
+                    caller.execution_id,
+                ),
             )
         }
         McpMethod.ToolsList => {
             let tools_json = "{\"tools\":[{\"name\":\"aq_status\",\"description\":\"Return authenticated execution caller identity and engine status\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"aq_task_create\",\"description\":\"Create a persisted task validated by path_guard and dag_guard\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"},\"workspace_rel\":{\"type\":\"string\"},\"stay_count\":{\"type\":\"integer\"},\"leave_count\":{\"type\":\"integer\"},\"node_kind_tag\":{\"type\":\"integer\"}}}},{\"name\":\"aq_task_list\",\"description\":\"List all tasks persisted in SQLite WAL\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
-            return jsonrpc_ok(id_raw, tools_json, null)
+            return http_outcome(jsonrpc_ok(id_raw, tools_json, null))
         }
         McpMethod.ToolsCall => {
             let params_opt: ?String = extract_json_field(trimmed, "params")
@@ -648,22 +1090,29 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
             }
             return rt->handle_mcp_tool_call(caller, id_raw, params_raw)
         }
-        McpMethod.Unknown => return jsonrpc_err(id_raw, -32601, "Method not found: ${method}")
+        McpMethod.Unknown => {
+            return http_outcome(jsonrpc_err(id_raw, -32601, "Method not found: ${method}"))
+        }
     }
 }
 
-/// Complete HTTP/1.1 request parser, verified security middleware gate, and route dispatcher.
+/// Complete HTTP/1.1 request parser, verified security middleware gate, session cookie + CSRF
+/// gate, and route dispatcher.
 //@ effects c
-pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
+pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) HttpDispatchOutcome {
     let bs: []u8 = raw.bytes()
     let head_end_opt: ?usize = http_wire::find_http_head_end(bs)
     if head_end_opt == null {
-        return build_http_error_json(400, "bad_request", "Malformed HTTP request headers")
+        return http_outcome(
+            build_http_error_json(400, "bad_request", "Malformed HTTP request headers"),
+        )
     }
     let head_end: usize = head_end_opt
     let rl: RequestLineSpan = parse_http_request_line(bs, head_end)
     if !rl.ok {
-        return build_http_error_json(400, "bad_request", "Malformed HTTP request line")
+        return http_outcome(
+            build_http_error_json(400, "bad_request", "Malformed HTTP request line"),
+        )
     }
 
     let method: HttpMethod = classify_http_method(bs[rl.method_lo..<rl.method_hi])
@@ -678,6 +1127,9 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
     let sfs_sp: Span = find_http_header_span(bs, head_end, "sec-fetch-site".bytes())
     let xrw_sp: Span = find_http_header_span(bs, head_end, "x-requested-with".bytes())
     let xet_sp: Span = find_http_header_span(bs, head_end, "x-engine-token".bytes())
+    let cookie_sp: Span = find_http_header_span(bs, head_end, "cookie".bytes())
+    let xcsrf_sp: Span = find_http_header_span(bs, head_end, "x-aq-csrf".bytes())
+    let lei_sp: Span = find_http_header_span(bs, head_end, "last-event-id".bytes())
     let cl_sp: Span = find_http_header_span(bs, head_end, "content-length".bytes())
 
     let empty_bs: []u8 = "".bytes()
@@ -699,9 +1151,18 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
     } else {
         sfs_bs = empty_bs
     }
+    let cookie_bs: []u8
+    if cookie_sp.found {
+        cookie_bs = bs[cookie_sp.lo..<cookie_sp.hi]
+    } else {
+        cookie_bs = empty_bs
+    }
     let has_xrw_aq: bool = xrw_sp.found && is_xrw_agentsquarters(bs[xrw_sp.lo..<xrw_sp.hi])
+    let has_xcsrf_hdr: bool = xcsrf_sp.found && xcsrf_sp.lo < xcsrf_sp.hi
 
     // 1. Formally verified loopback Host + Origin + CSRF middleware (`http_wire`).
+    //    `X-AQ-CSRF` is accepted here ONLY as a candidate CSRF header and cryptographically
+    //    verified against the active SQLite session's `csrf_sha256` in step 4.
     let mw: http_wire::MiddlewareVerdict = evaluate_loopback_middleware(
         host_sp.found,
         host_bs,
@@ -712,7 +1173,7 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
         path_slice,
         sfs_sp.found,
         sfs_bs,
-        has_xrw_aq,
+        has_xrw_aq || has_xcsrf_hdr,
         auth_sp.found,
         xet_sp.found,
     )
@@ -720,15 +1181,23 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
         let code: u16 = middleware_verdict_http_status(mw)
         match mw {
             http_wire::MiddlewareVerdict.InvalidHost => {
-                return build_http_error_json(code, "forbidden", "Invalid Host header")
+                return http_outcome(build_http_error_json(code, "forbidden", "Invalid Host header"))
             }
             http_wire::MiddlewareVerdict.ForbiddenOrigin => {
-                return build_http_error_json(code, "forbidden", "Forbidden Origin header")
+                return http_outcome(
+                    build_http_error_json(code, "forbidden", "Forbidden Origin header"),
+                )
             }
             http_wire::MiddlewareVerdict.CrossSiteRejected => {
-                return build_http_error_json(code, "forbidden", "Cross-site request rejected")
+                return http_outcome(
+                    build_http_error_json(code, "forbidden", "Cross-site request rejected"),
+                )
             }
-            _ => return build_http_error_json(code, "forbidden", "Missing CSRF protection header")
+            _ => {
+                return http_outcome(
+                    build_http_error_json(code, "forbidden", "Missing CSRF protection header"),
+                )
+            }
         }
     }
 
@@ -738,16 +1207,22 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
     if cl_sp.found {
         let parsed_cl: ?u64 = http_wire::parse_content_length(bs[cl_sp.lo..<cl_sp.hi])
         if parsed_cl == null {
-            return build_http_error_json(400, "bad_request", "Invalid Content-Length header")
+            return http_outcome(
+                build_http_error_json(400, "bad_request", "Invalid Content-Length header"),
+            )
         }
         declared_cl = parsed_cl
     }
     let bl_status: u16 = validate_http_body_len(declared_cl, actual_body_len)
     if bl_status != 200 {
         if bl_status == 413 {
-            return build_http_error_json(413, "payload_too_large", "Request body too large")
+            return http_outcome(
+                build_http_error_json(413, "payload_too_large", "Request body too large"),
+            )
         }
-        return build_http_error_json(400, "bad_request", "Incomplete HTTP request body")
+        return http_outcome(
+            build_http_error_json(400, "bad_request", "Incomplete HTTP request body"),
+        )
     }
     let body_end: usize
     if cl_sp.found {
@@ -761,33 +1236,169 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
     let route: HttpRoute = classify_http_route(path_slice)
     let rm_status: u16 = route.check_route_method(method)
     if rm_status == 404 {
-        return build_http_error_json(404, "not_found", "Route not found")
+        return http_outcome(build_http_error_json(404, "not_found", "Route not found"))
     }
     if rm_status == 405 {
-        return build_http_error_json(405, "method_not_allowed", "Method not allowed")
+        return http_outcome(build_http_error_json(405, "method_not_allowed", "Method not allowed"))
     }
 
-    // 4. Route execution.
+    // 4. Verified session cookie (`aq_session`) + `X-AQ-CSRF` gate.
+    var active_session: ?WebSessionRow = null
+    let need_session: bool = route.route_requires_session_check(
+        method,
+        cookie_sp.found,
+        has_xcsrf_hdr,
+        origin_sp.found,
+        rt.require_auth,
+    )
+    if need_session {
+        let ses_sp: Span = extract_session_cookie_span(cookie_sp.found, cookie_bs)
+        if !ses_sp.found {
+            let code: u16 = AuthVerdict.ForbiddenMissing.auth_http_status()
+            return http_outcome(
+                build_http_error_json(code, "unauthorized", "Missing or invalid session cookie"),
+            )
+        }
+        let cookie_val: String = String.over(cookie_bs[ses_sp.lo..<ses_sp.hi]).clone()
+        let csha_opt: ?String = net_sha256_hex(cookie_val)
+        if csha_opt == null {
+            return http_outcome(
+                build_http_error_json(403, "unauthorized", "Session digest computation failed"),
+            )
+        }
+        let computed_ses_hex: String = own csha_opt
+
+        let srow_res: ?WebSessionRow!StoreError = rt.store->lookup_web_session_by_hash(
+            computed_ses_hex,
+        )
+        var s_found: bool = false
+        var stored_ses_hex: String = DUMMY_SHA256_HEX.clone()
+        var s_revoked: bool = true
+        var s_exp: u64 = 0
+        var s_opt: ?WebSessionRow = null
+        if srow_res.error == null && srow_res != null {
+            let srow: WebSessionRow = own srow_res
+            s_found = true
+            stored_ses_hex = srow.token_sha256.clone()
+            s_revoked = srow.revoked
+            s_exp = srow.expires_at_ms
+            s_opt = own srow
+        }
+
+        let sv: AuthVerdict = verify_web_session_state(
+            true,
+            s_found,
+            computed_ses_hex.bytes(),
+            stored_ses_hex.bytes(),
+            s_revoked,
+            net_now_ms(),
+            s_exp,
+        )
+        if sv != AuthVerdict.Allow || s_opt == null {
+            let code: u16 = sv.auth_http_status()
+            return http_outcome(
+                build_http_error_json(
+                    code,
+                    "unauthorized",
+                    "Invalid, revoked, or expired session cookie",
+                ),
+            )
+        }
+        let verified_session: WebSessionRow = own s_opt
+
+        if route.route_requires_csrf_match(method, true) {
+            var csrf_ok: bool = false
+            if has_xcsrf_hdr {
+                let csrf_val: String = String.over(bs[xcsrf_sp.lo..<xcsrf_sp.hi]).clone()
+                let csrf_sha_opt: ?String = net_sha256_hex(csrf_val)
+                if csrf_sha_opt != null {
+                    csrf_ok = verify_csrf_token_hash(
+                        true,
+                        csrf_sha_opt.bytes(),
+                        verified_session.csrf_sha256.bytes(),
+                    )
+                }
+            }
+            if !csrf_ok {
+                return http_outcome(
+                    build_http_error_json(403, "forbidden", "Missing or invalid X-AQ-CSRF header"),
+                )
+            }
+        }
+        active_session = own verified_session
+    }
+
+    // 5. Route execution.
     match route {
         HttpRoute.V1Status => {
             let payload: String = rt->build_v1_status_payload()
             if !status_json_has_no_secret_keys(payload.bytes()) {
-                return build_http_error_json(500, "internal", "status invariant violation")
+                return http_outcome(
+                    build_http_error_json(500, "internal", "status invariant violation"),
+                )
             }
-            return build_http_json_response(200, payload, null)
+            return http_outcome(build_http_json_response(200, payload, null))
+        }
+        HttpRoute.V1AuthExchange => return rt->handle_v1_auth_exchange(body_str)
+        HttpRoute.V1AuthMe => {
+            if active_session == null {
+                return http_outcome(
+                    build_http_error_json(403, "unauthorized", "Missing session cookie"),
+                )
+            }
+            return active_session.handle_v1_auth_me()
+        }
+        HttpRoute.V1AuthLogout => {
+            if active_session == null {
+                return http_outcome(
+                    build_http_error_json(403, "unauthorized", "Missing session cookie"),
+                )
+            }
+            return rt->handle_v1_auth_logout(active_session)
+        }
+        HttpRoute.V1Projects => {
+            if method == HttpMethod.Get {
+                let projects: List<ProjectRow>!StoreError = rt.store->list_projects()
+                if projects.error != null {
+                    return http_outcome(
+                        build_http_error_json(500, "store_error", "Failed to read projects"),
+                    )
+                }
+                let arr: String = format_projects_array_json(projects)
+                return http_outcome(
+                    build_http_json_response(200, "{\"ok\":true,\"projects\":${arr}}", null),
+                )
+            }
+            return rt->handle_v1_projects_post(body_str)
+        }
+        HttpRoute.V1Agents => {
+            if method == HttpMethod.Get {
+                return rt->handle_v1_agents_get(target_str)
+            }
+            return rt->handle_v1_agents_post(body_str)
         }
         HttpRoute.V1Tasks => {
             if method == HttpMethod.Get {
                 let tasks: List<TaskRow>!StoreError = rt.store->list_tasks()
                 if tasks.error != null {
-                    return build_http_error_json(500, "store_error", "Failed to read tasks")
+                    return http_outcome(
+                        build_http_error_json(500, "store_error", "Failed to read tasks"),
+                    )
                 }
                 let arr: String = format_tasks_array_json(tasks)
-                return build_http_json_response(200, "{\"ok\":true,\"tasks\":${arr}}", null)
+                return http_outcome(
+                    build_http_json_response(200, "{\"ok\":true,\"tasks\":${arr}}", null),
+                )
             }
             return rt->handle_v1_tasks_post(body_str)
         }
-        HttpRoute.V1Events => return rt->handle_v1_events(target_str)
+        HttpRoute.V1Events => {
+            var lei_opt: ?String = null
+            if lei_sp.found && lei_sp.lo < lei_sp.hi {
+                lei_opt = String.over(bs[lei_sp.lo..<lei_sp.hi]).clone()
+            }
+            return rt->handle_v1_events(target_str, lei_opt)
+        }
         HttpRoute.McpControl => {
             let auth_str: String
             if auth_sp.found {
@@ -797,7 +1408,9 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_raw(raw: String) String {
             }
             return rt->handle_mcp_control(origin_sp.found, auth_sp.found, auth_str, body_str)
         }
-        HttpRoute.NotFound => return build_http_error_json(404, "not_found", "Route not found")
+        HttpRoute.NotFound => {
+            return http_outcome(build_http_error_json(404, "not_found", "Route not found"))
+        }
     }
 }
 
@@ -858,12 +1471,30 @@ pub fn (rt: mut EngineRuntime)->dispatch_control_line(raw_line: String) ControlD
                 ttl = clamp_ttl_secs(ttl_opt)
             }
             let rhex: ?String = net_random_hex(24)
-            let code_s: String
-            if rhex != null {
-                code_s = "aqb_${rhex}_t${ttl}"
-            } else {
+            if rhex == null {
                 return ControlDispatchOutcome{
                     response_line: "{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"failed to generate bootstrap code\",\"retryable\":false,\"details\":null}}\n",
+                    should_stop: false,
+                }
+            }
+            let code_s: String = "aqb_${rhex}_t${ttl}"
+            let sha_opt: ?String = net_sha256_hex(code_s)
+            if sha_opt == null {
+                return ControlDispatchOutcome{
+                    response_line: "{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"SHA-256 failed\",\"retryable\":false,\"details\":null}}\n",
+                    should_stop: false,
+                }
+            }
+            let now_ms: u64 = net_now_ms()
+            let expires_at_ms: u64 = now_ms + ttl * 1000
+            let ins: !StoreError = rt.store->insert_bootstrap_token_hash(
+                sha_opt,
+                expires_at_ms,
+                now_ms,
+            )
+            if ins.error != null {
+                return ControlDispatchOutcome{
+                    response_line: "{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"failed to persist bootstrap hash\",\"retryable\":false,\"details\":null}}\n",
                     should_stop: false,
                 }
             }
@@ -955,7 +1586,7 @@ pub fn (rt: mut EngineRuntime)->dispatch_control_line(raw_line: String) ControlD
                     should_stop: false,
                 }
             }
-            let rev: !StoreError = rt.store->revoke_execution_token(exec_opt, net_now_ms())
+            let rev: !StoreError = rt.store->revoke_execution_token(exec_opt)
             if rev.error != null {
                 return ControlDispatchOutcome{
                     response_line: "{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"failed to revoke token\",\"retryable\":false,\"details\":null}}\n",

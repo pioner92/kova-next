@@ -27,6 +27,7 @@
 #define AQ_MAX_HTTP_HEAD 16384
 #define AQ_MAX_HTTP_BODY 65536
 #define AQ_MAX_CONTROL_LINE 65536
+#define AQ_MAX_SSE_CLIENTS 64
 
 typedef struct AqNetServer AqNetServer;
 
@@ -61,6 +62,21 @@ int32_t aq_net_poll_next(
     size_t buf_cap,
     size_t *len_out
 );
+
+int32_t aq_net_sse_register(
+    AqNetServer *srv,
+    int32_t client_fd,
+    const uint8_t *initial_data,
+    size_t initial_len
+);
+
+uint64_t aq_net_sse_broadcast(
+    AqNetServer *srv,
+    const uint8_t *data,
+    size_t len
+);
+
+uint64_t aq_net_sse_client_count(const AqNetServer *srv);
 
 int32_t aq_net_send_and_close(
     int32_t client_fd,

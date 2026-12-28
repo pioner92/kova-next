@@ -22,10 +22,43 @@ pub enum HttpMethod implements std::Equality {
 
 pub enum HttpRoute implements std::Equality {
     V1Status,
+    V1AuthExchange,
+    V1AuthLogout,
+    V1AuthMe,
+    V1Projects,
+    V1Agents,
     V1Tasks,
     V1Events,
     McpControl,
     NotFound,
+}
+
+pub enum AuthVerdict implements std::Equality {
+    Allow,
+    ForbiddenMissing,
+    ForbiddenInvalid,
+    ForbiddenRevokedOrExpired,
+}
+
+pub enum ProjectValidateVerdict implements std::Equality {
+    Ok,
+    InvalidName,
+    InvalidWorkspacePath,
+}
+
+pub enum AgentValidateVerdict implements std::Equality {
+    Ok,
+    InvalidProjectId,
+    InvalidName,
+    InvalidKind,
+    InvalidState,
+}
+
+pub struct SseQuerySpec implements std::Equality {
+    pub is_live: bool,
+    pub has_after_seq: bool,
+    pub after_seq: u64,
+    pub count: u64,
 }
 
 pub enum McpAuthVerdict implements std::Equality {
@@ -102,6 +135,14 @@ fn is_ascii_digit(b: u8) bool {
 //@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 97 && b <= 102))
 fn is_lower_hex_byte(b: u8) bool {
     return (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b == 95 || b == 45)
+fn is_kind_ident_byte(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b == 95 || b == 45
 }
 
 //@ no_alloc
@@ -385,6 +426,21 @@ pub fn classify_http_route(path: []u8) HttpRoute {
     if eq_exact_range(path, 0, plen, "/v1/status".bytes()) {
         return HttpRoute.V1Status
     }
+    if eq_exact_range(path, 0, plen, "/v1/auth/exchange".bytes()) {
+        return HttpRoute.V1AuthExchange
+    }
+    if eq_exact_range(path, 0, plen, "/v1/auth/logout".bytes()) {
+        return HttpRoute.V1AuthLogout
+    }
+    if eq_exact_range(path, 0, plen, "/v1/auth/me".bytes()) {
+        return HttpRoute.V1AuthMe
+    }
+    if eq_exact_range(path, 0, plen, "/v1/projects".bytes()) {
+        return HttpRoute.V1Projects
+    }
+    if eq_exact_range(path, 0, plen, "/v1/agents".bytes()) {
+        return HttpRoute.V1Agents
+    }
     if eq_exact_range(path, 0, plen, "/v1/tasks".bytes()) {
         return HttpRoute.V1Tasks
     }
@@ -404,6 +460,9 @@ pub fn classify_http_route(path: []u8) HttpRoute {
 //@ effects pure
 //@ ensures route == HttpRoute.NotFound ==> result == 404
 //@ ensures (route == HttpRoute.McpControl && method != HttpMethod.Post) ==> result == 405
+//@ ensures (route == HttpRoute.V1AuthExchange && method != HttpMethod.Post) ==> result == 405
+//@ ensures (route == HttpRoute.V1AuthLogout && method != HttpMethod.Post) ==> result == 405
+//@ ensures (route == HttpRoute.V1AuthMe && method != HttpMethod.Get) ==> result == 405
 //@ ensures (route == HttpRoute.V1Status && method == HttpMethod.Get) ==> result == 200
 //@ ensures (route == HttpRoute.V1Events && method == HttpMethod.Get) ==> result == 200
 //@ ensures result != 401
@@ -411,6 +470,36 @@ pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
     match route {
         HttpRoute.V1Status => {
             if method == HttpMethod.Get {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1AuthExchange => {
+            if method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1AuthLogout => {
+            if method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1AuthMe => {
+            if method == HttpMethod.Get {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1Projects => {
+            if method == HttpMethod.Get || method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1Agents => {
+            if method == HttpMethod.Get || method == HttpMethod.Post {
                 return 200
             }
             return 405
@@ -434,6 +523,106 @@ pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
             return 405
         }
         HttpRoute.NotFound => return 404
+    }
+}
+
+/// Finds the value byte span of an exact query parameter `key` in `target` (after `?`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.found ==> (result.lo <= result.hi && result.hi <= target.len())
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn find_query_param_span(target: []u8, key: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    let n: usize = target.len()
+    let klen: usize = key.len()
+    if klen == 0 || n == 0 {
+        return none
+    }
+    let qpos: usize = strip_query_len(target)
+    if qpos >= n {
+        return none
+    }
+    var pos: usize = qpos + 1
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        var end: usize = pos
+        //@ invariant pos <= end && end <= n
+        //@ decreases n - end
+        for end < n && target[end] != 38 {
+            end += 1
+        }
+        var eq: usize = pos
+        //@ invariant pos <= eq && eq <= end
+        //@ decreases end - eq
+        for eq < end && target[eq] != 61 {
+            eq += 1
+        }
+        if eq < end && eq_exact_range(target, pos, eq, key) {
+            return Span{ found: true, lo: eq + 1, hi: end }
+        }
+        if end < n {
+            pos = end + 1
+        } else {
+            pos = n
+        }
+    }
+    return none
+}
+
+/// Parses SSE streaming query parameters (`live=1`, `stream=1`, `once=1`, `count=N`, `after_seq=N`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.count >= 1 && result.count <= 16
+pub fn parse_sse_query_bytes(target: []u8) SseQuerySpec {
+    let live_sp: Span = find_query_param_span(target, "live".bytes())
+    let stream_sp: Span = find_query_param_span(target, "stream".bytes())
+    let once_sp: Span = find_query_param_span(target, "once".bytes())
+    let count_sp: Span = find_query_param_span(target, "count".bytes())
+    let after_sp: Span = find_query_param_span(target, "after_seq".bytes())
+
+    let has_live_on: bool = (
+        (live_sp.found && eq_exact_range(target, live_sp.lo, live_sp.hi, "1".bytes()))
+        || (stream_sp.found && eq_exact_range(target, stream_sp.lo, stream_sp.hi, "1".bytes()))
+    )
+    let has_once_or_off: bool = (
+        (once_sp.found && eq_exact_range(target, once_sp.lo, once_sp.hi, "1".bytes()))
+        || (live_sp.found && eq_exact_range(target, live_sp.lo, live_sp.hi, "0".bytes()))
+        || (stream_sp.found && eq_exact_range(target, stream_sp.lo, stream_sp.hi, "0".bytes()))
+    )
+
+    var count: u64 = 1
+    if count_sp.found {
+        let parsed_c: ?u64 = parse_u64_strict(target[count_sp.lo..<count_sp.hi])
+        if parsed_c != null {
+            count = clamp_sse_count(parsed_c)
+        }
+    }
+
+    var is_live: bool = true
+    if has_live_on {
+        is_live = true
+    } else if has_once_or_off || count_sp.found {
+        is_live = false
+    }
+
+    var has_after_seq: bool = false
+    var after_seq: u64 = 0
+    if after_sp.found {
+        let parsed_a: ?u64 = parse_u64_strict(target[after_sp.lo..<after_sp.hi])
+        if parsed_a != null {
+            has_after_seq = true
+            after_seq = parsed_a
+        }
+    }
+
+    return SseQuerySpec{
+        is_live: is_live,
+        has_after_seq: has_after_seq,
+        after_seq: after_seq,
+        count: count,
     }
 }
 
@@ -589,6 +778,179 @@ pub fn validate_http_body_len(content_len: u64, actual_len: usize) u16 {
         return 400
     }
     return 200
+}
+
+/// Extracts the trimmed non-empty `aq_session` cookie value span via `http_wire::extract_cookie_value_span`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_cookie ==> !result.found
+//@ ensures result.found ==> (result.lo < result.hi && result.hi <= cookie_val.len())
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn extract_session_cookie_span(has_cookie: bool, cookie_val: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    if !has_cookie {
+        return none
+    }
+    let sp: ?http_wire::ByteSpan = http_wire::extract_cookie_value_span(
+        cookie_val,
+        "aq_session".bytes(),
+    )
+    if sp == null {
+        return none
+    }
+    return Span{ found: true, lo: sp.lo, hi: sp.hi }
+}
+
+/// Verifies a single-use bootstrap token digest and expiry boundary (`now_ms <= expires_at_ms`),
+/// delegating to `http_wire::constant_time_eq` and `http_wire::is_bootstrap_active`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !row_found ==> result == AuthVerdict.ForbiddenInvalid
+//@ ensures consumed ==> result != AuthVerdict.Allow
+//@ ensures now_ms > expires_at_ms ==> result != AuthVerdict.Allow
+//@ ensures result == AuthVerdict.Allow ==> (row_found && !consumed && now_ms <= expires_at_ms && computed_sha256_hex.len() == 64 && stored_sha256_hex.len() == 64)
+pub fn verify_bootstrap_token_state(
+    row_found: bool,
+    computed_sha256_hex: []u8,
+    stored_sha256_hex: []u8,
+    consumed: bool,
+    now_ms: u64,
+    expires_at_ms: u64,
+) AuthVerdict {
+    let computed_valid: bool = is_valid_sha256_hex(computed_sha256_hex)
+    let stored_valid: bool = is_valid_sha256_hex(stored_sha256_hex)
+    let hash_eq: bool = http_wire::constant_time_eq(computed_sha256_hex, stored_sha256_hex)
+    if !row_found || !computed_valid || !stored_valid || !hash_eq {
+        return AuthVerdict.ForbiddenInvalid
+    }
+    if consumed || !http_wire::is_bootstrap_active(now_ms, expires_at_ms) {
+        return AuthVerdict.ForbiddenRevokedOrExpired
+    }
+    return AuthVerdict.Allow
+}
+
+/// Verifies a web session cookie SHA-256 digest and active session state (`now_ms < expires_at_ms`),
+/// delegating to `http_wire::constant_time_eq` and `http_wire::is_session_active`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_cookie ==> result == AuthVerdict.ForbiddenMissing
+//@ ensures (has_cookie && !row_found) ==> result == AuthVerdict.ForbiddenInvalid
+//@ ensures is_revoked ==> result != AuthVerdict.Allow
+//@ ensures now_ms >= expires_at_ms ==> result != AuthVerdict.Allow
+//@ ensures result == AuthVerdict.Allow ==> (has_cookie && row_found && !is_revoked && now_ms < expires_at_ms && computed_sha256_hex.len() == 64 && stored_sha256_hex.len() == 64)
+pub fn verify_web_session_state(
+    has_cookie: bool,
+    row_found: bool,
+    computed_sha256_hex: []u8,
+    stored_sha256_hex: []u8,
+    is_revoked: bool,
+    now_ms: u64,
+    expires_at_ms: u64,
+) AuthVerdict {
+    if !has_cookie {
+        return AuthVerdict.ForbiddenMissing
+    }
+    let computed_valid: bool = is_valid_sha256_hex(computed_sha256_hex)
+    let stored_valid: bool = is_valid_sha256_hex(stored_sha256_hex)
+    let hash_eq: bool = http_wire::constant_time_eq(computed_sha256_hex, stored_sha256_hex)
+    if !row_found || !computed_valid || !stored_valid || !hash_eq {
+        return AuthVerdict.ForbiddenInvalid
+    }
+    if is_revoked || !http_wire::is_session_active(now_ms, expires_at_ms) {
+        return AuthVerdict.ForbiddenRevokedOrExpired
+    }
+    return AuthVerdict.Allow
+}
+
+/// Constant-time verification of a request `X-AQ-CSRF` token SHA-256 digest against the active session.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_csrf ==> !result
+//@ ensures result ==> (has_csrf && computed_sha256_hex.len() == 64 && stored_sha256_hex.len() == 64)
+pub fn verify_csrf_token_hash(
+    has_csrf: bool,
+    computed_sha256_hex: []u8,
+    stored_sha256_hex: []u8,
+) bool {
+    if !has_csrf {
+        return false
+    }
+    let computed_valid: bool = is_valid_sha256_hex(computed_sha256_hex)
+    let stored_valid: bool = is_valid_sha256_hex(stored_sha256_hex)
+    let hash_eq: bool = http_wire::constant_time_eq(computed_sha256_hex, stored_sha256_hex)
+    return computed_valid && stored_valid && hash_eq
+}
+
+/// Maps web auth verdicts to HTTP status codes: `200` on Allow, ALWAYS `403` on failure (NEVER `401`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures v == AuthVerdict.Allow ==> result == 200
+//@ ensures v != AuthVerdict.Allow ==> result == 403
+//@ ensures result != 401
+pub fn (v: AuthVerdict).auth_http_status() u16 {
+    match v {
+        AuthVerdict.Allow => return 200
+        _ => return 403
+    }
+}
+
+/// Decides whether a `/v1/*` request MUST undergo session cookie verification in SQLite:
+/// - `GET /v1/status` is always publicly readable on loopback (zero secrets).
+/// - `POST /v1/auth/exchange` uses single-use bootstrap token auth.
+/// - `POST /mcp/control` uses execution-scoped bearer auth.
+/// - `GET /v1/auth/me` and `POST /v1/auth/logout` ALWAYS require a valid active session cookie.
+/// - Other `/v1/*` routes enforce session verification whenever `require_auth` is enabled, OR
+///   whenever a `Cookie` or `X-AQ-CSRF` header is supplied, OR on mutating browser requests (`Origin`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures route == HttpRoute.V1Status ==> !result
+//@ ensures route == HttpRoute.V1AuthExchange ==> !result
+//@ ensures route == HttpRoute.McpControl ==> !result
+//@ ensures route == HttpRoute.V1AuthMe ==> result
+//@ ensures route == HttpRoute.V1AuthLogout ==> result
+pub fn (route: HttpRoute).route_requires_session_check(
+    method: HttpMethod,
+    has_cookie: bool,
+    has_csrf_hdr: bool,
+    has_origin: bool,
+    require_auth: bool,
+) bool {
+    match route {
+        HttpRoute.V1Status, HttpRoute.V1AuthExchange, HttpRoute.McpControl, HttpRoute.NotFound => {
+            return false
+        }
+        HttpRoute.V1AuthMe, HttpRoute.V1AuthLogout => return true
+        _ => {
+            return (
+                require_auth
+                || has_cookie
+                || has_csrf_hdr
+                || (method.http_method_is_mutating() && has_origin)
+            )
+        }
+    }
+}
+
+/// Decides whether a session-authenticated request MUST also present a matching `X-AQ-CSRF` header.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !session_checked ==> !result
+//@ ensures !method.http_method_is_mutating() ==> !result
+pub fn (route: HttpRoute).route_requires_csrf_match(
+    method: HttpMethod,
+    session_checked: bool,
+) bool {
+    if !session_checked || !method.http_method_is_mutating() {
+        return false
+    }
+    return route != HttpRoute.V1AuthExchange && route != HttpRoute.McpControl
 }
 
 /// Control-Plane MCP pre-auth gate (`POST /mcp/control`):
@@ -771,6 +1133,21 @@ pub fn clamp_ttl_secs(ttl: u64) u64 {
     return ttl
 }
 
+/// Clamps web session TTL seconds into `[60, 604800]` (1 minute .. 7 days).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 60 && result <= 604800
+pub fn clamp_session_ttl_secs(ttl: u64) u64 {
+    if ttl < 60 {
+        return 60
+    }
+    if ttl > 604800 {
+        return 604800
+    }
+    return ttl
+}
+
 /// Clamps requested SSE event count into `[1, 16]` for bounded testability.
 //@ no_alloc
 //@ no_panic
@@ -784,6 +1161,165 @@ pub fn clamp_sse_count(requested: u64) u64 {
         return 16
     }
     return requested
+}
+
+/// Validates project creation inputs (`name` + `workspace_rel_path` via `path_guard`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (name.len() == 0 || name.len() > 128) ==> result == ProjectValidateVerdict.InvalidName
+//@ ensures (workspace_rel_path.len() == 0 || workspace_rel_path.len() > 512) ==> result != ProjectValidateVerdict.Ok
+//@ ensures (workspace_rel_path.len() > 0 && (workspace_rel_path[0] == 47 || workspace_rel_path[0] == 92 || workspace_rel_path[0] == 0)) ==> result != ProjectValidateVerdict.Ok
+pub fn validate_project_inputs(name: []u8, workspace_rel_path: []u8) ProjectValidateVerdict {
+    let nn: usize = name.len()
+    if nn == 0 || nn > 128 {
+        return ProjectValidateVerdict.InvalidName
+    }
+    var has_non_ws: bool = false
+    var i: usize = 0
+    //@ invariant i <= nn
+    //@ decreases nn - i
+    for i < nn {
+        let b: u8 = name[i]
+        if b < 32 || b == 127 {
+            return ProjectValidateVerdict.InvalidName
+        }
+        if b != 32 {
+            has_non_ws = true
+        }
+        i += 1
+    }
+    if !has_non_ws {
+        return ProjectValidateVerdict.InvalidName
+    }
+
+    let pn: usize = workspace_rel_path.len()
+    if pn == 0 || pn > 512 {
+        return ProjectValidateVerdict.InvalidWorkspacePath
+    }
+    var pi: usize = 0
+    //@ invariant pi <= pn
+    //@ decreases pn - pi
+    for pi < pn {
+        let pb: u8 = workspace_rel_path[pi]
+        if pb < 32 || pb == 127 {
+            return ProjectValidateVerdict.InvalidWorkspacePath
+        }
+        pi += 1
+    }
+    if !path_guard::is_safe_workspace_rel_path(workspace_rel_path) {
+        return ProjectValidateVerdict.InvalidWorkspacePath
+    }
+    let cwd_v: path_guard::CwdVerdict = path_guard::validate_relative_cwd_bytes(workspace_rel_path)
+    if (
+        cwd_v == path_guard::CwdVerdict.ErrNotRelative
+        || cwd_v == path_guard::CwdVerdict.ErrTraversal
+    ) {
+        return ProjectValidateVerdict.InvalidWorkspacePath
+    }
+    return ProjectValidateVerdict.Ok
+}
+
+/// Validates agent creation inputs (`project_id`, `name`, `kind`, `state`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (project_id.len() == 0 || project_id.len() > 128) ==> result == AgentValidateVerdict.InvalidProjectId
+//@ ensures (name.len() == 0 || name.len() > 128) ==> result != AgentValidateVerdict.Ok
+//@ ensures (kind.len() == 0 || kind.len() > 64) ==> result != AgentValidateVerdict.Ok
+//@ ensures state.len() == 0 ==> result != AgentValidateVerdict.Ok
+pub fn validate_agent_inputs(
+    project_id: []u8,
+    name: []u8,
+    kind: []u8,
+    state: []u8,
+) AgentValidateVerdict {
+    let pid_n: usize = project_id.len()
+    if pid_n == 0 || pid_n > 128 {
+        return AgentValidateVerdict.InvalidProjectId
+    }
+    var pi: usize = 0
+    //@ invariant pi <= pid_n
+    //@ decreases pid_n - pi
+    for pi < pid_n {
+        let b: u8 = project_id[pi]
+        if b <= 32 || b >= 127 {
+            return AgentValidateVerdict.InvalidProjectId
+        }
+        pi += 1
+    }
+
+    let nn: usize = name.len()
+    if nn == 0 || nn > 128 {
+        return AgentValidateVerdict.InvalidName
+    }
+    var has_non_ws: bool = false
+    var ni: usize = 0
+    //@ invariant ni <= nn
+    //@ decreases nn - ni
+    for ni < nn {
+        let b: u8 = name[ni]
+        if b < 32 || b == 127 {
+            return AgentValidateVerdict.InvalidName
+        }
+        if b != 32 {
+            has_non_ws = true
+        }
+        ni += 1
+    }
+    if !has_non_ws {
+        return AgentValidateVerdict.InvalidName
+    }
+
+    let kn: usize = kind.len()
+    if kn == 0 || kn > 64 {
+        return AgentValidateVerdict.InvalidKind
+    }
+    var ki: usize = 0
+    //@ invariant ki <= kn
+    //@ decreases kn - ki
+    for ki < kn {
+        if !is_kind_ident_byte(kind[ki]) {
+            return AgentValidateVerdict.InvalidKind
+        }
+        ki += 1
+    }
+
+    let sn: usize = state.len()
+    let valid_state: bool = (
+        eq_exact_range(state, 0, sn, "idle".bytes())
+        || eq_exact_range(state, 0, sn, "running".bytes())
+        || eq_exact_range(state, 0, sn, "paused".bytes())
+        || eq_exact_range(state, 0, sn, "stopped".bytes())
+        || eq_exact_range(state, 0, sn, "error".bytes())
+    )
+    if !valid_state {
+        return AgentValidateVerdict.InvalidState
+    }
+
+    return AgentValidateVerdict.Ok
+}
+
+/// Validates that an SSE event type or JSON payload contains ZERO CR (`\r`), LF (`\n`), or NUL
+/// bytes so live SSE pushes can never inject synthetic frames.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> (forall i in 0..<payload.len(): payload[i] != 0 && payload[i] != 10 && payload[i] != 13)
+pub fn is_safe_sse_payload_single_line(payload: []u8) bool {
+    let n: usize = payload.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant forall j in 0..<i: payload[j] != 0 && payload[j] != 10 && payload[j] != 13
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = payload[i]
+        if b == 0 || b == 10 || b == 13 {
+            return false
+        }
+        i += 1
+    }
+    return true
 }
 
 /// Validates task creation inputs using `path_guard` (relative path + traversal + `.git` defense)
@@ -1135,6 +1671,11 @@ fn is_forbidden_status_key(raw: []u8, lo: usize, hi: usize) bool {
         || eq_ci_range(raw, lo, hi, "api_key".bytes())
         || eq_ci_range(raw, lo, hi, "private_key".bytes())
         || eq_ci_range(raw, lo, hi, "bootstrap_code".bytes())
+        || eq_ci_range(raw, lo, hi, "csrf_token".bytes())
+        || eq_ci_range(raw, lo, hi, "csrf_sha256".bytes())
+        || eq_ci_range(raw, lo, hi, "session_token".bytes())
+        || eq_ci_range(raw, lo, hi, "cookie".bytes())
+        || eq_ci_range(raw, lo, hi, "aq_session".bytes())
     )
 }
 

@@ -21,12 +21,24 @@
 
 #define AQ_MAX_PATH_BUF 4096
 #define AQ_MAX_ENV_NAME 256
+#define AQ_MAX_SSE_OUTBUF 262144
+
+typedef struct AqSseClient {
+    int fd;
+    uint8_t *out_buf;
+    size_t out_len;
+    size_t out_cap;
+    size_t out_off;
+} AqSseClient;
 
 struct AqNetServer {
     int lock_fd;
     int unix_fd;
     int tcp_fd;
     uint16_t bound_port;
+    uint8_t rr_toggle;
+    size_t sse_count;
+    AqSseClient sse_clients[AQ_MAX_SSE_CLIENTS];
     char lock_path[AQ_MAX_PATH_BUF];
     char sock_path[AQ_MAX_PATH_BUF];
     char inst_path[AQ_MAX_PATH_BUF];
@@ -151,6 +163,153 @@ static void aq_set_cloexec(int fd) {
     if (fl >= 0) {
         (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
     }
+}
+
+static bool aq_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) {
+        return false;
+    }
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
+}
+
+static void aq_sse_free_client(AqSseClient *c) {
+    if (c == NULL) {
+        return;
+    }
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+    if (c->out_buf != NULL) {
+        free(c->out_buf);
+        c->out_buf = NULL;
+    }
+    c->out_len = 0;
+    c->out_cap = 0;
+    c->out_off = 0;
+}
+
+static void aq_sse_compact(AqNetServer *srv) {
+    size_t dst = 0;
+    for (size_t i = 0; i < srv->sse_count; i++) {
+        if (srv->sse_clients[i].fd >= 0) {
+            if (dst != i) {
+                srv->sse_clients[dst] = srv->sse_clients[i];
+                memset(&srv->sse_clients[i], 0, sizeof(AqSseClient));
+                srv->sse_clients[i].fd = -1;
+            }
+            dst++;
+        }
+    }
+    srv->sse_count = dst;
+}
+
+/* Flush pending non-blocking output buffer for an SSE client.
+ * Returns false if the peer disconnected or encountered a fatal error. */
+static bool aq_sse_flush(AqSseClient *c) {
+    if (c == NULL || c->fd < 0) {
+        return false;
+    }
+    while (c->out_off < c->out_len) {
+        ssize_t n = send(
+            c->fd,
+            c->out_buf + c->out_off,
+            c->out_len - c->out_off,
+            MSG_DONTWAIT
+        );
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return true;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        c->out_off += (size_t)n;
+    }
+    c->out_off = 0;
+    c->out_len = 0;
+    return true;
+}
+
+static bool aq_sse_queue_bytes(AqSseClient *c, const uint8_t *data, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (c->out_off > 0) {
+        size_t rem = c->out_len - c->out_off;
+        if (rem > 0) {
+            memmove(c->out_buf, c->out_buf + c->out_off, rem);
+        }
+        c->out_len = rem;
+        c->out_off = 0;
+    }
+    if (len > AQ_MAX_SSE_OUTBUF || c->out_len > AQ_MAX_SSE_OUTBUF - len) {
+        return false;
+    }
+    size_t need = c->out_len + len;
+    if (need > c->out_cap) {
+        size_t new_cap = c->out_cap == 0 ? 4096U : c->out_cap;
+        while (new_cap < need) {
+            if (new_cap >= AQ_MAX_SSE_OUTBUF) {
+                new_cap = AQ_MAX_SSE_OUTBUF;
+                break;
+            }
+            new_cap *= 2U;
+        }
+        if (new_cap > AQ_MAX_SSE_OUTBUF) {
+            new_cap = AQ_MAX_SSE_OUTBUF;
+        }
+        uint8_t *nb = (uint8_t *)realloc(c->out_buf, new_cap);
+        if (nb == NULL) {
+            return false;
+        }
+        c->out_buf = nb;
+        c->out_cap = new_cap;
+    }
+    memcpy(c->out_buf + c->out_len, data, len);
+    c->out_len += len;
+    return true;
+}
+
+static bool aq_sse_send_nonblock(AqSseClient *c, const uint8_t *data, size_t len) {
+    if (c == NULL || c->fd < 0) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    if (c->out_off < c->out_len) {
+        if (!aq_sse_flush(c)) {
+            return false;
+        }
+        if (c->out_off < c->out_len) {
+            return aq_sse_queue_bytes(c, data, len);
+        }
+    }
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(c->fd, data + sent, len - sent, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return aq_sse_queue_bytes(c, data + sent, len - sent);
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        sent += (size_t)n;
+    }
+    return true;
 }
 
 /* Scan HTTP headers for Content-Length strictly for framing read size.
@@ -283,6 +442,11 @@ AqNetServer *aq_net_start(
     srv->lock_fd = -1;
     srv->unix_fd = -1;
     srv->tcp_fd = -1;
+    srv->rr_toggle = 0;
+    srv->sse_count = 0;
+    for (size_t i = 0; i < AQ_MAX_SSE_CLIENTS; i++) {
+        srv->sse_clients[i].fd = -1;
+    }
 
     if (!aq_join_path(dir_buf, "engine.lock", srv->lock_path, sizeof(srv->lock_path))
         || !aq_join_path(dir_buf, "control.sock", srv->sock_path, sizeof(srv->sock_path))
@@ -344,7 +508,7 @@ AqNetServer *aq_net_start(
     sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sin.sin_port = htons(requested_port);
     if (bind(tfd, (const struct sockaddr *)&sin, (socklen_t)sizeof(sin)) != 0
-        || listen(tfd, 64) != 0) {
+        || listen(tfd, 128) != 0) {
         close(tfd);
         close(srv->lock_fd);
         if (status_out != NULL) {
@@ -428,7 +592,7 @@ AqNetServer *aq_net_start(
     mode_t prev_umask = umask(0077);
     int brc = bind(ufd, (const struct sockaddr *)&sun, (socklen_t)sizeof(sun));
     umask(prev_umask);
-    if (brc != 0 || chmod(srv->sock_path, 0600) != 0 || listen(ufd, 32) != 0) {
+    if (brc != 0 || chmod(srv->sock_path, 0600) != 0 || listen(ufd, 64) != 0) {
         close(ufd);
         (void)unlink(srv->sock_path);
         close(srv->tcp_fd);
@@ -530,6 +694,141 @@ int32_t aq_net_write_file_atomic(
     return 0;
 }
 
+static int32_t aq_accept_control_req(
+    AqNetServer *srv,
+    int32_t *client_fd_out,
+    uint8_t *buf_out,
+    size_t buf_cap,
+    size_t *len_out
+) {
+    int cfd = accept(srv->unix_fd, NULL, NULL);
+    if (cfd < 0) {
+        return AQ_EV_TIMEOUT;
+    }
+    aq_set_cloexec(cfd);
+    aq_set_client_opts(cfd, 2000);
+
+    size_t max_line = buf_cap < AQ_MAX_CONTROL_LINE ? buf_cap : AQ_MAX_CONTROL_LINE;
+    size_t total = 0;
+    while (total < max_line) {
+        ssize_t n = recv(cfd, buf_out + total, max_line - total, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(cfd);
+            return AQ_EV_TIMEOUT;
+        }
+        if (n == 0) {
+            break;
+        }
+        void *nl = memchr(buf_out + total, '\n', (size_t)n);
+        total += (size_t)n;
+        if (nl != NULL) {
+            total = (size_t)((uint8_t *)nl - buf_out) + 1U;
+            break;
+        }
+    }
+    if (total == 0) {
+        close(cfd);
+        return AQ_EV_TIMEOUT;
+    }
+    if (client_fd_out != NULL) {
+        *client_fd_out = cfd;
+    }
+    if (len_out != NULL) {
+        *len_out = total;
+    }
+    return AQ_EV_CONTROL_REQ;
+}
+
+static int32_t aq_accept_http_req(
+    AqNetServer *srv,
+    int32_t *client_fd_out,
+    uint8_t *buf_out,
+    size_t buf_cap,
+    size_t *len_out
+) {
+    int cfd = accept(srv->tcp_fd, NULL, NULL);
+    if (cfd < 0) {
+        return AQ_EV_TIMEOUT;
+    }
+    aq_set_cloexec(cfd);
+    aq_set_client_opts(cfd, 2000);
+    int nodelay = 1;
+    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+    size_t total = 0;
+    size_t head_end = 0;
+    size_t head_cap = buf_cap < AQ_MAX_HTTP_HEAD ? buf_cap : AQ_MAX_HTTP_HEAD;
+    while (total < head_cap) {
+        ssize_t n = recv(cfd, buf_out + total, head_cap - total, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(cfd);
+            return AQ_EV_TIMEOUT;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+        head_end = aq_find_crlfcrlf(buf_out, total);
+        if (head_end > 0) {
+            break;
+        }
+    }
+    if (total == 0) {
+        close(cfd);
+        return AQ_EV_TIMEOUT;
+    }
+    if (head_end == 0) {
+        if (client_fd_out != NULL) {
+            *client_fd_out = cfd;
+        }
+        return AQ_EV_HTTP_HEAD_TOO_LARGE;
+    }
+
+    int64_t cl_hint = aq_scan_content_length_hint(buf_out, head_end);
+    if (cl_hint > (int64_t)AQ_MAX_HTTP_BODY) {
+        if (client_fd_out != NULL) {
+            *client_fd_out = cfd;
+        }
+        return AQ_EV_HTTP_BODY_TOO_LARGE;
+    }
+    if (cl_hint > 0) {
+        size_t want_total = head_end + (size_t)cl_hint;
+        if (want_total > buf_cap) {
+            if (client_fd_out != NULL) {
+                *client_fd_out = cfd;
+            }
+            return AQ_EV_HTTP_BODY_TOO_LARGE;
+        }
+        while (total < want_total) {
+            ssize_t n = recv(cfd, buf_out + total, want_total - total, 0);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            total += (size_t)n;
+        }
+    }
+
+    if (client_fd_out != NULL) {
+        *client_fd_out = cfd;
+    }
+    if (len_out != NULL) {
+        *len_out = total;
+    }
+    return AQ_EV_HTTP_REQ;
+}
+
 int32_t aq_net_poll_next(
     AqNetServer *srv,
     int32_t timeout_ms,
@@ -551,7 +850,7 @@ int32_t aq_net_poll_next(
         return AQ_EV_SIGNAL_STOP;
     }
 
-    struct pollfd pfds[3];
+    struct pollfd pfds[3 + AQ_MAX_SSE_CLIENTS];
     nfds_t nfds = 0;
     int sig_idx = -1;
     int unix_idx = -1;
@@ -579,6 +878,16 @@ int32_t aq_net_poll_next(
         nfds++;
     }
 
+    size_t sse_base = (size_t)nfds;
+    size_t sse_polled = srv->sse_count;
+    for (size_t i = 0; i < sse_polled; i++) {
+        AqSseClient *c = &srv->sse_clients[i];
+        pfds[nfds].fd = c->fd;
+        pfds[nfds].events = POLLIN | (c->out_off < c->out_len ? POLLOUT : 0);
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+
     int prc = poll(pfds, nfds, timeout_ms);
     if (g_stop_requested) {
         return AQ_EV_SIGNAL_STOP;
@@ -600,132 +909,139 @@ int32_t aq_net_poll_next(
         return AQ_EV_SIGNAL_STOP;
     }
 
-    /* Prioritize local control.sock requests */
-    if (unix_idx >= 0 && (pfds[unix_idx].revents & POLLIN)) {
-        int cfd = accept(srv->unix_fd, NULL, NULL);
-        if (cfd < 0) {
-            return AQ_EV_TIMEOUT;
+    /* Sweep persistent SSE subscribers for disconnects (POLLHUP/POLLERR/EOF) and write flushes. */
+    bool sse_removed = false;
+    for (size_t i = 0; i < sse_polled; i++) {
+        short rev = pfds[sse_base + i].revents;
+        if (rev == 0) {
+            continue;
         }
-        aq_set_cloexec(cfd);
-        aq_set_client_opts(cfd, 2000);
-
-        size_t max_line = buf_cap < AQ_MAX_CONTROL_LINE ? buf_cap : AQ_MAX_CONTROL_LINE;
-        size_t total = 0;
-        while (total < max_line) {
-            ssize_t n = recv(cfd, buf_out + total, max_line - total, 0);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
+        AqSseClient *c = &srv->sse_clients[i];
+        if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+            aq_sse_free_client(c);
+            sse_removed = true;
+            continue;
+        }
+        if ((rev & POLLOUT) && c->out_off < c->out_len) {
+            if (!aq_sse_flush(c)) {
+                aq_sse_free_client(c);
+                sse_removed = true;
+                continue;
+            }
+        }
+        if (rev & POLLIN) {
+            uint8_t discard[256];
+            bool dead = false;
+            for (;;) {
+                ssize_t n = recv(c->fd, discard, sizeof(discard), MSG_DONTWAIT);
+                if (n == 0) {
+                    dead = true;
+                    break;
                 }
-                close(cfd);
-                return AQ_EV_TIMEOUT;
-            }
-            if (n == 0) {
-                break;
-            }
-            void *nl = memchr(buf_out + total, '\n', (size_t)n);
-            total += (size_t)n;
-            if (nl != NULL) {
-                total = (size_t)((uint8_t *)nl - buf_out) + 1U;
-                break;
-            }
-        }
-        if (total == 0) {
-            close(cfd);
-            return AQ_EV_TIMEOUT;
-        }
-        if (client_fd_out != NULL) {
-            *client_fd_out = cfd;
-        }
-        if (len_out != NULL) {
-            *len_out = total;
-        }
-        return AQ_EV_CONTROL_REQ;
-    }
-
-    /* Loopback HTTP/1.1 connection */
-    if (tcp_idx >= 0 && (pfds[tcp_idx].revents & POLLIN)) {
-        int cfd = accept(srv->tcp_fd, NULL, NULL);
-        if (cfd < 0) {
-            return AQ_EV_TIMEOUT;
-        }
-        aq_set_cloexec(cfd);
-        aq_set_client_opts(cfd, 2000);
-        int nodelay = 1;
-        (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-
-        size_t total = 0;
-        size_t head_end = 0;
-        size_t head_cap = buf_cap < AQ_MAX_HTTP_HEAD ? buf_cap : AQ_MAX_HTTP_HEAD;
-        while (total < head_cap) {
-            ssize_t n = recv(cfd, buf_out + total, head_cap - total, 0);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                close(cfd);
-                return AQ_EV_TIMEOUT;
-            }
-            if (n == 0) {
-                break;
-            }
-            total += (size_t)n;
-            head_end = aq_find_crlfcrlf(buf_out, total);
-            if (head_end > 0) {
-                break;
-            }
-        }
-        if (total == 0) {
-            close(cfd);
-            return AQ_EV_TIMEOUT;
-        }
-        if (head_end == 0) {
-            if (client_fd_out != NULL) {
-                *client_fd_out = cfd;
-            }
-            return AQ_EV_HTTP_HEAD_TOO_LARGE;
-        }
-
-        int64_t cl_hint = aq_scan_content_length_hint(buf_out, head_end);
-        if (cl_hint > (int64_t)AQ_MAX_HTTP_BODY) {
-            if (client_fd_out != NULL) {
-                *client_fd_out = cfd;
-            }
-            return AQ_EV_HTTP_BODY_TOO_LARGE;
-        }
-        if (cl_hint > 0) {
-            size_t want_total = head_end + (size_t)cl_hint;
-            if (want_total > buf_cap) {
-                if (client_fd_out != NULL) {
-                    *client_fd_out = cfd;
-                }
-                return AQ_EV_HTTP_BODY_TOO_LARGE;
-            }
-            while (total < want_total) {
-                ssize_t n = recv(cfd, buf_out + total, want_total - total, 0);
                 if (n < 0) {
                     if (errno == EINTR) {
                         continue;
                     }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    dead = true;
                     break;
                 }
-                if (n == 0) {
-                    break;
-                }
-                total += (size_t)n;
+            }
+            if (dead) {
+                aq_sse_free_client(c);
+                sse_removed = true;
             }
         }
+    }
+    if (sse_removed) {
+        aq_sse_compact(srv);
+    }
 
-        if (client_fd_out != NULL) {
-            *client_fd_out = cfd;
+    bool unix_ready = (unix_idx >= 0 && (pfds[unix_idx].revents & POLLIN) != 0);
+    bool tcp_ready = (tcp_idx >= 0 && (pfds[tcp_idx].revents & POLLIN) != 0);
+
+    if (unix_ready && tcp_ready) {
+        srv->rr_toggle ^= 1U;
+        if (srv->rr_toggle == 0) {
+            return aq_accept_control_req(srv, client_fd_out, buf_out, buf_cap, len_out);
         }
-        if (len_out != NULL) {
-            *len_out = total;
-        }
-        return AQ_EV_HTTP_REQ;
+        return aq_accept_http_req(srv, client_fd_out, buf_out, buf_cap, len_out);
+    }
+    if (unix_ready) {
+        return aq_accept_control_req(srv, client_fd_out, buf_out, buf_cap, len_out);
+    }
+    if (tcp_ready) {
+        return aq_accept_http_req(srv, client_fd_out, buf_out, buf_cap, len_out);
     }
 
     return AQ_EV_TIMEOUT;
+}
+
+int32_t aq_net_sse_register(
+    AqNetServer *srv,
+    int32_t client_fd,
+    const uint8_t *initial_data,
+    size_t initial_len
+) {
+    if (srv == NULL || client_fd < 0) {
+        if (client_fd >= 0) {
+            close(client_fd);
+        }
+        return -1;
+    }
+    if (srv->sse_count >= AQ_MAX_SSE_CLIENTS) {
+        close(client_fd);
+        return -1;
+    }
+    if (!aq_set_nonblock(client_fd)) {
+        close(client_fd);
+        return -1;
+    }
+    AqSseClient *slot = &srv->sse_clients[srv->sse_count];
+    memset(slot, 0, sizeof(AqSseClient));
+    slot->fd = client_fd;
+    if (initial_data != NULL && initial_len > 0) {
+        if (!aq_sse_send_nonblock(slot, initial_data, initial_len)) {
+            aq_sse_free_client(slot);
+            return -1;
+        }
+    }
+    srv->sse_count++;
+    return 0;
+}
+
+uint64_t aq_net_sse_broadcast(
+    AqNetServer *srv,
+    const uint8_t *data,
+    size_t len
+) {
+    if (srv == NULL) {
+        return 0;
+    }
+    if (data == NULL || len == 0) {
+        return (uint64_t)srv->sse_count;
+    }
+    bool removed = false;
+    for (size_t i = 0; i < srv->sse_count; i++) {
+        AqSseClient *c = &srv->sse_clients[i];
+        if (!aq_sse_send_nonblock(c, data, len)) {
+            aq_sse_free_client(c);
+            removed = true;
+        }
+    }
+    if (removed) {
+        aq_sse_compact(srv);
+    }
+    return (uint64_t)srv->sse_count;
+}
+
+uint64_t aq_net_sse_client_count(const AqNetServer *srv) {
+    if (srv == NULL) {
+        return 0;
+    }
+    return (uint64_t)srv->sse_count;
 }
 
 int32_t aq_net_send_and_close(
@@ -767,6 +1083,10 @@ void aq_net_stop_and_cleanup(AqNetServer *srv) {
     if (srv == NULL) {
         return;
     }
+    for (size_t i = 0; i < srv->sse_count; i++) {
+        aq_sse_free_client(&srv->sse_clients[i]);
+    }
+    srv->sse_count = 0;
     if (srv->unix_fd >= 0) {
         close(srv->unix_fd);
         srv->unix_fd = -1;

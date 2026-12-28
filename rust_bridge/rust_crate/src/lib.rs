@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 13;
+pub const EXPECTED_ABI_VERSION: u32 = 14;
 
 mod ffi {
     use std::ffi::c_char;
@@ -993,6 +993,153 @@ mod ffi {
             linked: bool,
             wrote_before: bool,
         ) -> u8;
+
+        // Batch Kova-12 (ABI v14)
+        pub fn aq_bridge_doc_scope_from_str(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_doc_mime_from_str(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_classify_document_mime(path: *const u8, path_len: usize) -> u8;
+        pub fn aq_bridge_shown_media_type_tag(path: *const u8, path_len: usize) -> u8;
+        pub fn aq_bridge_validate_document_title_trimmed(
+            trimmed: *const u8,
+            trimmed_len: usize,
+            out_chars: *mut usize,
+            out_chars_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_secret_scope_from_str(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_is_sensitive_path(
+            path: *const u8,
+            path_len: usize,
+            scratch: *mut u8,
+            scratch_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_command_folder_find_verdict(
+            match_count: usize,
+            said_has_slash: bool,
+        ) -> u8;
+        pub fn aq_bridge_command_folder_overflow(
+            total: usize,
+            out_counts: *mut usize,
+            out_counts_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_command_folder_place_verdict(
+            name_empty: bool,
+            has_parent: bool,
+            parent_exists: bool,
+            is_self_cycle: bool,
+            has_duplicate_sibling: bool,
+        ) -> u8;
+        pub fn aq_bridge_variable_to_tag(has_value: bool, remove: bool) -> u8;
+        pub fn aq_bridge_variable_without_number_len(word: *const u8, word_len: usize) -> usize;
+        pub fn aq_bridge_variable_sounds_secret(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_variable_keep_field_action(
+            field: *const u8,
+            field_len: usize,
+            value_kind: u8,
+            value_is_valid_env_name: bool,
+        ) -> u8;
+        pub fn aq_bridge_utf8_first_chars_end(
+            text: *const u8,
+            text_len: usize,
+            most: usize,
+        ) -> usize;
+        pub fn aq_bridge_utf8_last_chars_start(
+            text: *const u8,
+            text_len: usize,
+            most: usize,
+        ) -> usize;
+        pub fn aq_bridge_memory_edit_find_unique(
+            old: *const u8,
+            old_len: usize,
+            find: *const u8,
+            find_len: usize,
+            out_at: *mut usize,
+            out_at_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_memory_around_plan(
+            text: *const u8,
+            text_len: usize,
+            from: usize,
+            to: usize,
+            out_plan: *mut usize,
+            out_plan_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_memory_beginning_cut(
+            text: *const u8,
+            text_len: usize,
+            out_end: *mut usize,
+            out_end_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_is_lessons_note(
+            folder_path: *const u8,
+            folder_path_len: usize,
+            slug: *const u8,
+            slug_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_lesson_matches_render(
+            state_tag: u8,
+            category_tag: u8,
+            pitfalls: bool,
+        ) -> bool;
+        pub fn aq_bridge_lesson_validate_rule_trimmed(
+            trimmed: *const u8,
+            trimmed_len: usize,
+            out_chars: *mut usize,
+            out_chars_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_lesson_validate_excerpts_count(count: usize) -> bool;
+        pub fn aq_bridge_lesson_validate_excerpt(
+            excerpt: *const u8,
+            excerpt_len: usize,
+            out_chars: *mut usize,
+            out_chars_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_lesson_time_counts(
+            state_tag: u8,
+            has_decided: bool,
+            decided_at_ms: u64,
+            at_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_lesson_suggest_plan(
+            state_tag: u8,
+            recurrence_count: u32,
+            repeats_since_accepted: u32,
+            counted_empty: bool,
+            new_times_count: u32,
+            out_plan: *mut u32,
+            out_plan_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_lesson_decide_applies(current_state: u8, decision_state: u8) -> bool;
+        pub fn aq_bridge_lesson_known_rank(is_current_text: bool, state_tag: u8) -> u8;
+        pub fn aq_bridge_role_use_is_agent(kind_tag: u8) -> bool;
+        pub fn aq_bridge_role_uses_overflow(
+            total: usize,
+            out_counts: *mut usize,
+            out_counts_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_role_refuse_edit_verdict(
+            by_kind_tag: u8,
+            same_role_as_self: bool,
+            any_assistant_use: bool,
+            has_other_project_use: bool,
+        ) -> u8;
+        pub fn aq_bridge_role_check_description_trimmed(
+            trimmed: *const u8,
+            trimmed_len: usize,
+            out_chars: *mut usize,
+            out_chars_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_role_check_points_count(count: usize) -> bool;
+        pub fn aq_bridge_role_check_point_trimmed(trimmed: *const u8, trimmed_len: usize) -> bool;
+        pub fn aq_bridge_role_check_portrait(kind_tag: u8, is_default_set: bool) -> u8;
+        pub fn aq_bridge_closing_refuse_return(kind_tag: u8) -> bool;
+        pub fn aq_bridge_closing_has_something_to_save(turns: u32, memory_mode_tag: u8) -> bool;
+        pub fn aq_bridge_hub_template_desc_ok(desc: *const u8, desc_len: usize) -> bool;
+        pub fn aq_bridge_hub_utilisation_total_ms(active_ms: u64, idle_ms: u64) -> u64;
+        pub fn aq_bridge_hub_utilisation_percent_x10(active_f: f64, total_f: f64) -> f64;
+        pub fn aq_bridge_hub_template_is_exact_secret_ref(
+            value: *const u8,
+            value_len: usize,
+        ) -> bool;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -5159,4 +5306,503 @@ pub fn raw_authorize_tags(kind_tag: u8, action_tag: u8) -> u8 {
             0,
         )
     }
+}
+
+// ── Batch Kova-12 (ABI v14) Safe Rust Wrappers ───────────────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharLimitStatus {
+    Ok = 0,
+    Empty = 1,
+    TooLong = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharLimitVerdict {
+    pub status: CharLimitStatus,
+    pub char_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListOverflowPlan {
+    pub named: usize,
+    pub more: usize,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandFolderFindVerdict {
+    NotFound = 0,
+    Unique = 1,
+    AmbiguousPathVsName = 2,
+    AmbiguousName = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandFolderPlaceVerdict {
+    Ok = 0,
+    EmptyName = 1,
+    MissingParent = 2,
+    SelfCycle = 3,
+    DuplicateSibling = 4,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariableToTag {
+    Proposed = 0,
+    Written = 1,
+    Nothing = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariableKeepFieldAction {
+    KeepString = 0,
+    KeepBool = 1,
+    KeepNull = 2,
+    RedactValue = 3,
+    RedactBoth = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryEditFind {
+    EmptyFind,
+    NotFound,
+    Ambiguous,
+    Unique(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryAroundPlan {
+    pub before_start: usize,
+    pub head_end: usize,
+    pub tail_start: usize,
+    pub after_end: usize,
+    pub elided: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBeginningCut {
+    pub shown_end: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LessonSuggestPlan {
+    pub target_is_repeats: bool,
+    pub next_recurrence: u32,
+    pub next_repeats: u32,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleRefuseEditVerdict {
+    Allowed = 0,
+    SelfRole = 1,
+    AssistantUse = 2,
+    OtherProjectUse = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolePortraitVerdict {
+    RefuseTemplate = 0,
+    Keep = 1,
+    ClearToNone = 2,
+}
+
+fn decode_char_limit(status: u8, char_count: usize) -> CharLimitVerdict {
+    let status = match status {
+        0 => CharLimitStatus::Ok,
+        1 => CharLimitStatus::Empty,
+        _ => CharLimitStatus::TooLong,
+    };
+    CharLimitVerdict { status, char_count }
+}
+
+pub fn doc_scope_from_str_tag(raw: &str) -> Option<u8> {
+    let b = raw.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_doc_scope_from_str(b.as_ptr(), b.len()) };
+    (tag <= 1).then_some(tag)
+}
+
+pub fn doc_mime_from_str_tag(raw: &str) -> Option<u8> {
+    let b = raw.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_doc_mime_from_str(b.as_ptr(), b.len()) };
+    (tag <= 6).then_some(tag)
+}
+
+pub fn classify_document_mime_tag(path: &str) -> u8 {
+    let b = path.as_bytes();
+    unsafe { ffi::aq_bridge_classify_document_mime(b.as_ptr(), b.len()) }
+}
+
+pub fn shown_media_type_tag(path: &str) -> Option<u8> {
+    let b = path.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_shown_media_type_tag(b.as_ptr(), b.len()) };
+    (tag <= 6).then_some(tag)
+}
+
+pub fn validate_document_title_trimmed(trimmed: &str) -> CharLimitVerdict {
+    let b = trimmed.as_bytes();
+    let mut chars = [0usize; 1];
+    let status = unsafe {
+        ffi::aq_bridge_validate_document_title_trimmed(
+            b.as_ptr(),
+            b.len(),
+            chars.as_mut_ptr(),
+            chars.len(),
+        )
+    };
+    decode_char_limit(status, chars[0])
+}
+
+pub fn secret_scope_from_str_tag(raw: &str) -> Option<u8> {
+    let b = raw.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_secret_scope_from_str(b.as_ptr(), b.len()) };
+    (tag <= 1).then_some(tag)
+}
+
+/// Zero-alloc `ops/secrets::is_sensitive_path` via 512-byte stack scratch.
+/// Returns `Some(bool)` for all filenames <= 512 bytes, or `None` if caller fallback is needed.
+pub fn is_sensitive_path_checked(path: &str) -> Option<bool> {
+    let b = path.as_bytes();
+    let mut scratch = [0u8; 512];
+    match unsafe {
+        ffi::aq_bridge_is_sensitive_path(b.as_ptr(), b.len(), scratch.as_mut_ptr(), scratch.len())
+    } {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+pub fn command_folder_find_verdict(
+    match_count: usize,
+    said_has_slash: bool,
+) -> CommandFolderFindVerdict {
+    match unsafe { ffi::aq_bridge_command_folder_find_verdict(match_count, said_has_slash) } {
+        0 => CommandFolderFindVerdict::NotFound,
+        1 => CommandFolderFindVerdict::Unique,
+        2 => CommandFolderFindVerdict::AmbiguousPathVsName,
+        _ => CommandFolderFindVerdict::AmbiguousName,
+    }
+}
+
+pub fn command_folder_overflow(total: usize) -> ListOverflowPlan {
+    let mut counts = [0usize; 2];
+    unsafe {
+        ffi::aq_bridge_command_folder_overflow(total, counts.as_mut_ptr(), counts.len());
+    }
+    ListOverflowPlan {
+        named: counts[0],
+        more: counts[1],
+    }
+}
+
+pub fn command_folder_place_verdict(
+    name_empty: bool,
+    has_parent: bool,
+    parent_exists: bool,
+    is_self_cycle: bool,
+    has_duplicate_sibling: bool,
+) -> CommandFolderPlaceVerdict {
+    match unsafe {
+        ffi::aq_bridge_command_folder_place_verdict(
+            name_empty,
+            has_parent,
+            parent_exists,
+            is_self_cycle,
+            has_duplicate_sibling,
+        )
+    } {
+        0 => CommandFolderPlaceVerdict::Ok,
+        1 => CommandFolderPlaceVerdict::EmptyName,
+        2 => CommandFolderPlaceVerdict::MissingParent,
+        3 => CommandFolderPlaceVerdict::SelfCycle,
+        _ => CommandFolderPlaceVerdict::DuplicateSibling,
+    }
+}
+
+pub fn variable_to_tag(has_value: bool, remove: bool) -> VariableToTag {
+    match unsafe { ffi::aq_bridge_variable_to_tag(has_value, remove) } {
+        0 => VariableToTag::Proposed,
+        1 => VariableToTag::Written,
+        _ => VariableToTag::Nothing,
+    }
+}
+
+pub fn variable_without_number_len(word: &str) -> usize {
+    let b = word.as_bytes();
+    unsafe { ffi::aq_bridge_variable_without_number_len(b.as_ptr(), b.len()) }
+}
+
+pub fn variable_sounds_secret(name: &str) -> bool {
+    let b = name.as_bytes();
+    unsafe { ffi::aq_bridge_variable_sounds_secret(b.as_ptr(), b.len()) }
+}
+
+pub fn variable_keep_field_action(
+    field: &str,
+    value_kind: u8,
+    value_is_valid_env_name: bool,
+) -> VariableKeepFieldAction {
+    let b = field.as_bytes();
+    match unsafe {
+        ffi::aq_bridge_variable_keep_field_action(
+            b.as_ptr(),
+            b.len(),
+            value_kind,
+            value_is_valid_env_name,
+        )
+    } {
+        0 => VariableKeepFieldAction::KeepString,
+        1 => VariableKeepFieldAction::KeepBool,
+        2 => VariableKeepFieldAction::KeepNull,
+        3 => VariableKeepFieldAction::RedactValue,
+        _ => VariableKeepFieldAction::RedactBoth,
+    }
+}
+
+pub fn utf8_first_chars_end(text: &str, most: usize) -> usize {
+    let b = text.as_bytes();
+    unsafe { ffi::aq_bridge_utf8_first_chars_end(b.as_ptr(), b.len(), most) }
+}
+
+pub fn utf8_last_chars_start(text: &str, most: usize) -> usize {
+    let b = text.as_bytes();
+    unsafe { ffi::aq_bridge_utf8_last_chars_start(b.as_ptr(), b.len(), most) }
+}
+
+pub fn memory_edit_find_unique(old: &str, find: &str) -> MemoryEditFind {
+    let ob = old.as_bytes();
+    let fb = find.as_bytes();
+    let mut at = [0usize; 1];
+    match unsafe {
+        ffi::aq_bridge_memory_edit_find_unique(
+            ob.as_ptr(),
+            ob.len(),
+            fb.as_ptr(),
+            fb.len(),
+            at.as_mut_ptr(),
+            at.len(),
+        )
+    } {
+        0 => MemoryEditFind::EmptyFind,
+        1 => MemoryEditFind::NotFound,
+        2 => MemoryEditFind::Ambiguous,
+        _ => MemoryEditFind::Unique(at[0]),
+    }
+}
+
+pub fn memory_around_plan(text: &str, from: usize, to: usize) -> Option<MemoryAroundPlan> {
+    let b = text.as_bytes();
+    let mut plan = [0usize; 5];
+    let ok = unsafe {
+        ffi::aq_bridge_memory_around_plan(
+            b.as_ptr(),
+            b.len(),
+            from,
+            to,
+            plan.as_mut_ptr(),
+            plan.len(),
+        )
+    };
+    ok.then_some(MemoryAroundPlan {
+        before_start: plan[0],
+        head_end: plan[1],
+        tail_start: plan[2],
+        after_end: plan[3],
+        elided: plan[4] != 0,
+    })
+}
+
+pub fn memory_beginning_cut(text: &str) -> MemoryBeginningCut {
+    let b = text.as_bytes();
+    let mut end = [0usize; 1];
+    let truncated = unsafe {
+        ffi::aq_bridge_memory_beginning_cut(b.as_ptr(), b.len(), end.as_mut_ptr(), end.len())
+    };
+    MemoryBeginningCut {
+        shown_end: end[0],
+        truncated,
+    }
+}
+
+pub fn is_lessons_note(folder_path: &str, slug: &str) -> bool {
+    let fb = folder_path.as_bytes();
+    let sb = slug.as_bytes();
+    unsafe { ffi::aq_bridge_is_lessons_note(fb.as_ptr(), fb.len(), sb.as_ptr(), sb.len()) }
+}
+
+pub fn lesson_matches_render(state_tag: u8, category_tag: u8, pitfalls: bool) -> bool {
+    unsafe { ffi::aq_bridge_lesson_matches_render(state_tag, category_tag, pitfalls) }
+}
+
+pub fn lesson_validate_rule_trimmed(trimmed: &str) -> CharLimitVerdict {
+    let b = trimmed.as_bytes();
+    let mut chars = [0usize; 1];
+    let status = unsafe {
+        ffi::aq_bridge_lesson_validate_rule_trimmed(
+            b.as_ptr(),
+            b.len(),
+            chars.as_mut_ptr(),
+            chars.len(),
+        )
+    };
+    decode_char_limit(status, chars[0])
+}
+
+pub fn lesson_validate_excerpts_count(count: usize) -> bool {
+    unsafe { ffi::aq_bridge_lesson_validate_excerpts_count(count) }
+}
+
+pub fn lesson_validate_excerpt(excerpt: &str) -> CharLimitVerdict {
+    let b = excerpt.as_bytes();
+    let mut chars = [0usize; 1];
+    let status = unsafe {
+        ffi::aq_bridge_lesson_validate_excerpt(b.as_ptr(), b.len(), chars.as_mut_ptr(), chars.len())
+    };
+    decode_char_limit(status, chars[0])
+}
+
+pub fn lesson_time_counts(state_tag: u8, decided_at_ms: Option<u64>, at_ms: u64) -> bool {
+    unsafe {
+        ffi::aq_bridge_lesson_time_counts(
+            state_tag,
+            decided_at_ms.is_some(),
+            decided_at_ms.unwrap_or(0),
+            at_ms,
+        )
+    }
+}
+
+pub fn lesson_suggest_plan(
+    state_tag: u8,
+    recurrence_count: u32,
+    repeats_since_accepted: u32,
+    counted_empty: bool,
+    new_times_count: u32,
+) -> Option<LessonSuggestPlan> {
+    let mut plan = [0u32; 3];
+    let ok = unsafe {
+        ffi::aq_bridge_lesson_suggest_plan(
+            state_tag,
+            recurrence_count,
+            repeats_since_accepted,
+            counted_empty,
+            new_times_count,
+            plan.as_mut_ptr(),
+            plan.len(),
+        )
+    };
+    ok.then_some(LessonSuggestPlan {
+        target_is_repeats: plan[0] != 0,
+        next_recurrence: plan[1],
+        next_repeats: plan[2],
+    })
+}
+
+pub fn lesson_decide_applies(current_state: u8, decision_state: u8) -> bool {
+    unsafe { ffi::aq_bridge_lesson_decide_applies(current_state, decision_state) }
+}
+
+pub fn lesson_known_rank(is_current_text: bool, state_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_lesson_known_rank(is_current_text, state_tag) }
+}
+
+pub fn role_use_is_agent(kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_role_use_is_agent(kind_tag) }
+}
+
+pub fn role_uses_overflow(total: usize) -> ListOverflowPlan {
+    let mut counts = [0usize; 2];
+    unsafe {
+        ffi::aq_bridge_role_uses_overflow(total, counts.as_mut_ptr(), counts.len());
+    }
+    ListOverflowPlan {
+        named: counts[0],
+        more: counts[1],
+    }
+}
+
+pub fn role_refuse_edit_verdict(
+    by_kind_tag: u8,
+    same_role_as_self: bool,
+    any_assistant_use: bool,
+    has_other_project_use: bool,
+) -> RoleRefuseEditVerdict {
+    match unsafe {
+        ffi::aq_bridge_role_refuse_edit_verdict(
+            by_kind_tag,
+            same_role_as_self,
+            any_assistant_use,
+            has_other_project_use,
+        )
+    } {
+        0 => RoleRefuseEditVerdict::Allowed,
+        1 => RoleRefuseEditVerdict::SelfRole,
+        2 => RoleRefuseEditVerdict::AssistantUse,
+        _ => RoleRefuseEditVerdict::OtherProjectUse,
+    }
+}
+
+pub fn role_check_description_trimmed(trimmed: &str) -> CharLimitVerdict {
+    let b = trimmed.as_bytes();
+    let mut chars = [0usize; 1];
+    let status = unsafe {
+        ffi::aq_bridge_role_check_description_trimmed(
+            b.as_ptr(),
+            b.len(),
+            chars.as_mut_ptr(),
+            chars.len(),
+        )
+    };
+    decode_char_limit(status, chars[0])
+}
+
+pub fn role_check_points_count(count: usize) -> bool {
+    unsafe { ffi::aq_bridge_role_check_points_count(count) }
+}
+
+pub fn role_check_point_trimmed(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    unsafe { ffi::aq_bridge_role_check_point_trimmed(b.as_ptr(), b.len()) }
+}
+
+pub fn role_check_portrait(kind_tag: u8, is_default_set: bool) -> RolePortraitVerdict {
+    match unsafe { ffi::aq_bridge_role_check_portrait(kind_tag, is_default_set) } {
+        0 => RolePortraitVerdict::RefuseTemplate,
+        1 => RolePortraitVerdict::Keep,
+        _ => RolePortraitVerdict::ClearToNone,
+    }
+}
+
+pub fn closing_refuse_return(kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_closing_refuse_return(kind_tag) }
+}
+
+pub fn closing_has_something_to_save(turns: u32, memory_mode_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_closing_has_something_to_save(turns, memory_mode_tag) }
+}
+
+pub fn hub_template_desc_ok(desc: &str) -> bool {
+    let b = desc.as_bytes();
+    unsafe { ffi::aq_bridge_hub_template_desc_ok(b.as_ptr(), b.len()) }
+}
+
+pub fn hub_utilisation_total_ms(active_ms: u64, idle_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_hub_utilisation_total_ms(active_ms, idle_ms) }
+}
+
+pub fn hub_utilisation_percent_x10(active_f: f64, total_f: f64) -> f64 {
+    unsafe { ffi::aq_bridge_hub_utilisation_percent_x10(active_f, total_f) }
+}
+
+pub fn hub_template_is_exact_secret_ref(value: &str) -> bool {
+    let b = value.as_bytes();
+    unsafe { ffi::aq_bridge_hub_template_is_exact_secret_ref(b.as_ptr(), b.len()) }
 }

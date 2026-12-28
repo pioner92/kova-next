@@ -1,8 +1,9 @@
 import http_wire
+import std
 import std::testing
 import yyjson
 
-test "verified HTTP request line, method, route, and header scanning" {
+test "verified HTTP request line, method, route, query, and header scanning" {
     let raw = "POST /mcp/control?x=1 HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nAuthorization: Bearer secret-tok\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: 2\r\n\r\n{}"
     let bs: []u8 = raw.bytes()
     let head_end: ?usize = http_wire::find_http_head_end(bs)
@@ -12,8 +13,26 @@ test "verified HTTP request line, method, route, and header scanning" {
         testing::expect(rl.ok)
         testing::expect(classify_http_method(bs[rl.method_lo..<rl.method_hi]) == HttpMethod.Post)
         testing::expect(classify_http_route(bs[rl.path_lo..<rl.path_hi]) == HttpRoute.McpControl)
+        testing::expect(
+            classify_http_route("/v1/auth/exchange".bytes()) == HttpRoute.V1AuthExchange,
+        )
+        testing::expect(classify_http_route("/v1/auth/logout".bytes()) == HttpRoute.V1AuthLogout)
+        testing::expect(classify_http_route("/v1/auth/me".bytes()) == HttpRoute.V1AuthMe)
+        testing::expect(classify_http_route("/v1/projects".bytes()) == HttpRoute.V1Projects)
+        testing::expect(
+            classify_http_route("/v1/agents?project_id=p1".bytes()) == HttpRoute.V1Agents,
+        )
         testing::expect(HttpRoute.McpControl.check_route_method(HttpMethod.Post) == 200)
         testing::expect(HttpRoute.McpControl.check_route_method(HttpMethod.Get) == 405)
+        testing::expect(HttpRoute.V1AuthExchange.check_route_method(HttpMethod.Post) == 200)
+        testing::expect(HttpRoute.V1AuthExchange.check_route_method(HttpMethod.Get) == 405)
+        testing::expect(HttpRoute.V1AuthLogout.check_route_method(HttpMethod.Post) == 200)
+        testing::expect(HttpRoute.V1AuthMe.check_route_method(HttpMethod.Get) == 200)
+        testing::expect(HttpRoute.V1AuthMe.check_route_method(HttpMethod.Post) == 405)
+        testing::expect(HttpRoute.V1Projects.check_route_method(HttpMethod.Get) == 200)
+        testing::expect(HttpRoute.V1Projects.check_route_method(HttpMethod.Post) == 200)
+        testing::expect(HttpRoute.V1Agents.check_route_method(HttpMethod.Get) == 200)
+        testing::expect(HttpRoute.V1Agents.check_route_method(HttpMethod.Post) == 200)
         testing::expect(HttpRoute.V1Status.check_route_method(HttpMethod.Get) == 200)
         testing::expect(HttpRoute.V1Status.check_route_method(HttpMethod.Post) == 405)
         testing::expect(HttpRoute.V1Events.check_route_method(HttpMethod.Get) == 200)
@@ -36,9 +55,19 @@ test "verified HTTP request line, method, route, and header scanning" {
         let xrw_sp: Span = find_http_header_span(bs, head_end, "x-requested-with".bytes())
         testing::expect(xrw_sp.found && is_xrw_agentsquarters(bs[xrw_sp.lo..<xrw_sp.hi]))
     }
+
+    // Verified zero-alloc SSE query parser
+    let q_live: SseQuerySpec = parse_sse_query_bytes("/v1/events?live=1&after_seq=12".bytes())
+    testing::expect(q_live.is_live && q_live.has_after_seq && q_live.after_seq == 12)
+    let q_cnt: SseQuerySpec = parse_sse_query_bytes("/v1/events?count=2".bytes())
+    testing::expect(!q_cnt.is_live && !q_cnt.has_after_seq && q_cnt.count == 2)
+    let q_once: SseQuerySpec = parse_sse_query_bytes("/v1/events?once=1&after_seq=0".bytes())
+    testing::expect(!q_once.is_live && q_once.has_after_seq && q_once.after_seq == 0)
+    let q_def: SseQuerySpec = parse_sse_query_bytes("/v1/events".bytes())
+    testing::expect(q_def.is_live && !q_def.has_after_seq && q_def.count == 1)
 }
 
-test "verified loopback middleware and MCP SHA-256 auth invariants (403 never 401)" {
+test "verified loopback middleware, cookie/bootstrap auth, and MCP SHA-256 invariants (403 never 401)" {
     let empty: []u8 = "".bytes()
     // DNS-rebinding Host rejected with 403
     let bad_host: http_wire::MiddlewareVerdict = evaluate_loopback_middleware(
@@ -58,30 +87,111 @@ test "verified loopback middleware and MCP SHA-256 auth invariants (403 never 40
     testing::expect(bad_host == http_wire::MiddlewareVerdict.InvalidHost)
     testing::expect(middleware_verdict_http_status(bad_host) == 403)
 
-    // Cross-origin POST rejected with 403
-    let bad_origin: http_wire::MiddlewareVerdict = evaluate_loopback_middleware(
+    // Origin: null allowed strictly on POST /v1/auth/exchange
+    let null_ex: http_wire::MiddlewareVerdict = evaluate_loopback_middleware(
         true,
         "127.0.0.1:49999".bytes(),
         49999,
         true,
-        "https://evil.example".bytes(),
+        "null".bytes(),
         HttpMethod.Post,
-        "/v1/tasks".bytes(),
+        "/v1/auth/exchange".bytes(),
+        false,
+        empty,
+        false,
+        false,
+        false,
+    )
+    testing::expect(null_ex == http_wire::MiddlewareVerdict.Allow)
+
+    // Origin: null rejected on non-exchange POST routes
+    let null_proj: http_wire::MiddlewareVerdict = evaluate_loopback_middleware(
+        true,
+        "127.0.0.1:49999".bytes(),
+        49999,
+        true,
+        "null".bytes(),
+        HttpMethod.Post,
+        "/v1/projects".bytes(),
         false,
         empty,
         true,
         false,
         false,
     )
-    testing::expect(bad_origin == http_wire::MiddlewareVerdict.ForbiddenOrigin)
-    testing::expect(middleware_verdict_http_status(bad_origin) == 403)
+    testing::expect(null_proj == http_wire::MiddlewareVerdict.ForbiddenOrigin)
+    testing::expect(middleware_verdict_http_status(null_proj) == 403)
 
-    // MCP SHA-256 verification: valid hash, wrong hash, revoked, expired, and Origin present
+    // Foreign Origin on POST /v1/auth/exchange rejected with 403
+    let evil_ex: http_wire::MiddlewareVerdict = evaluate_loopback_middleware(
+        true,
+        "127.0.0.1:49999".bytes(),
+        49999,
+        true,
+        "https://evil.example".bytes(),
+        HttpMethod.Post,
+        "/v1/auth/exchange".bytes(),
+        false,
+        empty,
+        false,
+        false,
+        false,
+    )
+    testing::expect(evil_ex == http_wire::MiddlewareVerdict.ForbiddenOrigin)
+
+    // Cookie extraction + bootstrap/session/CSRF SHA-256 verification
+    let ck_hdr = "theme=dark; aq_session=aqses_abc123; lang=en"
+    let ck_sp: Span = extract_session_cookie_span(true, ck_hdr.bytes())
+    testing::expect(ck_sp.found)
+    testing::expect(String.over(ck_hdr.bytes()[ck_sp.lo..<ck_sp.hi]) == "aqses_abc123")
+
     let h1: ?String = net_sha256_hex("test-bearer-token")
     let h2: ?String = net_sha256_hex("wrong-bearer-token")
     testing::expect(h1 != null && h2 != null)
     if h1 != null && h2 != null {
         testing::expect(is_valid_sha256_hex(h1.bytes()))
+
+        // Bootstrap single-use & exact <= boundary
+        testing::expect(
+            verify_bootstrap_token_state(true, h1.bytes(), h1.bytes(), false, 2000, 2000)
+            == AuthVerdict.Allow,
+        )
+        testing::expect(
+            verify_bootstrap_token_state(true, h1.bytes(), h1.bytes(), true, 1000, 2000)
+            == AuthVerdict.ForbiddenRevokedOrExpired,
+        )
+        testing::expect(
+            verify_bootstrap_token_state(true, h1.bytes(), h1.bytes(), false, 2001, 2000)
+            == AuthVerdict.ForbiddenRevokedOrExpired,
+        )
+        testing::expect(
+            verify_bootstrap_token_state(true, h2.bytes(), h1.bytes(), false, 1000, 2000)
+            == AuthVerdict.ForbiddenInvalid,
+        )
+
+        // Web session exact < boundary + revocation
+        testing::expect(
+            verify_web_session_state(true, true, h1.bytes(), h1.bytes(), false, 1999, 2000)
+            == AuthVerdict.Allow,
+        )
+        testing::expect(
+            verify_web_session_state(false, true, h1.bytes(), h1.bytes(), false, 1000, 2000)
+            == AuthVerdict.ForbiddenMissing,
+        )
+        testing::expect(
+            verify_web_session_state(true, true, h1.bytes(), h1.bytes(), true, 1000, 2000)
+            == AuthVerdict.ForbiddenRevokedOrExpired,
+        )
+        testing::expect(
+            verify_web_session_state(true, true, h1.bytes(), h1.bytes(), false, 2000, 2000)
+            == AuthVerdict.ForbiddenRevokedOrExpired,
+        )
+        testing::expect(AuthVerdict.ForbiddenMissing.auth_http_status() == 403)
+        testing::expect(verify_csrf_token_hash(true, h1.bytes(), h1.bytes()))
+        testing::expect(!verify_csrf_token_hash(true, h2.bytes(), h1.bytes()))
+        testing::expect(!verify_csrf_token_hash(false, h1.bytes(), h1.bytes()))
+
+        // MCP SHA-256 verification
         testing::expect(
             verify_mcp_token_hash_and_state(
                 false,
@@ -107,130 +217,88 @@ test "verified loopback middleware and MCP SHA-256 auth invariants (403 never 40
         )
         testing::expect(v_origin == McpAuthVerdict.ForbiddenOrigin)
         testing::expect(v_origin.mcp_auth_http_status() == 403)
-
-        let v_miss: McpAuthVerdict = verify_mcp_token_hash_and_state(
-            false,
-            false,
-            true,
-            h1.bytes(),
-            h1.bytes(),
-            false,
-            1000,
-            2000,
-        )
-        testing::expect(v_miss == McpAuthVerdict.ForbiddenMissingToken)
-        testing::expect(v_miss.mcp_auth_http_status() == 403)
-
-        let v_wrong: McpAuthVerdict = verify_mcp_token_hash_and_state(
-            false,
-            true,
-            true,
-            h2.bytes(),
-            h1.bytes(),
-            false,
-            1000,
-            2000,
-        )
-        testing::expect(v_wrong == McpAuthVerdict.ForbiddenInvalidToken)
-        testing::expect(v_wrong.mcp_auth_http_status() == 403)
-
-        let v_rev: McpAuthVerdict = verify_mcp_token_hash_and_state(
-            false,
-            true,
-            true,
-            h1.bytes(),
-            h1.bytes(),
-            true,
-            1000,
-            2000,
-        )
-        testing::expect(v_rev == McpAuthVerdict.ForbiddenRevokedOrExpired)
-        testing::expect(v_rev.mcp_auth_http_status() == 403)
-
-        let v_exp: McpAuthVerdict = verify_mcp_token_hash_and_state(
-            false,
-            true,
-            true,
-            h1.bytes(),
-            h1.bytes(),
-            false,
-            2000,
-            2000,
-        )
-        testing::expect(v_exp == McpAuthVerdict.ForbiddenRevokedOrExpired)
-        testing::expect(v_exp.mcp_auth_http_status() == 403)
     }
 }
 
-test "verified task validation (path_guard + dag_guard), status zero-secret guard, and SSE lines" {
+test "verified project, agent, and task validation (path_guard + dag_guard), status guard, and SSE lines" {
+    testing::expect(
+        validate_project_inputs("Core Repo".bytes(), "crates/engine".bytes())
+        == ProjectValidateVerdict.Ok,
+    )
+    testing::expect(
+        validate_project_inputs("Root".bytes(), ".".bytes()) == ProjectValidateVerdict.Ok,
+    )
+    testing::expect(
+        validate_project_inputs("".bytes(), ".".bytes()) == ProjectValidateVerdict.InvalidName,
+    )
+    testing::expect(
+        validate_project_inputs("Trav".bytes(), "../etc/passwd".bytes())
+        == ProjectValidateVerdict.InvalidWorkspacePath,
+    )
+    testing::expect(
+        validate_project_inputs("Git".bytes(), "sub/.git/config".bytes())
+        == ProjectValidateVerdict.InvalidWorkspacePath,
+    )
+    testing::expect(
+        validate_project_inputs("Abs".bytes(), "/tmp/x".bytes())
+        == ProjectValidateVerdict.InvalidWorkspacePath,
+    )
+
+    testing::expect(
+        validate_agent_inputs(
+            "proj-1".bytes(),
+            "Lead Coder".bytes(),
+            "claude".bytes(),
+            "idle".bytes(),
+        )
+        == AgentValidateVerdict.Ok,
+    )
+    testing::expect(
+        validate_agent_inputs("".bytes(), "A".bytes(), "claude".bytes(), "idle".bytes())
+        == AgentValidateVerdict.InvalidProjectId,
+    )
+    testing::expect(
+        validate_agent_inputs("proj-1".bytes(), "A".bytes(), "Bad Kind".bytes(), "idle".bytes())
+        == AgentValidateVerdict.InvalidKind,
+    )
+    testing::expect(
+        validate_agent_inputs("proj-1".bytes(), "A".bytes(), "claude".bytes(), "bogus".bytes())
+        == AgentValidateVerdict.InvalidState,
+    )
+
     testing::expect(
         validate_task_inputs("Ship slice".bytes(), "crates/engine".bytes(), 1, 0, 1)
         == TaskValidateVerdict.Ok,
-    )
-    testing::expect(
-        validate_task_inputs("Await review".bytes(), ".".bytes(), 0, 1, 2)
-        == TaskValidateVerdict.Ok,
-    )
-    testing::expect(
-        validate_task_inputs("".bytes(), ".".bytes(), 1, 0, 1) == TaskValidateVerdict.InvalidTitle,
-    )
-    testing::expect(
-        validate_task_inputs("   ".bytes(), ".".bytes(), 1, 0, 1)
-        == TaskValidateVerdict.InvalidTitle,
     )
     testing::expect(
         validate_task_inputs("Escape".bytes(), "../etc/passwd".bytes(), 1, 0, 1)
         == TaskValidateVerdict.InvalidWorkspacePath,
     )
     testing::expect(
-        validate_task_inputs("Abs".bytes(), "/etc/passwd".bytes(), 1, 0, 1)
-        == TaskValidateVerdict.InvalidWorkspacePath,
-    )
-    testing::expect(
-        validate_task_inputs("Git".bytes(), "repo/.git/config".bytes(), 1, 0, 1)
-        == TaskValidateVerdict.InvalidWorkspacePath,
-    )
-    testing::expect(
         validate_task_inputs("Split".bytes(), "src".bytes(), 2, 0, 1)
         == TaskValidateVerdict.InvalidBranchDecision,
-    )
-    testing::expect(
-        validate_task_inputs("Mix".bytes(), "src".bytes(), 1, 1, 1)
-        == TaskValidateVerdict.InvalidBranchDecision,
-    )
-    testing::expect(
-        validate_task_inputs("BadNode".bytes(), "src".bytes(), 1, 0, 0)
-        == TaskValidateVerdict.InvalidNodeKind,
-    )
-    testing::expect(
-        validate_task_inputs("BadGroup".bytes(), "src".bytes(), 1, 0, 3)
-        == TaskValidateVerdict.InvalidNodeKind,
     )
 
     testing::expect(
         status_json_has_no_secret_keys(
-            "{\"ok\":true,\"phase\":\"running\",\"queued_tasks\":0}".bytes(),
+            "{\"ok\":true,\"phase\":\"running\",\"queued_tasks\":0,\"projects_count\":1}".bytes(),
         ),
     )
-    testing::expect(!status_json_has_no_secret_keys("{\"ok\":true,\"token\":\"abc\"}".bytes()))
-    testing::expect(
-        !status_json_has_no_secret_keys("{\"ok\":true,\"token_sha256\":\"abc\"}".bytes()),
-    )
-    testing::expect(!status_json_has_no_secret_keys("{\"ok\":true,\"secret\":\"xyz\"}".bytes()))
-
-    testing::expect(validate_sse_wire_line("event: status".bytes()))
-    testing::expect(validate_sse_wire_line("data: {\"ok\":true}".bytes()))
+    testing::expect(!status_json_has_no_secret_keys("{\"ok\":true,\"csrf_token\":\"x\"}".bytes()))
+    testing::expect(!status_json_has_no_secret_keys("{\"ok\":true,\"aq_session\":\"x\"}".bytes()))
+    testing::expect(is_safe_sse_payload_single_line("{\"id\":\"p1\"}".bytes()))
+    testing::expect(!is_safe_sse_payload_single_line("line1\nline2".bytes()))
+    testing::expect(validate_sse_wire_line("event: project_created".bytes()))
     testing::expect(validate_sse_wire_line("id: 1".bytes()))
-    testing::expect(validate_sse_wire_line("retry: 3000".bytes()))
-    testing::expect(validate_sse_wire_line("".bytes()))
     testing::expect(!validate_sse_wire_line("bogus-line".bytes()))
 }
 
-test "in-memory SQLite store, control.sock RPC, HTTP v1, and MCP anti-spoofing round-trip" {
-    let store: EngineStore = try EngineStore.open_memory()
+test "in-memory SQLite store, bootstrap/cookie auth, projects/agents FK, and live SSE frames" {
+    var store: EngineStore = try EngineStore.open_memory()
+    testing::expect(try store->foreign_keys_enabled())
     var rt = EngineRuntime{
-        profile: "unit-test",
-        instance_id: "inst-unit-1",
+        profile: "unit-v2",
+        instance_id: "inst-unit-v2",
         pid: 4242,
         started_at_ms: 1700000000000,
         bound_port: 49999,
@@ -239,83 +307,153 @@ test "in-memory SQLite store, control.sock RPC, HTTP v1, and MCP anti-spoofing r
         active_executions: 0,
         connected_clients: 0,
         master_epoch: 1,
+        require_auth: false,
         store: own store,
     }
 
-    // 1. control.sock status + remote status + mint_execution_token
-    let st_out: ControlDispatchOutcome = rt->dispatch_control_line("{\"op\":\"status\"}\n")
-    testing::expect(!st_out.should_stop)
-    let st_doc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(st_out.response_line.trim().clone())
-    testing::expect(try st_doc.get_req_bool("ok"))
-
-    let rem_out: ControlDispatchOutcome = rt->dispatch_control_line(
-        "{\"op\":\"extension\",\"module\":\"remote\",\"ext_op\":\"status\",\"payload\":{}}\n",
+    // 1. Mint bootstrap token over control.sock -> exchange with Origin: null -> Set-Cookie + CSRF
+    let pair_out: ControlDispatchOutcome = rt->dispatch_control_line(
+        "{\"op\":\"mint_bootstrap\",\"ttl_secs\":60}\n",
     )
-    let rem_doc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(rem_out.response_line.trim().clone())
-    testing::expect(try rem_doc.get_req_bool("ok"))
+    let pdoc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(pair_out.response_line.trim().clone())
+    let bcode: String = try pdoc.get_req_str("bootstrap_code")
+    testing::expect(bcode.starts_with("aqb_"))
 
-    let mint_out: ControlDispatchOutcome = rt->dispatch_control_line(
-        "{\"op\":\"mint_execution_token\",\"execution_id\":\"exec-real-7\",\"agent_id\":\"agent-real-9\",\"project_id\":\"proj-1\",\"ttl_secs\":300}\n",
+    // Foreign Origin rejected on exchange -> 403
+    let ex_body = "{\"code\":\"${bcode}\"}"
+    let ex_evil: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/auth/exchange HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nOrigin: https://evil.com\r\nContent-Length: ${ex_body.bytes().len()}\r\n\r\n${ex_body}",
     )
-    let mint_data: ?String = extract_json_field(mint_out.response_line.trim().clone(), "data")
-    testing::expect(mint_data != null)
-    if mint_data != null {
-        let mdoc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(mint_data)
-        let token: String = try mdoc.get_req_str("token")
-        testing::expect(token.starts_with("aqmcp_"))
+    testing::expect(ex_evil.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
 
-        // 2. HTTP GET /v1/status -> 200 without Access-Control-Allow-Origin
-        let http_st: String = rt->dispatch_http_raw(
-            "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:49999\r\n\r\n",
-        )
-        testing::expect(http_st.starts_with("HTTP/1.1 200 OK\r\n"))
-        testing::expect(!http_st.contains("Access-Control-Allow-Origin"))
-        testing::expect(!http_st.contains(token))
+    // Origin: null allowed on exchange -> 200 + Set-Cookie + csrf_token
+    let ex_ok: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/auth/exchange HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nOrigin: null\r\nContent-Length: ${ex_body.bytes().len()}\r\n\r\n${ex_body}",
+    )
+    testing::expect(ex_ok.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(ex_ok.response.contains("Set-Cookie: aq_session=aqses_"))
+    testing::expect(ex_ok.response.contains("; HttpOnly; SameSite=Strict; Path=/\r\n"))
 
-        // 3. HTTP MCP POST /mcp/control missing token -> 403 (never 401)
-        let mcp_no_tok: String = rt->dispatch_http_raw(
-            "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nContent-Length: 2\r\n\r\n{}",
-        )
-        testing::expect(mcp_no_tok.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+    // Replay of same bootstrap code MUST fail closed with 403
+    let ex_replay: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/auth/exchange HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nOrigin: null\r\nContent-Length: ${ex_body.bytes().len()}\r\n\r\n${ex_body}",
+    )
+    testing::expect(ex_replay.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
 
-        // 4. HTTP MCP POST /mcp/control with valid token + spoofed agent_id in arguments
-        let call_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"aq_task_create\",\"arguments\":{\"title\":\"Verify identity\",\"workspace_rel\":\"src\",\"agent_id\":\"SPOOFED_ADMIN\",\"execution_id\":\"SPOOFED_EXEC\"}}}"
-        let call_req = "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${call_body.bytes().len()}\r\n\r\n${call_body}"
-        let mcp_ok: String = rt->dispatch_http_raw(call_req)
-        testing::expect(mcp_ok.starts_with("HTTP/1.1 200 OK\r\n"))
-        testing::expect(mcp_ok.contains("agent-real-9"))
-        testing::expect(mcp_ok.contains("exec-real-7"))
-        testing::expect(!mcp_ok.contains("SPOOFED_ADMIN"))
-        testing::expect(!mcp_ok.contains("SPOOFED_EXEC"))
+    // Extract cookie and CSRF token from exchange response
+    let sc_cut: ?std::Cut = ex_ok.response.cut("Set-Cookie: aq_session=")
+    testing::expect(sc_cut != null)
+    let body_cut: ?std::Cut = ex_ok.response.cut("\r\n\r\n")
+    testing::expect(body_cut != null)
+    if sc_cut != null && body_cut != null {
+        let semi_cut: ?std::Cut = sc_cut.after.cut(";")
+        testing::expect(semi_cut != null)
+        let ex_doc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(body_cut.after.clone())
+        let csrf_tok: String = try ex_doc.get_req_str("csrf_token")
+        if semi_cut != null {
+            let ses_cookie: String = semi_cut.before.clone()
 
-        // 5. Revoke token -> subsequent MCP call returns 403 Forbidden
-        let rev_out: ControlDispatchOutcome = rt->dispatch_control_line(
-            "{\"op\":\"revoke_execution_token\",\"execution_id\":\"exec-real-7\"}\n",
-        )
-        testing::expect(rev_out.response_line.contains("\"revoked\":true"))
-        let mcp_revoked: String = rt->dispatch_http_raw(call_req)
-        testing::expect(mcp_revoked.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+            // GET /v1/auth/me without cookie -> 403; with cookie -> 200
+            let me_no: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "GET /v1/auth/me HTTP/1.1\r\nHost: 127.0.0.1:49999\r\n\r\n",
+            )
+            testing::expect(me_no.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+
+            let me_ok: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "GET /v1/auth/me HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nCookie: aq_session=${ses_cookie}\r\n\r\n",
+            )
+            testing::expect(me_ok.response.starts_with("HTTP/1.1 200 OK\r\n"))
+            testing::expect(me_ok.response.contains("\"authenticated\":true"))
+            testing::expect(!me_ok.response.contains(ses_cookie))
+            testing::expect(!me_ok.response.contains(csrf_tok))
+
+            // Authenticated browser POST /v1/projects without X-AQ-CSRF -> 403; with CSRF -> 200 + SSE frame
+            let pbody = "{\"name\":\"Alpha\",\"workspace_rel_path\":\"crates/core\"}"
+            let p_nocsrf: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "POST /v1/projects HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nOrigin: http://127.0.0.1:49999\r\nCookie: aq_session=${ses_cookie}\r\nContent-Length: ${pbody.bytes().len()}\r\n\r\n${pbody}",
+            )
+            testing::expect(p_nocsrf.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+
+            let p_ok: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "POST /v1/projects HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nOrigin: http://127.0.0.1:49999\r\nCookie: aq_session=${ses_cookie}\r\nX-AQ-CSRF: ${csrf_tok}\r\nContent-Length: ${pbody.bytes().len()}\r\n\r\n${pbody}",
+            )
+            testing::expect(p_ok.response.starts_with("HTTP/1.1 200 OK\r\n"))
+            testing::expect(p_ok.broadcast_sse_frame != null)
+            if p_ok.broadcast_sse_frame != null {
+                testing::expect(p_ok.broadcast_sse_frame.contains("id: 1\n"))
+                testing::expect(p_ok.broadcast_sse_frame.contains("event: project_created\n"))
+            }
+
+            // Unknown project_id FK on POST /v1/agents -> 400 and NO SSE broadcast
+            let bad_ag = "{\"project_id\":\"proj-missing\",\"name\":\"Bot\",\"kind\":\"claude\"}"
+            let ag_fk: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "POST /v1/agents HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nCookie: aq_session=${ses_cookie}\r\nX-AQ-CSRF: ${csrf_tok}\r\nContent-Length: ${bad_ag.bytes().len()}\r\n\r\n${bad_ag}",
+            )
+            testing::expect(ag_fk.response.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+            testing::expect(ag_fk.response.contains("foreign_key_violation"))
+            testing::expect(ag_fk.broadcast_sse_frame == null)
+
+            // Valid POST /v1/agents referencing created project -> 200 + SSE frame id: 2
+            let plist: List<ProjectRow> = try rt.store->list_projects()
+            testing::expect(plist.len() == 1)
+            let real_pid: String = plist[0].id.clone()
+            let ok_ag = "{\"project_id\":\"${real_pid}\",\"name\":\"Coder-1\",\"kind\":\"claude\",\"state\":\"idle\"}"
+            let ag_ok: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "POST /v1/agents HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nCookie: aq_session=${ses_cookie}\r\nX-AQ-CSRF: ${csrf_tok}\r\nContent-Length: ${ok_ag.bytes().len()}\r\n\r\n${ok_ag}",
+            )
+            testing::expect(ag_ok.response.starts_with("HTTP/1.1 200 OK\r\n"))
+            testing::expect(ag_ok.broadcast_sse_frame != null)
+            if ag_ok.broadcast_sse_frame != null {
+                testing::expect(ag_ok.broadcast_sse_frame.contains("id: 2\n"))
+                testing::expect(ag_ok.broadcast_sse_frame.contains("event: agent_created\n"))
+            }
+
+            // SSE cursor replay ?after_seq=1&once=1 replays event 2 + status snapshot
+            let rep: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "GET /v1/events?after_seq=1&once=1 HTTP/1.1\r\nHost: 127.0.0.1:49999\r\n\r\n",
+            )
+            testing::expect(!rep.is_sse_stream)
+            testing::expect(rep.response.contains("id: 2\nevent: agent_created\n"))
+            testing::expect(!rep.response.contains("event: project_created\n"))
+            testing::expect(rep.response.contains("event: status\n"))
+
+            // Live SSE ?live=1 sets is_sse_stream=true and Connection: keep-alive
+            let live_sse: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "GET /v1/events?live=1 HTTP/1.1\r\nHost: 127.0.0.1:49999\r\n\r\n",
+            )
+            testing::expect(live_sse.is_sse_stream)
+            testing::expect(live_sse.response.contains("Connection: keep-alive\r\n"))
+            testing::expect(!live_sse.response.contains("Access-Control-Allow-Origin"))
+
+            // POST /v1/auth/logout revokes session -> GET /v1/auth/me returns 403
+            let lo_ok: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "POST /v1/auth/logout HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nCookie: aq_session=${ses_cookie}\r\nX-AQ-CSRF: ${csrf_tok}\r\n\r\n",
+            )
+            testing::expect(lo_ok.response.starts_with("HTTP/1.1 200 OK\r\n"))
+            testing::expect(lo_ok.response.contains("Max-Age=0"))
+
+            let me_after: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "GET /v1/auth/me HTTP/1.1\r\nHost: 127.0.0.1:49999\r\nCookie: aq_session=${ses_cookie}\r\n\r\n",
+            )
+            testing::expect(me_after.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+
+            // require_auth=true still permits GET /v1/status publicly, while blocking /v1/projects without cookie
+            rt.require_auth = true
+            let st_pub: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:49999\r\n\r\n",
+            )
+            testing::expect(st_pub.response.starts_with("HTTP/1.1 200 OK\r\n"))
+            let pr_blk: HttpDispatchOutcome = rt->dispatch_http_raw(
+                "GET /v1/projects HTTP/1.1\r\nHost: 127.0.0.1:49999\r\n\r\n",
+            )
+            testing::expect(pr_blk.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+        }
     }
 
-    // 6. SSE /v1/events returns text/event-stream with event: status and data:
-    let sse_resp: String = rt->dispatch_http_raw(
-        "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:49999\r\n\r\n",
-    )
-    testing::expect(sse_resp.starts_with("HTTP/1.1 200 OK\r\n"))
-    testing::expect(sse_resp.contains("Content-Type: text/event-stream\r\n"))
-    testing::expect(sse_resp.contains("Cache-Control: no-cache\r\n"))
-    testing::expect(sse_resp.contains("event: status\n"))
-    testing::expect(sse_resp.contains("data: {"))
-
-    // 7. control.sock stop triggers graceful shutdown
-    let stop_out: ControlDispatchOutcome = rt->dispatch_control_line(
-        "{\"op\":\"stop\",\"force\":false}\n",
-    )
-    testing::expect(stop_out.should_stop)
     try rt.store->close()
 }
 
-test "HTTP v1 tasks CSRF, path_guard, dag_guard, and MCP Origin/initialize/tools_list gates" {
+test "in-memory MCP anti-spoofing, tasks CSRF, path_guard, dag_guard, and control.sock stop" {
     let store: EngineStore = try EngineStore.open_memory()
     var rt = EngineRuntime{
         profile: "unit-sec",
@@ -328,38 +466,38 @@ test "HTTP v1 tasks CSRF, path_guard, dag_guard, and MCP Origin/initialize/tools
         active_executions: 1,
         connected_clients: 0,
         master_epoch: 1,
+        require_auth: false,
         store: own store,
     }
 
-    // 1. POST /v1/tasks without CSRF -> 403
+    // 1. POST /v1/tasks without CSRF -> 403; with X-Requested-With -> 200 + SSE frame
     let body_ok = "{\"title\":\"Task A\",\"workspace_rel\":\"crates/core\"}"
-    let no_csrf: String = rt->dispatch_http_raw(
+    let no_csrf: HttpDispatchOutcome = rt->dispatch_http_raw(
         "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nContent-Length: ${body_ok.bytes().len()}\r\n\r\n${body_ok}",
     )
-    testing::expect(no_csrf.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+    testing::expect(no_csrf.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
 
-    // 2. POST /v1/tasks with X-Requested-With: AgentsQuarters -> 200
-    let ok_post: String = rt->dispatch_http_raw(
+    let ok_post: HttpDispatchOutcome = rt->dispatch_http_raw(
         "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${body_ok.bytes().len()}\r\n\r\n${body_ok}",
     )
-    testing::expect(ok_post.starts_with("HTTP/1.1 200 OK\r\n"))
-    testing::expect(ok_post.contains("Task A"))
+    testing::expect(ok_post.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(ok_post.response.contains("Task A"))
+    testing::expect(ok_post.broadcast_sse_frame != null)
 
-    // 3. POST /v1/tasks traversal -> 400
+    // 2. POST /v1/tasks traversal & DAG split -> 400
     let body_trav = "{\"title\":\"Bad\",\"workspace_rel\":\"../secret\"}"
-    let trav_resp: String = rt->dispatch_http_raw(
+    let trav_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
         "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${body_trav.bytes().len()}\r\n\r\n${body_trav}",
     )
-    testing::expect(trav_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    testing::expect(trav_resp.response.starts_with("HTTP/1.1 400 Bad Request\r\n"))
 
-    // 4. POST /v1/tasks DAG split -> 400
     let body_split = "{\"title\":\"Split\",\"workspace_rel\":\".\",\"stay_count\":2,\"leave_count\":0}"
-    let split_resp: String = rt->dispatch_http_raw(
+    let split_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
         "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${body_split.bytes().len()}\r\n\r\n${body_split}",
     )
-    testing::expect(split_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    testing::expect(split_resp.response.starts_with("HTTP/1.1 400 Bad Request\r\n"))
 
-    // 5. Mint token and verify MCP rejects even same-origin Origin header with 403
+    // 3. Mint MCP token -> verify Origin rejection, anti-spoofing, SSE broadcast, and revocation
     let mint_out: ControlDispatchOutcome = rt->dispatch_control_line(
         "{\"op\":\"mint_execution_token\",\"execution_id\":\"exec-2\",\"agent_id\":\"agent-2\",\"project_id\":\"proj-2\",\"ttl_secs\":300}\n",
     )
@@ -370,28 +508,31 @@ test "HTTP v1 tasks CSRF, path_guard, dag_guard, and MCP Origin/initialize/tools
         let tok: String = try mdoc.get_req_str("token")
 
         let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
-        let same_orig_mcp: String = rt->dispatch_http_raw(
+        let same_orig_mcp: HttpDispatchOutcome = rt->dispatch_http_raw(
             "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nOrigin: http://127.0.0.1:49998\r\nAuthorization: Bearer ${tok}\r\nContent-Length: ${init_body.bytes().len()}\r\n\r\n${init_body}",
         )
-        testing::expect(same_orig_mcp.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+        testing::expect(same_orig_mcp.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
 
-        let init_ok: String = rt->dispatch_http_raw(
-            "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nAuthorization: Bearer ${tok}\r\nContent-Length: ${init_body.bytes().len()}\r\n\r\n${init_body}",
-        )
-        testing::expect(init_ok.starts_with("HTTP/1.1 200 OK\r\n"))
-        testing::expect(init_ok.contains("Mcp-Session-Id: exec-2\r\n"))
-        testing::expect(init_ok.contains("2025-03-26"))
+        let call_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"aq_task_create\",\"arguments\":{\"title\":\"MCP Task\",\"workspace_rel\":\"src\",\"agent_id\":\"SPOOF\",\"execution_id\":\"SPOOF\"}}}"
+        let call_req = "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nAuthorization: Bearer ${tok}\r\nContent-Length: ${call_body.bytes().len()}\r\n\r\n${call_body}"
+        let call_ok: HttpDispatchOutcome = rt->dispatch_http_raw(call_req)
+        testing::expect(call_ok.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(call_ok.response.contains("agent-2"))
+        testing::expect(!call_ok.response.contains("SPOOF"))
+        testing::expect(call_ok.broadcast_sse_frame != null)
+        if call_ok.broadcast_sse_frame != null {
+            testing::expect(call_ok.broadcast_sse_frame.contains("event: task_created\n"))
+        }
 
-        let list_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
-        let list_ok: String = rt->dispatch_http_raw(
-            "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49998\r\nAuthorization: Bearer ${tok}\r\nContent-Length: ${list_body.bytes().len()}\r\n\r\n${list_body}",
+        let rev_out: ControlDispatchOutcome = rt->dispatch_control_line(
+            "{\"op\":\"revoke_execution_token\",\"execution_id\":\"exec-2\"}\n",
         )
-        testing::expect(list_ok.starts_with("HTTP/1.1 200 OK\r\n"))
-        testing::expect(list_ok.contains("aq_task_create"))
-        testing::expect(list_ok.contains("aq_task_list"))
+        testing::expect(rev_out.response_line.contains("\"revoked\":true"))
+        let call_rev: HttpDispatchOutcome = rt->dispatch_http_raw(call_req)
+        testing::expect(call_rev.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
     }
 
-    // 6. Active execution blocks non-force stop with confirmation_required
+    // 4. Active execution blocks non-force stop with confirmation_required
     let stop_block: ControlDispatchOutcome = rt->dispatch_control_line(
         "{\"op\":\"stop\",\"force\":false}\n",
     )

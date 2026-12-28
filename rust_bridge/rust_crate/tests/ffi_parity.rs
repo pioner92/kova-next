@@ -1512,8 +1512,8 @@ fn abi_v12_batch10_looks_output_plain_linter_settings_tool_args() {
 fn abi_v13_batch11_search_likeness_ideas_missing_links_notices_router() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 13);
-    assert_eq!(abi_version(), 13);
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert!(abi_version() >= 13);
 
     // 1. app_map/search.rs (f64 + suffix stem + stop words)
     assert_eq!(app_map_stem_len("running"), 4);
@@ -1641,4 +1641,163 @@ fn abi_v13_batch11_search_likeness_ideas_missing_links_notices_router() {
         team_router_validate_message(false, false, true, true, false, false, true),
         TeamMessageRouteVerdict::Allowed
     );
+}
+
+#[test]
+fn abi_v14_batch12_documents_secrets_folders_variables_memory_lessons_roles_closing_hub() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(EXPECTED_ABI_VERSION, 14);
+    assert_eq!(abi_version(), 14);
+
+    // 1. ops/documents.rs
+    assert_eq!(doc_scope_from_str_tag("app"), Some(0));
+    assert_eq!(doc_scope_from_str_tag("project"), Some(1));
+    assert_eq!(doc_scope_from_str_tag("global"), None);
+    assert_eq!(doc_mime_from_str_tag("markdown"), Some(0));
+    assert_eq!(doc_mime_from_str_tag("other"), Some(6));
+    assert_eq!(doc_mime_from_str_tag("unknown"), None);
+    assert_eq!(classify_document_mime_tag("docs/a.MDX"), 0);
+    assert_eq!(classify_document_mime_tag(".gitignore"), 6);
+    assert_eq!(shown_media_type_tag("site/Page.HTML"), Some(0));
+    assert_eq!(shown_media_type_tag("a.md"), None);
+    assert_eq!(
+        validate_document_title_trimmed(""),
+        CharLimitVerdict {
+            status: CharLimitStatus::Empty,
+            char_count: 0,
+        }
+    );
+    assert_eq!(
+        validate_document_title_trimmed("café"),
+        CharLimitVerdict {
+            status: CharLimitStatus::Ok,
+            char_count: 4,
+        }
+    );
+
+    // 2. ops/secrets.rs (CM-84 / CM-85)
+    assert_eq!(secret_scope_from_str_tag("global"), Some(0));
+    assert_eq!(secret_scope_from_str_tag("project"), Some(1));
+    assert_eq!(secret_scope_from_str_tag("other"), None);
+    assert_eq!(is_sensitive_path_checked("~/.ssh/config"), Some(true));
+    assert_eq!(
+        is_sensitive_path_checked("home/.config/gh/hosts.yml"),
+        Some(true)
+    );
+    assert_eq!(
+        is_sensitive_path_checked("web/locales/en/auth.json"),
+        Some(false)
+    );
+    assert_eq!(is_sensitive_path_checked("templates/.env"), Some(true));
+    assert_eq!(
+        is_sensitive_path_checked(&"x".repeat(600)),
+        None,
+        "filenames > 512B cleanly request fallback"
+    );
+
+    // 3. ops/command_folders.rs
+    assert_eq!(
+        command_folder_find_verdict(2, true),
+        CommandFolderFindVerdict::AmbiguousPathVsName
+    );
+    assert_eq!(
+        command_folder_overflow(35),
+        ListOverflowPlan { named: 30, more: 5 }
+    );
+    assert_eq!(
+        command_folder_place_verdict(false, true, true, true, false),
+        CommandFolderPlaceVerdict::SelfCycle
+    );
+
+    // 4. variables.rs
+    assert_eq!(variable_to_tag(true, false), VariableToTag::Proposed);
+    assert_eq!(variable_to_tag(false, false), VariableToTag::Written);
+    assert_eq!(variable_to_tag(true, true), VariableToTag::Nothing);
+    assert_eq!(variable_without_number_len("API_KEY20"), 7);
+    assert!(variable_sounds_secret("accessToken"));
+    assert!(variable_sounds_secret("JWTToken"));
+    assert!(!variable_sounds_secret("MAX_TOKENS"));
+    assert!(!variable_sounds_secret("MONKEY2"));
+    assert_eq!(
+        variable_keep_field_action("name", 2, true),
+        VariableKeepFieldAction::KeepString
+    );
+    assert_eq!(
+        variable_keep_field_action("extra", 0, false),
+        VariableKeepFieldAction::RedactBoth
+    );
+
+    // 5. knowledge/memory_text.rs
+    assert_eq!(utf8_first_chars_end("aé!", 2), 3);
+    assert_eq!(utf8_last_chars_start("aé!", 2), 1);
+    assert_eq!(
+        memory_edit_find_unique("aaa", "aa"),
+        MemoryEditFind::Ambiguous
+    );
+    assert_eq!(
+        memory_edit_find_unique("hello world", "world"),
+        MemoryEditFind::Unique(6)
+    );
+    assert_eq!(memory_around_plan("hi", 2, 1), None);
+    let plan = memory_around_plan("hello world", 6, 11).unwrap();
+    assert!(!plan.elided && plan.before_start == 0 && plan.after_end == 11);
+    assert_eq!(
+        memory_beginning_cut("short"),
+        MemoryBeginningCut {
+            shown_end: 5,
+            truncated: false,
+        }
+    );
+
+    // 6. knowledge/render.rs & knowledge/lessons.rs
+    assert!(is_lessons_note("global/conventions", "user-lessons"));
+    assert!(!is_lessons_note("project/conventions", "user-lessons"));
+    assert!(lesson_matches_render(1, 1, true));
+    assert!(!lesson_matches_render(99, 1, true));
+    assert!(lesson_validate_excerpts_count(2));
+    assert!(!lesson_validate_excerpts_count(3));
+    assert!(lesson_time_counts(1, Some(100), 101));
+    assert!(!lesson_time_counts(1, Some(100), 100));
+    assert!(!lesson_time_counts(99, None, 100));
+    assert_eq!(
+        lesson_suggest_plan(0, 1, 0, true, 2),
+        Some(LessonSuggestPlan {
+            target_is_repeats: false,
+            next_recurrence: 2,
+            next_repeats: 0,
+        })
+    );
+    assert_eq!(lesson_suggest_plan(99, 1, 0, false, 1), None);
+    assert!(lesson_decide_applies(0, 1));
+    assert!(!lesson_decide_applies(99, 1));
+    assert!(lesson_known_rank(true, 1) < lesson_known_rank(true, 0));
+
+    // 7. roles/{usage,own}.rs, closing.rs, hub/{rules,template_setup}.rs
+    assert!(role_use_is_agent(0));
+    assert!(!role_use_is_agent(99));
+    assert_eq!(
+        role_uses_overflow(15),
+        ListOverflowPlan { named: 10, more: 5 }
+    );
+    assert_eq!(
+        role_refuse_edit_verdict(1, false, false, true),
+        RoleRefuseEditVerdict::OtherProjectUse
+    );
+    assert!(role_check_points_count(20));
+    assert!(!role_check_point_trimmed("a\u{0085}b"));
+    assert!(role_check_point_trimmed("a\u{00a0}b"));
+    assert_eq!(
+        role_check_portrait(3, false),
+        RolePortraitVerdict::RefuseTemplate
+    );
+    assert!(closing_refuse_return(3));
+    assert!(!closing_refuse_return(99));
+    assert!(closing_has_something_to_save(5, 4));
+    assert!(!closing_has_something_to_save(4, 4));
+    assert!(hub_template_desc_ok("good"));
+    assert_eq!(hub_utilisation_total_ms(u64::MAX, 10), u64::MAX);
+    assert_eq!(hub_utilisation_percent_x10(1.0, 2.0), 500.0);
+    assert!(hub_template_is_exact_secret_ref("{{secret:API_KEY}}"));
+    assert!(!hub_template_is_exact_secret_ref("{{secret: API_KEY}}"));
 }

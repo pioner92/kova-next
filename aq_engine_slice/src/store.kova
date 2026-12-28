@@ -1,15 +1,33 @@
 //! SQLite WAL persistence layer for `aq_engine_slice` built on `libs/sqlite` and linear `TxToken`.
 //!
-//! Stores tasks, journal events, and SHA-256-hashed MCP execution tokens (never plaintext secrets).
+//! Stores projects, agents (with enforced `PRAGMA foreign_keys = ON`), tasks, durable
+//! `journal_events`, and SHA-256-hashed bootstrap/web-session/MCP tokens (ZERO plaintext secrets).
 
 import sqlite
 import std
+import yyjson
 
 pub enum StoreError implements std::Error, std::Equality {
     Sql,
     Constraint,
     InvalidInput,
     NotFound,
+}
+
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    pub workspace_rel_path: String,
+    pub created_at_ms: u64,
+}
+
+pub struct AgentRow {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub kind: String,
+    pub state: String,
+    pub created_at_ms: u64,
 }
 
 pub struct TaskRow {
@@ -23,6 +41,28 @@ pub struct TaskRow {
     pub created_at_ms: u64,
 }
 
+pub struct JournalEventRow {
+    pub seq: u64,
+    pub event_type: String,
+    pub payload_json: String,
+    pub created_at_ms: u64,
+}
+
+pub struct ProjectCreateResult {
+    pub project: ProjectRow,
+    pub event: JournalEventRow,
+}
+
+pub struct AgentCreateResult {
+    pub agent: AgentRow,
+    pub event: JournalEventRow,
+}
+
+pub struct TaskCreateResult {
+    pub task: TaskRow,
+    pub event: JournalEventRow,
+}
+
 pub struct TokenRow {
     pub token_sha256: String,
     pub execution_id: String,
@@ -32,8 +72,18 @@ pub struct TokenRow {
     pub expires_at_ms: u64,
 }
 
+pub struct WebSessionRow {
+    pub session_id: String,
+    pub token_sha256: String,
+    pub csrf_sha256: String,
+    pub revoked: bool,
+    pub expires_at_ms: u64,
+}
+
 pub struct EngineStore {
     pub db: sqlite::Db,
+    pub project_counter: u64,
+    pub agent_counter: u64,
     pub task_counter: u64,
 }
 
@@ -62,15 +112,74 @@ pub fn node_kind_name(tag: u8) String {
 }
 
 //@ effects c
+pub fn (p: ProjectRow).format_project_json() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{}"
+    }
+    w->set_str("id", p.id)
+    w->set_str("name", p.name)
+    w->set_str("workspace_rel_path", p.workspace_rel_path)
+    w->set_u64("created_at_ms", p.created_at_ms)
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn (a: AgentRow).format_agent_json() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{}"
+    }
+    w->set_str("id", a.id)
+    w->set_str("project_id", a.project_id)
+    w->set_str("name", a.name)
+    w->set_str("kind", a.kind)
+    w->set_str("state", a.state)
+    w->set_u64("created_at_ms", a.created_at_ms)
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn (t: TaskRow).format_task_json() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{}"
+    }
+    w->set_str("id", t.id)
+    w->set_str("title", t.title)
+    w->set_str("workspace_rel", t.workspace_rel)
+    w->set_str("node_kind", t.node_kind)
+    w->set_str("status", t.status)
+    w->set_opt_str("created_by_exec_id", t.created_by_exec_id)
+    w->set_opt_str("created_by_agent_id", t.created_by_agent_id)
+    w->set_u64("created_at_ms", t.created_at_ms)
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{}"
+    }
+    return out
+}
+
+//@ effects c
 pub fn EngineStore.open(path: String) EngineStore!StoreError {
     let opened: sqlite::Db!sqlite::SqlError = sqlite::Db.open(path)
     if opened.error != null {
         return map_sql_err(opened.error)
     }
-    var store = EngineStore{ db: own opened, task_counter: 0 }
+    var store = EngineStore{ db: own opened, project_counter: 0, agent_counter: 0, task_counter: 0 }
+    try store->exec_sql("PRAGMA foreign_keys = ON;")
     try store->migrate()
-    let existing: u64 = try store->count_tasks()
-    store.task_counter = existing
+    store.project_counter = try store->count_projects()
+    store.agent_counter = try store->count_agents()
+    store.task_counter = try store->count_tasks()
     return store
 }
 
@@ -166,6 +275,21 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            workspace_rel_path TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agents (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'idle',
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agents_project_id ON agents(project_id);
         CREATE TABLE IF NOT EXISTS tasks (
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -185,14 +309,27 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
             expires_at_ms INTEGER NOT NULL,
             created_at_ms INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS bootstrap_tokens (
+            token_sha256 TEXT PRIMARY KEY,
+            expires_at_ms INTEGER NOT NULL,
+            consumed INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS web_sessions (
+            session_id TEXT PRIMARY KEY,
+            token_sha256 TEXT NOT NULL UNIQUE,
+            csrf_sha256 TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            expires_at_ms INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS journal_events (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            kind TEXT NOT NULL,
-            entity_id TEXT NOT NULL,
-            actor_id TEXT NOT NULL,
-            ts_ms INTEGER NOT NULL
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
         );
-        INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1');
+        INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '2');
         """)
 }
 
@@ -210,6 +347,218 @@ pub fn (s: mut EngineStore)->migrate() !StoreError {
         return map_sql_err(com.error)
     }
 }
+
+// --- Bootstrap Tokens & Web Cookie Sessions (SHA-256 only, ZERO plaintext in DB) ---
+
+//@ effects c
+fn (s: mut EngineStore)->insert_bootstrap_tx(
+    token_sha256: String,
+    expires_at_ms: u64,
+    now_ms: u64,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO bootstrap_tokens(token_sha256, expires_at_ms, consumed, created_at_ms) VALUES (?1, ?2, 0, ?3)",
+    )
+    try bind_text(mut st, 1, token_sha256)
+    try bind_i64(mut st, 2, i64(expires_at_ms))
+    try bind_i64(mut st, 3, i64(now_ms))
+    try step_stmt(mut st)
+}
+
+/// Persists ONLY the SHA-256 hex digest of a single-use bootstrap pairing token.
+//@ effects c
+pub fn (s: mut EngineStore)->insert_bootstrap_token_hash(
+    token_sha256: String,
+    expires_at_ms: u64,
+    now_ms: u64,
+) !StoreError {
+    if !is_valid_sha256_hex(token_sha256.bytes()) {
+        return StoreError.InvalidInput
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: !StoreError = s->insert_bootstrap_tx(token_sha256, expires_at_ms, now_ms)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->exchange_bootstrap_tx(
+    code_sha256: String,
+    session_id: String,
+    session_sha256: String,
+    csrf_sha256: String,
+    session_expires_at_ms: u64,
+    now_ms: u64,
+) AuthVerdict!StoreError {
+    var qst: sqlite::Stmt = try s->prep(
+        "SELECT token_sha256, expires_at_ms, consumed FROM bootstrap_tokens WHERE token_sha256 = ?1",
+    )
+    try bind_text(mut qst, 1, code_sha256)
+    let st_status: sqlite::StepStatus = try step_stmt(mut qst)
+
+    var row_found: bool = false
+    var stored_hash: String = "0000000000000000000000000000000000000000000000000000000000000000"
+    var exp_u: u64 = 0
+    var consumed: bool = true
+    if st_status == sqlite::StepStatus.Row {
+        row_found = true
+        stored_hash = qst->col_text(0)
+        let exp_i: i64 = qst->col_i64(1)
+        if exp_i > 0 {
+            exp_u = u64(exp_i)
+        }
+        consumed = qst->col_i64(2) != 0
+    }
+
+    let verdict: AuthVerdict = verify_bootstrap_token_state(
+        row_found,
+        code_sha256.bytes(),
+        stored_hash.bytes(),
+        consumed,
+        now_ms,
+        exp_u,
+    )
+    if verdict != AuthVerdict.Allow {
+        return verdict
+    }
+
+    // Atomically mark bootstrap token consumed (replay guard).
+    var ust: sqlite::Stmt = try s->prep(
+        "UPDATE bootstrap_tokens SET consumed = 1 WHERE token_sha256 = ?1 AND consumed = 0",
+    )
+    try bind_text(mut ust, 1, code_sha256)
+    try step_stmt(mut ust)
+    if s.db->changes() != 1 {
+        return AuthVerdict.ForbiddenRevokedOrExpired
+    }
+
+    // Insert SHA-256-hashed web session + SHA-256-hashed CSRF token.
+    var ist: sqlite::Stmt = try s->prep(
+        "INSERT INTO web_sessions(session_id, token_sha256, csrf_sha256, revoked, expires_at_ms, created_at_ms) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+    )
+    try bind_text(mut ist, 1, session_id)
+    try bind_text(mut ist, 2, session_sha256)
+    try bind_text(mut ist, 3, csrf_sha256)
+    try bind_i64(mut ist, 4, i64(session_expires_at_ms))
+    try bind_i64(mut ist, 5, i64(now_ms))
+    try step_stmt(mut ist)
+    return AuthVerdict.Allow
+}
+
+/// Atomically consumes a single-use bootstrap token and creates a SHA-256-hashed web session
+/// inside ONE `BEGIN IMMEDIATE` linear `TxToken` transaction.
+//@ effects c
+pub fn (s: mut EngineStore)->consume_bootstrap_and_create_session(
+    code_sha256: String,
+    session_id: String,
+    session_sha256: String,
+    csrf_sha256: String,
+    session_expires_at_ms: u64,
+    now_ms: u64,
+) AuthVerdict!StoreError {
+    if (
+        !is_valid_sha256_hex(code_sha256.bytes())
+        || !is_valid_sha256_hex(session_sha256.bytes())
+        || !is_valid_sha256_hex(csrf_sha256.bytes())
+    ) {
+        return AuthVerdict.ForbiddenInvalid
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: AuthVerdict!StoreError = s->exchange_bootstrap_tx(
+        code_sha256,
+        session_id,
+        session_sha256,
+        csrf_sha256,
+        session_expires_at_ms,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    if res != AuthVerdict.Allow {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return AuthVerdict.Allow
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->lookup_web_session_by_hash(
+    token_sha256: String,
+) ?WebSessionRow!StoreError {
+    if !is_valid_sha256_hex(token_sha256.bytes()) {
+        return null
+    }
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT session_id, token_sha256, csrf_sha256, revoked, expires_at_ms FROM web_sessions WHERE token_sha256 = ?1",
+    )
+    try bind_text(mut st, 1, token_sha256)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    let sid: String = st->col_text(0)
+    let tsha: String = st->col_text(1)
+    let csha: String = st->col_text(2)
+    let rev_i: i64 = st->col_i64(3)
+    let exp_i: i64 = st->col_i64(4)
+    var exp_u: u64 = 0
+    if exp_i > 0 {
+        exp_u = u64(exp_i)
+    }
+    return WebSessionRow{
+        session_id: own sid,
+        token_sha256: own tsha,
+        csrf_sha256: own csha,
+        revoked: rev_i != 0,
+        expires_at_ms: exp_u,
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->revoke_web_session_tx(token_sha256: String) bool!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "UPDATE web_sessions SET revoked = 1 WHERE token_sha256 = ?1",
+    )
+    try bind_text(mut st, 1, token_sha256)
+    try step_stmt(mut st)
+    return s.db->changes() > 0
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->revoke_web_session_by_hash(token_sha256: String) bool!StoreError {
+    if !is_valid_sha256_hex(token_sha256.bytes()) {
+        return false
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: bool!StoreError = s->revoke_web_session_tx(token_sha256)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+// --- Execution-Scoped MCP Bearer Tokens (SHA-256 only) ---
 
 //@ effects c
 fn (s: mut EngineStore)->insert_token_tx(
@@ -230,14 +579,6 @@ fn (s: mut EngineStore)->insert_token_tx(
     try bind_i64(mut st, 5, i64(expires_at_ms))
     try bind_i64(mut st, 6, i64(now_ms))
     try step_stmt(mut st)
-
-    var jst: sqlite::Stmt = try s->prep(
-        "INSERT INTO journal_events(kind, entity_id, actor_id, ts_ms) VALUES ('token_minted', ?1, ?2, ?3)",
-    )
-    try bind_text(mut jst, 1, execution_id)
-    try bind_text(mut jst, 2, agent_id)
-    try bind_i64(mut jst, 3, i64(now_ms))
-    try step_stmt(mut jst)
 }
 
 /// Persists ONLY the SHA-256 hex digest of an execution bearer token (never plaintext).
@@ -309,25 +650,18 @@ pub fn (s: mut EngineStore)->lookup_execution_token_by_hash(
 }
 
 //@ effects c
-fn (s: mut EngineStore)->revoke_token_tx(execution_id: String, now_ms: u64) !StoreError {
+fn (s: mut EngineStore)->revoke_token_tx(execution_id: String) !StoreError {
     var st: sqlite::Stmt = try s->prep(
         "UPDATE execution_tokens SET revoked = 1 WHERE execution_id = ?1",
     )
     try bind_text(mut st, 1, execution_id)
     try step_stmt(mut st)
-
-    var jst: sqlite::Stmt = try s->prep(
-        "INSERT INTO journal_events(kind, entity_id, actor_id, ts_ms) VALUES ('token_revoked', ?1, 'control', ?2)",
-    )
-    try bind_text(mut jst, 1, execution_id)
-    try bind_i64(mut jst, 2, i64(now_ms))
-    try step_stmt(mut jst)
 }
 
 //@ effects c
-pub fn (s: mut EngineStore)->revoke_execution_token(execution_id: String, now_ms: u64) !StoreError {
+pub fn (s: mut EngineStore)->revoke_execution_token(execution_id: String) !StoreError {
     let tx: sqlite::TxToken = try s->begin_tx()
-    let res: !StoreError = s->revoke_token_tx(execution_id, now_ms)
+    let res: !StoreError = s->revoke_token_tx(execution_id)
     if res.error != null {
         let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
         if rb.error != null {}
@@ -339,6 +673,292 @@ pub fn (s: mut EngineStore)->revoke_execution_token(execution_id: String, now_ms
     }
 }
 
+// --- Journal Helper (called inside caller's TxToken) ---
+
+//@ effects c
+fn (s: mut EngineStore)->append_journal_in_tx(
+    event_type: String,
+    payload_json: String,
+    now_ms: u64,
+) u64!StoreError {
+    var jst: sqlite::Stmt = try s->prep(
+        "INSERT INTO journal_events(event_type, payload_json, created_at_ms) VALUES (?1, ?2, ?3)",
+    )
+    try bind_text(mut jst, 1, event_type)
+    try bind_text(mut jst, 2, payload_json)
+    try bind_i64(mut jst, 3, i64(now_ms))
+    try step_stmt(mut jst)
+    let rid: i64 = s.db->last_insert_rowid()
+    if rid <= 0 {
+        return StoreError.Sql
+    }
+    return u64(rid)
+}
+
+// --- Projects CRUD (with atomic journal_events append) ---
+
+//@ effects c
+fn (s: mut EngineStore)->create_project_tx(
+    project_id: String,
+    name: String,
+    workspace_rel_path: String,
+    payload_json: String,
+    now_ms: u64,
+) u64!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO projects(id, name, workspace_rel_path, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+    )
+    try bind_text(mut st, 1, project_id)
+    try bind_text(mut st, 2, name)
+    try bind_text(mut st, 3, workspace_rel_path)
+    try bind_i64(mut st, 4, i64(now_ms))
+    try step_stmt(mut st)
+    return try s->append_journal_in_tx("project_created", payload_json, now_ms)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->create_project(
+    name: String,
+    workspace_rel_path: String,
+    now_ms: u64,
+) ProjectCreateResult!StoreError {
+    let next_num: u64 = s.project_counter + 1
+    let rand_suf: ?String = net_random_hex(4)
+    let suffix: String
+    if rand_suf != null {
+        suffix = rand_suf
+    } else {
+        suffix = "00000000"
+    }
+    let project_id: String = "proj-${next_num}-${suffix}"
+    let proj = ProjectRow{
+        id: own project_id,
+        name: name.clone(),
+        workspace_rel_path: workspace_rel_path.clone(),
+        created_at_ms: now_ms,
+    }
+    let payload_json: String = proj.format_project_json()
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let seq_res: u64!StoreError = s->create_project_tx(
+        proj.id,
+        proj.name,
+        proj.workspace_rel_path,
+        payload_json,
+        now_ms,
+    )
+    if seq_res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return seq_res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    s.project_counter = next_num
+    return ProjectCreateResult{
+        project: own proj,
+        event: JournalEventRow{
+            seq: seq_res,
+            event_type: "project_created",
+            payload_json: own payload_json,
+            created_at_ms: now_ms,
+        },
+    }
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->list_projects() List<ProjectRow>!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, name, workspace_rel_path, created_at_ms FROM projects ORDER BY created_at_ms ASC, id ASC",
+    )
+    var out: List<ProjectRow> = List<ProjectRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let id: String = st->col_text(0)
+        let name: String = st->col_text(1)
+        let ws: String = st->col_text(2)
+        let ts_i: i64 = st->col_i64(3)
+        var ts_u: u64 = 0
+        if ts_i > 0 {
+            ts_u = u64(ts_i)
+        }
+        out->push(
+            ProjectRow{
+                id: own id,
+                name: own name,
+                workspace_rel_path: own ws,
+                created_at_ms: ts_u,
+            },
+        )
+    }
+    return out
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->count_projects() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT COUNT(*) FROM projects")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let n: i64 = st->col_i64(0)
+    if n <= 0 {
+        return 0
+    }
+    return u64(n)
+}
+
+// --- Agents CRUD (with FK -> projects(id) and atomic journal_events append) ---
+
+//@ effects c
+fn (s: mut EngineStore)->create_agent_tx(
+    agent_id: String,
+    project_id: String,
+    name: String,
+    kind: String,
+    state: String,
+    payload_json: String,
+    now_ms: u64,
+) u64!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO agents(id, project_id, name, kind, state, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    try bind_text(mut st, 1, agent_id)
+    try bind_text(mut st, 2, project_id)
+    try bind_text(mut st, 3, name)
+    try bind_text(mut st, 4, kind)
+    try bind_text(mut st, 5, state)
+    try bind_i64(mut st, 6, i64(now_ms))
+    try step_stmt(mut st)
+    return try s->append_journal_in_tx("agent_created", payload_json, now_ms)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->create_agent(
+    project_id: String,
+    name: String,
+    kind: String,
+    state: String,
+    now_ms: u64,
+) AgentCreateResult!StoreError {
+    let next_num: u64 = s.agent_counter + 1
+    let rand_suf: ?String = net_random_hex(4)
+    let suffix: String
+    if rand_suf != null {
+        suffix = rand_suf
+    } else {
+        suffix = "00000000"
+    }
+    let agent_id: String = "agent-${next_num}-${suffix}"
+    let agent = AgentRow{
+        id: own agent_id,
+        project_id: project_id.clone(),
+        name: name.clone(),
+        kind: kind.clone(),
+        state: state.clone(),
+        created_at_ms: now_ms,
+    }
+    let payload_json: String = agent.format_agent_json()
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let seq_res: u64!StoreError = s->create_agent_tx(
+        agent.id,
+        agent.project_id,
+        agent.name,
+        agent.kind,
+        agent.state,
+        payload_json,
+        now_ms,
+    )
+    if seq_res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return seq_res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    s.agent_counter = next_num
+    return AgentCreateResult{
+        agent: own agent,
+        event: JournalEventRow{
+            seq: seq_res,
+            event_type: "agent_created",
+            payload_json: own payload_json,
+            created_at_ms: now_ms,
+        },
+    }
+}
+
+//@ effects c
+fn read_agent_rows(st: mut sqlite::Stmt) List<AgentRow>!StoreError {
+    var out: List<AgentRow> = List<AgentRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let id: String = st->col_text(0)
+        let pid: String = st->col_text(1)
+        let name: String = st->col_text(2)
+        let kind: String = st->col_text(3)
+        let state: String = st->col_text(4)
+        let ts_i: i64 = st->col_i64(5)
+        var ts_u: u64 = 0
+        if ts_i > 0 {
+            ts_u = u64(ts_i)
+        }
+        out->push(
+            AgentRow{
+                id: own id,
+                project_id: own pid,
+                name: own name,
+                kind: own kind,
+                state: own state,
+                created_at_ms: ts_u,
+            },
+        )
+    }
+    return out
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->list_agents(project_id_filter: ?String) List<AgentRow>!StoreError {
+    if project_id_filter != null && project_id_filter.len() > 0 {
+        var st: sqlite::Stmt = try s->prep(
+            "SELECT id, project_id, name, kind, state, created_at_ms FROM agents WHERE project_id = ?1 ORDER BY created_at_ms ASC, id ASC",
+        )
+        try bind_text(mut st, 1, project_id_filter)
+        return try read_agent_rows(mut st)
+    }
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, project_id, name, kind, state, created_at_ms FROM agents ORDER BY created_at_ms ASC, id ASC",
+    )
+    return try read_agent_rows(mut st)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->count_agents() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT COUNT(*) FROM agents")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let n: i64 = st->col_i64(0)
+    if n <= 0 {
+        return 0
+    }
+    return u64(n)
+}
+
+// --- Tasks CRUD (with atomic journal_events append) ---
+
 //@ effects c
 fn (s: mut EngineStore)->create_task_tx(
     task_id: String,
@@ -347,8 +967,9 @@ fn (s: mut EngineStore)->create_task_tx(
     node_kind: String,
     created_by_exec_id: ?String,
     created_by_agent_id: ?String,
+    payload_json: String,
     now_ms: u64,
-) !StoreError {
+) u64!StoreError {
     var st: sqlite::Stmt = try s->prep(
         "INSERT INTO tasks(id, title, workspace_rel, node_kind, status, created_by_exec_id, created_by_agent_id, created_at_ms) VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7)",
     )
@@ -360,20 +981,7 @@ fn (s: mut EngineStore)->create_task_tx(
     try bind_opt_text(mut st, 6, created_by_agent_id)
     try bind_i64(mut st, 7, i64(now_ms))
     try step_stmt(mut st)
-
-    let actor: String
-    if created_by_agent_id != null {
-        actor = created_by_agent_id.clone()
-    } else {
-        actor = "http_v1"
-    }
-    var jst: sqlite::Stmt = try s->prep(
-        "INSERT INTO journal_events(kind, entity_id, actor_id, ts_ms) VALUES ('task_created', ?1, ?2, ?3)",
-    )
-    try bind_text(mut jst, 1, task_id)
-    try bind_text(mut jst, 2, actor)
-    try bind_i64(mut jst, 3, i64(now_ms))
-    try step_stmt(mut jst)
+    return try s->append_journal_in_tx("task_created", payload_json, now_ms)
 }
 
 //@ effects c
@@ -384,7 +992,7 @@ pub fn (s: mut EngineStore)->create_task(
     created_by_exec_id: ?String,
     created_by_agent_id: ?String,
     now_ms: u64,
-) TaskRow!StoreError {
+) TaskCreateResult!StoreError {
     let next_num: u64 = s.task_counter + 1
     let rand_suf: ?String = net_random_hex(4)
     let suffix: String
@@ -395,28 +1003,7 @@ pub fn (s: mut EngineStore)->create_task(
     }
     let task_id: String = "task-${next_num}-${suffix}"
     let kind_name: String = node_kind_name(node_kind_tag)
-
-    let tx: sqlite::TxToken = try s->begin_tx()
-    let res: !StoreError = s->create_task_tx(
-        task_id,
-        title,
-        workspace_rel,
-        kind_name,
-        created_by_exec_id,
-        created_by_agent_id,
-        now_ms,
-    )
-    if res.error != null {
-        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
-        if rb.error != null {}
-        return res.error
-    }
-    let com: !sqlite::SqlError = s.db->commit_tx(tx)
-    if com.error != null {
-        return map_sql_err(com.error)
-    }
-    s.task_counter = next_num
-    return TaskRow{
+    let task = TaskRow{
         id: own task_id,
         title: title.clone(),
         workspace_rel: workspace_rel.clone(),
@@ -425,6 +1012,38 @@ pub fn (s: mut EngineStore)->create_task(
         created_by_exec_id: created_by_exec_id.clone(),
         created_by_agent_id: created_by_agent_id.clone(),
         created_at_ms: now_ms,
+    }
+    let payload_json: String = task.format_task_json()
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let seq_res: u64!StoreError = s->create_task_tx(
+        task.id,
+        task.title,
+        task.workspace_rel,
+        task.node_kind,
+        task.created_by_exec_id,
+        task.created_by_agent_id,
+        payload_json,
+        now_ms,
+    )
+    if seq_res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return seq_res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    s.task_counter = next_num
+    return TaskCreateResult{
+        task: own task,
+        event: JournalEventRow{
+            seq: seq_res,
+            event_type: "task_created",
+            payload_json: own payload_json,
+            created_at_ms: now_ms,
+        },
     }
 }
 
@@ -481,6 +1100,52 @@ pub fn (s: mut EngineStore)->count_tasks() u64!StoreError {
     return u64(n)
 }
 
+// --- Durable Journal Queries & PRAGMA Inspection ---
+
+//@ effects c
+pub fn (s: mut EngineStore)->list_journal_events_after(
+    after_seq: u64,
+    limit: u64,
+) List<JournalEventRow>!StoreError {
+    var lim: u64 = limit
+    if lim == 0 || lim > 1000 {
+        lim = 1000
+    }
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT seq, event_type, payload_json, created_at_ms FROM journal_events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+    )
+    try bind_i64(mut st, 1, i64(after_seq))
+    try bind_i64(mut st, 2, i64(lim))
+    var out: List<JournalEventRow> = List<JournalEventRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let seq_i: i64 = st->col_i64(0)
+        var seq_u: u64 = 0
+        if seq_i > 0 {
+            seq_u = u64(seq_i)
+        }
+        let ev_type: String = st->col_text(1)
+        let payload: String = st->col_text(2)
+        let ts_i: i64 = st->col_i64(3)
+        var ts_u: u64 = 0
+        if ts_i > 0 {
+            ts_u = u64(ts_i)
+        }
+        out->push(
+            JournalEventRow{
+                seq: seq_u,
+                event_type: own ev_type,
+                payload_json: own payload,
+                created_at_ms: ts_u,
+            },
+        )
+    }
+    return out
+}
+
 //@ effects c
 pub fn (s: mut EngineStore)->latest_journal_seq() u64!StoreError {
     var st: sqlite::Stmt = try s->prep("SELECT COALESCE(MAX(seq), 0) FROM journal_events")
@@ -503,4 +1168,14 @@ pub fn (s: mut EngineStore)->journal_mode() String!StoreError {
         return "unknown"
     }
     return st->col_text(0)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->foreign_keys_enabled() bool!StoreError {
+    var st: sqlite::Stmt = try s->prep("PRAGMA foreign_keys;")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return false
+    }
+    return st->col_i64(0) != 0
 }

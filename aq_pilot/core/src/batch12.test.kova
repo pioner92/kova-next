@@ -1,0 +1,245 @@
+import std::testing
+
+test "batch12 ops/documents scope, mime, shown_media_type, and title validation" {
+    testing::expect(doc_scope_from_str("app".bytes()) == 0)
+    testing::expect(doc_scope_from_str("project".bytes()) == 1)
+    testing::expect(doc_scope_from_str("global".bytes()) == 255)
+
+    testing::expect(doc_mime_from_str("markdown".bytes()) == 0)
+    testing::expect(doc_mime_from_str("html".bytes()) == 1)
+    testing::expect(doc_mime_from_str("pdf".bytes()) == 2)
+    testing::expect(doc_mime_from_str("csv".bytes()) == 3)
+    testing::expect(doc_mime_from_str("image".bytes()) == 4)
+    testing::expect(doc_mime_from_str("text".bytes()) == 5)
+    testing::expect(doc_mime_from_str("other".bytes()) == 6)
+    testing::expect(doc_mime_from_str("bin".bytes()) == 255)
+
+    testing::expect(classify_document_mime("docs/a.MDX".bytes()) == 0)
+    testing::expect(classify_document_mime("site\\index.htm".bytes()) == 1)
+    testing::expect(classify_document_mime("out/report.pdf".bytes()) == 2)
+    testing::expect(classify_document_mime("data/table.TSV".bytes()) == 3)
+    testing::expect(classify_document_mime("img/pic.svg".bytes()) == 4)
+    testing::expect(classify_document_mime("config/app.yml".bytes()) == 5)
+    testing::expect(classify_document_mime(".gitignore".bytes()) == 6)
+    testing::expect(classify_document_mime(".md".bytes()) == 6)
+    testing::expect(classify_document_mime("archive.tar.gz".bytes()) == 6)
+
+    testing::expect(shown_media_type_tag("site/Page.HTML".bytes()) == 0)
+    testing::expect(shown_media_type_tag("a.pdf".bytes()) == 1)
+    testing::expect(shown_media_type_tag("a.png".bytes()) == 2)
+    testing::expect(shown_media_type_tag("a.JPEG".bytes()) == 3)
+    testing::expect(shown_media_type_tag("a.gif".bytes()) == 4)
+    testing::expect(shown_media_type_tag("a.webp".bytes()) == 5)
+    testing::expect(shown_media_type_tag("a.svg".bytes()) == 6)
+    testing::expect(shown_media_type_tag("a.md".bytes()) == 255)
+    testing::expect(shown_media_type_tag("html".bytes()) == 255)
+
+    let v0: CharLimitVerdict = validate_document_title_trimmed("".bytes())
+    testing::expect(v0.status == 1 && v0.char_count == 0)
+    let v1: CharLimitVerdict = validate_document_title_trimmed("Weekly Report".bytes())
+    testing::expect(v1.status == 0 && v1.char_count == 13)
+    // Multi-byte UTF-8: "é" is 2 bytes, 1 char
+    let v2: CharLimitVerdict = validate_document_title_trimmed("café".bytes())
+    testing::expect(v2.status == 0 && v2.char_count == 4)
+}
+
+test "batch12 ops/secrets scope and zero-alloc is_sensitive_path" {
+    testing::expect(secret_scope_from_str("global".bytes()) == 0)
+    testing::expect(secret_scope_from_str("project".bytes()) == 1)
+    testing::expect(secret_scope_from_str("agent".bytes()) == 255)
+
+    var scratch: [512]u8 = [512]u8.filled(0)
+    testing::expect(is_sensitive_path_with_scratch("~/.ssh/config".bytes(), mut scratch[0..]) == 1)
+    testing::expect(
+        is_sensitive_path_with_scratch("home\\.AWS\\config".bytes(), mut scratch[0..]) == 1,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("home/.config/gh/hosts.yml".bytes(), mut scratch[0..]) == 1,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch(".config/ghostty/config".bytes(), mut scratch[0..]) == 0,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("apps/api/.ENV.production".bytes(), mut scratch[0..]) == 1,
+    )
+    testing::expect(is_sensitive_path_with_scratch(".env.example".bytes(), mut scratch[0..]) == 0)
+    testing::expect(is_sensitive_path_with_scratch("example.pem".bytes(), mut scratch[0..]) == 1)
+    testing::expect(
+        is_sensitive_path_with_scratch("keys/id_ed25519.pub".bytes(), mut scratch[0..]) == 0,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("keys/id_ed25519".bytes(), mut scratch[0..]) == 1,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("model/tokenizer.json".bytes(), mut scratch[0..]) == 0,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("theme/design.tokens.json".bytes(), mut scratch[0..]) == 0,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("gen/Shop.tokens".bytes(), mut scratch[0..]) == 0,
+    )
+    testing::expect(is_sensitive_path_with_scratch("github.token".bytes(), mut scratch[0..]) == 1)
+    testing::expect(is_sensitive_path_with_scratch("stripe.api-key".bytes(), mut scratch[0..]) == 1)
+    testing::expect(
+        is_sensitive_path_with_scratch("keys/Service-Account-prod.json".bytes(), mut scratch[0..])
+        == 1,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("web/locales/en/auth.json".bytes(), mut scratch[0..]) == 0,
+    )
+    testing::expect(is_sensitive_path_with_scratch("templates/.env".bytes(), mut scratch[0..]) == 1)
+    testing::expect(
+        is_sensitive_path_with_scratch("secrets/.gitkeep".bytes(), mut scratch[0..]) == 0,
+    )
+    testing::expect(
+        is_sensitive_path_with_scratch("secrets/.github_token".bytes(), mut scratch[0..]) == 1,
+    )
+    // Tiny scratch returns overflow code 2 when filename does not fit
+    var tiny: [4]u8 = [4]u8.filled(0)
+    testing::expect(is_sensitive_path_with_scratch("credentials.json".bytes(), mut tiny[0..]) == 2)
+}
+
+test "batch12 ops/command_folders and variables" {
+    testing::expect(command_folder_find_verdict(0, false) == 0)
+    testing::expect(command_folder_find_verdict(1, true) == 1)
+    testing::expect(command_folder_find_verdict(2, true) == 2)
+    testing::expect(command_folder_find_verdict(3, false) == 3)
+
+    let ov1: ListOverflowPlan = command_folder_overflow(12)
+    testing::expect(ov1.named == 12 && ov1.more == 0)
+    let ov2: ListOverflowPlan = command_folder_overflow(35)
+    testing::expect(ov2.named == 30 && ov2.more == 5)
+
+    testing::expect(command_folder_place_verdict(true, true, false, true, true) == 1)
+    testing::expect(command_folder_place_verdict(false, true, false, true, true) == 2)
+    testing::expect(command_folder_place_verdict(false, true, true, true, true) == 3)
+    testing::expect(command_folder_place_verdict(false, false, false, false, true) == 4)
+    testing::expect(command_folder_place_verdict(false, true, true, false, false) == 0)
+
+    testing::expect(variable_to_tag(true, true) == 2)
+    testing::expect(variable_to_tag(true, false) == 0)
+    testing::expect(variable_to_tag(false, false) == 1)
+    testing::expect(variable_without_number_len("API_KEY20".bytes()) == 7)
+    testing::expect(variable_without_number_len("123".bytes()) == 0)
+
+    testing::expect(variable_sounds_secret("API_KEY".bytes()))
+    testing::expect(variable_sounds_secret("accessToken".bytes()))
+    testing::expect(variable_sounds_secret("JWTToken".bytes()))
+    testing::expect(variable_sounds_secret("githubToken10".bytes()))
+    testing::expect(variable_sounds_secret("MYSECRETS".bytes()))
+    testing::expect(!variable_sounds_secret("MAX_TOKENS".bytes()))
+    testing::expect(!variable_sounds_secret("MONKEY2".bytes()))
+    testing::expect(!variable_sounds_secret("tokenizerPath".bytes()))
+    testing::expect(!variable_sounds_secret("compassMode".bytes()))
+
+    testing::expect(variable_keep_field_action("name".bytes(), 2, true) == 0)
+    testing::expect(variable_keep_field_action("name".bytes(), 2, false) == 3)
+    testing::expect(variable_keep_field_action("remove".bytes(), 1, false) == 1)
+    testing::expect(variable_keep_field_action("value".bytes(), 0, false) == 2)
+    testing::expect(variable_keep_field_action("value".bytes(), 2, true) == 3)
+    testing::expect(variable_keep_field_action("extra".bytes(), 0, false) == 4)
+}
+
+test "batch12 knowledge/memory_text, render, and lessons" {
+    testing::expect(utf8_first_chars_end("aé!".bytes(), 2) == 3)
+    testing::expect(utf8_last_chars_start("aé!".bytes(), 2) == 1)
+
+    let e0: MemoryEditFind = memory_edit_find_unique("abc".bytes(), "".bytes())
+    testing::expect(e0.status == 0)
+    let e1: MemoryEditFind = memory_edit_find_unique("abc".bytes(), "z".bytes())
+    testing::expect(e1.status == 1)
+    // Overlapping match: "aa" appears twice in "aaa"
+    let e2: MemoryEditFind = memory_edit_find_unique("aaa".bytes(), "aa".bytes())
+    testing::expect(e2.status == 2)
+    let e3: MemoryEditFind = memory_edit_find_unique("hello world".bytes(), "world".bytes())
+    testing::expect(e3.status == 3 && e3.at == 6)
+
+    let ar: MemoryAroundPlan = memory_around_plan("hello world".bytes(), 6, 11)
+    testing::expect(
+        ar.valid && !ar.elided && ar.before_start == 0 && ar.head_end == 11 && ar.after_end == 11,
+    )
+    let bad_ar: MemoryAroundPlan = memory_around_plan("hi".bytes(), 2, 1)
+    testing::expect(!bad_ar.valid)
+
+    let beg: MemoryBeginningCut = memory_beginning_cut("short".bytes())
+    testing::expect(beg.shown_end == 5 && !beg.truncated)
+
+    testing::expect(is_lessons_note("global/conventions".bytes(), "user-lessons".bytes()))
+    testing::expect(is_lessons_note("global/pitfalls".bytes(), "user-lessons-pitfalls".bytes()))
+    testing::expect(!is_lessons_note("project/conventions".bytes(), "user-lessons".bytes()))
+
+    testing::expect(lesson_matches_render(1, 1, true))
+    testing::expect(!lesson_matches_render(1, 0, true))
+    testing::expect(lesson_matches_render(1, 0, false))
+    testing::expect(!lesson_matches_render(0, 0, false))
+
+    testing::expect(lesson_validate_rule_trimmed("".bytes()).status == 1)
+    testing::expect(lesson_validate_rule_trimmed("always verify".bytes()).status == 0)
+    testing::expect(lesson_validate_excerpts_count(2))
+    testing::expect(!lesson_validate_excerpts_count(3))
+    testing::expect(lesson_validate_excerpt("quote".bytes()).status == 0)
+
+    testing::expect(lesson_time_counts(0, true, 999, 1))
+    testing::expect(!lesson_time_counts(1, true, 100, 100))
+    testing::expect(lesson_time_counts(1, true, 100, 101))
+    testing::expect(!lesson_time_counts(2, false, 0, 500))
+
+    let sp1: LessonSuggestPlan = lesson_suggest_plan(0, 1, 0, true, 2)
+    testing::expect(sp1.apply && !sp1.target_is_repeats && sp1.next_recurrence == 2)
+    let sp2: LessonSuggestPlan = lesson_suggest_plan(1, 3, 2, false, 4)
+    testing::expect(sp2.apply && sp2.target_is_repeats && sp2.next_repeats == 6)
+    let sp3: LessonSuggestPlan = lesson_suggest_plan(2, 1, 0, false, 1)
+    testing::expect(!sp3.apply)
+
+    testing::expect(lesson_decide_applies(0, 1))
+    testing::expect(!lesson_decide_applies(1, 1))
+    testing::expect(lesson_known_rank(true, 1) < lesson_known_rank(true, 0))
+    testing::expect(lesson_known_rank(true, 2) < lesson_known_rank(false, 1))
+}
+
+test "batch12 roles, closing, and hub rules/template_setup" {
+    testing::expect(role_use_is_agent(0))
+    testing::expect(role_use_is_agent(1))
+    testing::expect(!role_use_is_agent(2))
+    testing::expect(role_uses_overflow(15).more == 5)
+    testing::expect(role_refuse_edit_verdict(0, true, false, false) == 1)
+    testing::expect(role_refuse_edit_verdict(0, false, true, false) == 2)
+    testing::expect(role_refuse_edit_verdict(0, false, false, true) == 0)
+    testing::expect(role_refuse_edit_verdict(1, false, false, true) == 3)
+    testing::expect(role_refuse_edit_verdict(1, false, false, false) == 0)
+
+    testing::expect(role_check_description_trimmed("".bytes()).status == 1)
+    testing::expect(role_check_description_trimmed("Writes backend code".bytes()).status == 0)
+    testing::expect(role_check_points_count(20))
+    testing::expect(!role_check_points_count(21))
+    testing::expect(role_check_point_trimmed("Focus on tests".bytes()))
+    testing::expect(!role_check_point_trimmed("line1\nline2".bytes()))
+    // C1 control U+0085 (NEL) = 0xC2 0x85
+    let c1: [2]u8 = [194, 133]
+    testing::expect(!role_check_point_trimmed(c1[0..]))
+    // Non-control U+00A0 (NBSP) = 0xC2 0xA0
+    let nbsp: [2]u8 = [194, 160]
+    testing::expect(role_check_point_trimmed(nbsp[0..]))
+
+    testing::expect(role_check_portrait(3, false) == 0)
+    testing::expect(role_check_portrait(1, true) == 2)
+    testing::expect(role_check_portrait(1, false) == 1)
+    testing::expect(role_check_portrait(2, false) == 1)
+
+    testing::expect(closing_refuse_return(3))
+    testing::expect(!closing_refuse_return(2))
+    testing::expect(closing_has_something_to_save(5, 4))
+    testing::expect(!closing_has_something_to_save(4, 4))
+    testing::expect(!closing_has_something_to_save(10, 3))
+
+    testing::expect(hub_template_desc_ok("Helpful worker".bytes()))
+    testing::expect(hub_utilisation_total_ms(100, 200) == 300)
+    testing::expect(hub_utilisation_total_ms(18446744073709551615, 5) == 18446744073709551615)
+    testing::expect(hub_utilisation_percent_x10(0.0, 0.0) == 0.0)
+    testing::expect(hub_utilisation_percent_x10(1.0, 2.0) == 500.0)
+    testing::expect(hub_template_is_exact_secret_ref("{{secret:API_KEY}}".bytes()))
+    testing::expect(!hub_template_is_exact_secret_ref("{{secret: API_KEY}}".bytes()))
+    testing::expect(!hub_template_is_exact_secret_ref("{{secret:A}}".bytes()))
+    testing::expect(!hub_template_is_exact_secret_ref("{{secret:API_KEY}} extra".bytes()))
+}

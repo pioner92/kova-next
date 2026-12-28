@@ -1,0 +1,1954 @@
+//! Verified Batch Kova-12 domain policies (ABI v14 — 100% strictly zero-Backlog-collision modules,
+//! ZERO `teams/` or `notices/words.rs` overlap):
+//!   1. `ops/documents.rs`: document scope/mime parsers, zero-alloc extension classifier
+//!      (`classify_document_mime`), inline browser media-type tag (`shown_media_type`),
+//!      and UTF-8 title length validator (`MAX_DOCUMENT_TITLE_CHARS = 80`).
+//!   2. `ops/secrets.rs` (CM-84, CM-85): `SecretScopeKind` parser and zero-alloc sensitive-path
+//!      classifier (`is_sensitive_path`) using exact in-place 4-pass normalization on caller scratch.
+//!   3. `ops/command_folders.rs`: folder lookup disambiguation verdict, `PATHS_NAMED = 30` overflow
+//!      split, and placement precedence verdict (name -> parent -> cycle -> duplicate sibling).
+//!   4. `variables.rs` (AG-298, PR-10, PR-11): `VariableTo` classifier, trailing-digit stripper,
+//!      zero-alloc CamelCase `sounds_secret` detector, and `keep_value_out` field redaction classifier.
+//!   5. `knowledge/memory_text.rs`: UTF-8 scalar boundary cursors (`first_chars`, `last_chars`),
+//!      unique substring matcher with UTF-8 overlap detection (`edit`), context window planner
+//!      (`AROUND_CHARS = 160`), and list preview cut planner (`BEGINNING_CHARS = 200`).
+//!   6. `knowledge/render.rs` & `knowledge/lessons.rs` (LB-86..LB-92): protected lessons note guard,
+//!      render category filter, rule/excerpt validators, suggest time-eligibility & recurrence/repeat
+//!      transition planner, decide guard, and `known_lesson` priority ranking.
+//!   7. `roles/{usage,own}.rs`, `closing.rs`, `hub/{rules,template_setup}.rs` (AG-23, AG-26, AG-46..52,
+//!      AG-235, AG-242, AG-248, AG-254, AG-256): role-use predicates & edit refusal precedence,
+//!      exact Unicode `Cc` control-char + char-count validator, portrait check, closing guards,
+//!      utilisation saturating sum & scaled percentage, reusable-agent description bound, and
+//!      zero-alloc exact `{{secret:NAME}}` wrapper validator.
+
+import std
+
+// ── Shared pure byte & UTF-8 helpers (no_alloc, no_panic, pure) ──────────────────────────────
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b12_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 97 && b <= 122)
+fn b12_is_ascii_lower(b: u8) bool {
+    return b >= 97 && b <= 122
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 65 && b <= 90)
+fn b12_is_ascii_upper(b: u8) bool {
+    return b >= 65 && b <= 90
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b12_is_ascii_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b12_is_ascii_alnum(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b < 128 || b >= 192)
+fn b12_utf8_is_lead(b: u8) bool {
+    return b < 128 || b >= 192
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b12_eq_bytes(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures (hi - lo) != lit.len() ==> !result
+fn b12_eq_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    let ln: usize = lit.len()
+    if hi - lo != ln {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= ln
+    //@ decreases ln - i
+    for i < ln {
+        if bs[lo + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures (hi - lo) != lit_lower.len() ==> !result
+fn b12_eq_range_ci(bs: []u8, lo: usize, hi: usize, lit_lower: []u8) bool {
+    let ln: usize = lit_lower.len()
+    if hi - lo != ln {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= ln
+    //@ decreases ln - i
+    for i < ln {
+        if b12_to_lower(bs[lo + i]) != lit_lower[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures (hi - lo) < lit_lower.len() ==> !result
+fn b12_starts_with_range_ci(bs: []u8, lo: usize, hi: usize, lit_lower: []u8) bool {
+    let ln: usize = lit_lower.len()
+    if hi - lo < ln {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= ln
+    //@ decreases ln - i
+    for i < ln {
+        if b12_to_lower(bs[lo + i]) != lit_lower[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures (hi - lo) < lit.len() ==> !result
+fn b12_ends_with_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    let ln: usize = lit.len()
+    if hi - lo < ln {
+        return false
+    }
+    let start: usize = hi - ln
+    var i: usize = 0
+    //@ invariant i <= ln
+    //@ decreases ln - i
+    for i < ln {
+        if bs[start + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures (hi - lo) < lit.len() ==> !result
+fn b12_contains_range(bs: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    let ln: usize = lit.len()
+    if ln == 0 {
+        return true
+    }
+    if hi - lo < ln {
+        return false
+    }
+    let limit: usize = hi - ln
+    var pos: usize = lo
+    //@ invariant lo <= pos && pos <= limit + 1
+    //@ decreases limit + 1 - pos
+    for pos <= limit {
+        var k: usize = 0
+        var matched: bool = true
+        //@ invariant k <= ln
+        //@ decreases ln - k
+        for k < ln {
+            if bs[pos + k] != lit[k] {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched {
+            return true
+        }
+        pos += 1
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures (hi - lo) < lit_lower.len() ==> !result
+fn b12_contains_range_ci(bs: []u8, lo: usize, hi: usize, lit_lower: []u8) bool {
+    let ln: usize = lit_lower.len()
+    if ln == 0 {
+        return true
+    }
+    if hi - lo < ln {
+        return false
+    }
+    let limit: usize = hi - ln
+    var pos: usize = lo
+    //@ invariant lo <= pos && pos <= limit + 1
+    //@ decreases limit + 1 - pos
+    for pos <= limit {
+        var k: usize = 0
+        var matched: bool = true
+        //@ invariant k <= ln
+        //@ decreases ln - k
+        for k < ln {
+            if b12_to_lower(bs[pos + k]) != lit_lower[k] {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched {
+            return true
+        }
+        pos += 1
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures lo == hi ==> !result
+fn b12_contains_byte_range(bs: []u8, lo: usize, hi: usize, target: u8) bool {
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        if bs[i] == target {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Counts Unicode scalar values in valid UTF-8 `bs[lo..hi]` by counting UTF-8 lead bytes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures result <= hi - lo
+//@ ensures lo == hi ==> result == 0
+fn b12_utf8_char_count_range(bs: []u8, lo: usize, hi: usize) usize {
+    var count: usize = 0
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ invariant count <= i - lo
+    //@ decreases hi - i
+    for i < hi {
+        if b12_utf8_is_lead(bs[i]) {
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+/// Exact byte offset inside `bs[lo..hi]` after `most` UTF-8 scalar characters (`char_indices().nth(most)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures lo <= result && result <= hi
+//@ ensures lo == hi ==> result == lo
+fn b12_utf8_first_chars_end_range(bs: []u8, lo: usize, hi: usize, most: usize) usize {
+    var seen: usize = 0
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ invariant seen <= i - lo
+    //@ decreases hi - i
+    for i < hi {
+        if b12_utf8_is_lead(bs[i]) {
+            if seen == most {
+                return i
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    return hi
+}
+
+/// Exact byte offset inside `bs[lo..hi]` leaving the last `most` UTF-8 scalar characters.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures lo <= result && result <= hi
+//@ ensures lo == hi ==> result == lo
+fn b12_utf8_last_chars_start_range(bs: []u8, lo: usize, hi: usize, most: usize) usize {
+    let total: usize = b12_utf8_char_count_range(bs, lo, hi)
+    let skipped: usize
+    if total > most {
+        skipped = total - most
+    } else {
+        skipped = 0
+    }
+    return b12_utf8_first_chars_end_range(bs, lo, hi, skipped)
+}
+
+/// Exact Unicode General Category `Cc` (`char::is_control`) detector over valid UTF-8 bytes:
+/// C0 (`0x00..=0x1F`), DEL (`0x7F`), and C1 (`U+0080..=U+009F` = `0xC2 0x80..=0x9F`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() == 0 ==> !result
+fn b12_utf8_has_control(bs: []u8) bool {
+    let n: usize = bs.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = bs[i]
+        if b <= 31 || b == 127 {
+            return true
+        }
+        if b == 194 && i + 1 < n {
+            let next: u8 = bs[i + 1]
+            if next >= 128 && next <= 159 {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// ── Shared result structs ───────────────────────────────────────────────────────────────────
+
+/// Shared trimmed-UTF-8 char-limit validation verdict:
+/// `status`: `0 = Ok`, `1 = Empty`, `2 = TooLong`.
+pub struct CharLimitVerdict implements std::Equality {
+    pub status: u8,
+    pub char_count: usize,
+}
+
+/// Shared bounded-list display split (`named = min(total, limit)`, `more = total - named`).
+pub struct ListOverflowPlan implements std::Equality {
+    pub named: usize,
+    pub more: usize,
+}
+
+// ── 1. ops/documents.rs ─────────────────────────────────────────────────────────────────────
+
+pub const B12_MAX_DOCUMENT_TITLE_CHARS: usize = 80
+
+/// Parses `DocumentScopeKind`: `0 = App`, `1 = Project`, `255 = None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+pub fn doc_scope_from_str(raw: []u8) u8 {
+    if b12_eq_bytes(raw, "app".bytes()) {
+        return 0
+    }
+    if b12_eq_bytes(raw, "project".bytes()) {
+        return 1
+    }
+    return 255
+}
+
+/// Parses `DocumentMimeKind`:
+/// `0 = Markdown, 1 = Html, 2 = Pdf, 3 = Csv, 4 = Image, 5 = Text, 6 = Other, 255 = None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+pub fn doc_mime_from_str(raw: []u8) u8 {
+    if b12_eq_bytes(raw, "markdown".bytes()) {
+        return 0
+    }
+    if b12_eq_bytes(raw, "html".bytes()) {
+        return 1
+    }
+    if b12_eq_bytes(raw, "pdf".bytes()) {
+        return 2
+    }
+    if b12_eq_bytes(raw, "csv".bytes()) {
+        return 3
+    }
+    if b12_eq_bytes(raw, "image".bytes()) {
+        return 4
+    }
+    if b12_eq_bytes(raw, "text".bytes()) {
+        return 5
+    }
+    if b12_eq_bytes(raw, "other".bytes()) {
+        return 6
+    }
+    return 255
+}
+
+/// Zero-alloc `ops/documents::classify_document_mime`:
+/// `0 = Markdown, 1 = Html, 2 = Pdf, 3 = Csv, 4 = Image, 5 = Text, 6 = Other`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures path.len() == 0 ==> result == 6
+pub fn classify_document_mime(path: []u8) u8 {
+    let n: usize = path.len()
+    if n == 0 {
+        return 6
+    }
+    var file_start: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant file_start <= i
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = path[i]
+        if b == 47 || b == 92 {
+            file_start = i + 1
+        }
+        i += 1
+    }
+    var has_dot: bool = false
+    var dot_pos: usize = file_start
+    var j: usize = file_start
+    //@ invariant file_start <= j && j <= n
+    //@ invariant has_dot ==> (file_start <= dot_pos && dot_pos < j)
+    //@ decreases n - j
+    for j < n {
+        if path[j] == 46 {
+            has_dot = true
+            dot_pos = j
+        }
+        j += 1
+    }
+    if !has_dot || dot_pos == file_start {
+        return 6
+    }
+    let ext_lo: usize = dot_pos + 1
+    if (
+        b12_eq_range_ci(path, ext_lo, n, "md".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "mdx".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "markdown".bytes())
+    ) {
+        return 0
+    }
+    if (
+        b12_eq_range_ci(path, ext_lo, n, "html".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "htm".bytes())
+    ) {
+        return 1
+    }
+    if b12_eq_range_ci(path, ext_lo, n, "pdf".bytes()) {
+        return 2
+    }
+    if (
+        b12_eq_range_ci(path, ext_lo, n, "csv".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "tsv".bytes())
+    ) {
+        return 3
+    }
+    if (
+        b12_eq_range_ci(path, ext_lo, n, "png".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "jpg".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "jpeg".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "gif".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "webp".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "svg".bytes())
+    ) {
+        return 4
+    }
+    if (
+        b12_eq_range_ci(path, ext_lo, n, "txt".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "log".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "json".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "toml".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "yaml".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "yml".bytes())
+    ) {
+        return 5
+    }
+    return 6
+}
+
+/// Zero-alloc `ops/documents::shown_media_type` tag:
+/// `0 = text/html; charset=utf-8, 1 = application/pdf, 2 = image/png, 3 = image/jpeg,
+///  4 = image/gif, 5 = image/webp, 6 = image/svg+xml, 255 = None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+//@ ensures path.len() == 0 ==> result == 255
+pub fn shown_media_type_tag(path: []u8) u8 {
+    let n: usize = path.len()
+    if n == 0 {
+        return 255
+    }
+    var has_dot: bool = false
+    var dot_pos: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant has_dot ==> dot_pos < i
+    //@ decreases n - i
+    for i < n {
+        if path[i] == 46 {
+            has_dot = true
+            dot_pos = i
+        }
+        i += 1
+    }
+    if !has_dot {
+        return 255
+    }
+    let ext_lo: usize = dot_pos + 1
+    if (
+        b12_eq_range_ci(path, ext_lo, n, "html".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "htm".bytes())
+    ) {
+        return 0
+    }
+    if b12_eq_range_ci(path, ext_lo, n, "pdf".bytes()) {
+        return 1
+    }
+    if b12_eq_range_ci(path, ext_lo, n, "png".bytes()) {
+        return 2
+    }
+    if (
+        b12_eq_range_ci(path, ext_lo, n, "jpg".bytes())
+        || b12_eq_range_ci(path, ext_lo, n, "jpeg".bytes())
+    ) {
+        return 3
+    }
+    if b12_eq_range_ci(path, ext_lo, n, "gif".bytes()) {
+        return 4
+    }
+    if b12_eq_range_ci(path, ext_lo, n, "webp".bytes()) {
+        return 5
+    }
+    if b12_eq_range_ci(path, ext_lo, n, "svg".bytes()) {
+        return 6
+    }
+    return 255
+}
+
+/// Validates a pre-trimmed document title against `MAX_DOCUMENT_TITLE_CHARS = 80`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.status <= 2
+//@ ensures trimmed.len() == 0 ==> (result.status == 1 && result.char_count == 0)
+//@ ensures result.status == 0 ==> (trimmed.len() > 0 && result.char_count <= B12_MAX_DOCUMENT_TITLE_CHARS)
+//@ ensures result.status == 2 ==> result.char_count > B12_MAX_DOCUMENT_TITLE_CHARS
+pub fn validate_document_title_trimmed(trimmed: []u8) CharLimitVerdict {
+    let n: usize = trimmed.len()
+    if n == 0 {
+        return CharLimitVerdict{ status: 1, char_count: 0 }
+    }
+    let chars: usize = b12_utf8_char_count_range(trimmed, 0, n)
+    if chars > B12_MAX_DOCUMENT_TITLE_CHARS {
+        return CharLimitVerdict{ status: 2, char_count: chars }
+    }
+    return CharLimitVerdict{ status: 0, char_count: chars }
+}
+
+// ── 2. ops/secrets.rs (CM-84, CM-85) ────────────────────────────────────────────────────────
+
+/// Parses `SecretScopeKind`: `0 = Global`, `1 = Project`, `255 = None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+pub fn secret_scope_from_str(raw: []u8) u8 {
+    if b12_eq_bytes(raw, "global".bytes()) {
+        return 0
+    }
+    if b12_eq_bytes(raw, "project".bytes()) {
+        return 1
+    }
+    return 255
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_folder_of_keys(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_eq_range_ci(bs, lo, hi, ".ssh".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".gnupg".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".aws".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".agentsquarters".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".agentsroom-custom".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".azure".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".kube".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".docker".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".oci".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".password-store".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_folder_of_keys_in_config(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_eq_range_ci(bs, lo, hi, "gh".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "gcloud".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "op".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_folder_of_texts(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_eq_range_ci(bs, lo, hi, "locales".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "locale".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "i18n".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "l10n".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "lang".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "translations".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "templates".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_file_of_keys(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_eq_range_ci(bs, lo, hi, ".env".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".envrc".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".netrc".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".npmrc".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".pypirc".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".pgpass".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".my.cnf".bytes())
+        || b12_eq_range_ci(bs, lo, hi, ".git-credentials".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "owner.token".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "secrets.vault".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_ending_of_keys(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_eq_range_ci(bs, lo, hi, "pem".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "key".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "p12".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "pfx".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "keystore".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "jks".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "kdbx".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "ppk".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_starts_with_ssh_key(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_starts_with_range_ci(bs, lo, hi, "id_rsa".bytes())
+        || b12_starts_with_range_ci(bs, lo, hi, "id_dsa".bytes())
+        || b12_starts_with_range_ci(bs, lo, hi, "id_ecdsa".bytes())
+        || b12_starts_with_range_ci(bs, lo, hi, "id_ed25519".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_ending_of_values(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_eq_range_ci(bs, lo, hi, "json".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "yaml".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "yml".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "toml".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "ini".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "conf".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "cfg".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "properties".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "txt".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "env".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_sample_token(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_eq_range_ci(bs, lo, hi, "example".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "sample".bytes())
+        || b12_eq_range_ci(bs, lo, hi, "template".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_name_has_sample_part(bs: []u8, lo: usize, hi: usize) bool {
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        if !b12_is_ascii_alnum(bs[i]) {
+            i += 1
+        } else {
+            let start: usize = i
+            //@ invariant start <= i && i <= hi
+            //@ decreases hi - i
+            for i < hi && b12_is_ascii_alnum(bs[i]) {
+                i += 1
+            }
+            if b12_is_sample_token(bs, start, i) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Exact in-place non-overlapping left-to-right substring removal (`String::replace(pat, "")`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires cur_len <= buf.len() && pat.len() > 0
+//@ ensures result <= cur_len
+fn b12_remove_substr_in_place(buf: mut []u8, cur_len: usize, pat: []u8) usize {
+    let pn: usize = pat.len()
+    var r: usize = 0
+    var w: usize = 0
+    //@ invariant w <= r && r <= cur_len && cur_len <= buf.len()
+    //@ decreases cur_len - r
+    for r < cur_len {
+        var matched: bool = false
+        if cur_len - r >= pn {
+            matched = true
+            var k: usize = 0
+            //@ invariant k <= pn
+            //@ decreases pn - k
+            for k < pn {
+                if buf[r + k] != pat[k] {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+        }
+        if matched {
+            r += pn
+        } else {
+            buf[w] = buf[r]
+            w += 1
+            r += 1
+        }
+    }
+    return w
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+//@ ensures lo <= result && result <= hi
+fn b12_trim_trailing_lower_s(bs: []u8, lo: usize, hi: usize) usize {
+    var end: usize = hi
+    //@ invariant lo <= end && end <= hi
+    //@ decreases end - lo
+    for end > lo && bs[end - 1] == 115 {
+        end -= 1
+    }
+    return end
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_secret_word_lower(bs: []u8, lo: usize, hi: usize) bool {
+    let end: usize = b12_trim_trailing_lower_s(bs, lo, hi)
+    return (
+        b12_eq_range(bs, lo, end, "token".bytes())
+        || b12_eq_range(bs, lo, end, "secret".bytes())
+        || b12_eq_range(bs, lo, end, "credential".bytes())
+        || b12_eq_range(bs, lo, end, "password".bytes())
+        || b12_eq_range(bs, lo, end, "passwd".bytes())
+        || b12_eq_range(bs, lo, end, "apikey".bytes())
+        || b12_eq_range(bs, lo, end, "privatekey".bytes())
+        || b12_eq_range(bs, lo, end, "oauth".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_ends_with_secret_word_lower(bs: []u8, lo: usize, hi: usize) bool {
+    let end: usize = b12_trim_trailing_lower_s(bs, lo, hi)
+    return (
+        b12_ends_with_range(bs, lo, end, "token".bytes())
+        || b12_ends_with_range(bs, lo, end, "secret".bytes())
+        || b12_ends_with_range(bs, lo, end, "credential".bytes())
+        || b12_ends_with_range(bs, lo, end, "password".bytes())
+        || b12_ends_with_range(bs, lo, end, "passwd".bytes())
+        || b12_ends_with_range(bs, lo, end, "apikey".bytes())
+        || b12_ends_with_range(bs, lo, end, "privatekey".bytes())
+        || b12_ends_with_range(bs, lo, end, "oauth".bytes())
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_contains_secret_word_lower(bs: []u8, lo: usize, hi: usize) bool {
+    return (
+        b12_contains_range(bs, lo, hi, "token".bytes())
+        || b12_contains_range(bs, lo, hi, "secret".bytes())
+        || b12_contains_range(bs, lo, hi, "credential".bytes())
+        || b12_contains_range(bs, lo, hi, "password".bytes())
+        || b12_contains_range(bs, lo, hi, "passwd".bytes())
+        || b12_contains_range(bs, lo, hi, "apikey".bytes())
+        || b12_contains_range(bs, lo, hi, "privatekey".bytes())
+        || b12_contains_range(bs, lo, hi, "oauth".bytes())
+    )
+}
+
+/// Checks if `bs[lo..hi]` stripped of `'-'` and `'_'` equals lowercase `lit` (ignoring trailing `'s'`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_eq_stripped_ending_word(bs: []u8, lo: usize, hi: usize, lit_lower: []u8) bool {
+    var end: usize = hi
+    //@ invariant lo <= end && end <= hi
+    //@ decreases end - lo
+    for end > lo {
+        let ch: u8 = b12_to_lower(bs[end - 1])
+        if ch == 45 || ch == 95 || ch == 115 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let ln: usize = lit_lower.len()
+    var i: usize = lo
+    var k: usize = 0
+    //@ invariant lo <= i && i <= end
+    //@ invariant k <= ln
+    //@ decreases end - i
+    for i < end {
+        let ch: u8 = b12_to_lower(bs[i])
+        if ch != 45 && ch != 95 {
+            if k >= ln || ch != lit_lower[k] {
+                return false
+            }
+            k += 1
+        }
+        i += 1
+    }
+    return k == ln
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_ending_matches_secret_word(bs: []u8, lo: usize, hi: usize) bool {
+    if b12_eq_range_ci(bs, lo, hi, "tokens".bytes()) {
+        return false
+    }
+    return (
+        b12_eq_stripped_ending_word(bs, lo, hi, "token".bytes())
+        || b12_eq_stripped_ending_word(bs, lo, hi, "secret".bytes())
+        || b12_eq_stripped_ending_word(bs, lo, hi, "credential".bytes())
+        || b12_eq_stripped_ending_word(bs, lo, hi, "password".bytes())
+        || b12_eq_stripped_ending_word(bs, lo, hi, "passwd".bytes())
+        || b12_eq_stripped_ending_word(bs, lo, hi, "apikey".bytes())
+        || b12_eq_stripped_ending_word(bs, lo, hi, "privatekey".bytes())
+        || b12_eq_stripped_ending_word(bs, lo, hi, "oauth".bytes())
+    )
+}
+
+/// CM-84 / CM-85 zero-alloc `ops/secrets::is_sensitive_path` using caller stack `scratch`.
+/// Returns `0 = open (false)`, `1 = sensitive (true)`, `2 = scratch too small (fallback)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures path.len() == 0 ==> result == 0
+pub fn is_sensitive_path_with_scratch(path: []u8, scratch: mut []u8) u8 {
+    let n: usize = path.len()
+    if n == 0 {
+        return 0
+    }
+    // Locate last '/' or '\\'
+    var has_sep: bool = false
+    var last_sep: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant has_sep ==> last_sep < i
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = path[i]
+        if b == 47 || b == 92 {
+            has_sep = true
+            last_sep = i
+        }
+        i += 1
+    }
+    // Scan folder segments in path[0..last_sep] (when has_sep)
+    var has_folder_of_keys: bool = false
+    var has_folder_of_texts: bool = false
+    var last_folder_is_secrets: bool = false
+    if has_sep {
+        var prev_is_config: bool = false
+        var seg_start: usize = 0
+        var p: usize = 0
+        //@ invariant p <= last_sep && seg_start <= p
+        //@ decreases last_sep - p
+        for p < last_sep {
+            let b: u8 = path[p]
+            if b == 47 || b == 92 {
+                if b12_is_folder_of_keys(path, seg_start, p) {
+                    has_folder_of_keys = true
+                }
+                if prev_is_config && b12_is_folder_of_keys_in_config(path, seg_start, p) {
+                    has_folder_of_keys = true
+                }
+                if b12_is_folder_of_texts(path, seg_start, p) {
+                    has_folder_of_texts = true
+                }
+                prev_is_config = b12_eq_range_ci(path, seg_start, p, ".config".bytes())
+                seg_start = p + 1
+            }
+            p += 1
+        }
+        // Final folder segment [seg_start..last_sep]
+        if b12_is_folder_of_keys(path, seg_start, last_sep) {
+            has_folder_of_keys = true
+        }
+        if prev_is_config && b12_is_folder_of_keys_in_config(path, seg_start, last_sep) {
+            has_folder_of_keys = true
+        }
+        if b12_is_folder_of_texts(path, seg_start, last_sep) {
+            has_folder_of_texts = true
+        }
+        last_folder_is_secrets = b12_eq_range_ci(path, seg_start, last_sep, "secrets".bytes())
+    }
+    let name_lo: usize
+    if has_sep {
+        name_lo = last_sep + 1
+    } else {
+        name_lo = 0
+    }
+    let name_hi: usize = n
+    // Locate ending (after last '.' in name)
+    var has_dot: bool = false
+    var dot_pos: usize = name_lo
+    var d: usize = name_lo
+    //@ invariant name_lo <= d && d <= name_hi
+    //@ invariant has_dot ==> (name_lo <= dot_pos && dot_pos < d)
+    //@ decreases name_hi - d
+    for d < name_hi {
+        if path[d] == 46 {
+            has_dot = true
+            dot_pos = d
+        }
+        d += 1
+    }
+    let end_lo: usize
+    if has_dot {
+        end_lo = dot_pos + 1
+    } else {
+        end_lo = name_hi
+    }
+    let end_hi: usize = name_hi
+
+    if (
+        has_folder_of_keys
+        || b12_is_file_of_keys(path, name_lo, name_hi)
+        || b12_is_ending_of_keys(path, end_lo, end_hi)
+        || (
+            !b12_eq_range_ci(path, end_lo, end_hi, "pub".bytes())
+            && b12_starts_with_ssh_key(path, name_lo, name_hi)
+        )
+    ) {
+        return 1
+    }
+    if b12_starts_with_range_ci(path, name_lo, name_hi, ".env.".bytes()) {
+        if b12_is_sample_token(path, end_lo, end_hi) {
+            return 0
+        }
+        return 1
+    }
+    if b12_name_has_sample_part(path, name_lo, name_hi) {
+        return 0
+    }
+    let name_len: usize = name_hi - name_lo
+    if name_len > scratch.len() {
+        return 2
+    }
+    // Copy lowercased name without '-' and '_' into scratch
+    var wlen: usize = 0
+    var c: usize = name_lo
+    //@ invariant name_lo <= c && c <= name_hi
+    //@ invariant wlen <= c - name_lo
+    //@ decreases name_hi - c
+    for c < name_hi {
+        let ch: u8 = b12_to_lower(path[c])
+        if ch != 45 && ch != 95 {
+            scratch[wlen] = ch
+            wlen += 1
+        }
+        c += 1
+    }
+    // 4-pass sequential removal matching Rust's `.fold(...)`
+    wlen = b12_remove_substr_in_place(mut scratch, wlen, "tokeniz".bytes())
+    wlen = b12_remove_substr_in_place(mut scratch, wlen, "specialtoken".bytes())
+    wlen = b12_remove_substr_in_place(mut scratch, wlen, "designtoken".bytes())
+    wlen = b12_remove_substr_in_place(mut scratch, wlen, "design.token".bytes())
+
+    // bare = words.trim_start_matches('.')
+    var bare_lo: usize = 0
+    //@ invariant bare_lo <= wlen && wlen <= scratch.len()
+    //@ decreases wlen - bare_lo
+    for bare_lo < wlen && scratch[bare_lo] == 46 {
+        bare_lo += 1
+    }
+    let name_starts_dot: bool = name_lo < name_hi && path[name_lo] == 46
+    let is_kept_as_a_secret: bool = (
+        last_folder_is_secrets && !b12_starts_with_range_ci(path, name_lo, name_hi, ".git".bytes())
+    )
+    let is_hidden_and_ends_so: bool = (
+        name_starts_dot && b12_ends_with_secret_word_lower(scratch, bare_lo, wlen)
+    )
+    let bare_has_dot: bool = b12_contains_byte_range(scratch, bare_lo, wlen, 46)
+    let ending_is_xml: bool = b12_eq_range_ci(path, end_lo, end_hi, "xml".bytes())
+    let xml_bare_matches: bool = (
+        ending_is_xml
+        && wlen - bare_lo >= 4
+        && b12_ends_with_range(scratch, bare_lo, wlen, ".xml".bytes())
+        && b12_is_secret_word_lower(scratch, bare_lo, wlen - 4)
+    )
+    let is_named_so: bool = (
+        b12_is_secret_word_lower(scratch, bare_lo, wlen)
+        || b12_ending_matches_secret_word(path, end_lo, end_hi)
+        || xml_bare_matches
+        || (!bare_has_dot && (is_kept_as_a_secret || is_hidden_and_ends_so))
+        || (
+            b12_is_ending_of_values(path, end_lo, end_hi)
+            && b12_contains_secret_word_lower(scratch, 0, wlen)
+        )
+        || (
+            b12_eq_range_ci(path, end_lo, end_hi, "json".bytes())
+            && b12_contains_range(scratch, 0, wlen, "serviceaccount".bytes())
+        )
+        || b12_eq_range_ci(path, name_lo, name_hi, "auth.json".bytes())
+    )
+    if is_named_so && !has_folder_of_texts {
+        return 1
+    }
+    return 0
+}
+
+// ── 3. ops/command_folders.rs ───────────────────────────────────────────────────────────────
+
+pub const B12_COMMAND_FOLDER_PATHS_NAMED: usize = 30
+
+/// `ops/command_folders::find_command_folder` match-count disambiguation verdict:
+/// `0 = NotFound, 1 = Unique, 2 = AmbiguousPathVsName, 3 = AmbiguousName`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures match_count == 0 ==> result == 0
+//@ ensures match_count == 1 ==> result == 1
+//@ ensures (match_count >= 2 && said_has_slash) ==> result == 2
+//@ ensures (match_count >= 2 && !said_has_slash) ==> result == 3
+pub fn command_folder_find_verdict(match_count: usize, said_has_slash: bool) u8 {
+    if match_count == 0 {
+        return 0
+    }
+    if match_count == 1 {
+        return 1
+    }
+    if said_has_slash {
+        return 2
+    }
+    return 3
+}
+
+/// `ops/command_folders::what_there_is` bounded display count (`PATHS_NAMED = 30`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.named <= B12_COMMAND_FOLDER_PATHS_NAMED
+//@ ensures result.named + result.more == total
+//@ ensures total <= B12_COMMAND_FOLDER_PATHS_NAMED ==> (result.named == total && result.more == 0)
+pub fn command_folder_overflow(total: usize) ListOverflowPlan {
+    if total <= B12_COMMAND_FOLDER_PATHS_NAMED {
+        return ListOverflowPlan{ named: total, more: 0 }
+    }
+    return ListOverflowPlan{
+        named: B12_COMMAND_FOLDER_PATHS_NAMED,
+        more: total - B12_COMMAND_FOLDER_PATHS_NAMED,
+    }
+}
+
+/// `ops/command_folders::check_folder_place` precedence verdict:
+/// `0 = Ok, 1 = EmptyName, 2 = MissingParent, 3 = SelfCycle, 4 = DuplicateSibling`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures name_empty ==> result == 1
+//@ ensures (!name_empty && has_parent && !parent_exists) ==> result == 2
+//@ ensures (!name_empty && has_parent && parent_exists && is_self_cycle) ==> result == 3
+//@ ensures (!name_empty && (!has_parent || (parent_exists && !is_self_cycle)) && has_duplicate_sibling) ==> result == 4
+pub fn command_folder_place_verdict(
+    name_empty: bool,
+    has_parent: bool,
+    parent_exists: bool,
+    is_self_cycle: bool,
+    has_duplicate_sibling: bool,
+) u8 {
+    if name_empty {
+        return 1
+    }
+    if has_parent {
+        if !parent_exists {
+            return 2
+        }
+        if is_self_cycle {
+            return 3
+        }
+    }
+    if has_duplicate_sibling {
+        return 4
+    }
+    return 0
+}
+
+// ── 4. variables.rs (AG-298, PR-10, PR-11) ──────────────────────────────────────────────────
+
+/// `variables::ProposedVariable::to`: `0 = Proposed, 1 = Written, 2 = Nothing`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures remove ==> result == 2
+//@ ensures (!remove && has_value) ==> result == 0
+//@ ensures (!remove && !has_value) ==> result == 1
+pub fn variable_to_tag(has_value: bool, remove: bool) u8 {
+    if remove {
+        return 2
+    }
+    if has_value {
+        return 0
+    }
+    return 1
+}
+
+/// Exact byte length of `word` after stripping trailing ASCII digits (`variables::without_number`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= word.len()
+//@ ensures result > 0 ==> !(word[result - 1] >= 48 && word[result - 1] <= 57)
+pub fn variable_without_number_len(word: []u8) usize {
+    var end: usize = word.len()
+    //@ invariant end <= word.len()
+    //@ decreases end
+    for end > 0 && b12_is_ascii_digit(word[end - 1]) {
+        end -= 1
+    }
+    return end
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= hi && hi <= bs.len()
+fn b12_is_var_secret_word(bs: []u8, lo: usize, hi: usize) bool {
+    var end: usize = hi
+    //@ invariant lo <= end && end <= hi
+    //@ decreases end - lo
+    for end > lo && b12_is_ascii_digit(bs[end - 1]) {
+        end -= 1
+    }
+    return (
+        b12_eq_range_ci(bs, lo, end, "key".bytes())
+        || b12_eq_range_ci(bs, lo, end, "token".bytes())
+        || b12_eq_range_ci(bs, lo, end, "pass".bytes())
+        || b12_eq_range_ci(bs, lo, end, "pat".bytes())
+        || b12_eq_range_ci(bs, lo, end, "cookie".bytes())
+        || b12_eq_range_ci(bs, lo, end, "dsn".bytes())
+        || b12_eq_range_ci(bs, lo, end, "webhook".bytes())
+    )
+}
+
+/// Zero-alloc AG-298 `variables::sounds_secret`: matches `SECRET_ANYWHERE` anywhere (case-insensitive)
+/// OR CamelCase/separator-split words (trailing digits stripped) against `SECRET_WORDS`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() < 3 ==> !result
+pub fn variable_sounds_secret(name: []u8) bool {
+    let n: usize = name.len()
+    if n < 3 {
+        return false
+    }
+    if (
+        b12_contains_range_ci(name, 0, n, "secret".bytes())
+        || b12_contains_range_ci(name, 0, n, "password".bytes())
+        || b12_contains_range_ci(name, 0, n, "passwd".bytes())
+        || b12_contains_range_ci(name, 0, n, "passphrase".bytes())
+        || b12_contains_range_ci(name, 0, n, "credential".bytes())
+        || b12_contains_range_ci(name, 0, n, "apikey".bytes())
+    ) {
+        return true
+    }
+    var in_word: bool = false
+    var wstart: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant in_word ==> wstart < i
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = name[i]
+        if !b12_is_ascii_alnum(b) {
+            if in_word {
+                if b12_is_var_secret_word(name, wstart, i) {
+                    return true
+                }
+                in_word = false
+            }
+        } else {
+            let prev_lower: bool = i > 0 && b12_is_ascii_lower(name[i - 1])
+            let next_lower: bool = i + 1 < n && b12_is_ascii_lower(name[i + 1])
+            let begins: bool = b12_is_ascii_upper(b) && i > 0 && (prev_lower || next_lower)
+            if begins && in_word {
+                if b12_is_var_secret_word(name, wstart, i) {
+                    return true
+                }
+                wstart = i
+            } else if !in_word {
+                wstart = i
+                in_word = true
+            }
+        }
+        i += 1
+    }
+    if in_word && b12_is_var_secret_word(name, wstart, n) {
+        return true
+    }
+    return false
+}
+
+/// PR-10 `variables::keep_value_out` per-field redaction action:
+/// `value_kind`: `0 = Null, 1 = Bool, 2 = String, 3 = Other`.
+/// Returns: `0 = KeepString, 1 = KeepBool, 2 = KeepNull, 3 = RedactValue, 4 = RedactBoth`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn variable_keep_field_action(field: []u8, value_kind: u8, value_is_valid_env_name: bool) u8 {
+    let is_name: bool = b12_eq_bytes(field, "name".bytes())
+    if is_name && value_kind == 2 && value_is_valid_env_name {
+        return 0
+    }
+    let is_remove: bool = b12_eq_bytes(field, "remove".bytes())
+    if is_remove && value_kind == 1 {
+        return 1
+    }
+    let is_value: bool = b12_eq_bytes(field, "value".bytes())
+    if is_name || is_value || is_remove {
+        if value_kind == 0 {
+            return 2
+        }
+        return 3
+    }
+    return 4
+}
+
+// ── 5. knowledge/memory_text.rs ─────────────────────────────────────────────────────────────
+
+pub const B12_MEMORY_BEGINNING_CHARS: usize = 200
+pub const B12_MEMORY_AROUND_CHARS: usize = 160
+
+/// Public UTF-8 byte offset after `most` scalar characters (`memory_text::first_chars`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+//@ ensures text.len() == 0 ==> result == 0
+pub fn utf8_first_chars_end(text: []u8, most: usize) usize {
+    return b12_utf8_first_chars_end_range(text, 0, text.len(), most)
+}
+
+/// Public UTF-8 byte offset leaving the last `most` scalar characters (`memory_text::last_chars`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+//@ ensures text.len() == 0 ==> result == 0
+pub fn utf8_last_chars_start(text: []u8, most: usize) usize {
+    return b12_utf8_last_chars_start_range(text, 0, text.len(), most)
+}
+
+/// Unique-occurrence substring search verdict (`memory_text::edit`):
+/// `status`: `0 = EmptyFind, 1 = NotFound, 2 = Ambiguous, 3 = Unique`.
+pub struct MemoryEditFind implements std::Equality {
+    pub status: u8,
+    pub at: usize,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= bs.len() && needle.len() > 0
+//@ ensures result <= bs.len()
+fn b12_find_subslice_from(bs: []u8, lo: usize, needle: []u8) usize {
+    let n: usize = bs.len()
+    let nl: usize = needle.len()
+    if n - lo < nl {
+        return n
+    }
+    let limit: usize = n - nl
+    var pos: usize = lo
+    //@ invariant lo <= pos && pos <= limit + 1
+    //@ decreases limit + 1 - pos
+    for pos <= limit {
+        var k: usize = 0
+        var matched: bool = true
+        //@ invariant k <= nl
+        //@ decreases nl - k
+        for k < nl {
+            if bs[pos + k] != needle[k] {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched {
+            return pos
+        }
+        pos += 1
+    }
+    return n
+}
+
+/// Finds `find` in `old` strictly once, checking for overlapping matches from `at + first.len_utf8()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.status <= 3
+//@ ensures find.len() == 0 ==> (result.status == 0 && result.at == 0)
+//@ ensures result.status == 3 ==> (find.len() > 0 && result.at + find.len() <= old.len())
+pub fn memory_edit_find_unique(old: []u8, find: []u8) MemoryEditFind {
+    let flen: usize = find.len()
+    if flen == 0 {
+        return MemoryEditFind{ status: 0, at: 0 }
+    }
+    let olen: usize = old.len()
+    let first_at: usize = b12_find_subslice_from(old, 0, find)
+    if first_at >= olen || olen - first_at < flen {
+        return MemoryEditFind{ status: 1, at: 0 }
+    }
+    let b0: u8 = find[0]
+    var first_utf8_len: usize = 1
+    if b0 >= 240 {
+        first_utf8_len = 4
+    } else if b0 >= 224 {
+        first_utf8_len = 3
+    } else if b0 >= 192 {
+        first_utf8_len = 2
+    }
+    if first_utf8_len > flen {
+        first_utf8_len = flen
+    }
+    let next_from: usize = first_at + first_utf8_len
+    if next_from <= olen {
+        let second_at: usize = b12_find_subslice_from(old, next_from, find)
+        if second_at < olen {
+            return MemoryEditFind{ status: 2, at: 0 }
+        }
+    }
+    return MemoryEditFind{ status: 3, at: first_at }
+}
+
+/// Verified byte-range plan for `memory_text::around(text, from, to)` (`AROUND_CHARS = 160`).
+pub struct MemoryAroundPlan implements std::Equality {
+    pub valid: bool,
+    pub before_start: usize,
+    pub head_end: usize,
+    pub tail_start: usize,
+    pub after_end: usize,
+    pub elided: bool,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (from > to || to > text.len()) ==> !result.valid
+//@ ensures result.valid ==> (result.before_start <= from && from <= result.head_end && result.head_end <= result.tail_start && result.tail_start <= to && to <= result.after_end && result.after_end <= text.len())
+pub fn memory_around_plan(text: []u8, from: usize, to: usize) MemoryAroundPlan {
+    let n: usize = text.len()
+    if from > to || to > n {
+        return MemoryAroundPlan{
+            valid: false,
+            before_start: 0,
+            head_end: 0,
+            tail_start: 0,
+            after_end: 0,
+            elided: false,
+        }
+    }
+    let before_start: usize = b12_utf8_last_chars_start_range(
+        text,
+        0,
+        from,
+        B12_MEMORY_AROUND_CHARS,
+    )
+    let after_end: usize = b12_utf8_first_chars_end_range(text, to, n, B12_MEMORY_AROUND_CHARS)
+    let changed_chars: usize = b12_utf8_char_count_range(text, from, to)
+    let max_unelided: usize = 2 * B12_MEMORY_AROUND_CHARS
+    if changed_chars <= max_unelided {
+        return MemoryAroundPlan{
+            valid: true,
+            before_start: before_start,
+            head_end: to,
+            tail_start: to,
+            after_end: after_end,
+            elided: false,
+        }
+    }
+    let head_end: usize = b12_utf8_first_chars_end_range(text, from, to, B12_MEMORY_AROUND_CHARS)
+    let tail_start: usize = b12_utf8_last_chars_start_range(text, from, to, B12_MEMORY_AROUND_CHARS)
+    let safe_tail: usize
+    if tail_start < head_end {
+        safe_tail = head_end
+    } else {
+        safe_tail = tail_start
+    }
+    return MemoryAroundPlan{
+        valid: true,
+        before_start: before_start,
+        head_end: head_end,
+        tail_start: safe_tail,
+        after_end: after_end,
+        elided: true,
+    }
+}
+
+/// Verified byte-range cut for `memory_text::beginning` (`BEGINNING_CHARS = 200`).
+pub struct MemoryBeginningCut implements std::Equality {
+    pub shown_end: usize,
+    pub truncated: bool,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.shown_end <= text.len()
+//@ ensures result.truncated <==> (result.shown_end < text.len())
+pub fn memory_beginning_cut(text: []u8) MemoryBeginningCut {
+    let end: usize = b12_utf8_first_chars_end_range(text, 0, text.len(), B12_MEMORY_BEGINNING_CHARS)
+    return MemoryBeginningCut{ shown_end: end, truncated: end < text.len() }
+}
+
+// ── 6. knowledge/render.rs & knowledge/lessons.rs (LB-86..LB-92) ────────────────────────────
+
+pub const B12_MAX_LESSON_RULE_CHARS: usize = 200
+pub const B12_MAX_LESSON_EXCERPTS: usize = 2
+pub const B12_MAX_LESSON_EXCERPT_CHARS: usize = 120
+
+/// `knowledge/render::is_lessons_note`: guards engine-owned protected lesson notes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn is_lessons_note(folder_path: []u8, slug: []u8) bool {
+    if (
+        b12_eq_bytes(folder_path, "global/conventions".bytes())
+        && b12_eq_bytes(slug, "user-lessons".bytes())
+    ) {
+        return true
+    }
+    if (
+        b12_eq_bytes(folder_path, "global/pitfalls".bytes())
+        && b12_eq_bytes(slug, "user-lessons-pitfalls".bytes())
+    ) {
+        return true
+    }
+    return false
+}
+
+/// `knowledge/render::render_lessons_markdown` inclusion filter.
+/// `state_tag`: `0 = Pending, 1 = Accepted, 2 = Refused`.
+/// `category_tag`: `0 = Convention, 1 = Pitfall, 2 = Preference, 3 = Process`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag != 1 ==> !result
+//@ ensures category_tag > 3 ==> !result
+//@ ensures (state_tag == 1 && pitfalls) ==> (result <==> category_tag == 1)
+//@ ensures (state_tag == 1 && !pitfalls) ==> (result <==> (category_tag == 0 || category_tag == 2 || category_tag == 3))
+pub fn lesson_matches_render(state_tag: u8, category_tag: u8, pitfalls: bool) bool {
+    if state_tag != 1 {
+        return false
+    }
+    if pitfalls {
+        return category_tag == 1
+    }
+    return category_tag == 0 || category_tag == 2 || category_tag == 3
+}
+
+/// Validates a pre-trimmed lesson `rule_text` (`MAX_LESSON_RULE_CHARS = 200`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.status <= 2
+//@ ensures trimmed.len() == 0 ==> (result.status == 1 && result.char_count == 0)
+//@ ensures result.status == 0 ==> (trimmed.len() > 0 && result.char_count <= B12_MAX_LESSON_RULE_CHARS)
+//@ ensures result.status == 2 ==> result.char_count > B12_MAX_LESSON_RULE_CHARS
+pub fn lesson_validate_rule_trimmed(trimmed: []u8) CharLimitVerdict {
+    let n: usize = trimmed.len()
+    if n == 0 {
+        return CharLimitVerdict{ status: 1, char_count: 0 }
+    }
+    let chars: usize = b12_utf8_char_count_range(trimmed, 0, n)
+    if chars > B12_MAX_LESSON_RULE_CHARS {
+        return CharLimitVerdict{ status: 2, char_count: chars }
+    }
+    return CharLimitVerdict{ status: 0, char_count: chars }
+}
+
+/// Validates lesson excerpt count (`<= MAX_LESSON_EXCERPTS = 2`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> count <= B12_MAX_LESSON_EXCERPTS
+pub fn lesson_validate_excerpts_count(count: usize) bool {
+    return count <= B12_MAX_LESSON_EXCERPTS
+}
+
+/// Validates a single lesson excerpt length (`<= MAX_LESSON_EXCERPT_CHARS = 120`, empty allowed).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.status == 0 || result.status == 2
+//@ ensures result.status == 0 ==> result.char_count <= B12_MAX_LESSON_EXCERPT_CHARS
+//@ ensures result.status == 2 ==> result.char_count > B12_MAX_LESSON_EXCERPT_CHARS
+pub fn lesson_validate_excerpt(excerpt: []u8) CharLimitVerdict {
+    let chars: usize = b12_utf8_char_count_range(excerpt, 0, excerpt.len())
+    if chars > B12_MAX_LESSON_EXCERPT_CHARS {
+        return CharLimitVerdict{ status: 2, char_count: chars }
+    }
+    return CharLimitVerdict{ status: 0, char_count: chars }
+}
+
+/// LB-86..LB-92 `LessonRecord::suggest` timestamp eligibility guard.
+/// `state_tag`: `0 = Pending, 1 = Accepted, 2 = Refused`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag == 0 ==> result
+//@ ensures state_tag >= 2 ==> !result
+//@ ensures (state_tag == 1 && !has_decided) ==> result
+//@ ensures (state_tag == 1 && has_decided) ==> (result <==> at_ms > decided_at_ms)
+pub fn lesson_time_counts(state_tag: u8, has_decided: bool, decided_at_ms: u64, at_ms: u64) bool {
+    if state_tag == 0 {
+        return true
+    }
+    if state_tag == 1 {
+        if !has_decided {
+            return true
+        }
+        return at_ms > decided_at_ms
+    }
+    return false
+}
+
+/// State/counter update plan for `LessonRecord::suggest`.
+pub struct LessonSuggestPlan implements std::Equality {
+    pub apply: bool,
+    pub target_is_repeats: bool,
+    pub next_recurrence: u32,
+    pub next_repeats: u32,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a <= 4294967295 - b ==> result == a + b
+//@ ensures a > 4294967295 - b ==> result == 4294967295
+fn b12_sat_add_u32(a: u32, b: u32) u32 {
+    if a > 4294967295 - b {
+        return 4294967295
+    }
+    return a + b
+}
+
+/// LB-86..LB-92 `LessonRecord::suggest` recurrence & repeat-since-accepted accounting.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (state_tag > 1 || new_times_count == 0) ==> !result.apply
+//@ ensures (state_tag == 1 && new_times_count > 0) ==> (result.apply && result.target_is_repeats && result.next_recurrence == recurrence_count)
+//@ ensures (state_tag == 0 && new_times_count > 0) ==> (result.apply && !result.target_is_repeats && result.next_repeats == repeats_since_accepted)
+pub fn lesson_suggest_plan(
+    state_tag: u8,
+    recurrence_count: u32,
+    repeats_since_accepted: u32,
+    counted_empty: bool,
+    new_times_count: u32,
+) LessonSuggestPlan {
+    if state_tag > 1 || new_times_count == 0 {
+        return LessonSuggestPlan{
+            apply: false,
+            target_is_repeats: false,
+            next_recurrence: recurrence_count,
+            next_repeats: repeats_since_accepted,
+        }
+    }
+    if state_tag == 1 {
+        return LessonSuggestPlan{
+            apply: true,
+            target_is_repeats: true,
+            next_recurrence: recurrence_count,
+            next_repeats: b12_sat_add_u32(repeats_since_accepted, new_times_count),
+        }
+    }
+    let assumed: bool = counted_empty && recurrence_count == 1
+    let delta: u32
+    if assumed {
+        delta = new_times_count - 1
+    } else {
+        delta = new_times_count
+    }
+    return LessonSuggestPlan{
+        apply: true,
+        target_is_repeats: false,
+        next_recurrence: b12_sat_add_u32(recurrence_count, delta),
+        next_repeats: repeats_since_accepted,
+    }
+}
+
+/// `LessonRecord::decide`: true iff transition changes state (and resets repeat counters).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (current_state <= 2 && decision_state <= 2 && current_state != decision_state)
+pub fn lesson_decide_applies(current_state: u8, decision_state: u8) bool {
+    return current_state <= 2 && decision_state <= 2 && current_state != decision_state
+}
+
+/// `knowledge/lessons::known_lesson` priority rank (lower wins):
+/// current wording (`0..=2`) strictly precedes earlier wording (`4..=6`),
+/// and within each tier `Accepted (0) < Pending (1) < Refused (2)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7
+//@ ensures is_current_text ==> result <= 3
+//@ ensures !is_current_text ==> result >= 4
+pub fn lesson_known_rank(is_current_text: bool, state_tag: u8) u8 {
+    var weight: u8 = 3
+    if state_tag == 1 {
+        weight = 0
+    } else if state_tag == 0 {
+        weight = 1
+    } else if state_tag == 2 {
+        weight = 2
+    }
+    if is_current_text {
+        return weight
+    }
+    return 4 + weight
+}
+
+// ── 7. roles/{usage,own}.rs, closing.rs, hub/{rules,template_setup}.rs ──────────────────────
+
+pub const B12_ROLE_USES_NAMED_AT_MOST: usize = 10
+pub const B12_MAX_ROLE_DESCRIPTION_CHARS: usize = 1000
+pub const B12_MAX_ROLE_POINTS: usize = 20
+pub const B12_MAX_ROLE_POINT_CHARS: usize = 200
+pub const B12_CLOSING_TURNS_WORTH_KEEPING: u32 = 5
+pub const B12_MAX_REUSABLE_AGENT_DESC_CHARS: usize = 500
+
+/// `roles/usage::RoleUseKind::is_agent`:
+/// `0 = Assistant, 1 = Agent, 2 = Template, 3 = Trigger, 4 = TeamStep`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 0 || kind_tag == 1)
+pub fn role_use_is_agent(kind_tag: u8) bool {
+    return kind_tag == 0 || kind_tag == 1
+}
+
+/// `roles/usage::describe_uses` bounded list split (`NAMED_AT_MOST = 10`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.named <= B12_ROLE_USES_NAMED_AT_MOST
+//@ ensures result.named + result.more == total
+//@ ensures total <= B12_ROLE_USES_NAMED_AT_MOST ==> (result.named == total && result.more == 0)
+pub fn role_uses_overflow(total: usize) ListOverflowPlan {
+    if total <= B12_ROLE_USES_NAMED_AT_MOST {
+        return ListOverflowPlan{ named: total, more: 0 }
+    }
+    return ListOverflowPlan{
+        named: B12_ROLE_USES_NAMED_AT_MOST,
+        more: total - B12_ROLE_USES_NAMED_AT_MOST,
+    }
+}
+
+/// AG-26 / AG-242 / AG-248 / AG-254 `roles/usage::refuse_role_edit` post-setup precedence verdict:
+/// `by_kind_tag`: `0 = PersonalAssistant, 1 = ProjectOrchestrator, 2 = Worker, 3 = Ephemeral`.
+/// Returns: `0 = Allowed, 1 = SelfRole, 2 = AssistantUse, 3 = OtherProjectUse`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures same_role_as_self ==> result == 1
+//@ ensures (!same_role_as_self && any_assistant_use) ==> result == 2
+//@ ensures (!same_role_as_self && !any_assistant_use && by_kind_tag == 0) ==> result == 0
+//@ ensures (!same_role_as_self && !any_assistant_use && by_kind_tag != 0 && has_other_project_use) ==> result == 3
+pub fn role_refuse_edit_verdict(
+    by_kind_tag: u8,
+    same_role_as_self: bool,
+    any_assistant_use: bool,
+    has_other_project_use: bool,
+) u8 {
+    if same_role_as_self {
+        return 1
+    }
+    if any_assistant_use {
+        return 2
+    }
+    if by_kind_tag == 0 {
+        return 0
+    }
+    if has_other_project_use {
+        return 3
+    }
+    return 0
+}
+
+/// Validates a pre-trimmed role description (`MAX_ROLE_DESCRIPTION_CHARS = 1000`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.status <= 2
+//@ ensures trimmed.len() == 0 ==> (result.status == 1 && result.char_count == 0)
+//@ ensures result.status == 0 ==> (trimmed.len() > 0 && result.char_count <= B12_MAX_ROLE_DESCRIPTION_CHARS)
+//@ ensures result.status == 2 ==> result.char_count > B12_MAX_ROLE_DESCRIPTION_CHARS
+pub fn role_check_description_trimmed(trimmed: []u8) CharLimitVerdict {
+    let n: usize = trimmed.len()
+    if n == 0 {
+        return CharLimitVerdict{ status: 1, char_count: 0 }
+    }
+    let chars: usize = b12_utf8_char_count_range(trimmed, 0, n)
+    if chars > B12_MAX_ROLE_DESCRIPTION_CHARS {
+        return CharLimitVerdict{ status: 2, char_count: chars }
+    }
+    return CharLimitVerdict{ status: 0, char_count: chars }
+}
+
+/// Validates role `focus`/`avoid` point count (`<= MAX_ROLE_POINTS = 20`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> count <= B12_MAX_ROLE_POINTS
+pub fn role_check_points_count(count: usize) bool {
+    return count <= B12_MAX_ROLE_POINTS
+}
+
+/// Validates a single pre-trimmed role point: zero Unicode `Cc` control chars and `<= 200` chars.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn role_check_point_trimmed(trimmed: []u8) bool {
+    if b12_utf8_has_control(trimmed) {
+        return false
+    }
+    return b12_utf8_char_count_range(trimmed, 0, trimmed.len()) <= B12_MAX_ROLE_POINT_CHARS
+}
+
+/// Validates & normalizes a custom role portrait (`roles/own.rs`):
+/// `kind_tag`: `0 = None, 1 = Set, 2 = Picture, 3 = Template`.
+/// Returns: `0 = RefuseTemplate, 1 = Keep, 2 = ClearToNone`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures kind_tag == 3 ==> result == 0
+//@ ensures (kind_tag == 0 || (kind_tag == 1 && is_default_set)) ==> result == 2
+//@ ensures (kind_tag == 2 || (kind_tag == 1 && !is_default_set)) ==> result == 1
+pub fn role_check_portrait(kind_tag: u8, is_default_set: bool) u8 {
+    if kind_tag == 3 {
+        return 0
+    }
+    if kind_tag == 0 || (kind_tag == 1 && is_default_set) {
+        return 2
+    }
+    if kind_tag == 1 || kind_tag == 2 {
+        return 1
+    }
+    return 2
+}
+
+/// AG-50 / AG-52 `closing::refuse_return`: only temporary (`Ephemeral = 3`) agents cannot return.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> kind_tag == 3
+pub fn closing_refuse_return(kind_tag: u8) bool {
+    return kind_tag == 3
+}
+
+/// AG-50 `closing::has_something_to_save`: `MemoryMode::Write (4) && turns >= 5`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (memory_mode_tag == 4 && turns >= B12_CLOSING_TURNS_WORTH_KEEPING)
+pub fn closing_has_something_to_save(turns: u32, memory_mode_tag: u8) bool {
+    return memory_mode_tag == 4 && turns >= B12_CLOSING_TURNS_WORTH_KEEPING
+}
+
+/// `hub/rules::validate_reusable_agent_template` description length check (`<= 500` chars).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn hub_template_desc_ok(desc: []u8) bool {
+    return b12_utf8_char_count_range(desc, 0, desc.len()) <= B12_MAX_REUSABLE_AGENT_DESC_CHARS
+}
+
+/// Saturating `u64` total duration for `hub/rules::compute_utilisation_percent`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures active_ms <= 18446744073709551615 - idle_ms ==> result == active_ms + idle_ms
+//@ ensures active_ms > 18446744073709551615 - idle_ms ==> result == 18446744073709551615
+//@ ensures result >= active_ms && result >= idle_ms
+pub fn hub_utilisation_total_ms(active_ms: u64, idle_ms: u64) u64 {
+    if active_ms > 18446744073709551615 - idle_ms {
+        return 18446744073709551615
+    }
+    return active_ms + idle_ms
+}
+
+/// Scaled utilisation percentage `((active_f / total_f) * 100.0) * 10.0` for `hub/rules.rs`,
+/// proved finite and bounded in `[0.0, 1000.0]` for all valid finite non-negative `active_f <= total_f`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (total_f.is_finite() && total_f == 0.0) ==> (result.is_finite() && result == 0.0)
+//@ ensures (active_f.is_finite() && total_f.is_finite() && active_f >= 0.0 && total_f > 0.0 && active_f <= total_f) ==> (result.is_finite() && result >= 0.0 && result <= 1000.0)
+pub fn hub_utilisation_percent_x10(active_f: f64, total_f: f64) f64 {
+    if total_f == 0.0 {
+        return 0.0
+    }
+    let percent: f64 = (active_f / total_f) * 100.0
+    return percent * 10.0
+}
+
+/// AG-46..48 `hub/template_setup::check_variable` zero-alloc exact `{{secret:NAME}}` check:
+/// true iff `value` is strictly `"{{secret:" + [A-Z][A-Z0-9_]{1,63} + "}}"` (no spaces).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (value.len() < 13 || value.len() > 75) ==> !result
+pub fn hub_template_is_exact_secret_ref(value: []u8) bool {
+    let n: usize = value.len()
+    if n < 13 || n > 75 {
+        return false
+    }
+    if !b12_eq_range(value, 0, 9, "{{secret:".bytes()) {
+        return false
+    }
+    if value[n - 2] != 125 || value[n - 1] != 125 {
+        return false
+    }
+    let name_lo: usize = 9
+    let name_hi: usize = n - 2
+    if !b12_is_ascii_upper(value[name_lo]) {
+        return false
+    }
+    var i: usize = name_lo + 1
+    //@ invariant name_lo + 1 <= i && i <= name_hi
+    //@ decreases name_hi - i
+    for i < name_hi {
+        let b: u8 = value[i]
+        if !b12_is_ascii_upper(b) && !b12_is_ascii_digit(b) && b != 95 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
