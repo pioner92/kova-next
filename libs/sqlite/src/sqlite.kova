@@ -1,0 +1,480 @@
+//! Native SQLite3 bindings for Kova via `import c`, single-owner RAII handles, and `kprove` contracts.
+
+import c
+import std
+import std::ptr
+
+pub enum SqlError implements std::Error, std::Equality {
+    InvalidPath,
+    InvalidSql,
+    InvalidIndex,
+    OpenFailed,
+    Busy,
+    Locked,
+    Constraint,
+    PrepareFailed,
+    BindFailed,
+    StepFailed,
+    ExecFailed,
+    Closed,
+    TransactionActive,
+    NoActiveTransaction,
+    Unknown,
+}
+
+pub enum StepStatus implements std::Equality {
+    Row,
+    Done,
+}
+
+// --- Pure helpers formally verifiable by `kprove` ---
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (rc == 5 ==> result == SqlError.Busy) && (rc == 6 ==> result == SqlError.Locked) && (rc == 19 ==> result == SqlError.Constraint)
+pub fn map_sqlite_error(rc: i32, fallback: SqlError) SqlError {
+    if rc == 5 {
+        return SqlError.Busy
+    }
+    if rc == 6 {
+        return SqlError.Locked
+    }
+    if rc == 19 {
+        return SqlError.Constraint
+    }
+    return fallback
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (index >= 1)
+pub fn is_valid_bind_index(index: i32) bool {
+    return index >= 1
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (col >= 0 && col < count)
+pub fn is_valid_col_index(col: i32, count: i32) bool {
+    return col >= 0 && col < count
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 0 && result <= 60000
+pub fn clamp_busy_timeout_ms(ms: i32) i32 {
+    if ms < 0 {
+        return 0
+    }
+    if ms > 60000 {
+        return 60000
+    }
+    return ms
+}
+
+// --- Single-owner RAII SQLite3 handles ---
+
+pub struct Db implements std::Cleanup {
+    raw: ?Ptr<c::sqlite3>,
+    in_tx: bool,
+}
+
+pub struct Stmt implements std::Cleanup {
+    raw: ?Ptr<c::sqlite3_stmt>,
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn Db.open(path: String) Db!SqlError {
+    let cpath: ?ptr::CString = ptr::CString.from(path.clone())
+    if cpath == null {
+        return SqlError.InvalidPath
+    }
+    var raw: ?Ptr<c::sqlite3> = null
+    let flags: i32 = c::SQLITE_OPEN_READWRITE | c::SQLITE_OPEN_CREATE
+    let rc: i32 = c::ksql_open_v2(cpath, mut raw, flags)
+    if rc != c::SQLITE_OK || raw == null {
+        if raw != null {
+            c::sqlite3_close_v2(raw)
+        }
+        return map_sqlite_error(rc, SqlError.OpenFailed)
+    }
+    var db = Db{ raw: raw, in_tx: false }
+    try db->exec("PRAGMA foreign_keys = ON;")
+    try db->set_busy_timeout(5000)
+    if path != ":memory:" {
+        try db->exec("PRAGMA journal_mode = WAL;")
+    }
+    return db
+}
+
+//@ effects c
+pub fn Db.open_memory() Db!SqlError {
+    return try Db.open(":memory:")
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->set_busy_timeout(ms: i32) !SqlError {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    let clamped: i32 = clamp_busy_timeout_ms(ms)
+    let rc: i32 = c::sqlite3_busy_timeout(db.raw, clamped)
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.Unknown)
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->exec(sql: String) !SqlError {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    let csql: ?ptr::CString = ptr::CString.from(sql.clone())
+    if csql == null {
+        return SqlError.InvalidSql
+    }
+    let rc: i32 = c::ksql_exec(db.raw, csql)
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.ExecFailed)
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->prepare(sql: String) Stmt!SqlError {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    let bytes: []u8 = sql.bytes()
+    if bytes.len() > usize(i32.MAX) {
+        return SqlError.InvalidSql
+    }
+    var stmt: ?Ptr<c::sqlite3_stmt> = null
+    let rc: i32 = c::ksql_prepare_v2(db.raw, bytes, i32(bytes.len()), mut stmt)
+    if rc != c::SQLITE_OK || stmt == null {
+        if stmt != null {
+            c::sqlite3_finalize(stmt)
+        }
+        return map_sqlite_error(rc, SqlError.PrepareFailed)
+    }
+    return Stmt{ raw: stmt }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (db: mut Db)->last_insert_rowid() i64 {
+    if db.raw == null {
+        return 0
+    }
+    return c::sqlite3_last_insert_rowid(db.raw)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (db: mut Db)->changes() i32 {
+    if db.raw == null {
+        return 0
+    }
+    return c::sqlite3_changes(db.raw)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (db: mut Db)->last_error_message() String {
+    if db.raw == null {
+        return "database closed"
+    }
+    let msg: ?String = ptr::read_string(c::ksql_errmsg_u8(db.raw))
+    if msg == null {
+        return ""
+    }
+    return msg
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->begin() !SqlError {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    if db.in_tx {
+        return SqlError.TransactionActive
+    }
+    let rc: i32 = c::ksql_exec(db.raw, "BEGIN IMMEDIATE;")
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.ExecFailed)
+    }
+    db.in_tx = true
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->commit() !SqlError {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    if !db.in_tx {
+        return SqlError.NoActiveTransaction
+    }
+    let rc: i32 = c::ksql_exec(db.raw, "COMMIT;")
+    db.in_tx = false
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.ExecFailed)
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->rollback() !SqlError {
+    if db.raw == null {
+        return SqlError.Closed
+    }
+    if !db.in_tx {
+        return SqlError.NoActiveTransaction
+    }
+    let rc: i32 = c::ksql_exec(db.raw, "ROLLBACK;")
+    db.in_tx = false
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.ExecFailed)
+    }
+}
+
+/// Runs `body` inside an immediate transaction: commits on success, automatically rolls back on error.
+//@ effects c
+pub fn (db: mut Db)->transaction(body: fn(mut Db) !SqlError) !SqlError {
+    try db->begin()
+    let res: !SqlError = body(mut db)
+    if res.error != null {
+        let rb: !SqlError = db->rollback()
+        if rb.error != null {
+            return res.error
+        }
+        return res.error
+    }
+    try db->commit()
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (db: mut Db)->close() !SqlError {
+    if db.raw == null {
+        return
+    }
+    if db.in_tx {
+        c::ksql_exec(db.raw, "ROLLBACK;")
+        db.in_tx = false
+    }
+    let rc: i32 = c::sqlite3_close_v2(db.raw)
+    db.raw = null
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.Unknown)
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+fn (db: mut Db)->cleanup() {
+    if db.raw != null {
+        if db.in_tx {
+            c::ksql_exec(db.raw, "ROLLBACK;")
+            db.in_tx = false
+        }
+        c::sqlite3_close_v2(db.raw)
+        db.raw = null
+    }
+}
+
+// --- Prepared statement ---
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->bind_i64(index: i32, value: i64) !SqlError {
+    if st.raw == null {
+        return SqlError.Closed
+    }
+    if !is_valid_bind_index(index) {
+        return SqlError.InvalidIndex
+    }
+    let rc: i32 = c::sqlite3_bind_int64(st.raw, index, value)
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.BindFailed)
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->bind_f64(index: i32, value: f64) !SqlError {
+    if st.raw == null {
+        return SqlError.Closed
+    }
+    if !is_valid_bind_index(index) {
+        return SqlError.InvalidIndex
+    }
+    let rc: i32 = c::sqlite3_bind_double(st.raw, index, value)
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.BindFailed)
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->bind_null(index: i32) !SqlError {
+    if st.raw == null {
+        return SqlError.Closed
+    }
+    if !is_valid_bind_index(index) {
+        return SqlError.InvalidIndex
+    }
+    let rc: i32 = c::sqlite3_bind_null(st.raw, index)
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.BindFailed)
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->bind_text(index: i32, value: String) !SqlError {
+    if st.raw == null {
+        return SqlError.Closed
+    }
+    if !is_valid_bind_index(index) {
+        return SqlError.InvalidIndex
+    }
+    let bytes: []u8 = value.bytes()
+    if bytes.len() > usize(i32.MAX) {
+        return SqlError.BindFailed
+    }
+    let rc: i32 = c::ksql_bind_text(st.raw, index, bytes, i32(bytes.len()))
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.BindFailed)
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->bind_blob(index: i32, value: []u8) !SqlError {
+    if st.raw == null {
+        return SqlError.Closed
+    }
+    if !is_valid_bind_index(index) {
+        return SqlError.InvalidIndex
+    }
+    if value.len() > usize(i32.MAX) {
+        return SqlError.BindFailed
+    }
+    let rc: i32 = c::ksql_bind_blob(st.raw, index, value, i32(value.len()))
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.BindFailed)
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (st: mut Stmt)->step() StepStatus!SqlError {
+    if st.raw == null {
+        return SqlError.Closed
+    }
+    let rc: i32 = c::sqlite3_step(st.raw)
+    if rc == c::SQLITE_ROW {
+        return StepStatus.Row
+    }
+    if rc == c::SQLITE_DONE {
+        return StepStatus.Done
+    }
+    return map_sqlite_error(rc, SqlError.StepFailed)
+}
+
+/// Resets statement state and clears parameter bindings for reuse.
+/// Note: SQLite's `sqlite3_reset` repeats the previous `step()` error code even after resetting cleanly.
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->reset() !SqlError {
+    if st.raw == null {
+        return SqlError.Closed
+    }
+    c::sqlite3_reset(st.raw)
+    let rc: i32 = c::sqlite3_clear_bindings(st.raw)
+    if rc != c::SQLITE_OK {
+        return map_sqlite_error(rc, SqlError.Unknown)
+    }
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->column_count() i32 {
+    if st.raw == null {
+        return 0
+    }
+    return c::sqlite3_column_count(st.raw)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->col_is_null(col: i32) bool {
+    if st.raw == null || !is_valid_col_index(col, st->column_count()) {
+        return true
+    }
+    return c::sqlite3_column_type(st.raw, col) == c::SQLITE_NULL
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->col_i64(col: i32) i64 {
+    if st.raw == null || !is_valid_col_index(col, st->column_count()) {
+        return 0
+    }
+    return c::sqlite3_column_int64(st.raw, col)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->col_f64(col: i32) f64 {
+    if st.raw == null || !is_valid_col_index(col, st->column_count()) {
+        return 0.0
+    }
+    return c::sqlite3_column_double(st.raw, col)
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->col_text(col: i32) String {
+    if st.raw == null || !is_valid_col_index(col, st->column_count()) {
+        return ""
+    }
+    let p: ?Ptr<u8> = c::ksql_column_text_u8(st.raw, col)
+    let s: ?String = ptr::read_string(p)
+    if s == null {
+        return ""
+    }
+    return s
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn (st: mut Stmt)->col_blob(col: i32) List<u8> {
+    if st.raw == null || !is_valid_col_index(col, st->column_count()) {
+        return List<u8>.new()
+    }
+    let n: i32 = c::sqlite3_column_bytes(st.raw, col)
+    if n <= 0 {
+        return List<u8>.new()
+    }
+    let p: ?AnyPtr = c::sqlite3_column_blob(st.raw, col)
+    return ptr::read_bytes(p, usize(n))
+}
+
+//@ effects c
+#c(never_blocks)
+fn (st: mut Stmt)->cleanup() {
+    if st.raw != null {
+        c::sqlite3_finalize(st.raw)
+        st.raw = null
+    }
+}

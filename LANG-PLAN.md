@@ -1,6 +1,6 @@
 # План: язык на базе Kova с контрактами и (при необходимости) мостом к C++
 
-Дата: 2026-12-28. Статус: этап 0 (PoC) завершён ([STAGE0-REPORT.md](bench/results/STAGE0-REPORT.md)), этап 1 (`kprove` + защита от ложных доказательств) завершён (66/66 корпус), **этап 2 и расширение 2+ (P0/P1 под AgentsQuarters) реализованы и подтверждены** (110/110 корпус, 0 ложных доказательств; `jsonl_core.kova` доказано за 605 мс / 14.4 мс кеш; реальная `may_report` S-12 из AgentsQuarters доказана за 82.8 мс / 10.9 мс кеш + пройдены дифференциальные тесты `--sanitize` vs `--release`).
+Дата: 2026-12-28. Статус: этап 0 (PoC) завершён ([STAGE0-REPORT.md](bench/results/STAGE0-REPORT.md)), этап 1 (`kprove`) завершён (66/66), этап 2 + 2+ (P0/P1 под AgentsQuarters) завершён (110/110, `jsonl_core.kova` и `may_report` S-12 доказаны), **этап 3 (C/SQLite3 + `kbind` для C++20 + поддержка `c.h` в `kprove`) завершён** (`libs/sqlite/` и `kbind/example/` проходят `kova test --sanitize`, `kova test --release` и `kprove --audit-callers`).
 Главная целевая платформа: **Apple Silicon** (M3 Max: 10 P-ядер + 4 E-ядра, NEON 128 бит, без SVE/SME, линия кеша 128 байт).
 Проект отдельный от AgentsQuarters: код живёт в `~/Documents/lang`.
 
@@ -11,7 +11,7 @@
 **Решение:** не писать компилятор с нуля. Основа: Kova без форка. К ней добавляется:
 
 - `kprove`: проверяет отсутствие паник без аннотаций (как SPARK/Ada) и контракты `//@` через SMT-решатель Z3 (линия Why3 / Dafny / Frama-C / Verus; от Rattle берём ревью по контрактам и честную модель угроз; от Blood — точные эффекты через статический анализ графа вызовов без форка);
-- `kbind` *(отложено)*: генератор C-обёрток и модуля Kova для C++ — запускается только после успеха этапов 1–2 и при наличии конкретной C++-библиотеки без C API (обычный C уже работает через встроенный `import c`).
+- `kbind`: генератор C-обёрток (`*_bridge.cpp`, `c.h`) и безопасного Kova-модуля (`std::Cleanup`, `#c(...)`, `//@ effects c`, `T!CppError`) по C++-заголовкам через `clang++ -Xclang -ast-dump=json`; обычный C (например SQLite3) работает напрямую через встроенный `import c` + `c.h`.
 
 Имена рабочие. Форк Kova делается только на этапе 4 и только при измеренной пользе.
 
@@ -47,8 +47,9 @@
 ```text
 lang/
   bench/             бенчмарки Kova vs Rust, 20-модульный проект, results/STAGE0-REPORT.md
-  kprove/            утилита доказательств (Kova + kova_compiler@0.3.1 + Z3)
-  kbind/             (отложено) генератор обёрток C++ (Python + libclang)
+  kprove/            утилита доказательств (Kova + kova_compiler@0.3.1 + Z3 + чтение `c.h`)
+  libs/sqlite/       нативная обёртка SQLite3 (`import c`, WAL, `foreign_keys`, RAII, `kprove`)
+  kbind/             генератор моста C++ -> C ABI -> Kova (`clang++` AST JSON) + пример `kv_engine`
   corpus/good/       программы, которые должны доказываться (независимый поток E)
   corpus/bad/        программы, которые обязаны отклоняться (независимый поток E)
   corpus/unsupported/
@@ -132,9 +133,22 @@ lang/
 | Проверка моделей (`Quint`) для протоколов | Quint / Blood | Гонки, сетевые протоколы и распределённые состояния поверх чистых функций |
 | Ресурсы с обязательным завершением (`//@ must_consume`) | Линейные типы Blood | Нельзя забыть `commit` или `rollback` до drop |
 
-### Этап 3. `kbind`, мост к C++ *(отложен)*
+### Этап 3. C-библиотеки (SQLite3) и `kbind` (мост к C++) — ЗАВЕРШЁН
 
-Не запускается параллельно с этапами 1–2. Возвращаемся только после успеха этапов 1–2 **и** при наличии конкретной целевой C++-библиотеки без пригодного C API.
+- **Поддержка `c.h` и `#c(...)` в `kprove` (`kprove/src/compiler.kova`, `kprove/src/contract.kova`):**
+  - `kprove` автоматически находит `c.h` в корне пакета и читает его через `kova_compiler::check_c_header(...)`;
+  - контракты `//@` корректно привязываются к функциям с пометками `#c(never_blocks)` / `#c(thread_bound)` / `#c(blocks)`;
+  - функции с `//@ effects pure` при попытке вызвать C-функцию (`c::sqlite3_*` и т.п.) немедленно отклоняются (`REFUTED [effects]`).
+- **Нативный пакет SQLite3 (`libs/sqlite/`):**
+  - прямой `import c` + `c.h` + `libs = ["sqlite3"]` (без Rust и без генераторов);
+  - single-owner RAII-хэндлы `Db` и `Stmt` (`implements std::Cleanup` -> `sqlite3_close_v2` / `sqlite3_finalize`, без алиасинга сырых указателей), `PRAGMA foreign_keys = ON`, `WAL`, `busy_timeout`, `bind_*`/`col_*` (int64, f64, text, blob, null), `db->transaction(...)` с авто-rollback при ошибке;
+  - чистые хелперы (`map_sqlite_error`, `is_valid_bind_index`, `is_valid_col_index`, `clamp_busy_timeout_ms`) доказаны Z3 (`//@ no_alloc`, `//@ no_panic`, `//@ effects pure`), все 27 C-методов проверены `kprove --audit-callers` (`//@ effects c`);
+  - все тесты пройдены под `kova test --sanitize` (ASan/LSan/UBSan, 0 утечек) и `kova test --release`.
+- **Генератор C++20 -> C ABI -> Kova (`kbind/kbind.py`, `kbind/run_example.sh`):**
+  - без сторонних Python-пакетов: парсит C++-заголовки через `clang++ -x c++ -std=c++20 -Xclang -ast-dump=json`;
+  - поддерживает пространства имён, `enum class`, классы (`std::Cleanup` вызывает C++ `delete`, `const`-методы становятся read-only в Kova, не-`const` требуют `mut`), `std::string`/`std::string_view`, `std::vector<uint8_t>`, примитивы, свободные функции и безопасный перехват C++-исключений в `T!CppError`;
+  - **SHA-256 кеш генерации и пообъектной компиляции + режим предкомпилированных библиотек (`--prebuilt-lib`, `--link-lib`):** повторный `kbind --build` ускоряется с `4 490.5 мс` до **`60.9 мс` (`73.7×`)**; поддерживается подключение готового `.a`/`.dylib` + `.hpp` без исходников C++; при правке `.kova` чистый модуль в приложении с зависимостью `sqlite` пересобирается и тестируется за **`15.8 мс`** (C/C++ не тормозят чистую Kova);
+  - проверено на реальном C++20 `KvEngine` (`std::unordered_map`, строки, байты, enum, исключения): `kova test --sanitize` (ASan/LSan/UBSan по обе стороны Kova + C++, 0 утечек), `kova test --release` и `kprove --audit-callers` (19/19 функций).
 
 ### Этап 4. Решение о форке
 

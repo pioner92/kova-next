@@ -62,7 +62,7 @@ Currently `unsupported` (returns exit `3`): `for x in collection` (`Stmt.Each`),
 
 ## 3. Contract Grammar (`//@`)
 
-Contracts live in `//@` line comments immediately preceding a function declaration (optional regular `//` doc comments may appear above the `//@` block, and blank lines must not separate the `//@` block from the `fn` / `pub fn` header).
+Contracts live in `//@` line comments immediately preceding a function declaration (optional regular `//` doc comments and Kova `#c(...)` C-call marks may appear between `//@` and the `fn` / `pub fn` header, and blank lines must not separate the block from the header). When verifying a file inside a package containing `c.h`, `kprove` automatically loads `c.h` via `kova_compiler::check_c_header(...)` so pure SMT proofs and `//@ effects c` C-FFI wrappers can be verified together in the same module.
 
 An unattached `//@` comment (not directly above a `fn` declaration, or containing a syntax/type error) is a **hard error**, never silently skipped.
 

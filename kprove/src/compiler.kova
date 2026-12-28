@@ -6,12 +6,15 @@ import std::fs
 import std::mem
 import std::path
 import std::process
+import kova_compiler
+import kova_compiler::c_table
 import kova_compiler::checked
 import kova_compiler::checker
 import kova_compiler::diag
 import kova_compiler::host
 import kova_compiler::image
 import kova_compiler::lexer
+import kova_compiler::package
 import kova_compiler::parser
 import kova_compiler::seam
 import kova_compiler::std_assets
@@ -758,6 +761,34 @@ pub fn find_runtime_dir(io: std::Io) ?String {
     return "${bin_dir}/kova-runtime"
 }
 
+fn find_c_header_dir(file_path: String, io: std::Io) ?String {
+    var hops: u32 = 0
+    for dir in path::ancestors(path::dirname(file_path)) {
+        if hops >= 5 {
+            break
+        }
+        let candidate: String
+        if dir.len() == 0 {
+            candidate = "c.h"
+        } else {
+            candidate = "${dir}/c.h"
+        }
+        let st: ?fs::Stat!std::IoError = fs::stat(candidate, io)
+        if st.error == null && st != null {
+            if dir.len() == 0 {
+                return "."
+            }
+            return dir.clone()
+        }
+        hops += 1
+    }
+    let st_cur: ?fs::Stat!std::IoError = fs::stat("c.h", io)
+    if st_cur.error == null && st_cur != null {
+        return "."
+    }
+    return null
+}
+
 pub fn load_file(file_path: String, io: std::Io) LoadResult {
     let runtime_dir: ?String = find_runtime_dir(io)
     if runtime_dir == null {
@@ -836,12 +867,19 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
     }
     let library: tables::Prefix = own opened
 
+    let c_dir: ?String = find_c_header_dir(file_path, io)
     var sources = List<diag::Source>.new()
     var s0 = diag::Source.init(file_path.clone(), src_text.clone())
     s0.source_index = 0
+    if c_dir != null {
+        s0.package = 0
+    }
     sources->push(own s0)
     var s1 = diag::Source.init("__kprove_anchor.test.kova", "test \"__kprove_anchor\" {}\n")
     s1.source_index = 1
+    if c_dir != null {
+        s1.package = 0
+    }
     sources->push(own s1)
 
     var diags = diag::DiagnosticList{ .. }
@@ -850,7 +888,7 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
         return LoadResult.Err{ message: format_diags(diags, "parse error") }
     }
 
-    let request = tables::Request{
+    var request = tables::Request{
         build_for: machine,
         purpose: tables::Purpose.Complete,
         require_std: true,
@@ -861,6 +899,23 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
         std_modules: library.std_files().modules().clone(),
         ..
     }
+    var headers = List<?tables::ForeignHeader>.new()
+    if c_dir != null {
+        request.packages.root = package::Package{ name: "pkg", dep: false, .. }
+        let ch: ?tables::ForeignHeader!c_table::ReadError = kova_compiler::check_c_header(
+            c_dir,
+            mut units,
+            mut request,
+            mut diags,
+            io,
+        )
+        if ch.error != null {
+            return LoadResult.Err{ message: "cannot read C header in `${c_dir}`: ${ch.error}" }
+        }
+        if ch != null {
+            headers->push(own ch)
+        }
+    }
     var inventory = checker::CheckInventory{ .. }
     var program = checker::PackageImage.new(true, true)
     var templates = PrefixTemplates{ .. }
@@ -868,7 +923,7 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
     let gap: ?tables::CheckGap!tables::RowError = checker::check_package(
         mut units,
         request,
-        List<?tables::ForeignHeader>.new(),
+        own headers,
         false,
         own library,
         mut diags,

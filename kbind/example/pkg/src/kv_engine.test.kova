@@ -1,0 +1,56 @@
+import std::testing
+
+test "kbind C++ class methods, strings, bytes, enums, and exceptions" {
+    // Constructor exception must turn into CppError, never crash/abort
+    let bad_ctor: KvEngine!CppError = KvEngine.new("", WriteMode.Strict)
+    testing::expect(
+        bad_ctor.error != null && bad_ctor.error.message == "KvEngine name must not be empty",
+    )
+
+    var eng: KvEngine = try KvEngine.new("agents", WriteMode.Strict)
+    testing::expect(try eng.mode() == WriteMode.Strict)
+    testing::expect(try eng.size() == 0)
+    testing::expect(try eng.describe() == "agents:strict:0")
+
+    try eng->put_text("owner", "claude-worker")
+    let payload: [4]u8 = [1, 2, 3, 255]
+    try eng->put_bytes("bin", payload[0..])
+    try eng->put_text("empty", "")
+
+    testing::expect(try eng.size() == 3)
+    testing::expect(try eng.contains("owner"))
+    testing::expect(!(try eng.contains("ghost")))
+    testing::expect(try eng.get_text("owner") == "claude-worker")
+    testing::expect(try eng.get_text("empty") == "")
+    testing::expect(try eng.describe() == "agents:strict:3")
+
+    let got_bytes: List<u8> = try eng.get_bytes("bin")
+    testing::expect(got_bytes.len() == 4 && got_bytes[0] == 1 && got_bytes[3] == 255)
+
+    let ratio: f64 = try eng.fill_ratio(6)
+    testing::expect(ratio == 0.5)
+
+    // Strict mode duplicate key throws C++ runtime_error -> CppError
+    let dup: !CppError = eng->put_text("owner", "other")
+    testing::expect(dup.error != null && dup.error.message.contains("duplicate key"))
+
+    // Missing key throws C++ out_of_range -> CppError
+    let missing: String!CppError = eng.get_text("missing")
+    testing::expect(missing.error != null && missing.error.message.contains("missing key"))
+
+    // Remove works and returns bool
+    testing::expect(try eng->remove("empty"))
+    testing::expect(!(try eng->remove("empty")))
+    testing::expect(try eng.size() == 2)
+}
+
+test "kbind C++ free functions and exception boundary" {
+    let sample: [3]u8 = [97, 98, 99]  // "abc"
+    let h: u64 = try fnv1a_cpp(sample[0..])
+    // Standard 64-bit FNV-1a("abc") = 0xe71fa2190541574b
+    testing::expect(h == 0xe71fa2190541574b)
+
+    testing::expect(try checked_div_cpp(42, 6) == 7)
+    let div0: i64!CppError = checked_div_cpp(42, 0)
+    testing::expect(div0.error != null && div0.error.message == "division by zero")
+}

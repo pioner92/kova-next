@@ -1,0 +1,133 @@
+import std
+import std::fs
+import std::testing
+
+test "sqlite in-memory CRUD, foreign keys, blobs, and nulls" {
+    var db: Db = try Db.open_memory()
+    try db->exec(
+        "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); CREATE TABLE tasks (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, title TEXT NOT NULL, payload BLOB, weight REAL NOT NULL);",
+    )
+
+    var ins_proj: Stmt = try db->prepare("INSERT INTO projects(name) VALUES (?1);")
+    try ins_proj->bind_text(1, "agents-quarters")
+    testing::expect(try ins_proj->step() == StepStatus.Done)
+    let proj_id: i64 = db->last_insert_rowid()
+    testing::expect(proj_id == 1)
+    testing::expect(db->changes() == 1)
+
+    // Duplicate unique project name must map to SqlError.Constraint
+    try ins_proj->reset()
+    try ins_proj->bind_text(1, "agents-quarters")
+    let dup: StepStatus!SqlError = ins_proj->step()
+    testing::expect(dup.error == SqlError.Constraint)
+    testing::expect(db->last_error_message().len() > 0)
+
+    // Foreign key violation must map to SqlError.Constraint
+    var ins_task: Stmt = try db->prepare(
+        "INSERT INTO tasks(project_id, title, payload, weight) VALUES (?1, ?2, ?3, ?4);",
+    )
+    try ins_task->bind_i64(1, 999)
+    try ins_task->bind_text(2, "orphan")
+    try ins_task->bind_null(3)
+    try ins_task->bind_f64(4, 1.5)
+    let fk_fail: StepStatus!SqlError = ins_task->step()
+    testing::expect(fk_fail.error == SqlError.Constraint)
+
+    // Insert valid task with blob and another with null payload
+    try ins_task->reset()
+    try ins_task->bind_i64(1, proj_id)
+    try ins_task->bind_text(2, "prove may_report")
+    let blob: [4]u8 = [0xDE, 0xAD, 0xBE, 0xEF]
+    try ins_task->bind_blob(3, blob[0..])
+    try ins_task->bind_f64(4, 2.25)
+    testing::expect(try ins_task->step() == StepStatus.Done)
+
+    try ins_task->reset()
+    try ins_task->bind_i64(1, proj_id)
+    try ins_task->bind_text(2, "")
+    try ins_task->bind_null(3)
+    try ins_task->bind_f64(4, 0.5)
+    testing::expect(try ins_task->step() == StepStatus.Done)
+
+    var sel: Stmt = try db->prepare(
+        "SELECT id, title, payload, weight FROM tasks WHERE project_id = ?1 ORDER BY id;",
+    )
+    try sel->bind_i64(1, proj_id)
+
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(sel->col_i64(0) == 1)
+    testing::expect(sel->col_text(1) == "prove may_report")
+    testing::expect(!sel->col_is_null(2))
+    let got_blob: List<u8> = sel->col_blob(2)
+    testing::expect(got_blob.len() == 4 && got_blob[0] == 0xDE && got_blob[3] == 0xEF)
+    testing::expect(sel->col_f64(3) == 2.25)
+
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(sel->col_text(1) == "")
+    testing::expect(sel->col_is_null(2))
+    testing::expect(sel->col_blob(2).len() == 0)
+
+    testing::expect(try sel->step() == StepStatus.Done)
+}
+
+fn (db: mut Db)->tx_insert_ok() !SqlError {
+    try db->exec("INSERT INTO kv(k, v) VALUES ('committed', 7);")
+}
+
+fn (db: mut Db)->tx_insert_then_fail() !SqlError {
+    try db->exec("INSERT INTO kv(k, v) VALUES ('uncommitted', 42);")
+    try db->exec("INSERT INTO nonexistent_table VALUES (1);")
+}
+
+test "sqlite transaction commit and automatic rollback on error" {
+    var db: Db = try Db.open_memory()
+    try db->exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL);")
+
+    // Committed transaction persists
+    try db->transaction(Db.tx_insert_ok)
+
+    // Failing transaction automatically rolls back
+    let failed: !SqlError = db->transaction(Db.tx_insert_then_fail)
+    testing::expect(failed.error != null)
+
+    var q: Stmt = try db->prepare("SELECT COUNT(*), SUM(v) FROM kv;")
+    testing::expect(try q->step() == StepStatus.Row)
+    testing::expect(q->col_i64(0) == 1)
+    testing::expect(q->col_i64(1) == 7)
+}
+
+fn write_wal_db(db_path: String) !SqlError {
+    var db: Db = try Db.open(db_path)
+    var mode_q: Stmt = try db->prepare("PRAGMA journal_mode;")
+    testing::expect(try mode_q->step() == StepStatus.Row)
+    testing::expect(mode_q->col_text(0) == "wal")
+
+    try db->exec("CREATE TABLE log (id INTEGER PRIMARY KEY, msg TEXT NOT NULL);")
+    var ins: Stmt = try db->prepare("INSERT INTO log(msg) VALUES (?1);")
+    try ins->bind_text(1, "hello-from-kova-sqlite")
+    testing::expect(try ins->step() == StepStatus.Done)
+    try db->close()
+}
+
+fn read_wal_db(db_path: String) !SqlError {
+    var db2: Db = try Db.open(db_path)
+    var sel: Stmt = try db2->prepare("SELECT msg FROM log;")
+    testing::expect(try sel->step() == StepStatus.Row)
+    testing::expect(sel->col_text(0) == "hello-from-kova-sqlite")
+}
+
+test "sqlite on-disk WAL mode persists across reopen" (io: std::Io) {
+    let db_path = "/tmp/kova_sqlite_wal_test.db"
+    let r1: !std::IoError = fs::remove(db_path, io)
+    let r2: !std::IoError = fs::remove("${db_path}-wal", io)
+    let r3: !std::IoError = fs::remove("${db_path}-shm", io)
+    if r1.error != null || r2.error != null || r3.error != null {}
+
+    try write_wal_db(db_path)
+    try read_wal_db(db_path)
+
+    let c1: !std::IoError = fs::remove(db_path, io)
+    let c2: !std::IoError = fs::remove("${db_path}-wal", io)
+    let c3: !std::IoError = fs::remove("${db_path}-shm", io)
+    if c1.error != null || c2.error != null || c3.error != null {}
+}
