@@ -59,6 +59,11 @@ enum ScalarVal {
         type_name: String,
         variant_count: u32,
     },
+    Array {
+        arr: String,
+        len: u64,
+        elem: ElemType,
+    },
 }
 
 struct StructFieldVal {
@@ -118,6 +123,7 @@ fn (sv: ScalarVal).clone_scalar() ScalarVal {
                 variant_count: sv.variant_count,
             }
         }
+        ScalarVal.Array => return ScalarVal.Array{ arr: sv.arr.clone(), len: sv.len, elem: sv.elem }
     }
 }
 
@@ -185,6 +191,7 @@ fn (sv: ScalarVal).to_sval() Sval {
                 },
             }
         }
+        ScalarVal.Array => return Sval.Array{ arr: sv.arr.clone(), len: sv.len, elem: sv.elem }
     }
 }
 
@@ -248,6 +255,7 @@ fn (sv: ScalarVal).to_cval() Cval {
                 },
             }
         }
+        ScalarVal.Array => return Cval.Array{ arr: sv.arr.clone(), len: sv.len, elem: sv.elem }
     }
 }
 
@@ -260,6 +268,7 @@ fn (v: Sval).to_scalar() ?ScalarVal {
         Sval.Bool => return ScalarVal.Bool{ smt: v.smt.clone() }
         Sval.Str => return ScalarVal.Str{ smt: v.smt.clone() }
         Sval.Opaque => return ScalarVal.Opaque{ smt: v.smt.clone(), type_raw: v.type_raw }
+        Sval.Array => return ScalarVal.Array{ arr: v.arr.clone(), len: v.len, elem: v.elem }
         Sval.Enum => {
             if v.payloads.len() != 0 {
                 return null
@@ -497,6 +506,7 @@ fn (cv: Cval).unwrap_opt() Cval {
             }
         }
         Cval.Slice => return Cval.Slice{ arr: cv.arr.clone(), len: cv.len.clone(), elem: cv.elem }
+        Cval.Array => return Cval.Array{ arr: cv.arr.clone(), len: cv.len, elem: cv.elem }
         Cval.Struct => {
             return Cval.Struct{
                 type_name: cv.type_name.clone(),
@@ -514,6 +524,88 @@ fn clone_sval_map(m: Map<String, Sval>) Map<String, Sval> {
         out->put(kv.key.clone(), kv.value.clone_val())
     }
     return out
+}
+
+fn (elem: ElemType).elem_type_smt_sort() String {
+    match elem {
+        ElemType.Int => return "Int"
+        ElemType.Float => return "Real"
+        ElemType.Bool => return "Bool"
+        ElemType.Opaque => return "KovaOpaque"
+    }
+}
+
+fn (ctx: mut VerifierCtx)->constrain_fresh_array_elems(
+    arr: String,
+    len: u64,
+    elem: ElemType,
+    guard_cond: ?String,
+) {
+    match elem {
+        ElemType.Int => {
+            if len == 0 {
+                ctx.slice_range_axioms->add(arr.clone())
+                return
+            }
+            if len <= 16 {
+                // Keep small fixed-size arrays quantifier-free so both Z3 and cvc5 decide SAT/UNSAT cleanly.
+                for i in 0..<usize(len) {
+                    let rng: String = elem.kind.smt_in_range("(select ${arr} ${i})")
+                    if guard_cond != null && guard_cond != "true" {
+                        ctx.facts->push("(=> ${guard_cond} ${rng})")
+                    } else {
+                        ctx.facts->push(own rng)
+                    }
+                }
+                ctx.slice_range_axioms->add(arr.clone())
+            } else if guard_cond != null && guard_cond != "true" {
+                let sel: String = "(select ${arr} _idx)"
+                ctx.facts->push(
+                    "(=> ${guard_cond} (forall ((_idx Int)) (=> (and (<= 0 _idx) (< _idx ${len})) ${elem.kind.smt_in_range(sel)})))",
+                )
+            } else {
+                ctx->ensure_slice_range_axiom(arr, "${len}", elem)
+            }
+        }
+        ElemType.Bool, ElemType.Float, ElemType.Opaque => {}
+    }
+}
+
+fn (ctx: mut VerifierCtx)->make_fresh_array(
+    elem: ElemType,
+    len: u64,
+    prefix: String,
+    guard_cond: ?String,
+) Sval {
+    let arr: String = ctx->fresh("${prefix}__arr")
+    let elem_sort: String = elem.elem_type_smt_sort()
+    ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
+    ctx->constrain_fresh_array_elems(arr, len, elem, guard_cond)
+    return Sval.Array{ arr: own arr, len: len, elem: elem }
+}
+
+fn (ctx: mut VerifierCtx)->make_filled_array(
+    elem: ElemType,
+    len: u64,
+    fill_smt: String,
+    prefix: String,
+) Sval {
+    let arr: String = ctx->fresh(prefix)
+    let elem_sort: String = elem.elem_type_smt_sort()
+    ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
+    if len <= 32 {
+        for i in 0..<usize(len) {
+            ctx.facts->push("(= (select ${arr} ${i}) ${fill_smt})")
+        }
+        // Every in-bounds index has an exact equality; skip redundant forall range axiom.
+        ctx.slice_range_axioms->add(arr.clone())
+    } else {
+        ctx.facts->push(
+            "(forall ((_fi Int)) (=> (and (<= 0 _fi) (< _fi ${len})) (= (select ${arr} _fi) ${fill_smt})))",
+        )
+        ctx->constrain_fresh_array_elems(arr, len, elem, null)
+    }
+    return Sval.Array{ arr: own arr, len: len, elem: elem }
 }
 
 fn (ctx: mut VerifierCtx)->bind_array(prefix: String, elem_sort: String, expr: String) String {
@@ -835,6 +927,27 @@ fn (a: Sval).sval_eq_smt(b: Sval) ?String {
                 _ => return null
             }
         }
+        Sval.Array => {
+            match b {
+                Sval.Array => {
+                    if a.len != b.len || a.elem != b.elem {
+                        return null
+                    }
+                    if a.arr == b.arr || a.len == 0 {
+                        return "true"
+                    }
+                    if a.len <= 16 {
+                        var acc: String = "true"
+                        for i in 0..<usize(a.len) {
+                            acc = smt_and(acc, "(= (select ${a.arr} ${i}) (select ${b.arr} ${i}))")
+                        }
+                        return acc
+                    }
+                    return "(forall ((_eq_i Int)) (=> (and (<= 0 _eq_i) (< _eq_i ${a.len})) (= (select ${a.arr} _eq_i) (select ${b.arr} _eq_i))))"
+                }
+                _ => return null
+            }
+        }
         Sval.Struct => {
             match b {
                 Sval.Struct => {
@@ -1002,6 +1115,12 @@ fn (a: ScalarVal).scalar_same_smt(b: ScalarVal) bool {
                 _ => return false
             }
         }
+        ScalarVal.Array => {
+            match b {
+                ScalarVal.Array => return a.arr == b.arr && a.len == b.len && a.elem == b.elem
+                _ => return false
+            }
+        }
     }
 }
 
@@ -1040,6 +1159,12 @@ fn (a: Sval).sval_same_smt(b: Sval) bool {
         Sval.Slice => {
             match b {
                 Sval.Slice => return a.arr == b.arr && a.len == b.len && a.elem == b.elem
+                _ => return false
+            }
+        }
+        Sval.Array => {
+            match b {
+                Sval.Array => return a.arr == b.arr && a.len == b.len && a.elem == b.elem
                 _ => return false
             }
         }
@@ -1803,6 +1928,42 @@ fn (ctx: mut VerifierCtx)->merge_scalar_vals(path_conds: []String, vals: []Scala
                 type_raw: first.type_raw,
             }
         }
+        ScalarVal.Array => {
+            var all_same: bool = true
+            for bi in 1..<vals.len() {
+                let cur: ScalarVal = vals[bi].clone_scalar()
+                match cur {
+                    ScalarVal.Array => {
+                        if cur.arr != first.arr {
+                            all_same = false
+                        }
+                    }
+                    _ => all_same = false
+                }
+            }
+            if all_same {
+                return first
+            }
+            let elem_sort: String = first.elem.elem_type_smt_sort()
+            let last_idx: usize = vals.len() - 1
+            var arr_expr: String = first.arr.clone()
+            let last_v: ScalarVal = vals[last_idx].clone_scalar()
+            match last_v {
+                ScalarVal.Array => arr_expr = last_v.arr.clone()
+                _ => {}
+            }
+            var bi: usize = last_idx
+            for bi > 0 {
+                bi -= 1
+                let cur_v: ScalarVal = vals[bi].clone_scalar()
+                match cur_v {
+                    ScalarVal.Array => arr_expr = "(ite ${path_conds[bi]} ${cur_v.arr} ${arr_expr})"
+                    _ => {}
+                }
+            }
+            let joined_arr: String = ctx->bind_array("phi_farr", elem_sort, arr_expr)
+            return ScalarVal.Array{ arr: own joined_arr, len: first.len, elem: first.elem }
+        }
     }
 }
 
@@ -1815,7 +1976,7 @@ fn (ctx: mut VerifierCtx)->merge_svals(path_conds: []String, vals: []Sval) Sval 
     }
     let first: Sval = vals[0].clone_val()
     match first {
-        Sval.Int, Sval.Float, Sval.Bool, Sval.Str, Sval.Opaque => {
+        Sval.Int, Sval.Float, Sval.Bool, Sval.Str, Sval.Opaque, Sval.Array => {
             var scalars = List<ScalarVal>.new()
             for v in vals {
                 let sc: ?ScalarVal = v.to_scalar()
@@ -2066,7 +2227,7 @@ fn (unit: LoadedUnit).collect_call_mut_targets(
                             checked::ExprKind.Ref => {
                                 let pty: Ktype = unit.classify_type(pl.type)
                                 match pty {
-                                    Ktype.Slice => elem_out->add(ae.kind.local)
+                                    Ktype.Slice, Ktype.Array => elem_out->add(ae.kind.local)
                                     _ => whole_out->add(ae.kind.local)
                                 }
                             }
@@ -2130,6 +2291,29 @@ fn (unit: LoadedUnit).collect_expr_mut_targets(
                 unit.collect_expr_mut_targets(f, mut whole_out, mut elem_out)
             }
         }
+        checked::ExprKind.ArrayLit => {
+            for item in unit.module.bodies.item_run(k.items) {
+                unit.collect_expr_mut_targets(item, mut whole_out, mut elem_out)
+            }
+        }
+        checked::ExprKind.ArrayFilled => {
+            unit.collect_expr_mut_targets(k.value, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.ArraySlice => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.AsSlice => {
+            unit.collect_expr_mut_targets(k.operand, mut whole_out, mut elem_out)
+        }
+        checked::ExprKind.ListSlice => {
+            unit.collect_expr_mut_targets(k.slice.object, mut whole_out, mut elem_out)
+            if k.slice.start != null {
+                unit.collect_expr_mut_targets(k.slice.start, mut whole_out, mut elem_out)
+            }
+            if k.slice.end != null {
+                unit.collect_expr_mut_targets(k.slice.end, mut whole_out, mut elem_out)
+            }
+        }
         _ => {}
     }
 }
@@ -2147,6 +2331,14 @@ fn (unit: LoadedUnit).collect_modified_locals(
                 }
             }
             checked::Stmt.Assign => {
+                for stp in unit.module.bodies.step_run(s.assign.path) {
+                    match stp {
+                        checked::PathStep.Item => {
+                            unit.collect_expr_mut_targets(stp.at.index, mut whole_out, mut elem_out)
+                        }
+                        _ => {}
+                    }
+                }
                 unit.collect_expr_mut_targets(s.assign.value, mut whole_out, mut elem_out)
                 var is_elem_only: bool = false
                 if s.assign.path.count == 1 {
@@ -2195,6 +2387,7 @@ fn (unit: LoadedUnit).collect_modified_locals(
                 unit.collect_modified_locals(s.range.body, mut whole_out, mut elem_out)
             }
             checked::Stmt.Each => {
+                unit.collect_expr_mut_targets(s.each.list, mut whole_out, mut elem_out)
                 if s.each.item != null {
                     whole_out->add(s.each.item)
                 }
@@ -2221,18 +2414,13 @@ fn (unit: LoadedUnit).collect_modified_locals(
 fn (ctx: mut VerifierCtx)->havoc_slice_elems(prev: Sval, prefix: String) Sval {
     match prev {
         Sval.Slice => {
-            let elem_sort: String
-            match prev.elem {
-                ElemType.Int => elem_sort = "Int"
-                ElemType.Float => elem_sort = "Real"
-                ElemType.Bool => elem_sort = "Bool"
-                ElemType.Opaque => elem_sort = "KovaOpaque"
-            }
+            let elem_sort: String = prev.elem.elem_type_smt_sort()
             let arr: String = ctx->fresh(prefix)
             ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
             ctx->ensure_slice_range_axiom(arr, prev.len, prev.elem)
             return Sval.Slice{ arr: own arr, len: prev.len.clone(), elem: prev.elem }
         }
+        Sval.Array => return ctx->make_fresh_array(prev.elem, prev.len, prefix, null)
         _ => return prev.clone_val()
     }
 }
@@ -2314,18 +2502,13 @@ fn (ctx: mut VerifierCtx)->havoc_local(
         Ktype.Slice => {
             let arr: String = ctx->fresh("loop_${lname}_arr")
             let len: String = ctx->fresh("loop_${lname}_len")
-            let elem_sort: String
-            match lty.elem {
-                ElemType.Int => elem_sort = "Int"
-                ElemType.Float => elem_sort = "Real"
-                ElemType.Bool => elem_sort = "Bool"
-                ElemType.Opaque => elem_sort = "KovaOpaque"
-            }
+            let elem_sort: String = lty.elem.elem_type_smt_sort()
             ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
             ctx.decls->push("(declare-const ${len} Int)")
             ctx.facts->push(IntKind.Usize.smt_in_range(len))
             return Sval.Slice{ arr: own arr, len: own len, elem: lty.elem }
         }
+        Ktype.Array => return ctx->make_fresh_array(lty.elem, lty.len, "loop_${lname}", guard_cond)
         Ktype.Simd => return Sval.Simd{ lanes: lty.lanes }
         _ => {
             ctx->abort(
@@ -3062,6 +3245,457 @@ fn (ctx: mut VerifierCtx)->exec_vir_range_loop(
             }
             exits->push(own norm_exit)
         }
+    }
+
+    if popped != null {
+        for br in popped.breaks {
+            exits->push(br.clone_env())
+        }
+    }
+    ctx->merge_live_branches(body, exits, mut env)
+}
+
+fn (ctx: mut VerifierCtx)->exec_vir_each_loop(
+    unit: LoadedUnit,
+    contracts: BoundContracts,
+    entry_params: Map<String, Sval>,
+    body: checked::Body,
+    vir_fn: VirFunction,
+    hdr_bb: usize,
+    each: checked::Each,
+    body_bb: usize,
+    whole_mod_locals: []u32,
+    elem_mod_locals: []u32,
+    mod_ghosts: []String,
+    inv_indices: []usize,
+    dec_indices: []usize,
+    loop_line: u32,
+    env: mut SymEnv,
+) {
+    if each.reversed {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            loop_line,
+            1,
+            "reversed `for x in ...` loops are not yet supported",
+        )
+        return
+    }
+    if each.chunk != null {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            loop_line,
+            1,
+            "chunked `for` loops are not yet supported",
+        )
+        return
+    }
+    if each.item != null {
+        let item_loc: checked::Local = unit.module.bodies.local(body, each.item)
+        if item_loc.by_ref && !item_loc.read_only {
+            ctx->abort(
+                VerdictKind.Unsupported,
+                loop_line,
+                1,
+                "mutable `for x in mut ...` loops are not yet supported (use indexed `for i in 0..<xs.len()`)",
+            )
+            return
+        }
+    }
+    let col_v: Sval = ctx->eval_expr(unit, contracts, each.list, mut env)
+    if ctx.fail_kind != null {
+        return
+    }
+    let arr_smt: String
+    let len_smt: String
+    let elem_ty: ElemType
+    match col_v {
+        Sval.Slice => {
+            arr_smt = col_v.arr.clone()
+            len_smt = col_v.len.clone()
+            elem_ty = col_v.elem
+        }
+        Sval.Array => {
+            arr_smt = col_v.arr.clone()
+            len_smt = "${col_v.len}"
+            elem_ty = col_v.elem
+        }
+        _ => {
+            ctx->abort(
+                VerdictKind.Unsupported,
+                loop_line,
+                1,
+                "`for x in collection` is only supported over slices `[]T` and fixed arrays `[N]T`",
+            )
+            return
+        }
+    }
+
+    var loop_invs = List<ContractClause>.new()
+    var loop_decs = List<ContractClause>.new()
+    ctx.resolve_vir_loop_clauses(contracts, inv_indices, dec_indices, mut loop_invs, mut loop_decs)
+    if loop_decs.len() > 1 {
+        ctx->abort(
+            VerdictKind.Error,
+            loop_decs[1].line,
+            loop_decs[1].col,
+            "multiple `//@ decreases` clauses on a single loop",
+        )
+        return
+    }
+
+    var has_outer_mod: bool = mod_ghosts.len() > 0
+    for loc_id in whole_mod_locals {
+        if (
+            env.locals.contains(loc_id)
+            && (each.item == null || loc_id != each.item)
+            && (each.index == null || loc_id != each.index)
+        ) {
+            has_outer_mod = true
+        }
+    }
+    for loc_id in elem_mod_locals {
+        if (
+            env.locals.contains(loc_id)
+            && (each.item == null || loc_id != each.item)
+            && (each.index == null || loc_id != each.index)
+        ) {
+            has_outer_mod = true
+        }
+    }
+    if loop_invs.len() == 0 && has_outer_mod {
+        ctx->abort(
+            VerdictKind.Unsupported,
+            loop_line,
+            1,
+            "`for x in ...` loop modifying outer variables requires at least one `//@ invariant` clause",
+        )
+        return
+    }
+
+    let enter_cond: String = "(< 0 ${len_smt})"
+    var zero_trip: SymEnv = env.clone_env()
+    zero_trip.path_cond = smt_and(env.path_cond, "(not ${enter_cond})")
+    let active_base_path: String = smt_and(env.path_cond, enter_cond)
+
+    // 1. Entry check for user invariants (index == 0)
+    var entry_env: SymEnv = env.clone_env()
+    entry_env.path_cond = active_base_path.clone()
+    if each.index != null {
+        entry_env.locals->put(each.index, Sval.Int{ smt: "0", kind: IntKind.Usize })
+    }
+    let entry_scope: Map<String, Sval> = unit.build_local_name_scope(body, entry_env)
+    for inv in loop_invs {
+        let inv_smt: ?String = ctx->eval_contract_bool(
+            unit,
+            contracts,
+            inv.expr,
+            entry_scope,
+            null,
+            inv.line,
+            inv.col,
+        )
+        if inv_smt == null {
+            return
+        }
+        ctx->push_vc(
+            "loop-invariant-entry",
+            inv.line,
+            inv.col,
+            "loop invariant on entry: ${inv.raw}",
+            active_base_path,
+            inv_smt,
+        )
+    }
+
+    // 2. Havoc modified outer locals + ghosts directly from VIR LoopHeader summaries
+    var body_env: SymEnv = env.clone_env()
+    body_env.path_cond = active_base_path.clone()
+    for loc_id in whole_mod_locals {
+        if !body_env.locals.contains(loc_id) {
+            continue
+        }
+        if (
+            (each.index != null && loc_id == each.index)
+            || (each.item != null && loc_id == each.item)
+        ) {
+            continue
+        }
+        let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
+        if ctx.fail_kind != null {
+            return
+        }
+        body_env.locals->put(loc_id, own hv)
+    }
+    for loc_id in elem_mod_locals {
+        if !body_env.locals.contains(loc_id) {
+            continue
+        }
+        if (
+            (each.index != null && loc_id == each.index)
+            || (each.item != null && loc_id == each.item)
+        ) {
+            continue
+        }
+        let prev_v: Sval = body_env.locals.at(loc_id).clone_val()
+        let hv: Sval = ctx->havoc_slice_elems(prev_v, "each_arr")
+        body_env.locals->put(loc_id, own hv)
+    }
+    let c_sym: String = ctx->fresh("each_i")
+    ctx.decls->push("(declare-const ${c_sym} Int)")
+    ctx.facts->push(IntKind.Usize.smt_in_range(c_sym))
+    let c_bounds: String = "(and (<= 0 ${c_sym}) (< ${c_sym} ${len_smt}))"
+    body_env.path_cond = smt_and(body_env.path_cond, c_bounds)
+    if each.index != null {
+        body_env.locals->put(each.index, Sval.Int{ smt: c_sym.clone(), kind: IntKind.Usize })
+    }
+    for gname in mod_ghosts {
+        let prev_g: ?Sval = body_env.ghosts.get(gname)
+        if prev_g != null {
+            match prev_g {
+                Sval.Int => {
+                    let sym: String = ctx->fresh("loop_ghost_${gname}")
+                    ctx.decls->push("(declare-const ${sym} Int)")
+                    body_env.ghosts->put(
+                        gname.clone(),
+                        Sval.Int{ smt: own sym, kind: IntKind.Isize },
+                    )
+                }
+                Sval.Bool => {
+                    let sym: String = ctx->fresh("loop_ghost_${gname}")
+                    ctx.decls->push("(declare-const ${sym} Bool)")
+                    body_env.ghosts->put(gname.clone(), Sval.Bool{ smt: own sym })
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let ind_scope: Map<String, Sval> = unit.build_local_name_scope(body, body_env)
+    for inv in loop_invs {
+        let inv_smt: ?String = ctx->eval_contract_bool(
+            unit,
+            contracts,
+            inv.expr,
+            ind_scope,
+            null,
+            inv.line,
+            inv.col,
+        )
+        if inv_smt == null {
+            return
+        }
+        body_env.path_cond = smt_and(body_env.path_cond, inv_smt)
+    }
+
+    var has_dec: bool = false
+    var dec_clause = ContractClause{
+        kind: ClauseKind.Decreases,
+        line: loop_line,
+        col: 1,
+        raw: "",
+        ..
+    }
+    var dec_before: String = ""
+    if loop_decs.len() == 1 {
+        has_dec = true
+        dec_clause = loop_decs[0].clone()
+        let db: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, ind_scope)
+        if db == null {
+            return
+        }
+        dec_before = own db
+        ctx->push_vc(
+            "decreases-nonneg",
+            dec_clause.line,
+            dec_clause.col,
+            "loop variant >= 0: ${dec_clause.raw}",
+            body_env.path_cond,
+            "(>= ${dec_before} 0)",
+        )
+    }
+
+    // Bind loop item `x = arr[c_sym]` with exact element type & range facts
+    if each.item != null {
+        let sel: String = "(select ${arr_smt} ${c_sym})"
+        match elem_ty {
+            ElemType.Int => {
+                ctx.facts->push(
+                    "(=> (and (<= 0 ${c_sym}) (< ${c_sym} ${len_smt})) ${elem_ty.kind.smt_in_range(sel)})",
+                )
+                let iv: String = ctx->bind_int("each_item", sel)
+                body_env.locals->put(each.item, Sval.Int{ smt: own iv, kind: elem_ty.kind })
+            }
+            ElemType.Bool => {
+                let bv: String = ctx->bind_bool("each_item", sel)
+                body_env.locals->put(each.item, Sval.Bool{ smt: own bv })
+            }
+            ElemType.Float => {
+                let rv: String = ctx->bind_real("each_item", sel)
+                let fv: String = ctx->fresh("each_item_fin")
+                ctx.decls->push("(declare-const ${fv} Bool)")
+                ctx.facts->push("(=> ${fv} ${elem_ty.kind.smt_in_range(rv)})")
+                body_env.locals->put(
+                    each.item,
+                    Sval.Float{ smt: own rv, finite: own fv, kind: elem_ty.kind },
+                )
+            }
+            ElemType.Opaque => {
+                let ov: String = ctx->bind_opaque("each_item", sel)
+                body_env.locals->put(
+                    each.item,
+                    Sval.Opaque{ smt: own ov, type_raw: elem_ty.type_raw },
+                )
+            }
+        }
+    }
+
+    var inv_copies = List<ContractClause>.new()
+    for inv in loop_invs {
+        inv_copies->push(inv.clone())
+    }
+    ctx.loop_stack->push(
+        LoopFrame{
+            invariants: own inv_copies,
+            has_decreases: has_dec,
+            decreases_clause: dec_clause.clone(),
+            dec_before: dec_before.clone(),
+            is_range: true,
+            range_counter: each.index,
+            range_c_smt: c_sym.clone(),
+            range_kind: IntKind.Usize,
+            range_inclusive: false,
+            range_end_smt: len_smt.clone(),
+            breaks: List<SymEnv>.new(),
+        },
+    )
+    ctx->exec_vir_block(unit, contracts, entry_params, body, vir_fn, body_bb, hdr_bb, mut body_env)
+    let popped: ?LoopFrame = ctx.loop_stack->pop()
+    if ctx.fail_kind != null {
+        return
+    }
+
+    // 3. End-of-iteration preservation (index advances to c_sym + 1 <= len_smt)
+    var exits = List<SymEnv>.new()
+    exits->push(own zero_trip)
+
+    if !body_env.terminated {
+        let next_c: String = "(+ ${c_sym} 1)"
+        var step_env: SymEnv = body_env.clone_env()
+        if each.index != null {
+            step_env.locals->put(each.index, Sval.Int{ smt: next_c.clone(), kind: IntKind.Usize })
+        }
+        let step_scope: Map<String, Sval> = unit.build_local_name_scope(body, step_env)
+        for inv in loop_invs {
+            let inv_after: ?String = ctx->eval_contract_bool(
+                unit,
+                contracts,
+                inv.expr,
+                step_scope,
+                null,
+                inv.line,
+                inv.col,
+            )
+            if inv_after == null {
+                return
+            }
+            ctx->push_vc(
+                "loop-invariant-preserved",
+                inv.line,
+                inv.col,
+                "loop invariant preserved: ${inv.raw}",
+                step_env.path_cond,
+                inv_after,
+            )
+        }
+        if has_dec {
+            let da: ?String = ctx->eval_decreases_int(unit, contracts, dec_clause, step_scope)
+            if da == null {
+                return
+            }
+            ctx->push_vc(
+                "decreases-strict",
+                dec_clause.line,
+                dec_clause.col,
+                "loop variant strictly decreases: ${dec_clause.raw}",
+                step_env.path_cond,
+                "(< ${da} ${dec_before})",
+            )
+        }
+        // Normal exit: fresh havoc'd modified outer locals & ghosts with index == len_smt
+        var norm_exit: SymEnv = env.clone_env()
+        norm_exit.path_cond = active_base_path.clone()
+        for loc_id in whole_mod_locals {
+            if !norm_exit.locals.contains(loc_id) {
+                continue
+            }
+            if (
+                (each.index != null && loc_id == each.index)
+                || (each.item != null && loc_id == each.item)
+            ) {
+                continue
+            }
+            let hv: Sval = ctx->havoc_local(unit, contracts, body, loc_id, active_base_path)
+            if ctx.fail_kind != null {
+                return
+            }
+            norm_exit.locals->put(loc_id, own hv)
+        }
+        for loc_id in elem_mod_locals {
+            if !norm_exit.locals.contains(loc_id) {
+                continue
+            }
+            if (
+                (each.index != null && loc_id == each.index)
+                || (each.item != null && loc_id == each.item)
+            ) {
+                continue
+            }
+            let prev_v: Sval = norm_exit.locals.at(loc_id).clone_val()
+            let hv: Sval = ctx->havoc_slice_elems(prev_v, "each_exit_arr")
+            norm_exit.locals->put(loc_id, own hv)
+        }
+        for gname in mod_ghosts {
+            let prev_g: ?Sval = norm_exit.ghosts.get(gname)
+            if prev_g != null {
+                match prev_g {
+                    Sval.Int => {
+                        let sym: String = ctx->fresh("each_exit_ghost_${gname}")
+                        ctx.decls->push("(declare-const ${sym} Int)")
+                        norm_exit.ghosts->put(
+                            gname.clone(),
+                            Sval.Int{ smt: own sym, kind: IntKind.Isize },
+                        )
+                    }
+                    Sval.Bool => {
+                        let sym: String = ctx->fresh("each_exit_ghost_${gname}")
+                        ctx.decls->push("(declare-const ${sym} Bool)")
+                        norm_exit.ghosts->put(gname.clone(), Sval.Bool{ smt: own sym })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if each.index != null {
+            norm_exit.locals->put(each.index, Sval.Int{ smt: len_smt.clone(), kind: IntKind.Usize })
+        }
+        let exit_scope: Map<String, Sval> = unit.build_local_name_scope(body, norm_exit)
+        for inv in loop_invs {
+            let inv_exit: ?String = ctx->eval_contract_bool(
+                unit,
+                contracts,
+                inv.expr,
+                exit_scope,
+                null,
+                inv.line,
+                inv.col,
+            )
+            if inv_exit == null {
+                return
+            }
+            norm_exit.path_cond = smt_and(norm_exit.path_cond, inv_exit)
+        }
+        exits->push(own norm_exit)
     }
 
     if popped != null {

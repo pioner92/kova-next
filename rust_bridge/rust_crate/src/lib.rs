@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 11;
+pub const EXPECTED_ABI_VERSION: u32 = 12;
 
 mod ffi {
     use std::ffi::c_char;
@@ -710,6 +710,121 @@ mod ffi {
             open_times: u64,
         ) -> u64;
         pub fn aq_bridge_troubles_inc_open_times(open_times: u64) -> u64;
+
+        // Batch Kova-10 (ABI v12)
+        pub fn aq_bridge_parse_picture_type(mime: *const u8, mime_len: usize) -> u8;
+        pub fn aq_bridge_check_picture_bytes(bytes: *const u8, bytes_len: usize) -> u8;
+        pub fn aq_bridge_is_picture_id(bs: *const u8, bs_len: usize) -> bool;
+        pub fn aq_bridge_is_color(bs: *const u8, bs_len: usize) -> bool;
+        pub fn aq_bridge_classify_portrait(bs: *const u8, bs_len: usize) -> u8;
+        pub fn aq_bridge_classify_color_named(trimmed: *const u8, trimmed_len: usize) -> u8;
+        pub fn aq_bridge_resolve_look_portrait_source(
+            own_has: bool,
+            source_has: bool,
+            role_has: bool,
+        ) -> u8;
+        pub fn aq_bridge_resolve_look_color_source(own_has: bool, source_has: bool) -> u8;
+        pub fn aq_bridge_own_choice_keep_flags(
+            own_has_portrait: bool,
+            own_follows_template: bool,
+            own_portrait_eq_given: bool,
+            own_has_color: bool,
+            own_color_eq_given_ci: bool,
+        ) -> u8;
+        pub fn aq_bridge_plan_output_piece(
+            line_chars: *const u64,
+            line_chars_len: usize,
+            lost_lines: u64,
+            lost_chars: u64,
+            count: usize,
+            has_before: bool,
+            before_val: u64,
+            out: *mut u64,
+            out_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_plain_line_is_fence_toggle(line: *const u8, line_len: usize) -> bool;
+        pub fn aq_bridge_plain_line_is_drawing(line: *const u8, line_len: usize) -> bool;
+        pub fn aq_bridge_plain_line_code_span(
+            bs: *const u8,
+            bs_len: usize,
+            out_bounds: *mut usize,
+            out_bounds_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_plain_line_up_to_its_end(
+            bs: *const u8,
+            bs_len: usize,
+            open: u8,
+            close: u8,
+            out_end: *mut usize,
+            out_end_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_plain_line_strip_line_mark_offset(
+            bs: *const u8,
+            bs_len: usize,
+            out_offset: *mut usize,
+            out_offset_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_team_step_who_works_flags(
+            kind_tag: u8,
+            has_role_id: bool,
+            has_agent_id: bool,
+            has_custom_name: bool,
+            has_continues_step: bool,
+        ) -> u8;
+        pub fn aq_bridge_team_step_check_limits_flags(
+            kind_tag: u8,
+            has_check: bool,
+            has_check_flag: bool,
+            has_silence_limit: bool,
+            silence_limit: u32,
+            has_time_limit: bool,
+            time_limit: u32,
+        ) -> u8;
+        pub fn aq_bridge_team_step_entry_skip_target_valid(
+            same_as_self: bool,
+            target_exists: bool,
+            target_kind_tag: u8,
+        ) -> bool;
+        pub fn aq_bridge_team_step_entry_check_verdict(
+            kind_tag: u8,
+            has_entry_cmd: bool,
+            has_entry_policy: bool,
+            policy_is_skip: bool,
+            has_skip_target: bool,
+            skip_target_valid: bool,
+        ) -> u8;
+        pub fn aq_bridge_team_step_timeout_valid(
+            kind_tag: u8,
+            has_minutes: bool,
+            minutes: u32,
+            has_edge: bool,
+            edge_exists_from_node: bool,
+        ) -> bool;
+        pub fn aq_bridge_setting_lookup_alias(key: *const u8, key_len: usize) -> u8;
+        pub fn aq_bridge_setting_lookup_uses_map(accepts_tag: u8) -> bool;
+        pub fn aq_bridge_setting_as_meant_action(
+            accepts_tag: u8,
+            trimmed: *const u8,
+            trimmed_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_setting_shown_mode(accepts_tag: u8, value_is_object: bool) -> u8;
+        pub fn aq_bridge_setting_with_value_overlays(
+            accepts_tag: u8,
+            coerced_is_object: bool,
+        ) -> bool;
+        pub fn aq_bridge_setting_clear_is_empty_object(accepts_tag: u8) -> bool;
+        pub fn aq_bridge_called_through_is_clear(
+            called: *const u8,
+            called_len: usize,
+            has_about: bool,
+            inner_is_object: bool,
+        ) -> bool;
+        pub fn aq_bridge_tool_arg_decode_string_action(
+            takes_string: bool,
+            takes_array: bool,
+            takes_object: bool,
+            parsed_kind: u8,
+        ) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -3742,6 +3857,474 @@ pub fn troubles_promote_overcome_times(overcome_times: u64, open_times: u64) -> 
 /// ER-13 overflow-safe `open.times += 1`.
 pub fn troubles_inc_open_times(open_times: u64) -> u64 {
     unsafe { ffi::aq_bridge_troubles_inc_open_times(open_times) }
+}
+
+// ── Batch Kova-10 (ABI v12) ──────────────────────────────────────────────────────────────────
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureCheckVerdict {
+    OkWebp = 0,
+    OkPng = 1,
+    TooLarge = 2,
+    UnknownFormat = 3,
+    Damaged = 4,
+    Animated = 5,
+    BadSize = 6,
+}
+
+/// AG-100 / HM-149 `PictureType::from_str_type` (`0=Webp, 1=Png`).
+pub fn parse_picture_type_tag(mime: &str) -> Option<u8> {
+    let b = mime.as_bytes();
+    let tag = unsafe { ffi::aq_bridge_parse_picture_type(b.as_ptr(), b.len()) };
+    (tag <= 1).then_some(tag)
+}
+
+/// AG-100 / HM-149 zero-alloc binary PNG & WebP header parser + validator.
+pub fn check_picture_bytes(bytes: &[u8]) -> PictureCheckVerdict {
+    match unsafe { ffi::aq_bridge_check_picture_bytes(bytes.as_ptr(), bytes.len()) } {
+        0 => PictureCheckVerdict::OkWebp,
+        1 => PictureCheckVerdict::OkPng,
+        2 => PictureCheckVerdict::TooLarge,
+        3 => PictureCheckVerdict::UnknownFormat,
+        5 => PictureCheckVerdict::Animated,
+        6 => PictureCheckVerdict::BadSize,
+        _ => PictureCheckVerdict::Damaged,
+    }
+}
+
+/// `looks::is_picture_id`: 64 lowercase hex digits.
+pub fn is_picture_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    unsafe { ffi::aq_bridge_is_picture_id(b.as_ptr(), b.len()) }
+}
+
+/// `looks::is_color`: 7-byte `#rrggbb` ASCII hex.
+pub fn is_color(text: &str) -> bool {
+    let b = text.as_bytes();
+    unsafe { ffi::aq_bridge_is_color(b.as_ptr(), b.len()) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortraitKindTag {
+    Set = 0,
+    File = 1,
+    Template = 2,
+}
+
+/// `Portrait::try_from` format classifier.
+pub fn classify_portrait(text: &str) -> Option<PortraitKindTag> {
+    let b = text.as_bytes();
+    match unsafe { ffi::aq_bridge_classify_portrait(b.as_ptr(), b.len()) } {
+        0 => Some(PortraitKindTag::Set),
+        1 => Some(PortraitKindTag::File),
+        2 => Some(PortraitKindTag::Template),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorNamedMatch {
+    HexColor,
+    PaletteIndex(usize),
+}
+
+/// AG-292 `looks/named::color_named` classifier on trimmed text.
+pub fn classify_color_named(trimmed: &str) -> Option<ColorNamedMatch> {
+    let b = trimmed.as_bytes();
+    match unsafe { ffi::aq_bridge_classify_color_named(b.as_ptr(), b.len()) } {
+        8 => Some(ColorNamedMatch::HexColor),
+        idx @ 0..=7 => Some(ColorNamedMatch::PaletteIndex(usize::from(idx))),
+        _ => None,
+    }
+}
+
+/// AG-29 portrait inheritance precedence (`0=Own, 1=Source, 2=Role, 3=Default`).
+pub fn resolve_look_portrait_source(own_has: bool, source_has: bool, role_has: bool) -> u8 {
+    unsafe { ffi::aq_bridge_resolve_look_portrait_source(own_has, source_has, role_has) }
+}
+
+/// AG-29 color inheritance precedence (`0=Own, 1=Source, 2=Role`).
+pub fn resolve_look_color_source(own_has: bool, source_has: bool) -> u8 {
+    unsafe { ffi::aq_bridge_resolve_look_color_source(own_has, source_has) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnChoiceKeepFlags {
+    pub keep_portrait: bool,
+    pub keep_color: bool,
+}
+
+/// AG-99 / AG-102 `LookFacts::own_choice` deduplication flags.
+pub fn own_choice_keep_flags(
+    own_has_portrait: bool,
+    own_follows_template: bool,
+    own_portrait_eq_given: bool,
+    own_has_color: bool,
+    own_color_eq_given_ci: bool,
+) -> OwnChoiceKeepFlags {
+    let f = unsafe {
+        ffi::aq_bridge_own_choice_keep_flags(
+            own_has_portrait,
+            own_follows_template,
+            own_portrait_eq_given,
+            own_has_color,
+            own_color_eq_given_ci,
+        )
+    };
+    OwnChoiceKeepFlags {
+        keep_portrait: (f & 1) != 0,
+        keep_color: (f & 2) != 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputPiecePlan {
+    pub first_line: usize,
+    pub line_count: usize,
+    pub last_line_skip: usize,
+    pub last_line_take: usize,
+    pub lines_before: u64,
+    pub before: Option<u64>,
+    pub left_out: usize,
+    pub is_cut: bool,
+}
+
+/// CM-38 `ops/output_piece::KeptOutput::piece` zero-alloc backward window planner.
+pub fn plan_output_piece(
+    line_chars: &[u64],
+    lost_lines: u64,
+    lost_chars: u64,
+    count: usize,
+    before: Option<u64>,
+) -> Option<OutputPiecePlan> {
+    let mut out = [0u64; 9];
+    let ok = unsafe {
+        ffi::aq_bridge_plan_output_piece(
+            line_chars.as_ptr(),
+            line_chars.len(),
+            lost_lines,
+            lost_chars,
+            count,
+            before.is_some(),
+            before.unwrap_or(0),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    Some(OutputPiecePlan {
+        first_line: out[0] as usize,
+        line_count: out[1] as usize,
+        last_line_skip: out[2] as usize,
+        last_line_take: out[3] as usize,
+        lines_before: out[4],
+        before: (out[5] != 0).then_some(out[6]),
+        left_out: out[7] as usize,
+        is_cut: out[8] != 0,
+    })
+}
+
+/// AG-216 `plain_line` fenced code block toggle detector.
+pub fn plain_line_is_fence_toggle(line: &str) -> bool {
+    let b = line.as_bytes();
+    unsafe { ffi::aq_bridge_plain_line_is_fence_toggle(b.as_ptr(), b.len()) }
+}
+
+/// AG-216 `plain_line` table row / horizontal rule detector.
+pub fn plain_line_is_drawing(line: &str) -> bool {
+    let b = line.as_bytes();
+    unsafe { ffi::aq_bridge_plain_line_is_drawing(b.as_ptr(), b.len()) }
+}
+
+/// AG-216 `plain_line::code` backtick span matcher -> `(content_start, content_end, after_end)`.
+pub fn plain_line_code_span(text: &str) -> Option<(usize, usize, usize)> {
+    let b = text.as_bytes();
+    let mut out = [0usize; 3];
+    let ok = unsafe {
+        ffi::aq_bridge_plain_line_code_span(b.as_ptr(), b.len(), out.as_mut_ptr(), out.len())
+    };
+    ok.then_some((out[0], out[1], out[2]))
+}
+
+/// AG-216 `plain_line::up_to_its_end` nested ASCII bracket matcher -> byte index of `close`.
+pub fn plain_line_up_to_its_end(text: &str, open: u8, close: u8) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut out = [0usize; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_plain_line_up_to_its_end(
+            b.as_ptr(),
+            b.len(),
+            open,
+            close,
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+/// AG-216 `plain_line::without_mark_of_line` prefix byte offset (`None` if Unicode whitespace fallback needed).
+pub fn plain_line_strip_line_mark_offset(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut out = [0usize; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_plain_line_strip_line_mark_offset(
+            b.as_ptr(),
+            b.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamStepWhoWorksFlags {
+    pub agent_missing_role: bool,
+    pub agent_and_role: bool,
+}
+
+/// `teams/linter_steps::check_who_works` diagnostic flags.
+pub fn team_step_who_works_flags(
+    kind_tag: u8,
+    has_role_id: bool,
+    has_agent_id: bool,
+    has_custom_name: bool,
+    has_continues_step: bool,
+) -> TeamStepWhoWorksFlags {
+    let f = unsafe {
+        ffi::aq_bridge_team_step_who_works_flags(
+            kind_tag,
+            has_role_id,
+            has_agent_id,
+            has_custom_name,
+            has_continues_step,
+        )
+    };
+    TeamStepWhoWorksFlags {
+        agent_missing_role: (f & 1) != 0,
+        agent_and_role: (f & 2) != 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeamStepCheckLimitsFlags {
+    pub await_check_unsupported: bool,
+    pub check_unsupported: bool,
+    pub invalid_silence_limit: bool,
+    pub invalid_time_limit: bool,
+}
+
+/// `teams/linter_steps::check_limits` diagnostic flags.
+pub fn team_step_check_limits_flags(
+    kind_tag: u8,
+    has_check: bool,
+    has_check_flag: bool,
+    silence_limit: Option<u32>,
+    time_limit: Option<u32>,
+) -> TeamStepCheckLimitsFlags {
+    let f = unsafe {
+        ffi::aq_bridge_team_step_check_limits_flags(
+            kind_tag,
+            has_check,
+            has_check_flag,
+            silence_limit.is_some(),
+            silence_limit.unwrap_or(0),
+            time_limit.is_some(),
+            time_limit.unwrap_or(0),
+        )
+    };
+    TeamStepCheckLimitsFlags {
+        await_check_unsupported: (f & 1) != 0,
+        check_unsupported: (f & 2) != 0,
+        invalid_silence_limit: (f & 4) != 0,
+        invalid_time_limit: (f & 8) != 0,
+    }
+}
+
+/// `teams/linter_steps::check_entry` skip-target validity predicate.
+pub fn team_step_entry_skip_target_valid(
+    same_as_self: bool,
+    target_exists: bool,
+    target_kind_tag: u8,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_team_step_entry_skip_target_valid(
+            same_as_self,
+            target_exists,
+            target_kind_tag,
+        )
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamStepEntryCheckVerdict {
+    Ok = 0,
+    WithoutCommand = 1,
+    SkipInvalid = 2,
+}
+
+/// `teams/linter_steps::check_entry` verdict.
+pub fn team_step_entry_check_verdict(
+    kind_tag: u8,
+    has_entry_cmd: bool,
+    has_entry_policy: bool,
+    policy_is_skip: bool,
+    has_skip_target: bool,
+    skip_target_valid: bool,
+) -> TeamStepEntryCheckVerdict {
+    match unsafe {
+        ffi::aq_bridge_team_step_entry_check_verdict(
+            kind_tag,
+            has_entry_cmd,
+            has_entry_policy,
+            policy_is_skip,
+            has_skip_target,
+            skip_target_valid,
+        )
+    } {
+        0 => TeamStepEntryCheckVerdict::Ok,
+        1 => TeamStepEntryCheckVerdict::WithoutCommand,
+        _ => TeamStepEntryCheckVerdict::SkipInvalid,
+    }
+}
+
+/// `teams/linter_steps::check_timeout` validity predicate.
+pub fn team_step_timeout_valid(
+    kind_tag: u8,
+    minutes: Option<u32>,
+    has_edge: bool,
+    edge_exists_from_node: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_team_step_timeout_valid(
+            kind_tag,
+            minutes.is_some(),
+            minutes.unwrap_or(0),
+            has_edge,
+            edge_exists_from_node,
+        )
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingLookupAlias {
+    OwnPointer = 0,
+    DefaultModels = 1,
+    DefaultEfforts = 2,
+    DefaultPermissionModes = 3,
+    ProviderEnvVars = 4,
+}
+
+/// S-30 `setting_values::SettingsAt::look_up` pointer alias.
+pub fn setting_lookup_alias(key: &str) -> SettingLookupAlias {
+    let b = key.as_bytes();
+    match unsafe { ffi::aq_bridge_setting_lookup_alias(b.as_ptr(), b.len()) } {
+        1 => SettingLookupAlias::DefaultModels,
+        2 => SettingLookupAlias::DefaultEfforts,
+        3 => SettingLookupAlias::DefaultPermissionModes,
+        4 => SettingLookupAlias::ProviderEnvVars,
+        _ => SettingLookupAlias::OwnPointer,
+    }
+}
+
+/// S-30 `setting_values::SettingsAt::look_up` map predicate.
+pub fn setting_lookup_uses_map(accepts: AcceptsKindTag) -> bool {
+    unsafe { ffi::aq_bridge_setting_lookup_uses_map(accepts as u8) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingAsMeantAction {
+    ToNull = 0,
+    KeepString = 1,
+    ParseJsonOrString = 2,
+}
+
+/// S-30 `setting_values::SettingSpec::as_meant` string coercion dispatch.
+pub fn setting_as_meant_action(accepts: AcceptsKindTag, trimmed: &str) -> SettingAsMeantAction {
+    let b = trimmed.as_bytes();
+    match unsafe { ffi::aq_bridge_setting_as_meant_action(accepts as u8, b.as_ptr(), b.len()) } {
+        0 => SettingAsMeantAction::ToNull,
+        2 => SettingAsMeantAction::ParseJsonOrString,
+        _ => SettingAsMeantAction::KeepString,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingShownMode {
+    AsIs = 0,
+    VariableNames = 1,
+    VariableNamesByProvider = 2,
+}
+
+/// S-30 `setting_values::shown` variable-masking dispatch.
+pub fn setting_shown_mode(accepts: AcceptsKindTag, value_is_object: bool) -> SettingShownMode {
+    match unsafe { ffi::aq_bridge_setting_shown_mode(accepts as u8, value_is_object) } {
+        0 => SettingShownMode::AsIs,
+        2 => SettingShownMode::VariableNamesByProvider,
+        _ => SettingShownMode::VariableNames,
+    }
+}
+
+/// S-30 `ScopeSettings::with_value` per-entry overlay predicate.
+pub fn setting_with_value_overlays(accepts: AcceptsKindTag, coerced_is_object: bool) -> bool {
+    unsafe { ffi::aq_bridge_setting_with_value_overlays(accepts as u8, coerced_is_object) }
+}
+
+/// S-30 `ScopeSettings::with_exactly` clear-to-empty-object predicate.
+pub fn setting_clear_is_empty_object(accepts: AcceptsKindTag) -> bool {
+    unsafe { ffi::aq_bridge_setting_clear_is_empty_object(accepts as u8) }
+}
+
+/// LB-127 / LB-128 `tool_policy/arguments::called_through` unwrap guard.
+pub fn called_through_is_clear(called: &str, has_about: bool, inner_is_object: bool) -> bool {
+    let b = called.as_bytes();
+    unsafe {
+        ffi::aq_bridge_called_through_is_clear(b.as_ptr(), b.len(), has_about, inner_is_object)
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolArgDecodeAction {
+    KeepString = 0,
+    UseParsedArray = 1,
+    UseParsedObject = 2,
+}
+
+/// LB-136 `tool_policy/arguments::decoded` schema-type coercion policy.
+/// `parsed_kind`: `0=Other/Err, 1=Array, 2=Object`.
+pub fn tool_arg_decode_string_action(
+    takes_string: bool,
+    takes_array: bool,
+    takes_object: bool,
+    parsed_kind: u8,
+) -> ToolArgDecodeAction {
+    match unsafe {
+        ffi::aq_bridge_tool_arg_decode_string_action(
+            takes_string,
+            takes_array,
+            takes_object,
+            parsed_kind,
+        )
+    } {
+        1 => ToolArgDecodeAction::UseParsedArray,
+        2 => ToolArgDecodeAction::UseParsedObject,
+        _ => ToolArgDecodeAction::KeepString,
+    }
+}
+
+/// Raw adversarial test entry points for invalid Batch 10 tags.
+pub fn raw_setting_shown_mode_tag(accepts_tag: u8, value_is_object: bool) -> u8 {
+    unsafe { ffi::aq_bridge_setting_shown_mode(accepts_tag, value_is_object) }
 }
 
 /// Raw adversarial test entry points exposing invalid `u8` tags cleanly to integration tests.

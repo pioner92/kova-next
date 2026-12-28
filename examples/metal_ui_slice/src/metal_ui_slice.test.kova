@@ -1,0 +1,276 @@
+import std::testing
+import frame_arena
+import gpu_tokens
+import slot_arena
+
+test "pure UI pipeline: generics, pragmatic f32/f64 helpers, and CLI parsers" {
+    // Verify constant parity with imported libraries
+    testing::expect(SUBPX_SCALE == frame_arena::SUBPX_SCALE)
+    testing::expect(ALIGN_METAL_256 == frame_arena::ALIGN_METAL_256)
+    testing::expect(ALIGN_SIMD == frame_arena::ALIGN_SIMD)
+    testing::expect(MAX_IN_FLIGHT == gpu_tokens::MAX_IN_FLIGHT)
+    testing::expect(SLOT_NONE == slot_arena::SLOT_NONE)
+
+    // Parametric/monomorphized generic helpers
+    let nums: [4]u32 = [10, 20, 30, 40]
+    testing::expect(slice_at(nums[0..], 0) == 10)
+    testing::expect(slice_at(nums[0..], 3) == 40)
+    testing::expect(slice_at(nums[0..], 4) == null)
+    testing::expect(bounded_count(nums[0..], 2) == 2)
+    testing::expect(bounded_count(nums[0..], 64) == 4)
+
+    let coords: [3]i32 = [-64, 0, 512]
+    testing::expect(slice_at(coords[0..], 0) == -64)
+    testing::expect(slice_at(coords[0..], 2) == 512)
+    testing::expect(slice_at(coords[0..], 3) == null)
+
+    let tw = TaggedWidget<u32>{ value: HERO_RGBA, layer: 3 }
+    testing::expect(tw.layer_id() == 3 && tw.value == HERO_RGBA)
+
+    // Pragmatic f32/f64 helpers
+    testing::expect(safe_clamp01_f32(-0.5) == 0.0)
+    testing::expect(safe_clamp01_f32(0.25) == 0.25)
+    testing::expect(safe_clamp01_f32(1.75) == 1.0)
+
+    let mid_alpha: f32 = lerp_alpha_f32(0.2, 0.8, 0.5)
+    testing::expect(mid_alpha > 0.49 && mid_alpha < 0.51)
+    testing::expect(alpha_to_q16_f32(0.0) == 0)
+    testing::expect(alpha_to_q16_f32(1.0) == 65535)
+    let half_q16: u32 = alpha_to_q16_f32(0.5)
+    testing::expect(half_q16 >= 32767 && half_q16 <= 32768)
+
+    let ndc_left: f32 = normalize_ndc_f32(0.0, 512.0)
+    let ndc_mid: f32 = normalize_ndc_f32(256.0, 512.0)
+    let ndc_right: f32 = normalize_ndc_f32(512.0, 512.0)
+    testing::expect(ndc_left == -1.0 && ndc_mid == 0.0 && ndc_right == 1.0)
+    testing::expect(normalize_ndc_f32(100.0, 0.0) == 0.0)
+
+    let util_pct: f64 = budget_utilization_pct_f64(1000.0, 8000.0)
+    testing::expect(util_pct > 12.4 && util_pct < 12.6)
+    testing::expect(budget_utilization_pct_f64(100.0, 0.0) == 0.0)
+    testing::expect(viewport_center_ndc_f32() == 0.0)
+    let ref_pct: f64 = reference_budget_pct_f64()
+    testing::expect(ref_pct > 5.9 && ref_pct < 6.1)
+    testing::expect(budget_utilization_tenths_u64(833333) == 99)
+
+    // Strict CLI flag parsers
+    testing::expect(parse_frames_flag("--frames=240".bytes()) == 240)
+    testing::expect(parse_frames_flag("--frames=1".bytes()) == 1)
+    testing::expect(parse_frames_flag("--frames=10000".bytes()) == 10000)
+    testing::expect(parse_frames_flag("--frames=0".bytes()) == null)
+    testing::expect(parse_frames_flag("--frames=10001".bytes()) == null)
+    testing::expect(parse_frames_flag("--frames=abc".bytes()) == null)
+    testing::expect(is_window_flag("--window".bytes()))
+    testing::expect(!is_window_flag("--windows".bytes()))
+}
+
+test "pure UI pipeline: 64-widget slot_arena, ABA churn, FrameArena staging, and linear gpu_tokens" {
+    var gens: [64]u32 = [64]u32.filled(0)
+    var occupied: [64]bool = [64]bool.filled(false)
+    var next_free: [64]u32 = [64]u32.filled(0)
+    var free_head: u32 = SLOT_NONE
+    var live_count: usize = 0
+    var handle_idx: [64]u32 = [64]u32.filled(0)
+    var handle_gen: [64]u32 = [64]u32.filled(0)
+    var xs: [64]i32 = [64]i32.filled(0)
+    var ys: [64]i32 = [64]i32.filled(0)
+    var ws: [64]i32 = [64]i32.filled(0)
+    var hs: [64]i32 = [64]i32.filled(0)
+    var colors: [64]u32 = [64]u32.filled(0)
+    var flags: [64]u32 = [64]u32.filled(0)
+
+    let count: usize = init_ui_scene(
+        mut gens[0..],
+        mut occupied[0..],
+        mut next_free[0..],
+        mut free_head,
+        mut live_count,
+        mut handle_idx[0..],
+        mut handle_gen[0..],
+        mut xs[0..],
+        mut ys[0..],
+        mut ws[0..],
+        mut hs[0..],
+        mut colors[0..],
+        mut flags[0..],
+    )
+    testing::expect(count == 64 && live_count == 64 && free_head == SLOT_NONE)
+
+    // ABA-safe slot churn bumps generation from 1 -> 2 and preserves live_count == 64.
+    let gen_before: u32 = handle_gen[63]
+    testing::expect(
+        churn_widget_slot(
+            mut gens[0..],
+            mut occupied[0..],
+            mut next_free[0..],
+            mut free_head,
+            mut live_count,
+            mut handle_idx[0..],
+            mut handle_gen[0..],
+            63,
+        ),
+    )
+    testing::expect(handle_gen[63] != gen_before && live_count == 64)
+
+    // Stage frame into 256B-aligned FrameArena buffer and verify RectI32 clipping.
+    var arena: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
+    var staging: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
+    let viewport = frame_arena::RectI32{
+        x: 0,
+        y: 0,
+        w: VIEWPORT_W * SUBPX_SCALE,
+        h: VIEWPORT_H * SUBPX_SCALE,
+    }
+    let staged: StagedFrame = stage_ui_frame(
+        mut arena,
+        mut staging,
+        gens[0..],
+        occupied[0..],
+        handle_idx[0..],
+        handle_gen[0..],
+        xs[0..],
+        ys[0..],
+        ws[0..],
+        hs[0..],
+        colors[0..],
+        flags[0..],
+        count,
+        viewport,
+        0,
+    )
+    testing::expect(staged.ok)
+    testing::expect(staged.uniform_offset == 0 && staged.quad_offset == ALIGN_METAL_256)
+    testing::expect(staged.quad_count == 64)
+    testing::expect(staged.bytes_used == ALIGN_METAL_256 + 64 * QUAD_STRIDE_BYTES)
+    testing::expect(staged.uniform_end == UNIFORM_HEADER_BYTES)
+
+    // Linear gpu_tokens happy path and abort path (slot conservation).
+    var ring: gpu_tokens::FrameRingState = gpu_tokens::FrameRingState.new()
+    let e0: EncodedFrameSlot = try submit_command_buffer(mut ring, staged.quad_count, false)
+    testing::expect(e0.slot == 0 && e0.draw_calls == 1 && ring.in_flight_count() == 1)
+
+    let abort_res: EncodedFrameSlot!gpu_tokens::GpuError = submit_command_buffer(
+        mut ring,
+        staged.quad_count,
+        true,
+    )
+    testing::expect(abort_res.error == gpu_tokens::GpuError.EncodingFailed)
+    testing::expect(ring.in_flight_count() == 1 && ring.is_slot_busy(0) && !ring.is_slot_busy(1))
+    testing::expect(ring->complete_frame_slot(0))
+    testing::expect(ring.in_flight_count() == 0)
+}
+
+test "live headless Metal GPU offscreen render pass and pixel readback verification" {
+    var ctx: MetalContext = try MetalContext.init(
+        u32(VIEWPORT_W),
+        u32(VIEWPORT_H),
+        FRAME_ARENA_CAPACITY,
+    )
+    testing::expect(ctx.is_open())
+
+    var max_ws: u64 = 0
+    let gpu_name: String = ctx.device_name(mut max_ws)
+    testing::expect(gpu_name.len() > 0 && max_ws > 0)
+
+    var gens: [64]u32 = [64]u32.filled(0)
+    var occupied: [64]bool = [64]bool.filled(false)
+    var next_free: [64]u32 = [64]u32.filled(0)
+    var free_head: u32 = SLOT_NONE
+    var live_count: usize = 0
+    var handle_idx: [64]u32 = [64]u32.filled(0)
+    var handle_gen: [64]u32 = [64]u32.filled(0)
+    var xs: [64]i32 = [64]i32.filled(0)
+    var ys: [64]i32 = [64]i32.filled(0)
+    var ws: [64]i32 = [64]i32.filled(0)
+    var hs: [64]i32 = [64]i32.filled(0)
+    var colors: [64]u32 = [64]u32.filled(0)
+    var flags: [64]u32 = [64]u32.filled(0)
+
+    let count: usize = init_ui_scene(
+        mut gens[0..],
+        mut occupied[0..],
+        mut next_free[0..],
+        mut free_head,
+        mut live_count,
+        mut handle_idx[0..],
+        mut handle_gen[0..],
+        mut xs[0..],
+        mut ys[0..],
+        mut ws[0..],
+        mut hs[0..],
+        mut colors[0..],
+        mut flags[0..],
+    )
+    testing::expect(count == 64)
+
+    var arena: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
+    var staging: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
+    var ring: gpu_tokens::FrameRingState = gpu_tokens::FrameRingState.new()
+    let viewport = frame_arena::RectI32{
+        x: 0,
+        y: 0,
+        w: VIEWPORT_W * SUBPX_SCALE,
+        h: VIEWPORT_H * SUBPX_SCALE,
+    }
+
+    // Exercise 12 pipelined triple-buffered GPU frames + synchronous final verification pass.
+    var f: u64 = 0
+    for f < 12 {
+        let next_s: usize = ring.next_slot % MAX_IN_FLIGHT
+        if !ring.can_write_slot(next_s) {
+            try ctx->wait_slot(next_s)
+            testing::expect(ring->complete_frame_slot(next_s))
+        }
+        let staged: StagedFrame = stage_ui_frame(
+            mut arena,
+            mut staging,
+            gens[0..],
+            occupied[0..],
+            handle_idx[0..],
+            handle_gen[0..],
+            xs[0..],
+            ys[0..],
+            ws[0..],
+            hs[0..],
+            colors[0..],
+            flags[0..],
+            count,
+            viewport,
+            f,
+        )
+        testing::expect(staged.ok && staged.quad_count == 64)
+        let enc: EncodedFrameSlot = try submit_command_buffer(mut ring, staged.quad_count, false)
+        try ctx->render_frame(
+            enc.slot,
+            staging,
+            staged.bytes_used,
+            staged.uniform_offset,
+            staged.quad_offset,
+            staged.quad_count,
+            f == 11,
+        )
+        if f == 11 {
+            testing::expect(ring->complete_frame_slot(enc.slot))
+        }
+        f += 1
+    }
+    try ctx->wait_all()
+
+    // Read back real Metal-rasterized pixels and verify exact colors across all UI regions.
+    let px_header: u32 = try ctx->read_pixel_rgba(256, 32)
+    let px_sidebar: u32 = try ctx->read_pixel_rgba(48, 256)
+    let px_hero: u32 = try ctx->read_pixel_rgba(256, 256)
+    let px_clear: u32 = try ctx->read_pixel_rgba(508, 508)
+    let px_pill: u32 = try ctx->read_pixel_rgba(456, 472)
+
+    testing::expect(pixel_rgba_matches(px_header, HEADER_RGBA, 1))
+    testing::expect(pixel_rgba_matches(px_sidebar, SIDEBAR_RGBA, 1))
+    testing::expect(pixel_rgba_matches(px_hero, HERO_RGBA, 1))
+    testing::expect(pixel_rgba_matches(px_clear, CLEAR_RGBA, 1))
+    // Translucent status pill blends over clear background -> strictly distinct from clear color.
+    testing::expect(px_pill != px_clear && px_pill != 0)
+    testing::expect(ctx->sample_checksum() != 0)
+
+    ctx->close()
+    testing::expect(!ctx.is_open())
+}

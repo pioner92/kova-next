@@ -62,6 +62,11 @@ enum Sval {
         len: String,
         elem: ElemType,
     },
+    Array {
+        arr: String,
+        len: u64,
+        elem: ElemType,
+    },
     Struct {
         type_name: String,
         type_raw: u64,
@@ -101,6 +106,7 @@ fn (v: Sval).clone_val() Sval {
             }
         }
         Sval.Slice => return Sval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
+        Sval.Array => return Sval.Array{ arr: v.arr.clone(), len: v.len, elem: v.elem }
         Sval.Struct => {
             return Sval.Struct{
                 type_name: v.type_name.clone(),
@@ -138,6 +144,7 @@ fn (v: Sval).to_cval() Cval {
             }
         }
         Sval.Slice => return Cval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
+        Sval.Array => return Cval.Array{ arr: v.arr.clone(), len: v.len, elem: v.elem }
         Sval.Struct => {
             return Cval.Struct{
                 type_name: v.type_name.clone(),
@@ -217,6 +224,8 @@ struct VerifierCtx {
     check_contract_definedness: bool = false,
     contract_guard: String = "true",
     quant_def_conds: List<String> = List<String>.new(),
+    fn_decreases_clause: ?ContractClause = null,
+    fn_decreases_entry_smt: String = "",
     fail_kind: ?VerdictKind = null,
     fail_line: u32 = 0,
     fail_col: u32 = 0,
@@ -441,6 +450,11 @@ enum Cval {
         len: String,
         elem: ElemType,
     },
+    Array {
+        arr: String,
+        len: u64,
+        elem: ElemType,
+    },
     Struct {
         type_name: String,
         fields: List<StructFieldVal>,
@@ -555,6 +569,71 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         "quantifier upper bound must be an integer",
                     )
                     return Cval.Err
+                }
+            }
+            // Exact finite unrolling for small constant integer ranges (<= 16 elements):
+            // 100% logically equivalent to SMT `(forall/exists ...)` while staying QF_ALIA so
+            // BOTH Z3 and cvc5 decide SAT/UNSAT completely on fixed-size arrays `[N]T`!
+            let lo_const: ?i64 = smt_to_i64(lo_smt)
+            let hi_const: ?i64 = smt_to_i64(hi_smt)
+            if lo_const != null && hi_const != null {
+                if hi_const <= lo_const {
+                    if node.is_forall {
+                        return Cval.Bool{ smt: "true" }
+                    }
+                    return Cval.Bool{ smt: "false" }
+                }
+                if (
+                    (lo_const >= 0 && hi_const - lo_const <= 16)
+                    || (lo_const < 0 && hi_const <= 16 + lo_const)
+                ) {
+                    var acc: String = "true"
+                    if !node.is_forall {
+                        acc = "false"
+                    }
+                    var k_val: i64 = lo_const
+                    for k_val < hi_const {
+                        let k_smt: String = i64_to_smt(k_val)
+                        var qscope: Map<String, Sval> = clone_sval_map(scope)
+                        let qval = Sval.Int{ smt: own k_smt, kind: IntKind.Isize }
+                        qscope->put(node.var_name.clone(), qval.clone_val())
+                        let saved_binders: Map<String, Sval> = clone_sval_map(ctx.quant_binders)
+                        ctx.quant_binders->put(node.var_name.clone(), own qval)
+                        let body_raw: Cval = ctx->eval_contract_expr(
+                            unit,
+                            contracts,
+                            node.body,
+                            qscope,
+                            result_val,
+                            line,
+                            col,
+                        )
+                        let body_v: Cval = ctx->unwrap_contract_val(body_raw, line, col)
+                        ctx.quant_binders = own saved_binders
+                        if ctx.fail_kind != null {
+                            return Cval.Err
+                        }
+                        match body_v {
+                            Cval.Bool => {
+                                if node.is_forall {
+                                    acc = smt_and(acc, body_v.smt)
+                                } else {
+                                    acc = smt_or(acc, body_v.smt)
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Error,
+                                    line,
+                                    col,
+                                    "quantifier body must evaluate to `bool`",
+                                )
+                                return Cval.Err
+                            }
+                        }
+                        k_val += 1
+                    }
+                    return Cval.Bool{ smt: own acc }
                 }
             }
             let qvar: String = ctx->fresh("q_${node.var_name}")
@@ -780,13 +859,14 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             }
             match target {
                 Cval.Slice => return Cval.Int{ smt: target.len.clone() }
+                Cval.Array => return Cval.Int{ smt: "${target.len}" }
                 Cval.Str => return Cval.Int{ smt: "(str.len ${target.smt})" }
                 _ => {
                     ctx->abort(
                         VerdictKind.Error,
                         line,
                         col,
-                        "`.len()` in contract requires a slice or `String`",
+                        "`.len()` in contract requires a slice, fixed array, or `String`",
                     )
                     return Cval.Err
                 }
@@ -948,12 +1028,62 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         }
                     }
                 }
+                Cval.Array => {
+                    match idx {
+                        Cval.Int => {
+                            ctx->push_contract_definedness(
+                                line,
+                                col,
+                                "array index in contract is within bounds (0 <= idx < ${target.len})",
+                                "(and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len}))",
+                            )
+                            let sel: String = "(select ${target.arr} ${idx.smt})"
+                            match target.elem {
+                                ElemType.Int => {
+                                    if ctx.quant_depth > 0 {
+                                        ctx->ensure_slice_range_axiom(
+                                            target.arr,
+                                            "${target.len}",
+                                            target.elem,
+                                        )
+                                    } else {
+                                        ctx.facts->push(
+                                            "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len})) ${target.elem.kind.smt_in_range(sel)})",
+                                        )
+                                    }
+                                    return Cval.Int{ smt: own sel }
+                                }
+                                ElemType.Bool => return Cval.Bool{ smt: own sel }
+                                ElemType.Float => {
+                                    let fin: String = ctx->fresh("c_elem_fin")
+                                    ctx.decls->push("(declare-const ${fin} Bool)")
+                                    return Cval.Float{ smt: own sel, finite: own fin }
+                                }
+                                ElemType.Opaque => {
+                                    return Cval.Opaque{
+                                        smt: own sel,
+                                        type_raw: target.elem.type_raw,
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            ctx->abort(
+                                VerdictKind.Error,
+                                line,
+                                col,
+                                "array index in contract must be an integer",
+                            )
+                            return Cval.Err
+                        }
+                    }
+                }
                 _ => {
                     ctx->abort(
                         VerdictKind.Error,
                         line,
                         col,
-                        "indexing `[]` in contract requires a slice",
+                        "indexing `[]` in contract requires a slice or fixed array",
                     )
                     return Cval.Err
                 }
@@ -1450,6 +1580,24 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                 _ => {}
                             }
                         }
+                        Cval.Array => {
+                            match rv {
+                                Cval.Array => {
+                                    same = Sval.Array{
+                                        arr: lv.arr.clone(),
+                                        len: lv.len,
+                                        elem: lv.elem,
+                                    }.sval_eq_smt(
+                                        Sval.Array{
+                                            arr: rv.arr.clone(),
+                                            len: rv.len,
+                                            elem: rv.elem,
+                                        },
+                                    )
+                                }
+                                _ => {}
+                            }
+                        }
                         _ => {}
                     }
                     if same == null {
@@ -1741,6 +1889,12 @@ fn stmt_start_line(bodies: checked::Bodies, s: checked::Stmt) ?u32 {
             return null
         }
         checked::Stmt.Range => return expr_loc_line(bodies, s.range.start)
+        checked::Stmt.Each => {
+            if s.each.loc != null {
+                return s.each.loc.line
+            }
+            return expr_loc_line(bodies, s.each.list)
+        }
         checked::Stmt.Call => {
             if s.call.loc != null {
                 return bodies.loc(s.call.loc).line
@@ -2183,6 +2337,30 @@ fn (unit: LoadedUnit).stmts_reach_fn(
                     return true
                 }
             }
+            checked::Stmt.Each => {
+                if unit.expr_reaches_fn(s.each.list, target_row, mut visited) {
+                    return true
+                }
+                if unit.stmts_reach_fn(s.each.body, target_row, mut visited) {
+                    return true
+                }
+            }
+            checked::Stmt.Match => {
+                if unit.expr_reaches_fn(s.match_.subject, target_row, mut visited) {
+                    return true
+                }
+                if s.match_.null_block != null {
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    if unit.stmts_reach_fn(nb.stmts, target_row, mut visited) {
+                        return true
+                    }
+                }
+                for b in unit.module.bodies.block_run(s.match_.blocks) {
+                    if unit.stmts_reach_fn(b.stmts, target_row, mut visited) {
+                        return true
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2261,6 +2439,36 @@ fn (unit: LoadedUnit).expr_reaches_fn(
                 }
             }
             return false
+        }
+        checked::ExprKind.ArrayLit => {
+            for item in unit.module.bodies.item_run(k.items) {
+                if unit.expr_reaches_fn(item, target_row, mut visited) {
+                    return true
+                }
+            }
+            return false
+        }
+        checked::ExprKind.ArrayFilled => {
+            return unit.expr_reaches_fn(k.value, target_row, mut visited)
+        }
+        checked::ExprKind.ArraySlice => {
+            return unit.expr_reaches_fn(k.operand, target_row, mut visited)
+        }
+        checked::ExprKind.AsSlice => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
+        checked::ExprKind.Wrap => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
+        checked::ExprKind.Payload => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
+        checked::ExprKind.BitNot => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
+        checked::ExprKind.Ok => {
+            if k.operand != null {
+                return unit.expr_reaches_fn(k.operand, target_row, mut visited)
+            }
+            return false
+        }
+        checked::ExprKind.Default => {
+            if unit.expr_reaches_fn(k.optional, target_row, mut visited) {
+                return true
+            }
+            return unit.expr_reaches_fn(k.alt, target_row, mut visited)
         }
         _ => return false
     }
@@ -2674,6 +2882,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
             }
             match recv {
                 Sval.Slice => return Sval.Int{ smt: recv.len.clone(), kind: IntKind.Usize }
+                Sval.Array => return Sval.Int{ smt: "${recv.len}", kind: IntKind.Usize }
                 Sval.Str => return Sval.Int{ smt: "(str.len ${recv.smt})", kind: IntKind.Usize }
                 _ => {
                     ctx->abort(
@@ -2803,16 +3012,29 @@ fn (ctx: mut VerifierCtx)->eval_call(
         }
         CalleeKind.UserFn => {
             var visited = Set<usize>.new()
-            let is_rec: bool = (
-                callee.row_index == ctx.cur_fn_row
-                || unit.check_call_reaches(callee.row_index, ctx.cur_fn_row, mut visited)
+            let is_self_rec: bool = callee.row_index == ctx.cur_fn_row
+            let is_mutual_rec: bool = (
+                !is_self_rec
+                && unit.check_call_reaches(callee.row_index, ctx.cur_fn_row, mut visited)
             )
-            if is_rec {
+            if is_mutual_rec {
                 ctx->abort(
                     VerdictKind.Unsupported,
                     line,
                     col,
-                    "recursive call to `${callee.name}` is unsupported",
+                    "mutually recursive call to `${callee.name}` is unsupported",
+                )
+                return Sval.Void
+            }
+            if (
+                is_self_rec
+                && (ctx.fn_decreases_clause == null || ctx.in_equiv_ref || ctx.in_contract_helper)
+            ) {
+                ctx->abort(
+                    VerdictKind.Unsupported,
+                    line,
+                    col,
+                    "recursive call to `${callee.name}` requires a `//@ decreases` clause on the function",
                 )
                 return Sval.Void
             }
@@ -2980,6 +3202,64 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 ctx.cur_contract_module = saved_cmod.clone()
             }
 
+            if is_self_rec && ctx.fn_decreases_clause != null {
+                let fdec: ContractClause = ctx.fn_decreases_clause.clone()
+                let saved_def_d: bool = ctx.check_contract_definedness
+                let saved_guard_d: String = ctx.contract_guard.clone()
+                let saved_qdefs_d: List<String> = ctx.quant_def_conds.clone()
+                ctx.check_contract_definedness = true
+                ctx.contract_guard = env.path_cond.clone()
+                ctx.quant_def_conds = List<String>.new()
+                let dec_call_cv: Cval = ctx->eval_contract_expr(
+                    unit,
+                    contracts,
+                    fdec.expr,
+                    callee_old_scope,
+                    null,
+                    line,
+                    col,
+                )
+                ctx.check_contract_definedness = saved_def_d
+                ctx.contract_guard = own saved_guard_d
+                ctx.quant_def_conds = own saved_qdefs_d
+                if ctx.fail_kind != null {
+                    return Sval.Void
+                }
+                let dec_call_u: Cval = ctx->unwrap_contract_val(dec_call_cv, line, col)
+                if ctx.fail_kind != null {
+                    return Sval.Void
+                }
+                let dec_call_smt: String
+                match dec_call_u {
+                    Cval.Int => dec_call_smt = dec_call_u.smt.clone()
+                    _ => {
+                        ctx->abort(
+                            VerdictKind.Error,
+                            fdec.line,
+                            fdec.col,
+                            "`//@ decreases` expression must evaluate to an integer",
+                        )
+                        return Sval.Void
+                    }
+                }
+                ctx->push_vc(
+                    "decreases-nonneg",
+                    line,
+                    col,
+                    "recursive call variant >= 0: ${fdec.raw}",
+                    env.path_cond,
+                    "(>= ${dec_call_smt} 0)",
+                )
+                ctx->push_vc(
+                    "decreases-strict",
+                    line,
+                    col,
+                    "recursive call variant strictly decreases: ${fdec.raw}",
+                    env.path_cond,
+                    "(< ${dec_call_smt} ${ctx.fn_decreases_entry_smt})",
+                )
+            }
+
             // Havoc each `mut` argument to represent its post-call state
             var callee_exit_scope: Map<String, Sval> = clone_sval_map(callee_old_scope)
             for mi in 0..<mut_arg_locals.len() {
@@ -3054,6 +3334,10 @@ fn (ctx: mut VerifierCtx)->eval_call(
                         )
                     }
                     Ktype.Slice => {
+                        let prev_v: Sval = env.locals.at(loc_id).clone_val()
+                        post_v = ctx->havoc_slice_elems(prev_v, "mut_${callee.name}_${mname}_arr")
+                    }
+                    Ktype.Array => {
                         let prev_v: Sval = env.locals.at(loc_id).clone_val()
                         post_v = ctx->havoc_slice_elems(prev_v, "mut_${callee.name}_${mname}_arr")
                     }
@@ -3168,6 +3452,14 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     if ctx.fail_kind != null {
                         return Sval.Void
                     }
+                }
+                Ktype.Array => {
+                    ret_val = ctx->make_fresh_array(
+                        ret_ktype.elem,
+                        ret_ktype.len,
+                        "call_${callee.name}",
+                        env.path_cond,
+                    )
                 }
                 Ktype.Slice => {
                     ctx->abort(
@@ -3767,6 +4059,9 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         "(and (<= 0 ${start_smt}) (<= ${start_smt} ${end_smt}) (<= ${end_smt} ${obj.len}))",
                     )
                     let sub_len: String = ctx->bind_int("sub_len", "(- ${end_smt} ${start_smt})")
+                    if start_smt == "0" {
+                        return Sval.Slice{ arr: obj.arr.clone(), len: own sub_len, elem: obj.elem }
+                    }
                     let sub_arr: String = ctx->fresh("sub_arr")
                     let elem_sort: String
                     match obj.elem {
@@ -3778,12 +4073,276 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     ctx.decls->push("(declare-const ${sub_arr} (Array Int ${elem_sort}))")
                     return Sval.Slice{ arr: own sub_arr, len: own sub_len, elem: obj.elem }
                 }
+                Sval.Array => {
+                    var start_smt: String = "0"
+                    if sl.start != null {
+                        let sv: Sval = ctx->eval_expr(unit, contracts, sl.start, mut env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
+                        match sv {
+                            Sval.Int => start_smt = sv.smt.clone()
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    sl.loc.line,
+                                    sl.loc.col,
+                                    "non-integer array slice start",
+                                )
+                                return Sval.Void
+                            }
+                        }
+                    }
+                    var end_smt: String = "${obj.len}"
+                    if sl.end != null {
+                        let ev: Sval = ctx->eval_expr(unit, contracts, sl.end, mut env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
+                        match ev {
+                            Sval.Int => {
+                                if sl.inclusive {
+                                    ctx->push_vc(
+                                        "overflow",
+                                        sl.loc.line,
+                                        sl.loc.col,
+                                        "inclusive slice end < usize.MAX",
+                                        env.path_cond,
+                                        "(< ${ev.smt} ${IntKind.Usize.int_max_smt()})",
+                                    )
+                                    end_smt = "(+ ${ev.smt} 1)"
+                                } else {
+                                    end_smt = ev.smt.clone()
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    sl.loc.line,
+                                    sl.loc.col,
+                                    "non-integer array slice end",
+                                )
+                                return Sval.Void
+                            }
+                        }
+                    }
+                    ctx->push_vc(
+                        "bounds",
+                        sl.loc.line,
+                        sl.loc.col,
+                        "0 <= start && start <= end && end <= ${obj.len}",
+                        env.path_cond,
+                        "(and (<= 0 ${start_smt}) (<= ${start_smt} ${end_smt}) (<= ${end_smt} ${obj.len}))",
+                    )
+                    let sub_len: String = ctx->bind_int("sub_len", "(- ${end_smt} ${start_smt})")
+                    if start_smt == "0" {
+                        return Sval.Slice{ arr: obj.arr.clone(), len: own sub_len, elem: obj.elem }
+                    }
+                    let sub_arr: String = ctx->fresh("sub_arr")
+                    let elem_sort: String = obj.elem.elem_type_smt_sort()
+                    ctx.decls->push("(declare-const ${sub_arr} (Array Int ${elem_sort}))")
+                    ctx.facts->push(
+                        "(forall ((_si Int)) (=> (and (<= 0 _si) (< _si ${sub_len})) (= (select ${sub_arr} _si) (select ${obj.arr} (+ ${start_smt} _si)))))",
+                    )
+                    return Sval.Slice{ arr: own sub_arr, len: own sub_len, elem: obj.elem }
+                }
                 _ => {
                     ctx->abort(
                         VerdictKind.Unsupported,
                         sl.loc.line,
                         sl.loc.col,
                         "sub-slicing non-slice value",
+                    )
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.ArraySlice => {
+            let obj: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
+            if ctx.fail_kind != null {
+                return Sval.Void
+            }
+            match obj {
+                Sval.Array => {
+                    return Sval.Slice{ arr: obj.arr.clone(), len: "${obj.len}", elem: obj.elem }
+                }
+                Sval.Slice => return obj
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        line,
+                        col,
+                        "array-to-slice coercion on non-array value",
+                    )
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.ArrayLit => {
+            match ty {
+                Ktype.Array => {
+                    let items: []checked::ExprId = unit.module.bodies.item_run(k.items)
+                    if u64(items.len()) != ty.len {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            line,
+                            col,
+                            "array literal length mismatch",
+                        )
+                        return Sval.Void
+                    }
+                    let elem_sort: String = ty.elem.elem_type_smt_sort()
+                    let cur_arr: String = ctx->fresh("arr_lit")
+                    ctx.decls->push("(declare-const ${cur_arr} (Array Int ${elem_sort}))")
+                    for ii, item_eid in items {
+                        let iv: Sval = ctx->eval_expr(unit, contracts, item_eid, mut env)
+                        if ctx.fail_kind != null {
+                            return Sval.Void
+                        }
+                        let val_smt: String
+                        match ty.elem {
+                            ElemType.Int => {
+                                match iv {
+                                    Sval.Int => val_smt = iv.smt.clone()
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            line,
+                                            col,
+                                            "non-integer element in integer array literal",
+                                        )
+                                        return Sval.Void
+                                    }
+                                }
+                            }
+                            ElemType.Bool => {
+                                match iv {
+                                    Sval.Bool => val_smt = iv.smt.clone()
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            line,
+                                            col,
+                                            "non-bool element in bool array literal",
+                                        )
+                                        return Sval.Void
+                                    }
+                                }
+                            }
+                            ElemType.Float => {
+                                match iv {
+                                    Sval.Float => val_smt = iv.smt.clone()
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            line,
+                                            col,
+                                            "non-float element in float array literal",
+                                        )
+                                        return Sval.Void
+                                    }
+                                }
+                            }
+                            ElemType.Opaque => {
+                                match iv {
+                                    Sval.Opaque => val_smt = iv.smt.clone()
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            line,
+                                            col,
+                                            "mismatched element in generic array literal",
+                                        )
+                                        return Sval.Void
+                                    }
+                                }
+                            }
+                        }
+                        ctx.facts->push("(= (select ${cur_arr} ${ii}) ${val_smt})")
+                    }
+                    ctx.slice_range_axioms->add(cur_arr.clone())
+                    return Sval.Array{ arr: own cur_arr, len: ty.len, elem: ty.elem }
+                }
+                _ => {
+                    ctx->abort(VerdictKind.Unsupported, line, col, "unsupported array literal type")
+                    return Sval.Void
+                }
+            }
+        }
+        checked::ExprKind.ArrayFilled => {
+            match ty {
+                Ktype.Array => {
+                    let fv: Sval = ctx->eval_expr(unit, contracts, k.value, mut env)
+                    if ctx.fail_kind != null {
+                        return Sval.Void
+                    }
+                    let fill_smt: String
+                    match ty.elem {
+                        ElemType.Int => {
+                            match fv {
+                                Sval.Int => fill_smt = fv.smt.clone()
+                                _ => {
+                                    ctx->abort(
+                                        VerdictKind.Unsupported,
+                                        k.loc.line,
+                                        k.loc.col,
+                                        "non-integer fill value for integer array",
+                                    )
+                                    return Sval.Void
+                                }
+                            }
+                        }
+                        ElemType.Bool => {
+                            match fv {
+                                Sval.Bool => fill_smt = fv.smt.clone()
+                                _ => {
+                                    ctx->abort(
+                                        VerdictKind.Unsupported,
+                                        k.loc.line,
+                                        k.loc.col,
+                                        "non-bool fill value for bool array",
+                                    )
+                                    return Sval.Void
+                                }
+                            }
+                        }
+                        ElemType.Float => {
+                            match fv {
+                                Sval.Float => fill_smt = fv.smt.clone()
+                                _ => {
+                                    ctx->abort(
+                                        VerdictKind.Unsupported,
+                                        k.loc.line,
+                                        k.loc.col,
+                                        "non-float fill value for float array",
+                                    )
+                                    return Sval.Void
+                                }
+                            }
+                        }
+                        ElemType.Opaque => {
+                            match fv {
+                                Sval.Opaque => fill_smt = fv.smt.clone()
+                                _ => {
+                                    ctx->abort(
+                                        VerdictKind.Unsupported,
+                                        k.loc.line,
+                                        k.loc.col,
+                                        "mismatched fill value for generic array",
+                                    )
+                                    return Sval.Void
+                                }
+                            }
+                        }
+                    }
+                    return ctx->make_filled_array(ty.elem, ty.len, fill_smt, "arr_fill")
+                }
+                _ => {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        k.loc.line,
+                        k.loc.col,
+                        "unsupported `.filled(...)` array type",
                     )
                     return Sval.Void
                 }
@@ -3848,12 +4407,64 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         }
                     }
                 }
+                Sval.Array => {
+                    match idx {
+                        Sval.Int => {
+                            ctx->push_vc(
+                                "bounds",
+                                k.at.loc.line,
+                                k.at.loc.col,
+                                "0 <= index && index < ${obj.len}",
+                                env.path_cond,
+                                "(and (<= 0 ${idx.smt}) (< ${idx.smt} ${obj.len}))",
+                            )
+                            let sel: String = "(select ${obj.arr} ${idx.smt})"
+                            match obj.elem {
+                                ElemType.Int => {
+                                    ctx.facts->push(
+                                        "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${obj.len})) ${obj.elem.kind.smt_in_range(sel)})",
+                                    )
+                                    let v: String = ctx->bind_int("elem", sel)
+                                    return Sval.Int{ smt: own v, kind: obj.elem.kind }
+                                }
+                                ElemType.Bool => {
+                                    let v: String = ctx->bind_bool("elem", sel)
+                                    return Sval.Bool{ smt: own v }
+                                }
+                                ElemType.Float => {
+                                    let v: String = ctx->bind_real("elem", sel)
+                                    let fv: String = ctx->fresh("elem_fin")
+                                    ctx.decls->push("(declare-const ${fv} Bool)")
+                                    ctx.facts->push("(=> ${fv} ${obj.elem.kind.smt_in_range(v)})")
+                                    return Sval.Float{
+                                        smt: own v,
+                                        finite: own fv,
+                                        kind: obj.elem.kind,
+                                    }
+                                }
+                                ElemType.Opaque => {
+                                    let v: String = ctx->bind_opaque("elem", sel)
+                                    return Sval.Opaque{ smt: own v, type_raw: obj.elem.type_raw }
+                                }
+                            }
+                        }
+                        _ => {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                k.at.loc.line,
+                                k.at.loc.col,
+                                "non-integer array index",
+                            )
+                            return Sval.Void
+                        }
+                    }
+                }
                 _ => {
                     ctx->abort(
                         VerdictKind.Unsupported,
                         k.at.loc.line,
                         k.at.loc.col,
-                        "indexing non-slice is unsupported in Stage 1",
+                        "indexing non-slice/non-array is unsupported",
                     )
                     return Sval.Void
                 }
@@ -4387,6 +4998,36 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                     },
                                 )
                             }
+                            Ktype.Array => {
+                                let z_fill: ?String
+                                match fi.ty.elem {
+                                    ElemType.Int => z_fill = "0"
+                                    ElemType.Bool => z_fill = "false"
+                                    ElemType.Float => z_fill = "0.0"
+                                    ElemType.Opaque => z_fill = null
+                                }
+                                if z_fill == null {
+                                    ctx->abort(
+                                        VerdictKind.Unsupported,
+                                        line,
+                                        col,
+                                        "generic array field in zero record `${ty.name}`",
+                                    )
+                                    return Sval.Void
+                                }
+                                let zarr: Sval = ctx->make_filled_array(
+                                    fi.ty.elem,
+                                    fi.ty.len,
+                                    z_fill,
+                                    "zero_${fi.name}",
+                                )
+                                let zsc: ?ScalarVal = zarr.to_scalar()
+                                if zsc != null {
+                                    fvals->push(
+                                        StructFieldVal{ name: fi.name.clone(), val: own zsc },
+                                    )
+                                }
+                            }
                             Ktype.Optional => {
                                 let dsc: ?ScalarVal = ctx->make_dummy_scalar_field(
                                     fi.ty,
@@ -4496,6 +5137,12 @@ fn stmt_end_line(bodies: checked::Bodies, s: checked::Stmt) ?u32 {
         checked::Stmt.Range => {
             if s.range.body_end != null {
                 return s.range.body_end.line
+            }
+            return null
+        }
+        checked::Stmt.Each => {
+            if s.each.body_end != null {
+                return s.each.body_end.line
             }
             return null
         }
@@ -4863,12 +5510,167 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                             }
                         }
                     }
+                    Sval.Array => {
+                        match idx_v {
+                            Sval.Int => {
+                                ctx->push_vc(
+                                    "bounds",
+                                    step.at.loc.line,
+                                    step.at.loc.col,
+                                    "0 <= index && index < ${latest_obj.len}",
+                                    env.path_cond,
+                                    "(and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${latest_obj.len}))",
+                                )
+                                var new_val: Sval = own rhs
+                                if a.op != null {
+                                    let lhs_arr: String
+                                    match pre_rhs_obj {
+                                        Sval.Array => lhs_arr = pre_rhs_obj.arr.clone()
+                                        _ => lhs_arr = latest_obj.arr.clone()
+                                    }
+                                    let sel: String = "(select ${lhs_arr} ${idx_v.smt})"
+                                    let old_el: Sval
+                                    match latest_obj.elem {
+                                        ElemType.Int => {
+                                            ctx.facts->push(
+                                                "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${latest_obj.len})) ${latest_obj.elem.kind.smt_in_range(sel)})",
+                                            )
+                                            let ov: String = ctx->bind_int("elem", sel)
+                                            old_el = Sval.Int{
+                                                smt: own ov,
+                                                kind: latest_obj.elem.kind,
+                                            }
+                                        }
+                                        ElemType.Bool => {
+                                            let ov: String = ctx->bind_bool("elem", sel)
+                                            old_el = Sval.Bool{ smt: own ov }
+                                        }
+                                        ElemType.Float => {
+                                            let ov: String = ctx->bind_real("elem", sel)
+                                            let ofv: String = ctx->fresh("elem_fin")
+                                            ctx.decls->push("(declare-const ${ofv} Bool)")
+                                            ctx.facts->push(
+                                                "(=> ${ofv} ${latest_obj.elem.kind.smt_in_range(ov)})",
+                                            )
+                                            old_el = Sval.Float{
+                                                smt: own ov,
+                                                finite: own ofv,
+                                                kind: latest_obj.elem.kind,
+                                            }
+                                        }
+                                        ElemType.Opaque => {
+                                            let ov: String = ctx->bind_opaque("elem", sel)
+                                            old_el = Sval.Opaque{
+                                                smt: own ov,
+                                                type_raw: latest_obj.elem.type_raw,
+                                            }
+                                        }
+                                    }
+                                    let aty: Ktype = unit.classify_type(a.type)
+                                    new_val = ctx->eval_binop(
+                                        a.op,
+                                        old_el,
+                                        new_val,
+                                        aty,
+                                        a.loc,
+                                        env.path_cond,
+                                    )
+                                    if ctx.fail_kind != null {
+                                        return
+                                    }
+                                }
+                                let elem_sort: String = latest_obj.elem.elem_type_smt_sort()
+                                let val_smt: String
+                                match latest_obj.elem {
+                                    ElemType.Int => {
+                                        match new_val {
+                                            Sval.Int => val_smt = new_val.smt.clone()
+                                            _ => {
+                                                ctx->abort(
+                                                    VerdictKind.Unsupported,
+                                                    a.loc.line,
+                                                    a.loc.col,
+                                                    "non-integer element stored into integer array",
+                                                )
+                                                return
+                                            }
+                                        }
+                                    }
+                                    ElemType.Bool => {
+                                        match new_val {
+                                            Sval.Bool => val_smt = new_val.smt.clone()
+                                            _ => {
+                                                ctx->abort(
+                                                    VerdictKind.Unsupported,
+                                                    a.loc.line,
+                                                    a.loc.col,
+                                                    "non-bool element stored into bool array",
+                                                )
+                                                return
+                                            }
+                                        }
+                                    }
+                                    ElemType.Float => {
+                                        match new_val {
+                                            Sval.Float => val_smt = new_val.smt.clone()
+                                            _ => {
+                                                ctx->abort(
+                                                    VerdictKind.Unsupported,
+                                                    a.loc.line,
+                                                    a.loc.col,
+                                                    "non-float element stored into float array",
+                                                )
+                                                return
+                                            }
+                                        }
+                                    }
+                                    ElemType.Opaque => {
+                                        match new_val {
+                                            Sval.Opaque => val_smt = new_val.smt.clone()
+                                            _ => {
+                                                ctx->abort(
+                                                    VerdictKind.Unsupported,
+                                                    a.loc.line,
+                                                    a.loc.col,
+                                                    "mismatched element stored into generic array",
+                                                )
+                                                return
+                                            }
+                                        }
+                                    }
+                                }
+                                let new_arr: String = ctx->bind_array(
+                                    "arr",
+                                    elem_sort,
+                                    "(store ${latest_obj.arr} ${idx_v.smt} ${val_smt})",
+                                )
+                                env.locals->put(
+                                    a.local,
+                                    Sval.Array{
+                                        arr: own new_arr,
+                                        len: latest_obj.len,
+                                        elem: latest_obj.elem,
+                                    },
+                                )
+                                return
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    step.at.loc.line,
+                                    step.at.loc.col,
+                                    "non-integer array index in assignment",
+                                )
+                                return
+                            }
+                        }
+                    }
                     _ => {
                         ctx->abort(
                             VerdictKind.Unsupported,
                             a.loc.line,
                             a.loc.col,
-                            "element assignment on non-slice is unsupported",
+                            "element assignment on non-slice/non-array is unsupported",
                         )
                         return
                     }
@@ -4883,6 +5685,294 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                 )
                 return
             }
+        }
+    }
+    if a.path.count == 2 {
+        let steps: []checked::PathStep = unit.module.bodies.step_run(a.path)
+        let s0: checked::PathStep = steps[0]
+        let s1: checked::PathStep = steps[1]
+        match s0 {
+            checked::PathStep.Field => {
+                match s1 {
+                    checked::PathStep.Item => {
+                        let prev_ref: ?Sval = env.locals.get(a.local)
+                        if prev_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "struct array element assignment to uninitialized local",
+                            )
+                            return
+                        }
+                        let idx_v: Sval = ctx->eval_expr(unit, contracts, s1.at.index, mut env)
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        let pre_rhs_ref: ?Sval = env.locals.get(a.local)
+                        if pre_rhs_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "struct array target missing after index evaluation",
+                            )
+                            return
+                        }
+                        let pre_rhs_obj: Sval = pre_rhs_ref.clone_val()
+                        let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        let latest_ref: ?Sval = env.locals.get(a.local)
+                        if latest_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "struct array target missing after RHS evaluation",
+                            )
+                            return
+                        }
+                        let latest_obj: Sval = latest_ref.clone_val()
+                        match latest_obj {
+                            Sval.Struct => {
+                                let fidx: usize = usize(s0.field)
+                                if fidx >= latest_obj.fields.len() {
+                                    ctx->abort(
+                                        VerdictKind.Error,
+                                        a.loc.line,
+                                        a.loc.col,
+                                        "field index out of range",
+                                    )
+                                    return
+                                }
+                                let fval: ScalarVal = latest_obj.fields[fidx].val.clone_scalar()
+                                match fval {
+                                    ScalarVal.Array => {
+                                        match idx_v {
+                                            Sval.Int => {
+                                                ctx->push_vc(
+                                                    "bounds",
+                                                    s1.at.loc.line,
+                                                    s1.at.loc.col,
+                                                    "0 <= index && index < ${fval.len}",
+                                                    env.path_cond,
+                                                    "(and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${fval.len}))",
+                                                )
+                                                var new_val: Sval = own rhs
+                                                if a.op != null {
+                                                    var lhs_arr: String = fval.arr.clone()
+                                                    match pre_rhs_obj {
+                                                        Sval.Struct => {
+                                                            if fidx < pre_rhs_obj.fields.len() {
+                                                                let pf: ScalarVal = pre_rhs_obj.fields[fidx].val.clone_scalar()
+                                                                match pf {
+                                                                    ScalarVal.Array => {
+                                                                        lhs_arr = pf.arr.clone()
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                    let sel: String = "(select ${lhs_arr} ${idx_v.smt})"
+                                                    let old_el: Sval
+                                                    match fval.elem {
+                                                        ElemType.Int => {
+                                                            ctx.facts->push(
+                                                                "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${fval.len})) ${fval.elem.kind.smt_in_range(sel)})",
+                                                            )
+                                                            let ov: String = ctx->bind_int(
+                                                                "elem",
+                                                                sel,
+                                                            )
+                                                            old_el = Sval.Int{
+                                                                smt: own ov,
+                                                                kind: fval.elem.kind,
+                                                            }
+                                                        }
+                                                        ElemType.Bool => {
+                                                            let ov: String = ctx->bind_bool(
+                                                                "elem",
+                                                                sel,
+                                                            )
+                                                            old_el = Sval.Bool{ smt: own ov }
+                                                        }
+                                                        ElemType.Float => {
+                                                            let ov: String = ctx->bind_real(
+                                                                "elem",
+                                                                sel,
+                                                            )
+                                                            let ofv: String = ctx->fresh("elem_fin")
+                                                            ctx.decls->push(
+                                                                "(declare-const ${ofv} Bool)",
+                                                            )
+                                                            ctx.facts->push(
+                                                                "(=> ${ofv} ${fval.elem.kind.smt_in_range(ov)})",
+                                                            )
+                                                            old_el = Sval.Float{
+                                                                smt: own ov,
+                                                                finite: own ofv,
+                                                                kind: fval.elem.kind,
+                                                            }
+                                                        }
+                                                        ElemType.Opaque => {
+                                                            let ov: String = ctx->bind_opaque(
+                                                                "elem",
+                                                                sel,
+                                                            )
+                                                            old_el = Sval.Opaque{
+                                                                smt: own ov,
+                                                                type_raw: fval.elem.type_raw,
+                                                            }
+                                                        }
+                                                    }
+                                                    let aty: Ktype = unit.classify_type(a.type)
+                                                    new_val = ctx->eval_binop(
+                                                        a.op,
+                                                        old_el,
+                                                        new_val,
+                                                        aty,
+                                                        a.loc,
+                                                        env.path_cond,
+                                                    )
+                                                    if ctx.fail_kind != null {
+                                                        return
+                                                    }
+                                                }
+                                                let elem_sort: String = fval.elem.elem_type_smt_sort()
+                                                let val_smt: String
+                                                match fval.elem {
+                                                    ElemType.Int => {
+                                                        match new_val {
+                                                            Sval.Int => {
+                                                                val_smt = new_val.smt.clone()
+                                                            }
+                                                            _ => {
+                                                                ctx->abort(
+                                                                    VerdictKind.Unsupported,
+                                                                    a.loc.line,
+                                                                    a.loc.col,
+                                                                    "non-integer element stored into struct integer array",
+                                                                )
+                                                                return
+                                                            }
+                                                        }
+                                                    }
+                                                    ElemType.Bool => {
+                                                        match new_val {
+                                                            Sval.Bool => {
+                                                                val_smt = new_val.smt.clone()
+                                                            }
+                                                            _ => {
+                                                                ctx->abort(
+                                                                    VerdictKind.Unsupported,
+                                                                    a.loc.line,
+                                                                    a.loc.col,
+                                                                    "non-bool element stored into struct bool array",
+                                                                )
+                                                                return
+                                                            }
+                                                        }
+                                                    }
+                                                    ElemType.Float => {
+                                                        match new_val {
+                                                            Sval.Float => {
+                                                                val_smt = new_val.smt.clone()
+                                                            }
+                                                            _ => {
+                                                                ctx->abort(
+                                                                    VerdictKind.Unsupported,
+                                                                    a.loc.line,
+                                                                    a.loc.col,
+                                                                    "non-float element stored into struct float array",
+                                                                )
+                                                                return
+                                                            }
+                                                        }
+                                                    }
+                                                    ElemType.Opaque => {
+                                                        match new_val {
+                                                            Sval.Opaque => {
+                                                                val_smt = new_val.smt.clone()
+                                                            }
+                                                            _ => {
+                                                                ctx->abort(
+                                                                    VerdictKind.Unsupported,
+                                                                    a.loc.line,
+                                                                    a.loc.col,
+                                                                    "mismatched element stored into struct generic array",
+                                                                )
+                                                                return
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                let new_arr: String = ctx->bind_array(
+                                                    "sarr",
+                                                    elem_sort,
+                                                    "(store ${fval.arr} ${idx_v.smt} ${val_smt})",
+                                                )
+                                                var updated_fields: List<StructFieldVal> = clone_struct_fields(
+                                                    latest_obj.fields,
+                                                )
+                                                updated_fields[fidx] = StructFieldVal{
+                                                    name: updated_fields[fidx].name.clone(),
+                                                    val: ScalarVal.Array{
+                                                        arr: own new_arr,
+                                                        len: fval.len,
+                                                        elem: fval.elem,
+                                                    },
+                                                }
+                                                env.locals->put(
+                                                    a.local,
+                                                    Sval.Struct{
+                                                        type_name: latest_obj.type_name.clone(),
+                                                        type_raw: latest_obj.type_raw,
+                                                        fields: own updated_fields,
+                                                    },
+                                                )
+                                                return
+                                            }
+                                            _ => {
+                                                ctx->abort(
+                                                    VerdictKind.Unsupported,
+                                                    s1.at.loc.line,
+                                                    s1.at.loc.col,
+                                                    "non-integer index in struct array assignment",
+                                                )
+                                                return
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            a.loc.line,
+                                            a.loc.col,
+                                            "element assignment on non-array struct field",
+                                        )
+                                        return
+                                    }
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    a.loc.line,
+                                    a.loc.col,
+                                    "field-element assignment on non-struct",
+                                )
+                                return
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
     if a.path.count != 0 {
@@ -5295,6 +6385,24 @@ fn (ctx: mut VerifierCtx)->exec_vir_block(
                         blk.term.hdr_line,
                         mut env,
                     )
+                } else if blk.term.is_each && blk.term.each != null {
+                    ctx->exec_vir_each_loop(
+                        unit,
+                        contracts,
+                        entry_params,
+                        body,
+                        vir_fn,
+                        cur,
+                        blk.term.each,
+                        blk.term.body_bb,
+                        blk.term.whole_mod_locals,
+                        blk.term.elem_mod_locals,
+                        blk.term.mod_ghosts,
+                        blk.term.inv_indices,
+                        blk.term.dec_indices,
+                        blk.term.hdr_line,
+                        mut env,
+                    )
                 } else {
                     ctx->exec_vir_loop(
                         unit,
@@ -5681,6 +6789,12 @@ pub fn (unit: LoadedUnit).verify_function(
                 entry_param_list->push(sv.clone_val())
                 entry_params->put(own pname, own sv)
             }
+            Ktype.Array => {
+                let sv: Sval = ctx->make_fresh_array(pty.elem, pty.len, "p_${pi}_${pname}", null)
+                env.locals->put(pi, sv.clone_val())
+                entry_param_list->push(sv.clone_val())
+                entry_params->put(own pname, own sv)
+            }
             Ktype.Struct => {
                 let sc_opt: ?StructContracts = contracts.by_struct.get(pty.name)
                 if sc_opt != null && sc_opt.invariants.len() > 0 {
@@ -5853,6 +6967,63 @@ pub fn (unit: LoadedUnit).verify_function(
                 model: List<CounterexampleItem>.new(),
                 smt_script: own vac.script,
                 ..
+            }
+        }
+    }
+
+    if ctx.fail_kind == null {
+        // Function-level `//@ decreases` termination measure for verified direct self-recursion.
+        if fcs_opt != null && fcs_opt.fn_decreases.len() > 0 {
+            if fcs_opt.fn_decreases.len() > 1 {
+                ctx->abort(
+                    VerdictKind.Error,
+                    fcs_opt.fn_decreases[1].line,
+                    fcs_opt.fn_decreases[1].col,
+                    "multiple `//@ decreases` clauses on a single function",
+                )
+            } else {
+                let fdec: ContractClause = fcs_opt.fn_decreases[0].clone()
+                ctx.check_contract_definedness = true
+                ctx.contract_guard = "true"
+                ctx.quant_def_conds = List<String>.new()
+                let dec_cv: Cval = ctx->eval_contract_expr(
+                    unit,
+                    contracts,
+                    fdec.expr,
+                    entry_params,
+                    null,
+                    fdec.line,
+                    fdec.col,
+                )
+                ctx.check_contract_definedness = false
+                ctx.contract_guard = "true"
+                if ctx.fail_kind == null {
+                    let dec_u: Cval = ctx->unwrap_contract_val(dec_cv, fdec.line, fdec.col)
+                    if ctx.fail_kind == null {
+                        match dec_u {
+                            Cval.Int => {
+                                ctx.fn_decreases_clause = fdec.clone()
+                                ctx.fn_decreases_entry_smt = dec_u.smt.clone()
+                                ctx->push_vc(
+                                    "decreases-nonneg",
+                                    fdec.line,
+                                    fdec.col,
+                                    "function termination measure >= 0: ${fdec.raw}",
+                                    "true",
+                                    "(>= ${dec_u.smt} 0)",
+                                )
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Error,
+                                    fdec.line,
+                                    fdec.col,
+                                    "`//@ decreases` expression must evaluate to an integer",
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

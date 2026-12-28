@@ -289,6 +289,10 @@ pub enum Ktype implements std::Equality {
     Slice {
         elem: ElemType,
     },
+    Array {
+        elem: ElemType,
+        len: u64,
+    },
     Struct {
         type_raw: u64,
         name: String,
@@ -483,6 +487,29 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
             _ => return Ktype.Unsupported{ name: "slice-of-unsupported" }
         }
     }
+    let ainfo: ?ArrayTypeInfo = u.array_info(ty)
+    if ainfo != null {
+        if ainfo.len > u64(i64.MAX) {
+            return Ktype.Unsupported{ name: "array-len-overflow" }
+        }
+        let inner: Ktype = u.classify_type(ainfo.elem)
+        match inner {
+            Ktype.Int => {
+                return Ktype.Array{ elem: ElemType.Int{ kind: inner.kind }, len: ainfo.len }
+            }
+            Ktype.Float => {
+                return Ktype.Array{ elem: ElemType.Float{ kind: inner.kind }, len: ainfo.len }
+            }
+            Ktype.Bool => return Ktype.Array{ elem: ElemType.Bool, len: ainfo.len }
+            Ktype.TypeParam => {
+                return Ktype.Array{
+                    elem: ElemType.Opaque{ type_raw: inner.type_raw },
+                    len: ainfo.len,
+                }
+            }
+            _ => return Ktype.Unsupported{ name: "array-of-unsupported" }
+        }
+    }
     // Check parametric generic type parameter `T` (`decl.generic`, zero fields/variants/containers)
     let decl: ?checked::TypeDecl = u.module.declaration(ty)
     if (
@@ -623,6 +650,10 @@ fn (u: LoadedUnit).canonical_type_sig_rec(ty: checked::Type, depth: usize) Strin
     if elem_ty != null {
         return "slice<${u.canonical_type_sig_rec(elem_ty, depth + 1)}>"
     }
+    let ainfo: ?ArrayTypeInfo = u.array_info(ty)
+    if ainfo != null {
+        return "array<${ainfo.len},${u.canonical_type_sig_rec(ainfo.elem, depth + 1)}>"
+    }
     if ty.is_union() {
         return "res<${u.canonical_type_sig_rec(ty.union_value(), depth + 1)}!${u.canonical_type_sig_rec(ty.union_error(), depth + 1)}>"
     }
@@ -688,7 +719,7 @@ fn (u: LoadedUnit).canonical_type_sig_rec(ty: checked::Type, depth: usize) Strin
 fn (u: LoadedUnit).is_supported_field_type(ty: checked::Type) bool {
     let fty: Ktype = u.classify_type(ty)
     match fty {
-        Ktype.Int, Ktype.Float, Ktype.Bool, Ktype.Str, Ktype.TypeParam => return true
+        Ktype.Int, Ktype.Float, Ktype.Bool, Ktype.Str, Ktype.TypeParam, Ktype.Array => return true
         Ktype.Enum => return !fty.has_payloads
         Ktype.Optional => {
             match fty.inner {
@@ -1505,6 +1536,27 @@ pub fn (u: LoadedUnit).struct_layout_by_name(name: String) ?[2]u64 {
     return [offset, max_align]
 }
 
+struct ArrayTypeInfo {
+    elem: checked::Type,
+    len: u64,
+}
+
+fn (u: LoadedUnit).array_info(ty: checked::Type) ?ArrayTypeInfo {
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl != null && decl.array != null && decl.fields.count > 0 {
+        let fields: []checked::Field = u.module.field_run(decl.fields)
+        return ArrayTypeInfo{ elem: fields[0].type, len: decl.array }
+    }
+    let idx: ?u32 = ty.named_index()
+    if idx != null && u.library != null {
+        let row: tables::TypeRow!tables::RowError = u.library.type_row(idx)
+        if row.error == null && row.array != null && row.args.len() == 1 {
+            return ArrayTypeInfo{ elem: row.args[0], len: row.array }
+        }
+    }
+    return null
+}
+
 fn (u: LoadedUnit).slice_elem(ty: checked::Type) ?checked::Type {
     let decl: ?checked::TypeDecl = u.module.declaration(ty)
     if decl != null && decl.slice != null {
@@ -1570,6 +1622,10 @@ pub fn (u: LoadedUnit).type_name(ty: checked::Type) String {
     if decl != null {
         if decl.slice != null {
             return "[]${u.type_name(decl.slice)}"
+        }
+        if decl.array != null && decl.fields.count > 0 {
+            let fields: []checked::Field = u.module.field_run(decl.fields)
+            return "[${decl.array}]${u.type_name(fields[0].type)}"
         }
         return String.over(u.module.text(decl.name)).clone()
     }

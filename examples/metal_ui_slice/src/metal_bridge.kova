@@ -1,0 +1,189 @@
+//! Safe single-owner RAII Kova bridge over the Objective-C ARC Metal/AppKit host (`objc/metal_host.m`).
+
+import c
+import std
+
+pub enum MetalHostError implements std::Error, std::Equality {
+    InitFailed,
+    Closed,
+    RenderFailed,
+    SyncFailed,
+    ReadbackFailed,
+}
+
+/// Deterministic RAII handle owning an Objective-C ARC Metal host instance.
+pub struct MetalContext implements std::Cleanup {
+    raw: ?Ptr<c::MetalHost>,
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn MetalContext.init(
+    width: u32,
+    height: u32,
+    slot_capacity: usize,
+) MetalContext!MetalHostError {
+    let raw: ?Ptr<c::MetalHost> = c::metal_host_init(width, height, slot_capacity)
+    if raw == null {
+        return MetalHostError.InitFailed
+    }
+    return MetalContext{ raw: raw }
+}
+
+//@ effects c
+pub fn (ctx: MetalContext).is_open() bool {
+    return ctx.raw != null
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: MetalContext).device_name(max_working_set: mut u64) String {
+    if ctx.raw == null {
+        max_working_set.* = 0
+        return "CLOSED"
+    }
+    var buf: [256]u8 = [256]u8.filled(0)
+    let ok: i32 = c::metal_host_device_name(ctx.raw, mut buf[0..], buf.len(), mut max_working_set)
+    if ok == 0 {
+        return "UNKNOWN_GPU"
+    }
+    var n: usize = 0
+    for n < buf.len() && buf[n] != 0 {
+        n += 1
+    }
+    return String.over(buf[0..<n]).clone()
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: mut MetalContext)->render_frame(
+    slot_index: usize,
+    arena_bytes: []u8,
+    used_bytes: usize,
+    uniform_offset: usize,
+    quad_offset: usize,
+    quad_count: u32,
+    wait_for_completion: bool,
+) !MetalHostError {
+    if ctx.raw == null {
+        return MetalHostError.Closed
+    }
+    let wait_flag: i32
+    if wait_for_completion {
+        wait_flag = 1
+    } else {
+        wait_flag = 0
+    }
+    let ok: i32 = c::metal_host_render_frame(
+        ctx.raw,
+        u32(slot_index),
+        arena_bytes,
+        arena_bytes.len(),
+        used_bytes,
+        uniform_offset,
+        quad_offset,
+        quad_count,
+        wait_flag,
+    )
+    if ok == 0 {
+        return MetalHostError.RenderFailed
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: mut MetalContext)->wait_slot(slot_index: usize) !MetalHostError {
+    if ctx.raw == null {
+        return MetalHostError.Closed
+    }
+    let ok: i32 = c::metal_host_wait_slot(ctx.raw, u32(slot_index))
+    if ok == 0 {
+        return MetalHostError.SyncFailed
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: mut MetalContext)->wait_all() !MetalHostError {
+    if ctx.raw == null {
+        return MetalHostError.Closed
+    }
+    let ok: i32 = c::metal_host_wait_all(ctx.raw)
+    if ok == 0 {
+        return MetalHostError.SyncFailed
+    }
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: mut MetalContext)->read_pixel_rgba(x: u32, y: u32) u32!MetalHostError {
+    if ctx.raw == null {
+        return MetalHostError.Closed
+    }
+    var px: u32 = 0
+    let ok: i32 = c::metal_host_read_pixel_rgba(ctx.raw, x, y, mut px)
+    if ok == 0 {
+        return MetalHostError.ReadbackFailed
+    }
+    return px
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: mut MetalContext)->sample_checksum() u64 {
+    if ctx.raw == null {
+        return 0
+    }
+    return c::metal_host_sample_checksum(ctx.raw)
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: mut MetalContext)->run_window_demo(
+    arena_bytes: []u8,
+    used_bytes: usize,
+    uniform_offset: usize,
+    quad_offset: usize,
+    quad_count: u32,
+    frames: i32,
+) i32 {
+    if ctx.raw == null {
+        return 0
+    }
+    return c::metal_host_run_window_demo(
+        ctx.raw,
+        arena_bytes,
+        arena_bytes.len(),
+        used_bytes,
+        uniform_offset,
+        quad_offset,
+        quad_count,
+        frames,
+    )
+}
+
+//@ effects c
+#c(thread_bound)
+pub fn (ctx: mut MetalContext)->close() {
+    if ctx.raw != null {
+        c::metal_host_destroy(ctx.raw)
+        ctx.raw = null
+    }
+}
+
+//@ effects c
+fn (ctx: mut MetalContext)->cleanup() {
+    ctx->close()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn host_monotonic_ns() u64 {
+    return c::metal_host_monotonic_ns()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn host_peak_rss_bytes() u64 {
+    return c::metal_host_peak_rss_bytes()
+}

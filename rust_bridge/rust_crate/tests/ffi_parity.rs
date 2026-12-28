@@ -1226,8 +1226,8 @@ fn abi_v10_dag_guard_slug_and_batch8_modules() {
 fn abi_v11_batch9_and_utf16_enum_codecs() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 11);
-    assert_eq!(abi_version(), 11);
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert!(abi_version() >= 11);
 
     // 1. UTF-8 -> UTF-16 indexing & counting (including BMP & astral surrogate pairs)
     let sample = "hi \u{00E9} \u{1F680} ok"; // h(1) i(1) ' '(1) é(1) ' '(1) 🚀(2) ' '(1) o(1) k(1) = 10 UTF-16 units
@@ -1350,4 +1350,160 @@ fn abi_v11_batch9_and_utf16_enum_codecs() {
     assert!(troubles_should_keep_warning(true, false));
     assert_eq!(troubles_promote_overcome_times(u64::MAX - 2, 10), u64::MAX);
     assert_eq!(troubles_inc_open_times(u64::MAX), u64::MAX);
+}
+
+#[test]
+fn abi_v12_batch10_looks_output_plain_linter_settings_tool_args() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(EXPECTED_ABI_VERSION, 12);
+    assert_eq!(abi_version(), 12);
+
+    // 1. looks/picture.rs
+    assert_eq!(parse_picture_type_tag("image/webp"), Some(0));
+    assert_eq!(parse_picture_type_tag("image/png"), Some(1));
+    assert_eq!(parse_picture_type_tag("image/gif"), None);
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = 384u32.to_be_bytes().to_vec();
+    ihdr.extend(384u32.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    for (name, data) in [
+        (b"IHDR", ihdr),
+        (b"IDAT", vec![1u8, 2, 3]),
+        (b"IEND", vec![]),
+    ] {
+        png.extend((data.len() as u32).to_be_bytes());
+        png.extend(name);
+        png.extend(&data);
+        png.extend([0u8; 4]);
+    }
+    assert_eq!(check_picture_bytes(&png), PictureCheckVerdict::OkPng);
+    assert_eq!(
+        check_picture_bytes(&png[..10]),
+        PictureCheckVerdict::Damaged
+    );
+    assert_eq!(
+        check_picture_bytes(b"not-a-pic"),
+        PictureCheckVerdict::UnknownFormat
+    );
+    assert_eq!(
+        check_picture_bytes(&vec![0u8; 512 * 1024 + 1]),
+        PictureCheckVerdict::TooLarge
+    );
+
+    // 2. looks/mod.rs & looks/named.rs
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(is_picture_id(sha));
+    assert!(!is_picture_id(&sha.to_uppercase()));
+    assert!(is_color("#a1B2c3"));
+    assert!(!is_color("#a1b2cg"));
+    assert_eq!(
+        classify_portrait("set:qa-engineer"),
+        Some(PortraitKindTag::Set)
+    );
+    assert_eq!(
+        classify_portrait(&format!("file:{sha}")),
+        Some(PortraitKindTag::File)
+    );
+    assert_eq!(
+        classify_portrait("template:rat-1"),
+        Some(PortraitKindTag::Template)
+    );
+    assert_eq!(classify_portrait("set:"), None);
+    assert_eq!(
+        classify_color_named("#0A1b2C"),
+        Some(ColorNamedMatch::HexColor)
+    );
+    assert_eq!(
+        classify_color_named("VIOLET"),
+        Some(ColorNamedMatch::PaletteIndex(6))
+    );
+    assert_eq!(classify_color_named("reddish"), None);
+    assert_eq!(resolve_look_portrait_source(false, true, true), 1);
+    assert_eq!(resolve_look_color_source(false, false), 2);
+    let keep = own_choice_keep_flags(true, true, true, true, false);
+    assert!(keep.keep_portrait && keep.keep_color);
+
+    // 3. ops/output_piece.rs
+    let plan = plan_output_piece(&[3, 0, 5], 7, 100, 2, None).expect("plan");
+    assert_eq!(
+        (
+            plan.first_line,
+            plan.line_count,
+            plan.lines_before,
+            plan.before,
+            plan.left_out,
+            plan.is_cut
+        ),
+        (1, 2, 8, Some(104), 0, false)
+    );
+
+    // 4. plain_line.rs
+    assert!(plain_line_is_fence_toggle("```rust"));
+    assert!(!plain_line_is_fence_toggle("```inline```"));
+    assert!(plain_line_is_drawing("| a | b |"));
+    assert!(plain_line_is_drawing("==="));
+    assert_eq!(plain_line_code_span("``a`b`` rest"), Some((2, 5, 7)));
+    assert_eq!(
+        plain_line_up_to_its_end("app/[id]/page.tsx](/a)", b'[', b']'),
+        Some(17)
+    );
+    assert_eq!(
+        plain_line_strip_line_mark_offset("> ## - [x] done"),
+        Some(11)
+    );
+    assert_eq!(plain_line_strip_line_mark_offset("> \u{00A0}text"), None);
+
+    // 5. teams/linter_steps.rs
+    let wf = team_step_who_works_flags(4, false, false, false, false);
+    assert!(wf.agent_missing_role && !wf.agent_and_role);
+    let lf = team_step_check_limits_flags(3, true, false, Some(0), Some(86_401));
+    assert!(
+        lf.await_check_unsupported
+            && !lf.check_unsupported
+            && lf.invalid_silence_limit
+            && lf.invalid_time_limit
+    );
+    assert!(team_step_entry_skip_target_valid(false, true, 4));
+    assert!(!team_step_entry_skip_target_valid(false, true, 0));
+    assert_eq!(
+        team_step_entry_check_verdict(4, true, true, true, false, false),
+        TeamStepEntryCheckVerdict::SkipInvalid
+    );
+    assert!(team_step_timeout_valid(3, Some(60), true, true));
+    assert!(!team_step_timeout_valid(3, Some(0), true, true));
+
+    // 6. setting_values.rs & tool_policy/arguments.rs
+    assert_eq!(
+        setting_lookup_alias("default_permission_modes"),
+        SettingLookupAlias::DefaultPermissionModes
+    );
+    assert!(setting_lookup_uses_map(AcceptsKindTag::ByProvider));
+    assert!(!setting_lookup_uses_map(AcceptsKindTag::ByFolder));
+    assert_eq!(
+        setting_as_meant_action(AcceptsKindTag::Number, "null"),
+        SettingAsMeantAction::ToNull
+    );
+    assert_eq!(
+        setting_as_meant_action(AcceptsKindTag::Model, "opus"),
+        SettingAsMeantAction::KeepString
+    );
+    assert_eq!(
+        setting_shown_mode(AcceptsKindTag::VariablesByProvider, true),
+        SettingShownMode::VariableNamesByProvider
+    );
+    assert_eq!(raw_setting_shown_mode_tag(99, true), 1);
+    assert!(setting_with_value_overlays(AcceptsKindTag::ByFolder, true));
+    assert!(setting_clear_is_empty_object(AcceptsKindTag::Variables));
+    assert!(!called_through_is_clear("tools_more", false, true));
+    assert!(called_through_is_clear("notes_save", false, true));
+    assert_eq!(
+        tool_arg_decode_string_action(true, true, true, 1),
+        ToolArgDecodeAction::KeepString
+    );
+    assert_eq!(
+        tool_arg_decode_string_action(false, true, false, 1),
+        ToolArgDecodeAction::UseParsedArray
+    );
 }

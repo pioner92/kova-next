@@ -1,0 +1,305 @@
+import std::testing
+
+test "batch10 looks/picture PNG and WebP header validation" {
+    testing::expect(parse_picture_type_bytes("image/webp".bytes()) == 0)
+    testing::expect(parse_picture_type_bytes("image/png".bytes()) == 1)
+    testing::expect(parse_picture_type_bytes("image/jpeg".bytes()) == 255)
+
+    // Minimal valid 384x384 PNG: magic(8) + IHDR(25) + IDAT(13) + IEND(12) = 58 bytes
+    var png: [58]u8 = [
+        // PNG magic
+        137,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10,
+        // IHDR: len=13, "IHDR", w=384 (0,0,1,128), h=384 (0,0,1,128), 8,6,0,0,0, crc(4)
+        0,
+        0,
+        0,
+        13,
+        73,
+        72,
+        68,
+        82,
+        0,
+        0,
+        1,
+        128,
+        0,
+        0,
+        1,
+        128,
+        8,
+        6,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        // IDAT: len=1, "IDAT", data(1), crc(4)
+        0,
+        0,
+        0,
+        1,
+        73,
+        68,
+        65,
+        84,
+        42,
+        0,
+        0,
+        0,
+        0,
+        // IEND: len=0, "IEND", crc(4)
+        0,
+        0,
+        0,
+        0,
+        73,
+        69,
+        78,
+        68,
+        0,
+        0,
+        0,
+        0,
+    ]
+    testing::expect(check_picture_bytes(png[0..]) == PictureCheckVerdict.OkPng)
+    testing::expect(check_picture_bytes(png[0..<10]) == PictureCheckVerdict.Damaged)
+    testing::expect(check_picture_bytes("not a pic".bytes()) == PictureCheckVerdict.UnknownFormat)
+
+    // Wrong width (512 = 0,0,2,0)
+    png[18] = 2
+    png[19] = 0
+    testing::expect(check_picture_bytes(png[0..]) == PictureCheckVerdict.BadSize)
+
+    // Minimal valid 384x384 VP8L WebP:
+    // w-1 = 383 = 0x17F -> b0=0x7F (127), b1_low6=1
+    // h-1 = 383 = 0x17F -> b1_hi2 = 3 (3*64=192) => b1=193; (383-3)/4 = 95 => b2=95; b3=0
+    var webp: [26]u8 = [
+        // RIFF, len=18, WEBP
+        82,
+        73,
+        70,
+        70,
+        18,
+        0,
+        0,
+        0,
+        87,
+        69,
+        66,
+        80,
+        // VP8L, clen=5, 0x2f, bits(4), pad(1)
+        86,
+        80,
+        56,
+        76,
+        5,
+        0,
+        0,
+        0,
+        47,
+        127,
+        193,
+        95,
+        0,
+        0,
+    ]
+    testing::expect(check_picture_bytes(webp[0..]) == PictureCheckVerdict.OkWebp)
+    // Bad VP8L size (w-1 = 382)
+    webp[21] = 126
+    testing::expect(check_picture_bytes(webp[0..]) == PictureCheckVerdict.BadSize)
+}
+
+test "batch10 looks/mod and looks/named validation and inheritance" {
+    let sha: []u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".bytes()
+    testing::expect(is_picture_id_bytes(sha))
+    testing::expect(
+        !is_picture_id_bytes(
+            "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef".bytes(),
+        ),
+    )
+    testing::expect(!is_picture_id_bytes("short".bytes()))
+
+    testing::expect(is_color_bytes("#a1B2c3".bytes()))
+    testing::expect(!is_color_bytes("a1b2c3".bytes()))
+    testing::expect(!is_color_bytes("#a1b2cg".bytes()))
+
+    testing::expect(classify_portrait_bytes("set:qa-engineer".bytes()) == 0)
+    testing::expect(classify_portrait_bytes("set:".bytes()) == 255)
+    testing::expect(
+        classify_portrait_bytes(
+            "file:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".bytes(),
+        )
+        == 1,
+    )
+    testing::expect(classify_portrait_bytes("file:../bad".bytes()) == 255)
+    testing::expect(classify_portrait_bytes("template:rat-1".bytes()) == 2)
+    testing::expect(classify_portrait_bytes("template:".bytes()) == 255)
+
+    testing::expect(classify_color_named_bytes("#0A1b2C".bytes()) == 8)
+    testing::expect(classify_color_named_bytes("BLUE".bytes()) == 0)
+    testing::expect(classify_color_named_bytes("Cyan".bytes()) == 7)
+    testing::expect(classify_color_named_bytes("reddish".bytes()) == 255)
+
+    testing::expect(resolve_look_portrait_source(true, false, false) == 0)
+    testing::expect(resolve_look_portrait_source(false, true, true) == 1)
+    testing::expect(resolve_look_portrait_source(false, false, true) == 2)
+    testing::expect(resolve_look_portrait_source(false, false, false) == 3)
+    testing::expect(resolve_look_color_source(false, true) == 1)
+    testing::expect(resolve_look_color_source(false, false) == 2)
+
+    // Template-follow kept even if equal to given
+    testing::expect(own_choice_keep_flags(true, true, true, true, true) == 1)
+    // Non-template equal to given stripped; differing color kept
+    testing::expect(own_choice_keep_flags(true, false, true, true, false) == 2)
+}
+
+test "batch10 ops/output_piece backward window planner" {
+    let lens: [3]u64 = [3, 0, 5]
+    var out: [9]u64 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    testing::expect(plan_output_piece(lens[0..], 7, 100, 2, false, 0, mut out[0..]))
+    testing::expect(
+        out[0] == 1
+        && out[1] == 2
+        && out[4] == 8
+        && out[5] == 1
+        && out[6] == 104
+        && out[7] == 0
+        && out[8] == 0,
+    )
+
+    testing::expect(plan_output_piece(lens[0..], 7, 100, 2, true, 104, mut out[0..]))
+    testing::expect(out[0] == 0 && out[1] == 1 && out[4] == 7 && out[5] == 0 && out[7] == 0)
+
+    // Single overlong line cut
+    let big: [3]u64 = [1, 32001, 1]
+    testing::expect(plan_output_piece(big[0..], 0, 0, 9, false, 0, mut out[0..]))
+    testing::expect(
+        out[0] == 2 && out[1] == 1 && out[5] == 1 && out[6] == 32004 && out[7] == 2 && out[8] == 0,
+    )
+    testing::expect(plan_output_piece(big[0..], 0, 0, 9, true, 32004, mut out[0..]))
+    testing::expect(
+        out[0] == 1
+        && out[1] == 1
+        && out[2] == 1
+        && out[3] == 32001
+        && out[5] == 1
+        && out[6] == 3
+        && out[7] == 1
+        && out[8] == 1,
+    )
+}
+
+test "batch10 plain_line markdown scanners" {
+    testing::expect(plain_line_is_fence_toggle("```rust".bytes()))
+    testing::expect(plain_line_is_fence_toggle("~~~".bytes()))
+    testing::expect(!plain_line_is_fence_toggle("```make all``` works".bytes()))
+    testing::expect(!plain_line_is_fence_toggle("``".bytes()))
+
+    testing::expect(plain_line_is_drawing("| a | b |".bytes()))
+    testing::expect(plain_line_is_drawing("---".bytes()))
+    testing::expect(!plain_line_is_drawing("--".bytes()))
+    testing::expect(!plain_line_is_drawing("|".bytes()))
+
+    var bounds: [3]usize = [0, 0, 0]
+    testing::expect(plain_line_code_span("``a`b`` rest".bytes(), mut bounds[0..]))
+    testing::expect(bounds[0] == 2 && bounds[1] == 5 && bounds[2] == 7)
+
+    var end_pos: [1]usize = [0]
+    testing::expect(
+        plain_line_up_to_its_end("app/[id]/page.tsx](/a)".bytes(), 91, 93, mut end_pos[0..]),
+    )
+    testing::expect(end_pos[0] == 17)
+
+    var off: [1]usize = [0]
+    testing::expect(plain_line_strip_line_mark_offset("> ## - [x] done".bytes(), mut off[0..]))
+    testing::expect(off[0] == 11)
+    testing::expect(plain_line_strip_line_mark_offset("12. [ ] item".bytes(), mut off[0..]))
+    testing::expect(off[0] == 8)
+}
+
+test "batch10 teams/linter_steps, setting_values, and tool_policy/arguments" {
+    testing::expect(team_step_who_works_flags(4, false, false, false, false) == 1)
+    testing::expect(team_step_who_works_flags(4, true, true, false, false) == 2)
+    testing::expect(team_step_who_works_flags(3, false, true, false, false) == 2)
+    testing::expect(team_step_who_works_flags(4, false, false, true, false) == 0)
+
+    testing::expect(team_step_check_limits_flags(3, true, false, false, 0, false, 0) == 1)
+    testing::expect(team_step_check_limits_flags(1, false, true, true, 0, true, 86401) == 14)
+    testing::expect(team_step_check_limits_flags(4, true, false, true, 60, true, 86400) == 0)
+
+    testing::expect(team_step_entry_skip_target_valid(false, true, 4))
+    testing::expect(!team_step_entry_skip_target_valid(true, true, 4))
+    testing::expect(!team_step_entry_skip_target_valid(false, true, 0))
+    testing::expect(!team_step_entry_skip_target_valid(false, true, 2))
+    testing::expect(team_step_entry_check_verdict(4, true, true, true, true, true) == 0)
+    testing::expect(team_step_entry_check_verdict(3, true, false, false, false, false) == 1)
+    testing::expect(team_step_entry_check_verdict(4, true, true, true, false, false) == 2)
+
+    testing::expect(team_step_timeout_valid(4, false, 0, false, false))
+    testing::expect(team_step_timeout_valid(3, true, 60, true, true))
+    testing::expect(!team_step_timeout_valid(3, true, 0, true, true))
+    testing::expect(!team_step_timeout_valid(3, true, 10081, true, true))
+    testing::expect(!team_step_timeout_valid(4, true, 60, true, true))
+
+    testing::expect(
+        setting_lookup_alias_bytes("default_models".bytes()) == SettingLookupAlias.DefaultModels,
+    )
+    testing::expect(
+        setting_lookup_alias_bytes("provider_env_vars".bytes())
+        == SettingLookupAlias.ProviderEnvVars,
+    )
+    testing::expect(setting_lookup_alias_bytes("provider".bytes()) == SettingLookupAlias.OwnPointer)
+    testing::expect(AcceptsKind.ByProvider.setting_lookup_uses_map())
+    testing::expect(AcceptsKind.Variables.setting_lookup_uses_map())
+    testing::expect(!AcceptsKind.ByFolder.setting_lookup_uses_map())
+    testing::expect(
+        AcceptsKind.Number.setting_as_meant_action("null".bytes()) == SettingAsMeantAction.ToNull,
+    )
+    testing::expect(
+        AcceptsKind.Provider.setting_as_meant_action("claude".bytes())
+        == SettingAsMeantAction.KeepString,
+    )
+    testing::expect(
+        AcceptsKind.Number.setting_as_meant_action("42".bytes())
+        == SettingAsMeantAction.ParseJsonOrString,
+    )
+    testing::expect(
+        AcceptsKind.VariablesByProvider.setting_shown_mode(true)
+        == SettingShownMode.VariableNamesByProvider,
+    )
+    testing::expect(
+        AcceptsKind.Variables.setting_shown_mode(true) == SettingShownMode.VariableNames,
+    )
+    testing::expect(AcceptsKind.OnOff.setting_shown_mode(false) == SettingShownMode.AsIs)
+    testing::expect(AcceptsKind.ByProvider.setting_with_value_overlays(true))
+    testing::expect(!AcceptsKind.Variables.setting_with_value_overlays(true))
+    testing::expect(AcceptsKind.ByFolder.setting_clear_is_empty_object())
+    testing::expect(!AcceptsKind.OnOff.setting_clear_is_empty_object())
+
+    testing::expect(is_more_tools_name("tools_more".bytes()))
+    testing::expect(!called_through_is_clear("tools_more".bytes(), false, true))
+    testing::expect(!called_through_is_clear("notes_save".bytes(), true, true))
+    testing::expect(!called_through_is_clear("notes_save".bytes(), false, false))
+    testing::expect(called_through_is_clear("notes_save".bytes(), false, true))
+    testing::expect(
+        tool_arg_decode_string_action(true, true, true, 1) == ToolArgDecodeAction.KeepString,
+    )
+    testing::expect(
+        tool_arg_decode_string_action(false, true, false, 1) == ToolArgDecodeAction.UseParsedArray,
+    )
+    testing::expect(
+        tool_arg_decode_string_action(false, false, true, 2) == ToolArgDecodeAction.UseParsedObject,
+    )
+    testing::expect(
+        tool_arg_decode_string_action(false, true, false, 2) == ToolArgDecodeAction.KeepString,
+    )
+}

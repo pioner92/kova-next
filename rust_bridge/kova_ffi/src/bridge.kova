@@ -13,7 +13,7 @@ import json_guard
 import path_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 11
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 12
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -3044,6 +3044,414 @@ export c fn aq_bridge_troubles_promote_overcome_times(overcome_times: u64, open_
 //@ ensures result >= open_times
 export c fn aq_bridge_troubles_inc_open_times(open_times: u64) u64 {
     return aq_core::troubles_inc_open_times(open_times)
+}
+
+// ── Batch Kova-10 (ABI v12) ─────────────────────────────────────────────────────────────────
+
+/// AG-100 / HM-149 `PictureType::from_str_type` (`0=Webp, 1=Png, 255=Unknown`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 0 || result == 1 || result == 255
+export c fn aq_bridge_parse_picture_type(mime: []u8) u8 {
+    return aq_core::parse_picture_type_bytes(mime)
+}
+
+/// AG-100 / HM-149 zero-alloc binary PNG & WebP header parser + validator:
+/// `0=OkWebp, 1=OkPng, 2=TooLarge, 3=UnknownFormat, 4=Damaged, 5=Animated, 6=BadSize`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+export c fn aq_bridge_check_picture_bytes(bytes: []u8) u8 {
+    match aq_core::check_picture_bytes(bytes) {
+        aq_core::PictureCheckVerdict.OkWebp => return 0
+        aq_core::PictureCheckVerdict.OkPng => return 1
+        aq_core::PictureCheckVerdict.TooLarge => return 2
+        aq_core::PictureCheckVerdict.UnknownFormat => return 3
+        aq_core::PictureCheckVerdict.Damaged => return 4
+        aq_core::PictureCheckVerdict.Animated => return 5
+        aq_core::PictureCheckVerdict.BadSize => return 6
+    }
+}
+
+/// `looks::is_picture_id`: 64 lowercase ASCII hex digits.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() != 64 ==> !result
+export c fn aq_bridge_is_picture_id(bs: []u8) bool {
+    return aq_core::is_picture_id_bytes(bs)
+}
+
+/// `looks::is_color`: 7-byte `#rrggbb` ASCII hex.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() != 7 ==> !result
+export c fn aq_bridge_is_color(bs: []u8) bool {
+    return aq_core::is_color_bytes(bs)
+}
+
+/// `Portrait::try_from` format classifier (`0=Set, 1=File, 2=Template, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 0 || result == 1 || result == 2 || result == 255
+export c fn aq_bridge_classify_portrait(bs: []u8) u8 {
+    return aq_core::classify_portrait_bytes(bs)
+}
+
+/// AG-292 `looks/named::color_named` classifier (`0..=7=palette, 8=#rrggbb, 255=invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 8 || result == 255
+export c fn aq_bridge_classify_color_named(trimmed: []u8) u8 {
+    return aq_core::classify_color_named_bytes(trimmed)
+}
+
+/// AG-29 portrait inheritance precedence (`0=Own, 1=Source, 2=Role, 3=Default`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_resolve_look_portrait_source(
+    own_has: bool,
+    source_has: bool,
+    role_has: bool,
+) u8 {
+    return aq_core::resolve_look_portrait_source(own_has, source_has, role_has)
+}
+
+/// AG-29 color inheritance precedence (`0=Own, 1=Source, 2=Role`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_resolve_look_color_source(own_has: bool, source_has: bool) u8 {
+    return aq_core::resolve_look_color_source(own_has, source_has)
+}
+
+/// AG-99 / AG-102 `LookFacts::own_choice` keep bitmask (bit 0=portrait, bit 1=color).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_own_choice_keep_flags(
+    own_has_portrait: bool,
+    own_follows_template: bool,
+    own_portrait_eq_given: bool,
+    own_has_color: bool,
+    own_color_eq_given_ci: bool,
+) u8 {
+    return aq_core::own_choice_keep_flags(
+        own_has_portrait,
+        own_follows_template,
+        own_portrait_eq_given,
+        own_has_color,
+        own_color_eq_given_ci,
+    )
+}
+
+/// CM-38 `ops/output_piece::KeptOutput::piece` zero-alloc backward window planner (`out.len() >= 9`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out.len() < 9 ==> !result
+export c fn aq_bridge_plan_output_piece(
+    line_chars: []u64,
+    lost_lines: u64,
+    lost_chars: u64,
+    count: usize,
+    has_before: bool,
+    before_val: u64,
+    out: mut []u64,
+) bool {
+    return aq_core::plan_output_piece(
+        line_chars,
+        lost_lines,
+        lost_chars,
+        count,
+        has_before,
+        before_val,
+        mut out,
+    )
+}
+
+/// AG-216 `plain_line` fenced code block toggle detector.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() < 3 ==> !result
+export c fn aq_bridge_plain_line_is_fence_toggle(line: []u8) bool {
+    return aq_core::plain_line_is_fence_toggle(line)
+}
+
+/// AG-216 `plain_line` table row / horizontal rule detector.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() <= 1 ==> !result
+export c fn aq_bridge_plain_line_is_drawing(line: []u8) bool {
+    return aq_core::plain_line_is_drawing(line)
+}
+
+/// AG-216 `plain_line` backtick code span matcher (`out_bounds.len() >= 3`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_bounds.len() < 3 ==> !result
+export c fn aq_bridge_plain_line_code_span(bs: []u8, out_bounds: mut []usize) bool {
+    return aq_core::plain_line_code_span(bs, mut out_bounds)
+}
+
+/// AG-216 `plain_line` nested ASCII bracket matcher (`out_end.len() >= 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_end.len() < 1 ==> !result
+export c fn aq_bridge_plain_line_up_to_its_end(
+    bs: []u8,
+    open: u8,
+    close: u8,
+    out_end: mut []usize,
+) bool {
+    return aq_core::plain_line_up_to_its_end(bs, open, close, mut out_end)
+}
+
+/// AG-216 `plain_line::without_mark_of_line` prefix byte offset (`out_offset.len() >= 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_offset.len() < 1 ==> !result
+export c fn aq_bridge_plain_line_strip_line_mark_offset(bs: []u8, out_offset: mut []usize) bool {
+    return aq_core::plain_line_strip_line_mark_offset(bs, mut out_offset)
+}
+
+/// `teams/linter_steps::check_who_works` bitmask (`bit0=missing_role, bit1=agent_and_role`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_team_step_who_works_flags(
+    kind_tag: u8,
+    has_role_id: bool,
+    has_agent_id: bool,
+    has_custom_name: bool,
+    has_continues_step: bool,
+) u8 {
+    return aq_core::team_step_who_works_flags(
+        kind_tag,
+        has_role_id,
+        has_agent_id,
+        has_custom_name,
+        has_continues_step,
+    )
+}
+
+/// `teams/linter_steps::check_limits` bitmask (`0..=15`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15
+export c fn aq_bridge_team_step_check_limits_flags(
+    kind_tag: u8,
+    has_check: bool,
+    has_check_flag: bool,
+    has_silence_limit: bool,
+    silence_limit: u32,
+    has_time_limit: bool,
+    time_limit: u32,
+) u8 {
+    return aq_core::team_step_check_limits_flags(
+        kind_tag,
+        has_check,
+        has_check_flag,
+        has_silence_limit,
+        silence_limit,
+        has_time_limit,
+        time_limit,
+    )
+}
+
+/// `teams/linter_steps::check_entry` skip-target validity predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_team_step_entry_skip_target_valid(
+    same_as_self: bool,
+    target_exists: bool,
+    target_kind_tag: u8,
+) bool {
+    return aq_core::team_step_entry_skip_target_valid(same_as_self, target_exists, target_kind_tag)
+}
+
+/// `teams/linter_steps::check_entry` verdict (`0=Ok, 1=WithoutCommand, 2=SkipInvalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_team_step_entry_check_verdict(
+    kind_tag: u8,
+    has_entry_cmd: bool,
+    has_entry_policy: bool,
+    policy_is_skip: bool,
+    has_skip_target: bool,
+    skip_target_valid: bool,
+) u8 {
+    return aq_core::team_step_entry_check_verdict(
+        kind_tag,
+        has_entry_cmd,
+        has_entry_policy,
+        policy_is_skip,
+        has_skip_target,
+        skip_target_valid,
+    )
+}
+
+/// `teams/linter_steps::check_timeout` validity predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_team_step_timeout_valid(
+    kind_tag: u8,
+    has_minutes: bool,
+    minutes: u32,
+    has_edge: bool,
+    edge_exists_from_node: bool,
+) bool {
+    return aq_core::team_step_timeout_valid(
+        kind_tag,
+        has_minutes,
+        minutes,
+        has_edge,
+        edge_exists_from_node,
+    )
+}
+
+/// S-30 `setting_values::SettingsAt::look_up` pointer alias (`0..=4`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+export c fn aq_bridge_setting_lookup_alias(key: []u8) u8 {
+    match aq_core::setting_lookup_alias_bytes(key) {
+        aq_core::SettingLookupAlias.OwnPointer => return 0
+        aq_core::SettingLookupAlias.DefaultModels => return 1
+        aq_core::SettingLookupAlias.DefaultEfforts => return 2
+        aq_core::SettingLookupAlias.DefaultPermissionModes => return 3
+        aq_core::SettingLookupAlias.ProviderEnvVars => return 4
+    }
+}
+
+/// S-30 `setting_values::SettingsAt::look_up` map predicate (`false` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_setting_lookup_uses_map(accepts_tag: u8) bool {
+    let a: ?aq_core::AcceptsKind = decode_accepts_kind(accepts_tag)
+    if a == null {
+        return false
+    }
+    return a.setting_lookup_uses_map()
+}
+
+/// S-30 `setting_values::SettingSpec::as_meant` action (`0=ToNull, 1=KeepString, 2=ParseJsonOrString`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_setting_as_meant_action(accepts_tag: u8, trimmed: []u8) u8 {
+    let a: ?aq_core::AcceptsKind = decode_accepts_kind(accepts_tag)
+    if a == null {
+        return 1
+    }
+    match a.setting_as_meant_action(trimmed) {
+        aq_core::SettingAsMeantAction.ToNull => return 0
+        aq_core::SettingAsMeantAction.KeepString => return 1
+        aq_core::SettingAsMeantAction.ParseJsonOrString => return 2
+    }
+}
+
+/// S-30 `setting_values::shown` masking mode (`0=AsIs, 1=VariableNames, 2=VariableNamesByProvider`).
+/// Fail-closed: invalid tag returns `1` (`VariableNames`, never exposing raw secrets).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_setting_shown_mode(accepts_tag: u8, value_is_object: bool) u8 {
+    let a: ?aq_core::AcceptsKind = decode_accepts_kind(accepts_tag)
+    if a == null {
+        return 1
+    }
+    match a.setting_shown_mode(value_is_object) {
+        aq_core::SettingShownMode.AsIs => return 0
+        aq_core::SettingShownMode.VariableNames => return 1
+        aq_core::SettingShownMode.VariableNamesByProvider => return 2
+    }
+}
+
+/// S-30 `ScopeSettings::with_value` per-entry overlay predicate (`false` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_setting_with_value_overlays(accepts_tag: u8, coerced_is_object: bool) bool {
+    let a: ?aq_core::AcceptsKind = decode_accepts_kind(accepts_tag)
+    if a == null {
+        return false
+    }
+    return a.setting_with_value_overlays(coerced_is_object)
+}
+
+/// S-30 `ScopeSettings::with_exactly` clear-to-empty-object predicate (`false` on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_setting_clear_is_empty_object(accepts_tag: u8) bool {
+    let a: ?aq_core::AcceptsKind = decode_accepts_kind(accepts_tag)
+    if a == null {
+        return false
+    }
+    return a.setting_clear_is_empty_object()
+}
+
+/// LB-127 / LB-128 `tool_policy/arguments::called_through` unwrap guard.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_about ==> !result
+//@ ensures !inner_is_object ==> !result
+export c fn aq_bridge_called_through_is_clear(
+    called: []u8,
+    has_about: bool,
+    inner_is_object: bool,
+) bool {
+    return aq_core::called_through_is_clear(called, has_about, inner_is_object)
+}
+
+/// LB-136 `tool_policy/arguments::decoded` coercion policy (`0=KeepString, 1=UseParsedArray, 2=UseParsedObject`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures takes_string ==> result == 0
+export c fn aq_bridge_tool_arg_decode_string_action(
+    takes_string: bool,
+    takes_array: bool,
+    takes_object: bool,
+    parsed_kind: u8,
+) u8 {
+    match aq_core::tool_arg_decode_string_action(
+        takes_string,
+        takes_array,
+        takes_object,
+        parsed_kind,
+    ) {
+        aq_core::ToolArgDecodeAction.KeepString => return 0
+        aq_core::ToolArgDecodeAction.UseParsedArray => return 1
+        aq_core::ToolArgDecodeAction.UseParsedObject => return 2
+    }
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

@@ -219,6 +219,7 @@ pub struct FnContracts {
     pub asserts: List<ContractClause> = List<ContractClause>.new(),
     pub invariants: List<ContractClause> = List<ContractClause>.new(),
     pub decreases: List<ContractClause> = List<ContractClause>.new(),
+    pub fn_decreases: List<ContractClause> = List<ContractClause>.new(),
     pub no_alloc: ?ContractClause = null,
     pub no_panic: ?ContractClause = null,
     pub effects: ?ContractClause = null,
@@ -1634,6 +1635,42 @@ fn (unit: LoadedUnit).bind_file_contracts(
                     }
                     continue
                 }
+                var fn_targets = List<usize>.new()
+                for fi in 0..<fn_rows.len() {
+                    if is_contiguous_comment_block(src_lines, c.line, fn_starts[fi]) {
+                        fn_targets->push(fi)
+                    }
+                }
+                if fn_targets.len() > 0 {
+                    if arena.expr_uses_old(clause.expr) {
+                        if report_errors {
+                            errors->push(
+                                "${display_path}:${c.line}:${c.col}: `old(...)` is not allowed inside function-level `//@ decreases`",
+                            )
+                        }
+                        continue
+                    }
+                    for target_idx in fn_targets {
+                        let row: usize = fn_rows[target_idx]
+                        let entry: ?mut FnContracts = mut by_fn->get(row)
+                        if entry != null {
+                            entry.fn_decreases->push(
+                                ContractClause{
+                                    kind: clause.kind,
+                                    line: clause.line,
+                                    col: clause.col,
+                                    raw: clause.raw.clone(),
+                                    expr: clause.expr,
+                                    int_arg: clause.int_arg,
+                                    text_arg: clause.text_arg.clone(),
+                                    list_arg: clause.list_arg.clone(),
+                                    brace_depth: clause.brace_depth,
+                                },
+                            )
+                        }
+                    }
+                    continue
+                }
                 var owners = List<usize>.new()
                 for fi in 0..<fn_rows.len() {
                     if c.line > fn_starts[fi] && c.line <= fn_ends[fi] {
@@ -1643,7 +1680,7 @@ fn (unit: LoadedUnit).bind_file_contracts(
                 if owners.len() == 0 {
                     if report_errors {
                         errors->push(
-                            "${display_path}:${c.line}:${c.col}: `//@ decreases` must appear before a `for` loop inside a function",
+                            "${display_path}:${c.line}:${c.col}: `//@ decreases` must directly precede a `fn` or appear before a `for` loop inside a function",
                         )
                     }
                     continue

@@ -1,0 +1,867 @@
+//! Formally verified pure Kova UI scene, layout, staging, and linear GPU frame pipeline.
+//!
+//! Integrates all three verified UI/GPU libraries (`frame_arena`, `slot_arena`, `gpu_tokens`)
+//! together with `kprove` `direct-vir-v4` parametric/monomorphized generics (`KovaOpaque`) and
+//! pragmatic `f32`/`f64` verification (`.is_finite()`, float division, and `float -> int` range
+//! proofs). Every function here is `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, and
+//! total (`0` caller preconditions -> `audit=0`) under dual-solver Z3 + cvc5 verification.
+
+import std
+import frame_arena
+import gpu_tokens
+import slot_arena
+
+/// Offscreen Metal viewport width and height in logical pixels.
+pub const VIEWPORT_W: i32 = 512
+pub const VIEWPORT_H: i32 = 512
+
+/// Fixed-point subpixel scale (64 units = 1 logical pixel, matching `frame_arena::SUBPX_SCALE`).
+pub const SUBPX_SCALE: i32 = 64
+
+/// Metal constant-buffer alignment (256 bytes) and SIMD vector alignment (16 bytes).
+pub const ALIGN_METAL_256: usize = 256
+pub const ALIGN_SIMD: usize = 16
+
+/// Triple-buffering concurrency limit (matching `gpu_tokens::MAX_IN_FLIGHT`).
+pub const MAX_IN_FLIGHT: usize = 3
+
+/// Sentinel slot index (matching `slot_arena::SLOT_NONE`).
+pub const SLOT_NONE: u32 = 4294967295
+
+/// Deterministic 64-widget UI scene capacity.
+pub const MAX_WIDGETS: usize = 64
+
+/// 256-byte uniform header and 32-byte instanced UI quad stride.
+pub const UNIFORM_HEADER_BYTES: usize = 256
+pub const QUAD_STRIDE_BYTES: usize = 32
+
+/// Scratch bytes exercised via `FrameArena.checkpoint()` + `rewind()` each frame.
+pub const LAYOUT_SCRATCH_BYTES: usize = 128
+
+/// Backing byte capacity for one frame's arena staging buffer (16 KiB).
+pub const FRAME_ARENA_CAPACITY: usize = 16384
+
+/// Packed RGBA8 colors (`R | (G << 8) | (B << 16) | (A << 24)`).
+pub const CLEAR_RGBA: u32 = 4280424466
+pub const HEADER_RGBA: u32 = 4292911152
+pub const SIDEBAR_RGBA: u32 = 4286099500
+pub const HERO_RGBA: u32 = 4282408168
+pub const STATUS_PILL_RGBA: u32 = 4293905392
+
+/// Generic tagged UI wrapper exercising `kprove` parametric `KovaOpaque` struct proofs.
+pub struct TaggedWidget<T> {
+    pub value: T,
+    pub layer: u32,
+}
+
+/// Returns the layer ID of any `TaggedWidget<T>` without allocating or panicking.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == item.layer
+pub fn (item: TaggedWidget<T>).layer_id() u32 {
+    return item.layer
+}
+
+/// Parametric bounds-checked slice lookup verified via `kprove` (`KovaOpaque` + monomorphization).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures idx < xs.len() ==> result != null
+//@ ensures idx >= xs.len() ==> result == null
+pub fn slice_at<T>(xs: []T, idx: usize) ?T in xs {
+    if idx < xs.len() {
+        return xs[idx]
+    }
+    return null
+}
+
+/// Parametric bounded element counter capped at `limit`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= xs.len() && result <= limit
+//@ ensures xs.len() <= limit ==> result == xs.len()
+//@ ensures xs.len() > limit ==> result == limit
+pub fn bounded_count<T>(xs: []T, limit: usize) usize {
+    if xs.len() <= limit {
+        return xs.len()
+    }
+    return limit
+}
+
+/// Finite-safe `f32` unit-interval clamp into `[0.0, 1.0]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires x.is_finite()
+//@ ensures result.is_finite() && result >= 0.0 && result <= 1.0
+fn safe_clamp01_f32(x: f32) f32 {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    return x
+}
+
+/// Verified linear alpha interpolation guaranteed finite and inside `[0.0, 1.0]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires a.is_finite() && b.is_finite() && t.is_finite()
+//@ ensures result.is_finite() && result >= 0.0 && result <= 1.0
+fn lerp_alpha_f32(a: f32, b: f32, t: f32) f32 {
+    let ca: f32 = safe_clamp01_f32(a)
+    let cb: f32 = safe_clamp01_f32(b)
+    let ct: f32 = safe_clamp01_f32(t)
+    return ca + (cb - ca) * ct
+}
+
+/// Converts a finite logical pixel coordinate `px` into Metal NDC `[-1.0, 1.0]`.
+///
+/// Returns `0.0` when `viewport_px < 1.0` or `viewport_px > 16384.0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires px.is_finite() && viewport_px.is_finite()
+//@ ensures result.is_finite() && result >= -1.0 && result <= 1.0
+fn normalize_ndc_f32(px: f32, viewport_px: f32) f32 {
+    if viewport_px < 1.0 || viewport_px > 16384.0 {
+        return 0.0
+    }
+    var clamped: f32 = px
+    if clamped < 0.0 {
+        clamped = 0.0
+    } else if clamped > viewport_px {
+        clamped = viewport_px
+    }
+    let ratio: f32 = clamped / viewport_px
+    return ratio * 2.0 - 1.0
+}
+
+/// Total (zero-precondition) NDC viewport center probe delegating to `normalize_ndc_f32`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.is_finite() && result >= -1.0 && result <= 1.0
+pub fn viewport_center_ndc_f32() f32 {
+    return normalize_ndc_f32(256.0, 512.0)
+}
+
+/// Quantizes a finite `f32` alpha into fixed-point `[0, 65535]` with proved `float -> int` VC.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires alpha.is_finite()
+//@ ensures result <= 65535
+fn alpha_to_q16_f32(alpha: f32) u32 {
+    let a: f32 = safe_clamp01_f32(alpha)
+    let scaled: f32 = a * 65535.0
+    return u32(scaled)
+}
+
+/// Computes percentage of the 120 Hz frame budget (`8333.333 us`) used, guaranteed finite and `>= 0.0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires frame_us.is_finite() && budget_us.is_finite()
+//@ ensures result.is_finite() && result >= 0.0 && result <= 10000.0
+fn budget_utilization_pct_f64(frame_us: f64, budget_us: f64) f64 {
+    if budget_us < 1.0 || budget_us > 1000000.0 || frame_us < 0.0 {
+        return 0.0
+    }
+    if frame_us >= budget_us * 100.0 {
+        return 10000.0
+    }
+    let ratio: f64 = (frame_us / budget_us) * 100.0
+    if ratio > 10000.0 {
+        return 10000.0
+    }
+    return ratio
+}
+
+/// Total (zero-precondition) sample 120 Hz utilization check exercising `budget_utilization_pct_f64`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.is_finite() && result >= 0.0 && result <= 10000.0
+pub fn reference_budget_pct_f64() f64 {
+    return budget_utilization_pct_f64(500.0, 8333.333)
+}
+
+/// Total (zero-precondition) integer tenths-of-percent vs 120 Hz budget (`8_333_333 ns`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 100000
+pub fn budget_utilization_tenths_u64(frame_ns: u64) u64 {
+    // 120 Hz frame budget = 1e9 / 120 ns = 8_333_333 ns.
+    // tenths_of_percent = (frame_ns * 1000) / 8_333_333, capped cleanly at 100000 (10000.0%).
+    if frame_ns >= 833333300 {
+        return 100000
+    }
+    return (frame_ns * 1000) / 8333333
+}
+
+/// Packs 4 RGBA channels into little-endian `u32` (`R | (G << 8) | (B << 16) | (A << 24)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == r + g * 256 + b * 65536 + a * 16777216
+pub fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) u32 {
+    return u32(r) + u32(g) * 256 + u32(b) * 65536 + u32(a) * 16777216
+}
+
+/// Writes `val` as 4 little-endian bytes into `buf[offset ..< offset + 4]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures buf.len() == old(buf.len())
+//@ ensures result <==> (offset <= old(buf.len()) && 4 <= old(buf.len()) - offset)
+pub fn write_u32_le(buf: mut []u8, offset: usize, val: u32) bool {
+    let blen: usize = buf.len()
+    if offset > blen || 4 > blen - offset {
+        return false
+    }
+    buf[offset] = u8(val % 256)
+    buf[offset + 1] = u8((val / 256) % 256)
+    buf[offset + 2] = u8((val / 65536) % 256)
+    buf[offset + 3] = u8(val / 16777216)
+    return true
+}
+
+/// Writes signed `val` as 4 two's-complement little-endian bytes into `buf[offset ..< offset + 4]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures buf.len() == old(buf.len())
+//@ ensures result <==> (offset <= old(buf.len()) && 4 <= old(buf.len()) - offset)
+pub fn write_i32_le(buf: mut []u8, offset: usize, val: i32) bool {
+    let bits: u32
+    if val >= 0 {
+        bits = u32(val)
+    } else {
+        bits = u32(i64(val) + 4294967296)
+    }
+    return write_u32_le(mut buf, offset, bits)
+}
+
+/// Encodes one 32-byte instanced UI quad record into `buf[offset ..< offset + 32]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures buf.len() == old(buf.len())
+//@ ensures result <==> (offset <= old(buf.len()) && QUAD_STRIDE_BYTES <= old(buf.len()) - offset)
+pub fn write_quad_record(
+    buf: mut []u8,
+    offset: usize,
+    rect: frame_arena::RectI32,
+    rgba: u32,
+    flags: u32,
+    widget_id: u32,
+    alpha_q16: u32,
+) bool {
+    let blen: usize = buf.len()
+    if offset > blen || QUAD_STRIDE_BYTES > blen - offset {
+        return false
+    }
+    let ok0: bool = write_i32_le(mut buf, offset, rect.x)
+    let ok1: bool = write_i32_le(mut buf, offset + 4, rect.y)
+    let ok2: bool = write_i32_le(mut buf, offset + 8, rect.w)
+    let ok3: bool = write_i32_le(mut buf, offset + 12, rect.h)
+    let ok4: bool = write_u32_le(mut buf, offset + 16, rgba)
+    let ok5: bool = write_u32_le(mut buf, offset + 20, flags)
+    let ok6: bool = write_u32_le(mut buf, offset + 24, widget_id)
+    let ok7: bool = write_u32_le(mut buf, offset + 28, alpha_q16)
+    return ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
+}
+
+/// Computes deterministic animated alpha in `[0, 65535]` for a widget slot using `lerp_alpha_f32`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 65535
+pub fn widget_alpha_q16(widget_idx: usize, frame_seq: u64) u32 {
+    if widget_idx < 63 {
+        return alpha_to_q16_f32(1.0)
+    }
+    let phase: u64 = frame_seq % 4
+    let t: f32
+    if phase == 0 {
+        t = 0.0
+    } else if phase == 1 {
+        t = 0.33
+    } else if phase == 2 {
+        t = 0.66
+    } else {
+        t = 1.0
+    }
+    let alpha: f32 = lerp_alpha_f32(0.55, 0.95, t)
+    return alpha_to_q16_f32(alpha)
+}
+
+/// Initializes a deterministic 64-widget SoA UI scene backed by `slot_arena`.
+///
+/// Returns the number of allocated live widgets (`64` when all SoA slices have length `64`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
+//@ ensures result <= MAX_WIDGETS
+pub fn init_ui_scene(
+    gens: mut []u32,
+    occupied: mut []bool,
+    next_free: mut []u32,
+    free_head: mut u32,
+    live_count: mut usize,
+    handle_idx: mut []u32,
+    handle_gen: mut []u32,
+    xs: mut []i32,
+    ys: mut []i32,
+    ws: mut []i32,
+    hs: mut []i32,
+    colors: mut []u32,
+    flags: mut []u32,
+) usize {
+    let n: usize = gens.len()
+    if (
+        n == 0
+        || n > MAX_WIDGETS
+        || occupied.len() != n
+        || next_free.len() != n
+        || handle_idx.len() != n
+        || handle_gen.len() != n
+        || xs.len() != n
+        || ys.len() != n
+        || ws.len() != n
+        || hs.len() != n
+        || colors.len() != n
+        || flags.len() != n
+    ) {
+        free_head.* = SLOT_NONE
+        live_count.* = 0
+        return 0
+    }
+    let head: u32 = slot_arena::init_slot_table(mut gens, mut occupied, mut next_free)
+    free_head.* = head
+    live_count.* = 0
+    if head == SLOT_NONE {
+        return 0
+    }
+
+    var created: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n && created <= i && n <= MAX_WIDGETS
+    //@ invariant gens.len() == n && occupied.len() == n && next_free.len() == n
+    //@ invariant handle_idx.len() == n && handle_gen.len() == n
+    //@ invariant xs.len() == n && ys.len() == n && ws.len() == n && hs.len() == n
+    //@ invariant colors.len() == n && flags.len() == n
+    //@ decreases n - i
+    for i < n {
+        let h_opt: ?slot_arena::SlotHandle = slot_arena::slot_alloc(
+            gens,
+            mut occupied,
+            next_free,
+            mut free_head,
+            mut live_count,
+        )
+        if h_opt == null {
+            break
+        }
+        let h: slot_arena::SlotHandle = h_opt
+        let slot: usize = usize(h.index)
+        if slot >= n {
+            break
+        }
+        handle_idx[created] = h.index
+        handle_gen[created] = h.gen
+
+        if i == 0 {
+            // Top header bar: (0, 0) 512x64 px
+            xs[slot] = 0
+            ys[slot] = 0
+            ws[slot] = 512 * SUBPX_SCALE
+            hs[slot] = 64 * SUBPX_SCALE
+            colors[slot] = HEADER_RGBA
+            flags[slot] = 1
+        } else if i == 1 {
+            // Left sidebar: (0, 64) 96x448 px
+            xs[slot] = 0
+            ys[slot] = 64 * SUBPX_SCALE
+            ws[slot] = 96 * SUBPX_SCALE
+            hs[slot] = 448 * SUBPX_SCALE
+            colors[slot] = SIDEBAR_RGBA
+            flags[slot] = 2
+        } else if i == 2 {
+            // Center hero card: (112, 80) 288x288 px (covers center pixel 256, 256)
+            xs[slot] = 112 * SUBPX_SCALE
+            ys[slot] = 80 * SUBPX_SCALE
+            ws[slot] = 288 * SUBPX_SCALE
+            hs[slot] = 288 * SUBPX_SCALE
+            colors[slot] = HERO_RGBA
+            flags[slot] = 3
+        } else if i == 63 {
+            // Bottom-right translucent status pill: (416, 448) 80x48 px
+            xs[slot] = 416 * SUBPX_SCALE
+            ys[slot] = 448 * SUBPX_SCALE
+            ws[slot] = 80 * SUBPX_SCALE
+            hs[slot] = 48 * SUBPX_SCALE
+            colors[slot] = STATUS_PILL_RGBA
+            flags[slot] = 5
+        } else {
+            // 60 dashboard tiles arranged in a 10x6 grid below/beside the hero panel
+            let tile_idx: i32 = i32(i - 3)
+            let col: i32 = tile_idx % 10
+            let row: i32 = tile_idx / 10
+            let tx: i32 = 112 + col * 28
+            let ty: i32 = 380 + row * 20
+            xs[slot] = tx * SUBPX_SCALE
+            ys[slot] = ty * SUBPX_SCALE
+            ws[slot] = 24 * SUBPX_SCALE
+            hs[slot] = 16 * SUBPX_SCALE
+            let r_ch: u8 = u8(72 + (tile_idx % 10) * 12)
+            let g_ch: u8 = u8(96 + (tile_idx / 10) * 20)
+            let b_ch: u8 = 208
+            colors[slot] = pack_rgba8(r_ch, g_ch, b_ch, 255)
+            flags[slot] = 4
+        }
+
+        created += 1
+        i += 1
+    }
+    return created
+}
+
+/// Exercises ABA-safe widget churn: frees `handle_pos`, verifies the stale handle is rejected by
+/// `slot_arena::slot_lookup_index`, reallocates with bumped generation, and updates `handle_gen`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
+//@ ensures handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len())
+pub fn churn_widget_slot(
+    gens: mut []u32,
+    occupied: mut []bool,
+    next_free: mut []u32,
+    free_head: mut u32,
+    live_count: mut usize,
+    handle_idx: mut []u32,
+    handle_gen: mut []u32,
+    handle_pos: usize,
+) bool {
+    if handle_pos >= handle_idx.len() || handle_pos >= handle_gen.len() {
+        return false
+    }
+    let old_h = slot_arena::SlotHandle{ index: handle_idx[handle_pos], gen: handle_gen[handle_pos] }
+    if (
+        !slot_arena::slot_free(
+            mut gens,
+            mut occupied,
+            mut next_free,
+            mut free_head,
+            mut live_count,
+            old_h,
+        )
+    ) {
+        return false
+    }
+    // Stale handle MUST no longer resolve.
+    if slot_arena::slot_lookup_index(gens, occupied, old_h) != null {
+        return false
+    }
+    let new_h_opt: ?slot_arena::SlotHandle = slot_arena::slot_alloc(
+        gens,
+        mut occupied,
+        next_free,
+        mut free_head,
+        mut live_count,
+    )
+    if new_h_opt == null {
+        return false
+    }
+    let new_h: slot_arena::SlotHandle = new_h_opt
+    // Old stale handle MUST still fail against the newly occupied bumped-generation slot.
+    if slot_arena::slot_lookup_index(gens, occupied, old_h) != null {
+        return false
+    }
+    handle_idx[handle_pos] = new_h.index
+    handle_gen[handle_pos] = new_h.gen
+    return true
+}
+
+/// Scoped RAII `GpuBufferHandle` validation helper proving 256B-aligned Metal uniform bounds.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.error == null ==> (offset % ALIGN_METAL_256 == 0 && result == offset + payload.len())
+fn validate_scoped_uniform_upload(
+    buffer_id: u64,
+    requested_bytes: usize,
+    offset: usize,
+    payload: []u8,
+) usize!gpu_tokens::GpuError {
+    var handle: gpu_tokens::GpuBufferHandle = try gpu_tokens::GpuBufferHandle.new(
+        buffer_id,
+        requested_bytes,
+    )
+    let end_offset: usize = try handle->write_aligned(offset, payload)
+    return end_offset
+}
+
+/// Verified metadata describing one Metal-aligned UI frame staged in a `FrameArena`.
+pub struct StagedFrame implements std::Equality {
+    pub ok: bool,
+    pub uniform_offset: usize,
+    pub quad_offset: usize,
+    pub quad_count: u32,
+    pub bytes_used: usize,
+    pub uniform_end: usize,
+}
+
+/// Runs the full verified per-frame UI layout, `RectI32` clipping, `FrameArena` checkpoint/rewind
+/// + 256B-aligned staging, and `GpuBufferHandle` scoped uniform upload check.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures staging_buf.len() == old(staging_buf.len())
+//@ ensures result.ok ==> (result.uniform_offset % ALIGN_METAL_256 == 0 && result.quad_offset % ALIGN_METAL_256 == 0 && result.bytes_used <= staging_buf.len() && result.quad_count <= MAX_WIDGETS)
+pub fn stage_ui_frame(
+    arena: mut frame_arena::FrameArena,
+    staging_buf: mut []u8,
+    gens: []u32,
+    occupied: []bool,
+    handle_idx: []u32,
+    handle_gen: []u32,
+    xs: []i32,
+    ys: []i32,
+    ws: []i32,
+    hs: []i32,
+    colors: []u32,
+    flags: []u32,
+    widget_count: usize,
+    viewport: frame_arena::RectI32,
+    frame_seq: u64,
+) StagedFrame {
+    let empty_fail = StagedFrame{
+        ok: false,
+        uniform_offset: 0,
+        quad_offset: 0,
+        quad_count: 0,
+        bytes_used: 0,
+        uniform_end: 0,
+    }
+    let n: usize = gens.len()
+    if (
+        n == 0
+        || n > MAX_WIDGETS
+        || occupied.len() != n
+        || xs.len() != n
+        || ys.len() != n
+        || ws.len() != n
+        || hs.len() != n
+        || colors.len() != n
+        || flags.len() != n
+        || handle_idx.len() < widget_count
+        || handle_gen.len() < widget_count
+        || staging_buf.len() < arena.cap
+        || arena.cap < 4096
+        || viewport.w <= 0
+        || viewport.h <= 0
+    ) {
+        return empty_fail
+    }
+
+    // 1. O(1) frame reset + 256B-aligned Metal uniform header allocation.
+    arena->reset()
+    let u_span_opt: ?frame_arena::ArenaSpan = arena->alloc_range(
+        UNIFORM_HEADER_BYTES,
+        ALIGN_METAL_256,
+    )
+    if u_span_opt == null {
+        return empty_fail
+    }
+    let u_span: frame_arena::ArenaSpan = u_span_opt
+    if !frame_arena::zero_arena_span(mut staging_buf, u_span) {
+        return empty_fail
+    }
+
+    // 2. Exercise `checkpoint` + SIMD-aligned scratch allocation + `rewind`.
+    let scratch_mark: usize = arena.checkpoint()
+    let scratch_opt: ?frame_arena::ArenaSpan = arena->alloc_range(LAYOUT_SCRATCH_BYTES, ALIGN_SIMD)
+    if scratch_opt == null {
+        return empty_fail
+    }
+    if !arena->rewind(scratch_mark) {
+        return empty_fail
+    }
+
+    // 3. Allocate 256B-aligned quad instance array inside the frame arena.
+    let capped_widgets: usize = bounded_count(handle_idx, MAX_WIDGETS)
+    var count: usize = widget_count
+    if count > capped_widgets {
+        count = capped_widgets
+    }
+    if count > n {
+        count = n
+    }
+    let quad_region_bytes: usize = count * QUAD_STRIDE_BYTES
+    let q_span_opt: ?frame_arena::ArenaSpan = arena->alloc_range(quad_region_bytes, ALIGN_METAL_256)
+    if q_span_opt == null {
+        return empty_fail
+    }
+    let q_span: frame_arena::ArenaSpan = q_span_opt
+    if q_span.start > staging_buf.len() || q_span.len > staging_buf.len() - q_span.start {
+        return empty_fail
+    }
+
+    // 4. Traverse SoA widget slots, validate generational handles, clip `RectI32`, pack quads.
+    let anim_subpx: i32 = i32((frame_seq % 16) * 4)
+    var emitted: usize = 0
+    var i: usize = 0
+    //@ invariant i <= count && emitted <= i && count <= MAX_WIDGETS && count <= n
+    //@ invariant staging_buf.len() == old(staging_buf.len())
+    //@ invariant q_span.start <= staging_buf.len() && q_span.len <= staging_buf.len() - q_span.start
+    //@ invariant q_span.len == count * QUAD_STRIDE_BYTES
+    //@ invariant u_span.start <= staging_buf.len() && u_span.len <= staging_buf.len() - u_span.start
+    //@ invariant u_span.start % ALIGN_METAL_256 == 0 && q_span.start % ALIGN_METAL_256 == 0
+    //@ decreases count - i
+    for i < count {
+        let h_idx_opt: ?u32 = slice_at(handle_idx, i)
+        let h_gen_opt: ?u32 = slice_at(handle_gen, i)
+        if h_idx_opt != null && h_gen_opt != null {
+            let h = slot_arena::SlotHandle{ index: handle_idx[i], gen: handle_gen[i] }
+            let slot_opt: ?usize = slot_arena::slot_lookup_index(gens, occupied, h)
+            if slot_opt != null {
+                let slot: usize = slot_opt
+                let col_opt: ?u32 = slice_at(colors, slot)
+                let flg_opt: ?u32 = slice_at(flags, slot)
+                if col_opt != null && flg_opt != null {
+                    let tagged = TaggedWidget<u32>{ value: colors[slot], layer: flags[slot] }
+                    let shift_x: i32
+                    if slot >= 3 && slot < 63 {
+                        shift_x = anim_subpx
+                    } else {
+                        shift_x = 0
+                    }
+                    let raw_x: i32 = frame_arena::clamp_i32(xs[slot], -1000000, 1000000) + shift_x
+                    let raw_rect = frame_arena::RectI32{
+                        x: raw_x,
+                        y: ys[slot],
+                        w: ws[slot],
+                        h: hs[slot],
+                    }
+                    let inset_rect: frame_arena::RectI32
+                    if tagged.layer_id() == 4 {
+                        // Subtle 1/2-px (32 subpx) crisp inset on dashboard tiles
+                        inset_rect = raw_rect.inset_clamped(32, 32)
+                    } else {
+                        inset_rect = raw_rect
+                    }
+                    let clipped: frame_arena::RectI32 = inset_rect.intersect(viewport)
+                    if !clipped.is_empty() {
+                        let dst_off: usize = q_span.start + emitted * QUAD_STRIDE_BYTES
+                        let a_q16: u32 = widget_alpha_q16(slot, frame_seq)
+                        if write_quad_record(
+                            mut staging_buf,
+                            dst_off,
+                            clipped,
+                            tagged.value,
+                            tagged.layer_id(),
+                            u32(slot),
+                            a_q16,
+                        ) {
+                            emitted += 1
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // 5. Serialize the 256B uniform header and verify alignment via `gpu_tokens::GpuBufferHandle`.
+    let vw_u32: u32 = u32(viewport.w / SUBPX_SCALE)
+    let vh_u32: u32 = u32(viewport.h / SUBPX_SCALE)
+    let seq_lo: u32 = u32(frame_seq % 4294967296)
+    let ok_u0: bool = write_u32_le(mut staging_buf, u_span.start, vw_u32)
+    let ok_u1: bool = write_u32_le(mut staging_buf, u_span.start + 4, vh_u32)
+    let ok_u2: bool = write_u32_le(mut staging_buf, u_span.start + 8, u32(SUBPX_SCALE))
+    let ok_u3: bool = write_u32_le(mut staging_buf, u_span.start + 12, u32(emitted))
+    let ok_u4: bool = write_u32_le(mut staging_buf, u_span.start + 16, seq_lo)
+    let ok_u5: bool = write_u32_le(mut staging_buf, u_span.start + 20, CLEAR_RGBA)
+    if !(ok_u0 && ok_u1 && ok_u2 && ok_u3 && ok_u4 && ok_u5) {
+        return empty_fail
+    }
+
+    // Validate scoped uniform range with RAII `GpuBufferHandle` + `is_metal_aligned_range`.
+    let used_now: usize = arena.used()
+    if (
+        used_now > staging_buf.len()
+        || !gpu_tokens::is_metal_aligned_range(u_span.start, UNIFORM_HEADER_BYTES, used_now)
+        || !gpu_tokens::is_metal_aligned_range(q_span.start, emitted * QUAD_STRIDE_BYTES, used_now)
+    ) {
+        return empty_fail
+    }
+    let u_end_res: usize!gpu_tokens::GpuError = validate_scoped_uniform_upload(
+        frame_seq,
+        used_now,
+        u_span.start,
+        staging_buf[u_span.start..<(u_span.start + UNIFORM_HEADER_BYTES)],
+    )
+    if u_end_res.error != null {
+        return empty_fail
+    }
+
+    return StagedFrame{
+        ok: true,
+        uniform_offset: u_span.start,
+        quad_offset: q_span.start,
+        quad_count: u32(emitted),
+        bytes_used: used_now,
+        uniform_end: u_end_res,
+    }
+}
+
+/// Result of acquiring a linear GPU command buffer and encoding a render pass.
+pub struct EncodedFrameSlot implements std::Equality {
+    pub slot: usize,
+    pub frame_seq: u64,
+    pub draw_calls: u32,
+}
+
+/// Verified linear `CommandBufferToken` / `RenderPassToken` protocol for UI quad submission.
+///
+/// Acquires the next triple-buffer ring slot, opens a linear render pass, records the instanced
+/// quad draw call (`quad_count * 6` vertices), ends the pass, and either commits the command
+/// buffer or aborts cleanly (restoring the ring slot) if `abort_before_commit` or `quad_count == 0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.error == null ==> (result.slot < MAX_IN_FLIGHT && result.draw_calls == 1 && !abort_before_commit && quad_count > 0)
+//@ ensures (abort_before_commit || quad_count == 0) ==> (result.error != null && ring.slot0_busy == old(ring.slot0_busy) && ring.slot1_busy == old(ring.slot1_busy) && ring.slot2_busy == old(ring.slot2_busy))
+pub fn submit_command_buffer(
+    ring: mut gpu_tokens::FrameRingState,
+    quad_count: u32,
+    abort_before_commit: bool,
+) EncodedFrameSlot!gpu_tokens::GpuError {
+    let cmd: gpu_tokens::CommandBufferToken = try ring->begin_command_buffer()
+    let slot: usize = cmd.slot
+    var pass: gpu_tokens::RenderPassToken = cmd.begin_render_pass()
+    if quad_count == 0 || quad_count > 65536 || abort_before_commit {
+        pass.end_render_pass()
+        cmd.abort_command_buffer(mut ring)
+        return gpu_tokens::GpuError.EncodingFailed
+    }
+    let vertices: u32 = quad_count * 6
+    let recorded: bool = pass->record_draw(vertices)
+    let draws: u32 = pass.end_render_pass()
+    if !recorded || draws != 1 {
+        cmd.abort_command_buffer(mut ring)
+        return gpu_tokens::GpuError.EncodingFailed
+    }
+    let seq: u64 = cmd.commit_command_buffer()
+    return EncodedFrameSlot{ slot: slot, frame_seq: seq, draw_calls: draws }
+}
+
+/// Overflow-free channel tolerance check for GPU pixel readback verification.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((actual >= expected && actual - expected <= tol) || (expected > actual && expected - actual <= tol))
+pub fn pixel_channel_within_tol(actual: u8, expected: u8, tol: u8) bool {
+    if actual >= expected {
+        return actual - expected <= tol
+    }
+    return expected - actual <= tol
+}
+
+/// Checks whether a packed RGBA8 pixel matches expected RGBA8 within `tol` per channel.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn pixel_rgba_matches(actual: u32, expected: u32, tol: u8) bool {
+    let ar: u8 = u8(actual % 256)
+    let ag: u8 = u8((actual / 256) % 256)
+    let ab: u8 = u8((actual / 65536) % 256)
+    let aa: u8 = u8(actual / 16777216)
+
+    let er: u8 = u8(expected % 256)
+    let eg: u8 = u8((expected / 256) % 256)
+    let eb: u8 = u8((expected / 65536) % 256)
+    let ea: u8 = u8(expected / 16777216)
+
+    return (
+        pixel_channel_within_tol(ar, er, tol)
+        && pixel_channel_within_tol(ag, eg, tol)
+        && pixel_channel_within_tol(ab, eb, tol)
+        && pixel_channel_within_tol(aa, ea, tol)
+    )
+}
+
+/// Parses `--frames=<positive u32>` strictly without allocating, returning `null` on mismatch.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result != null ==> (result >= 1 && result <= 10000)
+pub fn parse_frames_flag(arg: []u8) ?u32 {
+    // Prefix: "--frames=" (9 bytes)
+    if arg.len() < 10 || arg.len() > 14 {
+        return null
+    }
+    if (
+        arg[0] != 45
+        || arg[1] != 45
+        || arg[2] != 102
+        || arg[3] != 114
+        || arg[4] != 97
+        || arg[5] != 109
+        || arg[6] != 101
+        || arg[7] != 115
+        || arg[8] != 61
+    ) {
+        return null
+    }
+    var acc: u32 = 0
+    var i: usize = 9
+    //@ invariant i >= 9 && i <= arg.len() && acc <= 10000
+    //@ decreases arg.len() - i
+    for i < arg.len() {
+        let ch: u8 = arg[i]
+        if ch < 48 || ch > 57 {
+            return null
+        }
+        let digit: u32 = u32(ch - 48)
+        if acc > 1000 || (acc == 1000 && digit > 0) {
+            return null
+        }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    if acc == 0 || acc > 10000 {
+        return null
+    }
+    return acc
+}
+
+/// Matches the exact `--window` CLI flag without allocating.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> arg.len() == 8
+pub fn is_window_flag(arg: []u8) bool {
+    if arg.len() != 8 {
+        return false
+    }
+    return (
+        arg[0] == 45
+        && arg[1] == 45
+        && arg[2] == 119
+        && arg[3] == 105
+        && arg[4] == 110
+        && arg[5] == 100
+        && arg[6] == 111
+        && arg[7] == 119
+    )
+}

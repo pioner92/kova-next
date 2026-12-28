@@ -68,9 +68,11 @@ pub enum VirTerm {
     LoopHeader {
         cond: ?checked::ExprId,
         range: ?checked::RangeLoop,
+        each: ?checked::Each,
         body_bb: usize,
         exit_bb: usize,
         is_range: bool,
+        is_each: bool,
         whole_mod_locals: List<u32>,
         elem_mod_locals: List<u32>,
         mod_ghosts: List<String>,
@@ -659,9 +661,11 @@ fn (b: mut VirBuilder)->lower_stmts(
                 b.blocks[hdr_bb].term = VirTerm.LoopHeader{
                     cond: s.cond,
                     range: null,
+                    each: null,
                     body_bb: body_bb,
                     exit_bb: exit_bb,
                     is_range: false,
+                    is_each: false,
                     whole_mod_locals: own wlocs,
                     elem_mod_locals: own elocs,
                     mod_ghosts: own mghosts,
@@ -743,9 +747,11 @@ fn (b: mut VirBuilder)->lower_stmts(
                 b.blocks[hdr_bb].term = VirTerm.LoopHeader{
                     cond: null,
                     range: s.range,
+                    each: null,
                     body_bb: body_bb,
                     exit_bb: exit_bb,
                     is_range: true,
+                    is_each: false,
                     whole_mod_locals: own wlocs,
                     elem_mod_locals: own elocs,
                     mod_ghosts: own mghosts,
@@ -775,10 +781,97 @@ fn (b: mut VirBuilder)->lower_stmts(
                 }
                 bb = exit_bb
             }
-            checked::Stmt.Each, checked::Stmt.Iterate => {
+            checked::Stmt.Each => {
+                var bmin: u32 = cursor + 1
+                var bend: ?u32 = null
+                var bd: u32 = depth + 1
+                if s.each.body_end != null {
+                    bend = s.each.body_end.line
+                    if fcs != null {
+                        let sp: ?BraceSpan = unit.file_brace_span(
+                            fn_file,
+                            s.each.body_end.line,
+                            s.each.body_end.col,
+                        )
+                        if sp != null {
+                            bmin = sp.open_line
+                            bend = sp.close_line
+                            bd = sp.depth
+                        }
+                    }
+                }
+                var wm = Set<u32>.new()
+                var em = Set<u32>.new()
+                unit.collect_expr_mut_targets(s.each.list, mut wm, mut em)
+                unit.collect_modified_locals(s.each.body, mut wm, mut em)
+                var wlocs = List<u32>.new()
+                for m in wm.items() {
+                    wlocs->push(m)
+                }
+                var elocs = List<u32>.new()
+                for m in em.items() {
+                    if !wm.contains(m) {
+                        elocs->push(m)
+                    }
+                }
+                var g_end: u32 = cursor + 1
+                if bend != null {
+                    g_end = bend
+                }
+                let mghosts: List<String> = collect_ghost_sets_in_range(fcs, cursor, g_end)
+                var inv_ids = List<usize>.new()
+                var dec_ids = List<usize>.new()
+                b->attach_loop_clauses(fcs, prev_cursor, cursor, mut inv_ids, mut dec_ids)
+                let hdr_bb: usize = b->new_block("each_hdr", depth, cursor, cursor)
+                let body_bb: usize = b->new_block("each_body", bd, bmin, bend ?? bmin)
+                let exit_bb: usize = b->new_block(
+                    "each_exit",
+                    depth,
+                    bend ?? cursor,
+                    end_line ?? cursor,
+                )
+                b.blocks[bb].term = VirTerm.Goto{ target: hdr_bb }
+                b.blocks[hdr_bb].term = VirTerm.LoopHeader{
+                    cond: null,
+                    range: null,
+                    each: s.each,
+                    body_bb: body_bb,
+                    exit_bb: exit_bb,
+                    is_range: false,
+                    is_each: true,
+                    whole_mod_locals: own wlocs,
+                    elem_mod_locals: own elocs,
+                    mod_ghosts: own mghosts,
+                    inv_indices: own inv_ids,
+                    dec_indices: own dec_ids,
+                    hdr_line: cursor,
+                }
+                b.loop_headers->push(hdr_bb)
+                b.loop_exits->push(exit_bb)
+                let body_end_bb: usize = b->lower_stmts(
+                    unit,
+                    fcs,
+                    fn_file,
+                    s.each.body,
+                    body_bb,
+                    bd,
+                    bmin,
+                    bend,
+                )
+                b.loop_headers->pop()
+                b.loop_exits->pop()
+                match b.blocks[body_end_bb].term {
+                    VirTerm.Fallthrough => {
+                        b.blocks[body_end_bb].term = VirTerm.Goto{ target: hdr_bb }
+                    }
+                    _ => {}
+                }
+                bb = exit_bb
+            }
+            checked::Stmt.Iterate => {
                 b.blocks[bb].instrs->push(
                     VirInstr.UnsupportedStmt{
-                        detail: "`for x in collection` loops are not yet supported (use indexed `for i in 0..<xs.len()` or `for i < xs.len()`)",
+                        detail: "`for` iterator loops are not yet supported (use slices `[]T`, fixed arrays `[N]T`, or indexed `for i in 0..<n`)",
                         line: cursor,
                     },
                 )
@@ -1215,6 +1308,23 @@ pub fn (vf: VirFunction).format_dump(unit: LoadedUnit, bound: BoundContracts) St
                             }
                             _ => {}
                         }
+                    } else if ins.assign.path.count == 2 {
+                        let stps: []checked::PathStep = unit.module.bodies.step_run(ins.assign.path)
+                        let s0: checked::PathStep = stps[0]
+                        let s1: checked::PathStep = stps[1]
+                        match s0 {
+                            checked::PathStep.Field => {
+                                match s1 {
+                                    checked::PathStep.Item => {
+                                        is_f = true
+                                        is_e = true
+                                        target_suffix = ".#${s0.field}[${unit.format_expr_brief(body, s1.at.index, 0)}]"
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     let rhs: String = unit.format_expr_brief(body, ins.assign.value, 0)
                     var assign_op: String = "="
@@ -1314,6 +1424,9 @@ pub fn (vf: VirFunction).format_dump(unit: LoadedUnit, bound: BoundContracts) St
                         rsep = "..="
                     }
                     cond_s = " range=${rs}${rsep}${re}"
+                } else if blk.term.each != null {
+                    let ls: String = unit.format_expr_brief(body, blk.term.each.list, 0)
+                    cond_s = " each=${ls}"
                 }
                 out->append(
                     "    -> loop_hdr${cond_s} body=bb${blk.term.body_bb} exit=bb${blk.term.exit_bb} mod_locals=${nmod} mod_ghosts=${blk.term.mod_ghosts.len()} invs=${blk.term.inv_indices.len()} decs=${blk.term.dec_indices.len()}\n",
