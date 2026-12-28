@@ -1,0 +1,1611 @@
+//! SQLite WAL persistence for v4 Agent Turns, NDJSON Turn Events, and Durable Agent Send Queue.
+//!
+//! All state mutations execute inside linear `sqlite::TxToken` transactions alongside atomic
+//! `journal_events` appends so SSE replay (`?after_seq`) and crash reconciliation are exact.
+
+import aq_core
+import sqlite
+import yyjson
+
+pub struct TurnRow {
+    pub id: String,
+    pub agent_id: String,
+    pub project_id: String,
+    pub execution_id: String,
+    pub queue_item_id: ?String,
+    pub source_id: ?String,
+    pub prompt: String,
+    pub command_redacted: String,
+    pub cwd_rel: String,
+    pub state: String,
+    pub assistant_text: String,
+    pub summary: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_cents: u64,
+    pub spend_units: u64,
+    pub spend_partial: bool,
+    pub budget_cents: u32,
+    pub started_at_ms: u64,
+    pub finished_at_ms: ?u64,
+}
+
+pub struct TurnEventRow {
+    pub id: u64,
+    pub turn_id: String,
+    pub seq: u64,
+    pub event_type: String,
+    pub payload_json: String,
+    pub created_at_ms: u64,
+}
+
+pub struct QueueItemRow {
+    pub id: String,
+    pub seq: u64,
+    pub agent_id: String,
+    pub source_id: String,
+    pub text: String,
+    pub delivery: String,
+    pub priority: u8,
+    pub status: String,
+    pub turn_id: ?String,
+    pub cmd_override: String,
+    pub cwd_override: String,
+    pub budget_override: u32,
+    pub timeout_override: u64,
+    pub created_at_ms: u64,
+    pub started_at_ms: ?u64,
+    pub finished_at_ms: ?u64,
+}
+
+pub struct QueueEnqueueResult {
+    pub verdict: QueueEnqueueVerdict,
+    pub item: ?QueueItemRow,
+    pub event: ?JournalEventRow,
+}
+
+pub struct QueueCancelResult {
+    pub verdict: QueueCancelVerdict,
+    pub item: ?QueueItemRow,
+    pub event: ?JournalEventRow,
+}
+
+pub struct TurnStartPrepared {
+    pub execution: ExecutionRow,
+    pub turn: TurnRow,
+}
+
+pub struct TurnEventBundle {
+    pub turn: TurnRow,
+    pub event: JournalEventRow,
+}
+
+//@ effects c
+pub fn (t: TurnRow).format_turn_json() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{}"
+    }
+    w->set_str("id", t.id)
+    w->set_str("agent_id", t.agent_id)
+    w->set_str("project_id", t.project_id)
+    w->set_str("execution_id", t.execution_id)
+    w->set_opt_str("queue_item_id", t.queue_item_id)
+    w->set_opt_str("source_id", t.source_id)
+    w->set_str("prompt", t.prompt)
+    w->set_str("command_redacted", t.command_redacted)
+    w->set_str("cwd_rel", t.cwd_rel)
+    w->set_str("state", t.state)
+    w->set_str("assistant_text", t.assistant_text)
+    w->set_str("summary", t.summary)
+    w->set_u64("input_tokens", t.input_tokens)
+    w->set_u64("output_tokens", t.output_tokens)
+    w->set_u64("cost_cents", t.cost_cents)
+    w->set_u64("spend_units", t.spend_units)
+    w->set_bool("spend_partial", t.spend_partial)
+    w->set_u64("budget_cents", u64(t.budget_cents))
+    w->set_u64("started_at_ms", t.started_at_ms)
+    if t.finished_at_ms == null {
+        w->set_null("finished_at_ms")
+    } else {
+        w->set_u64("finished_at_ms", t.finished_at_ms)
+    }
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn (q: QueueItemRow).format_queue_item_json() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{}"
+    }
+    w->set_str("id", q.id)
+    w->set_u64("seq", q.seq)
+    w->set_str("agent_id", q.agent_id)
+    w->set_str("source_id", q.source_id)
+    w->set_str("text", q.text)
+    w->set_str("delivery", q.delivery)
+    w->set_u64("priority", u64(q.priority))
+    w->set_str("status", q.status)
+    w->set_opt_str("turn_id", q.turn_id)
+    w->set_u64("created_at_ms", q.created_at_ms)
+    if q.started_at_ms == null {
+        w->set_null("started_at_ms")
+    } else {
+        w->set_u64("started_at_ms", q.started_at_ms)
+    }
+    if q.finished_at_ms == null {
+        w->set_null("finished_at_ms")
+    } else {
+        w->set_u64("finished_at_ms", q.finished_at_ms)
+    }
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn (e: TurnEventRow).format_turn_event_json() String {
+    let tid_q: String = json_quote(e.turn_id)
+    let ev_q: String = json_quote(e.event_type)
+    return "{\"id\":${e.id},\"turn_id\":${tid_q},\"seq\":${e.seq},\"event_type\":${ev_q},\"payload\":${e.payload_json},\"created_at_ms\":${e.created_at_ms}}"
+}
+
+//@ effects c
+fn read_turn_row(st: mut sqlite::Stmt) TurnRow {
+    let id: String = st->col_text(0)
+    let agent_id: String = st->col_text(1)
+    let project_id: String = st->col_text(2)
+    let execution_id: String = st->col_text(3)
+    let queue_item_id: ?String = read_opt_text(mut st, 4)
+    let source_id: ?String = read_opt_text(mut st, 5)
+    let prompt: String = st->col_text(6)
+    let command_redacted: String = st->col_text(7)
+    let cwd_rel: String = st->col_text(8)
+    let state: String = st->col_text(9)
+    let assistant_text: String = st->col_text(10)
+    let summary: String = st->col_text(11)
+    let in_i: i64 = st->col_i64(12)
+    var in_u: u64 = 0
+    if in_i > 0 {
+        in_u = u64(in_i)
+    }
+    let out_i: i64 = st->col_i64(13)
+    var out_u: u64 = 0
+    if out_i > 0 {
+        out_u = u64(out_i)
+    }
+    let cost_i: i64 = st->col_i64(14)
+    var cost_u: u64 = 0
+    if cost_i > 0 {
+        cost_u = u64(cost_i)
+    }
+    let sp_i: i64 = st->col_i64(15)
+    var sp_u: u64 = 0
+    if sp_i > 0 {
+        sp_u = u64(sp_i)
+    }
+    let sp_partial: bool = st->col_i64(16) != 0
+    let bud_i: i64 = st->col_i64(17)
+    var bud_u: u32 = 0
+    if bud_i > 0 {
+        if bud_i > 4294967295 {
+            bud_u = 4294967295
+        } else {
+            bud_u = u32(bud_i)
+        }
+    }
+    let st_i: i64 = st->col_i64(18)
+    var st_u: u64 = 0
+    if st_i > 0 {
+        st_u = u64(st_i)
+    }
+    let fin_opt: ?u64 = read_opt_u64(mut st, 19)
+    return TurnRow{
+        id: own id,
+        agent_id: own agent_id,
+        project_id: own project_id,
+        execution_id: own execution_id,
+        queue_item_id: own queue_item_id,
+        source_id: own source_id,
+        prompt: own prompt,
+        command_redacted: own command_redacted,
+        cwd_rel: own cwd_rel,
+        state: own state,
+        assistant_text: own assistant_text,
+        summary: own summary,
+        input_tokens: in_u,
+        output_tokens: out_u,
+        cost_cents: cost_u,
+        spend_units: sp_u,
+        spend_partial: sp_partial,
+        budget_cents: bud_u,
+        started_at_ms: st_u,
+        finished_at_ms: fin_opt,
+    }
+}
+
+//@ effects c
+fn read_queue_item_row(st: mut sqlite::Stmt) QueueItemRow {
+    let id: String = st->col_text(0)
+    let seq_i: i64 = st->col_i64(1)
+    var seq_u: u64 = 0
+    if seq_i > 0 {
+        seq_u = u64(seq_i)
+    }
+    let agent_id: String = st->col_text(2)
+    let source_id: String = st->col_text(3)
+    let text: String = st->col_text(4)
+    let delivery: String = st->col_text(5)
+    let prio_i: i64 = st->col_i64(6)
+    var prio_u: u8 = 0
+    if prio_i > 0 {
+        prio_u = 1
+    }
+    let status: String = st->col_text(7)
+    let turn_id: ?String = read_opt_text(mut st, 8)
+    let cmd_ov: String = st->col_text(9)
+    let cwd_ov: String = st->col_text(10)
+    let bud_i: i64 = st->col_i64(11)
+    var bud_u: u32 = 0
+    if bud_i > 0 {
+        if bud_i > 4294967295 {
+            bud_u = 4294967295
+        } else {
+            bud_u = u32(bud_i)
+        }
+    }
+    let to_i: i64 = st->col_i64(12)
+    var to_u: u64 = 0
+    if to_i > 0 {
+        to_u = u64(to_i)
+    }
+    let cr_i: i64 = st->col_i64(13)
+    var cr_u: u64 = 0
+    if cr_i > 0 {
+        cr_u = u64(cr_i)
+    }
+    let st_opt: ?u64 = read_opt_u64(mut st, 14)
+    let fin_opt: ?u64 = read_opt_u64(mut st, 15)
+    return QueueItemRow{
+        id: own id,
+        seq: seq_u,
+        agent_id: own agent_id,
+        source_id: own source_id,
+        text: own text,
+        delivery: own delivery,
+        priority: prio_u,
+        status: own status,
+        turn_id: own turn_id,
+        cmd_override: own cmd_ov,
+        cwd_override: own cwd_ov,
+        budget_override: bud_u,
+        timeout_override: to_u,
+        created_at_ms: cr_u,
+        started_at_ms: st_opt,
+        finished_at_ms: fin_opt,
+    }
+}
+
+// --- Agent Lookup & Counter Helpers ---
+
+//@ effects c
+pub fn (s: mut EngineStore)->get_agent_by_id(agent_id: String) ?AgentRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, project_id, name, kind, state, provider_cmd, provider_cwd_rel, budget_cents, timeout_ms, created_at_ms FROM agents WHERE id = ?1",
+    )
+    try bind_text(mut st, 1, agent_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return read_agent_row(mut st)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->count_turns() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT COUNT(*) FROM turns")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let n: i64 = st->col_i64(0)
+    if n <= 0 {
+        return 0
+    }
+    return u64(n)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->count_queue_items_all() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT COUNT(*) FROM agent_queue")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let n: i64 = st->col_i64(0)
+    if n <= 0 {
+        return 0
+    }
+    return u64(n)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->max_queue_seq() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT COALESCE(MAX(seq), 0) FROM agent_queue")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let n: i64 = st->col_i64(0)
+    if n <= 0 {
+        return 0
+    }
+    return u64(n)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->count_all_pending_queue_items() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT COUNT(*) FROM agent_queue WHERE status IN ('queued', 'running')",
+    )
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let n: i64 = st->col_i64(0)
+    if n <= 0 {
+        return 0
+    }
+    return u64(n)
+}
+
+//@ effects c
+fn (s: mut EngineStore)->append_turn_event_in_tx(
+    turn_id: String,
+    event_type: String,
+    payload_json: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    let seq: u64 = try s->append_journal_in_tx(event_type, payload_json, now_ms)
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO turn_events(turn_id, seq, event_type, payload_json, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    try bind_text(mut st, 1, turn_id)
+    try bind_i64(mut st, 2, i64(seq))
+    try bind_text(mut st, 3, event_type)
+    try bind_text(mut st, 4, payload_json)
+    try bind_i64(mut st, 5, i64(now_ms))
+    try step_stmt(mut st)
+    return JournalEventRow{
+        seq: seq,
+        event_type: event_type.clone(),
+        payload_json: payload_json.clone(),
+        created_at_ms: now_ms,
+    }
+}
+
+// --- Durable Agent Send Queue Persistence (AQ MQ-8 / S-33) ---
+
+//@ effects c
+fn (s: mut EngineStore)->enqueue_agent_queue_tx(
+    agent_id: String,
+    source_id: String,
+    text: String,
+    delivery: QueueDeliveryMode,
+    cmd_override: String,
+    cwd_override: String,
+    budget_override: u32,
+    timeout_override: u64,
+    new_qid: String,
+    new_seq: u64,
+    now_ms: u64,
+) QueueEnqueueResult!StoreError {
+    // 1. Check idempotent deduplication on (agent_id, source_id).
+    var dup_st: sqlite::Stmt = try s->prep(
+        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms FROM agent_queue WHERE agent_id = ?1 AND source_id = ?2",
+    )
+    try bind_text(mut dup_st, 1, agent_id)
+    try bind_text(mut dup_st, 2, source_id)
+    let dup_status: sqlite::StepStatus = try step_stmt(mut dup_st)
+    var has_dup: bool = false
+    var existing_opt: ?QueueItemRow = null
+    if dup_status == sqlite::StepStatus.Row {
+        has_dup = true
+        existing_opt = read_queue_item_row(mut dup_st)
+    }
+
+    // 2. Count currently queued items for this agent.
+    var cnt_st: sqlite::Stmt = try s->prep(
+        "SELECT COUNT(*) FROM agent_queue WHERE agent_id = ?1 AND status = 'queued'",
+    )
+    try bind_text(mut cnt_st, 1, agent_id)
+    let cnt_status: sqlite::StepStatus = try step_stmt(mut cnt_st)
+    var pending_count: u32 = 0
+    if cnt_status == sqlite::StepStatus.Row {
+        let c: i64 = cnt_st->col_i64(0)
+        if c > 0 {
+            if c > 4294967295 {
+                pending_count = 4294967295
+            } else {
+                pending_count = u32(c)
+            }
+        }
+    }
+
+    // 3. Evaluate formally verified MQ-8 / S-33 enqueue policy.
+    let verdict: QueueEnqueueVerdict = decide_queue_enqueue(
+        has_dup,
+        pending_count,
+        MAX_AGENT_QUEUE_DEPTH,
+        is_valid_queue_text(text.bytes()),
+        is_valid_source_id(source_id.bytes()),
+    )
+    if verdict == QueueEnqueueVerdict.DeduplicateExisting {
+        return QueueEnqueueResult{ verdict: verdict, item: own existing_opt, event: null }
+    }
+    if verdict != QueueEnqueueVerdict.EnqueueNew {
+        return QueueEnqueueResult{ verdict: verdict, item: null, event: null }
+    }
+
+    let deliv_str: String = delivery.delivery_mode_name()
+    let prio: u8 = delivery.delivery_priority()
+    var ins: sqlite::Stmt = try s->prep(
+        "INSERT INTO agent_queue(id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', NULL, ?8, ?9, ?10, ?11, ?12, NULL, NULL)",
+    )
+    try bind_text(mut ins, 1, new_qid)
+    try bind_i64(mut ins, 2, i64(new_seq))
+    try bind_text(mut ins, 3, agent_id)
+    try bind_text(mut ins, 4, source_id)
+    try bind_text(mut ins, 5, text)
+    try bind_text(mut ins, 6, deliv_str)
+    try bind_i64(mut ins, 7, i64(prio))
+    try bind_text(mut ins, 8, cmd_override)
+    try bind_text(mut ins, 9, cwd_override)
+    try bind_i64(mut ins, 10, i64(budget_override))
+    try bind_i64(mut ins, 11, i64(timeout_override))
+    try bind_i64(mut ins, 12, i64(now_ms))
+    try step_stmt(mut ins)
+
+    let item = QueueItemRow{
+        id: new_qid.clone(),
+        seq: new_seq,
+        agent_id: agent_id.clone(),
+        source_id: source_id.clone(),
+        text: text.clone(),
+        delivery: own deliv_str,
+        priority: prio,
+        status: "queued",
+        turn_id: null,
+        cmd_override: cmd_override.clone(),
+        cwd_override: cwd_override.clone(),
+        budget_override: budget_override,
+        timeout_override: timeout_override,
+        created_at_ms: now_ms,
+        started_at_ms: null,
+        finished_at_ms: null,
+    }
+    let payload_json: String = item.format_queue_item_json()
+    let ev_seq: u64 = try s->append_journal_in_tx("queue_enqueued", payload_json, now_ms)
+    return QueueEnqueueResult{
+        verdict: QueueEnqueueVerdict.EnqueueNew,
+        item: own item,
+        event: JournalEventRow{
+            seq: ev_seq,
+            event_type: "queue_enqueued",
+            payload_json: own payload_json,
+            created_at_ms: now_ms,
+        },
+    }
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->enqueue_agent_queue_item(
+    agent_id: String,
+    source_id: String,
+    text: String,
+    delivery: QueueDeliveryMode,
+    cmd_override: String,
+    cwd_override: String,
+    budget_override: u32,
+    timeout_override: u64,
+    now_ms: u64,
+) QueueEnqueueResult!StoreError {
+    let next_num: u64 = s.queue_counter + 1
+    let next_seq: u64 = s.queue_seq_counter + 1
+    let rand_suf: ?String = net_random_hex(4)
+    let suffix: String
+    if rand_suf != null {
+        suffix = rand_suf
+    } else {
+        suffix = "00000000"
+    }
+    let new_qid: String = "qitem-${next_num}-${suffix}"
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: QueueEnqueueResult!StoreError = s->enqueue_agent_queue_tx(
+        agent_id,
+        source_id,
+        text,
+        delivery,
+        cmd_override,
+        cwd_override,
+        budget_override,
+        timeout_override,
+        new_qid,
+        next_seq,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    if res.verdict == QueueEnqueueVerdict.EnqueueNew {
+        s.queue_counter = next_num
+        s.queue_seq_counter = next_seq
+    }
+    return res
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->list_agent_queue(agent_id: String) List<QueueItemRow>!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms FROM agent_queue WHERE agent_id = ?1 ORDER BY seq ASC",
+    )
+    try bind_text(mut st, 1, agent_id)
+    var out: List<QueueItemRow> = List<QueueItemRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        out->push(read_queue_item_row(mut st))
+    }
+    return out
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->peek_next_queued_item(agent_id: String) ?QueueItemRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms FROM agent_queue WHERE agent_id = ?1 AND status = 'queued' ORDER BY priority DESC, seq ASC LIMIT 1",
+    )
+    try bind_text(mut st, 1, agent_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return read_queue_item_row(mut st)
+}
+
+//@ effects c
+fn (s: mut EngineStore)->cancel_agent_queue_tx(
+    agent_id: String,
+    qid: String,
+    now_ms: u64,
+) QueueCancelResult!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms FROM agent_queue WHERE id = ?1 AND agent_id = ?2",
+    )
+    try bind_text(mut st, 1, qid)
+    try bind_text(mut st, 2, agent_id)
+    let step: sqlite::StepStatus = try step_stmt(mut st)
+    if step != sqlite::StepStatus.Row {
+        return QueueCancelResult{
+            verdict: decide_queue_cancel(false, QueueItemStatus.Queued),
+            item: null,
+            event: null,
+        }
+    }
+    let row: QueueItemRow = read_queue_item_row(mut st)
+    let parsed_opt: ?QueueItemStatus = parse_queue_status(row.status.bytes())
+    let cur_status: QueueItemStatus
+    if parsed_opt != null {
+        cur_status = parsed_opt
+    } else {
+        cur_status = QueueItemStatus.Failed
+    }
+    let verdict: QueueCancelVerdict = decide_queue_cancel(true, cur_status)
+    if verdict != QueueCancelVerdict.AllowCancel {
+        return QueueCancelResult{ verdict: verdict, item: own row, event: null }
+    }
+
+    var ust: sqlite::Stmt = try s->prep(
+        "UPDATE agent_queue SET status = 'cancelled', finished_at_ms = ?1 WHERE id = ?2 AND agent_id = ?3 AND status = 'queued'",
+    )
+    try bind_i64(mut ust, 1, i64(now_ms))
+    try bind_text(mut ust, 2, qid)
+    try bind_text(mut ust, 3, agent_id)
+    try step_stmt(mut ust)
+    if s.db->changes() != 1 {
+        return QueueCancelResult{
+            verdict: QueueCancelVerdict.DenyAlreadyRunning,
+            item: own row,
+            event: null,
+        }
+    }
+
+    let cancelled = QueueItemRow{
+        id: row.id.clone(),
+        seq: row.seq,
+        agent_id: row.agent_id.clone(),
+        source_id: row.source_id.clone(),
+        text: row.text.clone(),
+        delivery: row.delivery.clone(),
+        priority: row.priority,
+        status: "cancelled",
+        turn_id: row.turn_id.clone(),
+        cmd_override: row.cmd_override.clone(),
+        cwd_override: row.cwd_override.clone(),
+        budget_override: row.budget_override,
+        timeout_override: row.timeout_override,
+        created_at_ms: row.created_at_ms,
+        started_at_ms: row.started_at_ms,
+        finished_at_ms: now_ms,
+    }
+    let payload_json: String = cancelled.format_queue_item_json()
+    let ev_seq: u64 = try s->append_journal_in_tx("queue_cancelled", payload_json, now_ms)
+    return QueueCancelResult{
+        verdict: QueueCancelVerdict.AllowCancel,
+        item: own cancelled,
+        event: JournalEventRow{
+            seq: ev_seq,
+            event_type: "queue_cancelled",
+            payload_json: own payload_json,
+            created_at_ms: now_ms,
+        },
+    }
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->cancel_agent_queue_item(
+    agent_id: String,
+    qid: String,
+    now_ms: u64,
+) QueueCancelResult!StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: QueueCancelResult!StoreError = s->cancel_agent_queue_tx(agent_id, qid, now_ms)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+// --- Streaming Turns & Turn Events Persistence ---
+
+//@ effects c
+fn (s: mut EngineStore)->get_turn_in_tx(turn_id: String) ?TurnRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, agent_id, project_id, execution_id, queue_item_id, source_id, prompt, command_redacted, cwd_rel, state, assistant_text, summary, input_tokens, output_tokens, cost_cents, spend_units, spend_partial, budget_cents, started_at_ms, finished_at_ms FROM turns WHERE id = ?1",
+    )
+    try bind_text(mut st, 1, turn_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return read_turn_row(mut st)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->get_turn_by_id(turn_id: String) ?TurnRow!StoreError {
+    return try s->get_turn_in_tx(turn_id)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->lookup_turn_by_source_id(
+    agent_id: String,
+    source_id: String,
+) ?TurnRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, agent_id, project_id, execution_id, queue_item_id, source_id, prompt, command_redacted, cwd_rel, state, assistant_text, summary, input_tokens, output_tokens, cost_cents, spend_units, spend_partial, budget_cents, started_at_ms, finished_at_ms FROM turns WHERE agent_id = ?1 AND source_id = ?2",
+    )
+    try bind_text(mut st, 1, agent_id)
+    try bind_text(mut st, 2, source_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return read_turn_row(mut st)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->list_turns_for_agent(agent_id: String) List<TurnRow>!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, agent_id, project_id, execution_id, queue_item_id, source_id, prompt, command_redacted, cwd_rel, state, assistant_text, summary, input_tokens, output_tokens, cost_cents, spend_units, spend_partial, budget_cents, started_at_ms, finished_at_ms FROM turns WHERE agent_id = ?1 ORDER BY started_at_ms ASC, id ASC",
+    )
+    try bind_text(mut st, 1, agent_id)
+    var out: List<TurnRow> = List<TurnRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        out->push(read_turn_row(mut st))
+    }
+    return out
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->list_turn_events(turn_id: String) List<TurnEventRow>!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, turn_id, seq, event_type, payload_json, created_at_ms FROM turn_events WHERE turn_id = ?1 ORDER BY id ASC",
+    )
+    try bind_text(mut st, 1, turn_id)
+    var out: List<TurnEventRow> = List<TurnEventRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let id_i: i64 = st->col_i64(0)
+        var id_u: u64 = 0
+        if id_i > 0 {
+            id_u = u64(id_i)
+        }
+        let tid: String = st->col_text(1)
+        let seq_i: i64 = st->col_i64(2)
+        var seq_u: u64 = 0
+        if seq_i > 0 {
+            seq_u = u64(seq_i)
+        }
+        let et: String = st->col_text(3)
+        let pj: String = st->col_text(4)
+        let ts_i: i64 = st->col_i64(5)
+        var ts_u: u64 = 0
+        if ts_i > 0 {
+            ts_u = u64(ts_i)
+        }
+        out->push(
+            TurnEventRow{
+                id: id_u,
+                turn_id: own tid,
+                seq: seq_u,
+                event_type: own et,
+                payload_json: own pj,
+                created_at_ms: ts_u,
+            },
+        )
+    }
+    return out
+}
+
+//@ effects c
+fn (s: mut EngineStore)->prepare_turn_with_exec_tx(
+    exec_id: String,
+    turn_id: String,
+    project_id: String,
+    agent_id: String,
+    queue_item_id: ?String,
+    source_id: ?String,
+    prompt: String,
+    command_redacted: String,
+    cwd_rel: String,
+    budget_cents: u32,
+    timeout_ms: u64,
+    token_sha256: String,
+    token_expires_at_ms: u64,
+    now_ms: u64,
+) !StoreError {
+    try s->prepare_execution_tx(
+        exec_id,
+        project_id,
+        agent_id,
+        command_redacted,
+        cwd_rel,
+        timeout_ms,
+        token_sha256,
+        token_expires_at_ms,
+        now_ms,
+    )
+
+    var tst: sqlite::Stmt = try s->prep(
+        "INSERT INTO turns(id, agent_id, project_id, execution_id, queue_item_id, source_id, prompt, command_redacted, cwd_rel, state, assistant_text, summary, input_tokens, output_tokens, cost_cents, spend_units, spend_partial, budget_cents, started_at_ms, finished_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', '', '', 0, 0, 0, 0, 0, ?10, ?11, NULL)",
+    )
+    try bind_text(mut tst, 1, turn_id)
+    try bind_text(mut tst, 2, agent_id)
+    try bind_text(mut tst, 3, project_id)
+    try bind_text(mut tst, 4, exec_id)
+    try bind_opt_text(mut tst, 5, queue_item_id)
+    try bind_opt_text(mut tst, 6, source_id)
+    try bind_text(mut tst, 7, prompt)
+    try bind_text(mut tst, 8, command_redacted)
+    try bind_text(mut tst, 9, cwd_rel)
+    try bind_i64(mut tst, 10, i64(budget_cents))
+    try bind_i64(mut tst, 11, i64(now_ms))
+    try step_stmt(mut tst)
+
+    if queue_item_id != null {
+        var qst: sqlite::Stmt = try s->prep(
+            "UPDATE agent_queue SET status = 'running', turn_id = ?1, started_at_ms = ?2 WHERE id = ?3 AND status = 'queued'",
+        )
+        try bind_text(mut qst, 1, turn_id)
+        try bind_i64(mut qst, 2, i64(now_ms))
+        try bind_text(mut qst, 3, queue_item_id)
+        try step_stmt(mut qst)
+        if s.db->changes() != 1 {
+            return StoreError.Constraint
+        }
+    }
+}
+
+/// Atomically prepares execution + SHA-256 MCP token + turn + optional queue item claim BEFORE `fork()`.
+//@ effects c
+pub fn (s: mut EngineStore)->prepare_turn_with_execution(
+    project_id: String,
+    agent_id: String,
+    queue_item_id: ?String,
+    source_id: ?String,
+    prompt: String,
+    command_redacted: String,
+    cwd_rel: String,
+    budget_cents: u32,
+    timeout_ms: u64,
+    token_sha256: String,
+    token_expires_at_ms: u64,
+    now_ms: u64,
+) TurnStartPrepared!StoreError {
+    if !is_valid_sha256_hex(token_sha256.bytes()) {
+        return StoreError.InvalidInput
+    }
+    let next_exec: u64 = s.exec_counter + 1
+    let next_turn: u64 = s.turn_counter + 1
+    let r1: ?String = net_random_hex(4)
+    let r2: ?String = net_random_hex(4)
+    let s1: String
+    if r1 != null {
+        s1 = r1
+    } else {
+        s1 = "00000000"
+    }
+    let s2: String
+    if r2 != null {
+        s2 = r2
+    } else {
+        s2 = "00000000"
+    }
+    let exec_id: String = "exec-${next_exec}-${s1}"
+    let turn_id: String = "turn-${next_turn}-${s2}"
+
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: !StoreError = s->prepare_turn_with_exec_tx(
+        exec_id,
+        turn_id,
+        project_id,
+        agent_id,
+        queue_item_id,
+        source_id,
+        prompt,
+        command_redacted,
+        cwd_rel,
+        budget_cents,
+        timeout_ms,
+        token_sha256,
+        token_expires_at_ms,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    s.exec_counter = next_exec
+    s.turn_counter = next_turn
+    return TurnStartPrepared{
+        execution: ExecutionRow{
+            id: exec_id.clone(),
+            project_id: project_id.clone(),
+            agent_id: agent_id.clone(),
+            command_redacted: command_redacted.clone(),
+            cwd_rel: cwd_rel.clone(),
+            pid: 0,
+            state: "queued",
+            exit_code: null,
+            signal_num: null,
+            output_preview: "",
+            started_at_ms: now_ms,
+            finished_at_ms: null,
+            timeout_ms: timeout_ms,
+        },
+        turn: TurnRow{
+            id: own turn_id,
+            agent_id: agent_id.clone(),
+            project_id: project_id.clone(),
+            execution_id: own exec_id,
+            queue_item_id: queue_item_id.clone(),
+            source_id: source_id.clone(),
+            prompt: prompt.clone(),
+            command_redacted: command_redacted.clone(),
+            cwd_rel: cwd_rel.clone(),
+            state: "queued",
+            assistant_text: "",
+            summary: "",
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_cents: 0,
+            spend_units: 0,
+            spend_partial: false,
+            budget_cents: budget_cents,
+            started_at_ms: now_ms,
+            finished_at_ms: null,
+        },
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->mark_turn_running_tx(
+    exec_id: String,
+    turn_id: String,
+    agent_id: String,
+    pid: u32,
+    payload_json: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var est: sqlite::Stmt = try s->prep(
+        "UPDATE executions SET pid = ?1, state = 'running' WHERE id = ?2",
+    )
+    try bind_i64(mut est, 1, i64(pid))
+    try bind_text(mut est, 2, exec_id)
+    try step_stmt(mut est)
+
+    var tst: sqlite::Stmt = try s->prep("UPDATE turns SET state = 'running' WHERE id = ?1")
+    try bind_text(mut tst, 1, turn_id)
+    try step_stmt(mut tst)
+
+    var ast: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'running' WHERE id = ?1")
+    try bind_text(mut ast, 1, agent_id)
+    try step_stmt(mut ast)
+
+    return try s->append_turn_event_in_tx(turn_id, "turn_started", payload_json, now_ms)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->mark_turn_running(
+    turn_row: TurnRow,
+    pid: u32,
+    now_ms: u64,
+) TurnEventBundle!StoreError {
+    let running = TurnRow{
+        id: turn_row.id.clone(),
+        agent_id: turn_row.agent_id.clone(),
+        project_id: turn_row.project_id.clone(),
+        execution_id: turn_row.execution_id.clone(),
+        queue_item_id: turn_row.queue_item_id.clone(),
+        source_id: turn_row.source_id.clone(),
+        prompt: turn_row.prompt.clone(),
+        command_redacted: turn_row.command_redacted.clone(),
+        cwd_rel: turn_row.cwd_rel.clone(),
+        state: "running",
+        assistant_text: "",
+        summary: "",
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_cents: 0,
+        spend_units: 0,
+        spend_partial: false,
+        budget_cents: turn_row.budget_cents,
+        started_at_ms: turn_row.started_at_ms,
+        finished_at_ms: null,
+    }
+    let payload_json: String = running.format_turn_json()
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let ev_res: JournalEventRow!StoreError = s->mark_turn_running_tx(
+        running.execution_id,
+        running.id,
+        running.agent_id,
+        pid,
+        payload_json,
+        now_ms,
+    )
+    if ev_res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return ev_res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return TurnEventBundle{ turn: own running, event: own ev_res }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->abort_failed_turn_spawn_tx(
+    exec_id: String,
+    turn_id: String,
+    queue_item_id: ?String,
+    agent_id: String,
+) !StoreError {
+    try s->revoke_token_tx(exec_id)
+    var dt: sqlite::Stmt = try s->prep("DELETE FROM turns WHERE id = ?1")
+    try bind_text(mut dt, 1, turn_id)
+    try step_stmt(mut dt)
+
+    var de: sqlite::Stmt = try s->prep("DELETE FROM executions WHERE id = ?1")
+    try bind_text(mut de, 1, exec_id)
+    try step_stmt(mut de)
+
+    if queue_item_id != null {
+        var rq: sqlite::Stmt = try s->prep(
+            "UPDATE agent_queue SET status = 'queued', turn_id = NULL, started_at_ms = NULL WHERE id = ?1",
+        )
+        try bind_text(mut rq, 1, queue_item_id)
+        try step_stmt(mut rq)
+    }
+
+    var ra: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'idle' WHERE id = ?1")
+    try bind_text(mut ra, 1, agent_id)
+    try step_stmt(mut ra)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->abort_failed_turn_spawn(
+    exec_id: String,
+    turn_id: String,
+    queue_item_id: ?String,
+    agent_id: String,
+) !StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: !StoreError = s->abort_failed_turn_spawn_tx(exec_id, turn_id, queue_item_id, agent_id)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+}
+
+//@ effects c
+fn (s: mut EngineStore)->record_turn_delta_tx(
+    turn_id: String,
+    new_assistant_text: String,
+    payload_json: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var st: sqlite::Stmt = try s->prep("UPDATE turns SET assistant_text = ?1 WHERE id = ?2")
+    try bind_text(mut st, 1, new_assistant_text)
+    try bind_text(mut st, 2, turn_id)
+    try step_stmt(mut st)
+    return try s->append_turn_event_in_tx(turn_id, "turn_delta", payload_json, now_ms)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->record_turn_delta(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    delta_text: String,
+    new_assistant_text: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return StoreError.InvalidInput
+    }
+    w->set_str("turn_id", turn_id)
+    w->set_str("execution_id", exec_id)
+    w->set_str("agent_id", agent_id)
+    w->set_str("text", delta_text)
+    w->set_u64("created_at_ms", now_ms)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return StoreError.InvalidInput
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: JournalEventRow!StoreError = s->record_turn_delta_tx(
+        turn_id,
+        new_assistant_text,
+        encoded,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+fn (s: mut EngineStore)->record_turn_simple_event_tx(
+    turn_id: String,
+    event_type: String,
+    payload_json: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    return try s->append_turn_event_in_tx(turn_id, event_type, payload_json, now_ms)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->record_turn_tool(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    tool_name: String,
+    tool_status: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return StoreError.InvalidInput
+    }
+    w->set_str("turn_id", turn_id)
+    w->set_str("execution_id", exec_id)
+    w->set_str("agent_id", agent_id)
+    w->set_str("name", tool_name)
+    w->set_str("status", tool_status)
+    w->set_u64("created_at_ms", now_ms)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return StoreError.InvalidInput
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: JournalEventRow!StoreError = s->record_turn_simple_event_tx(
+        turn_id,
+        "turn_tool",
+        encoded,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+fn (s: mut EngineStore)->record_turn_usage_tx(
+    turn_id: String,
+    total_in: u64,
+    total_out: u64,
+    shown_cents: u64,
+    spend_units: u64,
+    spend_partial: bool,
+    payload_json: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "UPDATE turns SET input_tokens = ?1, output_tokens = ?2, cost_cents = ?3, spend_units = ?4, spend_partial = ?5 WHERE id = ?6",
+    )
+    try bind_i64(mut st, 1, i64(total_in))
+    try bind_i64(mut st, 2, i64(total_out))
+    try bind_i64(mut st, 3, i64(shown_cents))
+    try bind_i64(mut st, 4, i64(spend_units))
+    var partial_i: i64 = 0
+    if spend_partial {
+        partial_i = 1
+    }
+    try bind_i64(mut st, 5, partial_i)
+    try bind_text(mut st, 6, turn_id)
+    try step_stmt(mut st)
+    return try s->append_turn_event_in_tx(turn_id, "turn_usage", payload_json, now_ms)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->record_turn_usage(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    delta_in: u64,
+    delta_out: u64,
+    eval: TurnBudgetEval,
+    budget_cents: u32,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    let spend = aq_core::RunSpend{ units: eval.spend_units, partial: eval.spend_partial }
+    let shown_cents: u64 = spend.shown_cents()
+
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return StoreError.InvalidInput
+    }
+    w->set_str("turn_id", turn_id)
+    w->set_str("execution_id", exec_id)
+    w->set_str("agent_id", agent_id)
+    w->set_u64("input_tokens", delta_in)
+    w->set_u64("output_tokens", delta_out)
+    w->set_u64("total_input_tokens", eval.total_input_tokens)
+    w->set_u64("total_output_tokens", eval.total_output_tokens)
+    w->set_u64("cost_cents", shown_cents)
+    w->set_u64("spend_units", eval.spend_units)
+    w->set_bool("spend_partial", eval.spend_partial)
+    w->set_u64("budget_cents", u64(budget_cents))
+    w->set_bool("budget_exceeded", eval.budget_exceeded)
+    w->set_u64("created_at_ms", now_ms)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return StoreError.InvalidInput
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: JournalEventRow!StoreError = s->record_turn_usage_tx(
+        turn_id,
+        eval.total_input_tokens,
+        eval.total_output_tokens,
+        shown_cents,
+        eval.spend_units,
+        eval.spend_partial,
+        encoded,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->record_turn_diagnostic(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    reason: String,
+    raw_preview: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return StoreError.InvalidInput
+    }
+    w->set_str("turn_id", turn_id)
+    w->set_str("execution_id", exec_id)
+    w->set_str("agent_id", agent_id)
+    w->set_str("reason", reason)
+    w->set_str("raw_line", raw_preview)
+    w->set_u64("created_at_ms", now_ms)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return StoreError.InvalidInput
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: JournalEventRow!StoreError = s->record_turn_simple_event_tx(
+        turn_id,
+        "turn_diagnostic",
+        encoded,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+fn (s: mut EngineStore)->record_turn_result_tx(
+    turn_id: String,
+    summary: String,
+    payload_json: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var st: sqlite::Stmt = try s->prep("UPDATE turns SET summary = ?1 WHERE id = ?2")
+    try bind_text(mut st, 1, summary)
+    try bind_text(mut st, 2, turn_id)
+    try step_stmt(mut st)
+    return try s->append_turn_event_in_tx(turn_id, "turn_result", payload_json, now_ms)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->record_turn_result_frame(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    outcome_str: String,
+    summary: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return StoreError.InvalidInput
+    }
+    w->set_str("turn_id", turn_id)
+    w->set_str("execution_id", exec_id)
+    w->set_str("agent_id", agent_id)
+    w->set_str("outcome", outcome_str)
+    w->set_str("summary", summary)
+    w->set_u64("created_at_ms", now_ms)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return StoreError.InvalidInput
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: JournalEventRow!StoreError = s->record_turn_result_tx(
+        turn_id,
+        summary,
+        encoded,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->record_turn_mcp_report(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    report_status: String,
+    report_summary: String,
+    now_ms: u64,
+) JournalEventRow!StoreError {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return StoreError.InvalidInput
+    }
+    w->set_str("turn_id", turn_id)
+    w->set_str("execution_id", exec_id)
+    w->set_str("agent_id", agent_id)
+    w->set_str("status", report_status)
+    w->set_str("summary", report_summary)
+    w->set_u64("created_at_ms", now_ms)
+    let encoded: String!yyjson::JsonError = w.to_string()
+    if encoded.error != null {
+        return StoreError.InvalidInput
+    }
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: JournalEventRow!StoreError = s->record_turn_simple_event_tx(
+        turn_id,
+        "turn_report",
+        encoded,
+        now_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+//@ effects c
+fn (s: mut EngineStore)->finish_turn_and_exec_tx(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    queue_item_id: ?String,
+    final_turn_state: TurnState,
+    exit_code: ?i64,
+    signal_num: ?i64,
+    output_preview: String,
+    summary: String,
+    finished_at_ms: u64,
+) TurnEventBundle!StoreError {
+    let exec_state: ExecState = final_turn_state.turn_state_to_exec_state()
+    let exec_state_str: String = exec_state.exec_state_name()
+    let turn_state_str: String = final_turn_state.turn_state_name()
+
+    var est: sqlite::Stmt = try s->prep(
+        "UPDATE executions SET state = ?1, exit_code = ?2, signal_num = ?3, output_preview = ?4, finished_at_ms = ?5 WHERE id = ?6",
+    )
+    try bind_text(mut est, 1, exec_state_str)
+    try bind_opt_i64(mut est, 2, exit_code)
+    try bind_opt_i64(mut est, 3, signal_num)
+    try bind_text(mut est, 4, output_preview)
+    try bind_i64(mut est, 5, i64(finished_at_ms))
+    try bind_text(mut est, 6, exec_id)
+    try step_stmt(mut est)
+
+    // Revoke execution-scoped MCP bearer token atomically (403 immediately after exit/crash).
+    try s->revoke_token_tx(exec_id)
+
+    var tst: sqlite::Stmt = try s->prep(
+        "UPDATE turns SET state = ?1, summary = ?2, finished_at_ms = ?3 WHERE id = ?4",
+    )
+    try bind_text(mut tst, 1, turn_state_str)
+    try bind_text(mut tst, 2, summary)
+    try bind_i64(mut tst, 3, i64(finished_at_ms))
+    try bind_text(mut tst, 4, turn_id)
+    try step_stmt(mut tst)
+
+    if queue_item_id != null {
+        let q_st: String = final_turn_state.turn_state_to_queue_status().queue_status_name()
+        var qst: sqlite::Stmt = try s->prep(
+            "UPDATE agent_queue SET status = ?1, finished_at_ms = ?2 WHERE id = ?3",
+        )
+        try bind_text(mut qst, 1, q_st)
+        try bind_i64(mut qst, 2, i64(finished_at_ms))
+        try bind_text(mut qst, 3, queue_item_id)
+        try step_stmt(mut qst)
+    }
+
+    var ast: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'idle' WHERE id = ?1")
+    try bind_text(mut ast, 1, agent_id)
+    try step_stmt(mut ast)
+
+    let trow_opt: ?TurnRow = try s->get_turn_in_tx(turn_id)
+    if trow_opt == null {
+        return StoreError.NotFound
+    }
+    let trow: TurnRow = own trow_opt
+    let payload_json: String = trow.format_turn_json()
+    let ev: JournalEventRow = try s->append_turn_event_in_tx(
+        turn_id,
+        "turn_finished",
+        payload_json,
+        finished_at_ms,
+    )
+    return TurnEventBundle{ turn: own trow, event: own ev }
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->finish_turn_and_execution(
+    turn_id: String,
+    exec_id: String,
+    agent_id: String,
+    queue_item_id: ?String,
+    final_turn_state: TurnState,
+    exit_code: ?i64,
+    signal_num: ?i64,
+    output_preview: String,
+    summary: String,
+    finished_at_ms: u64,
+) TurnEventBundle!StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: TurnEventBundle!StoreError = s->finish_turn_and_exec_tx(
+        turn_id,
+        exec_id,
+        agent_id,
+        queue_item_id,
+        final_turn_state,
+        exit_code,
+        signal_num,
+        output_preview,
+        summary,
+        finished_at_ms,
+    )
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
+/// Startup crash reconciliation for interrupted turns & running queue items (called inside
+/// `reconcile_interrupted_tx`). Never retries or marks `completed`.
+//@ effects c
+fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64) u64!StoreError {
+    var sel: sqlite::Stmt = try s->prep(
+        "SELECT id, agent_id, project_id, execution_id, queue_item_id, source_id, prompt, command_redacted, cwd_rel, state, assistant_text, summary, input_tokens, output_tokens, cost_cents, spend_units, spend_partial, budget_cents, started_at_ms, finished_at_ms FROM turns WHERE state IN ('running', 'queued') ORDER BY started_at_ms ASC, id ASC",
+    )
+    var rows: List<TurnRow> = List<TurnRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut sel)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        rows->push(read_turn_row(mut sel))
+    }
+
+    var count: u64 = 0
+    var i: usize = 0
+    for i < rows.len() {
+        let row: TurnRow = rows[i]
+        let prev_opt: ?TurnState = parse_turn_state(row.state.bytes())
+        let prev_state: TurnState
+        if prev_opt != null {
+            prev_state = prev_opt
+        } else {
+            prev_state = TurnState.Running
+        }
+        let next_state: TurnState = prev_state.reconcile_turn_on_startup()
+        let next_name: String = next_state.turn_state_name()
+        let q_name: String = next_state.turn_state_to_queue_status().queue_status_name()
+
+        var ust: sqlite::Stmt = try s->prep(
+            "UPDATE turns SET state = ?1, finished_at_ms = ?2 WHERE id = ?3",
+        )
+        try bind_text(mut ust, 1, next_name)
+        try bind_i64(mut ust, 2, i64(now_ms))
+        try bind_text(mut ust, 3, row.id)
+        try step_stmt(mut ust)
+
+        try s->revoke_token_tx(row.execution_id)
+
+        if row.queue_item_id != null {
+            var qst: sqlite::Stmt = try s->prep(
+                "UPDATE agent_queue SET status = ?1, finished_at_ms = ?2 WHERE id = ?3 AND status = 'running'",
+            )
+            try bind_text(mut qst, 1, q_name)
+            try bind_i64(mut qst, 2, i64(now_ms))
+            try bind_text(mut qst, 3, row.queue_item_id)
+            try step_stmt(mut qst)
+        }
+
+        let updated = TurnRow{
+            id: row.id.clone(),
+            agent_id: row.agent_id.clone(),
+            project_id: row.project_id.clone(),
+            execution_id: row.execution_id.clone(),
+            queue_item_id: row.queue_item_id.clone(),
+            source_id: row.source_id.clone(),
+            prompt: row.prompt.clone(),
+            command_redacted: row.command_redacted.clone(),
+            cwd_rel: row.cwd_rel.clone(),
+            state: own next_name,
+            assistant_text: row.assistant_text.clone(),
+            summary: row.summary.clone(),
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_cents: row.cost_cents,
+            spend_units: row.spend_units,
+            spend_partial: row.spend_partial,
+            budget_cents: row.budget_cents,
+            started_at_ms: row.started_at_ms,
+            finished_at_ms: now_ms,
+        }
+        let payload_json: String = updated.format_turn_json()
+        try s->append_turn_event_in_tx(row.id, "turn_finished", payload_json, now_ms)
+        count += 1
+        i += 1
+    }
+
+    // Reconcile any orphaned running queue items and reset stuck agents to idle.
+    var qfix: sqlite::Stmt = try s->prep(
+        "UPDATE agent_queue SET status = 'unknown_outcome', finished_at_ms = ?1 WHERE status = 'running'",
+    )
+    try bind_i64(mut qfix, 1, i64(now_ms))
+    try step_stmt(mut qfix)
+
+    var afix: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'idle' WHERE state = 'running'")
+    try step_stmt(mut afix)
+
+    return count
+}

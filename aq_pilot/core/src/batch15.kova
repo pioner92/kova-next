@@ -1,0 +1,2909 @@
+//! Verified Batch Kova-15 domain policies (ABI v17 — 32 zero-Backlog-collision `aq-core`
+//! modules pushing migrated domain coverage past 50%):
+//!   1.  `delegations/types.rs`: `DelegationState::{is_final, is_with_delegate, next_for}` & `Blocker::ends_by_itself`.
+//!   2.  `epics/run.rs`: `EpicFacts::{free_places, is_whole, next_step, is_next_by_itself}` & `how_long`.
+//!   3.  `epics/ticket.rs`: `is_live`, `RunTicket::{is_held, is_going, is_to_begin, takes_place, is_free, clock_holds, could_start, is_ready, trouble}`.
+//!   4.  `epics/words.rs`: `is_the_word`, `MARKS`, and `BETWEEN` token matchers (exact UTF-8 byte sequences).
+//!   5.  `sessions/place.rs`: `EndOfTurn::begins_with` fork strategy selector.
+//!   6.  `sessions/types.rs`: `ConversationLineageKind::is_successor`, `BriefSource::hands_over`, `SessionChangeState::is_pending`.
+//!   7.  `teams/types.rs`: `RetryPolicy::has_fallback`, `TeamNode::{is_accepted_by_person, may_repeat}`, `TeamDefinition::scope_ref`, `RunSpend::warning`.
+//!   8.  `teams/flags.rs`: `EdgeCondition::{specificity, holds}` & ASCII bool flag text classifier.
+//!   9.  `teams/lead.rs`: `LeadAnswers::covers`, `LeadPart::{is_asked, has_answered}`, `LeadFacts::calls_person`, `seen_by_person` rules.
+//!  10.  `teams/linter.rs`: team header, edge endpoint, start outgoing, retry policy, and assigns-branches lint validators.
+//!  11.  `teams/linter_warnings.rs`: unreachable step, no-fallback, and shared-worktree warning gates.
+//!  12.  `json_numbers_teams.rs`: Team flag command kind discriminator.
+//!  13.  `notices/mod.rs`: UTF-16 notice length gate, place grouping, late-arrival timeout, bundling threshold, and waiting router.
+//!  14.  `notices/settings.rs`: `NoticeSound::is_heard`, setting key matcher, percent/day range validators, and `NoticeRules::announce`.
+//!  15.  `backlog/folder_setup_types.rs`: `hex_nibble`, `EncodedPath::from_key` validator, and `FileFingerprint::is_comparable_leaf`.
+//!  16.  `backlog/folder_setup_ledger.rs`: `SetupProvenanceSummary::is_clear`, `SetupLedger::{is_fresh_clean, blocks_retry_or_fresh, summary}`.
+//!  17.  `backlog/next.rs`: `QueuedTicket::is_ready`, `epic_waits_for` column action, and `why_nothing_is_ready` priority classifier.
+//!  18.  `backlog/types.rs`: `BacklogTask::responsible_agent` role selector.
+//!  19.  `triggers/types.rs`: `TriggerKind::waits_for_events`, `TriggerDefinition::{is_over, is_for_an_assistant, starts_an_agent, stands_still, reads_foreign_text}`.
+//!  20.  `triggers/built_in.rs`: `BuiltInTrigger::parse` & `OF_THE_PERSON` editable field guard.
+//!  21.  `triggers/filter.rs`: filter operator parser, boolean joint classifier, and missing-field semantics.
+//!  22.  `knowledge/mcp_servers.rs`: `key_is_private` extras, `check_name`, `is_shell_name`, HTTP header/URL & transport validators.
+//!  23.  `knowledge/mod.rs`: `is_windows_drive_path` and `working_directories` path traversal validator.
+//!  24.  `knowledge/lesson_review.rs`: review line length/newline validator, 1-based index bounds, and limit check.
+//!  25.  `ops/code_values.rs`: `is_one_of_two`, `end_of_text`, prefix word & digest-word classifiers.
+//!  26.  `ops/cut_secrets.rs`: `has_paired_key` word matcher, `has_sealed_token` JWT scanner, and card-digit length gate.
+//!  27.  `ops/key_blocks.rs`: `is_header`, base64 key-byte predicate, and PEM dash/END scanners.
+//!  28.  `ops/named_values.rs`: `is_value`, `NOTHING` word matcher, numeric token matcher, and simple placeholder scanner.
+//!  29.  `ops/telling_lines.rs`: `is_authorization`, `has_random_run`, `looks_random`, and `has_login` scanners.
+//!  30.  `wake_batches.rs`: `is_agent_mail`, `report_deadline`, `batch_origin`, and `past_a_stop` rules.
+//!  31.  `projects.rs`: `FolderClaim::strength` and `returns_paused`.
+//!  32.  `kept_out.rs`: `NOT_KEPT` substring detector, secret variable field matcher, and server field redaction classifier.
+
+// ── Shared pure byte & UTF-8 helpers (no_alloc, no_panic, pure, zero requires) ──────────────
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b < 128 || b >= 192)
+fn b15_utf8_is_lead(b: u8) bool {
+    return b < 128 || b >= 192
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b15_is_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 65 && b <= 90)
+fn b15_is_upper(b: u8) bool {
+    return b >= 65 && b <= 90
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 97 && b <= 122)
+fn b15_is_lower(b: u8) bool {
+    return b >= 97 && b <= 122
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b15_is_alpha(b: u8) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b15_is_alnum(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b15_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b15_eq_bytes(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b15_eq_lower_bytes(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if b15_to_lower(a[i]) != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b15_starts_with(s: []u8, p: []u8) bool {
+    let pn: usize = p.len()
+    if s.len() < pn {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if s[i] != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b15_starts_with_lower(s: []u8, p: []u8) bool {
+    let pn: usize = p.len()
+    if s.len() < pn {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if b15_to_lower(s[i]) != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b15_ends_with(s: []u8, p: []u8) bool {
+    let sn: usize = s.len()
+    let pn: usize = p.len()
+    if sn < pn {
+        return false
+    }
+    let off: usize = sn - pn
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if s[off + i] != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b15_ends_with_lower(s: []u8, p: []u8) bool {
+    let sn: usize = s.len()
+    let pn: usize = p.len()
+    if sn < pn {
+        return false
+    }
+    let off: usize = sn - pn
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if b15_to_lower(s[off + i]) != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == hay.len() || (result >= from && result < hay.len() && needle.len() > 0 && result <= hay.len() - needle.len())
+fn b15_find_sub(hay: []u8, from: usize, to: usize, needle: []u8) usize {
+    let hn: usize = hay.len()
+    let nn: usize = needle.len()
+    var end: usize = to
+    if end > hn {
+        end = hn
+    }
+    if from > end || nn == 0 || end - from < nn {
+        return hn
+    }
+    let limit: usize = end - nn
+    var i: usize = from
+    //@ invariant from <= i && i <= limit + 1
+    //@ decreases (limit + 1) - i
+    for i <= limit {
+        var matched: bool = true
+        var j: usize = 0
+        //@ invariant j <= nn
+        //@ decreases nn - j
+        for j < nn {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return i
+        }
+        i += 1
+    }
+    return hn
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 1. delegations/types.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `DelegationState` tags:
+/// `0=Issued, 1=Accepted, 2=Rejected, 3=InProgress, 4=Blocked, 5=Submitted, 6=Verified, 7=Returned, 8=Closed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 6 || state_tag == 8)
+pub fn delegation_state_is_final(state_tag: u8) bool {
+    return state_tag == 6 || state_tag == 8
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 0 || state_tag == 1 || state_tag == 3 || state_tag == 4 || state_tag == 7)
+pub fn delegation_state_is_with_delegate(state_tag: u8) bool {
+    return state_tag == 0 || state_tag == 1 || state_tag == 3 || state_tag == 4 || state_tag == 7
+}
+
+/// Exact 9-bit transition mask for `DelegationState::next_for(side_tag: 0=Delegate, 1=Delegator)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 511
+//@ ensures (side_tag == 0 && state_tag == 0) ==> result == 62
+//@ ensures (side_tag == 0 && (state_tag == 1 || state_tag == 3 || state_tag == 4 || state_tag == 7)) ==> result == 60
+//@ ensures (side_tag == 0 && state_tag == 5) ==> result == 32
+//@ ensures (side_tag == 1 && state_tag == 5) ==> result == 448
+//@ ensures (side_tag == 1 && state_tag == 4) ==> result == 384
+//@ ensures (side_tag == 1 && (state_tag == 0 || state_tag == 1 || state_tag == 2 || state_tag == 3 || state_tag == 7)) ==> result == 256
+//@ ensures (state_tag == 6 || state_tag == 8 || side_tag > 1) ==> result == 0
+pub fn delegation_state_next_mask(state_tag: u8, side_tag: u8) u16 {
+    if side_tag == 0 {
+        if state_tag == 0 {
+            return 62
+        }
+        if state_tag == 1 || state_tag == 3 || state_tag == 4 || state_tag == 7 {
+            return 60
+        }
+        if state_tag == 5 {
+            return 32
+        }
+        return 0
+    }
+    if side_tag == 1 {
+        if state_tag == 5 {
+            return 448
+        }
+        if state_tag == 4 {
+            return 384
+        }
+        if state_tag == 0 || state_tag == 1 || state_tag == 2 || state_tag == 3 || state_tag == 7 {
+            return 256
+        }
+        return 0
+    }
+    return 0
+}
+
+/// `BlockerKind` tags: `0=User, 1=Ticket, 2=Delegation, 3=Agent, 4=External, 5=Letter, 6=Turn`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_ref && (kind_tag == 0 || kind_tag == 1 || kind_tag == 2 || kind_tag == 5))
+pub fn delegation_blocker_ends_by_itself(kind_tag: u8, has_ref: bool) bool {
+    if !has_ref {
+        return false
+    }
+    return kind_tag == 0 || kind_tag == 1 || kind_tag == 2 || kind_tag == 5
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 2. epics/run.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures taken >= at_once ==> result == 0
+//@ ensures taken < at_once ==> result == at_once - taken
+pub fn epic_run_free_places(at_once: u32, taken: usize) usize {
+    let cap: usize = usize(at_once)
+    if taken >= cap {
+        return 0
+    }
+    return cap - taken
+}
+
+/// `stands_tag`: `0=Queued, 1=InWork, 2=InReview, 3=Aside, 4=NotMerged`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_parts && !is_held && !is_going && (stands_tag == 0 || stands_tag == 1) && !has_open_part)
+pub fn epic_run_ticket_is_whole(
+    has_parts: bool,
+    is_held: bool,
+    is_going: bool,
+    stands_tag: u8,
+    has_open_part: bool,
+) bool {
+    return (
+        has_parts && !is_held && !is_going && (stands_tag == 0 || stands_tag == 1) && !has_open_part
+    )
+}
+
+/// `EpicFacts::next_step` classifier:
+/// `0=EndClosed, 1=Held, 2=EndFinished, 3=Finish, 4=Start, 5=Going, 6=Waits, 7=Timed, 8=Stuck`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 8
+//@ ensures closed ==> result == 0
+//@ ensures (!closed && has_held_by) ==> result == 1
+//@ ensures (!closed && !has_held_by && open_empty) ==> result == 2
+//@ ensures (!closed && !has_held_by && !open_empty && has_whole) ==> result == 3
+//@ ensures (!closed && !has_held_by && !open_empty && !has_whole && has_ready && has_place) ==> result == 4
+pub fn epic_run_next_step_kind(
+    closed: bool,
+    has_held_by: bool,
+    open_empty: bool,
+    has_whole: bool,
+    has_ready: bool,
+    has_place: bool,
+    any_going: bool,
+    has_first_reset: bool,
+    only_times: bool,
+) u8 {
+    if closed {
+        return 0
+    }
+    if has_held_by {
+        return 1
+    }
+    if open_empty {
+        return 2
+    }
+    if has_whole {
+        return 3
+    }
+    if has_ready && has_place {
+        return 4
+    }
+    if any_going {
+        return 5
+    }
+    if has_first_reset && has_place {
+        return 6
+    }
+    if only_times {
+        return 7
+    }
+    return 8
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (step_kind == 0 || step_kind == 2 || step_kind == 3 || step_kind == 4 || (step_kind == 5 && any_can_merge))
+pub fn epic_run_is_next_by_itself(step_kind: u8, any_can_merge: bool) bool {
+    if step_kind == 0 || step_kind == 2 || step_kind == 3 || step_kind == 4 {
+        return true
+    }
+    if step_kind == 5 {
+        return any_can_merge
+    }
+    return false
+}
+
+/// Overflow-free `until_ms.saturating_sub(now_ms).div_ceil(60_000).max(1)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1
+//@ ensures until_ms <= now_ms ==> result == 1
+//@ ensures until_ms > now_ms ==> result == ((until_ms - now_ms - 1) / 60000) + 1
+pub fn epic_run_how_long_minutes(until_ms: u64, now_ms: u64) u64 {
+    if until_ms <= now_ms {
+        return 1
+    }
+    let diff: u64 = until_ms - now_ms
+    return ((diff - 1) / 60000) + 1
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 3. epics/ticket.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `TicketActivity` tags: `0=Working, 1=Queued, 2=TeamWorking, 3=WaitsForOthers, 4=NobodyOnIt, 5=Interrupted, 6=Other`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (activity_tag <= 3)
+pub fn epic_ticket_activity_is_live(activity_tag: u8) bool {
+    return activity_tag <= 3
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (waits_for_answer || has_inside || has_outside)
+pub fn epic_ticket_is_held(waits_for_answer: bool, has_inside: bool, has_outside: bool) bool {
+    return waits_for_answer || has_inside || has_outside
+}
+
+/// `stands_tag`: `0=Queued, 1=InWork, 2=InReview, 3=Aside, 4=NotMerged`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (stands_tag == 1 || stands_tag == 2) ==> (result <==> (activity_tag <= 3 && !has_turn_held))
+//@ ensures stands_tag == 4 ==> (result <==> !not_merged_failed)
+//@ ensures (stands_tag == 0 || stands_tag == 3 || stands_tag > 4) ==> !result
+pub fn epic_ticket_is_going(
+    stands_tag: u8,
+    activity_tag: u8,
+    has_turn_held: bool,
+    not_merged_failed: bool,
+) bool {
+    if stands_tag == 1 || stands_tag == 2 {
+        return epic_ticket_activity_is_live(activity_tag) && !has_turn_held
+    }
+    if stands_tag == 4 {
+        return !not_merged_failed
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures stands_tag == 0 ==> result
+//@ ensures stands_tag == 1 ==> (result <==> (activity_tag == 1 || activity_tag == 4))
+//@ ensures stands_tag >= 2 ==> !result
+pub fn epic_ticket_is_to_begin(stands_tag: u8, activity_tag: u8) bool {
+    if stands_tag == 0 {
+        return true
+    }
+    if stands_tag == 1 {
+        return activity_tag == 1 || activity_tag == 4
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (stands_tag == 1 && (!has_parts || is_going))
+pub fn epic_ticket_takes_place(stands_tag: u8, has_parts: bool, is_going: bool) bool {
+    return stands_tag == 1 && (!has_parts || is_going)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (stands_tag == 0 && !started_too_often && (!has_could_not_start || may_try) && !has_taken_back && !has_needs_word)
+pub fn epic_ticket_is_free(
+    stands_tag: u8,
+    started_too_often: bool,
+    has_could_not_start: bool,
+    may_try: bool,
+    has_taken_back: bool,
+    has_needs_word: bool,
+) bool {
+    return (
+        stands_tag == 0
+        && !started_too_often
+        && (!has_could_not_start || may_try)
+        && !has_taken_back
+        && !has_needs_word
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_time && (!time_has_come || !is_free || has_limit))
+pub fn epic_ticket_clock_holds(
+    has_time: bool,
+    time_has_come: bool,
+    is_free: bool,
+    has_limit: bool,
+) bool {
+    return has_time && (!time_has_come || !is_free || has_limit)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!locked && !has_parts && !is_held && is_free && !clock_holds)
+pub fn epic_ticket_could_start(
+    locked: bool,
+    has_parts: bool,
+    is_held: bool,
+    is_free: bool,
+    clock_holds: bool,
+) bool {
+    return !locked && !has_parts && !is_held && is_free && !clock_holds
+}
+
+/// First-stage trouble classifier for `RunTicket::trouble` (going/answer/turn_held/stands/circle/parts/in_work/locked/outside/held/clock).
+/// Returns: `0=Answer, 1=TurnHeld, 2=NotReviewed, 3=Review, 4=NotMerged, 5=Aside, 6=Circle,
+///           7=WaitsOutside, 8=Stopped, 9=Locked, 10=Clock, 11=CheckQueued, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 11 || result == 255
+//@ ensures is_going ==> result == 255
+//@ ensures (!is_going && waits_for_answer) ==> result == 0
+//@ ensures (!is_going && !waits_for_answer && has_turn_held) ==> result == 1
+pub fn epic_ticket_trouble_stage1(
+    is_going: bool,
+    waits_for_answer: bool,
+    has_turn_held: bool,
+    stands_tag: u8,
+    in_review_has_reviewer: bool,
+    aside_parked: bool,
+    has_circle: bool,
+) u8 {
+    if is_going {
+        return 255
+    }
+    if waits_for_answer {
+        return 0
+    }
+    if has_turn_held {
+        return 1
+    }
+    if stands_tag == 2 {
+        if in_review_has_reviewer {
+            return 2
+        }
+        return 3
+    }
+    if stands_tag == 4 {
+        return 4
+    }
+    if stands_tag == 3 && !aside_parked {
+        return 5
+    }
+    if has_circle {
+        return 6
+    }
+    return 11
+}
+
+/// Second-stage trouble classifier after stage1 returns `11`.
+/// Returns: `7=WaitsOutside, 8=Stopped, 9=Locked, 10=Clock, 11=CheckQueued, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 7 || result == 8 || result == 9 || result == 10 || result == 11 || result == 255
+pub fn epic_ticket_trouble_stage2(
+    stands_tag: u8,
+    has_parts: bool,
+    has_open_part: bool,
+    has_waits_outside: bool,
+    locked: bool,
+    is_held: bool,
+    clock_holds: bool,
+) u8 {
+    if has_parts {
+        if !has_open_part && has_waits_outside {
+            return 7
+        }
+        return 255
+    }
+    if stands_tag == 1 {
+        return 8
+    }
+    if locked {
+        return 9
+    }
+    if has_waits_outside {
+        return 7
+    }
+    if is_held {
+        return 255
+    }
+    if clock_holds {
+        return 10
+    }
+    return 11
+}
+
+/// Third-stage queued-ticket trouble classifier:
+/// Returns `12=TakenBack, 13=NeedsWord, 14=TooOften, 15=NotStarted, 16=Limit, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 12 || result == 13 || result == 14 || result == 15 || result == 16 || result == 255
+//@ ensures stands_tag != 0 ==> result == 255
+pub fn epic_ticket_trouble_queued(
+    stands_tag: u8,
+    has_taken_back: bool,
+    has_needs_word: bool,
+    started_too_often: bool,
+    has_could_not_start: bool,
+    may_try: bool,
+    has_limit: bool,
+) u8 {
+    if stands_tag != 0 {
+        return 255
+    }
+    if has_taken_back {
+        return 12
+    }
+    if has_needs_word {
+        return 13
+    }
+    if started_too_often {
+        return 14
+    }
+    if has_could_not_start && !may_try {
+        return 15
+    }
+    if has_limit {
+        return 16
+    }
+    return 255
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 4. epics/words.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Matches `"epic"`, `"epics"`, or UTF-8 prefix `\u{44d}\u{43f}\u{438}\u{43a}` followed by at most 3 UTF-8 scalar values.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures token.len() < 4 ==> !result
+pub fn epic_word_is_epic_token(token: []u8) bool {
+    if b15_eq_bytes(token, "epic".bytes()) || b15_eq_bytes(token, "epics".bytes()) {
+        return true
+    }
+    let n: usize = token.len()
+    if n < 8 {
+        return false
+    }
+    if (
+        token[0] != 209
+        || token[1] != 141
+        || token[2] != 208
+        || token[3] != 191
+        || token[4] != 208
+        || token[5] != 184
+        || token[6] != 208
+        || token[7] != 186
+    ) {
+        return false
+    }
+    var i: usize = 8
+    var chars: usize = 0
+    //@ invariant 8 <= i && i <= n && chars <= 3
+    //@ decreases n - i
+    for i < n {
+        if b15_utf8_is_lead(token[i]) {
+            if chars == 3 {
+                return false
+            }
+            chars += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Exact matcher for `epics/words.rs::MARKS` (`#`, `no`, `number`, `.`, `-`, U+2013, U+2116, and localized number word).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures token.len() == 0 ==> !result
+pub fn epic_word_is_mark(token: []u8) bool {
+    let n: usize = token.len()
+    if n == 1 {
+        let b: u8 = token[0]
+        return b == 35 || b == 46 || b == 45
+    }
+    if n == 2 {
+        return token[0] == 110 && token[1] == 111
+    }
+    if n == 3 {
+        // U+2013: E2 80 93; U+2116: E2 84 96
+        if token[0] == 226 && token[1] == 128 && token[2] == 147 {
+            return true
+        }
+        return token[0] == 226 && token[1] == 132 && token[2] == 150
+    }
+    if n == 6 {
+        return b15_eq_bytes(token, "number".bytes())
+    }
+    if n == 10 {
+        return (
+            token[0] == 208
+            && token[1] == 189
+            && token[2] == 208
+            && token[3] == 190
+            && token[4] == 208
+            && token[5] == 188
+            && token[6] == 208
+            && token[7] == 181
+            && token[8] == 209
+            && token[9] == 128
+        )
+    }
+    return false
+}
+
+/// Exact matcher for `epics/words.rs::BETWEEN` (`,`, `and`, `&`, `+`, `or`, `then`, plus 2-byte and 6-byte UTF-8 conjunctions).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures token.len() == 0 ==> !result
+pub fn epic_word_is_between(token: []u8) bool {
+    let n: usize = token.len()
+    if n == 1 {
+        let b: u8 = token[0]
+        return b == 44 || b == 38 || b == 43
+    }
+    if n == 2 {
+        if token[0] == 111 && token[1] == 114 {
+            return true
+        }
+        return token[0] == 208 && token[1] == 184
+    }
+    if n == 3 {
+        return b15_eq_bytes(token, "and".bytes())
+    }
+    if n == 4 {
+        return b15_eq_bytes(token, "then".bytes())
+    }
+    if n == 6 {
+        return (
+            token[0] == 208
+            && token[1] == 184
+            && token[2] == 208
+            && token[3] == 187
+            && token[4] == 208
+            && token[5] == 184
+        )
+    }
+    return false
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 5. sessions/place.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `EndOfTurn::begins_with`: `0=WholeSession, 1=CutSession, 2=Text`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (!has_session || !provider_matches) ==> result == 2
+//@ ensures (has_session && provider_matches && !goes_on && !cannot_branch) ==> result == 0
+//@ ensures (has_session && provider_matches && (goes_on || cannot_branch) && cuts && has_mark) ==> result == 1
+//@ ensures (has_session && provider_matches && (goes_on || cannot_branch) && (!cuts || !has_mark)) ==> result == 2
+pub fn session_fork_begins_with(
+    has_session: bool,
+    provider_matches: bool,
+    cannot_branch: bool,
+    cuts: bool,
+    has_mark: bool,
+    goes_on: bool,
+) u8 {
+    if !has_session || !provider_matches {
+        return 2
+    }
+    if !goes_on && !cannot_branch {
+        return 0
+    }
+    if cuts && has_mark {
+        return 1
+    }
+    return 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 6. sessions/types.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `ConversationLineageKind`: `0=Handover, 1=Compact, 2=FreshRestart, 3=Fork`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag <= 2)
+pub fn session_lineage_is_successor(kind_tag: u8) bool {
+    return kind_tag <= 2
+}
+
+/// `BriefSource`: `0=Written, 1=Given, 2=Transcript, 3=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures source_tag == 1 ==> result
+//@ ensures (source_tag == 0 || source_tag == 2) ==> (result <==> something_was_said)
+//@ ensures source_tag >= 3 ==> !result
+pub fn session_brief_hands_over(source_tag: u8, something_was_said: bool) bool {
+    if source_tag == 1 {
+        return true
+    }
+    if source_tag == 0 || source_tag == 2 {
+        return something_was_said
+    }
+    return false
+}
+
+/// `SessionChangeState`: `0=Parked, 1=Writing, 2=Starting, 3=Completed, 4=Cancelled, 5=Failed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 0 || state_tag == 1)
+pub fn session_change_is_pending(state_tag: u8) bool {
+    return state_tag == 0 || state_tag == 1
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 7. teams/types.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_provider || has_model)
+pub fn team_retry_has_fallback(has_provider: bool, has_model: bool) bool {
+    return has_provider || has_model
+}
+
+/// `TeamNodeKind::Agent == 4`, `HandoffMode::Manual == 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 4 && handoff_tag == 1)
+pub fn team_node_is_accepted_by_person(kind_tag: u8, handoff_tag: u8) bool {
+    return kind_tag == 4 && handoff_tag == 1
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_policy && trigger_matched && attempts < max_attempts)
+pub fn team_node_may_repeat(
+    has_policy: bool,
+    trigger_matched: bool,
+    attempts: usize,
+    max_attempts: u32,
+) bool {
+    return has_policy && trigger_matched && attempts < usize(max_attempts)
+}
+
+/// `TeamScope`: `0=Global, 1=Folder, 2=Project`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((scope_tag == 0 && !has_folder && !has_project) || (scope_tag == 1 && has_folder && !has_project) || (scope_tag == 2 && !has_folder && has_project))
+pub fn team_scope_valid(scope_tag: u8, has_folder: bool, has_project: bool) bool {
+    if scope_tag == 0 {
+        return !has_folder && !has_project
+    }
+    if scope_tag == 1 {
+        return has_folder && !has_project
+    }
+    if scope_tag == 2 {
+        return !has_folder && has_project
+    }
+    return false
+}
+
+const B15_HALF_CENT_UNITS: u64 = 5000000000
+
+/// `RunSpend::warning`: returns `0` when no warning applies (`budget_cents == 0 || units_cents < budget_cents`),
+/// else the rounded displayed cents (`>= 1`, saturating at `u64.MAX`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (budget_cents == 0 || units_cents < budget_cents) ==> result == 0
+//@ ensures (budget_cents > 0 && units_cents >= budget_cents) ==> result >= 1
+pub fn team_run_spend_shown_cents(
+    units_cents: u64,
+    units_rem: u64,
+    budget_cents: u32,
+    partial: bool,
+) u64 {
+    if budget_cents == 0 || units_cents < u64(budget_cents) {
+        return 0
+    }
+    if !partial && units_rem >= B15_HALF_CENT_UNITS {
+        if units_cents == u64.MAX {
+            return u64.MAX
+        }
+        return units_cents + 1
+    }
+    return units_cents
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 8. teams/flags.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `EdgeConditionMode`: `0=All, 1=Any`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures mode_tag == 0 ==> result == test_count
+//@ ensures mode_tag != 0 ==> result == 1
+pub fn team_edge_cond_specificity(mode_tag: u8, test_count: usize) usize {
+    if mode_tag == 0 {
+        return test_count
+    }
+    return 1
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures mode_tag == 0 ==> (result <==> (total_tests > 0 && matched_tests == total_tests))
+//@ ensures mode_tag == 1 ==> (result <==> (matched_tests > 0))
+//@ ensures mode_tag > 1 ==> !result
+pub fn team_edge_cond_holds(mode_tag: u8, total_tests: usize, matched_tests: usize) bool {
+    if mode_tag == 0 {
+        return total_tests > 0 && matched_tests == total_tests
+    }
+    if mode_tag == 1 {
+        return matched_tests > 0
+    }
+    return false
+}
+
+/// ASCII case-insensitive bool literal classifier for `FlagValue::canonical_value`:
+/// `0=false, 1=true, 2=neither`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (trimmed.len() != 4 && trimmed.len() != 5) ==> result == 2
+pub fn team_flag_text_bool_tag(trimmed: []u8) u8 {
+    if b15_eq_lower_bytes(trimmed, "true".bytes()) {
+        return 1
+    }
+    if b15_eq_lower_bytes(trimmed, "false".bytes()) {
+        return 0
+    }
+    return 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 9. teams/lead.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+const B15_LEAD_BUSY_MS: u64 = 600000
+
+/// `LeadAnswers`: `0=Nothing, 1=Questions, 2=All`; `TeamNodeKind::Await == 3`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures node_kind_tag == 3 ==> (result <==> answers_tag == 2)
+//@ ensures node_kind_tag != 3 ==> (result <==> (answers_tag == 1 || answers_tag == 2))
+pub fn team_lead_answers_covers(answers_tag: u8, node_kind_tag: u8) bool {
+    if node_kind_tag == 3 {
+        return answers_tag == 2
+    }
+    return answers_tag == 1 || answers_tag == 2
+}
+
+/// `LeadState`: `0=Asked, 1=Silent, 2=Answered, 3=IssuerAnswered`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_part && state_tag == expected_tag)
+pub fn team_lead_part_state_matches(has_part: bool, state_tag: u8, expected_tag: u8) bool {
+    return has_part && state_tag == expected_tag
+}
+
+/// `LeadNews`: `0=Lost, 1=OnItsWay, 2=BeingRead, 3=Read`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !is_there ==> result
+//@ ensures (is_there && step_goes_on) ==> !result
+//@ ensures (is_there && !step_goes_on && (news_tag == 0 || news_tag == 3)) ==> result
+//@ ensures (is_there && !step_goes_on && news_tag == 2) ==> !result
+//@ ensures (is_there && !step_goes_on && news_tag == 1) ==> (result <==> (now_ms >= since_ms && now_ms - since_ms >= B15_LEAD_BUSY_MS))
+pub fn team_lead_calls_person(
+    is_there: bool,
+    step_goes_on: bool,
+    news_tag: u8,
+    since_ms: u64,
+    now_ms: u64,
+) bool {
+    if !is_there {
+        return true
+    }
+    if step_goes_on {
+        return false
+    }
+    if news_tag == 0 || news_tag == 3 {
+        return true
+    }
+    if news_tag == 2 {
+        return false
+    }
+    if news_tag == 1 {
+        return now_ms >= since_ms && now_ms - since_ms >= B15_LEAD_BUSY_MS
+    }
+    return false
+}
+
+/// `seen_by_person` per-attempt mask predicate: waits for answer and lead is present & not `Silent (1)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (waits_for_answer && has_lead && lead_state_tag != 1)
+pub fn team_lead_attempt_hides_wait(
+    waits_for_answer: bool,
+    has_lead: bool,
+    lead_state_tag: u8,
+) bool {
+    return waits_for_answer && has_lead && lead_state_tag != 1
+}
+
+/// `seen_by_person` run state override: `TeamRunState::AwaitingInput == 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (run_state_tag == 1 && !has_standing_step)
+pub fn team_lead_run_appears_running(run_state_tag: u8, has_standing_step: bool) bool {
+    return run_state_tag == 1 && !has_standing_step
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 10. teams/linter.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+const B15_MAX_EXTRA_CYCLES: u32 = 10
+const B15_MAX_RETRY_ATTEMPTS: u32 = 12
+
+/// 4-bit team header lint error mask:
+/// bit 0 (1): `team.name_empty`, bit 1 (2): `team.run_budget_zero`,
+/// bit 2 (4): `graph.max_cycles_zero`, bit 3 (8): `graph.extra_cycles_too_many`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15
+//@ ensures ((result % 2) == 1) <==> name_blank
+//@ ensures (((result / 2) % 2) == 1) <==> (has_budget && budget_cents == 0)
+//@ ensures (((result / 4) % 2) == 1) <==> (max_cycles == 0)
+//@ ensures (((result / 8) % 2) == 1) <==> (extra_cycles > B15_MAX_EXTRA_CYCLES)
+pub fn team_lint_header_flags(
+    name_blank: bool,
+    has_budget: bool,
+    budget_cents: u32,
+    max_cycles: u32,
+    extra_cycles: u32,
+) u8 {
+    var mask: u8 = 0
+    if name_blank {
+        mask = mask + 1
+    }
+    if has_budget && budget_cents == 0 {
+        mask = mask + 2
+    }
+    if max_cycles == 0 {
+        mask = mask + 4
+    }
+    if extra_cycles > B15_MAX_EXTRA_CYCLES {
+        mask = mask + 8
+    }
+    return mask
+}
+
+/// 3-bit edge lint mask: bit 0 (1): `unknown_endpoint`, bit 1 (2): `start_incoming`, bit 2 (4): `self_loop`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7
+//@ ensures ((result % 2) == 1) <==> (!from_valid || !to_valid)
+//@ ensures (((result / 2) % 2) == 1) <==> to_is_start
+//@ ensures (((result / 4) % 2) == 1) <==> self_loop
+pub fn team_lint_edge_flags(
+    from_valid: bool,
+    to_valid: bool,
+    to_is_start: bool,
+    self_loop: bool,
+) u8 {
+    var mask: u8 = 0
+    if !from_valid || !to_valid {
+        mask = mask + 1
+    }
+    if to_is_start {
+        mask = mask + 2
+    }
+    if self_loop {
+        mask = mask + 4
+    }
+    return mask
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (outgoing_count == 1 && !first_has_condition)
+pub fn team_lint_start_outgoing_ok(outgoing_count: usize, first_has_condition: bool) bool {
+    return outgoing_count == 1 && !first_has_condition
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (max_attempts >= 1 && max_attempts <= B15_MAX_RETRY_ATTEMPTS && has_triggers && !check_failed_without_check)
+pub fn team_lint_retry_policy_valid(
+    max_attempts: u32,
+    has_triggers: bool,
+    check_failed_without_check: bool,
+) bool {
+    return (
+        max_attempts >= 1
+        && max_attempts <= B15_MAX_RETRY_ATTEMPTS
+        && has_triggers
+        && !check_failed_without_check
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!assigns_branches || open_edge_count >= 2)
+pub fn team_lint_assigns_branches_valid(assigns_branches: bool, open_edge_count: usize) bool {
+    return !assigns_branches || open_edge_count >= 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 11. teams/linter_warnings.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `TeamNodeKind::Group == 2`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_reachable && node_kind_tag != 2 && !is_reachable)
+pub fn team_warn_unreachable(has_reachable: bool, node_kind_tag: u8, is_reachable: bool) bool {
+    return has_reachable && node_kind_tag != 2 && !is_reachable
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (conditional_count > 0 && open_count == 0)
+pub fn team_warn_no_fallback(conditional_count: usize, open_count: usize) bool {
+    return conditional_count > 0 && open_count == 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (writer_slot_count >= 2)
+pub fn team_warn_shared_tree_needed(writer_slot_count: usize) bool {
+    return writer_slot_count >= 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 12. json_numbers_teams.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Discriminates Team flag commands:
+/// `1 = team.save | mcp.team_save`, `2 = team.run.accept_step | mcp.team_complete_step`, `0 = other`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn team_flag_command_kind(kind: []u8) u8 {
+    if b15_eq_bytes(kind, "team.save".bytes()) || b15_eq_bytes(kind, "mcp.team_save".bytes()) {
+        return 1
+    }
+    if (
+        b15_eq_bytes(kind, "team.run.accept_step".bytes())
+        || b15_eq_bytes(kind, "mcp.team_complete_step".bytes())
+    ) {
+        return 2
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 13. notices/mod.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+const B15_NOTICE_MAX_UTF16: usize = 300
+const B15_NOTICE_LATE_MS: u64 = 30000
+const B15_NOTICE_TOLD_APART: usize = 3
+
+/// HM-84 `agent_notice_message` UTF-16 length verdict: `0=empty, 1=ok, 2=too_long`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures utf16_len == 0 ==> result == 0
+//@ ensures (utf16_len >= 1 && utf16_len <= B15_NOTICE_MAX_UTF16) ==> result == 1
+//@ ensures utf16_len > B15_NOTICE_MAX_UTF16 ==> result == 2
+pub fn notice_utf16_len_verdict(utf16_len: usize) u8 {
+    if utf16_len == 0 {
+        return 0
+    }
+    if utf16_len <= B15_NOTICE_MAX_UTF16 {
+        return 1
+    }
+    return 2
+}
+
+/// `NoticePlace` tags: `0=Agent, 1=Run, 2=Epic, 3=Commands, 4=Automations, 5=Lessons, 6=Limits, 7=OpenSpace`.
+/// Returns `1=agents, 2=automations, 0=other`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (place_tag == 0 || place_tag == 1) ==> result == 1
+//@ ensures place_tag == 4 ==> result == 2
+//@ ensures (place_tag != 0 && place_tag != 1 && place_tag != 4) ==> result == 0
+pub fn notice_place_group(place_tag: u8) u8 {
+    if place_tag == 0 || place_tag == 1 {
+        return 1
+    }
+    if place_tag == 4 {
+        return 2
+    }
+    return 0
+}
+
+/// HM-86 overflow-free late-arrival check (`>= 30_000` ms).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_since && now_ms >= since_ms && now_ms - since_ms >= B15_NOTICE_LATE_MS)
+pub fn notice_is_too_long(has_since: bool, since_ms: u64, now_ms: u64) bool {
+    return has_since && now_ms >= since_ms && now_ms - since_ms >= B15_NOTICE_LATE_MS
+}
+
+/// HM-88 bundle threshold: more than 3 notices of a group are bundled together.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (count > B15_NOTICE_TOLD_APART)
+pub fn notice_should_bundle(count: usize) bool {
+    return count > B15_NOTICE_TOLD_APART
+}
+
+/// `ToldNews::waiting_among` per-item decision: `telling_tag`: `0=Once, 1=WhileItLasts, 2=Never`.
+/// Returns `0=drop_to_known, 1=emit_waiting, 2=hold_pending`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (is_first_look || telling_tag == 2 || is_too_long_unheard) ==> result == 0
+//@ ensures (!is_first_look && telling_tag != 2 && !is_too_long_unheard && is_heard) ==> result == 1
+//@ ensures (!is_first_look && telling_tag != 2 && !is_too_long_unheard && !is_heard) ==> result == 2
+pub fn notice_waiting_action(
+    is_first_look: bool,
+    telling_tag: u8,
+    is_too_long_unheard: bool,
+    is_heard: bool,
+) u8 {
+    if is_first_look || telling_tag == 2 || is_too_long_unheard {
+        return 0
+    }
+    if is_heard {
+        return 1
+    }
+    return 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 14. notices/settings.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `NoticeSound`: `0=All, 1=NeedsYou, 2=None`; `NoticeKind`: `0=NeedsYou, 1=Finished, 2=Command, 3=Limit`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sound_tag == 0 ==> result
+//@ ensures sound_tag == 1 ==> (result <==> kind_tag == 0)
+//@ ensures sound_tag >= 2 ==> !result
+pub fn notice_sound_is_heard(sound_tag: u8, kind_tag: u8) bool {
+    if sound_tag == 0 {
+        return true
+    }
+    if sound_tag == 1 {
+        return kind_tag == 0
+    }
+    return false
+}
+
+/// Exact key lookup for `NoticeSettings::is_set`: `0..=11` or `255`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 11 || result == 255
+pub fn notice_setting_key_tag(key: []u8) u8 {
+    if b15_eq_bytes(key, "without_windows".bytes()) {
+        return 0
+    }
+    if b15_eq_bytes(key, "needs_you".bytes()) {
+        return 1
+    }
+    if b15_eq_bytes(key, "finished".bytes()) {
+        return 2
+    }
+    if b15_eq_bytes(key, "commands".bytes()) {
+        return 3
+    }
+    if b15_eq_bytes(key, "limits".bytes()) {
+        return 4
+    }
+    if b15_eq_bytes(key, "limits_at".bytes()) {
+        return 5
+    }
+    if b15_eq_bytes(key, "limits_by_window".bytes()) {
+        return 6
+    }
+    if b15_eq_bytes(key, "sound".bytes()) {
+        return 7
+    }
+    if b15_eq_bytes(key, "focus".bytes()) {
+        return 8
+    }
+    if b15_eq_bytes(key, "when".bytes()) {
+        return 9
+    }
+    if b15_eq_bytes(key, "quiet_hours".bytes()) {
+        return 10
+    }
+    if b15_eq_bytes(key, "questions_pass".bytes()) {
+        return 11
+    }
+    return 255
+}
+
+/// Returns `percents.len()` iff every percent is in `1..=100`, else the first invalid index.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= percents.len()
+//@ ensures (result == percents.len()) <==> (forall i in 0..<percents.len(): percents[i] >= 1 && percents[i] <= 100)
+pub fn notice_percents_first_invalid(percents: []u8) usize {
+    let n: usize = percents.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant forall j in 0..<i: percents[j] >= 1 && percents[j] <= 100
+    //@ decreases n - i
+    for i < n {
+        let p: u8 = percents[i]
+        if p < 1 || p > 100 {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+
+/// Returns `days.len()` iff every day is in `0..=6`, else the first invalid index (`< days.len()`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= days.len()
+//@ ensures (result == days.len()) <==> (forall i in 0..<days.len(): days[i] <= 6)
+pub fn notice_quiet_days_first_invalid(days: []u8) usize {
+    let n: usize = days.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant forall j in 0..<i: days[j] <= 6
+    //@ decreases n - i
+    for i < n {
+        if days[i] > 6 {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+
+/// `NoticeRules::is_quiet`: `when_tag`: `0=Always, 1=Focus, 2=Hours, 3=Never`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures when_tag == 0 ==> !result
+//@ ensures when_tag == 1 ==> (result <==> focus)
+//@ ensures when_tag == 2 ==> (result <==> in_quiet_hours)
+//@ ensures when_tag >= 3 ==> result
+pub fn notice_rules_is_quiet(when_tag: u8, focus: bool, in_quiet_hours: bool) bool {
+    if when_tag == 0 {
+        return false
+    }
+    if when_tag == 1 {
+        return focus
+    }
+    if when_tag == 2 {
+        return in_quiet_hours
+    }
+    return true
+}
+
+/// `NoticeRules::announce`: combines per-kind toggle, `questions_pass` override, and quiet state.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !kind_is_on ==> !result
+//@ ensures result <==> (kind_is_on && ((kind_tag == 0 && questions_pass) || !is_quiet))
+pub fn notice_rules_announce(
+    kind_tag: u8,
+    kind_is_on: bool,
+    questions_pass: bool,
+    is_quiet: bool,
+) bool {
+    if !kind_is_on {
+        return false
+    }
+    if kind_tag == 0 && questions_pass {
+        return true
+    }
+    return !is_quiet
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 15. backlog/folder_setup_types.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Returns `0..=15` for ASCII hex digits, or `255` otherwise.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15 || result == 255
+//@ ensures (b >= 48 && b <= 57) ==> result == b - 48
+//@ ensures (b >= 97 && b <= 102) ==> result == b - 87
+//@ ensures (b >= 65 && b <= 70) ==> result == b - 55
+pub fn setup_hex_nibble(b: u8) u8 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    return 255
+}
+
+/// `EncodedPath::from_key` validator: `"u:<anything>"` or `"x:<even-length ASCII hex>"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures key.len() < 2 ==> !result
+pub fn setup_encoded_path_key_valid(key: []u8) bool {
+    let n: usize = key.len()
+    if n < 2 {
+        return false
+    }
+    if key[1] != 58 {
+        return false
+    }
+    if key[0] == 117 {
+        return true
+    }
+    if key[0] != 120 {
+        return false
+    }
+    let hex_len: usize = n - 2
+    if hex_len % 2 != 0 {
+        return false
+    }
+    var i: usize = 2
+    //@ invariant 2 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        if setup_hex_nibble(key[i]) == 255 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `FileFingerprint::is_comparable_leaf`: `kind_tag`: `0=Regular, 1=Symlink, 2=Directory, 3=Special, 4=Missing`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((kind_tag == 0 || kind_tag == 1) && has_digest && !has_unsupported)
+pub fn setup_fingerprint_is_comparable_leaf(
+    kind_tag: u8,
+    has_digest: bool,
+    has_unsupported: bool,
+) bool {
+    return (kind_tag == 0 || kind_tag == 1) && has_digest && !has_unsupported
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 16. backlog/folder_setup_ledger.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!has_hold && !writer_epoch_open && undecided_count == 0 && retained_originals_count == 0 && !legacy_unknown && !corrupt_ledger && unknown_reason_count == 0 && custody_count == 0)
+pub fn setup_provenance_is_clear(
+    has_hold: bool,
+    writer_epoch_open: bool,
+    undecided_count: usize,
+    retained_originals_count: usize,
+    legacy_unknown: bool,
+    corrupt_ledger: bool,
+    unknown_reason_count: usize,
+    custody_count: usize,
+) bool {
+    return (
+        !has_hold
+        && !writer_epoch_open
+        && undecided_count == 0
+        && retained_originals_count == 0
+        && !legacy_unknown
+        && !corrupt_ledger
+        && unknown_reason_count == 0
+        && custody_count == 0
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (fresh_never_started && !writer_epoch_open && !legacy_unknown && !legacy_untagged_empty && !is_corrupt && unknown_reason_count == 0 && entry_count == 0 && custody_count == 0)
+pub fn setup_ledger_is_fresh_clean(
+    fresh_never_started: bool,
+    writer_epoch_open: bool,
+    legacy_unknown: bool,
+    legacy_untagged_empty: bool,
+    is_corrupt: bool,
+    unknown_reason_count: usize,
+    entry_count: usize,
+    custody_count: usize,
+) bool {
+    return (
+        fresh_never_started
+        && !writer_epoch_open
+        && !legacy_unknown
+        && !legacy_untagged_empty
+        && !is_corrupt
+        && unknown_reason_count == 0
+        && entry_count == 0
+        && custody_count == 0
+    )
+}
+
+/// `TrackedEntryKind`: `0=Preexisting, 1=Undecided, 2=CertifiedArtifact, 3=OrdinaryWork, 4=LegacyUnknown`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (retained_original || kind_tag == 1 || kind_tag == 4)
+pub fn setup_ledger_entry_blocks(kind_tag: u8, retained_original: bool) bool {
+    return retained_original || kind_tag == 1 || kind_tag == 4
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (undecided_count > 0 || retained_originals_count > 0 || legacy_unknown || legacy_untagged_empty || is_corrupt || unknown_reason_count > 0)
+pub fn setup_ledger_has_hold(
+    undecided_count: usize,
+    retained_originals_count: usize,
+    legacy_unknown: bool,
+    legacy_untagged_empty: bool,
+    is_corrupt: bool,
+    unknown_reason_count: usize,
+) bool {
+    return (
+        undecided_count > 0
+        || retained_originals_count > 0
+        || legacy_unknown
+        || legacy_untagged_empty
+        || is_corrupt
+        || unknown_reason_count > 0
+    )
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 17. backlog/next.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!has_held_by && !locked && !started_too_often && !has_could_not_start && !has_parts && !has_waiting_epic)
+pub fn backlog_queued_is_ready(
+    has_held_by: bool,
+    locked: bool,
+    started_too_often: bool,
+    has_could_not_start: bool,
+    has_parts: bool,
+    has_waiting_epic: bool,
+) bool {
+    return (
+        !has_held_by
+        && !locked
+        && !started_too_often
+        && !has_could_not_start
+        && !has_parts
+        && !has_waiting_epic
+    )
+}
+
+/// `epic_waits_for` column action: `0=done (clear), 1=pending (append wait), 2=other (keep blockers)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn backlog_epic_column_action(slug: []u8) u8 {
+    if b15_eq_bytes(slug, "done".bytes()) {
+        return 0
+    }
+    if b15_eq_bytes(slug, "pending".bytes()) {
+        return 1
+    }
+    return 2
+}
+
+/// `WhyNotNext` precedence:
+/// `0=NothingWaits, 1=Blocked, 2=Locked, 3=EpicWaits, 4=StartedTooOften, 5=CouldNotStart, 6=OnlySplitTickets`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures has_blocked ==> result == 1
+//@ ensures (!has_blocked && has_locked) ==> result == 2
+//@ ensures (!has_blocked && !has_locked && has_waiting_epics) ==> result == 3
+//@ ensures (!has_blocked && !has_locked && !has_waiting_epics && has_started_too_often) ==> result == 4
+//@ ensures (!has_blocked && !has_locked && !has_waiting_epics && !has_started_too_often && has_could_not_start) ==> result == 5
+//@ ensures (!has_blocked && !has_locked && !has_waiting_epics && !has_started_too_often && !has_could_not_start && has_split) ==> result == 6
+//@ ensures (!has_blocked && !has_locked && !has_waiting_epics && !has_started_too_often && !has_could_not_start && !has_split) ==> result == 0
+pub fn backlog_why_not_next(
+    has_blocked: bool,
+    has_locked: bool,
+    has_waiting_epics: bool,
+    has_started_too_often: bool,
+    has_could_not_start: bool,
+    has_split: bool,
+) u8 {
+    if has_blocked {
+        return 1
+    }
+    if has_locked {
+        return 2
+    }
+    if has_waiting_epics {
+        return 3
+    }
+    if has_started_too_often {
+        return 4
+    }
+    if has_could_not_start {
+        return 5
+    }
+    if has_split {
+        return 6
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 18. backlog/types.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `BacklogTask::responsible_agent`: `0=none, 1=reviewer, 2=worker`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures is_in_review ==> (result == 1 <==> has_reviewer)
+//@ ensures is_in_review ==> (result == 0 <==> !has_reviewer)
+//@ ensures !is_in_review ==> (result == 2 <==> (starts_work && has_worker))
+//@ ensures !is_in_review ==> (result == 0 <==> (!starts_work || !has_worker))
+pub fn backlog_responsible_role(
+    is_in_review: bool,
+    starts_work: bool,
+    has_reviewer: bool,
+    has_worker: bool,
+) u8 {
+    if is_in_review {
+        if has_reviewer {
+            return 1
+        }
+        return 0
+    }
+    if starts_work && has_worker {
+        return 2
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 19. triggers/types.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `TriggerKind`: `0=Schedule, 1=Quota, 2=Webhook, 3=Arrival, 4=Manual, 5=Launch, 6=AgentClosed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 2 || kind_tag == 3 || kind_tag == 6)
+pub fn trigger_kind_waits_for_events(kind_tag: u8) bool {
+    return kind_tag == 2 || kind_tag == 3 || kind_tag == 6
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 0 && is_once && !has_next_run)
+pub fn trigger_is_over(kind_tag: u8, is_once: bool, has_next_run: bool) bool {
+    return kind_tag == 0 && is_once && !has_next_run
+}
+
+/// `scope_tag`: `0=Project, 1=Global`; `exec_tag`: `0=None, 1=PersonalAssistant, 2=NewChat`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures scope_tag == 1 ==> (result <==> exec_tag != 2)
+//@ ensures scope_tag == 0 ==> (result <==> exec_tag == 1)
+//@ ensures scope_tag > 1 ==> !result
+pub fn trigger_is_for_assistant(scope_tag: u8, exec_tag: u8) bool {
+    if scope_tag == 1 {
+        return exec_tag != 2
+    }
+    if scope_tag == 0 {
+        return exec_tag == 1
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!is_assistant && (has_agent || has_role || targets_coordinator))
+pub fn trigger_starts_agent(
+    is_assistant: bool,
+    has_agent: bool,
+    has_role: bool,
+    targets_coordinator: bool,
+) bool {
+    return !is_assistant && (has_agent || has_role || targets_coordinator)
+}
+
+/// `TriggerDefinition::stands_still`: `0=ok, 1=paused, 2=was_paused`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures has_paused ==> result == 1
+//@ ensures (!has_paused && has_resumed && at_ms < resumed_at_ms) ==> result == 2
+//@ ensures (!has_paused && (!has_resumed || at_ms >= resumed_at_ms)) ==> result == 0
+pub fn trigger_stands_still(
+    has_paused: bool,
+    has_resumed: bool,
+    resumed_at_ms: u64,
+    at_ms: u64,
+) u8 {
+    if has_paused {
+        return 1
+    }
+    if has_resumed && at_ms < resumed_at_ms {
+        return 2
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 2 || (kind_tag == 3 && is_idea_arrival))
+pub fn trigger_reads_foreign_text(kind_tag: u8, is_idea_arrival: bool) bool {
+    return kind_tag == 2 || (kind_tag == 3 && is_idea_arrival)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 20. triggers/built_in.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `BuiltInTrigger::parse`: `0=LearningLoop ("learning_loop")`, `255=none`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 0 || result == 255
+pub fn trigger_built_in_parse(word: []u8) u8 {
+    if b15_eq_bytes(word, "learning_loop".bytes()) {
+        return 0
+    }
+    return 255
+}
+
+/// Exact membership in `triggers/built_in.rs::OF_THE_PERSON`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn trigger_built_in_field_editable(field: []u8) bool {
+    return (
+        b15_eq_bytes(field, "enabled".bytes())
+        || b15_eq_bytes(field, "schedule".bytes())
+        || b15_eq_bytes(field, "catch_up".bytes())
+        || b15_eq_bytes(field, "active_hours".bytes())
+        || b15_eq_bytes(field, "provider".bytes())
+        || b15_eq_bytes(field, "model".bytes())
+        || b15_eq_bytes(field, "reasoning_effort".bytes())
+        || b15_eq_bytes(field, "notify_on_start".bytes())
+        || b15_eq_bytes(field, "pause_after_failures".bytes())
+    )
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 21. triggers/filter.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `triggers/filter.rs::Operator`: `0===, 1=!=, 2=contains, 3=startsWith, 4=endsWith, 5=added, 255=unknown`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5 || result == 255
+pub fn trigger_filter_operator(word: []u8) u8 {
+    if b15_eq_bytes(word, "==".bytes()) {
+        return 0
+    }
+    if b15_eq_bytes(word, "!=".bytes()) {
+        return 1
+    }
+    if b15_eq_bytes(word, "contains".bytes()) {
+        return 2
+    }
+    if b15_eq_bytes(word, "startsWith".bytes()) {
+        return 3
+    }
+    if b15_eq_bytes(word, "endsWith".bytes()) {
+        return 4
+    }
+    if b15_eq_bytes(word, "added".bytes()) {
+        return 5
+    }
+    return 255
+}
+
+/// Filter boolean joint classifier: `0=none, 1=&&, 2=||`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures quoted ==> result == 0
+pub fn trigger_filter_joint(quoted: bool, word: []u8) u8 {
+    if quoted {
+        return 0
+    }
+    if b15_eq_bytes(word, "&&".bytes()) {
+        return 1
+    }
+    if b15_eq_bytes(word, "||".bytes()) {
+        return 2
+    }
+    return 0
+}
+
+/// Missing-field semantics: only `Differs (1)` holds when field is absent.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (op_tag == 1)
+pub fn trigger_filter_missing_holds(op_tag: u8) bool {
+    return op_tag == 1
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 22. knowledge/mcp_servers.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+const B15_MCP_MAX_NAME: usize = 64
+
+/// Strips leading `'-'` bytes and checks ASCII lowercase match against `auth`, `authorization`, `signature`, `sig`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn mcp_key_is_private_extra(name: []u8) bool {
+    let n: usize = name.len()
+    var start: usize = 0
+    //@ invariant start <= n
+    //@ decreases n - start
+    for start < n && name[start] == 45 {
+        start += 1
+    }
+    let trimmed: []u8 = name[start..<n]
+    return (
+        b15_eq_lower_bytes(trimmed, "auth".bytes())
+        || b15_eq_lower_bytes(trimmed, "authorization".bytes())
+        || b15_eq_lower_bytes(trimmed, "signature".bytes())
+        || b15_eq_lower_bytes(trimmed, "sig".bytes())
+    )
+}
+
+/// `check_name`: `0=ok, 1=invalid_chars_or_len, 2=reserved_prefix ("agentsquarters")`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (name.len() == 0 || name.len() > B15_MCP_MAX_NAME) ==> result == 1
+pub fn mcp_server_name_check(name: []u8) u8 {
+    let n: usize = name.len()
+    if n == 0 || n > B15_MCP_MAX_NAME {
+        return 1
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = name[i]
+        if !b15_is_alnum(b) && b != 45 && b != 95 {
+            return 1
+        }
+        i += 1
+    }
+    if b15_starts_with_lower(name, "agentsquarters".bytes()) {
+        return 2
+    }
+    return 0
+}
+
+/// `is_shell_name`: does not begin with ASCII digit, and every byte is ASCII alnum or `'_'`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (name.len() > 0 && name[0] >= 48 && name[0] <= 57) ==> !result
+pub fn mcp_is_shell_name(name: []u8) bool {
+    let n: usize = name.len()
+    if n > 0 && b15_is_digit(name[0]) {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = name[i]
+        if !b15_is_alnum(b) && b != 95 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b15_is_http_token_byte(b: u8) bool {
+    if b15_is_alnum(b) {
+        return true
+    }
+    return (
+        b == 33
+        || b == 35
+        || b == 36
+        || b == 37
+        || b == 38
+        || b == 39
+        || b == 42
+        || b == 43
+        || b == 45
+        || b == 46
+        || b == 94
+        || b == 95
+        || b == 96
+        || b == 124
+        || b == 126
+    )
+}
+
+/// Validates RFC 7230 HTTP header token name and header value free of CR/LF/NUL.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() == 0 ==> !result
+pub fn mcp_is_http_header_valid(name: []u8, value: []u8) bool {
+    let nn: usize = name.len()
+    if nn == 0 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= nn
+    //@ decreases nn - i
+    for i < nn {
+        if !b15_is_http_token_byte(name[i]) {
+            return false
+        }
+        i += 1
+    }
+    let vn: usize = value.len()
+    var j: usize = 0
+    //@ invariant j <= vn
+    //@ decreases vn - j
+    for j < vn {
+        let b: u8 = value[j]
+        if b == 13 || b == 10 || b == 0 {
+            return false
+        }
+        j += 1
+    }
+    return true
+}
+
+/// Validates ASCII-control/whitespace-free `http://` or `https://` URL with non-empty host.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures url.len() <= 7 ==> !result
+pub fn mcp_is_http_url_valid(url: []u8) bool {
+    let n: usize = url.len()
+    var host_start: usize = 0
+    if b15_starts_with(url, "https://".bytes()) {
+        host_start = 8
+    } else if b15_starts_with(url, "http://".bytes()) {
+        host_start = 7
+    } else {
+        return false
+    }
+    if host_start >= n {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = url[i]
+        if b <= 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `McpTransport` kind parser: `0=Http, 1=Sse, 255=unknown`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_kind ==> result == 0
+//@ ensures result == 0 || result == 1 || result == 255
+pub fn mcp_transport_kind(has_kind: bool, kind: []u8) u8 {
+    if !has_kind {
+        return 0
+    }
+    if (
+        b15_eq_bytes(kind, "http".bytes())
+        || b15_eq_bytes(kind, "streamable-http".bytes())
+        || b15_eq_bytes(kind, "streamable_http".bytes())
+    ) {
+        return 0
+    }
+    if b15_eq_bytes(kind, "sse".bytes()) {
+        return 1
+    }
+    return 255
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 23. knowledge/mod.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `is_windows_drive_path`: `len >= 2 && is_ascii_alpha(path[0]) && path[1] == ':'`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures path.len() < 2 ==> !result
+//@ ensures path.len() >= 2 ==> (result <==> (b15_is_alpha(path[0]) && path[1] == 58))
+pub fn knowledge_is_windows_drive_path(path: []u8) bool {
+    return path.len() >= 2 && b15_is_alpha(path[0]) && path[1] == 58
+}
+
+/// `validate_agent_profile` working directory validator on trimmed input:
+/// `0=ok, 1=empty, 2=absolute_or_drive, 3=parent_traversal ("..")`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures trimmed.len() == 0 ==> result == 1
+pub fn knowledge_working_dir_check(trimmed: []u8) u8 {
+    let n: usize = trimmed.len()
+    if n == 0 {
+        return 1
+    }
+    if trimmed[0] == 47 || trimmed[0] == 92 || knowledge_is_windows_drive_path(trimmed) {
+        return 2
+    }
+    var seg_start: usize = 0
+    var i: usize = 0
+    //@ invariant seg_start <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = trimmed[i]
+        if b == 47 || b == 92 {
+            if i - seg_start == 2 && trimmed[seg_start] == 46 && trimmed[seg_start + 1] == 46 {
+                return 3
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if n - seg_start == 2 && trimmed[seg_start] == 46 && trimmed[seg_start + 1] == 46 {
+        return 3
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 24. knowledge/lesson_review.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+const B15_REVIEW_MAX_LINE: usize = 160
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (trimmed_chars >= 1 && trimmed_chars <= B15_REVIEW_MAX_LINE && !has_newline)
+pub fn lesson_review_line_valid(trimmed_chars: usize, has_newline: bool) bool {
+    return trimmed_chars >= 1 && trimmed_chars <= B15_REVIEW_MAX_LINE && !has_newline
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (index >= 1 && index <= count)
+pub fn lesson_review_index_in_bounds(index: usize, count: usize) bool {
+    return index >= 1 && index <= count
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (there > most)
+pub fn lesson_review_count_exceeds(there: usize, most: usize) bool {
+    return there > most
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 25. ops/code_values.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `ops/code_values.rs::is_one_of_two`: skip leading spaces (`32`), check `?`, `||`, `&&`, `+`, `or `, `and `, `if `.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn ops_code_is_one_of_two(behind: []u8) bool {
+    let n: usize = behind.len()
+    var start: usize = 0
+    //@ invariant start <= n
+    //@ decreases n - start
+    for start < n && behind[start] == 32 {
+        start += 1
+    }
+    let rest: []u8 = behind[start..<n]
+    return (
+        b15_starts_with(rest, "?".bytes())
+        || b15_starts_with(rest, "||".bytes())
+        || b15_starts_with(rest, "&&".bytes())
+        || b15_starts_with(rest, "+".bytes())
+        || b15_starts_with(rest, "or ".bytes())
+        || b15_starts_with(rest, "and ".bytes())
+        || b15_starts_with(rest, "if ".bytes())
+    )
+}
+
+/// `ops/code_values.rs::end_of_text`: returns `rest.len()` if no closing quote on the line, else
+/// byte index `< rest.len()` (`at - 1` when `is_of_json`, proved non-negative via `is_escaped ==> i >= 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= rest.len()
+pub fn ops_code_end_of_text(rest: []u8, quote: u8, is_of_json: bool) usize {
+    let n: usize = rest.len()
+    var is_escaped: bool = false
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant is_escaped ==> i >= 1
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = rest[i]
+        if b == 10 {
+            return n
+        }
+        if b == quote && is_escaped == is_of_json {
+            if is_of_json {
+                return i - 1
+            }
+            return i
+        }
+        is_escaped = !is_escaped && b == 92
+        i += 1
+    }
+    return n
+}
+
+/// String literal prefix words in `ops/code_values.rs::texts_of`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn ops_code_is_prefix_word(word: []u8) bool {
+    let n: usize = word.len()
+    if n == 1 {
+        let b: u8 = word[0]
+        return b == 98 || b == 99 || b == 102 || b == 114 || b == 117
+    }
+    if n == 2 {
+        return (
+            b15_eq_bytes(word, "br".bytes())
+            || b15_eq_bytes(word, "fr".bytes())
+            || b15_eq_bytes(word, "rb".bytes())
+        )
+    }
+    return false
+}
+
+/// Allowed digit-bearing identifier words in `ops/code_values.rs::is_call`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn ops_code_is_with_digits_word(word: []u8) bool {
+    return (
+        b15_eq_bytes(word, "sha1".bytes())
+        || b15_eq_bytes(word, "sha256".bytes())
+        || b15_eq_bytes(word, "sha512".bytes())
+        || b15_eq_bytes(word, "md5".bytes())
+        || b15_eq_bytes(word, "base64".bytes())
+        || b15_eq_bytes(word, "b64encode".bytes())
+        || b15_eq_bytes(word, "b64decode".bytes())
+    )
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 26. ops/cut_secrets.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact paired-key token check: 8 ASCII alnum + `'_'` + 32 ASCII alnum with at least one digit and one letter.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures word.len() != 41 ==> !result
+pub fn ops_cut_is_paired_key_word(word: []u8) bool {
+    if word.len() != 41 {
+        return false
+    }
+    if word[8] != 95 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= 8
+    //@ decreases 8 - i
+    for i < 8 {
+        if !b15_is_alnum(word[i]) {
+            return false
+        }
+        i += 1
+    }
+    var has_digit: bool = false
+    var has_alpha: bool = false
+    var j: usize = 9
+    //@ invariant 9 <= j && j <= 41
+    //@ decreases 41 - j
+    for j < 41 {
+        let b: u8 = word[j]
+        if !b15_is_alnum(b) {
+            return false
+        }
+        if b15_is_digit(b) {
+            has_digit = true
+        } else {
+            has_alpha = true
+        }
+        j += 1
+    }
+    return has_digit && has_alpha
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b15_is_alnum(b) || b == 95 || b == 45)
+fn b15_is_token_byte(b: u8) bool {
+    return b15_is_alnum(b) || b == 95 || b == 45
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b15_sealed_token_at(text: []u8, start: usize) bool {
+    let n: usize = text.len()
+    if start > n {
+        return false
+    }
+    var tok_end: usize = start
+    //@ invariant start <= tok_end && tok_end <= n
+    //@ decreases n - tok_end
+    for tok_end < n && (b15_is_token_byte(text[tok_end]) || text[tok_end] == 46) {
+        tok_end += 1
+    }
+    //@ invariant start <= tok_end && tok_end <= n
+    //@ decreases tok_end - start
+    for tok_end > start && text[tok_end - 1] == 46 {
+        tok_end -= 1
+    }
+    var seg_start: usize = start
+    var seg_idx: usize = 0
+    var head_ok: bool = false
+    var any_long_rest: bool = false
+    var i: usize = start
+    //@ invariant start <= seg_start && seg_start <= i && i <= tok_end
+    //@ invariant seg_idx <= i - start
+    //@ decreases tok_end - i
+    for i < tok_end {
+        if text[i] == 46 {
+            let seg_len: usize = i - seg_start
+            if seg_idx == 0 {
+                head_ok = seg_len >= 10
+            } else if seg_len >= 16 {
+                any_long_rest = true
+            }
+            seg_idx += 1
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    let last_len: usize = tok_end - seg_start
+    if seg_idx == 0 {
+        head_ok = last_len >= 10
+    } else if last_len >= 16 {
+        any_long_rest = true
+    }
+    return head_ok && seg_idx >= 2 && any_long_rest
+}
+
+/// `ops/cut_secrets.rs::has_sealed_token`: zero-alloc byte scanner matching `"eyJ"` preceded by non-token byte.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() < 31 ==> !result
+pub fn ops_cut_has_sealed_token(text: []u8) bool {
+    let n: usize = text.len()
+    if n < 31 {
+        return false
+    }
+    let limit: usize = n - 3
+    var i: usize = 0
+    //@ invariant i <= limit + 1
+    //@ decreases (limit + 1) - i
+    for i <= limit {
+        if text[i] == 101 && text[i + 1] == 121 && text[i + 2] == 74 {
+            let boundary_ok: bool = i == 0 || !b15_is_token_byte(text[i - 1])
+            if boundary_ok && b15_sealed_token_at(text, i + 3) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+/// `ops/cut_secrets.rs::without_long_numbers`: `SHORTEST_CARD = 14`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (digits >= 14)
+pub fn ops_cut_is_card_digits_long(digits: usize) bool {
+    return digits >= 14
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 27. ops/key_blocks.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `ops/key_blocks.rs::is_header`: `line.contains(": ")`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() < 2 ==> !result
+pub fn ops_key_block_is_header(line: []u8) bool {
+    return b15_find_sub(line, 0, line.len(), ": ".bytes()) < line.len()
+}
+
+/// Base64 key body byte predicate: ASCII alnum or `+`, `/`, `=`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b15_is_alnum(b) || b == 43 || b == 47 || b == 61)
+pub fn ops_key_block_is_key_byte(b: u8) bool {
+    return b15_is_alnum(b) || b == 43 || b == 47 || b == 61
+}
+
+/// Finds `"-----"` inside `text[from..to]`, returning byte index `< text.len()` or `text.len()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+pub fn ops_key_block_find_dashes(text: []u8, from: usize, to: usize) usize {
+    return b15_find_sub(text, from, to, "-----".bytes())
+}
+
+/// Finds `"-----END "` inside `text`, returning byte index `< text.len()` or `text.len()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+pub fn ops_key_block_find_end_marker(text: []u8) usize {
+    return b15_find_sub(text, 0, text.len(), "-----END ".bytes())
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 28. ops/named_values.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `ops/named_values.rs::is_value`: starts with quote (`"`, `'`, `` ` ``, `\`), contains ASCII digit,
+/// or starts with `"${"` and ends with `"}"` and contains `":"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() == 0 ==> !result
+pub fn ops_named_is_value(text: []u8) bool {
+    let n: usize = text.len()
+    if n == 0 {
+        return false
+    }
+    let first: u8 = text[0]
+    if first == 34 || first == 39 || first == 96 || first == 92 {
+        return true
+    }
+    var i: usize = 0
+    var has_colon: bool = false
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = text[i]
+        if b15_is_digit(b) {
+            return true
+        }
+        if b == 58 {
+            has_colon = true
+        }
+        i += 1
+    }
+    return n >= 3 && text[0] == 36 && text[1] == 123 && text[n - 1] == 125 && has_colon
+}
+
+/// Strips trailing `'}'` bytes and checks ASCII case-insensitive membership in
+/// `["true", "false", "null", "none", "undefined"]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn ops_named_is_nothing_word(word: []u8) bool {
+    var end: usize = word.len()
+    //@ invariant end <= word.len()
+    //@ decreases end
+    for end > 0 && word[end - 1] == 125 {
+        end -= 1
+    }
+    let trimmed: []u8 = word[0..<end]
+    return (
+        b15_eq_lower_bytes(trimmed, "true".bytes())
+        || b15_eq_lower_bytes(trimmed, "false".bytes())
+        || b15_eq_lower_bytes(trimmed, "null".bytes())
+        || b15_eq_lower_bytes(trimmed, "none".bytes())
+        || b15_eq_lower_bytes(trimmed, "undefined".bytes())
+    )
+}
+
+/// `is_number` in `ops/named_values.rs::says_nothing`: starts with ASCII digit and all bytes are
+/// ASCII digits or `,`, `.`, `_`, `:`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bare.len() == 0 ==> !result
+pub fn ops_named_is_number_token(bare: []u8) bool {
+    let n: usize = bare.len()
+    if n == 0 || !b15_is_digit(bare[0]) {
+        return false
+    }
+    var i: usize = 1
+    //@ invariant 1 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = bare[i]
+        if !b15_is_digit(b) && b != 44 && b != 46 && b != 95 && b != 58 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Non-`${...}` branch of `ops/named_values.rs::is_placeholder`:
+/// `$<UPPER|DIGIT|_ not starting with DIGIT>`, `<...>`, `{{...}}`, `***...***`, or `[REDACTED]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures value.len() == 0 ==> !result
+pub fn ops_named_is_simple_placeholder(value: []u8) bool {
+    let n: usize = value.len()
+    if n == 0 {
+        return false
+    }
+    if value[0] == 36 {
+        if n > 1 && b15_is_digit(value[1]) {
+            return false
+        }
+        var i: usize = 1
+        //@ invariant 1 <= i && i <= n
+        //@ decreases n - i
+        for i < n {
+            let b: u8 = value[i]
+            if !b15_is_upper(b) && !b15_is_digit(b) && b != 95 {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if b15_starts_with(value, "<".bytes()) && b15_ends_with(value, ">".bytes()) {
+        return true
+    }
+    if b15_starts_with(value, "{{".bytes()) && b15_ends_with(value, "}}".bytes()) {
+        return true
+    }
+    if b15_starts_with(value, "***".bytes()) && b15_ends_with(value, "***".bytes()) {
+        return true
+    }
+    return b15_eq_bytes(value, "[REDACTED]".bytes())
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 29. ops/telling_lines.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+const B15_TELLING_MIN_RUN: usize = 16
+
+/// `ops/telling_lines.rs::is_authorization`: ASCII lowercase ends with `"authorization"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() < 13 ==> !result
+pub fn ops_telling_is_authorization(name: []u8) bool {
+    return b15_ends_with_lower(name, "authorization".bytes())
+}
+
+/// `ops/telling_lines.rs::has_random_run`: contiguous ASCII alnum run of `len >= 16` with >=1 digit & >=1 letter.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() < B15_TELLING_MIN_RUN ==> !result
+pub fn ops_telling_has_random_run(line: []u8) bool {
+    let n: usize = line.len()
+    if n < B15_TELLING_MIN_RUN {
+        return false
+    }
+    var run_len: usize = 0
+    var has_digit: bool = false
+    var has_alpha: bool = false
+    var i: usize = 0
+    //@ invariant i <= n && run_len <= i
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = line[i]
+        if b15_is_alnum(b) {
+            run_len += 1
+            if b15_is_digit(b) {
+                has_digit = true
+            } else {
+                has_alpha = true
+            }
+            if run_len >= B15_TELLING_MIN_RUN && has_digit && has_alpha {
+                return true
+            }
+        } else {
+            run_len = 0
+            has_digit = false
+            has_alpha = false
+        }
+        i += 1
+    }
+    return false
+}
+
+/// `ops/telling_lines.rs::looks_random`: `has_random_run` OR contiguous `(alnum | + / _ -)` run of
+/// `len >= 16` containing digit + lowercase + uppercase.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() < B15_TELLING_MIN_RUN ==> !result
+pub fn ops_telling_looks_random(line: []u8) bool {
+    if ops_telling_has_random_run(line) {
+        return true
+    }
+    let n: usize = line.len()
+    if n < B15_TELLING_MIN_RUN {
+        return false
+    }
+    var run_len: usize = 0
+    var has_digit: bool = false
+    var has_lower: bool = false
+    var has_upper: bool = false
+    var i: usize = 0
+    //@ invariant i <= n && run_len <= i
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = line[i]
+        if b15_is_alnum(b) || b == 43 || b == 47 || b == 95 || b == 45 {
+            run_len += 1
+            if b15_is_digit(b) {
+                has_digit = true
+            } else if b15_is_lower(b) {
+                has_lower = true
+            } else if b15_is_upper(b) {
+                has_upper = true
+            }
+            if run_len >= B15_TELLING_MIN_RUN && has_digit && has_lower && has_upper {
+                return true
+            }
+        } else {
+            run_len = 0
+            has_digit = false
+            has_lower = false
+            has_upper = false
+        }
+        i += 1
+    }
+    return false
+}
+
+/// `ops/telling_lines.rs::has_login`: scans every `"://"` authority up to `'/'`, `'"'`, `' '` for `login:pass@host`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() < 5 ==> !result
+pub fn ops_telling_has_login(line: []u8) bool {
+    let n: usize = line.len()
+    if n < 5 {
+        return false
+    }
+    var pos: usize = 0
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        let found: usize = b15_find_sub(line, pos, n, "://".bytes())
+        if found == n {
+            return false
+        }
+        let addr_start: usize = found + 3
+        var addr_end: usize = addr_start
+        //@ invariant addr_start <= addr_end && addr_end <= n
+        //@ decreases n - addr_end
+        for addr_end < n {
+            let c: u8 = line[addr_end]
+            if c == 47 || c == 34 || c == 32 {
+                break
+            }
+            addr_end += 1
+        }
+        var has_at: bool = false
+        var at_idx: usize = addr_start
+        var k: usize = addr_start
+        //@ invariant addr_start <= k && k <= addr_end
+        //@ invariant addr_start <= at_idx && at_idx <= addr_end
+        //@ decreases addr_end - k
+        for k < addr_end {
+            if line[k] == 64 {
+                has_at = true
+                at_idx = k
+            }
+            k += 1
+        }
+        if has_at {
+            var m: usize = addr_start
+            //@ invariant addr_start <= m && m <= at_idx
+            //@ decreases at_idx - m
+            for m < at_idx {
+                if line[m] == 58 {
+                    return true
+                }
+                m += 1
+            }
+        }
+        pos = addr_start
+    }
+    return false
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 30. wake_batches.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+const B15_WAKE_REPORT_WINDOW_MS: u64 = 2000
+const B15_MAX_WAKES_PER_TURN: usize = 20
+
+/// `WakeSource::Mail == 11`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (source_tag == 11 && is_agent_sender_with_id)
+pub fn wake_batch_is_agent_mail(source_tag: u8, is_agent_sender_with_id: bool) bool {
+    return source_tag == 11 && is_agent_sender_with_id
+}
+
+/// M-2 `report_deadline`: returns `0` for `None`, else `due >= 2000`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 0 || result >= B15_WAKE_REPORT_WINDOW_MS
+//@ ensures (!has_first || len >= B15_MAX_WAKES_PER_TURN || any_disqualifying) ==> result == 0
+pub fn wake_batch_report_deadline(
+    has_first: bool,
+    first_created_ms: u64,
+    now_ms: u64,
+    len: usize,
+    any_disqualifying: bool,
+) u64 {
+    if !has_first || len >= B15_MAX_WAKES_PER_TURN || any_disqualifying {
+        return 0
+    }
+    var due: u64 = u64.MAX
+    if first_created_ms <= u64.MAX - B15_WAKE_REPORT_WINDOW_MS {
+        due = first_created_ms + B15_WAKE_REPORT_WINDOW_MS
+    }
+    if now_ms < first_created_ms || now_ms >= due {
+        return 0
+    }
+    return due
+}
+
+/// `batch_origin`: true iff this wake confers `TurnOrigin::Root` on the batch.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!is_policy && !is_channel && is_root)
+pub fn wake_batch_origin_is_root(is_policy: bool, is_channel: bool, is_root: bool) bool {
+    return !is_policy && !is_channel && is_root
+}
+
+/// `past_a_stop`: `DecisionAnswer == 5`, `TeamMessage == 16`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures forced ==> result
+//@ ensures (!forced && source_tag == 5) ==> (result <==> (wake_names_work && first_names_work && !is_other_work))
+//@ ensures (!forced && source_tag == 16) ==> (result <==> first_is_team_msg)
+//@ ensures (!forced && source_tag != 5 && source_tag != 16) ==> !result
+pub fn wake_batch_past_stop_goes_along(
+    forced: bool,
+    source_tag: u8,
+    wake_names_work: bool,
+    first_names_work: bool,
+    is_other_work: bool,
+    first_is_team_msg: bool,
+) bool {
+    if forced {
+        return true
+    }
+    if source_tag == 5 {
+        return wake_names_work && first_names_work && !is_other_work
+    }
+    if source_tag == 16 {
+        return first_is_team_msg
+    }
+    return false
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 31. projects.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `FolderClaim::strength`: `4 > 3 > 2 > 1 > 0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (is_open && same_path) ==> result == 4
+//@ ensures (is_open && same_folder && !same_path) ==> result == 3
+//@ ensures (!is_open && same_folder) ==> result == 2
+//@ ensures (!is_open && !same_folder && same_path) ==> result == 1
+//@ ensures (!same_folder && !same_path) ==> result == 0
+pub fn project_folder_claim_strength(is_open: bool, same_folder: bool, same_path: bool) u8 {
+    if is_open {
+        if same_path {
+            return 4
+        }
+        if same_folder {
+            return 3
+        }
+        return 0
+    }
+    if same_folder {
+        return 2
+    }
+    if same_path {
+        return 1
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (was_paused || queued > 0 || team_runs > 0 || triggers > 0)
+pub fn project_returns_paused(was_paused: bool, queued: u32, team_runs: u32, triggers: u32) bool {
+    return was_paused || queued > 0 || team_runs > 0 || triggers > 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 32. kept_out.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `refuse_not_kept`: detects `"(not kept)"` substring.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures value.len() < 10 ==> !result
+pub fn kept_out_contains_not_kept(value: []u8) bool {
+    return b15_find_sub(value, 0, value.len(), "(not kept)".bytes()) < value.len()
+}
+
+/// `kept_out.rs::VARIABLES`: `"env_vars"` or `"provider_env_vars"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn kept_out_is_variable_field(name: []u8) bool {
+    return b15_eq_bytes(name, "env_vars".bytes()) || b15_eq_bytes(name, "provider_env_vars".bytes())
+}
+
+/// `hide_in_servers` field action: `0=keep (type|disabled), 1=url, 2=command, 3=hide`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn kept_out_server_field_action(name: []u8) u8 {
+    if b15_eq_bytes(name, "type".bytes()) || b15_eq_bytes(name, "disabled".bytes()) {
+        return 0
+    }
+    if b15_eq_bytes(name, "url".bytes()) {
+        return 1
+    }
+    if b15_eq_bytes(name, "command".bytes()) {
+        return 2
+    }
+    return 3
+}

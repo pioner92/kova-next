@@ -1,0 +1,635 @@
+//! Formally verified streaming CLI provider NDJSON frame classifier, bounded line framing,
+//! `aq_core::RunSpend` budget gate, `aq_core::StepAttemptState.may_report` ownership gate,
+//! fail-closed exit transition machine, and `yyjson` NDJSON line parser.
+
+import aq_core
+import std
+import yyjson
+
+pub const MAX_NDJSON_LINE_BYTES: usize = 32768
+pub const MAX_TURN_TEXT_BYTES: usize = 262144
+pub const MAX_DIAGNOSTIC_PREVIEW_BYTES: usize = 512
+pub const MAX_TURN_ARGS: usize = 32
+pub const MAX_TURN_ARG_BYTES: usize = 1024
+
+pub enum NdjsonFrameKind implements std::Equality {
+    AssistantDelta,
+    ToolCall,
+    Usage,
+    Result,
+    Unknown,
+}
+
+pub enum ResultOutcome implements std::Equality {
+    Completed,
+    Failed,
+    Invalid,
+}
+
+pub enum TurnState implements std::Equality {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    BudgetExceeded,
+    Cancelled,
+    TimedOut,
+    UnknownOutcome,
+}
+
+pub enum LineBufferVerdict implements std::Equality {
+    Fits,
+    OverflowDropUntilNewline,
+}
+
+pub struct TurnBudgetEval implements std::Equality {
+    pub spend_units: u64,
+    pub spend_partial: bool,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub budget_exceeded: bool,
+}
+
+pub struct ParsedNdjsonFrame {
+    pub kind: NdjsonFrameKind,
+    pub text: String,
+    pub tool_name: String,
+    pub tool_status: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_cents: ?i64,
+    pub result_outcome: ResultOutcome,
+    pub summary: String,
+    pub diagnostic_reason: String,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= a && result >= b
+fn sat_add_u64(a: u64, b: u64) u64 {
+    if a > u64.MAX - b {
+        return u64.MAX
+    }
+    return a + b
+}
+
+/// Overflow-safe conversion of whole cents to `aq_core::RunSpend` nanodollar units.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cents == 0 ==> result == 0
+//@ ensures cents <= u64.MAX / 10000000 ==> result == cents * 10000000
+//@ ensures cents > u64.MAX / 10000000 ==> result == u64.MAX
+pub fn cents_to_nanodollars_sat(cents: u64) u64 {
+    let max_cents: u64 = u64.MAX / aq_core::UNITS_PER_CENT
+    if cents > max_cents {
+        return u64.MAX
+    }
+    return cents * aq_core::UNITS_PER_CENT
+}
+
+/// Classifies an NDJSON `"type"` field byte slice with zero allocations.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures ty.len() == 0 ==> result == NdjsonFrameKind.Unknown
+pub fn classify_ndjson_frame_type(ty: []u8) NdjsonFrameKind {
+    let n: usize = ty.len()
+    if n == 0 {
+        return NdjsonFrameKind.Unknown
+    }
+    if eq_exact_range(ty, 0, n, "assistant_delta".bytes()) {
+        return NdjsonFrameKind.AssistantDelta
+    }
+    if eq_exact_range(ty, 0, n, "tool_call".bytes()) {
+        return NdjsonFrameKind.ToolCall
+    }
+    if eq_exact_range(ty, 0, n, "usage".bytes()) {
+        return NdjsonFrameKind.Usage
+    }
+    if eq_exact_range(ty, 0, n, "result".bytes()) {
+        return NdjsonFrameKind.Result
+    }
+    return NdjsonFrameKind.Unknown
+}
+
+/// Classifies a `"result"` frame `"outcome"` string (`"completed"` | `"failed"`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures outcome.len() == 0 ==> result == ResultOutcome.Invalid
+pub fn classify_result_outcome(outcome: []u8) ResultOutcome {
+    let n: usize = outcome.len()
+    if n == 0 {
+        return ResultOutcome.Invalid
+    }
+    if eq_exact_range(outcome, 0, n, "completed".bytes()) {
+        return ResultOutcome.Completed
+    }
+    if eq_exact_range(outcome, 0, n, "failed".bytes()) {
+        return ResultOutcome.Failed
+    }
+    return ResultOutcome.Invalid
+}
+
+/// Returns `true` iff `s` is a terminal turn state.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s != TurnState.Queued && s != TurnState.Running)
+pub fn (s: TurnState).is_turn_terminal() bool {
+    match s {
+        TurnState.Queued, TurnState.Running => return false
+        _ => return true
+    }
+}
+
+/// Startup crash reconciliation for turns: `Running -> UnknownOutcome` (NEVER retried/completed),
+/// `Queued -> Cancelled`, terminal states unchanged.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures prev == TurnState.Running ==> result == TurnState.UnknownOutcome
+//@ ensures prev == TurnState.Running ==> (result != TurnState.Completed && result != TurnState.Queued && result != TurnState.Running)
+//@ ensures prev == TurnState.Queued ==> result == TurnState.Cancelled
+//@ ensures prev.is_turn_terminal() ==> result == prev
+//@ ensures result.is_turn_terminal()
+pub fn (prev: TurnState).reconcile_turn_on_startup() TurnState {
+    match prev {
+        TurnState.Running => return TurnState.UnknownOutcome
+        TurnState.Queued => return TurnState.Cancelled
+        _ => return prev
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn (s: TurnState).turn_state_name() String {
+    match s {
+        TurnState.Queued => return "queued"
+        TurnState.Running => return "running"
+        TurnState.Completed => return "completed"
+        TurnState.Failed => return "failed"
+        TurnState.BudgetExceeded => return "budget_exceeded"
+        TurnState.Cancelled => return "cancelled"
+        TurnState.TimedOut => return "timed_out"
+        TurnState.UnknownOutcome => return "unknown_outcome"
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() == 0 ==> result == null
+pub fn parse_turn_state(bs: []u8) ?TurnState {
+    let n: usize = bs.len()
+    if n == 0 {
+        return null
+    }
+    if eq_exact_range(bs, 0, n, "queued".bytes()) {
+        return TurnState.Queued
+    }
+    if eq_exact_range(bs, 0, n, "running".bytes()) {
+        return TurnState.Running
+    }
+    if eq_exact_range(bs, 0, n, "completed".bytes()) {
+        return TurnState.Completed
+    }
+    if eq_exact_range(bs, 0, n, "failed".bytes()) {
+        return TurnState.Failed
+    }
+    if eq_exact_range(bs, 0, n, "budget_exceeded".bytes()) {
+        return TurnState.BudgetExceeded
+    }
+    if eq_exact_range(bs, 0, n, "cancelled".bytes()) {
+        return TurnState.Cancelled
+    }
+    if eq_exact_range(bs, 0, n, "timed_out".bytes()) {
+        return TurnState.TimedOut
+    }
+    if eq_exact_range(bs, 0, n, "unknown_outcome".bytes()) {
+        return TurnState.UnknownOutcome
+    }
+    return null
+}
+
+/// Maps `TurnState` onto `aq_core::StepAttemptState` for zero-FFI `report_gate` verification.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (s == TurnState.Running) <==> (result == StepAttemptState.Running)
+//@ ensures s == TurnState.UnknownOutcome ==> result == StepAttemptState.UnknownAfterRestart
+//@ ensures s == TurnState.Completed ==> result == StepAttemptState.Completed
+pub fn (s: TurnState).turn_state_to_step_attempt() aq_core::StepAttemptState {
+    match s {
+        TurnState.Queued => return aq_core::StepAttemptState.Entering
+        TurnState.Running => return aq_core::StepAttemptState.Running
+        TurnState.Completed => return aq_core::StepAttemptState.Completed
+        TurnState.Failed, TurnState.BudgetExceeded, TurnState.TimedOut => {
+            return aq_core::StepAttemptState.Failed
+        }
+        TurnState.Cancelled => return aq_core::StepAttemptState.CancelledNotDelivered
+        TurnState.UnknownOutcome => return aq_core::StepAttemptState.UnknownAfterRestart
+    }
+}
+
+/// Maps `TurnState` to the corresponding `QueueItemStatus` for linked send-queue items.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s == TurnState.Completed ==> result == QueueItemStatus.Completed
+//@ ensures s == TurnState.UnknownOutcome ==> result == QueueItemStatus.UnknownOutcome
+//@ ensures s == TurnState.Cancelled ==> result == QueueItemStatus.Cancelled
+//@ ensures s == TurnState.Running ==> result == QueueItemStatus.Running
+//@ ensures s == TurnState.Queued ==> result == QueueItemStatus.Queued
+pub fn (s: TurnState).turn_state_to_queue_status() QueueItemStatus {
+    match s {
+        TurnState.Queued => return QueueItemStatus.Queued
+        TurnState.Running => return QueueItemStatus.Running
+        TurnState.Completed => return QueueItemStatus.Completed
+        TurnState.Cancelled => return QueueItemStatus.Cancelled
+        TurnState.UnknownOutcome => return QueueItemStatus.UnknownOutcome
+        TurnState.Failed, TurnState.BudgetExceeded, TurnState.TimedOut => {
+            return QueueItemStatus.Failed
+        }
+    }
+}
+
+/// Maps `TurnState` to the corresponding `ExecState` for the underlying supervised process.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s == TurnState.Completed ==> result == ExecState.Completed
+//@ ensures s == TurnState.UnknownOutcome ==> result == ExecState.UnknownOutcome
+//@ ensures s == TurnState.Cancelled ==> result == ExecState.Cancelled
+//@ ensures s == TurnState.TimedOut ==> result == ExecState.TimedOut
+pub fn (s: TurnState).turn_state_to_exec_state() ExecState {
+    match s {
+        TurnState.Queued => return ExecState.Queued
+        TurnState.Running => return ExecState.Running
+        TurnState.Completed => return ExecState.Completed
+        TurnState.Failed, TurnState.BudgetExceeded => return ExecState.Failed
+        TurnState.Cancelled => return ExecState.Cancelled
+        TurnState.TimedOut => return ExecState.TimedOut
+        TurnState.UnknownOutcome => return ExecState.UnknownOutcome
+    }
+}
+
+/// Direct zero-FFI `aq_core::StepAttemptState.may_report` gate (S-12):
+/// verifies that a progress frame or MCP turn report belongs to the live `Running`,
+/// non-superseded turn whose `assigned_exec_id` AND `active_exec_id` BOTH match `caller_exec_id`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> (turn_state == TurnState.Running && !superseded && assigned_exec_id != null && active_exec_id != null)
+//@ ensures result <==> (turn_state == TurnState.Running && !superseded && assigned_exec_id != null && active_exec_id != null && assigned_exec_id == caller_exec_id && caller_exec_id == active_exec_id)
+pub fn (turn_state: TurnState).can_accept_turn_progress(
+    superseded: bool,
+    assigned_exec_id: ?String,
+    active_exec_id: ?String,
+    caller_exec_id: String,
+) bool {
+    let step_st: aq_core::StepAttemptState = turn_state.turn_state_to_step_attempt()
+    let is_queued: bool = turn_state == TurnState.Queued
+    return step_st.may_report(
+        superseded,
+        is_queued,
+        assigned_exec_id,
+        active_exec_id,
+        caller_exec_id,
+    )
+}
+
+/// Finds the byte index of the next `\n` (`10`) in `bs` starting at `start`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start >= bs.len() ==> result == null
+//@ ensures result != null ==> (result >= start && result < bs.len() && bs[result] == 10)
+pub fn find_next_newline(bs: []u8, start: usize) ?usize {
+    let n: usize = bs.len()
+    if start >= n {
+        return null
+    }
+    var i: usize = start
+    //@ invariant i >= start && i <= n
+    //@ decreases n - i
+    for i < n {
+        if bs[i] == 10 {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+/// Returns the byte length of `line` after stripping one optional trailing `\r` (`13`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= line.len()
+//@ ensures line.len() == 0 ==> result == 0
+pub fn strip_trailing_cr_len(line: []u8) usize {
+    let n: usize = line.len()
+    if n > 0 && line[n - 1] == 13 {
+        return n - 1
+    }
+    return n
+}
+
+/// Enforces strict bounded per-child NDJSON line buffering (prevents unbounded heap growth).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (current_len > max_len || incoming_len > max_len - current_len) ==> result == LineBufferVerdict.OverflowDropUntilNewline
+//@ ensures (current_len <= max_len && incoming_len <= max_len - current_len) ==> result == LineBufferVerdict.Fits
+pub fn check_line_buffer_capacity(
+    current_len: usize,
+    incoming_len: usize,
+    max_len: usize,
+) LineBufferVerdict {
+    if current_len > max_len || incoming_len > max_len - current_len {
+        return LineBufferVerdict.OverflowDropUntilNewline
+    }
+    return LineBufferVerdict.Fits
+}
+
+/// Applies one NDJSON `usage` frame to `aq_core::RunSpend` and checks `budget_reached(budget_cents)`.
+/// Zero overflow, monotone spend/tokens, negative/null costs mark `partial = true` without panic.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.spend_units >= prev_spend.units
+//@ ensures prev_spend.partial ==> result.spend_partial
+//@ ensures result.total_input_tokens >= prev_in_tokens
+//@ ensures result.total_output_tokens >= prev_out_tokens
+//@ ensures result.budget_exceeded <==> (budget_cents > 0 && result.spend_units >= budget_cents * 10000000)
+//@ ensures budget_cents == 0 ==> !result.budget_exceeded
+pub fn apply_usage_frame(
+    prev_spend: aq_core::RunSpend,
+    prev_in_tokens: u64,
+    prev_out_tokens: u64,
+    delta_in_tokens: u64,
+    delta_out_tokens: u64,
+    delta_cost_cents: ?i64,
+    budget_cents: u32,
+) TurnBudgetEval {
+    var spend: aq_core::RunSpend = prev_spend
+    if delta_cost_cents == null || delta_cost_cents < 0 {
+        spend->mark_partial()
+    } else {
+        let units: u64 = cents_to_nanodollars_sat(u64(delta_cost_cents))
+        spend->add_turn_units(units, false)
+    }
+    let next_in: u64 = sat_add_u64(prev_in_tokens, delta_in_tokens)
+    let next_out: u64 = sat_add_u64(prev_out_tokens, delta_out_tokens)
+    let exceeded: bool = spend.budget_reached(budget_cents)
+    return TurnBudgetEval{
+        spend_units: spend.units,
+        spend_partial: spend.partial,
+        total_input_tokens: next_in,
+        total_output_tokens: next_out,
+        budget_exceeded: exceeded,
+    }
+}
+
+/// Fail-closed turn exit classifier:
+/// - `budget_exceeded` -> `BudgetExceeded`
+/// - `cancel_requested` -> `Cancelled`
+/// - `timed_out` -> `TimedOut`
+/// - Valid terminal `result` frame (`completed` | `failed`) -> `Completed` | `Failed`
+/// - Abrupt death (`SIGKILL` / non-zero exit / EOF without a valid terminal `result` frame)
+///   -> `UnknownOutcome` (NEVER silently retried or marked `Completed`!).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures budget_exceeded ==> result == TurnState.BudgetExceeded
+//@ ensures (!budget_exceeded && cancel_requested) ==> result == TurnState.Cancelled
+//@ ensures (!budget_exceeded && !cancel_requested && timed_out) ==> result == TurnState.TimedOut
+//@ ensures (!budget_exceeded && !cancel_requested && !timed_out && has_result_frame && result_outcome == ResultOutcome.Completed) ==> result == TurnState.Completed
+//@ ensures (!budget_exceeded && !cancel_requested && !timed_out && has_result_frame && result_outcome == ResultOutcome.Failed) ==> result == TurnState.Failed
+//@ ensures (!budget_exceeded && !cancel_requested && !timed_out && (!has_result_frame || result_outcome == ResultOutcome.Invalid)) ==> result == TurnState.UnknownOutcome
+//@ ensures (!has_result_frame || result_outcome == ResultOutcome.Invalid) ==> result != TurnState.Completed
+//@ ensures result.is_turn_terminal()
+pub fn classify_turn_exit_state(
+    budget_exceeded: bool,
+    cancel_requested: bool,
+    timed_out: bool,
+    has_result_frame: bool,
+    result_outcome: ResultOutcome,
+    exit_code: i32,
+    signal_num: i32,
+) TurnState {
+    if budget_exceeded {
+        return TurnState.BudgetExceeded
+    }
+    if cancel_requested {
+        return TurnState.Cancelled
+    }
+    if timed_out {
+        return TurnState.TimedOut
+    }
+    if has_result_frame {
+        if result_outcome == ResultOutcome.Completed {
+            return TurnState.Completed
+        }
+        if result_outcome == ResultOutcome.Failed {
+            return TurnState.Failed
+        }
+    }
+    // Unused exit_code/signal_num intentionally do not upgrade a missing result frame to Completed.
+    if exit_code == 0 && signal_num == 0 {
+        return TurnState.UnknownOutcome
+    }
+    return TurnState.UnknownOutcome
+}
+
+/// Auto-drain policy: ONLY clean `Completed` turns automatically claim the next queued item.
+/// Failures, crashes (`UnknownOutcome`), budget kills, cancels, and timeouts pause queue safely.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> final_state == TurnState.Completed
+pub fn (final_state: TurnState).should_auto_drain_queue_after_turn() bool {
+    return final_state == TurnState.Completed
+}
+
+/// Validates a turn prompt (`1..=16384` bytes, no NUL bytes, at least one non-whitespace byte).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (prompt.len() == 0 || prompt.len() > 16384) ==> !result
+pub fn validate_turn_prompt(prompt: []u8) bool {
+    return is_valid_queue_text(prompt)
+}
+
+/// Validates one CLI provider `args` entry: bounded, no NUL bytes, ZERO secret leakage in argv.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (arg.len() == 0 || arg.len() > 1024) ==> result == ExecValidateVerdict.InvalidCommand
+pub fn validate_provider_arg(arg: []u8) ExecValidateVerdict {
+    let n: usize = arg.len()
+    if n == 0 || n > MAX_TURN_ARG_BYTES {
+        return ExecValidateVerdict.InvalidCommand
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if arg[i] == 0 {
+            return ExecValidateVerdict.InvalidCommand
+        }
+        i += 1
+    }
+    if (
+        contains_exact_bytes(arg, "AQ_EXEC_TOKEN=".bytes())
+        || contains_ci_bytes(arg, "bearer ".bytes())
+        || contains_exact_bytes(arg, "aqmcp_".bytes())
+        || contains_exact_bytes(arg, "aqses_".bytes())
+        || contains_exact_bytes(arg, "aqcsrf_".bytes())
+        || contains_exact_bytes(arg, "aqb_".bytes())
+    ) {
+        return ExecValidateVerdict.SecretLeakInCommand
+    }
+    return ExecValidateVerdict.Ok
+}
+
+// --- Runtime `yyjson` NDJSON Line Parser (fail-closed, never crashes or panics) ---
+
+//@ effects c
+fn make_diagnostic_frame(reason: String) ParsedNdjsonFrame {
+    return ParsedNdjsonFrame{
+        kind: NdjsonFrameKind.Unknown,
+        text: "",
+        tool_name: "",
+        tool_status: "",
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_cents: null,
+        result_outcome: ResultOutcome.Invalid,
+        summary: "",
+        diagnostic_reason: reason.clone(),
+    }
+}
+
+/// Parses one complete stdout NDJSON line via `libs/yyjson`.
+/// Malformed or non-JSON lines return `NdjsonFrameKind.Unknown` with a diagnostic reason.
+//@ effects c
+pub fn parse_ndjson_line(line: String) ParsedNdjsonFrame {
+    let doc_res: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(line)
+    if doc_res.error != null {
+        return make_diagnostic_frame("malformed_json")
+    }
+    let doc: yyjson::JsonDoc = own doc_res
+    let ty_opt: ?String = doc.get_str("type")
+    if ty_opt == null || ty_opt.len() == 0 {
+        return make_diagnostic_frame("missing_type")
+    }
+    let ty: String = own ty_opt
+    let kind: NdjsonFrameKind = classify_ndjson_frame_type(ty.bytes())
+    match kind {
+        NdjsonFrameKind.AssistantDelta => {
+            let txt_opt: ?String = doc.get_str("text")
+            if txt_opt == null {
+                return make_diagnostic_frame("missing_delta_text")
+            }
+            return ParsedNdjsonFrame{
+                kind: NdjsonFrameKind.AssistantDelta,
+                text: own txt_opt,
+                tool_name: "",
+                tool_status: "",
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_cents: null,
+                result_outcome: ResultOutcome.Invalid,
+                summary: "",
+                diagnostic_reason: "",
+            }
+        }
+        NdjsonFrameKind.ToolCall => {
+            let name_opt: ?String = doc.get_str("name")
+            let status_opt: ?String = doc.get_str("status")
+            if name_opt == null || name_opt.len() == 0 {
+                return make_diagnostic_frame("missing_tool_name")
+            }
+            let st_str: String
+            if status_opt != null && status_opt.len() > 0 {
+                st_str = own status_opt
+            } else {
+                st_str = "running"
+            }
+            return ParsedNdjsonFrame{
+                kind: NdjsonFrameKind.ToolCall,
+                text: "",
+                tool_name: own name_opt,
+                tool_status: own st_str,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_cents: null,
+                result_outcome: ResultOutcome.Invalid,
+                summary: "",
+                diagnostic_reason: "",
+            }
+        }
+        NdjsonFrameKind.Usage => {
+            let in_opt: ?u64 = doc.get_u64("input_tokens")
+            let out_opt: ?u64 = doc.get_u64("output_tokens")
+            var in_toks: u64 = 0
+            if in_opt != null {
+                in_toks = in_opt
+            }
+            var out_toks: u64 = 0
+            if out_opt != null {
+                out_toks = out_opt
+            }
+            let cost_i64: ?i64 = doc.get_i64("cost_cents")
+            return ParsedNdjsonFrame{
+                kind: NdjsonFrameKind.Usage,
+                text: "",
+                tool_name: "",
+                tool_status: "",
+                input_tokens: in_toks,
+                output_tokens: out_toks,
+                cost_cents: cost_i64,
+                result_outcome: ResultOutcome.Invalid,
+                summary: "",
+                diagnostic_reason: "",
+            }
+        }
+        NdjsonFrameKind.Result => {
+            let out_opt: ?String = doc.get_str("outcome")
+            if out_opt == null || out_opt.len() == 0 {
+                return make_diagnostic_frame("missing_result_outcome")
+            }
+            let out_s: String = own out_opt
+            let ro: ResultOutcome = classify_result_outcome(out_s.bytes())
+            if ro == ResultOutcome.Invalid {
+                return make_diagnostic_frame("invalid_result_outcome")
+            }
+            let sum_opt: ?String = doc.get_str("summary")
+            let sum_s: String
+            if sum_opt != null {
+                sum_s = own sum_opt
+            } else {
+                sum_s = ""
+            }
+            return ParsedNdjsonFrame{
+                kind: NdjsonFrameKind.Result,
+                text: "",
+                tool_name: "",
+                tool_status: "",
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_cents: null,
+                result_outcome: ro,
+                summary: own sum_s,
+                diagnostic_reason: "",
+            }
+        }
+        NdjsonFrameKind.Unknown => return make_diagnostic_frame("unknown_frame_type")
+    }
+}

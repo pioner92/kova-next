@@ -40,6 +40,8 @@
 #define AQ_MAX_SSE_CLIENTS 64
 #define AQ_MAX_PROCS 16
 #define AQ_MAX_PROC_READ_CHUNK 4096
+#define AQ_MAX_TURN_ARGS 32
+#define AQ_MAX_PROMPT_BYTES 16384
 
 typedef struct AqNetServer AqNetServer;
 
@@ -92,6 +94,33 @@ int32_t aq_net_proc_spawn(
     size_t exec_token_len,
     const uint8_t *engine_url,
     size_t engine_url_len,
+    uint64_t *handle_out,
+    uint32_t *pid_out
+);
+
+int32_t aq_net_proc_spawn_turn(
+    AqNetServer *srv,
+    const uint8_t *cmd,
+    size_t cmd_len,
+    const uint8_t *args_nul,
+    size_t args_nul_len,
+    size_t argc_extra,
+    const uint8_t *workspace_root,
+    size_t workspace_root_len,
+    const uint8_t *cwd_rel,
+    size_t cwd_rel_len,
+    const uint8_t *exec_id,
+    size_t exec_id_len,
+    const uint8_t *exec_token,
+    size_t exec_token_len,
+    const uint8_t *engine_url,
+    size_t engine_url_len,
+    const uint8_t *turn_id,
+    size_t turn_id_len,
+    const uint8_t *agent_id,
+    size_t agent_id_len,
+    const uint8_t *prompt,
+    size_t prompt_len,
     uint64_t *handle_out,
     uint32_t *pid_out
 );

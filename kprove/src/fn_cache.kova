@@ -21,7 +21,7 @@ import std::fs
 import kova_compiler::checked
 import kova_compiler::lexer
 
-pub const FN_CACHE_SCHEMA: String = "kprove-fn-v6"
+pub const FN_CACHE_SCHEMA: String = "kprove-fn-v7"
 
 pub struct UnitTypeFingerprints {
     pub types_digest: String,
@@ -55,7 +55,7 @@ pub fn (unit: LoadedUnit).build_type_fingerprints(bound: BoundContracts) UnitTyp
                 sig->append("${String.over(unit.module.text(v.name))}(")
                 for fld in unit.module.field_run(v.fields) {
                     sig->append(
-                        "${String.over(unit.module.text(fld.name))}:${unit.type_name(fld.type)},",
+                        "${String.over(unit.module.text(fld.name))}:${unit.canonical_type_sig(fld.type)},",
                     )
                 }
                 sig->append(");")
@@ -67,7 +67,7 @@ pub fn (unit: LoadedUnit).build_type_fingerprints(bound: BoundContracts) UnitTyp
             sig->append("S[")
             for fld in unit.module.field_run(decl.fields) {
                 sig->append(
-                    "${String.over(unit.module.text(fld.name))}:${unit.type_name(fld.type)},",
+                    "${String.over(unit.module.text(fld.name))}:${unit.canonical_type_sig(fld.type)},",
                 )
             }
             sig->append("]")
@@ -191,7 +191,7 @@ fn (unit: LoadedUnit).fn_contract_fingerprint(bound: BoundContracts, fn_row: usi
     for pi in 0..<f.params {
         let ploc: checked::Local = unit.module.bodies.local(body, pi)
         let pname: String = String.over(unit.module.text(ploc.name)).clone()
-        out->append("${pname}:${unit.type_name(ploc.type)}")
+        out->append("${pname}:${unit.canonical_type_sig(ploc.type)}")
         if ploc.by_ref {
             out->append("&")
         }
@@ -205,7 +205,7 @@ fn (unit: LoadedUnit).fn_contract_fingerprint(bound: BoundContracts, fn_row: usi
     }
     out->append(")->")
     if f.ret != null {
-        out->append(unit.type_name(f.ret))
+        out->append(unit.canonical_type_sig(f.ret))
     } else {
         out->append("void")
     }
@@ -638,6 +638,9 @@ pub fn (unit: LoadedUnit).compute_affected_rows(
             for st in rf.structs {
                 changed_struct_names->add(st.name.clone())
             }
+            for en in rf.enums {
+                changed_struct_names->add(en.name.clone())
+            }
             var file_consts = List<RawConstDecl>.new()
             collect_raw_source_consts(rf.text, mut file_consts)
             for cd in file_consts {
@@ -654,6 +657,9 @@ pub fn (unit: LoadedUnit).compute_affected_rows(
                 changed_src_names->add(ef.src_name.clone())
                 for st in ef.structs {
                     changed_struct_names->add(st.name.clone())
+                }
+                for en in ef.enums {
+                    changed_struct_names->add(en.name.clone())
                 }
                 var file_consts = List<RawConstDecl>.new()
                 collect_raw_source_consts(ef.text, mut file_consts)

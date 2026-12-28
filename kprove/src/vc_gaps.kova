@@ -3,11 +3,208 @@
 //! - Data-carrying (tagged) `enum`s (`EnumFieldVal`, `make_fresh_enum`, `enum_eq_smt`, `merge_enum_vals`)
 //! - Boundary-checked struct `//@ invariant` helpers (`check_sval_struct_invariants`)
 
+enum EnumPayloadVal {
+    Scalar {
+        val: ScalarVal,
+    },
+    Struct {
+        type_name: String,
+        type_raw: u64,
+        fields: List<StructFieldVal>,
+    },
+}
+
+fn (pv: EnumPayloadVal).clone_enum_payload() EnumPayloadVal {
+    match pv {
+        EnumPayloadVal.Scalar => return EnumPayloadVal.Scalar{ val: pv.val.clone_scalar() }
+        EnumPayloadVal.Struct => {
+            return EnumPayloadVal.Struct{
+                type_name: pv.type_name.clone(),
+                type_raw: pv.type_raw,
+                fields: clone_struct_fields(pv.fields),
+            }
+        }
+    }
+}
+
+fn (pv: EnumPayloadVal).to_sval() Sval {
+    match pv {
+        EnumPayloadVal.Scalar => return pv.val.to_sval()
+        EnumPayloadVal.Struct => {
+            return Sval.Struct{
+                type_name: pv.type_name.clone(),
+                type_raw: pv.type_raw,
+                fields: clone_struct_fields(pv.fields),
+            }
+        }
+    }
+}
+
+fn (pv: EnumPayloadVal).to_cval() Cval {
+    match pv {
+        EnumPayloadVal.Scalar => return pv.val.to_cval()
+        EnumPayloadVal.Struct => {
+            return Cval.Struct{
+                type_name: pv.type_name.clone(),
+                fields: clone_struct_fields(pv.fields),
+            }
+        }
+    }
+}
+
+fn (v: Sval).to_enum_payload() ?EnumPayloadVal {
+    match v {
+        Sval.Struct => {
+            return EnumPayloadVal.Struct{
+                type_name: v.type_name.clone(),
+                type_raw: v.type_raw,
+                fields: clone_struct_fields(v.fields),
+            }
+        }
+        _ => {
+            let sc: ?ScalarVal = v.to_scalar()
+            if sc != null {
+                return EnumPayloadVal.Scalar{ val: own sc }
+            }
+            return null
+        }
+    }
+}
+
+fn (a: EnumPayloadVal).enum_payload_same_smt(b: EnumPayloadVal) bool {
+    match a {
+        EnumPayloadVal.Scalar => {
+            match b {
+                EnumPayloadVal.Scalar => return a.val.scalar_same_smt(b.val)
+                _ => return false
+            }
+        }
+        EnumPayloadVal.Struct => {
+            match b {
+                EnumPayloadVal.Struct => {
+                    if a.type_name != b.type_name || a.fields.len() != b.fields.len() {
+                        return false
+                    }
+                    for i in 0..<a.fields.len() {
+                        if !a.fields[i].val.scalar_same_smt(b.fields[i].val) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
+fn (a: ScalarVal).scalar_same_kind(b: ScalarVal) bool {
+    match a {
+        ScalarVal.Int => {
+            match b {
+                ScalarVal.Int => return true
+                _ => return false
+            }
+        }
+        ScalarVal.Float => {
+            match b {
+                ScalarVal.Float => return true
+                _ => return false
+            }
+        }
+        ScalarVal.Bool => {
+            match b {
+                ScalarVal.Bool => return true
+                _ => return false
+            }
+        }
+        ScalarVal.Str => {
+            match b {
+                ScalarVal.Str => return true
+                _ => return false
+            }
+        }
+        ScalarVal.Opaque => {
+            match b {
+                ScalarVal.Opaque => return a.type_raw == b.type_raw
+                _ => return false
+            }
+        }
+        ScalarVal.Enum => {
+            match b {
+                ScalarVal.Enum => return a.type_name == b.type_name
+                _ => return false
+            }
+        }
+        ScalarVal.OptInt => {
+            match b {
+                ScalarVal.OptInt => return true
+                _ => return false
+            }
+        }
+        ScalarVal.OptFloat => {
+            match b {
+                ScalarVal.OptFloat => return true
+                _ => return false
+            }
+        }
+        ScalarVal.OptBool => {
+            match b {
+                ScalarVal.OptBool => return true
+                _ => return false
+            }
+        }
+        ScalarVal.OptStr => {
+            match b {
+                ScalarVal.OptStr => return true
+                _ => return false
+            }
+        }
+        ScalarVal.OptOpaque => {
+            match b {
+                ScalarVal.OptOpaque => return a.type_raw == b.type_raw
+                _ => return false
+            }
+        }
+        ScalarVal.OptEnum => {
+            match b {
+                ScalarVal.OptEnum => return a.type_name == b.type_name
+                _ => return false
+            }
+        }
+        ScalarVal.Array => {
+            match b {
+                ScalarVal.Array => return a.len == b.len && a.elem == b.elem
+                _ => return false
+            }
+        }
+    }
+}
+
+fn (a: EnumPayloadVal).enum_payload_same_kind(b: EnumPayloadVal) bool {
+    match a {
+        EnumPayloadVal.Scalar => {
+            match b {
+                EnumPayloadVal.Scalar => return a.val.scalar_same_kind(b.val)
+                _ => return false
+            }
+        }
+        EnumPayloadVal.Struct => {
+            match b {
+                EnumPayloadVal.Struct => {
+                    return a.type_name == b.type_name && a.fields.len() == b.fields.len()
+                }
+                _ => return false
+            }
+        }
+    }
+}
+
 struct EnumFieldVal {
     variant_idx: u32,
     field_idx: u32,
     name: String,
-    val: ScalarVal,
+    val: EnumPayloadVal,
 }
 
 fn clone_enum_fields(fields: []EnumFieldVal) List<EnumFieldVal> {
@@ -18,11 +215,33 @@ fn clone_enum_fields(fields: []EnumFieldVal) List<EnumFieldVal> {
                 variant_idx: f.variant_idx,
                 field_idx: f.field_idx,
                 name: f.name.clone(),
-                val: f.val.clone_scalar(),
+                val: f.val.clone_enum_payload(),
             },
         )
     }
     return out
+}
+
+fn (unit: LoadedUnit).enum_has_payload_struct_invariants(
+    bound: BoundContracts,
+    type_raw: u64,
+) bool {
+    let vfields: ?List<EnumVariantFieldInfo> = unit.enum_variant_fields(type_raw)
+    if vfields == null {
+        return false
+    }
+    for vf in vfields {
+        match vf.ty {
+            Ktype.Struct => {
+                let sc: ?StructContracts = bound.by_struct.get(vf.ty.name)
+                if sc != null && sc.invariants.len() > 0 {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
 }
 
 fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
@@ -309,8 +528,81 @@ fn (ctx: mut VerifierCtx)->make_dummy_scalar_field(ty: Ktype, prefix: String) ?S
     }
 }
 
+fn (ctx: mut VerifierCtx)->make_dummy_enum_payload(
+    unit: LoadedUnit,
+    ty: Ktype,
+    prefix: String,
+) ?EnumPayloadVal {
+    match ty {
+        Ktype.Struct => {
+            let finfos: ?List<StructFieldInfo> = unit.struct_fields(ty.type_raw)
+            if finfos == null {
+                return null
+            }
+            var fields = List<StructFieldVal>.new()
+            for fi in finfos {
+                let dsc: ?ScalarVal = ctx->make_dummy_scalar_field(fi.ty, "${prefix}_${fi.name}")
+                if dsc == null {
+                    return null
+                }
+                fields->push(StructFieldVal{ name: fi.name.clone(), val: own dsc })
+            }
+            return EnumPayloadVal.Struct{
+                type_name: ty.name.clone(),
+                type_raw: ty.type_raw,
+                fields: own fields,
+            }
+        }
+        _ => {
+            let dsc: ?ScalarVal = ctx->make_dummy_scalar_field(ty, prefix)
+            if dsc == null {
+                return null
+            }
+            return EnumPayloadVal.Scalar{ val: own dsc }
+        }
+    }
+}
+
+fn (ctx: mut VerifierCtx)->make_fresh_enum_payload(
+    unit: LoadedUnit,
+    contracts: ?BoundContracts,
+    ty: Ktype,
+    sym: String,
+    display_name: ?String,
+    guard_cond: ?String,
+) ?EnumPayloadVal {
+    match ty {
+        Ktype.Struct => {
+            if contracts == null {
+                return null
+            }
+            let sv: Sval = ctx->make_fresh_struct(
+                unit,
+                contracts,
+                ty.type_raw,
+                ty.name,
+                sym,
+                display_name,
+                guard_cond,
+            )
+            if ctx.fail_kind != null {
+                return null
+            }
+            return sv.to_enum_payload()
+        }
+        _ => {
+            let sc: ?ScalarVal = ctx->make_fresh_scalar_field(ty, sym, display_name, guard_cond)
+            if sc == null {
+                return null
+            }
+            return EnumPayloadVal.Scalar{ val: own sc }
+        }
+    }
+}
+
 fn (ctx: mut VerifierCtx)->make_fresh_enum(
     unit: LoadedUnit,
+    contracts: ?BoundContracts,
     type_raw: u64,
     type_name: String,
     variant_count: u32,
@@ -352,11 +644,14 @@ fn (ctx: mut VerifierCtx)->make_fresh_enum(
             if guard_cond != null && guard_cond != "true" {
                 fguard = smt_and(guard_cond, fguard)
             }
-            let fval: ?ScalarVal
+            let fval: ?EnumPayloadVal
             if constrained {
-                fval = ctx->make_fresh_scalar_field(vf.ty, fsym, fdisp, fguard)
+                fval = ctx->make_fresh_enum_payload(unit, contracts, vf.ty, fsym, fdisp, fguard)
             } else {
-                fval = ctx->make_dummy_scalar_field(vf.ty, fsym)
+                fval = ctx->make_dummy_enum_payload(unit, vf.ty, fsym)
+            }
+            if ctx.fail_kind != null {
+                return Sval.Void
             }
             if fval == null {
                 ctx->abort(
@@ -383,6 +678,60 @@ fn (ctx: mut VerifierCtx)->make_fresh_enum(
         variant_count: variant_count,
         tag_smt: own tag_sym,
         payloads: own payloads,
+    }
+}
+
+fn (ctx: mut VerifierCtx)->merge_enum_payload_vals(
+    path_conds: []String,
+    vals: []EnumPayloadVal,
+) EnumPayloadVal {
+    let first: EnumPayloadVal = vals[0].clone_enum_payload()
+    match first {
+        EnumPayloadVal.Scalar => {
+            var scalars = List<ScalarVal>.new()
+            for v in vals {
+                match v {
+                    EnumPayloadVal.Scalar => scalars->push(v.val.clone_scalar())
+                    _ => return first
+                }
+            }
+            let merged: ScalarVal = ctx->merge_scalar_vals(path_conds, scalars)
+            return EnumPayloadVal.Scalar{ val: own merged }
+        }
+        EnumPayloadVal.Struct => {
+            var out_fields = List<StructFieldVal>.new()
+            for fi in 0..<first.fields.len() {
+                var fvals = List<ScalarVal>.new()
+                for v in vals {
+                    match v {
+                        EnumPayloadVal.Struct => {
+                            if fi < v.fields.len() {
+                                fvals->push(v.fields[fi].val.clone_scalar())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if fvals.len() == vals.len() {
+                    let mf: ScalarVal = ctx->merge_scalar_vals(path_conds, fvals)
+                    out_fields->push(
+                        StructFieldVal{ name: first.fields[fi].name.clone(), val: own mf },
+                    )
+                } else {
+                    out_fields->push(
+                        StructFieldVal{
+                            name: first.fields[fi].name.clone(),
+                            val: first.fields[fi].val.clone_scalar(),
+                        },
+                    )
+                }
+            }
+            return EnumPayloadVal.Struct{
+                type_name: first.type_name.clone(),
+                type_raw: first.type_raw,
+                fields: own out_fields,
+            }
+        }
     }
 }
 
@@ -448,19 +797,19 @@ fn (ctx: mut VerifierCtx)->merge_enum_vals(path_conds: []String, vals: []Sval) S
             }
             var out_payloads = List<EnumFieldVal>.new()
             for pi in 0..<first.payloads.len() {
-                var pvals = List<ScalarVal>.new()
+                var pvals = List<EnumPayloadVal>.new()
                 for v in vals {
                     match v {
                         Sval.Enum => {
                             if pi < v.payloads.len() {
-                                pvals->push(v.payloads[pi].val.clone_scalar())
+                                pvals->push(v.payloads[pi].val.clone_enum_payload())
                             }
                         }
                         _ => {}
                     }
                 }
                 if pvals.len() == vals.len() {
-                    let mp: ScalarVal = ctx->merge_scalar_vals(path_conds, pvals)
+                    let mp: EnumPayloadVal = ctx->merge_enum_payload_vals(path_conds, pvals)
                     out_payloads->push(
                         EnumFieldVal{
                             variant_idx: first.payloads[pi].variant_idx,
@@ -475,7 +824,7 @@ fn (ctx: mut VerifierCtx)->merge_enum_vals(path_conds: []String, vals: []Sval) S
                             variant_idx: first.payloads[pi].variant_idx,
                             field_idx: first.payloads[pi].field_idx,
                             name: first.payloads[pi].name.clone(),
-                            val: first.payloads[pi].val.clone_scalar(),
+                            val: first.payloads[pi].val.clone_enum_payload(),
                         },
                     )
                 }
@@ -501,11 +850,14 @@ fn (ctx: mut VerifierCtx)->eval_enum_contract_field(
     col: u32,
 ) Cval {
     var matched_conds = List<String>.new()
-    var matched_vals = List<ScalarVal>.new()
+    var matched_vals = List<EnumPayloadVal>.new()
+    var active_cond: String = "false"
     for pf in payloads {
         if pf.name == field_name {
-            matched_conds->push("(= ${tag_smt} ${pf.variant_idx})")
-            matched_vals->push(pf.val.clone_scalar())
+            let vcond: String = "(= ${tag_smt} ${pf.variant_idx})"
+            active_cond = smt_or(active_cond, vcond)
+            matched_conds->push(own vcond)
+            matched_vals->push(pf.val.clone_enum_payload())
         }
     }
     if matched_vals.len() == 0 {
@@ -517,15 +869,34 @@ fn (ctx: mut VerifierCtx)->eval_enum_contract_field(
         )
         return Cval.Err
     }
+    // Sound active-variant definedness check: accessing `.field` on an enum in a contract
+    // or assertion requires the enum to hold a variant carrying `.field`!
+    ctx->push_contract_definedness(
+        line,
+        col,
+        "enum `${type_name}` payload field `.${field_name}` access requires active variant",
+        active_cond,
+    )
     if matched_vals.len() == 1 {
         return matched_vals[0].to_cval()
     }
-    let merged: ScalarVal = ctx->merge_scalar_vals(matched_conds, matched_vals)
+    for mi in 1..<matched_vals.len() {
+        if !matched_vals[0].enum_payload_same_kind(matched_vals[mi]) {
+            ctx->abort(
+                VerdictKind.Unsupported,
+                line,
+                col,
+                "ambiguous payload field `${type_name}.${field_name}` with differing types across variants",
+            )
+            return Cval.Err
+        }
+    }
+    let merged: EnumPayloadVal = ctx->merge_enum_payload_vals(matched_conds, matched_vals)
     return merged.to_cval()
 }
 
-/// Checks struct `//@ invariant`s at observability boundaries (returns, calls, `mut` exits),
-/// including structs wrapped inside `?Struct` or `Struct!E` / `T!Struct`.
+/// Checks struct `//@ invariant`s at observability boundaries (returns, calls, `mut` exits,
+/// and enum constructors), including structs inside payload `Enum`, `?T`, and `T!E`.
 fn (ctx: mut VerifierCtx)->check_sval_struct_invariants(
     unit: LoadedUnit,
     contracts: BoundContracts,
@@ -538,6 +909,25 @@ fn (ctx: mut VerifierCtx)->check_sval_struct_invariants(
         Sval.Struct => {
             ctx->check_struct_invariants(unit, contracts, sv.type_name, sv, path_cond, line, col)
         }
+        Sval.Enum => {
+            for pf in sv.payloads {
+                match pf.val {
+                    EnumPayloadVal.Struct => {
+                        let inner: Sval = pf.val.to_sval()
+                        ctx->check_struct_invariants(
+                            unit,
+                            contracts,
+                            pf.val.type_name,
+                            inner,
+                            smt_and(path_cond, "(= ${sv.tag_smt} ${pf.variant_idx})"),
+                            line,
+                            col,
+                        )
+                    }
+                    _ => {}
+                }
+            }
+        }
         Sval.Opt => {
             match sv.payload {
                 OptPayloadVal.Struct => {
@@ -546,6 +936,17 @@ fn (ctx: mut VerifierCtx)->check_sval_struct_invariants(
                         unit,
                         contracts,
                         sv.payload.type_name,
+                        inner,
+                        smt_and(path_cond, sv.is_some),
+                        line,
+                        col,
+                    )
+                }
+                OptPayloadVal.Enum => {
+                    let inner: Sval = sv.payload.to_sval()
+                    ctx->check_sval_struct_invariants(
+                        unit,
+                        contracts,
                         inner,
                         smt_and(path_cond, sv.is_some),
                         line,
@@ -569,6 +970,17 @@ fn (ctx: mut VerifierCtx)->check_sval_struct_invariants(
                         col,
                     )
                 }
+                ResVal.Enum => {
+                    let inner: Sval = sv.ok_val.to_sval()
+                    ctx->check_sval_struct_invariants(
+                        unit,
+                        contracts,
+                        inner,
+                        smt_and(path_cond, sv.is_ok),
+                        line,
+                        col,
+                    )
+                }
                 _ => {}
             }
             match sv.err_val {
@@ -578,6 +990,17 @@ fn (ctx: mut VerifierCtx)->check_sval_struct_invariants(
                         unit,
                         contracts,
                         sv.err_val.type_name,
+                        inner,
+                        smt_and(path_cond, "(not ${sv.is_ok})"),
+                        line,
+                        col,
+                    )
+                }
+                ResVal.Enum => {
+                    let inner: Sval = sv.err_val.to_sval()
+                    ctx->check_sval_struct_invariants(
+                        unit,
+                        contracts,
                         inner,
                         smt_and(path_cond, "(not ${sv.is_ok})"),
                         line,

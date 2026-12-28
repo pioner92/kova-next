@@ -1,0 +1,1809 @@
+//! v4 HTTP handlers, streaming NDJSON stdout processor, bounded per-child line framing,
+//! durable agent send-queue auto-start/auto-drain, and zero-FFI `aq_core` authority/report gates.
+
+import aq_core
+import yyjson
+
+pub struct ActorContext {
+    pub has_explicit_actor: bool,
+    pub actor_kind: ?aq_core::AgentKind,
+    pub actor_project: ?String,
+    pub actor_archived: bool,
+}
+
+struct ParsedProviderArgs {
+    ok: bool,
+    error_message: String,
+    args_nul: List<u8>,
+    argc_extra: usize,
+    redacted_suffix: String,
+}
+
+struct StartedTurnOutcome {
+    ok: bool,
+    http_status: u16,
+    err_code: String,
+    err_message: String,
+    turn: ?TurnRow,
+    event: ?JournalEventRow,
+}
+
+//@ effects c
+fn truncate_utf8_prefix(s: String, max_bytes: usize) String {
+    let bs: []u8 = s.bytes()
+    if bs.len() <= max_bytes {
+        return s.clone()
+    }
+    var cut: usize = max_bytes
+    for cut > 0 && (bs[cut] & 192) == 128 {
+        cut -= 1
+    }
+    return String.over(bs[0..<cut]).clone()
+}
+
+//@ effects c
+fn append_bounded_turn_text(prev: String, delta: String) String {
+    let prev_bs: []u8 = prev.bytes()
+    if prev_bs.len() >= MAX_TURN_TEXT_BYTES {
+        return prev.clone()
+    }
+    let rem: usize = MAX_TURN_TEXT_BYTES - prev_bs.len()
+    let d_bs: []u8 = delta.bytes()
+    if d_bs.len() <= rem {
+        var out: String = prev.clone()
+        out->append(delta)
+        return out
+    }
+    var cut: usize = rem
+    for cut > 0 && (d_bs[cut] & 192) == 128 {
+        cut -= 1
+    }
+    var out: String = prev.clone()
+    out->append(String.over(d_bs[0..<cut]))
+    return out
+}
+
+//@ effects c
+fn concat_opt_sse_frames(a: ?String, b: ?String) ?String {
+    if a == null {
+        return b.clone()
+    }
+    if b == null {
+        return a.clone()
+    }
+    var out: String = a.clone()
+    out->append(b)
+    return out
+}
+
+//@ effects c
+fn format_queue_items_array_json(items: []QueueItemRow) String {
+    var out: String = "["
+    var i: usize = 0
+    for i < items.len() {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append(items[i].format_queue_item_json())
+        i += 1
+    }
+    out->append("]")
+    return out
+}
+
+//@ effects c
+fn format_turns_array_json(turns: []TurnRow) String {
+    var out: String = "["
+    var i: usize = 0
+    for i < turns.len() {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append(turns[i].format_turn_json())
+        i += 1
+    }
+    out->append("]")
+    return out
+}
+
+//@ effects c
+fn format_turn_events_array_json(events: []TurnEventRow) String {
+    var out: String = "["
+    var i: usize = 0
+    for i < events.len() {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append(events[i].format_turn_event_json())
+        i += 1
+    }
+    out->append("]")
+    return out
+}
+
+/// Resolves actor authority context from optional HTTP headers (`X-AQ-Actor-*`) or JSON fields.
+//@ effects c
+fn resolve_actor_context(
+    hdr_kind: ?String,
+    hdr_project: ?String,
+    hdr_archived: bool,
+    doc: ?yyjson::JsonDoc,
+) ActorContext {
+    var kind_str_opt: ?String = hdr_kind.clone()
+    var proj_opt: ?String = hdr_project.clone()
+    var archived: bool = hdr_archived
+
+    if doc != null {
+        if kind_str_opt == null {
+            let dk: ?String = doc.get_str("actor_kind")
+            if dk != null && dk.len() > 0 {
+                kind_str_opt = own dk
+            }
+        }
+        if proj_opt == null {
+            let dp: ?String = doc.get_str("actor_project_id")
+            if dp != null && dp.len() > 0 {
+                proj_opt = own dp
+            }
+        }
+        let da: ?bool = doc.get_bool("actor_archived")
+        if da != null && da {
+            archived = true
+        }
+    }
+
+    if kind_str_opt == null {
+        return ActorContext{
+            has_explicit_actor: false,
+            actor_kind: null,
+            actor_project: own proj_opt,
+            actor_archived: archived,
+        }
+    }
+    let parsed_kind: ?aq_core::AgentKind = aq_core::parse_agent_kind(kind_str_opt)
+    return ActorContext{
+        has_explicit_actor: true,
+        actor_kind: parsed_kind,
+        actor_project: own proj_opt,
+        actor_archived: archived,
+    }
+}
+
+/// Parses and validates optional JSON `"args": ["..."]` string array via `yyjson` + `validate_provider_arg`.
+//@ effects c
+fn parse_provider_args_json(body: String) ParsedProviderArgs {
+    let field_opt: ?String = extract_json_field(body, "args")
+    if field_opt == null {
+        return ParsedProviderArgs{
+            ok: true,
+            error_message: "",
+            args_nul: List<u8>.new(),
+            argc_extra: 0,
+            redacted_suffix: "",
+        }
+    }
+    let arr_str: String = own field_opt
+    let bs: []u8 = arr_str.bytes()
+    let n: usize = bs.len()
+    var pos: usize = 0
+    var is_first: bool = true
+    var args_nul: List<u8> = List<u8>.new()
+    var argc: usize = 0
+    var suffix: String = ""
+
+    for {
+        let step: JsonArrayElemSpan = next_json_array_str_elem_span(bs, pos, is_first)
+        if !step.ok {
+            return ParsedProviderArgs{
+                ok: false,
+                error_message: "field 'args' must be a valid JSON array of strings",
+                args_nul: List<u8>.new(),
+                argc_extra: 0,
+                redacted_suffix: "",
+            }
+        }
+        if step.done {
+            return ParsedProviderArgs{
+                ok: true,
+                error_message: "",
+                args_nul: own args_nul,
+                argc_extra: argc,
+                redacted_suffix: own suffix,
+            }
+        }
+        if argc >= MAX_TURN_ARGS {
+            return ParsedProviderArgs{
+                ok: false,
+                error_message: "too many provider args (max 32)",
+                args_nul: List<u8>.new(),
+                argc_extra: 0,
+                redacted_suffix: "",
+            }
+        }
+        let raw_elem: String = String.over(bs[step.elem_lo..<step.elem_hi]).clone()
+        let wrap: String = "{\"v\":${raw_elem}}"
+        let edoc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(wrap)
+        if edoc.error != null {
+            return ParsedProviderArgs{
+                ok: false,
+                error_message: "invalid JSON string escape in 'args'",
+                args_nul: List<u8>.new(),
+                argc_extra: 0,
+                redacted_suffix: "",
+            }
+        }
+        let dec_opt: ?String = edoc.get_str("v")
+        if dec_opt == null {
+            return ParsedProviderArgs{
+                ok: false,
+                error_message: "failed to decode string element in 'args'",
+                args_nul: List<u8>.new(),
+                argc_extra: 0,
+                redacted_suffix: "",
+            }
+        }
+        let dec: String = own dec_opt
+        let av: ExecValidateVerdict = validate_provider_arg(dec.bytes())
+        if av != ExecValidateVerdict.Ok {
+            return ParsedProviderArgs{
+                ok: false,
+                error_message: av.exec_validate_error_message(),
+                args_nul: List<u8>.new(),
+                argc_extra: 0,
+                redacted_suffix: "",
+            }
+        }
+        let dbs: []u8 = dec.bytes()
+        var bi: usize = 0
+        for bi < dbs.len() {
+            args_nul->push(dbs[bi])
+            bi += 1
+        }
+        args_nul->push(0)
+        suffix->append(" ")
+        suffix->append(dec)
+        argc += 1
+        is_first = false
+        if step.next_pos < n && bs[step.next_pos] == 93 {
+            return ParsedProviderArgs{
+                ok: true,
+                error_message: "",
+                args_nul: own args_nul,
+                argc_extra: argc,
+                redacted_suffix: own suffix,
+            }
+        }
+        pos = step.next_pos
+    }
+}
+
+// --- Active-Turn Lookup & Core Turn Spawner ---
+
+//@ effects c
+pub fn (rt: EngineRuntime).agent_has_active_turn(agent_id: String) bool {
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        if rt.active_procs[i].is_turn && rt.active_procs[i].agent_id == agent_id {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).active_exec_id_for_agent(agent_id: String) ?String {
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        if rt.active_procs[i].is_turn && rt.active_procs[i].agent_id == agent_id {
+            return rt.active_procs[i].exec_id.clone()
+        }
+        i += 1
+    }
+    return null
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->spawn_streaming_turn(
+    agent: AgentRow,
+    prompt: String,
+    cmd_str: String,
+    args_nul: []u8,
+    argc_extra: usize,
+    redacted_cmd: String,
+    cwd_rel: String,
+    budget_cents: u32,
+    timeout_ms: u64,
+    grace_ms: u64,
+    source_id: ?String,
+    queue_item_id: ?String,
+    srv: mut NetServer,
+) StartedTurnOutcome {
+    if rt.agent_has_active_turn(agent.id) {
+        return StartedTurnOutcome{
+            ok: false,
+            http_status: 409,
+            err_code: "agent_busy",
+            err_message: "agent already has an active running turn",
+            turn: null,
+            event: null,
+        }
+    }
+
+    let v: ExecValidateVerdict = validate_exec_spawn_inputs(
+        cmd_str.bytes(),
+        cwd_rel.bytes(),
+        timeout_ms,
+    )
+    if v != ExecValidateVerdict.Ok {
+        return StartedTurnOutcome{
+            ok: false,
+            http_status: 400,
+            err_code: "invalid_input",
+            err_message: v.exec_validate_error_message(),
+            turn: null,
+            event: null,
+        }
+    }
+
+    if rt.active_procs.len() >= MAX_CONCURRENT_EXECS {
+        return StartedTurnOutcome{
+            ok: false,
+            http_status: 429,
+            err_code: "too_many_executions",
+            err_message: "maximum concurrent supervised executions reached",
+            turn: null,
+            event: null,
+        }
+    }
+
+    // Mint per-execution MCP bearer token (ONLY SHA-256 stored in SQLite; plaintext env-only).
+    let rhex: ?String = net_random_hex(32)
+    if rhex == null {
+        return StartedTurnOutcome{
+            ok: false,
+            http_status: 500,
+            err_code: "internal",
+            err_message: "CSPRNG failure",
+            turn: null,
+            event: null,
+        }
+    }
+    let token_plain: String = "aqmcp_${rhex}"
+    let sha_opt: ?String = net_sha256_hex(token_plain)
+    if sha_opt == null {
+        return StartedTurnOutcome{
+            ok: false,
+            http_status: 500,
+            err_code: "internal",
+            err_message: "SHA-256 failure",
+            turn: null,
+            event: null,
+        }
+    }
+    let token_sha256: String = own sha_opt
+
+    let now_ms: u64 = net_now_ms()
+    let token_expires_at_ms: u64 = now_ms + timeout_ms + grace_ms + 60000
+
+    let prep_res: TurnStartPrepared!StoreError = rt.store->prepare_turn_with_execution(
+        agent.project_id,
+        agent.id,
+        queue_item_id,
+        source_id,
+        prompt,
+        redacted_cmd,
+        cwd_rel,
+        budget_cents,
+        timeout_ms,
+        token_sha256,
+        token_expires_at_ms,
+        now_ms,
+    )
+    if prep_res.error != null {
+        if prep_res.error == StoreError.Constraint {
+            return StartedTurnOutcome{
+                ok: false,
+                http_status: 409,
+                err_code: "conflict",
+                err_message: "turn or queue item state conflict",
+                turn: null,
+                event: null,
+            }
+        }
+        return StartedTurnOutcome{
+            ok: false,
+            http_status: 500,
+            err_code: "store_error",
+            err_message: "failed to prepare streaming turn",
+            turn: null,
+            event: null,
+        }
+    }
+    let prepared: TurnStartPrepared = own prep_res
+
+    let engine_url: String = "http://127.0.0.1:${rt.bound_port}"
+    let spawn_res: ProcSpawnResult!ProcSpawnError = srv->proc_spawn_turn(
+        cmd_str,
+        args_nul,
+        argc_extra,
+        rt.workspace_root,
+        cwd_rel,
+        prepared.execution.id,
+        token_plain,
+        engine_url,
+        prepared.turn.id,
+        agent.id,
+        prompt,
+    )
+    if spawn_res.error != null {
+        let ab: !StoreError = rt.store->abort_failed_turn_spawn(
+            prepared.execution.id,
+            prepared.turn.id,
+            queue_item_id,
+            agent.id,
+        )
+        if ab.error != null {}
+        match spawn_res.error {
+            ProcSpawnError.TableFull => {
+                return StartedTurnOutcome{
+                    ok: false,
+                    http_status: 429,
+                    err_code: "too_many_executions",
+                    err_message: "maximum concurrent supervised executions reached",
+                    turn: null,
+                    event: null,
+                }
+            }
+            ProcSpawnError.InvalidCwd => {
+                return StartedTurnOutcome{
+                    ok: false,
+                    http_status: 400,
+                    err_code: "invalid_cwd",
+                    err_message: "cwd_rel does not exist or escapes workspace root",
+                    turn: null,
+                    event: null,
+                }
+            }
+            ProcSpawnError.InvalidInput => {
+                return StartedTurnOutcome{
+                    ok: false,
+                    http_status: 400,
+                    err_code: "invalid_input",
+                    err_message: "invalid provider command or args",
+                    turn: null,
+                    event: null,
+                }
+            }
+            ProcSpawnError.SupervisorUnavailable => {
+                return StartedTurnOutcome{
+                    ok: false,
+                    http_status: 503,
+                    err_code: "supervisor_unavailable",
+                    err_message: "subprocess supervisor is not attached",
+                    turn: null,
+                    event: null,
+                }
+            }
+            ProcSpawnError.SystemError => {
+                return StartedTurnOutcome{
+                    ok: false,
+                    http_status: 500,
+                    err_code: "spawn_failed",
+                    err_message: "failed to spawn provider process",
+                    turn: null,
+                    event: null,
+                }
+            }
+        }
+    }
+    let spawned: ProcSpawnResult = spawn_res
+
+    let start_ms: u64 = net_now_ms()
+    let started_res: TurnEventBundle!StoreError = rt.store->mark_turn_running(
+        prepared.turn,
+        spawned.pid,
+        start_ms,
+    )
+    if started_res.error != null {
+        srv->proc_signal_group(spawned.handle_id, true)
+        return StartedTurnOutcome{
+            ok: false,
+            http_status: 500,
+            err_code: "store_error",
+            err_message: "failed to mark turn running",
+            turn: null,
+            event: null,
+        }
+    }
+    let started: TurnEventBundle = own started_res
+
+    rt.active_procs->push(
+        ActiveExec{
+            handle_id: spawned.handle_id,
+            exec_id: started.turn.execution_id.clone(),
+            pid: spawned.pid,
+            started_at_ms: start_ms,
+            timeout_ms: timeout_ms,
+            grace_ms: grace_ms,
+            cancel_requested: false,
+            timed_out: false,
+            term_sent: false,
+            term_sent_at_ms: 0,
+            kill_sent: false,
+            output_preview: "",
+            is_turn: true,
+            turn_id: started.turn.id.clone(),
+            agent_id: agent.id.clone(),
+            queue_item_id: queue_item_id.clone(),
+            budget_cents: budget_cents,
+            spend: aq_core::RunSpend.zero(),
+            input_tokens: 0,
+            output_tokens: 0,
+            budget_exceeded: false,
+            has_result_frame: false,
+            result_outcome: ResultOutcome.Invalid,
+            summary: "",
+            assistant_text: "",
+            ndjson_buf: "",
+            ndjson_overflow: false,
+        },
+    )
+    rt.active_executions = u64(rt.active_procs.len())
+    rt->sync_lifecycle_work_counts()
+
+    return StartedTurnOutcome{
+        ok: true,
+        http_status: 200,
+        err_code: "",
+        err_message: "",
+        turn: own started.turn,
+        event: own started.event,
+    }
+}
+
+// --- Streaming NDJSON Line Buffering & Frame Processing ---
+
+//@ effects c
+fn (rt: mut EngineRuntime)->broadcast_event_if_valid(ev: JournalEventRow, srv: mut NetServer) {
+    let frame_opt: ?String = ev.format_sse_event_frame()
+    if frame_opt != null {
+        srv->sse_broadcast(frame_opt)
+        rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
+    }
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->process_turn_ndjson_line(
+    idx: usize,
+    raw_line: String,
+    srv: mut NetServer,
+) {
+    if idx >= rt.active_procs.len() {
+        return
+    }
+    let trimmed: String = raw_line.trim().clone()
+    if trimmed.len() == 0 {
+        return
+    }
+
+    // Verify ownership via zero-FFI `aq_core::StepAttemptState.may_report` gate.
+    let turn_id: String = rt.active_procs[idx].turn_id.clone()
+    let exec_id: String = rt.active_procs[idx].exec_id.clone()
+    let agent_id: String = rt.active_procs[idx].agent_id.clone()
+    if !TurnState.Running.can_accept_turn_progress(false, exec_id, exec_id, exec_id) {
+        return
+    }
+
+    let now_ms: u64 = net_now_ms()
+    let frame: ParsedNdjsonFrame = parse_ndjson_line(trimmed)
+
+    match frame.kind {
+        NdjsonFrameKind.AssistantDelta => {
+            if rt.active_procs[idx].budget_exceeded {
+                return
+            }
+            let next_text: String = append_bounded_turn_text(
+                rt.active_procs[idx].assistant_text,
+                frame.text,
+            )
+            rt.active_procs[idx].assistant_text = next_text.clone()
+            let ev_res: JournalEventRow!StoreError = rt.store->record_turn_delta(
+                turn_id,
+                exec_id,
+                agent_id,
+                frame.text,
+                next_text,
+                now_ms,
+            )
+            if ev_res.error == null {
+                rt->broadcast_event_if_valid(ev_res, mut srv)
+            }
+        }
+        NdjsonFrameKind.ToolCall => {
+            if rt.active_procs[idx].budget_exceeded {
+                return
+            }
+            let ev_res: JournalEventRow!StoreError = rt.store->record_turn_tool(
+                turn_id,
+                exec_id,
+                agent_id,
+                frame.tool_name,
+                frame.tool_status,
+                now_ms,
+            )
+            if ev_res.error == null {
+                rt->broadcast_event_if_valid(ev_res, mut srv)
+            }
+        }
+        NdjsonFrameKind.Usage => {
+            let eval: TurnBudgetEval = apply_usage_frame(
+                rt.active_procs[idx].spend,
+                rt.active_procs[idx].input_tokens,
+                rt.active_procs[idx].output_tokens,
+                frame.input_tokens,
+                frame.output_tokens,
+                frame.cost_cents,
+                rt.active_procs[idx].budget_cents,
+            )
+            rt.active_procs[idx].spend = aq_core::RunSpend{
+                units: eval.spend_units,
+                partial: eval.spend_partial,
+            }
+            rt.active_procs[idx].input_tokens = eval.total_input_tokens
+            rt.active_procs[idx].output_tokens = eval.total_output_tokens
+
+            let budget_cents: u32 = rt.active_procs[idx].budget_cents
+            let ev_res: JournalEventRow!StoreError = rt.store->record_turn_usage(
+                turn_id,
+                exec_id,
+                agent_id,
+                frame.input_tokens,
+                frame.output_tokens,
+                eval,
+                budget_cents,
+                now_ms,
+            )
+            if ev_res.error == null {
+                rt->broadcast_event_if_valid(ev_res, mut srv)
+            }
+
+            // Hard zero-FFI `aq_core::RunSpend.budget_reached()` enforcement:
+            // immediately send SIGTERM (escalating to SIGKILL after grace_ms) to `-pgid`
+            // and revoke the execution's MCP token so no further work can happen!
+            if eval.budget_exceeded && !rt.active_procs[idx].budget_exceeded {
+                rt.active_procs[idx].budget_exceeded = true
+                let rev: !StoreError = rt.store->revoke_execution_token(exec_id)
+                if rev.error != null {}
+                if !rt.active_procs[idx].term_sent {
+                    srv->proc_signal_group(rt.active_procs[idx].handle_id, false)
+                    rt.active_procs[idx].term_sent = true
+                    rt.active_procs[idx].term_sent_at_ms = now_ms
+                }
+            }
+        }
+        NdjsonFrameKind.Result => {
+            if rt.active_procs[idx].budget_exceeded {
+                return
+            }
+            rt.active_procs[idx].has_result_frame = true
+            rt.active_procs[idx].result_outcome = frame.result_outcome
+            rt.active_procs[idx].summary = frame.summary.clone()
+            let out_str: String
+            if frame.result_outcome == ResultOutcome.Completed {
+                out_str = "completed"
+            } else {
+                out_str = "failed"
+            }
+            let ev_res: JournalEventRow!StoreError = rt.store->record_turn_result_frame(
+                turn_id,
+                exec_id,
+                agent_id,
+                out_str,
+                frame.summary,
+                now_ms,
+            )
+            if ev_res.error == null {
+                rt->broadcast_event_if_valid(ev_res, mut srv)
+            }
+        }
+        NdjsonFrameKind.Unknown => {
+            let preview: String = truncate_utf8_prefix(trimmed, MAX_DIAGNOSTIC_PREVIEW_BYTES)
+            let ev_res: JournalEventRow!StoreError = rt.store->record_turn_diagnostic(
+                turn_id,
+                exec_id,
+                agent_id,
+                frame.diagnostic_reason,
+                preview,
+                now_ms,
+            )
+            if ev_res.error == null {
+                rt->broadcast_event_if_valid(ev_res, mut srv)
+            }
+        }
+    }
+}
+
+/// Buffers partial stdout chunks per-child up to `MAX_NDJSON_LINE_BYTES` and dispatches complete
+/// `\n`-delimited lines to the `yyjson` NDJSON parser without panicking or unbounded heap growth.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_turn_stdout_chunk(
+    idx: usize,
+    chunk: String,
+    srv: mut NetServer,
+) {
+    if idx >= rt.active_procs.len() {
+        return
+    }
+    let new_prev: String = append_bounded_preview(rt.active_procs[idx].output_preview, chunk)
+    rt.active_procs[idx].output_preview = own new_prev
+
+    let bs: []u8 = chunk.bytes()
+    let n: usize = bs.len()
+    var pos: usize = 0
+
+    for pos < n {
+        let nl_opt: ?usize = find_next_newline(bs, pos)
+        if nl_opt != null {
+            let nl: usize = nl_opt
+            let seg: []u8 = bs[pos..<nl]
+            if rt.active_procs[idx].ndjson_overflow {
+                rt.active_procs[idx].ndjson_buf = ""
+                rt.active_procs[idx].ndjson_overflow = false
+                let turn_id: String = rt.active_procs[idx].turn_id.clone()
+                let exec_id: String = rt.active_procs[idx].exec_id.clone()
+                let agent_id: String = rt.active_procs[idx].agent_id.clone()
+                let ev_res: JournalEventRow!StoreError = rt.store->record_turn_diagnostic(
+                    turn_id,
+                    exec_id,
+                    agent_id,
+                    "line_exceeded_limit",
+                    "(truncated oversized line)",
+                    net_now_ms(),
+                )
+                if ev_res.error == null {
+                    rt->broadcast_event_if_valid(ev_res, mut srv)
+                }
+            } else {
+                let cap_v: LineBufferVerdict = check_line_buffer_capacity(
+                    rt.active_procs[idx].ndjson_buf.bytes().len(),
+                    seg.len(),
+                    MAX_NDJSON_LINE_BYTES,
+                )
+                if cap_v == LineBufferVerdict.OverflowDropUntilNewline {
+                    rt.active_procs[idx].ndjson_buf = ""
+                    let turn_id: String = rt.active_procs[idx].turn_id.clone()
+                    let exec_id: String = rt.active_procs[idx].exec_id.clone()
+                    let agent_id: String = rt.active_procs[idx].agent_id.clone()
+                    let ev_res: JournalEventRow!StoreError = rt.store->record_turn_diagnostic(
+                        turn_id,
+                        exec_id,
+                        agent_id,
+                        "line_exceeded_limit",
+                        "(truncated oversized line)",
+                        net_now_ms(),
+                    )
+                    if ev_res.error == null {
+                        rt->broadcast_event_if_valid(ev_res, mut srv)
+                    }
+                } else {
+                    var full_line: String = rt.active_procs[idx].ndjson_buf.clone()
+                    rt.active_procs[idx].ndjson_buf = ""
+                    full_line->append(String.over(seg))
+                    let fl_bs: []u8 = full_line.bytes()
+                    let clean_len: usize = strip_trailing_cr_len(fl_bs)
+                    let line_str: String = String.over(fl_bs[0..<clean_len]).clone()
+                    rt->process_turn_ndjson_line(idx, line_str, mut srv)
+                }
+            }
+            pos = nl + 1
+        } else {
+            // Partial trailing fragment without `\n`: buffer bounded per-child.
+            let seg: []u8 = bs[pos..<n]
+            if !rt.active_procs[idx].ndjson_overflow {
+                let cap_v: LineBufferVerdict = check_line_buffer_capacity(
+                    rt.active_procs[idx].ndjson_buf.bytes().len(),
+                    seg.len(),
+                    MAX_NDJSON_LINE_BYTES,
+                )
+                if cap_v == LineBufferVerdict.OverflowDropUntilNewline {
+                    rt.active_procs[idx].ndjson_buf = ""
+                    rt.active_procs[idx].ndjson_overflow = true
+                } else {
+                    rt.active_procs[idx].ndjson_buf->append(String.over(seg))
+                }
+            }
+            pos = n
+        }
+    }
+}
+
+/// Handles stderr output from a turn process safely (bounded diagnostic, never crashes stream).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_turn_stderr_chunk(
+    idx: usize,
+    chunk: String,
+    srv: mut NetServer,
+) {
+    if idx >= rt.active_procs.len() {
+        return
+    }
+    let new_prev: String = append_bounded_preview(rt.active_procs[idx].output_preview, chunk)
+    rt.active_procs[idx].output_preview = own new_prev
+    let trimmed: String = chunk.trim().clone()
+    if trimmed.len() == 0 {
+        return
+    }
+    let preview: String = truncate_utf8_prefix(trimmed, MAX_DIAGNOSTIC_PREVIEW_BYTES)
+    let turn_id: String = rt.active_procs[idx].turn_id.clone()
+    let exec_id: String = rt.active_procs[idx].exec_id.clone()
+    let agent_id: String = rt.active_procs[idx].agent_id.clone()
+    let ev_res: JournalEventRow!StoreError = rt.store->record_turn_diagnostic(
+        turn_id,
+        exec_id,
+        agent_id,
+        "stderr",
+        preview,
+        net_now_ms(),
+    )
+    if ev_res.error == null {
+        rt->broadcast_event_if_valid(ev_res, mut srv)
+    }
+}
+
+/// Automatically claims and starts the next `queued` item in `agent_queue` after a clean
+/// `completed` turn (respecting steer priority, FIFO order, and `aq_core::RunSpend` budget gate).
+//@ effects c
+fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mut NetServer) {
+    if rt.agent_has_active_turn(agent_id) {
+        return
+    }
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null || ag_res == null {
+        return
+    }
+    let agent: AgentRow = own ag_res
+
+    let next_res: ?QueueItemRow!StoreError = rt.store->peek_next_queued_item(agent_id)
+    if next_res.error != null || next_res == null {
+        return
+    }
+    let item: QueueItemRow = own next_res
+
+    let eff_cmd: String
+    if item.cmd_override.len() > 0 {
+        eff_cmd = item.cmd_override.clone()
+    } else {
+        eff_cmd = agent.provider_cmd.clone()
+    }
+    if eff_cmd.len() == 0 {
+        return
+    }
+    let eff_cwd: String
+    if item.cwd_override.len() > 0 {
+        eff_cwd = item.cwd_override.clone()
+    } else {
+        eff_cwd = agent.provider_cwd_rel.clone()
+    }
+    var eff_budget: u32 = agent.budget_cents
+    if item.budget_override > 0 {
+        eff_budget = item.budget_override
+    }
+    var eff_timeout: u64 = agent.timeout_ms
+    if item.timeout_override > 0 {
+        eff_timeout = item.timeout_override
+    }
+
+    let mode_opt: ?QueueDeliveryMode = parse_delivery_mode(item.delivery.bytes())
+    let mode: QueueDeliveryMode
+    if mode_opt != null {
+        mode = mode_opt
+    } else {
+        mode = QueueDeliveryMode.Queue
+    }
+    let act: QueueDeliveryAction = mode.decide_delivery_action(
+        false,
+        true,
+        aq_core::RunSpend.zero(),
+        eff_budget,
+    )
+    if act != QueueDeliveryAction.StartImmediate {
+        return
+    }
+
+    let empty_args: List<u8> = List<u8>.new()
+    let started: StartedTurnOutcome = rt->spawn_streaming_turn(
+        agent,
+        item.text,
+        eff_cmd,
+        empty_args,
+        0,
+        eff_cmd,
+        eff_cwd,
+        eff_budget,
+        eff_timeout,
+        DEFAULT_EXEC_GRACE_MS,
+        item.source_id.clone(),
+        item.id.clone(),
+        mut srv,
+    )
+    if started.ok && started.event != null {
+        rt->broadcast_event_if_valid(started.event, mut srv)
+    }
+}
+
+/// Finalizes an exited streaming turn process:
+/// 1. Flushes any trailing unterminated NDJSON line in `ndjson_buf`.
+/// 2. Classifies terminal state via Z3+cvc5-proved `classify_turn_exit_state` (abrupt death
+///    without valid terminal `result` -> `unknown_outcome`, NEVER `completed`!).
+/// 3. Atomically updates SQLite WAL (`turns`, `executions`, `agent_queue`, `agents`), revokes
+///    `AQ_EXEC_TOKEN`, broadcasts `turn_finished` SSE.
+/// 4. On clean `completed` exit ONLY, auto-drains the next `queued` item from `agent_queue`.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_turn_proc_exited(
+    found_idx: usize,
+    exit_code: i32,
+    signal_num: i32,
+    srv: mut NetServer,
+) {
+    if found_idx >= rt.active_procs.len() {
+        return
+    }
+    // Flush any remaining trailing line before reaping.
+    if rt.active_procs[found_idx].ndjson_overflow {
+        let turn_id_f: String = rt.active_procs[found_idx].turn_id.clone()
+        let exec_id_f: String = rt.active_procs[found_idx].exec_id.clone()
+        let agent_id_f: String = rt.active_procs[found_idx].agent_id.clone()
+        let ev_f: JournalEventRow!StoreError = rt.store->record_turn_diagnostic(
+            turn_id_f,
+            exec_id_f,
+            agent_id_f,
+            "line_exceeded_limit",
+            "(truncated oversized line at EOF)",
+            net_now_ms(),
+        )
+        if ev_f.error == null {
+            rt->broadcast_event_if_valid(ev_f, mut srv)
+        }
+    } else if rt.active_procs[found_idx].ndjson_buf.len() > 0 {
+        let tail: String = rt.active_procs[found_idx].ndjson_buf.clone()
+        rt.active_procs[found_idx].ndjson_buf = ""
+        let tbs: []u8 = tail.bytes()
+        let clen: usize = strip_trailing_cr_len(tbs)
+        let clean_tail: String = String.over(tbs[0..<clen]).clone()
+        rt->process_turn_ndjson_line(found_idx, clean_tail, mut srv)
+    }
+
+    let exec_id: String = rt.active_procs[found_idx].exec_id.clone()
+    let turn_id: String = rt.active_procs[found_idx].turn_id.clone()
+    let agent_id: String = rt.active_procs[found_idx].agent_id.clone()
+    let queue_item_id: ?String = rt.active_procs[found_idx].queue_item_id.clone()
+    let budget_exceeded: bool = rt.active_procs[found_idx].budget_exceeded
+    let cancel_req: bool = rt.active_procs[found_idx].cancel_requested
+    let timed_out: bool = rt.active_procs[found_idx].timed_out
+    let has_result: bool = rt.active_procs[found_idx].has_result_frame
+    let result_outcome: ResultOutcome = rt.active_procs[found_idx].result_outcome
+    let preview: String = rt.active_procs[found_idx].output_preview.clone()
+    let summary: String = rt.active_procs[found_idx].summary.clone()
+
+    rt->remove_active_proc_at(found_idx)
+
+    let final_state: TurnState = classify_turn_exit_state(
+        budget_exceeded,
+        cancel_req,
+        timed_out,
+        has_result,
+        result_outcome,
+        exit_code,
+        signal_num,
+    )
+    var exit_opt: ?i64 = null
+    if signal_num == 0 && exit_code >= 0 {
+        exit_opt = i64(exit_code)
+    }
+    var sig_opt: ?i64 = null
+    if signal_num > 0 {
+        sig_opt = i64(signal_num)
+    }
+
+    let fin_res: TurnEventBundle!StoreError = rt.store->finish_turn_and_execution(
+        turn_id,
+        exec_id,
+        agent_id,
+        queue_item_id,
+        final_state,
+        exit_opt,
+        sig_opt,
+        preview,
+        summary,
+        net_now_ms(),
+    )
+    if fin_res.error == null {
+        rt->broadcast_event_if_valid(fin_res.event, mut srv)
+    }
+    rt->sync_lifecycle_work_counts()
+
+    // Auto-drain next queued item ONLY on clean `completed` exit!
+    if final_state.should_auto_drain_queue_after_turn() {
+        rt->try_drain_next_queued_turn(agent_id, mut srv)
+    }
+}
+
+// --- v4 HTTP Route Handlers ---
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_get(agent_id: String) HttpDispatchOutcome {
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to lookup agent"))
+    }
+    if ag_res == null {
+        return http_outcome(build_http_error_json(404, "not_found", "agent not found"))
+    }
+    let items_res: List<QueueItemRow>!StoreError = rt.store->list_agent_queue(agent_id)
+    if items_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to list agent queue"))
+    }
+    let arr: String = format_queue_items_array_json(items_res)
+    let aq: String = json_quote(agent_id)
+    return http_outcome(
+        build_http_json_response(200, "{\"ok\":true,\"agent_id\":${aq},\"items\":${arr}}", null),
+    )
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
+    agent_id: String,
+    body: String,
+    hdr_actor_kind: ?String,
+    hdr_actor_project: ?String,
+    hdr_actor_archived: bool,
+    srv: mut NetServer,
+) HttpDispatchOutcome {
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to lookup agent"))
+    }
+    if ag_res == null {
+        return http_outcome(build_http_error_json(404, "not_found", "agent not found"))
+    }
+    let agent: AgentRow = own ag_res
+
+    let doc_res: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc_res.error != null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+        )
+    }
+    let doc: yyjson::JsonDoc = own doc_res
+
+    // Zero-FFI `aq_core::authority` permission gate.
+    let actor: ActorContext = resolve_actor_context(
+        hdr_actor_kind,
+        hdr_actor_project,
+        hdr_actor_archived,
+        doc,
+    )
+    let auth_dec: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        actor.has_explicit_actor,
+        actor.actor_kind,
+        actor.actor_project,
+        actor.actor_archived,
+        agent.project_id.clone(),
+        aq_core::AgentAction.DelegateTask,
+    )
+    if !auth_dec.allowed {
+        return http_outcome(
+            build_http_error_json(403, "forbidden", auth_deny_reason_message(auth_dec.code)),
+        )
+    }
+
+    let text_opt: ?String = doc.get_str("text")
+    if text_opt == null || !is_valid_queue_text(text_opt.bytes()) {
+        return http_outcome(
+            build_http_error_json(
+                400,
+                "invalid_input",
+                "field 'text' must be a non-empty string (1..=16384 bytes)",
+            ),
+        )
+    }
+    let text_str: String = own text_opt
+
+    let has_src_field: bool = extract_json_field(body, "source_id") != null
+    let src_opt: ?String = doc.get_str("source_id")
+    let source_id: String
+    if src_opt != null {
+        if !is_valid_source_id(src_opt.bytes()) {
+            return http_outcome(
+                build_http_error_json(
+                    400,
+                    "invalid_input",
+                    "field 'source_id' must be 1..=128 bytes in [0-9A-Za-z_.:-]",
+                ),
+            )
+        }
+        source_id = own src_opt
+    } else if has_src_field {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "field 'source_id' must be a string"),
+        )
+    } else {
+        let rhex: ?String = net_random_hex(8)
+        if rhex != null {
+            source_id = "src-${rhex}"
+        } else {
+            source_id = "src-auto"
+        }
+    }
+
+    let has_deliv: bool = extract_json_field(body, "delivery") != null
+    let deliv_opt: ?String = doc.get_str("delivery")
+    let delivery_mode: QueueDeliveryMode
+    if deliv_opt != null {
+        let parsed_d: ?QueueDeliveryMode = parse_delivery_mode(deliv_opt.bytes())
+        if parsed_d == null {
+            return http_outcome(
+                build_http_error_json(
+                    400,
+                    "invalid_input",
+                    "field 'delivery' must be 'queue' or 'steer'",
+                ),
+            )
+        }
+        delivery_mode = parsed_d
+    } else if has_deliv {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "field 'delivery' must be a string"),
+        )
+    } else {
+        delivery_mode = QueueDeliveryMode.Queue
+    }
+
+    var cmd_ov: String = ""
+    let cmd_opt: ?String = doc.get_str("cmd")
+    if cmd_opt != null && cmd_opt.len() > 0 {
+        cmd_ov = own cmd_opt
+    }
+    var cwd_ov: String = ""
+    let cwd_opt: ?String = doc.get_str("cwd_rel")
+    if cwd_opt != null && cwd_opt.len() > 0 {
+        cwd_ov = own cwd_opt
+    }
+    var bud_ov: u32 = 0
+    let bud_opt: ?u64 = doc.get_u64("budget_cents")
+    if bud_opt != null {
+        if bud_opt > 4294967295 {
+            return http_outcome(
+                build_http_error_json(400, "invalid_input", "budget_cents exceeds u32 max"),
+            )
+        }
+        bud_ov = u32(bud_opt)
+    }
+    var to_ov: u64 = 0
+    let to_opt: ?u64 = doc.get_u64("timeout_ms")
+    if to_opt != null {
+        if to_opt == 0 || to_opt > MAX_EXEC_TIMEOUT_MS {
+            return http_outcome(
+                build_http_error_json(400, "invalid_input", "timeout_ms must be 1..=600000"),
+            )
+        }
+        to_ov = to_opt
+    }
+    if cmd_ov.len() > 0 {
+        let chk_cwd: String
+        if cwd_ov.len() > 0 {
+            chk_cwd = cwd_ov.clone()
+        } else {
+            chk_cwd = agent.provider_cwd_rel.clone()
+        }
+        var chk_to: u64 = agent.timeout_ms
+        if to_ov > 0 {
+            chk_to = to_ov
+        }
+        let cv: ExecValidateVerdict = validate_exec_spawn_inputs(
+            cmd_ov.bytes(),
+            chk_cwd.bytes(),
+            chk_to,
+        )
+        if cv != ExecValidateVerdict.Ok {
+            return http_outcome(
+                build_http_error_json(400, "invalid_input", cv.exec_validate_error_message()),
+            )
+        }
+    }
+
+    let enq_res: QueueEnqueueResult!StoreError = rt.store->enqueue_agent_queue_item(
+        agent.id,
+        source_id,
+        text_str,
+        delivery_mode,
+        cmd_ov,
+        cwd_ov,
+        bud_ov,
+        to_ov,
+        net_now_ms(),
+    )
+    if enq_res.error != null {
+        return http_outcome(
+            build_http_error_json(500, "store_error", "failed to enqueue queue item"),
+        )
+    }
+    let enq: QueueEnqueueResult = own enq_res
+
+    if enq.verdict == QueueEnqueueVerdict.RejectQueueFull {
+        return http_outcome(
+            build_http_error_json(
+                429,
+                "queue_full",
+                "agent queue reached maximum capacity (64 pending items)",
+            ),
+        )
+    }
+    if enq.verdict == QueueEnqueueVerdict.RejectInvalidInput || enq.item == null {
+        return http_outcome(build_http_error_json(400, "invalid_input", "invalid queue item"))
+    }
+    let item: QueueItemRow = own enq.item
+
+    if enq.verdict == QueueEnqueueVerdict.DeduplicateExisting {
+        let ij: String = item.format_queue_item_json()
+        return http_outcome(
+            build_http_json_response(
+                200,
+                "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"item\":${ij}}",
+                null,
+            ),
+        )
+    }
+
+    var sse_frames: ?String = null
+    var seq_out: u64 = 0
+    if enq.event != null {
+        seq_out = enq.event.seq
+        sse_frames = enq.event.format_sse_event_frame()
+    }
+
+    // Check immediate auto-start if agent is idle and configured with a provider command.
+    let eff_cmd: String
+    if item.cmd_override.len() > 0 {
+        eff_cmd = item.cmd_override.clone()
+    } else {
+        eff_cmd = agent.provider_cmd.clone()
+    }
+    let eff_cwd: String
+    if item.cwd_override.len() > 0 {
+        eff_cwd = item.cwd_override.clone()
+    } else {
+        eff_cwd = agent.provider_cwd_rel.clone()
+    }
+    var eff_budget: u32 = agent.budget_cents
+    if item.budget_override > 0 {
+        eff_budget = item.budget_override
+    }
+    var eff_timeout: u64 = agent.timeout_ms
+    if item.timeout_override > 0 {
+        eff_timeout = item.timeout_override
+    }
+
+    let agent_busy: bool = rt.agent_has_active_turn(agent.id)
+    let deliv_act: QueueDeliveryAction = delivery_mode.decide_delivery_action(
+        agent_busy,
+        eff_cmd.len() > 0,
+        aq_core::RunSpend.zero(),
+        eff_budget,
+    )
+
+    if deliv_act == QueueDeliveryAction.StartImmediate {
+        let empty_args: List<u8> = List<u8>.new()
+        let started: StartedTurnOutcome = rt->spawn_streaming_turn(
+            agent,
+            item.text,
+            eff_cmd,
+            empty_args,
+            0,
+            eff_cmd,
+            eff_cwd,
+            eff_budget,
+            eff_timeout,
+            DEFAULT_EXEC_GRACE_MS,
+            item.source_id.clone(),
+            item.id.clone(),
+            mut srv,
+        )
+        if started.ok && started.turn != null {
+            let st_turn: TurnRow = own started.turn
+            if started.event != null {
+                seq_out = started.event.seq
+                sse_frames = concat_opt_sse_frames(
+                    sse_frames,
+                    started.event.format_sse_event_frame(),
+                )
+            }
+            let running_item = QueueItemRow{
+                id: item.id.clone(),
+                seq: item.seq,
+                agent_id: item.agent_id.clone(),
+                source_id: item.source_id.clone(),
+                text: item.text.clone(),
+                delivery: item.delivery.clone(),
+                priority: item.priority,
+                status: "running",
+                turn_id: st_turn.id.clone(),
+                cmd_override: item.cmd_override.clone(),
+                cwd_override: item.cwd_override.clone(),
+                budget_override: item.budget_override,
+                timeout_override: item.timeout_override,
+                created_at_ms: item.created_at_ms,
+                started_at_ms: st_turn.started_at_ms,
+                finished_at_ms: null,
+            }
+            let ij: String = running_item.format_queue_item_json()
+            let tid_q: String = json_quote(st_turn.id)
+            let eid_q: String = json_quote(st_turn.execution_id)
+            let resp: String = build_http_json_response(
+                200,
+                "{\"ok\":true,\"deduplicated\":false,\"started\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"item\":${ij},\"seq\":${seq_out}}",
+                null,
+            )
+            return HttpDispatchOutcome{
+                response: own resp,
+                is_sse_stream: false,
+                broadcast_sse_frame: own sse_frames,
+            }
+        }
+    }
+
+    rt->sync_lifecycle_work_counts()
+    let ij: String = item.format_queue_item_json()
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"deduplicated\":false,\"started\":false,\"turn_id\":null,\"execution_id\":null,\"item\":${ij},\"seq\":${seq_out}}",
+        null,
+    )
+    return HttpDispatchOutcome{
+        response: own resp,
+        is_sse_stream: false,
+        broadcast_sse_frame: own sse_frames,
+    }
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
+    agent_id: String,
+    qid: String,
+    hdr_actor_kind: ?String,
+    hdr_actor_project: ?String,
+    hdr_actor_archived: bool,
+) HttpDispatchOutcome {
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to lookup agent"))
+    }
+    if ag_res == null {
+        return http_outcome(build_http_error_json(404, "not_found", "agent not found"))
+    }
+    let agent: AgentRow = own ag_res
+
+    let actor: ActorContext = resolve_actor_context(
+        hdr_actor_kind,
+        hdr_actor_project,
+        hdr_actor_archived,
+        null,
+    )
+    let auth_dec: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        actor.has_explicit_actor,
+        actor.actor_kind,
+        actor.actor_project,
+        actor.actor_archived,
+        agent.project_id.clone(),
+        aq_core::AgentAction.DelegateTask,
+    )
+    if !auth_dec.allowed {
+        return http_outcome(
+            build_http_error_json(403, "forbidden", auth_deny_reason_message(auth_dec.code)),
+        )
+    }
+
+    let cres: QueueCancelResult!StoreError = rt.store->cancel_agent_queue_item(
+        agent_id,
+        qid,
+        net_now_ms(),
+    )
+    if cres.error != null {
+        return http_outcome(
+            build_http_error_json(500, "store_error", "failed to cancel queue item"),
+        )
+    }
+    let cancel: QueueCancelResult = own cres
+    let http_status: u16 = cancel.verdict.queue_cancel_http_status()
+    if cancel.verdict == QueueCancelVerdict.DenyNotFound {
+        return http_outcome(build_http_error_json(http_status, "not_found", "queue item not found"))
+    }
+    if cancel.verdict == QueueCancelVerdict.DenyAlreadyRunning {
+        return http_outcome(
+            build_http_error_json(
+                http_status,
+                "conflict",
+                "cannot cancel queue item that is already running",
+            ),
+        )
+    }
+    if cancel.verdict == QueueCancelVerdict.DenyAlreadyTerminal {
+        return http_outcome(
+            build_http_error_json(
+                http_status,
+                "conflict",
+                "cannot cancel queue item that is already finished",
+            ),
+        )
+    }
+
+    rt->sync_lifecycle_work_counts()
+    let item_json: String
+    if cancel.item != null {
+        item_json = cancel.item.format_queue_item_json()
+    } else {
+        item_json = "null"
+    }
+    var seq: u64 = 0
+    var frame: ?String = null
+    if cancel.event != null {
+        seq = cancel.event.seq
+        frame = cancel.event.format_sse_event_frame()
+    }
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"cancelled\":true,\"item\":${item_json},\"seq\":${seq}}",
+        null,
+    )
+    return HttpDispatchOutcome{
+        response: own resp,
+        is_sse_stream: false,
+        broadcast_sse_frame: own frame,
+    }
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_get(agent_id: String) HttpDispatchOutcome {
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to lookup agent"))
+    }
+    if ag_res == null {
+        return http_outcome(build_http_error_json(404, "not_found", "agent not found"))
+    }
+    let turns_res: List<TurnRow>!StoreError = rt.store->list_turns_for_agent(agent_id)
+    if turns_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to list agent turns"))
+    }
+    let arr: String = format_turns_array_json(turns_res)
+    let aq: String = json_quote(agent_id)
+    return http_outcome(
+        build_http_json_response(200, "{\"ok\":true,\"agent_id\":${aq},\"turns\":${arr}}", null),
+    )
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
+    agent_id: String,
+    body: String,
+    hdr_actor_kind: ?String,
+    hdr_actor_project: ?String,
+    hdr_actor_archived: bool,
+    srv: mut NetServer,
+) HttpDispatchOutcome {
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to lookup agent"))
+    }
+    if ag_res == null {
+        return http_outcome(build_http_error_json(404, "not_found", "agent not found"))
+    }
+    let agent: AgentRow = own ag_res
+
+    let doc_res: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(body)
+    if doc_res.error != null {
+        return http_outcome(
+            build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+        )
+    }
+    let doc: yyjson::JsonDoc = own doc_res
+
+    // Zero-FFI `aq_core::authority` permission gate.
+    let actor: ActorContext = resolve_actor_context(
+        hdr_actor_kind,
+        hdr_actor_project,
+        hdr_actor_archived,
+        doc,
+    )
+    let auth_dec: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        actor.has_explicit_actor,
+        actor.actor_kind,
+        actor.actor_project,
+        actor.actor_archived,
+        agent.project_id.clone(),
+        aq_core::AgentAction.DelegateTask,
+    )
+    if !auth_dec.allowed {
+        return http_outcome(
+            build_http_error_json(403, "forbidden", auth_deny_reason_message(auth_dec.code)),
+        )
+    }
+
+    let prompt_opt: ?String = doc.get_str("prompt")
+    if prompt_opt == null || !validate_turn_prompt(prompt_opt.bytes()) {
+        return http_outcome(
+            build_http_error_json(
+                400,
+                "invalid_input",
+                "field 'prompt' must be a non-empty string (1..=16384 bytes)",
+            ),
+        )
+    }
+    let prompt: String = own prompt_opt
+
+    // Optional idempotent `source_id` check.
+    let has_src: bool = extract_json_field(body, "source_id") != null
+    var source_id: ?String = null
+    let src_opt: ?String = doc.get_str("source_id")
+    if src_opt != null {
+        if !is_valid_source_id(src_opt.bytes()) {
+            return http_outcome(
+                build_http_error_json(
+                    400,
+                    "invalid_input",
+                    "field 'source_id' must be 1..=128 bytes in [0-9A-Za-z_.:-]",
+                ),
+            )
+        }
+        source_id = own src_opt
+    } else if has_src {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "field 'source_id' must be a string"),
+        )
+    }
+
+    if source_id != null {
+        let dup_res: ?TurnRow!StoreError = rt.store->lookup_turn_by_source_id(agent.id, source_id)
+        if dup_res.error == null && dup_res != null {
+            let ex: TurnRow = own dup_res
+            let tj: String = ex.format_turn_json()
+            let tid_q: String = json_quote(ex.id)
+            let eid_q: String = json_quote(ex.execution_id)
+            return http_outcome(
+                build_http_json_response(
+                    200,
+                    "{\"ok\":true,\"deduplicated\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj}}",
+                    null,
+                ),
+            )
+        }
+    }
+
+    var cmd_opt: ?String = doc.get_str("cmd")
+    if cmd_opt == null {
+        cmd_opt = doc.get_str("command")
+    }
+    let cmd_str: String
+    if cmd_opt != null && cmd_opt.len() > 0 {
+        cmd_str = own cmd_opt
+    } else if agent.provider_cmd.len() > 0 {
+        cmd_str = agent.provider_cmd.clone()
+    } else {
+        return http_outcome(
+            build_http_error_json(
+                400,
+                "invalid_input",
+                "provider 'cmd' is required (or configure provider_cmd on agent)",
+            ),
+        )
+    }
+
+    let parsed_args: ParsedProviderArgs = parse_provider_args_json(body)
+    if !parsed_args.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_args.error_message))
+    }
+
+    let cwd_opt: ?String = doc.get_str("cwd_rel")
+    let cwd_rel: String
+    if cwd_opt != null && cwd_opt.len() > 0 {
+        cwd_rel = own cwd_opt
+    } else {
+        cwd_rel = agent.provider_cwd_rel.clone()
+    }
+
+    var budget_cents: u32 = agent.budget_cents
+    let has_bud: bool = extract_json_field(body, "budget_cents") != null
+    let bud_opt: ?u64 = doc.get_u64("budget_cents")
+    if bud_opt != null {
+        if bud_opt > 4294967295 {
+            return http_outcome(
+                build_http_error_json(400, "invalid_input", "budget_cents exceeds u32 max"),
+            )
+        }
+        budget_cents = u32(bud_opt)
+    } else if has_bud {
+        return http_outcome(
+            build_http_error_json(
+                400,
+                "invalid_input",
+                "budget_cents must be a non-negative integer",
+            ),
+        )
+    }
+
+    var timeout_ms: u64 = agent.timeout_ms
+    let has_to: bool = extract_json_field(body, "timeout_ms") != null
+    let to_opt: ?u64 = doc.get_u64("timeout_ms")
+    if to_opt != null {
+        timeout_ms = to_opt
+    } else if has_to {
+        return http_outcome(
+            build_http_error_json(400, "invalid_input", "timeout_ms must be an integer"),
+        )
+    }
+
+    var grace_ms: u64 = DEFAULT_EXEC_GRACE_MS
+    let gr_opt: ?u64 = doc.get_u64("grace_ms")
+    if gr_opt != null {
+        grace_ms = clamp_exec_grace_ms(gr_opt)
+    }
+
+    var redacted_cmd: String = cmd_str.clone()
+    if parsed_args.argc_extra > 0 {
+        redacted_cmd->append(parsed_args.redacted_suffix)
+    }
+
+    let started: StartedTurnOutcome = rt->spawn_streaming_turn(
+        agent,
+        prompt,
+        cmd_str,
+        parsed_args.args_nul,
+        parsed_args.argc_extra,
+        redacted_cmd,
+        cwd_rel,
+        budget_cents,
+        timeout_ms,
+        grace_ms,
+        source_id,
+        null,
+        mut srv,
+    )
+    if !started.ok || started.turn == null {
+        return http_outcome(
+            build_http_error_json(started.http_status, started.err_code, started.err_message),
+        )
+    }
+    let st_turn: TurnRow = own started.turn
+    let tj: String = st_turn.format_turn_json()
+    let tid_q: String = json_quote(st_turn.id)
+    let eid_q: String = json_quote(st_turn.execution_id)
+    var seq: u64 = 0
+    var frame: ?String = null
+    if started.event != null {
+        seq = started.event.seq
+        frame = started.event.format_sse_event_frame()
+    }
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"deduplicated\":false,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj},\"seq\":${seq}}",
+        null,
+    )
+    return HttpDispatchOutcome{
+        response: own resp,
+        is_sse_stream: false,
+        broadcast_sse_frame: own frame,
+    }
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_v1_turn_detail_get(turn_id: String) HttpDispatchOutcome {
+    let trow_res: ?TurnRow!StoreError = rt.store->get_turn_by_id(turn_id)
+    if trow_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to lookup turn"))
+    }
+    if trow_res == null {
+        return http_outcome(build_http_error_json(404, "not_found", "turn not found"))
+    }
+    let trow: TurnRow = own trow_res
+    let evs_res: List<TurnEventRow>!StoreError = rt.store->list_turn_events(turn_id)
+    if evs_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to read turn events"))
+    }
+    let tj: String = trow.format_turn_json()
+    let ej: String = format_turn_events_array_json(evs_res)
+    return http_outcome(
+        build_http_json_response(200, "{\"ok\":true,\"turn\":${tj},\"events\":${ej}}", null),
+    )
+}
+
+/// MCP `aq_turn_report` tool handler gated by zero-FFI `aq_core::StepAttemptState.may_report` (S-12).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_mcp_turn_report(
+    caller: TokenRow,
+    id_raw: String,
+    args_raw: String,
+) HttpDispatchOutcome {
+    let adoc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(args_raw)
+    if adoc.error != null {
+        return http_outcome(
+            mcp_tool_result(id_raw, true, "{\"error\":\"arguments must be a JSON object\"}"),
+        )
+    }
+    let turn_id_opt: ?String = adoc.get_str("turn_id")
+    if turn_id_opt == null || turn_id_opt.len() == 0 {
+        return http_outcome(
+            mcp_tool_result(
+                id_raw,
+                true,
+                "{\"error\":\"aq_turn_report requires string field 'turn_id'\"}",
+            ),
+        )
+    }
+    let turn_id: String = own turn_id_opt
+    let status_opt: ?String = adoc.get_str("status")
+    let rep_status: String
+    if status_opt != null && status_opt.len() > 0 {
+        rep_status = own status_opt
+    } else {
+        rep_status = "progress"
+    }
+    let sum_opt: ?String = adoc.get_str("summary")
+    let rep_summary: String
+    if sum_opt != null {
+        rep_summary = own sum_opt
+    } else {
+        rep_summary = ""
+    }
+
+    let trow_res: ?TurnRow!StoreError = rt.store->get_turn_by_id(turn_id)
+    if trow_res.error != null || trow_res == null {
+        return http_outcome(mcp_tool_result(id_raw, true, "{\"error\":\"turn not found\"}"))
+    }
+    let trow: TurnRow = own trow_res
+    let st_opt: ?TurnState = parse_turn_state(trow.state.bytes())
+    let tstate: TurnState
+    if st_opt != null {
+        tstate = st_opt
+    } else {
+        tstate = TurnState.UnknownOutcome
+    }
+    let active_exec: ?String = rt.active_exec_id_for_agent(trow.agent_id)
+    let allowed: bool = tstate.can_accept_turn_progress(
+        false,
+        trow.execution_id.clone(),
+        active_exec,
+        caller.execution_id,
+    )
+    if !allowed {
+        return http_outcome(
+            mcp_tool_result(
+                id_raw,
+                true,
+                "{\"error\":\"report_gate denied: caller is not the active running turn owner\"}",
+            ),
+        )
+    }
+
+    let ev_res: JournalEventRow!StoreError = rt.store->record_turn_mcp_report(
+        trow.id,
+        caller.execution_id,
+        caller.agent_id,
+        rep_status,
+        rep_summary,
+        net_now_ms(),
+    )
+    if ev_res.error != null {
+        return http_outcome(
+            mcp_tool_result(id_raw, true, "{\"error\":\"failed to persist turn report\"}"),
+        )
+    }
+    let tq: String = json_quote(trow.id)
+    let eq: String = json_quote(caller.execution_id)
+    let resp: String = mcp_tool_result(
+        id_raw,
+        false,
+        "{\"ok\":true,\"turn_id\":${tq},\"caller_execution_id\":${eq},\"seq\":${ev_res.seq}}",
+    )
+    return http_outcome_with_event(resp, ev_res)
+}

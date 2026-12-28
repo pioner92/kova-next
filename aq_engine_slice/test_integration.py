@@ -30,14 +30,19 @@ PKG_DIR = Path(__file__).resolve().parent
 LANG_ROOT = PKG_DIR.parent
 DEFAULT_ENGINE_BIN = PKG_DIR / "kova-out" / "proved-release" / "aq_engine_slice"
 AQ_CLI_BIN = LANG_ROOT / "aq_cli" / "kova-out" / "release" / "aq_cli"
-KPROVE_BIN = LANG_ROOT / "kprove" / "kova-out" / "release" / "kprove"
+KPROVE_BIN = Path(
+    os.environ.get(
+        "KPROVE",
+        str(LANG_ROOT / "kprove" / "kova-out" / "release" / "kprove"),
+    )
+)
 KOVA_PROVED_BIN = Path(
     os.environ.get(
         "KOVA_PROVED",
         str(LANG_ROOT / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
     )
 )
-CERT_PATH = PKG_DIR / "aq_engine_slice.kproof"
+CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", str(PKG_DIR / "aq_engine_slice.kproof")))
 
 
 def resolve_engine_bin() -> Path:
@@ -1013,7 +1018,7 @@ def main() -> int:
                 and h_init.get("mcp-session-id") == "exec-live-42"
                 and j_init["result"]["protocolVersion"] == "2025-03-26"
                 and sc_tl == 200
-                and tool_names == ["aq_status", "aq_task_create", "aq_task_list"],
+                and tool_names == ["aq_status", "aq_task_create", "aq_task_list", "aq_turn_report"],
                 f"init={sc_init} tl={sc_tl} tools={tool_names}",
             )
 

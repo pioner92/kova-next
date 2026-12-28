@@ -116,6 +116,7 @@ pub struct LoadedFileSource {
     pub text: String,
     pub comments: List<RawComment>,
     pub structs: List<StructLoc>,
+    pub enums: List<StructLoc> = List<StructLoc>.new(),
     pub module_name: String = "",
     pub brace_spans: Map<String, BraceSpan> = Map<String, BraceSpan>.new(),
 }
@@ -383,9 +384,16 @@ fn (k: Ktype).to_res_part() ?ResPart {
 }
 
 pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
+    return u.classify_type_depth(ty, 0)
+}
+
+fn (u: LoadedUnit).classify_type_depth(ty: checked::Type, depth: u32) Ktype {
+    if depth > 4 {
+        return Ktype.Unsupported{ name: "recursive-type" }
+    }
     if ty.is_union() {
-        let ok_ty: Ktype = u.classify_type(ty.union_value())
-        let err_ty: Ktype = u.classify_type(ty.union_error())
+        let ok_ty: Ktype = u.classify_type_depth(ty.union_value(), depth + 1)
+        let err_ty: Ktype = u.classify_type_depth(ty.union_error(), depth + 1)
         let ok_p: ?ResPart = ok_ty.to_res_part()
         let err_p: ?ResPart = err_ty.to_res_part()
         if ok_p != null && err_p != null {
@@ -397,7 +405,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         if ty.depth() != 1 {
             return Ktype.Unsupported{ name: "nested-optional" }
         }
-        let inner: Ktype = u.classify_type(ty.item())
+        let inner: Ktype = u.classify_type_depth(ty.item(), depth + 1)
         match inner {
             Ktype.Int => return Ktype.Optional{ inner: OptInner.Int{ kind: inner.kind } }
             Ktype.Float => return Ktype.Optional{ inner: OptInner.Float{ kind: inner.kind } }
@@ -476,7 +484,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
     }
     let elem_ty: ?checked::Type = u.slice_elem(ty)
     if elem_ty != null {
-        let inner: Ktype = u.classify_type(elem_ty)
+        let inner: Ktype = u.classify_type_depth(elem_ty, depth + 1)
         match inner {
             Ktype.Int => return Ktype.Slice{ elem: ElemType.Int{ kind: inner.kind } }
             Ktype.Float => return Ktype.Slice{ elem: ElemType.Float{ kind: inner.kind } }
@@ -492,7 +500,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         if ainfo.len > u64(i64.MAX) {
             return Ktype.Unsupported{ name: "array-len-overflow" }
         }
-        let inner: Ktype = u.classify_type(ainfo.elem)
+        let inner: Ktype = u.classify_type_depth(ainfo.elem, depth + 1)
         match inner {
             Ktype.Int => {
                 return Ktype.Array{ elem: ElemType.Int{ kind: inner.kind }, len: ainfo.len }
@@ -539,7 +547,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
                     has_payloads = true
                     let vfields: []checked::Field = u.module.field_run(v.fields)
                     for fld in vfields {
-                        if !u.is_supported_field_type(fld.type) {
+                        if !u.is_supported_enum_payload_type(fld.type, depth + 1) {
                             supported_payloads = false
                             break
                         }
@@ -573,7 +581,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         let fields: []checked::Field = u.module.field_run(decl.fields)
         var all_supported: bool = true
         for fld in fields {
-            if !u.is_supported_field_type(fld.type) {
+            if !u.is_supported_field_type_depth(fld.type, depth + 1) {
                 all_supported = false
                 break
             }
@@ -716,8 +724,8 @@ fn (u: LoadedUnit).canonical_type_sig_rec(ty: checked::Type, depth: usize) Strin
     return "raw:${u.type_name(ty)}"
 }
 
-fn (u: LoadedUnit).is_supported_field_type(ty: checked::Type) bool {
-    let fty: Ktype = u.classify_type(ty)
+fn (u: LoadedUnit).is_supported_field_type_depth(ty: checked::Type, depth: u32) bool {
+    let fty: Ktype = u.classify_type_depth(ty, depth)
     match fty {
         Ktype.Int, Ktype.Float, Ktype.Bool, Ktype.Str, Ktype.TypeParam, Ktype.Array => return true
         Ktype.Enum => return !fty.has_payloads
@@ -732,6 +740,81 @@ fn (u: LoadedUnit).is_supported_field_type(ty: checked::Type) bool {
         }
         _ => return false
     }
+}
+
+fn (u: LoadedUnit).is_supported_enum_payload_type(ty: checked::Type, depth: u32) bool {
+    let fty: Ktype = u.classify_type_depth(ty, depth)
+    match fty {
+        Ktype.Int,
+        Ktype.Float,
+        Ktype.Bool,
+        Ktype.Str,
+        Ktype.TypeParam,
+        Ktype.Array,
+        Ktype.Struct => return true
+        Ktype.Enum => return !fty.has_payloads
+        Ktype.Optional => {
+            match fty.inner {
+                OptInner.Int, OptInner.Float, OptInner.Bool, OptInner.Str, OptInner.Opaque => {
+                    return true
+                }
+                OptInner.Enum => return !fty.inner.has_payloads
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+pub fn (u: LoadedUnit).enum_variant_name(type_raw: u64, variant_idx: u32) ?String {
+    let ty: checked::Type = checked::Type.of_word(type_raw)
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl == null || decl.variants == null {
+        return null
+    }
+    let vars: []checked::Variant = u.module.variant_run(decl.variants)
+    let vi: usize = usize(variant_idx)
+    if vi >= vars.len() {
+        return null
+    }
+    return String.over(u.module.text(vars[vi].name)).clone()
+}
+
+pub fn (u: LoadedUnit).enum_variant_field_name(
+    type_raw: u64,
+    variant_idx: u32,
+    field_idx: u32,
+) ?String {
+    let ty: checked::Type = checked::Type.of_word(type_raw)
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl == null || decl.variants == null {
+        return null
+    }
+    let vars: []checked::Variant = u.module.variant_run(decl.variants)
+    let vi: usize = usize(variant_idx)
+    if vi >= vars.len() {
+        return null
+    }
+    let vfields: []checked::Field = u.module.field_run(vars[vi].fields)
+    let fi: usize = usize(field_idx)
+    if fi >= vfields.len() {
+        return null
+    }
+    return String.over(u.module.text(vfields[fi].name)).clone()
+}
+
+pub fn (u: LoadedUnit).enum_variant_field_count(type_raw: u64, variant_idx: u32) ?usize {
+    let ty: checked::Type = checked::Type.of_word(type_raw)
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl == null || decl.variants == null {
+        return null
+    }
+    let vars: []checked::Variant = u.module.variant_run(decl.variants)
+    let vi: usize = usize(variant_idx)
+    if vi >= vars.len() {
+        return null
+    }
+    return usize(vars[vi].fields.count)
 }
 
 pub fn (u: LoadedUnit).enum_variant_fields(type_raw: u64) ?List<EnumVariantFieldInfo> {
@@ -1929,6 +2012,7 @@ fn scan_file_meta(file_label: String, disk_path: String, src_text: String) Loade
         )
     }
     var structs = List<StructLoc>.new()
+    var enums = List<StructLoc>.new()
     for ti in 0..<lexed.tokens.len() {
         if (
             lexed.tokens[ti].tag == lexer::Tag.KwStruct
@@ -1939,6 +2023,15 @@ fn scan_file_meta(file_label: String, disk_path: String, src_text: String) Loade
             let sname: String = src_text[usize(name_tok.start)..<usize(name_tok.end)].clone()
             let lc: diag::LineCol = src_lines.line_col(lexed.tokens[ti].start)
             structs->push(StructLoc{ name: own sname, line: lc.line, col: lc.col })
+        } else if (
+            lexed.tokens[ti].tag == lexer::Tag.KwEnum
+            && ti + 1 < lexed.tokens.len()
+            && lexed.tokens[ti + 1].tag == lexer::Tag.Ident
+        ) {
+            let name_tok: lexer::Token = lexed.tokens[ti + 1]
+            let ename: String = src_text[usize(name_tok.start)..<usize(name_tok.end)].clone()
+            let lc: diag::LineCol = src_lines.line_col(lexed.tokens[ti].start)
+            enums->push(StructLoc{ name: own ename, line: lc.line, col: lc.col })
         }
     }
     var brace_spans = Map<String, BraceSpan>.new()
@@ -1972,6 +2065,7 @@ fn scan_file_meta(file_label: String, disk_path: String, src_text: String) Loade
         text: src_text.clone(),
         comments: own comments,
         structs: own structs,
+        enums: own enums,
         brace_spans: own brace_spans,
         ..
     }

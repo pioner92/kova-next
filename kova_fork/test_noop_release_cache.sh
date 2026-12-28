@@ -16,8 +16,13 @@
 #   7. Switching KOVA_PROVED_CERT (unset -> valid -> warm hit -> KOVA_PROVED_LOG=1
 #      bypass -> modified cert -> unset) ALWAYS invalidates fast-path.
 #   8. --no-cache ALWAYS bypasses fast-path (never reads or writes stamp).
-#   9. Editing a .h header included by a [c] .c or .m source NEVER returns a
-#      stale C/ObjC binary.
+#   9. C package (c.h + .c + transitive nested .h): warm no-op hit (inode + low RSS),
+#      invalidation on .c edit, transitive .h edit, CPATH/LIBRARY_PATH change,
+#      output tamper/delete, and KOVA_PROVED_CERT switch.
+#  10. Objective-C + Apple framework package (.m + frameworks + .h): warm no-op hit,
+#      invalidation on .m edit, .h edit, and [c] frameworks change.
+#  11. Transitive [deps] C package: warm hit + invalidation on dep .h edit.
+#  12. Fail-closed computed `#include MACRO`: writes 0 stamps and never serves stale.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -112,9 +117,9 @@ BIN1="${APP1}/kova-out/release/app1"
 SHA_COLD="$(sha256_file "$BIN1")"
 INO_COLD="$(file_inode "$BIN1")"
 
-STAMP_COUNT="$(find "${CACHE1}/kova/noop-rel-v1" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+STAMP_COUNT="$(find "${CACHE1}/kova/noop-rel-v2" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
 if [[ "$STAMP_COUNT" -ne 1 ]]; then
-  echo "FAIL [1]: expected 1 stamp in ${CACHE1}/kova/noop-rel-v1, found ${STAMP_COUNT}" >&2
+  echo "FAIL [1]: expected 1 stamp in ${CACHE1}/kova/noop-rel-v2, found ${STAMP_COUNT}" >&2
   exit 1
 fi
 if [[ "$COLD_OUT" != "kova-out/release/app1" ]]; then
@@ -476,7 +481,7 @@ fi
 
 # 6d. Corrupt stamp file in cache
 INO_BEFORE_CORRUPT="$(file_inode "$BIN1")"
-for sf in "${CACHE1}/kova/noop-rel-v1/"*.stamp; do
+for sf in "${CACHE1}/kova/noop-rel-v2/"*.stamp; do
   printf 'corrupted-stamp-garbage\n' > "$sf"
 done
 XDG_CACHE_HOME="$CACHE1" measure_cmd "$APP1" "$KOVA_PROVED" build --release
@@ -634,12 +639,16 @@ fi
 echo "PASS [8]: --no-cache bypassed fast-path and wrote zero stamps"
 
 # ==============================================================================
-# 9. Editing a .h header included by a [c] .c or .m source NEVER returns stale
+# 9. C package (c.h + .c + transitive .h): warm no-op hit + full invalidation
 # ==============================================================================
-echo "=== 9. C and Objective-C .h header edits never return stale binaries ==="
+echo "=== 9. C package (c.h + .c + transitive .h) warm hit & invalidation ==="
 C_APP="${TMPD}/c_hdr_app"
 CACHE_C="${TMPD}/cache_c"
-mkdir -p "${C_APP}/src" "${C_APP}/csrc" "${CACHE_C}"
+CPATH_A="${TMPD}/cpath_a"
+CPATH_B="${TMPD}/cpath_b"
+LIBPATH_A="${TMPD}/libpath_a"
+LIBPATH_B="${TMPD}/libpath_b"
+mkdir -p "${C_APP}/src" "${C_APP}/csrc/sub" "${CACHE_C}" "$CPATH_A" "$CPATH_B" "$LIBPATH_A" "$LIBPATH_B"
 
 cat > "${C_APP}/kova.toml" <<'EOF'
 name = "c_hdr_app"
@@ -652,8 +661,12 @@ cat > "${C_APP}/c.h" <<'EOF'
 #include <stdint.h>
 int32_t get_c_magic(void);
 EOF
+cat > "${C_APP}/csrc/sub/nested.h" <<'EOF'
+#define C_NESTED_VAL 111
+EOF
 cat > "${C_APP}/csrc/val.h" <<'EOF'
-#define C_MAGIC_VAL 111
+#include "sub/nested.h"
+#define C_MAGIC_VAL (C_NESTED_VAL + 0)
 EOF
 cat > "${C_APP}/csrc/val.c" <<'EOF'
 #include "val.h"
@@ -665,12 +678,21 @@ import c
 import std
 import std::stdout
 
+fn checked_inc(x: i64) i64 {
+    return x + 1
+}
+
 #c(never_blocks)
 fn read_magic() i32 {
     return c::get_c_magic()
 }
 
-fn main(io: std::Io) !std::IoError {
+fn main(args: []String, io: std::Io) !std::IoError {
+    if args.len() > 1 && args[1] == "overflow" {
+        let y: i64 = checked_inc(i64.MAX)
+        try stdout::print("ov=${y}\n", io)
+        return
+    }
     let v: i32 = read_magic()
     try stdout::print("c_magic=${v}\n", io)
 }
@@ -678,30 +700,142 @@ EOF
 
 C_BIN="${C_APP}/kova-out/release/c_hdr_app"
 XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_COLD_RSS="$LAST_RSS_BYTES"
+C_COLD_MS="$LAST_WALL_MS"
+C_INO1="$(file_inode "$C_BIN")"
+C_SHA1="$(sha256_file "$C_BIN")"
 if [[ "$("$C_BIN")" != "c_magic=111" ]]; then
   echo "FAIL [9a]: expected c_magic=111, got '$("$C_BIN")'" >&2
   exit 1
 fi
-# Second build before editing .h
-XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
-C_STAMPS="$(find "${CACHE_C}" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
-if [[ "$C_STAMPS" -ne 0 ]]; then
-  echo "FAIL [9b]: C package unexpectedly wrote noop stamp (${C_STAMPS})!" >&2
-  exit 1
-fi
-# Edit ONLY csrc/val.h (leaving val.c, c.h, kova.toml, main.kova untouched!)
-cat > "${C_APP}/csrc/val.h" <<'EOF'
-#define C_MAGIC_VAL 333
-EOF
-XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
-if [[ "$("$C_BIN")" != "c_magic=333" ]]; then
-  echo "FAIL [9c]: editing csrc/val.h returned STALE C binary ('$("$C_BIN")' != 'c_magic=333')!" >&2
+C_STAMPS="$(find "${CACHE_C}/kova/noop-rel-v2" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$C_STAMPS" -ne 1 ]]; then
+  echo "FAIL [9b]: expected 1 noop-rel-v2 stamp for C package, found ${C_STAMPS}" >&2
   exit 1
 fi
 
-# Also test Objective-C (.m) + Foundation framework header edit
+# 9b. Warm no-op hit on C package (preserved inode + low RSS)
+XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_WARM_RSS="$LAST_RSS_BYTES"
+C_WARM_MS="$LAST_WALL_MS"
+if [[ "$(file_inode "$C_BIN")" != "$C_INO1" || "$(sha256_file "$C_BIN")" != "$C_SHA1" ]]; then
+  echo "FAIL [9c]: warm C package build did not hit noop-rel-v2 fast-path!" >&2
+  exit 1
+fi
+if (( C_WARM_RSS > 14 * 1024 * 1024 )); then
+  echo "FAIL [9c]: warm C package RSS unexpectedly high: ${C_WARM_RSS} B" >&2
+  exit 1
+fi
+
+# 9c. Edit ONLY transitive nested header csrc/sub/nested.h -> MUST invalidate!
+cat > "${C_APP}/csrc/sub/nested.h" <<'EOF'
+#define C_NESTED_VAL 333
+EOF
+XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+if [[ "$("$C_BIN")" != "c_magic=333" ]]; then
+  echo "FAIL [9d]: editing transitive csrc/sub/nested.h returned STALE C binary ('$("$C_BIN")' != 'c_magic=333')!" >&2
+  exit 1
+fi
+
+# 9d. Edit ONLY .c source -> MUST invalidate!
+cat > "${C_APP}/csrc/val.c" <<'EOF'
+#include "val.h"
+#include <stdint.h>
+int32_t get_c_magic(void) { return C_MAGIC_VAL + 10; }
+EOF
+XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_INO_AFTER_C="$(file_inode "$C_BIN")"
+C_SHA_AFTER_C="$(sha256_file "$C_BIN")"
+if [[ "$("$C_BIN")" != "c_magic=343" ]]; then
+  echo "FAIL [9e]: editing csrc/val.c returned STALE C binary ('$("$C_BIN")' != 'c_magic=343')!" >&2
+  exit 1
+fi
+
+# 9e. Changing CPATH or LIBRARY_PATH MUST invalidate fast-path!
+XDG_CACHE_HOME="$CACHE_C" CPATH="$CPATH_A" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_INO_CPATH_A="$(file_inode "$C_BIN")"
+if [[ "$C_INO_CPATH_A" == "$C_INO_AFTER_C" ]]; then
+  echo "FAIL [9f]: setting CPATH did not invalidate C noop-rel-v2 stamp!" >&2
+  exit 1
+fi
+XDG_CACHE_HOME="$CACHE_C" CPATH="$CPATH_B" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_INO_CPATH_B="$(file_inode "$C_BIN")"
+if [[ "$C_INO_CPATH_B" == "$C_INO_CPATH_A" ]]; then
+  echo "FAIL [9g]: changing CPATH A->B did not invalidate C noop-rel-v2 stamp!" >&2
+  exit 1
+fi
+XDG_CACHE_HOME="$CACHE_C" LIBRARY_PATH="$LIBPATH_A" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_INO_LIB_A="$(file_inode "$C_BIN")"
+if [[ "$C_INO_LIB_A" == "$C_INO_CPATH_B" ]]; then
+  echo "FAIL [9h]: setting LIBRARY_PATH did not invalidate C noop-rel-v2 stamp!" >&2
+  exit 1
+fi
+XDG_CACHE_HOME="$CACHE_C" LIBRARY_PATH="$LIBPATH_B" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_INO_LIB_B="$(file_inode "$C_BIN")"
+if [[ "$C_INO_LIB_B" == "$C_INO_LIB_A" ]]; then
+  echo "FAIL [9i]: changing LIBRARY_PATH A->B did not invalidate C noop-rel-v2 stamp!" >&2
+  exit 1
+fi
+
+# 9f. Tampering 1 byte in C output binary or deleting it MUST invalidate and restore!
+XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_GOOD_SHA="$(sha256_file "$C_BIN")"
+python3 -c '
+p = "'"$C_BIN"'"
+data = bytearray(open(p, "rb").read())
+data[-1] ^= 0xFF
+open(p, "wb").write(data)
+'
+XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+if [[ "$(sha256_file "$C_BIN")" != "$C_GOOD_SHA" || "$("$C_BIN")" != "c_magic=343" ]]; then
+  echo "FAIL [9j]: tampered C binary was not detected and restored!" >&2
+  exit 1
+fi
+rm -f "$C_BIN"
+XDG_CACHE_HOME="$CACHE_C" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+if [[ ! -x "$C_BIN" || "$(sha256_file "$C_BIN")" != "$C_GOOD_SHA" ]]; then
+  echo "FAIL [9k]: deleted C binary was not restored!" >&2
+  exit 1
+fi
+
+# 9g. Switching KOVA_PROVED_CERT on C package MUST invalidate fast-path!
+CAPP_MAIN_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${C_APP}/src/main.kova")"
+CAPP_TOML_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${C_APP}/kova.toml")"
+CAPP_CH_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${C_APP}/c.h")"
+CAPP_CERT="${TMPD}/c_app.kproof"
+cat > "$CAPP_CERT" <<EOF
+kprove-cert-v4
+@meta	kova_version	0.3.1
+@meta	target	macos-arm64
+@meta	dep_count	3
+@dep	${CAPP_CH_REAL}	$(sha256_file "$CAPP_CH_REAL")
+@dep	${CAPP_TOML_REAL}	$(sha256_file "$CAPP_TOML_REAL")
+@dep	${CAPP_MAIN_REAL}	$(sha256_file "$CAPP_MAIN_REAL")
+${CAPP_MAIN_REAL}	checked_inc	$(sha256_file "$CAPP_MAIN_REAL")
+EOF
+set +e
+"$C_BIN" overflow >/dev/null 2>&1
+rc_c_ov1=$?
+set -e
+if [[ "$rc_c_ov1" -eq 0 ]]; then
+  echo "FAIL [9l]: expected overflow panic without KOVA_PROVED_CERT on C package" >&2
+  exit 1
+fi
+XDG_CACHE_HOME="$CACHE_C" KOVA_PROVED_CERT="$CAPP_CERT" measure_cmd "$C_APP" "$KOVA_PROVED" build --release
+C_CERT_OV="$("$C_BIN" overflow)"
+if [[ "$C_CERT_OV" != ov=* ]]; then
+  echo "FAIL [9m]: KOVA_PROVED_CERT did not invalidate C package fast-path (got '${C_CERT_OV}')" >&2
+  exit 1
+fi
+echo "PASS [9]: C package cold=${C_COLD_MS}ms ($((C_COLD_RSS / 1048576)) MiB) -> warm=${C_WARM_MS}ms ($((C_WARM_RSS / 1048576)) MiB), nested .h/.c/CPATH/LIBRARY_PATH/tamper/cert invalidations verified"
+
+# ==============================================================================
+# 10. Objective-C + Apple framework package: warm hit + .m/.h/frameworks invalidation
+# ==============================================================================
+echo "=== 10. Objective-C + Apple framework package warm hit & invalidation ==="
 OBJC_APP="${TMPD}/objc_hdr_app"
-mkdir -p "${OBJC_APP}/src" "${OBJC_APP}/objc"
+CACHE_OBJC="${TMPD}/cache_objc"
+mkdir -p "${OBJC_APP}/src" "${OBJC_APP}/objc" "${CACHE_OBJC}"
 cat > "${OBJC_APP}/kova.toml" <<'EOF'
 name = "objc_hdr_app"
 version = "0.1.0"
@@ -719,7 +853,7 @@ cat > "${OBJC_APP}/objc/oval.h" <<'EOF'
 EOF
 cat > "${OBJC_APP}/objc/oval.m" <<'EOF'
 #import <Foundation/Foundation.h>
-#include "oval.h"
+#import "oval.h"
 #include <stdint.h>
 int32_t get_objc_magic(void) {
     @autoreleasepool {
@@ -745,19 +879,211 @@ fn main(io: std::Io) !std::IoError {
 EOF
 
 OBJC_BIN="${OBJC_APP}/kova-out/release/objc_hdr_app"
-XDG_CACHE_HOME="$CACHE_C" measure_cmd "$OBJC_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_OBJC" measure_cmd "$OBJC_APP" "$KOVA_PROVED" build --release
+OBJC_COLD_MS="$LAST_WALL_MS"
+OBJC_COLD_RSS="$LAST_RSS_BYTES"
+OBJC_INO1="$(file_inode "$OBJC_BIN")"
 if [[ "$("$OBJC_BIN")" != "objc_magic=222" ]]; then
-  echo "FAIL [9d]: expected objc_magic=222, got '$("$OBJC_BIN")'" >&2
+  echo "FAIL [10a]: expected objc_magic=222, got '$("$OBJC_BIN")'" >&2
   exit 1
 fi
+OBJC_STAMPS="$(find "${CACHE_OBJC}/kova/noop-rel-v2" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$OBJC_STAMPS" -ne 1 ]]; then
+  echo "FAIL [10b]: expected 1 noop-rel-v2 stamp for ObjC package, found ${OBJC_STAMPS}" >&2
+  exit 1
+fi
+# Warm no-op hit on ObjC package
+XDG_CACHE_HOME="$CACHE_OBJC" measure_cmd "$OBJC_APP" "$KOVA_PROVED" build --release
+OBJC_WARM_MS="$LAST_WALL_MS"
+OBJC_WARM_RSS="$LAST_RSS_BYTES"
+if [[ "$(file_inode "$OBJC_BIN")" != "$OBJC_INO1" || "$OBJC_WARM_RSS" -gt $((14 * 1024 * 1024)) ]]; then
+  echo "FAIL [10c]: warm ObjC package build did not hit fast-path (rss=${OBJC_WARM_RSS})" >&2
+  exit 1
+fi
+# Edit #import "oval.h"
 cat > "${OBJC_APP}/objc/oval.h" <<'EOF'
 #define OBJC_MAGIC_VAL 444
 EOF
-XDG_CACHE_HOME="$CACHE_C" measure_cmd "$OBJC_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_OBJC" measure_cmd "$OBJC_APP" "$KOVA_PROVED" build --release
 if [[ "$("$OBJC_BIN")" != "objc_magic=444" ]]; then
-  echo "FAIL [9e]: editing objc/oval.h returned STALE ObjC binary ('$("$OBJC_BIN")' != 'objc_magic=444')!" >&2
+  echo "FAIL [10d]: editing objc/oval.h returned STALE ObjC binary ('$("$OBJC_BIN")' != 'objc_magic=444')!" >&2
   exit 1
 fi
-echo "PASS [9]: editing .h headers included by [c] .c and .m sources invalidated cleanly (111->333, 222->444)"
+# Edit objc/oval.m
+cat > "${OBJC_APP}/objc/oval.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import "oval.h"
+#include <stdint.h>
+int32_t get_objc_magic(void) {
+    @autoreleasepool {
+        NSNumber *n = @(OBJC_MAGIC_VAL + 1);
+        return [n intValue];
+    }
+}
+EOF
+XDG_CACHE_HOME="$CACHE_OBJC" measure_cmd "$OBJC_APP" "$KOVA_PROVED" build --release
+OBJC_INO_M="$(file_inode "$OBJC_BIN")"
+if [[ "$("$OBJC_BIN")" != "objc_magic=445" ]]; then
+  echo "FAIL [10e]: editing objc/oval.m returned STALE ObjC binary ('$("$OBJC_BIN")' != 'objc_magic=445')!" >&2
+  exit 1
+fi
+# Change [c] frameworks in kova.toml -> MUST invalidate!
+cat > "${OBJC_APP}/kova.toml" <<'EOF'
+name = "objc_hdr_app"
+version = "0.1.0"
 
-echo "=== ALL 9 ADVERSARIAL NO-OP RELEASE CACHE REGRESSION TESTS PASSED ==="
+[c]
+sources = ["objc/oval.m"]
+frameworks = ["Foundation", "CoreFoundation"]
+EOF
+XDG_CACHE_HOME="$CACHE_OBJC" measure_cmd "$OBJC_APP" "$KOVA_PROVED" build --release
+if [[ "$(file_inode "$OBJC_BIN")" == "$OBJC_INO_M" ]]; then
+  echo "FAIL [10f]: changing [c] frameworks did NOT invalidate ObjC fast-path!" >&2
+  exit 1
+fi
+echo "PASS [10]: ObjC package cold=${OBJC_COLD_MS}ms ($((OBJC_COLD_RSS / 1048576)) MiB) -> warm=${OBJC_WARM_MS}ms ($((OBJC_WARM_RSS / 1048576)) MiB), .h/.m/frameworks invalidations verified"
+
+# ==============================================================================
+# 11. Transitive [deps] C package: warm hit + dep header invalidation
+# ==============================================================================
+echo "=== 11. Transitive [deps] C package warm hit & dep .h invalidation ==="
+CDEP_WS="${TMPD}/cdep_ws"
+CACHE_CDEP="${TMPD}/cache_cdep"
+mkdir -p "${CDEP_WS}/clib/src" "${CDEP_WS}/clib/native" "${CDEP_WS}/croot/src" "${CACHE_CDEP}"
+
+cat > "${CDEP_WS}/clib/kova.toml" <<'EOF'
+name = "clib"
+version = "0.1.0"
+
+[c]
+sources = ["native/lib.c"]
+EOF
+cat > "${CDEP_WS}/clib/c.h" <<'EOF'
+#include <stdint.h>
+int32_t clib_num(void);
+EOF
+cat > "${CDEP_WS}/clib/native/const.h" <<'EOF'
+#define CLIB_CONST 77
+EOF
+cat > "${CDEP_WS}/clib/native/lib.c" <<'EOF'
+#include "const.h"
+#include <stdint.h>
+int32_t clib_num(void) { return CLIB_CONST; }
+EOF
+cat > "${CDEP_WS}/clib/src/clib.kova" <<'EOF'
+import c
+
+#c(never_blocks)
+pub fn read_num() i32 {
+    return c::clib_num()
+}
+EOF
+
+cat > "${CDEP_WS}/croot/kova.toml" <<'EOF'
+name = "croot"
+version = "0.1.0"
+
+[deps]
+clib = { path = "../clib" }
+EOF
+cat > "${CDEP_WS}/croot/src/main.kova" <<'EOF'
+import std
+import std::stdout
+import clib
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = clib::read_num()
+    try stdout::print("cdep=${v}\n", io)
+}
+EOF
+
+CDEP_BIN="${CDEP_WS}/croot/kova-out/release/croot"
+XDG_CACHE_HOME="$CACHE_CDEP" measure_cmd "${CDEP_WS}/croot" "$KOVA_PROVED" build --release
+CDEP_INO1="$(file_inode "$CDEP_BIN")"
+if [[ "$("$CDEP_BIN")" != "cdep=77" ]]; then
+  echo "FAIL [11a]: expected cdep=77, got '$("$CDEP_BIN")'" >&2
+  exit 1
+fi
+XDG_CACHE_HOME="$CACHE_CDEP" measure_cmd "${CDEP_WS}/croot" "$KOVA_PROVED" build --release
+if [[ "$(file_inode "$CDEP_BIN")" != "$CDEP_INO1" || "$LAST_RSS_BYTES" -gt $((14 * 1024 * 1024)) ]]; then
+  echo "FAIL [11b]: warm transitive C dep build did not hit fast-path (rss=${LAST_RSS_BYTES})" >&2
+  exit 1
+fi
+cat > "${CDEP_WS}/clib/native/const.h" <<'EOF'
+#define CLIB_CONST 88
+EOF
+XDG_CACHE_HOME="$CACHE_CDEP" measure_cmd "${CDEP_WS}/croot" "$KOVA_PROVED" build --release
+if [[ "$("$CDEP_BIN")" != "cdep=88" ]]; then
+  echo "FAIL [11c]: editing transitive dep header native/const.h returned STALE binary ('$("$CDEP_BIN")')!" >&2
+  exit 1
+fi
+echo "PASS [11]: transitive [deps] C package warm hit & dep .h invalidation verified (77->88)"
+
+# ==============================================================================
+# 12. Fail-closed computed `#include MACRO`: writes 0 stamps & never stale
+# ==============================================================================
+echo "=== 12. Fail-closed computed #include MACRO ==="
+CMAC_APP="${TMPD}/cmac_app"
+CACHE_CMAC="${TMPD}/cache_cmac"
+mkdir -p "${CMAC_APP}/src" "${CMAC_APP}/csrc" "${CACHE_CMAC}"
+
+cat > "${CMAC_APP}/kova.toml" <<'EOF'
+name = "cmac_app"
+version = "0.1.0"
+
+[c]
+sources = ["csrc/m.c"]
+EOF
+cat > "${CMAC_APP}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t get_macro_val(void);
+EOF
+cat > "${CMAC_APP}/csrc/dyn.h" <<'EOF'
+#define DYN_VAL 501
+EOF
+cat > "${CMAC_APP}/csrc/m.c" <<'EOF'
+#include <stdint.h>
+#define DYN_HDR "dyn.h"
+#ifdef DYN_HDR
+#include DYN_HDR
+#endif
+int32_t get_macro_val(void) { return DYN_VAL; }
+EOF
+cat > "${CMAC_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn read_m() i32 {
+    return c::get_macro_val()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = read_m()
+    try stdout::print("mac=${v}\n", io)
+}
+EOF
+
+CMAC_BIN="${CMAC_APP}/kova-out/release/cmac_app"
+XDG_CACHE_HOME="$CACHE_CMAC" measure_cmd "$CMAC_APP" "$KOVA_PROVED" build --release
+if [[ "$("$CMAC_BIN")" != "mac=501" ]]; then
+  echo "FAIL [12a]: expected mac=501, got '$("$CMAC_BIN")'" >&2
+  exit 1
+fi
+CMAC_STAMPS="$(find "${CACHE_CMAC}" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$CMAC_STAMPS" -ne 0 ]]; then
+  echo "FAIL [12b]: computed #include MACRO unexpectedly wrote ${CMAC_STAMPS} stamp(s)!" >&2
+  exit 1
+fi
+cat > "${CMAC_APP}/csrc/dyn.h" <<'EOF'
+#define DYN_VAL 502
+EOF
+XDG_CACHE_HOME="$CACHE_CMAC" measure_cmd "$CMAC_APP" "$KOVA_PROVED" build --release
+if [[ "$("$CMAC_BIN")" != "mac=502" ]]; then
+  echo "FAIL [12c]: computed #include MACRO returned STALE binary ('$("$CMAC_BIN")')!" >&2
+  exit 1
+fi
+echo "PASS [12]: computed #include MACRO failed closed (0 stamps, 501->502 rebuilt cleanly)"
+
+echo "=== ALL 12 ADVERSARIAL NO-OP RELEASE CACHE (v2) REGRESSION TESTS PASSED ==="

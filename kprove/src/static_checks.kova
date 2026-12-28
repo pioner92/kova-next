@@ -377,6 +377,17 @@ fn (unit: LoadedUnit).scan_no_alloc_stmts(
                 if iss1 != null {
                     return iss1
                 }
+                if s.match_.null_block != null {
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    let niss: ?StaticIssue = unit.scan_no_alloc_stmts(
+                        nb.stmts,
+                        fallback_line,
+                        mut visited,
+                    )
+                    if niss != null {
+                        return niss
+                    }
+                }
                 for b in unit.module.bodies.block_run(s.match_.blocks) {
                     let iss: ?StaticIssue = unit.scan_no_alloc_stmts(
                         b.stmts,
@@ -517,6 +528,19 @@ fn (unit: LoadedUnit).scan_no_alloc_expr(
             }
             return null
         }
+        checked::ExprKind.Variant => {
+            var vline: u32 = line
+            if k.loc != null {
+                vline = k.loc.line
+            }
+            for f in unit.module.bodies.item_run(k.fields) {
+                let iss: ?StaticIssue = unit.scan_no_alloc_expr(f, vline, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            return null
+        }
         checked::ExprKind.If => {
             for c in unit.module.bodies.item_run(k.conds) {
                 let iss: ?StaticIssue = unit.scan_no_alloc_expr(c, line, mut visited)
@@ -548,6 +572,7 @@ fn (unit: LoadedUnit).scan_no_alloc_expr(
         checked::ExprKind.Fail => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
         checked::ExprKind.Wrap => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
         checked::ExprKind.Payload => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
+        checked::ExprKind.ErrorOf => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
         checked::ExprKind.StrBytes => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
         checked::ExprKind.StrLen => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
         checked::ExprKind.AsSlice => return unit.scan_no_alloc_expr(k.operand, line, mut visited)
@@ -822,6 +847,18 @@ fn (unit: LoadedUnit).scan_effects_stmts(
                 if i1 != null {
                     return i1
                 }
+                if s.match_.null_block != null {
+                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
+                    let niss: ?StaticIssue = unit.scan_effects_stmts(
+                        nb.stmts,
+                        fallback_line,
+                        allowed,
+                        mut visited,
+                    )
+                    if niss != null {
+                        return niss
+                    }
+                }
                 for b in unit.module.bodies.block_run(s.match_.blocks) {
                     let iss: ?StaticIssue = unit.scan_effects_stmts(
                         b.stmts,
@@ -958,6 +995,19 @@ fn (unit: LoadedUnit).scan_effects_expr(
             }
             return null
         }
+        checked::ExprKind.Variant => {
+            var vline: u32 = line
+            if k.loc != null {
+                vline = k.loc.line
+            }
+            for f in unit.module.bodies.item_run(k.fields) {
+                let iss: ?StaticIssue = unit.scan_effects_expr(f, vline, allowed, mut visited)
+                if iss != null {
+                    return iss
+                }
+            }
+            return null
+        }
         checked::ExprKind.Try => {
             return unit.scan_effects_expr(k.operand, k.loc.line, allowed, mut visited)
         }
@@ -1053,6 +1103,9 @@ fn (unit: LoadedUnit).scan_effects_expr(
             return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
         }
         checked::ExprKind.Payload => {
+            return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
+        }
+        checked::ExprKind.ErrorOf => {
             return unit.scan_effects_expr(k.operand, line, allowed, mut visited)
         }
         checked::ExprKind.Default => {

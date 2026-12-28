@@ -274,13 +274,57 @@ fn (ctx: mut VerifierCtx)->cval_to_param_sval_checked(
                     if u.type_name != pty.name {
                         return null
                     }
-                    return Sval.Enum{
+                    var payloads: List<EnumFieldVal> = clone_enum_fields(u.payloads)
+                    if pty.has_payloads && payloads.len() == 0 {
+                        let tag_opt: ?u32 = parse_u32_simple(u.tag_smt)
+                        if tag_opt == null {
+                            return null
+                        }
+                        let fcnt: ?usize = unit.enum_variant_field_count(pty.type_raw, tag_opt)
+                        if fcnt == null || fcnt != 0 {
+                            return null
+                        }
+                        let vfields: ?List<EnumVariantFieldInfo> = unit.enum_variant_fields(
+                            pty.type_raw,
+                        )
+                        if vfields == null {
+                            return null
+                        }
+                        for vf in vfields {
+                            let dval: ?EnumPayloadVal = ctx->make_dummy_enum_payload(
+                                unit,
+                                vf.ty,
+                                "ch_${vf.variant_idx}_${vf.name}",
+                            )
+                            if dval == null {
+                                return null
+                            }
+                            payloads->push(
+                                EnumFieldVal{
+                                    variant_idx: vf.variant_idx,
+                                    field_idx: vf.field_idx,
+                                    name: vf.name.clone(),
+                                    val: own dval,
+                                },
+                            )
+                        }
+                    }
+                    let sv = Sval.Enum{
                         type_name: pty.name.clone(),
                         type_raw: pty.type_raw,
                         variant_count: pty.variant_count,
                         tag_smt: u.tag_smt.clone(),
-                        payloads: clone_enum_fields(u.payloads),
+                        payloads: own payloads,
                     }
+                    ctx->check_sval_struct_invariants(
+                        unit,
+                        contracts,
+                        sv,
+                        ctx.contract_guard.clone(),
+                        line,
+                        col,
+                    )
+                    return sv
                 }
                 _ => return null
             }

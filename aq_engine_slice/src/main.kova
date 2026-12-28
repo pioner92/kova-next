@@ -194,6 +194,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         connected_clients: 0,
         master_epoch: 1,
         require_auth: require_auth,
+        lifecycle: init_background_lifecycle(started_ms),
         active_procs: List<ActiveExec>.new(),
         store: own store_res,
     }
@@ -229,7 +230,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             poll_ms = 100
         }
         let ev: PollEvent = srv->poll_next(poll_ms)
-        rt.connected_clients = srv.sse_client_count()
+        rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
         match ev.kind {
             PollEventKind.Timeout => {}
             PollEventKind.SignalStop => break
@@ -249,12 +250,12 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                     // `sse_register` takes ownership of `ev.client_fd` (closes on failure).
                     let registered: bool = srv->sse_register(ev.client_fd, out.response)
                     if registered {}
-                    rt.connected_clients = srv.sse_client_count()
+                    rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
                 } else {
                     if out.broadcast_sse_frame != null {
                         // Push non-blockingly into active SSE subscribers before replying to mutator.
                         srv->sse_broadcast(out.broadcast_sse_frame)
-                        rt.connected_clients = srv.sse_client_count()
+                        rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
                     }
                     net_send_and_close(ev.client_fd, out.response)
                 }

@@ -1,0 +1,522 @@
+//! Comprehensive unit & in-memory SQLite WAL tests for `aq_engine_slice` v4:
+//! - Direct zero-FFI `aq_core` reuse (`RunSpend`, `authority`, `report_gate`, `lifecycle`)
+//! - Verified durable send queue (`send_queue.kova`)
+//! - Verified streaming NDJSON parser, framing, budget guard & fail-closed exit (`provider_ndjson.kova`)
+//! - v4 HTTP routes, authority enforcement, MCP `aq_turn_report`, and crash reconciliation.
+
+import aq_core
+import std::testing
+
+test "v4 zero-FFI aq_core RunSpend, authority, report_gate, and lifecycle integration" {
+    // 1. RunSpend usage accumulation & exact budget threshold
+    let sp0: aq_core::RunSpend = aq_core::RunSpend.zero()
+    testing::expect(!sp0.budget_reached(50))
+    let ev1: TurnBudgetEval = apply_usage_frame(sp0, 0, 0, 120, 80, 20, 50)
+    testing::expect(ev1.total_input_tokens == 120 && ev1.total_output_tokens == 80)
+    testing::expect(ev1.spend_units == 20 * aq_core::UNITS_PER_CENT)
+    testing::expect(!ev1.spend_partial && !ev1.budget_exceeded)
+
+    let sp1 = aq_core::RunSpend{ units: ev1.spend_units, partial: ev1.spend_partial }
+    let ev2: TurnBudgetEval = apply_usage_frame(sp1, 120, 80, 50, 50, 30, 50)
+    testing::expect(ev2.total_input_tokens == 170 && ev2.total_output_tokens == 130)
+    testing::expect(ev2.spend_units == 50 * aq_core::UNITS_PER_CENT)
+    testing::expect(ev2.budget_exceeded)
+
+    // Negative or null cost marks partial without panic
+    let ev_neg: TurnBudgetEval = apply_usage_frame(sp0, 10, 20, 5, 5, -7, 50)
+    testing::expect(ev_neg.spend_partial && ev_neg.spend_units == 0 && !ev_neg.budget_exceeded)
+    // budget_cents == 0 disables budget cutoff
+    let ev_unlim: TurnBudgetEval = apply_usage_frame(sp1, 0, 0, 10, 10, 99999, 0)
+    testing::expect(!ev_unlim.budget_exceeded)
+
+    // 2. authority::authorize_action via authorize_turn_or_queue_op
+    let pa_ok: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        true,
+        aq_core::AgentKind.PersonalAssistant,
+        "proj-1",
+        false,
+        "proj-2",
+        aq_core::AgentAction.DelegateTask,
+    )
+    testing::expect(pa_ok.allowed && pa_ok.code == aq_core::AuthDenyReason.Allowed)
+
+    let orch_same: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        true,
+        aq_core::AgentKind.ProjectOrchestrator,
+        "proj-1",
+        false,
+        "proj-1",
+        aq_core::AgentAction.DelegateTask,
+    )
+    testing::expect(orch_same.allowed)
+
+    let orch_cross: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        true,
+        aq_core::AgentKind.ProjectOrchestrator,
+        "proj-1",
+        false,
+        "proj-2",
+        aq_core::AgentAction.DelegateTask,
+    )
+    testing::expect(
+        !orch_cross.allowed && orch_cross.code == aq_core::AuthDenyReason.CrossProjectDenied,
+    )
+
+    let worker_deny: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        true,
+        aq_core::AgentKind.Worker,
+        "proj-1",
+        false,
+        "proj-1",
+        aq_core::AgentAction.DelegateTask,
+    )
+    testing::expect(
+        !worker_deny.allowed && worker_deny.code == aq_core::AuthDenyReason.InsufficientKind,
+    )
+
+    let arch_deny: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        true,
+        aq_core::AgentKind.PersonalAssistant,
+        "proj-1",
+        true,
+        "proj-1",
+        aq_core::AgentAction.DelegateTask,
+    )
+    testing::expect(!arch_deny.allowed && arch_deny.code == aq_core::AuthDenyReason.Archived)
+
+    let unk_deny: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        true,
+        null,
+        "proj-1",
+        false,
+        "proj-1",
+        aq_core::AgentAction.DelegateTask,
+    )
+    testing::expect(!unk_deny.allowed)
+
+    // 3. report_gate::StepAttemptState.may_report via can_accept_turn_progress
+    testing::expect(TurnState.Running.can_accept_turn_progress(false, "exec-1", "exec-1", "exec-1"))
+    testing::expect(!TurnState.Running.can_accept_turn_progress(true, "exec-1", "exec-1", "exec-1"))
+    testing::expect(
+        !TurnState.Running.can_accept_turn_progress(false, "exec-1", "exec-2", "exec-1"),
+    )
+    testing::expect(
+        !TurnState.Running.can_accept_turn_progress(false, "exec-1", "exec-1", "exec-2"),
+    )
+    testing::expect(
+        !TurnState.Completed.can_accept_turn_progress(false, "exec-1", "exec-1", "exec-1"),
+    )
+    testing::expect(!TurnState.Queued.can_accept_turn_progress(false, "exec-1", "exec-1", "exec-1"))
+
+    // 4. lifecycle::LifecycleState transitions
+    var lc: aq_core::LifecycleState = aq_core::LifecycleState.new(10)
+    let c1: aq_core::LifecycleTransition = lc->on_client_connect()
+    testing::expect(lc.connected_clients == 1 && !c1.should_exit)
+    let d1: aq_core::LifecycleTransition = lc->on_client_disconnect(1000)
+    testing::expect(lc.phase == aq_core::EnginePhase.GraceShutdown && !d1.should_exit)
+    lc->set_work_counts(1, 0, 0, 1)
+    let st_blk: aq_core::LifecycleTransition!aq_core::StopError = lc->request_stop(false)
+    testing::expect(st_blk.error == aq_core::StopError.ConfirmationRequired)
+    let st_ok: aq_core::LifecycleTransition!aq_core::StopError = lc->request_stop(true)
+    testing::expect(st_ok.error == null && lc.phase == aq_core::EnginePhase.Stopping)
+}
+
+test "v4 verified send_queue state machine, FIFO/steer ordering, dedup, cap, and cancel guards" {
+    var m: AgentQueueMachine = AgentQueueMachine.new(2)
+    testing::expect(m->try_enqueue(false, true, true) == QueueEnqueueVerdict.EnqueueNew)
+    testing::expect(m.queued_count == 1 && m.next_enqueue_seq == 1)
+
+    // Duplicate source_id returns DeduplicateExisting without consuming capacity
+    testing::expect(m->try_enqueue(true, true, true) == QueueEnqueueVerdict.DeduplicateExisting)
+    testing::expect(m.queued_count == 1 && m.next_enqueue_seq == 1)
+
+    testing::expect(m->try_enqueue(false, true, true) == QueueEnqueueVerdict.EnqueueNew)
+    testing::expect(m.queued_count == 2)
+    // At cap -> RejectQueueFull, while duplicate source_id STILL deduplicates cleanly!
+    testing::expect(m->try_enqueue(false, true, true) == QueueEnqueueVerdict.RejectQueueFull)
+    testing::expect(m->try_enqueue(true, true, true) == QueueEnqueueVerdict.DeduplicateExisting)
+
+    // Budget reached blocks claiming next turn
+    let over_spend = aq_core::RunSpend{ units: 100 * aq_core::UNITS_PER_CENT, partial: false }
+    testing::expect(m->try_claim_next(over_spend, 50) == QueueClaimVerdict.RejectBudgetReached)
+    testing::expect(m.active_count == 0 && m.queued_count == 2)
+
+    // Normal claim acquires single active claim & advances FIFO seq
+    let ok_spend = aq_core::RunSpend.zero()
+    testing::expect(m->try_claim_next(ok_spend, 50) == QueueClaimVerdict.ClaimHead)
+    testing::expect(m.active_count == 1 && m.queued_count == 1 && m.next_claim_seq == 1)
+    // Second concurrent claim for same agent blocked by single-active-claim invariant
+    testing::expect(m->try_claim_next(ok_spend, 50) == QueueClaimVerdict.WaitAgentBusy)
+
+    // Abrupt crash / failed exit releases active claim WITHOUT auto-drain
+    testing::expect(!m->on_turn_finished(false))
+    testing::expect(m.active_count == 0 && m.queued_count == 1)
+    // Clean completed exit with remaining queued item triggers auto-drain
+    testing::expect(m->try_claim_next(ok_spend, 50) == QueueClaimVerdict.ClaimHead)
+    testing::expect(m->try_enqueue(false, true, true) == QueueEnqueueVerdict.EnqueueNew)
+    testing::expect(m->on_turn_finished(true))
+
+    // Cancel guards: only Queued -> 200; Running/Completed/Failed/UnknownOutcome/Cancelled -> 409; missing -> 404
+    testing::expect(
+        decide_queue_cancel(false, QueueItemStatus.Queued).queue_cancel_http_status() == 404,
+    )
+    testing::expect(
+        decide_queue_cancel(true, QueueItemStatus.Queued).queue_cancel_http_status() == 200,
+    )
+    testing::expect(
+        decide_queue_cancel(true, QueueItemStatus.Running).queue_cancel_http_status() == 409,
+    )
+    testing::expect(
+        decide_queue_cancel(true, QueueItemStatus.Completed).queue_cancel_http_status() == 409,
+    )
+    testing::expect(
+        decide_queue_cancel(true, QueueItemStatus.UnknownOutcome).queue_cancel_http_status() == 409,
+    )
+    testing::expect(
+        decide_queue_cancel(true, QueueItemStatus.Cancelled).queue_cancel_http_status() == 409,
+    )
+
+    // Steer vs queue delivery rules & FIFO tie-breaking
+    testing::expect(select_earlier_queue_item(1, 10, 0, 1))
+    testing::expect(!select_earlier_queue_item(0, 1, 1, 10))
+    testing::expect(select_earlier_queue_item(0, 1, 0, 2))
+    testing::expect(!select_earlier_queue_item(0, 2, 0, 1))
+    testing::expect(
+        QueueDeliveryMode.Steer.decide_delivery_action(true, true, ok_spend, 50)
+        == QueueDeliveryAction.SteerQueueFront,
+    )
+    testing::expect(
+        QueueDeliveryMode.Queue.decide_delivery_action(true, true, ok_spend, 50)
+        == QueueDeliveryAction.QueueBehindActive,
+    )
+    testing::expect(
+        QueueDeliveryMode.Queue.decide_delivery_action(false, true, ok_spend, 50)
+        == QueueDeliveryAction.StartImmediate,
+    )
+    testing::expect(
+        QueueDeliveryMode.Queue.decide_delivery_action(false, false, ok_spend, 50)
+        == QueueDeliveryAction.HoldNoProvider,
+    )
+}
+
+test "v4 verified provider_ndjson framing, parser, fail-closed exit, and v4 HTTP routes" {
+    // Frame classification & exit state machine
+    testing::expect(
+        classify_ndjson_frame_type("assistant_delta".bytes()) == NdjsonFrameKind.AssistantDelta,
+    )
+    testing::expect(classify_ndjson_frame_type("tool_call".bytes()) == NdjsonFrameKind.ToolCall)
+    testing::expect(classify_ndjson_frame_type("usage".bytes()) == NdjsonFrameKind.Usage)
+    testing::expect(classify_ndjson_frame_type("result".bytes()) == NdjsonFrameKind.Result)
+    testing::expect(classify_ndjson_frame_type("other".bytes()) == NdjsonFrameKind.Unknown)
+
+    // Fail-closed exit: abrupt SIGKILL / non-zero / even exit 0 WITHOUT valid result -> UnknownOutcome!
+    testing::expect(
+        classify_turn_exit_state(false, false, false, false, ResultOutcome.Invalid, -1, 9)
+        == TurnState.UnknownOutcome,
+    )
+    testing::expect(
+        classify_turn_exit_state(false, false, false, false, ResultOutcome.Invalid, 1, 0)
+        == TurnState.UnknownOutcome,
+    )
+    testing::expect(
+        classify_turn_exit_state(false, false, false, false, ResultOutcome.Invalid, 0, 0)
+        == TurnState.UnknownOutcome,
+    )
+    testing::expect(
+        classify_turn_exit_state(true, false, false, true, ResultOutcome.Completed, 0, 0)
+        == TurnState.BudgetExceeded,
+    )
+    testing::expect(
+        classify_turn_exit_state(false, false, false, true, ResultOutcome.Completed, 0, 0)
+        == TurnState.Completed,
+    )
+    testing::expect(
+        classify_turn_exit_state(false, false, false, true, ResultOutcome.Failed, 1, 0)
+        == TurnState.Failed,
+    )
+    testing::expect(TurnState.Completed.should_auto_drain_queue_after_turn())
+    testing::expect(!TurnState.UnknownOutcome.should_auto_drain_queue_after_turn())
+    testing::expect(!TurnState.BudgetExceeded.should_auto_drain_queue_after_turn())
+    testing::expect(!TurnState.Failed.should_auto_drain_queue_after_turn())
+
+    // Line framing helpers & yyjson parser resilience
+    let buf = "abc\r\ndef\n"
+    let nl1: ?usize = find_next_newline(buf.bytes(), 0)
+    testing::expect(nl1 == 4)
+    testing::expect(strip_trailing_cr_len(buf.bytes()[0..<4]) == 3)
+    testing::expect(
+        check_line_buffer_capacity(32000, 1000, MAX_NDJSON_LINE_BYTES)
+        == LineBufferVerdict.OverflowDropUntilNewline,
+    )
+
+    let f_delta: ParsedNdjsonFrame = parse_ndjson_line(
+        "{\"type\":\"assistant_delta\",\"text\":\"hello\"}",
+    )
+    testing::expect(f_delta.kind == NdjsonFrameKind.AssistantDelta && f_delta.text == "hello")
+    let f_tool: ParsedNdjsonFrame = parse_ndjson_line(
+        "{\"type\":\"tool_call\",\"name\":\"search\",\"status\":\"ok\"}",
+    )
+    testing::expect(
+        f_tool.kind == NdjsonFrameKind.ToolCall
+        && f_tool.tool_name == "search"
+        && f_tool.tool_status == "ok",
+    )
+    let f_usage: ParsedNdjsonFrame = parse_ndjson_line(
+        "{\"type\":\"usage\",\"input_tokens\":10,\"output_tokens\":20,\"cost_cents\":3}",
+    )
+    testing::expect(
+        f_usage.kind == NdjsonFrameKind.Usage
+        && f_usage.input_tokens == 10
+        && f_usage.output_tokens == 20
+        && f_usage.cost_cents == 3,
+    )
+    let f_res: ParsedNdjsonFrame = parse_ndjson_line(
+        "{\"type\":\"result\",\"outcome\":\"completed\",\"summary\":\"done\"}",
+    )
+    testing::expect(
+        f_res.kind == NdjsonFrameKind.Result
+        && f_res.result_outcome == ResultOutcome.Completed
+        && f_res.summary == "done",
+    )
+    let f_bad: ParsedNdjsonFrame = parse_ndjson_line("NOT JSON AT ALL {{{")
+    testing::expect(
+        f_bad.kind == NdjsonFrameKind.Unknown && f_bad.diagnostic_reason == "malformed_json",
+    )
+
+    // Provider arg secret-leak guard
+    testing::expect(validate_provider_arg("--mode".bytes()) == ExecValidateVerdict.Ok)
+    testing::expect(
+        validate_provider_arg("AQ_EXEC_TOKEN=secret".bytes())
+        == ExecValidateVerdict.SecretLeakInCommand,
+    )
+    testing::expect(
+        validate_provider_arg("Bearer xyz".bytes()) == ExecValidateVerdict.SecretLeakInCommand,
+    )
+    testing::expect(
+        validate_provider_arg("aqmcp_leak".bytes()) == ExecValidateVerdict.SecretLeakInCommand,
+    )
+
+    // v4 HTTP routes & span extractors
+    testing::expect(
+        classify_http_route("/v1/agents/agent-1-aaaa/queue".bytes()) == HttpRoute.V1AgentQueue,
+    )
+    testing::expect(
+        classify_http_route("/v1/agents/agent-1-aaaa/queue/qitem-1-bbbb".bytes())
+        == HttpRoute.V1AgentQueueItem,
+    )
+    testing::expect(
+        classify_http_route("/v1/agents/agent-1-aaaa/turns".bytes()) == HttpRoute.V1AgentTurns,
+    )
+    testing::expect(classify_http_route("/v1/turns/turn-1-cccc".bytes()) == HttpRoute.V1TurnDetail)
+    testing::expect(classify_http_route("/v1/agents/../bad/queue".bytes()) == HttpRoute.NotFound)
+    testing::expect(HttpRoute.V1AgentQueue.check_route_method(HttpMethod.Get) == 200)
+    testing::expect(HttpRoute.V1AgentQueue.check_route_method(HttpMethod.Post) == 200)
+    testing::expect(HttpRoute.V1AgentQueue.check_route_method(HttpMethod.Delete) == 405)
+    testing::expect(HttpRoute.V1AgentQueueItem.check_route_method(HttpMethod.Delete) == 200)
+    testing::expect(HttpRoute.V1AgentQueueItem.check_route_method(HttpMethod.Post) == 405)
+    testing::expect(HttpRoute.V1AgentTurns.check_route_method(HttpMethod.Get) == 200)
+    testing::expect(HttpRoute.V1AgentTurns.check_route_method(HttpMethod.Post) == 200)
+    testing::expect(HttpRoute.V1TurnDetail.check_route_method(HttpMethod.Get) == 200)
+    testing::expect(HttpRoute.V1TurnDetail.check_route_method(HttpMethod.Post) == 405)
+    testing::expect(classify_mcp_tool("aq_turn_report".bytes()) == McpTool.AqTurnReport)
+}
+
+test "v4 in-memory SQLite queue idempotency, authority 403, NDJSON streaming chunks, and crash reconciliation" {
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("V4 Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "Streaming Agent",
+        "worker",
+        "idle",
+        "",
+        ".",
+        25,
+        30000,
+        1001,
+    )
+
+    var rt = EngineRuntime{
+        profile: "unit-v4",
+        instance_id: "inst-unit-v4",
+        pid: 4444,
+        started_at_ms: 1700000000000,
+        bound_port: 49996,
+        http_addr: "127.0.0.1:49996",
+        control_socket: "/tmp/unit4/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(1700000000000),
+        active_procs: List<ActiveExec>.new(),
+        store: own store,
+    }
+
+    // 1. Authority check: Worker actor denied with 403 on POST /v1/agents/{id}/queue
+    let qbody1 = "{\"text\":\"first task\",\"source_id\":\"src-1\",\"delivery\":\"queue\"}"
+    let q_deny: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nX-Requested-With: AgentsQuarters\r\nX-AQ-Actor-Kind: worker\r\nContent-Length: ${qbody1.bytes().len()}\r\n\r\n${qbody1}",
+    )
+    testing::expect(q_deny.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+
+    // 2. Enqueue item 1 (no provider_cmd -> stays queued) & verify idempotent duplicate source_id
+    let q_ok1: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${qbody1.bytes().len()}\r\n\r\n${qbody1}",
+    )
+    testing::expect(q_ok1.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(q_ok1.response.contains("\"deduplicated\":false"))
+    testing::expect(q_ok1.broadcast_sse_frame != null)
+
+    let q_dup: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${qbody1.bytes().len()}\r\n\r\n${qbody1}",
+    )
+    testing::expect(q_dup.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(q_dup.response.contains("\"deduplicated\":true"))
+
+    // 3. Enqueue a steer item -> peek_next_queued_item returns steer ahead of normal queue!
+    let qbody2 = "{\"text\":\"urgent steer\",\"source_id\":\"src-2\",\"delivery\":\"steer\"}"
+    let q_ok2: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${qbody2.bytes().len()}\r\n\r\n${qbody2}",
+    )
+    testing::expect(q_ok2.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    let next_q: ?QueueItemRow = try rt.store->peek_next_queued_item(ag.agent.id)
+    testing::expect(next_q != null && next_q.source_id == "src-2")
+
+    // 4. DELETE queued item -> 200; repeating DELETE on already cancelled item -> 409!
+    if next_q != null {
+        let del1: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "DELETE /v1/agents/${ag.agent.id}/queue/${next_q.id} HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nX-Requested-With: AgentsQuarters\r\n\r\n",
+        )
+        testing::expect(del1.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(del1.response.contains("\"cancelled\":true"))
+
+        let del2: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "DELETE /v1/agents/${ag.agent.id}/queue/${next_q.id} HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nX-Requested-With: AgentsQuarters\r\n\r\n",
+        )
+        testing::expect(del2.response.starts_with("HTTP/1.1 409 Conflict\r\n"))
+    }
+
+    // 5. Simulate partial/split NDJSON chunks + malformed line + usage + result + turn_detail GET
+    let sha_t: ?String = net_sha256_hex("aqmcp_unit_turn_tok")
+    testing::expect(sha_t != null)
+    if sha_t != null {
+        let prep: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+            proj.project.id,
+            ag.agent.id,
+            null,
+            "turn-src-1",
+            "hello world",
+            "mock-cli",
+            ".",
+            50,
+            30000,
+            sha_t,
+            9000000000000,
+            2000,
+        )
+        let started: TurnEventBundle = try rt.store->mark_turn_running(prep.turn, 7777, 2001)
+        rt.active_procs->push(
+            ActiveExec{
+                handle_id: 99,
+                exec_id: started.turn.execution_id.clone(),
+                pid: 7777,
+                started_at_ms: 2001,
+                timeout_ms: 30000,
+                grace_ms: 200,
+                cancel_requested: false,
+                timed_out: false,
+                term_sent: false,
+                term_sent_at_ms: 0,
+                kill_sent: false,
+                output_preview: "",
+                is_turn: true,
+                turn_id: started.turn.id.clone(),
+                agent_id: ag.agent.id.clone(),
+                queue_item_id: null,
+                budget_cents: 50,
+                spend: aq_core::RunSpend.zero(),
+                input_tokens: 0,
+                output_tokens: 0,
+                budget_exceeded: false,
+                has_result_frame: false,
+                result_outcome: ResultOutcome.Invalid,
+                summary: "",
+                assistant_text: "",
+                ndjson_buf: "",
+                ndjson_overflow: false,
+            },
+        )
+        rt.active_executions = 1
+
+        var inert: NetServer = NetServer.inert(rt.bound_port)
+        // Split one JSON line across two chunks + interleave malformed line + tool + usage + result
+        rt->handle_proc_output(99, "stdout", "{\"type\":\"assistant_del", mut inert)
+        rt->handle_proc_output(
+            99,
+            "stdout",
+            "ta\",\"text\":\"Hel\"}\nnot-json-warning\n{\"type\":\"assistant_delta\",\"text\":\"lo!\"}\n{\"type\":\"tool_call\",\"name\":\"grep\",\"status\":\"done\"}\n{\"type\":\"usage\",\"input_tokens\":15,\"output_tokens\":25,\"cost_cents\":4}\n{\"type\":\"result\",\"outcome\":\"completed\",\"summary\":\"all good\"}\n",
+            mut inert,
+        )
+        // MCP aq_turn_report allowed for owning token while running!
+        let rep_body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"aq_turn_report\",\"arguments\":{\"turn_id\":\"${started.turn.id}\",\"status\":\"ok\",\"summary\":\"midpoint\"}}}"
+        let rep_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nAuthorization: Bearer aqmcp_unit_turn_tok\r\nContent-Length: ${rep_body.bytes().len()}\r\n\r\n${rep_body}",
+        )
+        testing::expect(rep_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(rep_resp.response.contains("\\\"ok\\\":true"))
+
+        rt->handle_proc_exited(99, 0, 0, mut inert)
+
+        // GET /v1/turns/{turn_id} shows accumulated assistant_text, tokens, cost, and persisted events
+        let det_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "GET /v1/turns/${started.turn.id} HTTP/1.1\r\nHost: 127.0.0.1:49996\r\n\r\n",
+        )
+        testing::expect(det_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(det_resp.response.contains("\"state\":\"completed\""))
+        testing::expect(det_resp.response.contains("\"assistant_text\":\"Hello!\""))
+        testing::expect(det_resp.response.contains("\"input_tokens\":15"))
+        testing::expect(det_resp.response.contains("\"output_tokens\":25"))
+        testing::expect(det_resp.response.contains("\"cost_cents\":4"))
+        testing::expect(det_resp.response.contains("\"turn_diagnostic\""))
+        testing::expect(det_resp.response.contains("\"turn_tool\""))
+        testing::expect(det_resp.response.contains("\"turn_report\""))
+        testing::expect(det_resp.response.contains("\"turn_finished\""))
+
+        // Token revoked after exit -> 403!
+        let rep_after: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "POST /mcp/control HTTP/1.1\r\nHost: 127.0.0.1:49996\r\nAuthorization: Bearer aqmcp_unit_turn_tok\r\nContent-Length: ${rep_body.bytes().len()}\r\n\r\n${rep_body}",
+        )
+        testing::expect(rep_after.response.starts_with("HTTP/1.1 403 Forbidden\r\n"))
+    }
+
+    // 6. Crash reconciliation of a running turn transitions turn -> unknown_outcome & revokes token
+    let sha_c: ?String = net_sha256_hex("aqmcp_unit_crash_turn")
+    testing::expect(sha_c != null)
+    if sha_c != null {
+        let p_cr: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+            proj.project.id,
+            ag.agent.id,
+            null,
+            null,
+            "in flight",
+            "mock-cli",
+            ".",
+            0,
+            30000,
+            sha_c,
+            9000000000000,
+            3000,
+        )
+        try rt.store->mark_turn_running(p_cr.turn, 8888, 3001)
+        let rec: u64 = try rt.store->reconcile_interrupted_executions(4000)
+        testing::expect(rec >= 1)
+        let t_after: ?TurnRow = try rt.store->get_turn_by_id(p_cr.turn.id)
+        testing::expect(t_after != null && t_after.state == "unknown_outcome")
+        let tok_after: ?TokenRow = try rt.store->lookup_execution_token_by_hash(sha_c)
+        testing::expect(tok_after != null && tok_after.revoked)
+    }
+
+    try rt.store->close()
+}

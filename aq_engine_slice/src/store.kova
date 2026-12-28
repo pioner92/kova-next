@@ -27,6 +27,10 @@ pub struct AgentRow {
     pub name: String,
     pub kind: String,
     pub state: String,
+    pub provider_cmd: String,
+    pub provider_cwd_rel: String,
+    pub budget_cents: u32,
+    pub timeout_ms: u64,
     pub created_at_ms: u64,
 }
 
@@ -107,6 +111,9 @@ pub struct EngineStore {
     pub agent_counter: u64,
     pub task_counter: u64,
     pub exec_counter: u64,
+    pub turn_counter: u64,
+    pub queue_counter: u64,
+    pub queue_seq_counter: u64,
 }
 
 //@ no_alloc
@@ -161,6 +168,10 @@ pub fn (a: AgentRow).format_agent_json() String {
     w->set_str("name", a.name)
     w->set_str("kind", a.kind)
     w->set_str("state", a.state)
+    w->set_str("provider_cmd", a.provider_cmd)
+    w->set_str("provider_cwd_rel", a.provider_cwd_rel)
+    w->set_u64("budget_cents", u64(a.budget_cents))
+    w->set_u64("timeout_ms", a.timeout_ms)
     w->set_u64("created_at_ms", a.created_at_ms)
     let out: String!yyjson::JsonError = w.to_string()
     if out.error != null {
@@ -240,6 +251,9 @@ pub fn EngineStore.open(path: String) EngineStore!StoreError {
         agent_counter: 0,
         task_counter: 0,
         exec_counter: 0,
+        turn_counter: 0,
+        queue_counter: 0,
+        queue_seq_counter: 0,
     }
     try store->exec_sql("PRAGMA foreign_keys = ON;")
     try store->migrate()
@@ -247,6 +261,9 @@ pub fn EngineStore.open(path: String) EngineStore!StoreError {
     store.agent_counter = try store->count_agents()
     store.task_counter = try store->count_tasks()
     store.exec_counter = try store->count_executions()
+    store.turn_counter = try store->count_turns()
+    store.queue_counter = try store->count_queue_items_all()
+    store.queue_seq_counter = try store->max_queue_seq()
     return store
 }
 
@@ -387,6 +404,10 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
             name TEXT NOT NULL,
             kind TEXT NOT NULL,
             state TEXT NOT NULL DEFAULT 'idle',
+            provider_cmd TEXT NOT NULL DEFAULT '',
+            provider_cwd_rel TEXT NOT NULL DEFAULT '.',
+            budget_cents INTEGER NOT NULL DEFAULT 0,
+            timeout_ms INTEGER NOT NULL DEFAULT 30000,
             created_at_ms INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_agents_project_id ON agents(project_id);
@@ -445,7 +466,61 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
             payload_json TEXT NOT NULL,
             created_at_ms INTEGER NOT NULL
         );
-        INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '3');
+        CREATE TABLE IF NOT EXISTS turns (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+            project_id TEXT NOT NULL,
+            execution_id TEXT NOT NULL,
+            queue_item_id TEXT,
+            source_id TEXT,
+            prompt TEXT NOT NULL,
+            command_redacted TEXT NOT NULL,
+            cwd_rel TEXT NOT NULL,
+            state TEXT NOT NULL,
+            assistant_text TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_cents INTEGER NOT NULL DEFAULT 0,
+            spend_units INTEGER NOT NULL DEFAULT 0,
+            spend_partial INTEGER NOT NULL DEFAULT 0,
+            budget_cents INTEGER NOT NULL DEFAULT 0,
+            started_at_ms INTEGER NOT NULL,
+            finished_at_ms INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_turns_agent_id ON turns(agent_id, started_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_turns_state ON turns(state);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_agent_source ON turns(agent_id, source_id) WHERE source_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS turn_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_turn_events_turn_id ON turn_events(turn_id, id);
+        CREATE TABLE IF NOT EXISTS agent_queue (
+            id TEXT PRIMARY KEY,
+            seq INTEGER NOT NULL UNIQUE,
+            agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
+            source_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            delivery TEXT NOT NULL,
+            priority INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            turn_id TEXT,
+            cmd_override TEXT NOT NULL DEFAULT '',
+            cwd_override TEXT NOT NULL DEFAULT '',
+            budget_override INTEGER NOT NULL DEFAULT 0,
+            timeout_override INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL,
+            started_at_ms INTEGER,
+            finished_at_ms INTEGER,
+            UNIQUE(agent_id, source_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_queue_agent_order ON agent_queue(agent_id, status, priority DESC, seq ASC);
+        INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '4');
         """)
 }
 
@@ -938,28 +1013,40 @@ fn (s: mut EngineStore)->create_agent_tx(
     name: String,
     kind: String,
     state: String,
+    provider_cmd: String,
+    provider_cwd_rel: String,
+    budget_cents: u32,
+    timeout_ms: u64,
     payload_json: String,
     now_ms: u64,
 ) u64!StoreError {
     var st: sqlite::Stmt = try s->prep(
-        "INSERT INTO agents(id, project_id, name, kind, state, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO agents(id, project_id, name, kind, state, provider_cmd, provider_cwd_rel, budget_cents, timeout_ms, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )
     try bind_text(mut st, 1, agent_id)
     try bind_text(mut st, 2, project_id)
     try bind_text(mut st, 3, name)
     try bind_text(mut st, 4, kind)
     try bind_text(mut st, 5, state)
-    try bind_i64(mut st, 6, i64(now_ms))
+    try bind_text(mut st, 6, provider_cmd)
+    try bind_text(mut st, 7, provider_cwd_rel)
+    try bind_i64(mut st, 8, i64(budget_cents))
+    try bind_i64(mut st, 9, i64(timeout_ms))
+    try bind_i64(mut st, 10, i64(now_ms))
     try step_stmt(mut st)
     return try s->append_journal_in_tx("agent_created", payload_json, now_ms)
 }
 
 //@ effects c
-pub fn (s: mut EngineStore)->create_agent(
+pub fn (s: mut EngineStore)->create_agent_configured(
     project_id: String,
     name: String,
     kind: String,
     state: String,
+    provider_cmd: String,
+    provider_cwd_rel: String,
+    budget_cents: u32,
+    timeout_ms: u64,
     now_ms: u64,
 ) AgentCreateResult!StoreError {
     let next_num: u64 = s.agent_counter + 1
@@ -977,6 +1064,10 @@ pub fn (s: mut EngineStore)->create_agent(
         name: name.clone(),
         kind: kind.clone(),
         state: state.clone(),
+        provider_cmd: provider_cmd.clone(),
+        provider_cwd_rel: provider_cwd_rel.clone(),
+        budget_cents: budget_cents,
+        timeout_ms: timeout_ms,
         created_at_ms: now_ms,
     }
     let payload_json: String = agent.format_agent_json()
@@ -988,6 +1079,10 @@ pub fn (s: mut EngineStore)->create_agent(
         agent.name,
         agent.kind,
         agent.state,
+        agent.provider_cmd,
+        agent.provider_cwd_rel,
+        agent.budget_cents,
+        agent.timeout_ms,
         payload_json,
         now_ms,
     )
@@ -1013,6 +1108,69 @@ pub fn (s: mut EngineStore)->create_agent(
 }
 
 //@ effects c
+pub fn (s: mut EngineStore)->create_agent(
+    project_id: String,
+    name: String,
+    kind: String,
+    state: String,
+    now_ms: u64,
+) AgentCreateResult!StoreError {
+    return try s->create_agent_configured(
+        project_id,
+        name,
+        kind,
+        state,
+        "",
+        ".",
+        0,
+        DEFAULT_EXEC_TIMEOUT_MS,
+        now_ms,
+    )
+}
+
+//@ effects c
+fn read_agent_row(st: mut sqlite::Stmt) AgentRow {
+    let id: String = st->col_text(0)
+    let pid: String = st->col_text(1)
+    let name: String = st->col_text(2)
+    let kind: String = st->col_text(3)
+    let state: String = st->col_text(4)
+    let pcmd: String = st->col_text(5)
+    let pcwd: String = st->col_text(6)
+    let bud_i: i64 = st->col_i64(7)
+    var bud_u: u32 = 0
+    if bud_i > 0 {
+        if bud_i > 4294967295 {
+            bud_u = 4294967295
+        } else {
+            bud_u = u32(bud_i)
+        }
+    }
+    let to_i: i64 = st->col_i64(8)
+    var to_u: u64 = DEFAULT_EXEC_TIMEOUT_MS
+    if to_i > 0 {
+        to_u = u64(to_i)
+    }
+    let ts_i: i64 = st->col_i64(9)
+    var ts_u: u64 = 0
+    if ts_i > 0 {
+        ts_u = u64(ts_i)
+    }
+    return AgentRow{
+        id: own id,
+        project_id: own pid,
+        name: own name,
+        kind: own kind,
+        state: own state,
+        provider_cmd: own pcmd,
+        provider_cwd_rel: own pcwd,
+        budget_cents: bud_u,
+        timeout_ms: to_u,
+        created_at_ms: ts_u,
+    }
+}
+
+//@ effects c
 fn read_agent_rows(st: mut sqlite::Stmt) List<AgentRow>!StoreError {
     var out: List<AgentRow> = List<AgentRow>.new()
     for {
@@ -1020,26 +1178,7 @@ fn read_agent_rows(st: mut sqlite::Stmt) List<AgentRow>!StoreError {
         if status != sqlite::StepStatus.Row {
             break
         }
-        let id: String = st->col_text(0)
-        let pid: String = st->col_text(1)
-        let name: String = st->col_text(2)
-        let kind: String = st->col_text(3)
-        let state: String = st->col_text(4)
-        let ts_i: i64 = st->col_i64(5)
-        var ts_u: u64 = 0
-        if ts_i > 0 {
-            ts_u = u64(ts_i)
-        }
-        out->push(
-            AgentRow{
-                id: own id,
-                project_id: own pid,
-                name: own name,
-                kind: own kind,
-                state: own state,
-                created_at_ms: ts_u,
-            },
-        )
+        out->push(read_agent_row(mut st))
     }
     return out
 }
@@ -1048,13 +1187,13 @@ fn read_agent_rows(st: mut sqlite::Stmt) List<AgentRow>!StoreError {
 pub fn (s: mut EngineStore)->list_agents(project_id_filter: ?String) List<AgentRow>!StoreError {
     if project_id_filter != null && project_id_filter.len() > 0 {
         var st: sqlite::Stmt = try s->prep(
-            "SELECT id, project_id, name, kind, state, created_at_ms FROM agents WHERE project_id = ?1 ORDER BY created_at_ms ASC, id ASC",
+            "SELECT id, project_id, name, kind, state, provider_cmd, provider_cwd_rel, budget_cents, timeout_ms, created_at_ms FROM agents WHERE project_id = ?1 ORDER BY created_at_ms ASC, id ASC",
         )
         try bind_text(mut st, 1, project_id_filter)
         return try read_agent_rows(mut st)
     }
     var st: sqlite::Stmt = try s->prep(
-        "SELECT id, project_id, name, kind, state, created_at_ms FROM agents ORDER BY created_at_ms ASC, id ASC",
+        "SELECT id, project_id, name, kind, state, provider_cmd, provider_cwd_rel, budget_cents, timeout_ms, created_at_ms FROM agents ORDER BY created_at_ms ASC, id ASC",
     )
     return try read_agent_rows(mut st)
 }
@@ -1736,6 +1875,8 @@ fn (s: mut EngineStore)->reconcile_interrupted_tx(now_ms: u64) u64!StoreError {
         count += 1
         i += 1
     }
+    let turn_reconciled: u64 = try s->reconcile_interrupted_turns_and_queue_in_tx(now_ms)
+    if turn_reconciled > 0 {}
     return count
 }
 

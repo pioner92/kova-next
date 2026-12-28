@@ -1,0 +1,718 @@
+//! Formally verified durable agent send-queue state machine & authority gate (`send_queue`).
+//!
+//! Directly reuses zero-FFI `aq_core` domain policies (`RunSpend`, `AgentKind.authorize_action`).
+//! Every pure function is `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, with zero
+//! `//@ requires` on `pub fn`, proved 100% under both Z3 and cvc5 via `kprove`.
+
+import aq_core
+import std
+
+pub const MAX_AGENT_QUEUE_DEPTH: u32 = 64
+pub const MAX_QUEUE_TEXT_BYTES: usize = 16384
+pub const MAX_SOURCE_ID_BYTES: usize = 128
+
+pub enum QueueDeliveryMode implements std::Equality {
+    Queue,
+    Steer,
+}
+
+pub enum QueueItemStatus implements std::Equality {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    UnknownOutcome,
+    Cancelled,
+}
+
+pub enum QueueEnqueueVerdict implements std::Equality {
+    EnqueueNew,
+    DeduplicateExisting,
+    RejectQueueFull,
+    RejectInvalidInput,
+}
+
+pub enum QueueClaimVerdict implements std::Equality {
+    ClaimHead,
+    WaitAgentBusy,
+    WaitQueueEmpty,
+    RejectBudgetReached,
+}
+
+pub enum QueueCancelVerdict implements std::Equality {
+    AllowCancel,
+    DenyAlreadyRunning,
+    DenyAlreadyTerminal,
+    DenyNotFound,
+}
+
+pub enum QueueDeliveryAction implements std::Equality {
+    StartImmediate,
+    QueueBehindActive,
+    SteerQueueFront,
+    HoldNoProvider,
+    RejectBudgetReached,
+}
+
+/// Pure verified per-agent queue capacity, single-active-claim, and FIFO sequence tracker.
+/// Every transition is total (zero caller obligations -> audit=0) and inductively preserves
+/// `active_count <= 1`, `queued_count <= max_cap`, and `next_claim_seq <= next_enqueue_seq`.
+pub struct AgentQueueMachine implements std::Equality {
+    pub active_count: u32,
+    pub queued_count: u32,
+    pub max_cap: u32,
+    pub next_enqueue_seq: u64,
+    pub next_claim_seq: u64,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46 || b == 58)
+fn is_source_id_byte(b: u8) bool {
+    return (
+        (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 95
+        || b == 45
+        || b == 46
+        || b == 58
+    )
+}
+
+/// Validates a queue/turn `source_id` (`1..=128` bytes in `[0-9A-Za-z_.:-]`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (bs.len() == 0 || bs.len() > 128) ==> !result
+pub fn is_valid_source_id(bs: []u8) bool {
+    let n: usize = bs.len()
+    if n == 0 || n > MAX_SOURCE_ID_BYTES {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if !is_source_id_byte(bs[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Validates queue message text (`1..=16384` bytes, no NUL bytes, at least one non-whitespace byte).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (bs.len() == 0 || bs.len() > 16384) ==> !result
+pub fn is_valid_queue_text(bs: []u8) bool {
+    let n: usize = bs.len()
+    if n == 0 || n > MAX_QUEUE_TEXT_BYTES {
+        return false
+    }
+    var has_non_ws: bool = false
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = bs[i]
+        if b == 0 {
+            return false
+        }
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            has_non_ws = true
+        }
+        i += 1
+    }
+    return has_non_ws
+}
+
+/// Parses `"queue"` / `"queued"` or `"steer"` into a `QueueDeliveryMode`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() == 0 ==> result == null
+pub fn parse_delivery_mode(bs: []u8) ?QueueDeliveryMode {
+    let n: usize = bs.len()
+    if n == 5 {
+        if bs[0] == 113 && bs[1] == 117 && bs[2] == 101 && bs[3] == 117 && bs[4] == 101 {
+            return QueueDeliveryMode.Queue
+        }
+        if bs[0] == 115 && bs[1] == 116 && bs[2] == 101 && bs[3] == 101 && bs[4] == 114 {
+            return QueueDeliveryMode.Steer
+        }
+        return null
+    }
+    if n == 6 {
+        if (
+            bs[0] == 113
+            && bs[1] == 117
+            && bs[2] == 101
+            && bs[3] == 117
+            && bs[4] == 101
+            && bs[5] == 100
+        ) {
+            return QueueDeliveryMode.Queue
+        }
+    }
+    return null
+}
+
+/// Ordering priority for delivery mode (`steer` = 1 ahead of normal `queue` = 0).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures m == QueueDeliveryMode.Steer ==> result == 1
+//@ ensures m == QueueDeliveryMode.Queue ==> result == 0
+pub fn (m: QueueDeliveryMode).delivery_priority() u8 {
+    match m {
+        QueueDeliveryMode.Steer => return 1
+        QueueDeliveryMode.Queue => return 0
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn (m: QueueDeliveryMode).delivery_mode_name() String {
+    match m {
+        QueueDeliveryMode.Queue => return "queue"
+        QueueDeliveryMode.Steer => return "steer"
+    }
+}
+
+/// Returns `true` iff a queue item status is terminal (can never be cancelled or re-claimed).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (s == QueueItemStatus.Completed || s == QueueItemStatus.Failed || s == QueueItemStatus.UnknownOutcome || s == QueueItemStatus.Cancelled)
+pub fn (s: QueueItemStatus).is_queue_terminal() bool {
+    match s {
+        QueueItemStatus.Queued, QueueItemStatus.Running => return false
+        _ => return true
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn (s: QueueItemStatus).queue_status_name() String {
+    match s {
+        QueueItemStatus.Queued => return "queued"
+        QueueItemStatus.Running => return "running"
+        QueueItemStatus.Completed => return "completed"
+        QueueItemStatus.Failed => return "failed"
+        QueueItemStatus.UnknownOutcome => return "unknown_outcome"
+        QueueItemStatus.Cancelled => return "cancelled"
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bs.len() == 0 ==> result == null
+pub fn parse_queue_status(bs: []u8) ?QueueItemStatus {
+    let n: usize = bs.len()
+    if n == 0 {
+        return null
+    }
+    if eq_exact_range(bs, 0, n, "queued".bytes()) {
+        return QueueItemStatus.Queued
+    }
+    if eq_exact_range(bs, 0, n, "running".bytes()) {
+        return QueueItemStatus.Running
+    }
+    if eq_exact_range(bs, 0, n, "completed".bytes()) {
+        return QueueItemStatus.Completed
+    }
+    if eq_exact_range(bs, 0, n, "failed".bytes()) {
+        return QueueItemStatus.Failed
+    }
+    if eq_exact_range(bs, 0, n, "unknown_outcome".bytes()) {
+        return QueueItemStatus.UnknownOutcome
+    }
+    if eq_exact_range(bs, 0, n, "cancelled".bytes()) {
+        return QueueItemStatus.Cancelled
+    }
+    return null
+}
+
+/// Strict FIFO + steer priority comparator: returns `true` iff item `a` MUST be claimed before `b`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a_priority > b_priority ==> result
+//@ ensures a_priority < b_priority ==> !result
+//@ ensures a_priority == b_priority ==> (result <==> a_seq < b_seq)
+pub fn select_earlier_queue_item(a_priority: u8, a_seq: u64, b_priority: u8, b_seq: u64) bool {
+    if a_priority > b_priority {
+        return true
+    }
+    if a_priority < b_priority {
+        return false
+    }
+    return a_seq < b_seq
+}
+
+/// AQ MQ-8 / S-33 idempotent enqueue decision:
+/// - Invalid text or source_id -> `RejectInvalidInput`.
+/// - Duplicate `source_id` -> `DeduplicateExisting` (idempotently returns existing item, never duplicates).
+/// - Non-duplicate at or over `max_queue_cap` -> `RejectQueueFull`.
+/// - Otherwise -> `EnqueueNew`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!text_valid || !source_id_valid) ==> result == QueueEnqueueVerdict.RejectInvalidInput
+//@ ensures (text_valid && source_id_valid && has_duplicate_source_id) ==> result == QueueEnqueueVerdict.DeduplicateExisting
+//@ ensures (text_valid && source_id_valid && !has_duplicate_source_id && pending_count >= max_queue_cap) ==> result == QueueEnqueueVerdict.RejectQueueFull
+//@ ensures (text_valid && source_id_valid && !has_duplicate_source_id && pending_count < max_queue_cap) ==> result == QueueEnqueueVerdict.EnqueueNew
+pub fn decide_queue_enqueue(
+    has_duplicate_source_id: bool,
+    pending_count: u32,
+    max_queue_cap: u32,
+    text_valid: bool,
+    source_id_valid: bool,
+) QueueEnqueueVerdict {
+    if !text_valid || !source_id_valid {
+        return QueueEnqueueVerdict.RejectInvalidInput
+    }
+    if has_duplicate_source_id {
+        return QueueEnqueueVerdict.DeduplicateExisting
+    }
+    if pending_count >= max_queue_cap {
+        return QueueEnqueueVerdict.RejectQueueFull
+    }
+    return QueueEnqueueVerdict.EnqueueNew
+}
+
+/// Queue item cancellation guard: ONLY `Queued` items may be cancelled.
+/// Running or already terminal (`Completed`, `Failed`, `UnknownOutcome`, `Cancelled`) items return 409.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !found ==> result == QueueCancelVerdict.DenyNotFound
+//@ ensures (found && status == QueueItemStatus.Queued) ==> result == QueueCancelVerdict.AllowCancel
+//@ ensures (found && status == QueueItemStatus.Running) ==> result == QueueCancelVerdict.DenyAlreadyRunning
+//@ ensures (found && status.is_queue_terminal()) ==> result == QueueCancelVerdict.DenyAlreadyTerminal
+//@ ensures (result == QueueCancelVerdict.AllowCancel) <==> (found && status == QueueItemStatus.Queued)
+pub fn decide_queue_cancel(found: bool, status: QueueItemStatus) QueueCancelVerdict {
+    if !found {
+        return QueueCancelVerdict.DenyNotFound
+    }
+    match status {
+        QueueItemStatus.Queued => return QueueCancelVerdict.AllowCancel
+        QueueItemStatus.Running => return QueueCancelVerdict.DenyAlreadyRunning
+        _ => return QueueCancelVerdict.DenyAlreadyTerminal
+    }
+}
+
+/// Maps queue cancel verdicts to HTTP status codes (`200`, `404`, or `409`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures v == QueueCancelVerdict.AllowCancel ==> result == 200
+//@ ensures v == QueueCancelVerdict.DenyNotFound ==> result == 404
+//@ ensures (v == QueueCancelVerdict.DenyAlreadyRunning || v == QueueCancelVerdict.DenyAlreadyTerminal) ==> result == 409
+//@ ensures result != 401
+pub fn (v: QueueCancelVerdict).queue_cancel_http_status() u16 {
+    match v {
+        QueueCancelVerdict.AllowCancel => return 200
+        QueueCancelVerdict.DenyNotFound => return 404
+        QueueCancelVerdict.DenyAlreadyRunning, QueueCancelVerdict.DenyAlreadyTerminal => return 409
+    }
+}
+
+/// Decides immediate delivery vs queuing vs steering using zero-FFI `aq_core::RunSpend`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures spend.budget_reached(budget_cents) ==> result == QueueDeliveryAction.RejectBudgetReached
+//@ ensures (!spend.budget_reached(budget_cents) && !has_provider_cmd) ==> result == QueueDeliveryAction.HoldNoProvider
+//@ ensures (!spend.budget_reached(budget_cents) && has_provider_cmd && !agent_has_active) ==> result == QueueDeliveryAction.StartImmediate
+//@ ensures (!spend.budget_reached(budget_cents) && has_provider_cmd && agent_has_active && mode == QueueDeliveryMode.Steer) ==> result == QueueDeliveryAction.SteerQueueFront
+//@ ensures (!spend.budget_reached(budget_cents) && has_provider_cmd && agent_has_active && mode == QueueDeliveryMode.Queue) ==> result == QueueDeliveryAction.QueueBehindActive
+pub fn (mode: QueueDeliveryMode).decide_delivery_action(
+    agent_has_active: bool,
+    has_provider_cmd: bool,
+    spend: aq_core::RunSpend,
+    budget_cents: u32,
+) QueueDeliveryAction {
+    if spend.budget_reached(budget_cents) {
+        return QueueDeliveryAction.RejectBudgetReached
+    }
+    if !has_provider_cmd {
+        return QueueDeliveryAction.HoldNoProvider
+    }
+    if !agent_has_active {
+        return QueueDeliveryAction.StartImmediate
+    }
+    if mode == QueueDeliveryMode.Steer {
+        return QueueDeliveryAction.SteerQueueFront
+    }
+    return QueueDeliveryAction.QueueBehindActive
+}
+
+/// Constructs an empty verified per-agent queue state machine.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.active_count == 0 && result.queued_count == 0 && result.max_cap == max_cap && result.next_enqueue_seq == 0 && result.next_claim_seq == 0
+pub fn AgentQueueMachine.new(max_cap: u32) AgentQueueMachine {
+    return AgentQueueMachine{
+        active_count: 0,
+        queued_count: 0,
+        max_cap: max_cap,
+        next_enqueue_seq: 0,
+        next_claim_seq: 0,
+    }
+}
+
+/// Enqueues an item into the agent queue machine while preserving cap, deduplication, and FIFO seq.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!text_valid || !source_id_valid) ==> (result == QueueEnqueueVerdict.RejectInvalidInput && m.queued_count == old(m.queued_count) && m.next_enqueue_seq == old(m.next_enqueue_seq))
+//@ ensures (text_valid && source_id_valid && has_dup) ==> (result == QueueEnqueueVerdict.DeduplicateExisting && m.queued_count == old(m.queued_count) && m.next_enqueue_seq == old(m.next_enqueue_seq))
+//@ ensures (text_valid && source_id_valid && !has_dup && (old(m.queued_count) >= old(m.max_cap) || old(m.next_enqueue_seq) == u64.MAX)) ==> (result == QueueEnqueueVerdict.RejectQueueFull && m.queued_count == old(m.queued_count))
+//@ ensures result == QueueEnqueueVerdict.EnqueueNew ==> (m.queued_count == old(m.queued_count) + 1 && m.next_enqueue_seq == old(m.next_enqueue_seq) + 1 && m.active_count == old(m.active_count))
+//@ ensures (old(m.active_count) <= 1) ==> m.active_count <= 1
+//@ ensures (old(m.queued_count) <= old(m.max_cap)) ==> m.queued_count <= m.max_cap
+//@ ensures (old(m.next_claim_seq) <= old(m.next_enqueue_seq)) ==> m.next_claim_seq <= m.next_enqueue_seq
+pub fn (m: mut AgentQueueMachine)->try_enqueue(
+    has_dup: bool,
+    text_valid: bool,
+    source_id_valid: bool,
+) QueueEnqueueVerdict {
+    if m.next_enqueue_seq == u64.MAX && text_valid && source_id_valid && !has_dup {
+        return QueueEnqueueVerdict.RejectQueueFull
+    }
+    let v: QueueEnqueueVerdict = decide_queue_enqueue(
+        has_dup,
+        m.queued_count,
+        m.max_cap,
+        text_valid,
+        source_id_valid,
+    )
+    if v == QueueEnqueueVerdict.EnqueueNew {
+        m.queued_count = m.queued_count + 1
+        m.next_enqueue_seq = m.next_enqueue_seq + 1
+    }
+    return v
+}
+
+/// Claims the FIFO head item iff agent has NO active turn, queue is non-empty,
+/// and `aq_core::RunSpend` has NOT reached `budget_cents`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures old(m.active_count) > 0 ==> (result == QueueClaimVerdict.WaitAgentBusy && m.active_count == old(m.active_count) && m.queued_count == old(m.queued_count))
+//@ ensures (old(m.active_count) == 0 && (old(m.queued_count) == 0 || old(m.next_claim_seq) >= old(m.next_enqueue_seq))) ==> (result == QueueClaimVerdict.WaitQueueEmpty && m.active_count == 0)
+//@ ensures (old(m.active_count) == 0 && old(m.queued_count) > 0 && old(m.next_claim_seq) < old(m.next_enqueue_seq) && spend.budget_reached(budget_cents)) ==> (result == QueueClaimVerdict.RejectBudgetReached && m.active_count == 0 && m.queued_count == old(m.queued_count))
+//@ ensures result == QueueClaimVerdict.ClaimHead ==> (m.active_count == 1 && m.queued_count == old(m.queued_count) - 1 && m.next_claim_seq == old(m.next_claim_seq) + 1)
+//@ ensures (old(m.active_count) <= 1) ==> m.active_count <= 1
+//@ ensures (old(m.queued_count) <= old(m.max_cap)) ==> m.queued_count <= m.max_cap
+//@ ensures (old(m.next_claim_seq) <= old(m.next_enqueue_seq)) ==> m.next_claim_seq <= m.next_enqueue_seq
+pub fn (m: mut AgentQueueMachine)->try_claim_next(
+    spend: aq_core::RunSpend,
+    budget_cents: u32,
+) QueueClaimVerdict {
+    if m.active_count > 0 {
+        return QueueClaimVerdict.WaitAgentBusy
+    }
+    if m.queued_count == 0 || m.next_claim_seq >= m.next_enqueue_seq {
+        return QueueClaimVerdict.WaitQueueEmpty
+    }
+    if spend.budget_reached(budget_cents) {
+        return QueueClaimVerdict.RejectBudgetReached
+    }
+    m.active_count = 1
+    m.queued_count = m.queued_count - 1
+    m.next_claim_seq = m.next_claim_seq + 1
+    return QueueClaimVerdict.ClaimHead
+}
+
+/// Releases the single active claim upon turn completion and decides whether to auto-drain next item.
+/// Auto-drains ONLY on clean `completed` exit when queued items remain; pauses on crash/failure.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures m.active_count == 0
+//@ ensures result <==> (clean_completed && m.queued_count > 0)
+pub fn (m: mut AgentQueueMachine)->on_turn_finished(clean_completed: bool) bool {
+    m.active_count = 0
+    return clean_completed && m.queued_count > 0
+}
+
+/// Cancels a queued item in the agent queue machine if permitted by `decide_queue_cancel`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (result == QueueCancelVerdict.AllowCancel) <==> (found && status == QueueItemStatus.Queued)
+//@ ensures (result != QueueCancelVerdict.AllowCancel) ==> m.queued_count == old(m.queued_count)
+//@ ensures (old(m.active_count) <= 1) ==> m.active_count <= 1
+//@ ensures (old(m.queued_count) <= old(m.max_cap)) ==> m.queued_count <= m.max_cap
+pub fn (m: mut AgentQueueMachine)->try_cancel_queued(
+    found: bool,
+    status: QueueItemStatus,
+) QueueCancelVerdict {
+    let v: QueueCancelVerdict = decide_queue_cancel(found, status)
+    if v == QueueCancelVerdict.AllowCancel && m.queued_count > 0 {
+        m.queued_count = m.queued_count - 1
+    }
+    return v
+}
+
+/// Direct zero-FFI `aq_core::authority` authorization gate for mutating queue/turn operations.
+/// - Loopback human operator without explicit `actor_kind` acts as non-archived `PersonalAssistant`.
+/// - Explicit actors are strictly checked by `aq_core::AgentKind.authorize_action` (never by name/role).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (has_explicit_actor && actor_kind == null) ==> (!result.allowed && result.code == AuthDenyReason.InsufficientKind)
+//@ ensures (has_explicit_actor && actor_kind != null && actor_archived) ==> (!result.allowed && result.code == AuthDenyReason.Archived)
+//@ ensures (has_explicit_actor && (actor_kind == AgentKind.Worker || actor_kind == AgentKind.Ephemeral) && action != AgentAction.ReadProjectSummary) ==> !result.allowed
+//@ ensures (has_explicit_actor && actor_kind == AgentKind.ProjectOrchestrator && target_project != null && target_project != actor_project) ==> !result.allowed
+pub fn authorize_turn_or_queue_op(
+    has_explicit_actor: bool,
+    actor_kind: ?aq_core::AgentKind,
+    actor_project: ?String,
+    actor_archived: bool,
+    target_project: ?String,
+    action: aq_core::AgentAction,
+) aq_core::AuthDecision {
+    if !has_explicit_actor {
+        return aq_core::AgentKind.PersonalAssistant.authorize_action(
+            target_project,
+            false,
+            action,
+            target_project,
+        )
+    }
+    if actor_kind == null {
+        return aq_core::AuthDecision{
+            allowed: false,
+            code: aq_core::AuthDenyReason.InsufficientKind,
+        }
+    }
+    return actor_kind.authorize_action(actor_project, actor_archived, action, target_project)
+}
+
+/// Canonical error message for an `aq_core::AuthDenyReason`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn auth_deny_reason_message(reason: aq_core::AuthDenyReason) String {
+    match reason {
+        aq_core::AuthDenyReason.Allowed => return "allowed"
+        aq_core::AuthDenyReason.Archived => return "archived agent cannot perform mutating action"
+        aq_core::AuthDenyReason.CrossProjectDenied => {
+            return "cross-project mutation denied by authority policy"
+        }
+        aq_core::AuthDenyReason.NeedsProject => return "action requires an explicit target project"
+        aq_core::AuthDenyReason.InsufficientKind => {
+            return "agent kind lacks authority for this operation"
+        }
+    }
+}
+
+// --- Zero-Precondition Verified Wrapper over `aq_core::LifecycleState` ---
+
+pub struct EngineLifecycleSnapshot implements std::Equality {
+    pub phase: aq_core::EnginePhase,
+    pub background_mode: bool,
+    pub idle_grace_secs: u64,
+    pub grace_deadline_ms: ?u64,
+    pub connected_clients: u32,
+    pub active_executions: u32,
+    pub queued_tasks: u32,
+    pub running_commands: u32,
+    pub waiting_reason: aq_core::WaitingReason,
+}
+
+pub struct LifecycleStopDecision implements std::Equality {
+    pub should_stop: bool,
+    pub confirmation_required: bool,
+    pub next_phase: aq_core::EnginePhase,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.phase == snap.phase
+//@ ensures result.background_mode == snap.background_mode
+//@ ensures result.connected_clients == snap.connected_clients
+//@ ensures result.active_executions == snap.active_executions
+//@ ensures result.queued_tasks == snap.queued_tasks
+//@ ensures result.pending_decisions == 0
+//@ ensures result.running_commands == snap.running_commands
+//@ ensures (result.phase == EnginePhase.GraceShutdown) ==> (result.grace_deadline_ms != null)
+//@ ensures (result.phase != EnginePhase.GraceShutdown) ==> (result.grace_deadline_ms == null && result.waiting_reason == WaitingReason.None)
+fn (snap: EngineLifecycleSnapshot).to_valid_lifecycle_state() aq_core::LifecycleState {
+    if snap.phase == aq_core::EnginePhase.GraceShutdown {
+        let dl: u64
+        if snap.grace_deadline_ms != null {
+            dl = snap.grace_deadline_ms
+        } else {
+            dl = 0
+        }
+        return aq_core::LifecycleState{
+            phase: aq_core::EnginePhase.GraceShutdown,
+            background_mode: snap.background_mode,
+            idle_grace_secs: snap.idle_grace_secs,
+            grace_deadline_ms: dl,
+            connected_clients: snap.connected_clients,
+            active_executions: snap.active_executions,
+            queued_tasks: snap.queued_tasks,
+            epics_in_work: 0,
+            pending_decisions: 0,
+            running_commands: snap.running_commands,
+            waiting_reason: snap.waiting_reason,
+        }
+    }
+    return aq_core::LifecycleState{
+        phase: snap.phase,
+        background_mode: snap.background_mode,
+        idle_grace_secs: snap.idle_grace_secs,
+        grace_deadline_ms: null,
+        connected_clients: snap.connected_clients,
+        active_executions: snap.active_executions,
+        queued_tasks: snap.queued_tasks,
+        epics_in_work: 0,
+        pending_decisions: 0,
+        running_commands: snap.running_commands,
+        waiting_reason: aq_core::WaitingReason.None,
+    }
+}
+
+/// Initializes a verified background-mode `aq_core::LifecycleState` snapshot.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.phase == EnginePhase.Running && result.background_mode
+pub fn lifecycle_init_background(idle_grace_secs: u64, now_ms: u64) EngineLifecycleSnapshot {
+    var lc: aq_core::LifecycleState = aq_core::LifecycleState.new(idle_grace_secs)
+    lc.waiting_reason = aq_core::WaitingReason.None
+    let tr: aq_core::LifecycleTransition = lc->set_background_mode(true, now_ms)
+    if tr.changed {}
+    return EngineLifecycleSnapshot{
+        phase: aq_core::EnginePhase.Running,
+        background_mode: lc.background_mode,
+        idle_grace_secs: lc.idle_grace_secs,
+        grace_deadline_ms: null,
+        connected_clients: lc.connected_clients,
+        active_executions: lc.active_executions,
+        queued_tasks: lc.queued_tasks,
+        running_commands: lc.running_commands,
+        waiting_reason: aq_core::WaitingReason.None,
+    }
+}
+
+/// Advances `aq_core::LifecycleState` by one client connect step (zero preconditions).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures snap.connected_clients < u32.MAX ==> result.connected_clients == snap.connected_clients + 1
+//@ ensures snap.connected_clients == u32.MAX ==> result.connected_clients == u32.MAX
+pub fn (snap: EngineLifecycleSnapshot).lifecycle_step_client_connect() EngineLifecycleSnapshot {
+    var lc: aq_core::LifecycleState = snap.to_valid_lifecycle_state()
+    if lc.connected_clients < u32.MAX {
+        let tr: aq_core::LifecycleTransition = lc->on_client_connect()
+        if tr.changed {}
+    }
+    return EngineLifecycleSnapshot{
+        phase: lc.phase,
+        background_mode: lc.background_mode,
+        idle_grace_secs: lc.idle_grace_secs,
+        grace_deadline_ms: lc.grace_deadline_ms,
+        connected_clients: lc.connected_clients,
+        active_executions: lc.active_executions,
+        queued_tasks: lc.queued_tasks,
+        running_commands: lc.running_commands,
+        waiting_reason: lc.waiting_reason,
+    }
+}
+
+/// Advances `aq_core::LifecycleState` by one client disconnect step (zero preconditions).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures snap.connected_clients > 0 ==> result.connected_clients == snap.connected_clients - 1
+//@ ensures snap.connected_clients == 0 ==> result.connected_clients == 0
+pub fn (snap: EngineLifecycleSnapshot).lifecycle_step_client_disconnect(
+    now_ms: u64,
+) EngineLifecycleSnapshot {
+    var lc: aq_core::LifecycleState = snap.to_valid_lifecycle_state()
+    if lc.connected_clients > 0 {
+        let tr: aq_core::LifecycleTransition = lc->on_client_disconnect(now_ms)
+        if tr.changed {}
+    }
+    return EngineLifecycleSnapshot{
+        phase: lc.phase,
+        background_mode: lc.background_mode,
+        idle_grace_secs: lc.idle_grace_secs,
+        grace_deadline_ms: lc.grace_deadline_ms,
+        connected_clients: lc.connected_clients,
+        active_executions: lc.active_executions,
+        queued_tasks: lc.queued_tasks,
+        running_commands: lc.running_commands,
+        waiting_reason: lc.waiting_reason,
+    }
+}
+
+/// Updates active/queued/running work counts via `aq_core::LifecycleState.set_work_counts`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.active_executions == active_executions && result.queued_tasks == queued_tasks && result.running_commands == running_commands
+pub fn (snap: EngineLifecycleSnapshot).lifecycle_update_work_counts(
+    active_executions: u32,
+    queued_tasks: u32,
+    running_commands: u32,
+) EngineLifecycleSnapshot {
+    var lc: aq_core::LifecycleState = snap.to_valid_lifecycle_state()
+    lc->set_work_counts(active_executions, queued_tasks, 0, running_commands)
+    return EngineLifecycleSnapshot{
+        phase: lc.phase,
+        background_mode: lc.background_mode,
+        idle_grace_secs: lc.idle_grace_secs,
+        grace_deadline_ms: lc.grace_deadline_ms,
+        connected_clients: lc.connected_clients,
+        active_executions: lc.active_executions,
+        queued_tasks: lc.queued_tasks,
+        running_commands: lc.running_commands,
+        waiting_reason: lc.waiting_reason,
+    }
+}
+
+/// Evaluates stop confirmation via `aq_core::LifecycleState.request_stop`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures ((snap.active_executions > 0 || snap.queued_tasks > 0 || snap.running_commands > 0) && !confirm_active) ==> (!result.should_stop && result.confirmation_required)
+//@ ensures ((snap.active_executions == 0 && snap.queued_tasks == 0 && snap.running_commands == 0) || confirm_active) ==> (result.should_stop && !result.confirmation_required && result.next_phase == EnginePhase.Stopping)
+pub fn (snap: EngineLifecycleSnapshot).lifecycle_request_stop(
+    confirm_active: bool,
+) LifecycleStopDecision {
+    var lc: aq_core::LifecycleState = snap.to_valid_lifecycle_state()
+    let need_confirm: bool = lc.has_pending_work() && !confirm_active
+    let res: aq_core::LifecycleTransition!aq_core::StopError = lc->request_stop(confirm_active)
+    if res.error != null {}
+    if need_confirm {
+        return LifecycleStopDecision{
+            should_stop: false,
+            confirmation_required: true,
+            next_phase: lc.phase,
+        }
+    }
+    return LifecycleStopDecision{
+        should_stop: true,
+        confirmation_required: false,
+        next_phase: lc.phase,
+    }
+}

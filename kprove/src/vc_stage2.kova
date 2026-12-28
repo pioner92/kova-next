@@ -713,6 +713,7 @@ fn (ctx: mut VerifierCtx)->make_fresh_opt(
         OptInner.Enum => {
             let sv: Sval = ctx->make_fresh_enum(
                 unit,
+                contracts,
                 inner.type_raw,
                 inner.name,
                 inner.variant_count,
@@ -788,6 +789,7 @@ fn (ctx: mut VerifierCtx)->make_null_opt(unit: LoadedUnit, inner: OptInner) Sval
         OptInner.Enum => {
             let sv: Sval = ctx->make_fresh_enum(
                 unit,
+                null,
                 inner.type_raw,
                 inner.name,
                 inner.variant_count,
@@ -1178,7 +1180,7 @@ fn (a: Sval).sval_same_smt(b: Sval) bool {
                         return false
                     }
                     for i in 0..<a.payloads.len() {
-                        if !a.payloads[i].val.scalar_same_smt(b.payloads[i].val) {
+                        if !a.payloads[i].val.enum_payload_same_smt(b.payloads[i].val) {
                             return false
                         }
                     }
@@ -2291,6 +2293,11 @@ fn (unit: LoadedUnit).collect_expr_mut_targets(
                 unit.collect_expr_mut_targets(f, mut whole_out, mut elem_out)
             }
         }
+        checked::ExprKind.Variant => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                unit.collect_expr_mut_targets(f, mut whole_out, mut elem_out)
+            }
+        }
         checked::ExprKind.ArrayLit => {
             for item in unit.module.bodies.item_run(k.items) {
                 unit.collect_expr_mut_targets(item, mut whole_out, mut elem_out)
@@ -2469,6 +2476,7 @@ fn (ctx: mut VerifierCtx)->havoc_local(
             let pref: String = ctx->fresh("loop_${lname}")
             return ctx->make_fresh_enum(
                 unit,
+                contracts,
                 lty.type_raw,
                 lty.name,
                 lty.variant_count,

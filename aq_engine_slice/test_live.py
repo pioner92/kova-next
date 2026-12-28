@@ -1,0 +1,1407 @@
+#!/usr/bin/env python3
+"""Comprehensive live v4 end-to-end test & benchmark suite for native Kova `aq_engine_slice`.
+
+Exercises:
+1. Streaming mock-CLI NDJSON turns (split/chunked lines, deltas, tool_call, usage, result,
+   MCP aq_turn_report gated by aq_core report_gate, live SSE + ?after_seq replay, and live
+   GET /v1/status latency during active streaming).
+2. Malformed NDJSON & oversized-line resilience (turn_diagnostic, zero crashes/panics).
+3. aq_core::RunSpend budget auto-cancel (SIGTERM -> SIGKILL -pgid, grandchild killed, 0 zombies).
+4. Abrupt SIGKILL child death -> unknown_outcome + revoked MCP token (403) + paused queue safety.
+5. Durable send queue: aq_core::authority 403/200 checks, idempotent source_id deduplication,
+   steer vs queue priority, cancel queued (200) vs running/completed/cancelled (409), and
+   automatic FIFO drain across 3 queued turns.
+6. Cookie + X-AQ-CSRF middleware enforcement on v4 queue/turn routes.
+7. Sudden daemon SIGKILL mid-turn -> restart crash reconciliation to unknown_outcome.
+8. Live 8-thread concurrent stress + zero FD leaks (lsof) + zero zombies + peak RSS +
+   binary size + warm 1-file rebuild benchmarks.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import queue
+import signal
+import socket
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+
+PKG_DIR = Path(__file__).resolve().parent
+DEFAULT_ENGINE_BIN = PKG_DIR / "kova-out" / "release" / "aq_engine_slice"
+KPROVE_BIN = Path(os.environ.get("KPROVE", "/tmp/aq_s12_bin/kprove"))
+KOVA_PROVED_BIN = Path(os.environ.get("KOVA_PROVED", "/tmp/aq_s12_bin/kova_proved"))
+CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", "/tmp/aq_engine_v4.kproof"))
+
+
+def resolve_engine_bin() -> Path:
+    if len(sys.argv) > 1:
+        return Path(sys.argv[1]).resolve()
+    return DEFAULT_ENGINE_BIN
+
+
+def raw_http_request(
+    port: int,
+    method: str,
+    target: str,
+    headers: dict[str, str] | None = None,
+    body: bytes = b"",
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs: dict[str, str] = {"Host": f"127.0.0.1:{port}"}
+    if headers:
+        hdrs.update(headers)
+    if body and not any(k.lower() == "content-length" for k in hdrs):
+        hdrs["Content-Length"] = str(len(body))
+    lines = [f"{method} {target} HTTP/1.1"]
+    for k, v in hdrs.items():
+        lines.append(f"{k}: {v}")
+    req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
+
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(req)
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    raw = b"".join(chunks)
+    head_bytes, sep, body_bytes = raw.partition(b"\r\n\r\n")
+    assert sep == b"\r\n\r\n", f"malformed HTTP response: {raw!r}"
+    head_lines = head_bytes.decode("utf-8", errors="replace").split("\r\n")
+    status_code = int(head_lines[0].split(" ", 2)[1])
+    resp_headers: dict[str, str] = {}
+    for line in head_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            resp_headers[k.strip().lower()] = v.strip()
+    return status_code, resp_headers, body_bytes
+
+
+def unix_control_rpc(sock_path: Path, payload: dict) -> dict:
+    line = (json.dumps(payload) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(str(sock_path))
+        s.sendall(line)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode("utf-8").strip())
+
+
+def parse_sse_blocks(text: str) -> list[dict]:
+    events: list[dict] = []
+    for raw_block in text.split("\n\n"):
+        block = raw_block.strip()
+        if not block:
+            continue
+        ev: dict = {"id": None, "event": None, "data": None}
+        for line in block.splitlines():
+            if line.startswith("id: "):
+                ev["id"] = int(line[4:].strip())
+            elif line.startswith("event: "):
+                ev["event"] = line[7:].strip()
+            elif line.startswith("data: "):
+                ev["data"] = line[6:]
+        if ev["event"] is not None or ev["data"] is not None:
+            events.append(ev)
+    return events
+
+
+class LiveSseSubscriber:
+    def __init__(self, port: int, target: str, headers: dict[str, str] | None = None) -> None:
+        self.port = port
+        self.target = target
+        self.req_headers = headers or {}
+        self.sock: socket.socket | None = None
+        self.status_code = 0
+        self.resp_headers: dict[str, str] = {}
+        self.events: queue.Queue[dict] = queue.Queue()
+        self.all_events: list[dict] = []
+        self.error: Exception | None = None
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self, timeout: float = 5.0) -> None:
+        self._thread.start()
+        if not self._ready.wait(timeout=timeout):
+            raise TimeoutError(f"SSE subscriber timed out waiting for headers on {self.target}")
+        if self.error is not None:
+            raise self.error
+
+    def _run(self) -> None:
+        try:
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+            self.sock = sock
+            hdrs = {"Host": f"127.0.0.1:{self.port}", "Accept": "text/event-stream"}
+            hdrs.update(self.req_headers)
+            lines = [f"GET {self.target} HTTP/1.1"]
+            for k, v in hdrs.items():
+                lines.append(f"{k}: {v}")
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise EOFError("SSE closed before headers")
+                buf += chunk
+            head_bytes, _, rest = buf.partition(b"\r\n\r\n")
+            head_lines = head_bytes.decode("utf-8", errors="replace").split("\r\n")
+            self.status_code = int(head_lines[0].split(" ", 2)[1])
+            for line in head_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    self.resp_headers[k.strip().lower()] = v.strip()
+            self._ready.set()
+
+            sock.settimeout(0.2)
+            text_buf = rest.decode("utf-8", errors="replace")
+            while not self._stop.is_set():
+                while "\n\n" in text_buf:
+                    raw_block, _, text_buf = text_buf.partition("\n\n")
+                    for ev in parse_sse_blocks(raw_block + "\n\n"):
+                        self.all_events.append(ev)
+                        self.events.put(ev)
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text_buf += chunk.decode("utf-8", errors="replace")
+        except Exception as exc:
+            self.error = exc
+            self._ready.set()
+        finally:
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+
+    def next_event(self, timeout: float = 5.0) -> dict:
+        return self.events.get(timeout=timeout)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self._thread.join(timeout=2.0)
+
+
+def start_daemon(engine_bin: Path, pdir: Path, profile_name: str = "live-v4") -> subprocess.Popen:
+    env = os.environ.copy()
+    if sys.platform == "darwin":
+        env.setdefault("ASAN_OPTIONS", "halt_on_error=1")
+    else:
+        env.setdefault("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+    env.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    return subprocess.Popen(
+        [
+            str(engine_bin),
+            "--profile-dir",
+            str(pdir),
+            "--workspace-root",
+            str(pdir),
+            "--profile",
+            profile_name,
+            "--port",
+            "0",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+
+
+def wait_for_ready(pdir: Path, proc: subprocess.Popen, timeout: float = 8.0) -> int:
+    lock_path = pdir / "engine.lock"
+    sock_path = pdir / "control.sock"
+    inst_path = pdir / "instance.json"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2)
+            raise RuntimeError(f"daemon exited early rc={proc.returncode} out={out!r} err={err!r}")
+        if lock_path.exists() and sock_path.exists() and inst_path.exists():
+            try:
+                lock = json.loads(lock_path.read_text(encoding="utf-8"))
+                port = int(lock["port"])
+                if port > 0:
+                    sc, _, _ = raw_http_request(port, "GET", "/v1/status", timeout=1.0)
+                    if sc == 200:
+                        return port
+            except Exception:
+                pass
+        time.sleep(0.03)
+    raise TimeoutError("daemon did not become ready")
+
+
+def count_open_fds(pid: int) -> int:
+    out = subprocess.check_output(
+        ["lsof", "-n", "-P", "-a", "-p", str(pid), "-F", "f"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    return sum(1 for line in out.splitlines() if line.startswith("f") and line[1:].isdigit())
+
+
+def count_zombies(ppid: int) -> int:
+    out = subprocess.check_output(
+        ["ps", "-axo", "pid=,ppid=,state="],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    z = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                if int(parts[1]) == ppid and "Z" in parts[2]:
+                    z += 1
+            except ValueError:
+                pass
+    return z
+
+
+def get_rss_kib(pid: int) -> int:
+    out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
+    return int(out)
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def wait_pid_dead(pid: int, timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid):
+            return True
+        time.sleep(0.02)
+    return not is_pid_alive(pid)
+
+
+def wait_connected_clients(port: int, target: int, timeout_s: float = 3.0) -> int:
+    deadline = time.monotonic() + timeout_s
+    last = -1
+    while time.monotonic() < deadline:
+        _, _, b = raw_http_request(port, "GET", "/v1/status")
+        last = int(json.loads(b.decode("utf-8"))["connected_clients"])
+        if last == target:
+            return last
+        time.sleep(0.03)
+    return last
+
+
+def wait_turn_terminal(port: int, turn_id: str, timeout_s: float = 8.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    last: dict = {}
+    while time.monotonic() < deadline:
+        sc, _, body = raw_http_request(port, "GET", f"/v1/turns/{turn_id}")
+        if sc == 200:
+            last = json.loads(body.decode("utf-8"))
+            st = last["turn"]["state"]
+            if st not in ("queued", "running"):
+                return last
+        time.sleep(0.03)
+    raise TimeoutError(f"turn {turn_id} did not reach terminal state: {last}")
+
+
+def collect_sse_until(sub: LiveSseSubscriber, pred, timeout_s: float = 6.0) -> tuple[list[dict], dict | None]:
+    seen: list[dict] = []
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        rem = max(0.05, deadline - time.monotonic())
+        try:
+            ev = sub.next_event(timeout=min(0.2, rem))
+        except queue.Empty:
+            continue
+        seen.append(ev)
+        if pred(ev):
+            return seen, ev
+    return seen, None
+
+
+def summarize_ms(samples: list[float]) -> tuple[float, float, float]:
+    s = sorted(samples)
+    p50 = statistics.median(s)
+    p95 = s[max(0, int(len(s) * 0.95) - 1)]
+    return s[0], p50, p95
+
+
+def measure_warm_rebuild_ms() -> float:
+    if not KOVA_PROVED_BIN.is_file() or not CERT_PATH.is_file():
+        return -1.0
+    with tempfile.TemporaryDirectory(prefix="aq_v4_warm_") as out_tmp:
+        env = os.environ.copy()
+        env["KOVA_PROVED_CERT"] = str(CERT_PATH)
+        # Prime cache in out_tmp
+        res0 = subprocess.run(
+            [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(PKG_DIR)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+        assert res0.returncode == 0, f"prime build failed: {res0.stderr}"
+
+        # Touch one source file without modifying content
+        target_src = PKG_DIR / "src" / "handlers_v4.kova"
+        st = target_src.stat()
+        os.utime(target_src, (st.st_atime, time.time()))
+        t0 = time.perf_counter_ns()
+        res1 = subprocess.run(
+            [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(PKG_DIR)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+        warm_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        assert res1.returncode == 0, f"warm rebuild failed: {res1.stderr}"
+        return warm_ms
+
+
+def write_mock_cli_scripts(work_dir: Path) -> dict[str, Path]:
+    scripts: dict[str, Path] = {}
+
+    # 1. Streaming chunked NDJSON mock CLI (also calls MCP aq_turn_report via env AQ_EXEC_TOKEN!)
+    p_stream = work_dir / "mock_stream.py"
+    p_stream.write_text(
+        """import json, os, sys, time, urllib.request
+
+def emit_raw(s: str) -> None:
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+prompt = os.environ.get("AQ_PROMPT", "")
+turn_id = os.environ.get("AQ_TURN_ID", "")
+engine_url = os.environ.get("AQ_ENGINE_URL", "")
+exec_tok = os.environ.get("AQ_EXEC_TOKEN", "")
+mode = sys.argv[1] if len(sys.argv) > 1 else "stream"
+
+# Split a single JSON line across two chunks with a pause
+line1 = json.dumps({"type": "assistant_delta", "text": "Hello "})
+emit_raw(line1[:18])
+time.sleep(0.03)
+emit_raw(line1[18:] + "\\n")
+
+# Emit tool_call + streaming deltas while parent measures live /v1/status latency
+emit_raw(json.dumps({"type": "tool_call", "name": "workspace_search", "status": "running"}) + "\\n")
+for i in range(6):
+    emit_raw(json.dumps({"type": "assistant_delta", "text": f"[{i}]"}) + "\\n")
+    time.sleep(0.025)
+emit_raw(json.dumps({"type": "tool_call", "name": "workspace_search", "status": "completed"}) + "\\n")
+
+# Call back into POST /mcp/control aq_turn_report using env-only AQ_EXEC_TOKEN
+if engine_url and exec_tok and turn_id:
+    req_body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "tools/call",
+        "params": {
+            "name": "aq_turn_report",
+            "arguments": {"turn_id": turn_id, "status": "verified", "summary": f"mode={mode}"},
+        },
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{engine_url}/mcp/control",
+        data=req_body,
+        headers={"Authorization": f"Bearer {exec_tok}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=3.0) as resp:
+        assert resp.status == 200
+
+emit_raw(json.dumps({"type": "usage", "input_tokens": 120, "output_tokens": 45, "cost_cents": 7}) + "\\n")
+emit_raw(json.dumps({"type": "assistant_delta", "text": f" ({prompt})"}) + "\\n")
+emit_raw(json.dumps({"type": "usage", "input_tokens": 30, "output_tokens": 15, "cost_cents": 3}) + "\\n")
+emit_raw(json.dumps({"type": "result", "outcome": "completed", "summary": "stream ok"}) + "\\n")
+""",
+        encoding="utf-8",
+    )
+    scripts["stream"] = p_stream
+
+    # 2. Malformed & oversized NDJSON line resilience mock CLI
+    p_mal = work_dir / "mock_malformed.py"
+    p_mal.write_text(
+        """import json, sys
+
+def emit(s: str) -> None:
+    sys.stdout.write(s + "\\n")
+    sys.stdout.flush()
+
+emit("plain log warning not json")
+emit("{broken_json_missing_quote")
+emit(json.dumps({"type": "mystery_frame", "foo": 1}))
+# 40 KiB oversized single line (> 32 KiB bounded line buffer)
+emit('{"type":"assistant_delta","text":"' + ('X' * 40000) + '"}')
+sys.stderr.write("diagnostic stderr line\\n")
+sys.stderr.flush()
+emit(json.dumps({"type": "assistant_delta", "text": "survived malformed stream"}))
+emit(json.dumps({"type": "usage", "input_tokens": 10, "output_tokens": 5, "cost_cents": 1}))
+emit(json.dumps({"type": "result", "outcome": "completed", "summary": "recovered"}))
+""",
+        encoding="utf-8",
+    )
+    scripts["malformed"] = p_mal
+
+    # 3. RunSpend budget overrun mock CLI (traps SIGTERM + spawns grandchild to prove -pgid SIGKILL)
+    p_bud = work_dir / "mock_budget.py"
+    p_bud.write_text(
+        """import json, os, signal, subprocess, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+gc_pid_file = sys.argv[1]
+tok_file = sys.argv[2]
+with open(tok_file, "w", encoding="utf-8") as f:
+    f.write(os.environ["AQ_EXEC_TOKEN"])
+
+gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open(gc_pid_file, "w", encoding="utf-8") as f:
+    f.write(str(gc.pid))
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+emit({"type": "assistant_delta", "text": "spending..."})
+emit({"type": "usage", "input_tokens": 100, "output_tokens": 50, "cost_cents": 15})
+time.sleep(0.05)
+# Exceeds budget_cents=30 (15 + 20 = 35 >= 30)!
+emit({"type": "usage", "input_tokens": 200, "output_tokens": 100, "cost_cents": 20})
+# Child ignores SIGTERM and sleeps until parent escalates SIGKILL to -pgid!
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    scripts["budget"] = p_bud
+
+    # 4. Abrupt SIGKILL crash mock CLI (writes pid + AQ_EXEC_TOKEN, emits delta, waits to be SIGKILLed)
+    p_crash = work_dir / "mock_crash.py"
+    p_crash.write_text(
+        """import json, os, sys, time
+
+pid_file = sys.argv[1]
+tok_file = sys.argv[2]
+with open(pid_file, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+with open(tok_file, "w", encoding="utf-8") as f:
+    f.write(os.environ["AQ_EXEC_TOKEN"])
+
+sys.stdout.write(json.dumps({"type": "assistant_delta", "text": "CRASH_READY"}) + "\\n")
+sys.stdout.flush()
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    scripts["crash"] = p_crash
+
+    # 5. Queue auto-drain mock CLI (records execution order + echoes AQ_PROMPT, optional delay on first item)
+    p_queue = work_dir / "mock_queue.py"
+    p_queue.write_text(
+        """import json, os, sys, time
+
+order_log = sys.argv[1]
+prompt = os.environ.get("AQ_PROMPT", "")
+turn_id = os.environ.get("AQ_TURN_ID", "")
+
+if "HOLD_FIRST" in prompt:
+    sys.stdout.write(json.dumps({"type": "assistant_delta", "text": "FIRST_STARTED:"}) + "\\n")
+    sys.stdout.flush()
+    time.sleep(0.35)
+
+with open(order_log, "a", encoding="utf-8") as f:
+    f.write(f"{prompt}|{turn_id}\\n")
+
+sys.stdout.write(json.dumps({"type": "assistant_delta", "text": f"DONE:{prompt}"}) + "\\n")
+sys.stdout.flush()
+sys.stdout.write(json.dumps({"type": "usage", "input_tokens": 12, "output_tokens": 8, "cost_cents": 1}) + "\\n")
+sys.stdout.flush()
+sys.stdout.write(json.dumps({"type": "result", "outcome": "completed", "summary": f"ok:{prompt}"}) + "\\n")
+sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    scripts["queue"] = p_queue
+
+    return scripts
+
+
+def main() -> int:
+    engine_bin = resolve_engine_bin()
+    if not engine_bin.is_file():
+        print(f"ERROR: engine binary not found: {engine_bin}", file=sys.stderr)
+        return 2
+
+    print(f"Engine binary : {engine_bin}")
+    is_sanitize = "sanitize" in str(engine_bin)
+
+    passed = 0
+    total = 0
+
+    def check(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal passed, total
+        total += 1
+        if cond:
+            passed += 1
+            print(f"  PASS [{total:02d}] {name}")
+        else:
+            print(f"  FAIL [{total:02d}] {name}: {detail}", file=sys.stderr)
+            raise AssertionError(f"Failed check: {name}: {detail}")
+
+    xrw = {"X-Requested-With": "AgentsQuarters"}
+    streaming_status_ms: list[float] = []
+    stress_latencies_ms: list[float] = []
+    rss_samples_kib: list[int] = []
+
+    with tempfile.TemporaryDirectory(prefix="aq_v4_live_") as tmp:
+        pdir = Path(tmp)
+        work_sub = pdir / "work"
+        work_sub.mkdir(mode=0o700)
+        scripts = write_mock_cli_scripts(work_sub)
+
+        proc = start_daemon(engine_bin, pdir)
+        try:
+            port = wait_for_ready(pdir, proc)
+            sock_path = pdir / "control.sock"
+            db_path = pdir / "state.db"
+            rss_samples_kib.append(get_rss_kib(proc.pid))
+
+            # Setup project & agents
+            sc_p, _, b_p = raw_http_request(
+                port,
+                "POST",
+                "/v1/projects",
+                headers=xrw,
+                body=json.dumps({"name": "V4 Live Project", "workspace_rel_path": "work"}).encode("utf-8"),
+            )
+            proj_id = json.loads(b_p.decode("utf-8"))["project"]["id"]
+            check("1a. Create project in WAL SQLite (schema v4)", sc_p == 200 and bool(proj_id))
+
+            sc_a1, _, b_a1 = raw_http_request(
+                port,
+                "POST",
+                "/v1/agents",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "project_id": proj_id,
+                        "name": "Stream Runner",
+                        "kind": "worker",
+                        "provider_cwd_rel": "work",
+                        "budget_cents": 50,
+                    }
+                ).encode("utf-8"),
+            )
+            agent1_id = json.loads(b_a1.decode("utf-8"))["agent"]["id"]
+            check("1b. Create streaming agent with budget & workspace", sc_a1 == 200 and bool(agent1_id))
+
+            # --- Test 2: End-to-end streaming mock-CLI NDJSON turn (chunked/split lines, tool_call, usage, MCP report, result, live SSE + ?after_seq replay + concurrent /v1/status latency) ---
+            st0 = json.loads(raw_http_request(port, "GET", "/v1/status")[2].decode("utf-8"))
+            pre_seq = int(st0["latest_seq"])
+
+            sse = LiveSseSubscriber(port, "/v1/events?live=1")
+            sse.start()
+            _ = sse.next_event(timeout=3.0)  # initial status event
+            try:
+                sc_t1, _, b_t1 = raw_http_request(
+                    port,
+                    "POST",
+                    f"/v1/agents/{agent1_id}/turns",
+                    headers=xrw,
+                    body=json.dumps(
+                        {
+                            "prompt": "analyze v4 streaming",
+                            "cmd": sys.executable,
+                            "args": ["mock_stream.py", "argv-direct"],
+                            "cwd_rel": "work",
+                            "budget_cents": 50,
+                            "source_id": "turn-live-001",
+                        }
+                    ).encode("utf-8"),
+                )
+                j_t1 = json.loads(b_t1.decode("utf-8"))
+                turn1_id = j_t1["turn_id"]
+                exec1_id = j_t1["execution_id"]
+
+                # Measure live GET /v1/status latency DURING active NDJSON streaming!
+                for _ in range(30):
+                    t_s0 = time.perf_counter_ns()
+                    sc_st, _, _ = raw_http_request(port, "GET", "/v1/status")
+                    dt_ms = (time.perf_counter_ns() - t_s0) / 1_000_000.0
+                    assert sc_st == 200
+                    streaming_status_ms.append(dt_ms)
+
+                seen_t1, fin_ev1 = collect_sse_until(
+                    sse,
+                    lambda e: e["event"] == "turn_finished"
+                    and json.loads(e["data"]).get("id") == turn1_id,
+                    timeout_s=8.0,
+                )
+            finally:
+                sse.close()
+
+            ev_types_live = [e["event"] for e in seen_t1]
+            sc_det1, _, b_det1 = raw_http_request(port, "GET", f"/v1/turns/{turn1_id}")
+            det1 = json.loads(b_det1.decode("utf-8"))
+            sc_list1, _, b_list1 = raw_http_request(port, "GET", f"/v1/agents/{agent1_id}/turns")
+            list1 = json.loads(b_list1.decode("utf-8"))
+
+            # ?after_seq replay verification
+            sc_rep1, _, b_rep1 = raw_http_request(port, "GET", f"/v1/events?once=1&after_seq={pre_seq}")
+            rep_events = parse_sse_blocks(b_rep1.decode("utf-8"))
+            rep_types = [e["event"] for e in rep_events]
+            rep_ids = [e["id"] for e in rep_events if e["id"] is not None]
+
+            # Idempotent source_id on POST /v1/agents/{id}/turns returns existing turn
+            sc_t1_dup, _, b_t1_dup = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{agent1_id}/turns",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "prompt": "analyze v4 streaming",
+                        "cmd": sys.executable,
+                        "args": ["mock_stream.py", "argv-direct"],
+                        "source_id": "turn-live-001",
+                    }
+                ).encode("utf-8"),
+            )
+            j_t1_dup = json.loads(b_t1_dup.decode("utf-8"))
+
+            check(
+                "2a. End-to-end streaming NDJSON turn (split lines, deltas, tool_call, usage, MCP aq_turn_report, result)",
+                sc_t1 == 200
+                and bool(turn1_id)
+                and bool(exec1_id)
+                and fin_ev1 is not None
+                and sc_det1 == 200
+                and det1["turn"]["state"] == "completed"
+                and det1["turn"]["assistant_text"] == "Hello [0][1][2][3][4][5] (analyze v4 streaming)"
+                and det1["turn"]["input_tokens"] == 150
+                and det1["turn"]["output_tokens"] == 60
+                and det1["turn"]["cost_cents"] == 10
+                and det1["turn"]["spend_units"] == 10 * 10_000_000
+                and det1["turn"]["summary"] == "stream ok"
+                and sc_list1 == 200
+                and any(t["id"] == turn1_id for t in list1["turns"])
+                and sc_t1_dup == 200
+                and j_t1_dup.get("deduplicated") is True
+                and j_t1_dup.get("turn_id") == turn1_id,
+                f"det1={det1} dup={j_t1_dup}",
+            )
+            check(
+                "2b. Live SSE & ?after_seq replay deliver all turn events in strict monotonic seq order",
+                "turn_started" in ev_types_live
+                and "turn_delta" in ev_types_live
+                and "turn_tool" in ev_types_live
+                and "turn_usage" in ev_types_live
+                and "turn_report" in ev_types_live
+                and "turn_result" in ev_types_live
+                and "turn_finished" in ev_types_live
+                and sc_rep1 == 200
+                and "turn_delta" in rep_types
+                and "turn_usage" in rep_types
+                and "turn_finished" in rep_types
+                and rep_ids == sorted(rep_ids)
+                and len(rep_ids) == len(set(rep_ids)),
+                f"live={ev_types_live} rep={rep_types}",
+            )
+
+            # --- Test 3: Malformed NDJSON & oversized line resilience ---
+            sc_mal, _, b_mal = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{agent1_id}/turns",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "prompt": "test resilience",
+                        "cmd": sys.executable,
+                        "args": ["mock_malformed.py"],
+                        "cwd_rel": "work",
+                    }
+                ).encode("utf-8"),
+            )
+            turn_mal_id = json.loads(b_mal.decode("utf-8"))["turn_id"]
+            det_mal = wait_turn_terminal(port, turn_mal_id)
+            diag_reasons = [
+                ev["payload"].get("reason")
+                for ev in det_mal["events"]
+                if ev["event_type"] == "turn_diagnostic"
+            ]
+            check(
+                "3. Malformed JSON, unknown frame, stderr & 40KiB oversized line emit turn_diagnostic and finish cleanly",
+                sc_mal == 200
+                and det_mal["turn"]["state"] == "completed"
+                and det_mal["turn"]["assistant_text"] == "survived malformed stream"
+                and "malformed_json" in diag_reasons
+                and "unknown_frame_type" in diag_reasons
+                and "line_exceeded_limit" in diag_reasons
+                and "stderr" in diag_reasons,
+                f"state={det_mal['turn']['state']} reasons={diag_reasons}",
+            )
+
+            # --- Test 4: aq_core::RunSpend budget auto-cancel (SIGTERM -> SIGKILL -pgid, 0 zombies) ---
+            gc_pid_file = work_sub / "budget_gc.pid"
+            bud_tok_file = work_sub / "budget_tok.txt"
+            sse_b = LiveSseSubscriber(port, "/v1/events?live=1")
+            sse_b.start()
+            _ = sse_b.next_event(timeout=3.0)
+            try:
+                sc_b, _, b_b = raw_http_request(
+                    port,
+                    "POST",
+                    f"/v1/agents/{agent1_id}/turns",
+                    headers=xrw,
+                    body=json.dumps(
+                        {
+                            "prompt": "over budget run",
+                            "cmd": sys.executable,
+                            "args": ["mock_budget.py", str(gc_pid_file), str(bud_tok_file)],
+                            "cwd_rel": "work",
+                            "budget_cents": 30,
+                            "grace_ms": 120,
+                        }
+                    ).encode("utf-8"),
+                )
+                turn_b_id = json.loads(b_b.decode("utf-8"))["turn_id"]
+                seen_b, fin_b = collect_sse_until(
+                    sse_b,
+                    lambda e: e["event"] == "turn_finished"
+                    and json.loads(e["data"]).get("id") == turn_b_id,
+                    timeout_s=6.0,
+                )
+            finally:
+                sse_b.close()
+
+            det_b = wait_turn_terminal(port, turn_b_id)
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            bud_tok = bud_tok_file.read_text(encoding="utf-8").strip()
+            gc_dead = wait_pid_dead(gc_pid, timeout_s=2.0)
+            sc_bud_mcp, _, _ = raw_http_request(
+                port,
+                "POST",
+                "/mcp/control",
+                headers={"Authorization": f"Bearer {bud_tok}"},
+                body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aq_status","arguments":{}}}',
+            )
+            usage_exceeded_sse = any(
+                e["event"] == "turn_usage" and json.loads(e["data"]).get("budget_exceeded") is True
+                for e in seen_b
+            )
+            check(
+                "4. RunSpend budget auto-cancel kills SIGTERM-trapping child + grandchild (-pgid SIGKILL), 0 zombies, state=budget_exceeded, MCP 403",
+                sc_b == 200
+                and fin_b is not None
+                and usage_exceeded_sse
+                and det_b["turn"]["state"] == "budget_exceeded"
+                and det_b["turn"]["cost_cents"] == 35
+                and gc_dead
+                and sc_bud_mcp == 403
+                and count_zombies(proc.pid) == 0,
+                f"det_b={det_b['turn']} gc_dead={gc_dead} mcp={sc_bud_mcp} z={count_zombies(proc.pid)}",
+            )
+
+            # --- Test 5: Abrupt SIGKILL child crash -> unknown_outcome + MCP 403 + paused queue safety ---
+            crash_pid_file = work_sub / "crash_child.pid"
+            crash_tok_file = work_sub / "crash_child.tok"
+            sc_ac, _, b_ac = raw_http_request(
+                port,
+                "POST",
+                "/v1/agents",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "project_id": proj_id,
+                        "name": "Crash Queue Agent",
+                        "kind": "worker",
+                        "provider_cmd": f"{sys.executable} mock_crash.py {crash_pid_file} {crash_tok_file}",
+                        "provider_cwd_rel": "work",
+                    }
+                ).encode("utf-8"),
+            )
+            crash_agent_id = json.loads(b_ac.decode("utf-8"))["agent"]["id"]
+            assert sc_ac == 200
+
+            sse_c = LiveSseSubscriber(port, "/v1/events?live=1")
+            sse_c.start()
+            _ = sse_c.next_event(timeout=3.0)
+            try:
+                sc_q_cr1, _, b_q_cr1 = raw_http_request(
+                    port,
+                    "POST",
+                    f"/v1/agents/{crash_agent_id}/queue",
+                    headers=xrw,
+                    body=json.dumps({"text": "will crash", "source_id": "crash-1"}).encode("utf-8"),
+                )
+                j_q_cr1 = json.loads(b_q_cr1.decode("utf-8"))
+                crash_turn_id = j_q_cr1["turn_id"]
+                assert sc_q_cr1 == 200 and j_q_cr1["started"] is True
+
+                # Enqueue a second item behind the running crashing turn
+                sc_q_cr2, _, b_q_cr2 = raw_http_request(
+                    port,
+                    "POST",
+                    f"/v1/agents/{crash_agent_id}/queue",
+                    headers=xrw,
+                    body=json.dumps({"text": "must stay paused", "source_id": "crash-2"}).encode("utf-8"),
+                )
+                j_q_cr2 = json.loads(b_q_cr2.decode("utf-8"))
+                assert sc_q_cr2 == 200 and j_q_cr2["started"] is False
+
+                _, ready_c = collect_sse_until(
+                    sse_c,
+                    lambda e: e["event"] == "turn_delta"
+                    and "CRASH_READY" in json.loads(e["data"]).get("text", ""),
+                    timeout_s=5.0,
+                )
+                assert ready_c is not None
+                child_pid = int(crash_pid_file.read_text(encoding="utf-8").strip())
+                child_tok = crash_tok_file.read_text(encoding="utf-8").strip()
+
+                # Token works (200) right before abrupt SIGKILL
+                sc_pre_mcp, _, _ = raw_http_request(
+                    port,
+                    "POST",
+                    "/mcp/control",
+                    headers={"Authorization": f"Bearer {child_tok}"},
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aq_status","arguments":{}}}',
+                )
+                assert sc_pre_mcp == 200
+
+                # Abruptly SIGKILL the child process without a result frame!
+                os.kill(child_pid, signal.SIGKILL)
+                _, fin_c = collect_sse_until(
+                    sse_c,
+                    lambda e: e["event"] == "turn_finished"
+                    and json.loads(e["data"]).get("id") == crash_turn_id,
+                    timeout_s=5.0,
+                )
+            finally:
+                sse_c.close()
+
+            det_c = wait_turn_terminal(port, crash_turn_id)
+            sc_post_mcp, _, _ = raw_http_request(
+                port,
+                "POST",
+                "/mcp/control",
+                headers={"Authorization": f"Bearer {child_tok}"},
+                body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aq_status","arguments":{}}}',
+            )
+            sc_q_after, _, b_q_after = raw_http_request(port, "GET", f"/v1/agents/{crash_agent_id}/queue")
+            q_after_items = json.loads(b_q_after.decode("utf-8"))["items"]
+            q_by_src = {it["source_id"]: it for it in q_after_items}
+            check(
+                "5. Abrupt SIGKILL -> turn=unknown_outcome (NEVER completed), MCP token 403, queue item 1=unknown_outcome & item 2 safely paused as queued",
+                fin_c is not None
+                and det_c["turn"]["state"] == "unknown_outcome"
+                and sc_post_mcp == 403
+                and sc_q_after == 200
+                and q_by_src["crash-1"]["status"] == "unknown_outcome"
+                and q_by_src["crash-2"]["status"] == "queued"
+                and count_zombies(proc.pid) == 0,
+                f"turn={det_c['turn']['state']} mcp={sc_post_mcp} q={q_by_src}",
+            )
+            # Clean up queued crash-2 item so pending queue count returns to 0 before stop checks
+            sc_del_c2, _, _ = raw_http_request(
+                port,
+                "DELETE",
+                f"/v1/agents/{crash_agent_id}/queue/{q_by_src['crash-2']['id']}",
+                headers=xrw,
+            )
+            assert sc_del_c2 == 200
+
+            # --- Test 6: Idempotent source_id queue + authority 403/200 + steer priority + cancel (200/409) + auto-drain across 3 queued turns ---
+            order_log = work_sub / "queue_order.log"
+            sc_aq, _, b_aq = raw_http_request(
+                port,
+                "POST",
+                "/v1/agents",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "project_id": proj_id,
+                        "name": "Queue Drain Agent",
+                        "kind": "worker",
+                        "provider_cmd": f"{sys.executable} mock_queue.py {order_log}",
+                        "provider_cwd_rel": "work",
+                    }
+                ).encode("utf-8"),
+            )
+            q_agent_id = json.loads(b_aq.decode("utf-8"))["agent"]["id"]
+            assert sc_aq == 200
+
+            # Authority checks via zero-FFI aq_core::authority::authorize_action
+            sc_auth_w, _, _ = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers={**xrw, "X-AQ-Actor-Kind": "worker"},
+                body=b'{"text":"denied worker","source_id":"deny-1"}',
+            )
+            sc_auth_cp, _, _ = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers={
+                    **xrw,
+                    "X-AQ-Actor-Kind": "project_orchestrator",
+                    "X-AQ-Actor-Project": "proj-other",
+                },
+                body=b'{"text":"denied cross-project","source_id":"deny-2"}',
+            )
+            sc_auth_ar, _, _ = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers={
+                    **xrw,
+                    "X-AQ-Actor-Kind": "personal_assistant",
+                    "X-AQ-Actor-Archived": "true",
+                },
+                body=b'{"text":"denied archived","source_id":"deny-3"}',
+            )
+            check(
+                "6a. aq_core::authority enforces 403 for worker, cross-project orchestrator, and archived actors",
+                sc_auth_w == 403 and sc_auth_cp == 403 and sc_auth_ar == 403,
+                f"w={sc_auth_w} cp={sc_auth_cp} ar={sc_auth_ar}",
+            )
+
+            # Enqueue turn 1 (starts immediately) via same-project ProjectOrchestrator!
+            orch_hdr = {
+                **xrw,
+                "X-AQ-Actor-Kind": "project_orchestrator",
+                "X-AQ-Actor-Project": proj_id,
+            }
+            sc_q1, _, b_q1 = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers=orch_hdr,
+                body=json.dumps({"text": "HOLD_FIRST_1", "source_id": "q-src-1", "delivery": "queue"}).encode("utf-8"),
+            )
+            j_q1 = json.loads(b_q1.decode("utf-8"))
+            q1_id = j_q1["item"]["id"]
+
+            # Duplicate source_id -> idempotent deduplicated=true, same item ID!
+            sc_q1_dup, _, b_q1_dup = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers=orch_hdr,
+                body=json.dumps({"text": "HOLD_FIRST_1", "source_id": "q-src-1", "delivery": "queue"}).encode("utf-8"),
+            )
+            j_q1_dup = json.loads(b_q1_dup.decode("utf-8"))
+
+            # Enqueue 3 items behind active turn + 1 item to cancel + 1 steer item!
+            sc_q2, _, b_q2 = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers=xrw,
+                body=json.dumps({"text": "FIFO_2", "source_id": "q-src-2", "delivery": "queue"}).encode("utf-8"),
+            )
+            sc_q3, _, b_q3 = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers=xrw,
+                body=json.dumps({"text": "CANCEL_ME", "source_id": "q-src-cancel", "delivery": "queue"}).encode("utf-8"),
+            )
+            sc_q4, _, b_q4 = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers=xrw,
+                body=json.dumps({"text": "FIFO_3", "source_id": "q-src-3", "delivery": "queue"}).encode("utf-8"),
+            )
+            sc_q5, _, b_q5 = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{q_agent_id}/queue",
+                headers=xrw,
+                body=json.dumps({"text": "STEER_NEXT", "source_id": "q-src-steer", "delivery": "steer"}).encode("utf-8"),
+            )
+            q_cancel_id = json.loads(b_q3.decode("utf-8"))["item"]["id"]
+            q2_id = json.loads(b_q2.decode("utf-8"))["item"]["id"]
+
+            # Cannot cancel already running q1 -> 409!
+            sc_del_run, _, _ = raw_http_request(
+                port, "DELETE", f"/v1/agents/{q_agent_id}/queue/{q1_id}", headers=xrw
+            )
+            # Cancel queued item -> 200; repeating cancel -> 409!
+            sc_del_q, _, b_del_q = raw_http_request(
+                port, "DELETE", f"/v1/agents/{q_agent_id}/queue/{q_cancel_id}", headers=xrw
+            )
+            sc_del_q2, _, _ = raw_http_request(
+                port, "DELETE", f"/v1/agents/{q_agent_id}/queue/{q_cancel_id}", headers=xrw
+            )
+
+            # Wait for all 4 active/queued turns (q1 + steer + q2 + q4 = 3 auto-drained turns!) to complete
+            deadline_q = time.monotonic() + 10.0
+            final_q_items: list[dict] = []
+            while time.monotonic() < deadline_q:
+                _, _, b_ql = raw_http_request(port, "GET", f"/v1/agents/{q_agent_id}/queue")
+                final_q_items = json.loads(b_ql.decode("utf-8"))["items"]
+                if all(it["status"] in ("completed", "cancelled", "failed", "unknown_outcome") for it in final_q_items):
+                    break
+                time.sleep(0.04)
+
+            # Cannot cancel already completed item -> 409!
+            sc_del_done, _, _ = raw_http_request(
+                port, "DELETE", f"/v1/agents/{q_agent_id}/queue/{q2_id}", headers=xrw
+            )
+
+            executed_prompts = [
+                line.split("|", 1)[0]
+                for line in order_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            q_map = {it["source_id"]: it["status"] for it in final_q_items}
+            check(
+                "6b. Idempotent source_id, cancel queued (200) vs running/cancelled/completed (409), steer priority & auto-drain across 3 queued turns",
+                sc_q1 == 200
+                and j_q1["started"] is True
+                and sc_q1_dup == 200
+                and j_q1_dup["deduplicated"] is True
+                and j_q1_dup["item"]["id"] == q1_id
+                and sc_q2 == 200
+                and sc_q3 == 200
+                and sc_q4 == 200
+                and sc_q5 == 200
+                and sc_del_run == 409
+                and sc_del_q == 200
+                and json.loads(b_del_q.decode("utf-8")).get("cancelled") is True
+                and sc_del_q2 == 409
+                and sc_del_done == 409
+                and executed_prompts == ["HOLD_FIRST_1", "STEER_NEXT", "FIFO_2", "FIFO_3"]
+                and q_map
+                == {
+                    "q-src-1": "completed",
+                    "q-src-2": "completed",
+                    "q-src-cancel": "cancelled",
+                    "q-src-3": "completed",
+                    "q-src-steer": "completed",
+                }
+                and count_zombies(proc.pid) == 0,
+                f"order={executed_prompts} q_map={q_map} del=({sc_del_run},{sc_del_q},{sc_del_q2},{sc_del_done})",
+            )
+
+            # --- Test 7: Cookie + X-AQ-CSRF middleware enforcement on v4 routes ---
+            mint_b = unix_control_rpc(sock_path, {"op": "mint_bootstrap", "ttl_secs": 60})
+            bcode = mint_b["bootstrap_code"]
+            sc_ex, h_ex, b_ex = raw_http_request(
+                port,
+                "POST",
+                "/v1/auth/exchange",
+                headers={"Origin": "null"},
+                body=json.dumps({"code": bcode}).encode("utf-8"),
+            )
+            assert sc_ex == 200
+            cookie_val = h_ex["set-cookie"].split(";", 1)[0].split("=", 1)[1]
+            csrf_val = json.loads(b_ex.decode("utf-8"))["csrf_token"]
+
+            sc_csrf_bad, _, _ = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{agent1_id}/queue",
+                headers={"Origin": f"http://127.0.0.1:{port}", "Cookie": f"aq_session={cookie_val}"},
+                body=b'{"text":"no csrf","source_id":"csrf-1"}',
+            )
+            sc_csrf_ok, _, b_csrf_ok = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{agent1_id}/queue",
+                headers={
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Cookie": f"aq_session={cookie_val}",
+                    "X-AQ-CSRF": csrf_val,
+                },
+                body=b'{"text":"with csrf","source_id":"csrf-1"}',
+            )
+            csrf_qid = json.loads(b_csrf_ok.decode("utf-8"))["item"]["id"]
+            sc_del_csrf_bad, _, _ = raw_http_request(
+                port,
+                "DELETE",
+                f"/v1/agents/{agent1_id}/queue/{csrf_qid}",
+                headers={"Origin": f"http://127.0.0.1:{port}", "Cookie": f"aq_session={cookie_val}"},
+            )
+            sc_del_csrf_ok, _, _ = raw_http_request(
+                port,
+                "DELETE",
+                f"/v1/agents/{agent1_id}/queue/{csrf_qid}",
+                headers={
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Cookie": f"aq_session={cookie_val}",
+                    "X-AQ-CSRF": csrf_val,
+                },
+            )
+            check(
+                "7. Cookie + X-AQ-CSRF + Origin middleware strictly enforced on v4 POST/DELETE queue routes",
+                sc_csrf_bad == 403 and sc_csrf_ok == 200 and sc_del_csrf_bad == 403 and sc_del_csrf_ok == 200,
+                f"post=({sc_csrf_bad},{sc_csrf_ok}) del=({sc_del_csrf_bad},{sc_del_csrf_ok})",
+            )
+
+            # --- Test 8: Live 8-thread stress + zero FD leaks (lsof) + zero zombies ---
+            assert wait_connected_clients(port, 0, timeout_s=2.0) == 0
+            fd_before = count_open_fds(proc.pid)
+
+            sse_s1 = LiveSseSubscriber(port, "/v1/events?live=1")
+            sse_s2 = LiveSseSubscriber(port, "/v1/events?live=1")
+            sse_s1.start()
+            sse_s2.start()
+            _ = sse_s1.next_event(timeout=3.0)
+            _ = sse_s2.next_event(timeout=3.0)
+            assert wait_connected_clients(port, 2, timeout_s=2.0) == 2
+
+            # Mint an MCP token for concurrent MCP stress workers
+            mint_m = unix_control_rpc(
+                sock_path,
+                {
+                    "op": "mint_execution_token",
+                    "execution_id": "exec-stress-v4",
+                    "agent_id": agent1_id,
+                    "project_id": proj_id,
+                    "ttl_secs": 300,
+                },
+            )
+            stress_tok = mint_m["data"]["token"]
+
+            def stress_worker(wid: int) -> list[float]:
+                lats: list[float] = []
+                for i in range(60):
+                    t0 = time.perf_counter_ns()
+                    if wid in (0, 1, 2):
+                        sc, _, _ = raw_http_request(port, "GET", "/v1/status")
+                        assert sc == 200
+                    elif wid in (3, 4):
+                        sc, _, _ = raw_http_request(port, "GET", f"/v1/agents/{q_agent_id}/turns")
+                        assert sc == 200
+                    elif wid == 5:
+                        sc, _, _ = raw_http_request(port, "GET", f"/v1/agents/{q_agent_id}/queue")
+                        assert sc == 200
+                    elif wid == 6:
+                        # Idempotent enqueue on already-existing source_id (safe concurrent stress)
+                        sc, _, b = raw_http_request(
+                            port,
+                            "POST",
+                            f"/v1/agents/{q_agent_id}/queue",
+                            headers=xrw,
+                            body=b'{"text":"HOLD_FIRST_1","source_id":"q-src-1"}',
+                        )
+                        assert sc == 200 and json.loads(b.decode("utf-8"))["deduplicated"] is True
+                    else:
+                        sc, _, _ = raw_http_request(
+                            port,
+                            "POST",
+                            "/mcp/control",
+                            headers={"Authorization": f"Bearer {stress_tok}"},
+                            body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aq_status","arguments":{}}}',
+                        )
+                        assert sc == 200
+                    lats.append((time.perf_counter_ns() - t0) / 1_000_000.0)
+                return lats
+
+            t_stress0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [pool.submit(stress_worker, w) for w in range(8)]
+                for f in futs:
+                    stress_latencies_ms.extend(f.result())
+            stress_wall_s = time.perf_counter() - t_stress0
+
+            rss_samples_kib.append(get_rss_kib(proc.pid))
+            sse_s1.close()
+            sse_s2.close()
+            assert wait_connected_clients(port, 0, timeout_s=3.0) == 0
+            time.sleep(0.1)
+            fd_after = count_open_fds(proc.pid)
+            rss_samples_kib.append(get_rss_kib(proc.pid))
+
+            check(
+                "8. 8-thread live stress (480 reqs + 2 live SSE) -> 0 errors, 0 FD leaks (lsof), 0 zombies",
+                len(stress_latencies_ms) == 480
+                and fd_after <= fd_before
+                and count_zombies(proc.pid) == 0,
+                f"n={len(stress_latencies_ms)} fd_before={fd_before} fd_after={fd_after} z={count_zombies(proc.pid)}",
+            )
+
+            # Graceful SIGTERM shutdown -> exit 0 (triggers LSan leak check cleanly on sanitize binary!)
+            proc.send_signal(signal.SIGTERM)
+            out1, err1 = proc.communicate(timeout=5)
+            check(
+                "9. Graceful SIGTERM shutdown exits 0 with zero ASan/UBSan/LSan diagnostics",
+                proc.returncode == 0
+                and "ERROR: LeakSanitizer" not in err1
+                and "ERROR: AddressSanitizer" not in err1
+                and "runtime error:" not in err1,
+                f"rc={proc.returncode} err={err1!r}",
+            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        # --- Test 10: Sudden daemon SIGKILL mid-turn -> restart crash reconciliation ---
+        dcrash_pid_file = work_sub / "dcrash.pid"
+        dcrash_tok_file = work_sub / "dcrash.tok"
+        dcrash_child_pid = 0
+        proc2 = start_daemon(engine_bin, pdir, profile_name="live-v4-crash")
+        try:
+            port2 = wait_for_ready(pdir, proc2)
+            sc_a2, _, b_a2 = raw_http_request(
+                port2,
+                "POST",
+                "/v1/agents",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "project_id": proj_id,
+                        "name": "Daemon Crash Agent",
+                        "kind": "worker",
+                        "provider_cmd": f"{sys.executable} mock_crash.py {dcrash_pid_file} {dcrash_tok_file}",
+                        "provider_cwd_rel": "work",
+                    }
+                ).encode("utf-8"),
+            )
+            a2_id = json.loads(b_a2.decode("utf-8"))["agent"]["id"]
+            assert sc_a2 == 200
+
+            sse2 = LiveSseSubscriber(port2, "/v1/events?live=1")
+            sse2.start()
+            _ = sse2.next_event(timeout=3.0)
+            try:
+                sc_qdc, _, b_qdc = raw_http_request(
+                    port2,
+                    "POST",
+                    f"/v1/agents/{a2_id}/queue",
+                    headers=xrw,
+                    body=json.dumps({"text": "daemon will sigkill", "source_id": "dc-1"}).encode("utf-8"),
+                )
+                j_qdc = json.loads(b_qdc.decode("utf-8"))
+                dc_turn_id = j_qdc["turn_id"]
+                assert sc_qdc == 200 and j_qdc["started"] is True
+                _, r_dc = collect_sse_until(
+                    sse2,
+                    lambda e: e["event"] == "turn_delta"
+                    and "CRASH_READY" in json.loads(e["data"]).get("text", ""),
+                    timeout_s=5.0,
+                )
+                assert r_dc is not None
+                dcrash_child_pid = int(dcrash_pid_file.read_text(encoding="utf-8").strip())
+                dc_tok = dcrash_tok_file.read_text(encoding="utf-8").strip()
+            finally:
+                sse2.close()
+
+            # Simulate sudden daemon crash with SIGKILL
+            proc2.kill()
+            proc2.wait(timeout=5)
+
+            # Restart daemon on same profile dir -> startup reconciliation MUST mark turn & queue unknown_outcome + revoke token!
+            proc3 = start_daemon(engine_bin, pdir, profile_name="live-v4-crash")
+            try:
+                port3 = wait_for_ready(pdir, proc3)
+                sc_dt3, _, b_dt3 = raw_http_request(port3, "GET", f"/v1/turns/{dc_turn_id}")
+                t3 = json.loads(b_dt3.decode("utf-8"))["turn"]
+                sc_q3_r, _, b_q3_r = raw_http_request(port3, "GET", f"/v1/agents/{a2_id}/queue")
+                q3_items = json.loads(b_q3_r.decode("utf-8"))["items"]
+                sc_mcp3, _, _ = raw_http_request(
+                    port3,
+                    "POST",
+                    "/mcp/control",
+                    headers={"Authorization": f"Bearer {dc_tok}"},
+                    body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aq_status","arguments":{}}}',
+                )
+                check(
+                    "10. Daemon SIGKILL mid-turn -> restart reconciles turn & queue to unknown_outcome and revokes MCP token (403)",
+                    sc_dt3 == 200
+                    and t3["state"] == "unknown_outcome"
+                    and sc_q3_r == 200
+                    and q3_items[0]["status"] == "unknown_outcome"
+                    and sc_mcp3 == 403,
+                    f"turn={t3['state']} q={q3_items} mcp={sc_mcp3}",
+                )
+                proc3.send_signal(signal.SIGTERM)
+                _, err3 = proc3.communicate(timeout=5)
+                assert proc3.returncode == 0 and "ERROR: LeakSanitizer" not in err3, err3
+            finally:
+                if proc3.poll() is None:
+                    proc3.kill()
+                    proc3.wait(timeout=5)
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=5)
+            if dcrash_child_pid > 1:
+                try:
+                    os.killpg(dcrash_child_pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(dcrash_child_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    file_size = engine_bin.stat().st_size
+    size_out = subprocess.check_output(["size", str(engine_bin)], text=True).strip()
+    st_min, st_p50, st_p95 = summarize_ms(streaming_status_ms)
+    sr_min, sr_p50, sr_p95 = summarize_ms(stress_latencies_ms)
+    stress_rps = len(stress_latencies_ms) / stress_wall_s
+    peak_rss_kib = max(rss_samples_kib)
+    warm_ms = -1.0 if is_sanitize else measure_warm_rebuild_ms()
+
+    print(f"\nALL V4 LIVE CHECKS PASSED: {passed}/{total}")
+    print("\n=== Measured Native Kova `aq_engine_slice` v4 Benchmarks ===")
+    print(f"Binary ({engine_bin.name})              : {file_size:,} bytes ({file_size / 1024.0:.1f} KiB)")
+    for line in size_out.splitlines():
+        print(f"  {line}")
+    print(f"Peak live daemon RSS (after stress+SSE) : {peak_rss_kib:,} KiB ({peak_rss_kib / 1024.0:.2f} MiB)")
+    if warm_ms >= 0:
+        print(f"Warm 1-file rebuild (`handlers_v4.kova`): {warm_ms:.1f} ms")
+    print(
+        f"GET /v1/status during active NDJSON (30x): min={st_min:.3f} ms  p50={st_p50:.3f} ms  p95={st_p95:.3f} ms"
+    )
+    print(
+        f"8-thread v4 stress (480 reqs + 2 SSE)   : {stress_rps:.1f} req/s in {stress_wall_s:.3f}s "
+        f"(min={sr_min:.3f} ms  p50={sr_p50:.3f} ms  p95={sr_p95:.3f} ms)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

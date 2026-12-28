@@ -41,6 +41,10 @@ pub enum HttpRoute implements std::Equality {
     V1Executions,
     V1ExecutionDetail,
     V1ExecutionCancel,
+    V1AgentQueue,
+    V1AgentQueueItem,
+    V1AgentTurns,
+    V1TurnDetail,
     McpControl,
     NotFound,
 }
@@ -117,6 +121,7 @@ pub enum McpTool implements std::Equality {
     AqStatus,
     AqTaskCreate,
     AqTaskList,
+    AqTurnReport,
     Unknown,
 }
 
@@ -151,6 +156,14 @@ pub struct RequestLineSpan implements std::Equality {
     pub method_hi: usize,
     pub path_lo: usize,
     pub path_hi: usize,
+}
+
+pub struct JsonArrayElemSpan implements std::Equality {
+    pub ok: bool,
+    pub done: bool,
+    pub elem_lo: usize,
+    pub elem_hi: usize,
+    pub next_pos: usize,
 }
 
 struct JsonScanPos {
@@ -568,6 +581,95 @@ pub fn extract_execution_id_span(path: []u8) Span {
     return none
 }
 
+/// Extracts `<id>` from `/v1/agents/<id>/queue`, `/v1/agents/<id>/queue/<qid>`, or
+/// `/v1/agents/<id>/turns` (ignoring any `?query` suffix).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.found ==> (result.lo == 11 && result.lo < result.hi && result.hi <= path.len() && result.hi - result.lo <= 128)
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn extract_agent_subroute_id_span(path: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    let plen: usize = strip_query_len(path)
+    if plen <= 11 || !starts_with_range(path, 0, plen, "/v1/agents/".bytes()) {
+        return none
+    }
+    var id_end: usize = 11
+    //@ invariant 11 <= id_end && id_end <= plen
+    //@ decreases plen - id_end
+    for id_end < plen && path[id_end] != 47 {
+        id_end += 1
+    }
+    let id_len: usize = id_end - 11
+    if id_len == 0 || id_len > 128 || id_end >= plen {
+        return none
+    }
+    if !is_valid_exec_ident(path[11..<id_end]) {
+        return none
+    }
+    if eq_exact_range(path, id_end, plen, "/queue".bytes()) {
+        return Span{ found: true, lo: 11, hi: id_end }
+    }
+    if eq_exact_range(path, id_end, plen, "/turns".bytes()) {
+        return Span{ found: true, lo: 11, hi: id_end }
+    }
+    if starts_with_range(path, id_end, plen, "/queue/".bytes()) {
+        let q_lo: usize = id_end + 7
+        if q_lo < plen && plen - q_lo <= 128 && is_valid_exec_ident(path[q_lo..<plen]) {
+            return Span{ found: true, lo: 11, hi: id_end }
+        }
+    }
+    return none
+}
+
+/// Extracts `<qid>` from `/v1/agents/<id>/queue/<qid>` (ignoring any `?query` suffix).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.found ==> (result.lo < result.hi && result.hi <= path.len() && result.hi - result.lo <= 128)
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn extract_agent_queue_item_id_span(path: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    let plen: usize = strip_query_len(path)
+    let id_sp: Span = extract_agent_subroute_id_span(path)
+    if !id_sp.found || id_sp.hi >= plen {
+        return none
+    }
+    if !starts_with_range(path, id_sp.hi, plen, "/queue/".bytes()) {
+        return none
+    }
+    let q_lo: usize = id_sp.hi + 7
+    if q_lo >= plen || plen - q_lo > 128 {
+        return none
+    }
+    if !is_valid_exec_ident(path[q_lo..<plen]) {
+        return none
+    }
+    return Span{ found: true, lo: q_lo, hi: plen }
+}
+
+/// Extracts `<turn_id>` from `/v1/turns/<turn_id>` (ignoring any `?query` suffix).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.found ==> (result.lo == 10 && result.lo < result.hi && result.hi <= path.len() && result.hi - result.lo <= 128)
+//@ ensures !result.found ==> (result.lo == 0 && result.hi == 0)
+pub fn extract_turn_id_span(path: []u8) Span {
+    let none = Span{ found: false, lo: 0, hi: 0 }
+    let plen: usize = strip_query_len(path)
+    if plen <= 10 || !starts_with_range(path, 0, plen, "/v1/turns/".bytes()) {
+        return none
+    }
+    let id_len: usize = plen - 10
+    if id_len == 0 || id_len > 128 {
+        return none
+    }
+    if !is_valid_exec_ident(path[10..<plen]) {
+        return none
+    }
+    return Span{ found: true, lo: 10, hi: plen }
+}
+
 /// Classifies the route path (ignoring any `?query` suffix).
 //@ no_alloc
 //@ no_panic
@@ -595,6 +697,29 @@ pub fn classify_http_route(path: []u8) HttpRoute {
     }
     if eq_exact_range(path, 0, plen, "/v1/agents".bytes()) {
         return HttpRoute.V1Agents
+    }
+    if starts_with_range(path, 0, plen, "/v1/agents/".bytes()) {
+        let id_sp: Span = extract_agent_subroute_id_span(path)
+        if id_sp.found && id_sp.hi < plen {
+            if eq_exact_range(path, id_sp.hi, plen, "/queue".bytes()) {
+                return HttpRoute.V1AgentQueue
+            }
+            if eq_exact_range(path, id_sp.hi, plen, "/turns".bytes()) {
+                return HttpRoute.V1AgentTurns
+            }
+            let q_sp: Span = extract_agent_queue_item_id_span(path)
+            if q_sp.found {
+                return HttpRoute.V1AgentQueueItem
+            }
+        }
+        return HttpRoute.NotFound
+    }
+    if starts_with_range(path, 0, plen, "/v1/turns/".bytes()) {
+        let t_sp: Span = extract_turn_id_span(path)
+        if t_sp.found {
+            return HttpRoute.V1TurnDetail
+        }
+        return HttpRoute.NotFound
     }
     if eq_exact_range(path, 0, plen, "/v1/tasks".bytes()) {
         return HttpRoute.V1Tasks
@@ -638,6 +763,10 @@ pub fn classify_http_route(path: []u8) HttpRoute {
 //@ ensures (route == HttpRoute.V1Executions && (method == HttpMethod.Get || method == HttpMethod.Post)) ==> result == 200
 //@ ensures (route == HttpRoute.V1ExecutionDetail && method != HttpMethod.Get) ==> result == 405
 //@ ensures (route == HttpRoute.V1ExecutionCancel && method != HttpMethod.Post) ==> result == 405
+//@ ensures (route == HttpRoute.V1AgentQueue && (method == HttpMethod.Get || method == HttpMethod.Post)) ==> result == 200
+//@ ensures (route == HttpRoute.V1AgentQueueItem && method != HttpMethod.Delete) ==> result == 405
+//@ ensures (route == HttpRoute.V1AgentTurns && (method == HttpMethod.Get || method == HttpMethod.Post)) ==> result == 200
+//@ ensures (route == HttpRoute.V1TurnDetail && method != HttpMethod.Get) ==> result == 405
 //@ ensures result != 401
 pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
     match route {
@@ -703,6 +832,30 @@ pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
         }
         HttpRoute.V1ExecutionCancel => {
             if method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1AgentQueue => {
+            if method == HttpMethod.Get || method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1AgentQueueItem => {
+            if method == HttpMethod.Delete {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1AgentTurns => {
+            if method == HttpMethod.Get || method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
+        HttpRoute.V1TurnDetail => {
+            if method == HttpMethod.Get {
                 return 200
             }
             return 405
@@ -897,6 +1050,16 @@ pub fn find_http_header_span(raw: []u8, head_end: usize, lower_name: []u8) Span 
 //@ ensures val.len() != 14 ==> !result
 pub fn is_xrw_agentsquarters(val: []u8) bool {
     return eq_exact_range(val, 0, val.len(), "AgentsQuarters".bytes())
+}
+
+/// Checks whether a header value equals `"true"` or `"1"` (zero preconditions).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures val.len() == 0 ==> !result
+pub fn is_truthy_header_val(val: []u8) bool {
+    let n: usize = val.len()
+    return eq_exact_range(val, 0, n, "true".bytes()) || eq_exact_range(val, 0, n, "1".bytes())
 }
 
 /// Delegates loopback Host + Origin + CSRF validation directly to `http_wire::check_engine_middleware`.
@@ -1265,6 +1428,9 @@ pub fn classify_mcp_tool(name: []u8) McpTool {
     }
     if eq_exact_range(name, 0, n, "aq_task_list".bytes()) {
         return McpTool.AqTaskList
+    }
+    if eq_exact_range(name, 0, n, "aq_turn_report".bytes()) {
+        return McpTool.AqTurnReport
     }
     return McpTool.Unknown
 }
@@ -2053,6 +2219,72 @@ fn scan_jval_end(raw: []u8, start: usize) JsonScanPos {
     if n - start >= 5 {
         if eq_exact_range(raw, start, start + 5, "false".bytes()) {
             return JsonScanPos{ ok: true, next: start + 5 }
+        }
+    }
+    return bad
+}
+
+/// Steps through a JSON array of strings starting at byte offset `pos`.
+/// When `pos == 0`, expects leading `[` (returns `done = true` on empty `[]`).
+/// Otherwise parses the next quoted string element and advances past `,` or sets `done = true` on `]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures pos > arr.len() ==> !result.ok
+//@ ensures (result.ok && !result.done) ==> (result.elem_lo < result.elem_hi && result.elem_hi <= arr.len() && result.next_pos <= arr.len())
+pub fn next_json_array_str_elem_span(arr: []u8, pos: usize, is_first: bool) JsonArrayElemSpan {
+    let bad = JsonArrayElemSpan{ ok: false, done: false, elem_lo: 0, elem_hi: 0, next_pos: 0 }
+    let n: usize = arr.len()
+    if pos > n {
+        return bad
+    }
+    var i: usize = skip_jws(arr, pos)
+    if is_first {
+        if i >= n || arr[i] != 91 {
+            return bad
+        }
+        i = skip_jws(arr, i + 1)
+        if i < n && arr[i] == 93 {
+            return JsonArrayElemSpan{
+                ok: true,
+                done: true,
+                elem_lo: 0,
+                elem_hi: 0,
+                next_pos: i + 1,
+            }
+        }
+    }
+    if i >= n || arr[i] != 34 {
+        return bad
+    }
+    let end_sp: JsonScanPos = scan_jstr_end(arr, i)
+    if !end_sp.ok {
+        return bad
+    }
+    let after: usize = skip_jws(arr, end_sp.next)
+    if after >= n {
+        return bad
+    }
+    if arr[after] == 93 {
+        return JsonArrayElemSpan{
+            ok: true,
+            done: false,
+            elem_lo: i,
+            elem_hi: end_sp.next,
+            next_pos: after,
+        }
+    }
+    if arr[after] == 44 {
+        let next_i: usize = skip_jws(arr, after + 1)
+        if next_i >= n || arr[next_i] == 93 {
+            return bad
+        }
+        return JsonArrayElemSpan{
+            ok: true,
+            done: false,
+            elem_lo: i,
+            elem_hi: end_sp.next,
+            next_pos: next_i,
         }
     }
     return bad

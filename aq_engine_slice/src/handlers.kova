@@ -2,6 +2,7 @@
 //! Embedded Control-Plane MCP (`POST /mcp/control`), and local Unix `control.sock` handlers
 //! for `aq_engine_slice`.
 
+import aq_core
 import http_wire
 import yyjson
 
@@ -22,6 +23,21 @@ pub struct ActiveExec {
     pub term_sent_at_ms: u64,
     pub kill_sent: bool,
     pub output_preview: String,
+    pub is_turn: bool,
+    pub turn_id: String,
+    pub agent_id: String,
+    pub queue_item_id: ?String,
+    pub budget_cents: u32,
+    pub spend: aq_core::RunSpend,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub budget_exceeded: bool,
+    pub has_result_frame: bool,
+    pub result_outcome: ResultOutcome,
+    pub summary: String,
+    pub assistant_text: String,
+    pub ndjson_buf: String,
+    pub ndjson_overflow: bool,
 }
 
 struct CancelExecResult {
@@ -43,8 +59,117 @@ pub struct EngineRuntime {
     pub connected_clients: u64,
     pub master_epoch: u64,
     pub require_auth: bool,
+    pub lifecycle: EngineLifecycleSnapshot,
     pub active_procs: List<ActiveExec>,
     pub store: EngineStore,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.len() > 0
+pub fn lifecycle_phase_name(phase: aq_core::EnginePhase) String {
+    match phase {
+        aq_core::EnginePhase.Running => return "running"
+        aq_core::EnginePhase.GraceShutdown => return "grace_shutdown"
+        aq_core::EnginePhase.Stopping => return "stopping"
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.phase == EnginePhase.Running && result.background_mode
+pub fn init_background_lifecycle(now_ms: u64) EngineLifecycleSnapshot {
+    return lifecycle_init_background(60, now_ms)
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->sync_lifecycle_clients(client_count: u64, now_ms: u64) {
+    rt.connected_clients = client_count
+    var target: u32 = 0
+    if client_count > 4294967295 {
+        target = 4294967295
+    } else {
+        target = u32(client_count)
+    }
+    for rt.lifecycle.connected_clients < target && rt.lifecycle.connected_clients < 4294967295 {
+        rt.lifecycle = rt.lifecycle.lifecycle_step_client_connect()
+    }
+    for rt.lifecycle.connected_clients > target && rt.lifecycle.connected_clients > 0 {
+        rt.lifecycle = rt.lifecycle.lifecycle_step_client_disconnect(now_ms)
+    }
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->sync_lifecycle_work_counts() {
+    var act: u32 = 0
+    if rt.active_executions > 4294967295 {
+        act = 4294967295
+    } else {
+        act = u32(rt.active_executions)
+    }
+    var procs: u32 = 0
+    if rt.active_procs.len() > 4294967295 {
+        procs = 4294967295
+    } else {
+        procs = u32(rt.active_procs.len())
+    }
+    var pending_q: u32 = 0
+    let pq: u64!StoreError = rt.store->count_all_pending_queue_items()
+    if pq.error == null {
+        if pq > 4294967295 {
+            pending_q = 4294967295
+        } else {
+            pending_q = u32(pq)
+        }
+    }
+    rt.lifecycle = rt.lifecycle.lifecycle_update_work_counts(act, pending_q, procs)
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->remove_active_proc_at(found_idx: usize) {
+    var remaining: List<ActiveExec> = List<ActiveExec>.new()
+    var j: usize = 0
+    for j < rt.active_procs.len() {
+        if j != found_idx {
+            let item: ActiveExec = rt.active_procs[j]
+            remaining->push(
+                ActiveExec{
+                    handle_id: item.handle_id,
+                    exec_id: item.exec_id.clone(),
+                    pid: item.pid,
+                    started_at_ms: item.started_at_ms,
+                    timeout_ms: item.timeout_ms,
+                    grace_ms: item.grace_ms,
+                    cancel_requested: item.cancel_requested,
+                    timed_out: item.timed_out,
+                    term_sent: item.term_sent,
+                    term_sent_at_ms: item.term_sent_at_ms,
+                    kill_sent: item.kill_sent,
+                    output_preview: item.output_preview.clone(),
+                    is_turn: item.is_turn,
+                    turn_id: item.turn_id.clone(),
+                    agent_id: item.agent_id.clone(),
+                    queue_item_id: item.queue_item_id.clone(),
+                    budget_cents: item.budget_cents,
+                    spend: item.spend,
+                    input_tokens: item.input_tokens,
+                    output_tokens: item.output_tokens,
+                    budget_exceeded: item.budget_exceeded,
+                    has_result_frame: item.has_result_frame,
+                    result_outcome: item.result_outcome,
+                    summary: item.summary.clone(),
+                    assistant_text: item.assistant_text.clone(),
+                    ndjson_buf: item.ndjson_buf.clone(),
+                    ndjson_overflow: item.ndjson_overflow,
+                },
+            )
+        }
+        j += 1
+    }
+    rt.active_procs = own remaining
+    rt.active_executions = u64(rt.active_procs.len())
 }
 
 pub struct HttpDispatchOutcome {
@@ -288,6 +413,16 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     if ec.error == null {
         exec_count = ec
     }
+    var turns_count: u64 = 0
+    let trc: u64!StoreError = rt.store->count_turns()
+    if trc.error == null {
+        turns_count = trc
+    }
+    var pending_queue: u64 = 0
+    let pq: u64!StoreError = rt.store->count_all_pending_queue_items()
+    if pq.error == null {
+        pending_queue = pq
+    }
     var seq: u64 = 0
     let sq: u64!StoreError = rt.store->latest_journal_seq()
     if sq.error == null {
@@ -314,12 +449,14 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     w->set_str("profile", rt.profile)
     w->set_str("instance_id", rt.instance_id)
     w->set_u64("pid", u64(rt.pid))
-    w->set_str("phase", "running")
+    w->set_str("phase", lifecycle_phase_name(rt.lifecycle.phase))
     w->set_str("http_addr", rt.http_addr)
     w->set_u64("projects_count", project_count)
     w->set_u64("agents_count", agent_count)
     w->set_u64("queued_tasks", task_count)
     w->set_u64("executions_count", exec_count)
+    w->set_u64("turns_count", turns_count)
+    w->set_u64("pending_queue_items", pending_queue)
     w->set_u64("active_executions", rt.active_executions)
     w->set_u64("connected_clients", rt.connected_clients)
     w->set_u64("latest_seq", seq)
@@ -738,11 +875,64 @@ fn (rt: mut EngineRuntime)->handle_v1_agents_post(body: String) HttpDispatchOutc
         )
     }
 
-    let created: AgentCreateResult!StoreError = rt.store->create_agent(
+    var provider_cmd: String = ""
+    var pcmd_opt: ?String = doc.get_str("provider_cmd")
+    if pcmd_opt == null {
+        pcmd_opt = doc.get_str("cmd")
+    }
+    if pcmd_opt != null && pcmd_opt.len() > 0 {
+        provider_cmd = own pcmd_opt
+    }
+    var provider_cwd: String = "."
+    var pcwd_opt: ?String = doc.get_str("provider_cwd_rel")
+    if pcwd_opt == null {
+        pcwd_opt = doc.get_str("cwd_rel")
+    }
+    if pcwd_opt != null && pcwd_opt.len() > 0 {
+        provider_cwd = own pcwd_opt
+    }
+    var budget_cents: u32 = 0
+    let bud_opt: ?u64 = doc.get_u64("budget_cents")
+    if bud_opt != null {
+        if bud_opt > 4294967295 {
+            return http_outcome(
+                build_http_error_json(400, "invalid_input", "budget_cents exceeds u32 max"),
+            )
+        }
+        budget_cents = u32(bud_opt)
+    }
+    var timeout_ms: u64 = DEFAULT_EXEC_TIMEOUT_MS
+    let to_opt: ?u64 = doc.get_u64("timeout_ms")
+    if to_opt != null {
+        if to_opt == 0 || to_opt > MAX_EXEC_TIMEOUT_MS {
+            return http_outcome(
+                build_http_error_json(400, "invalid_input", "timeout_ms must be 1..=600000"),
+            )
+        }
+        timeout_ms = to_opt
+    }
+    if provider_cmd.len() > 0 {
+        let ev: ExecValidateVerdict = validate_exec_spawn_inputs(
+            provider_cmd.bytes(),
+            provider_cwd.bytes(),
+            timeout_ms,
+        )
+        if ev != ExecValidateVerdict.Ok {
+            return http_outcome(
+                build_http_error_json(400, "invalid_input", ev.exec_validate_error_message()),
+            )
+        }
+    }
+
+    let created: AgentCreateResult!StoreError = rt.store->create_agent_configured(
         project_id,
         name,
         kind,
         state,
+        provider_cmd,
+        provider_cwd,
+        budget_cents,
+        timeout_ms,
         net_now_ms(),
     )
     if created.error != null {
@@ -1053,9 +1243,25 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
             term_sent_at_ms: 0,
             kill_sent: false,
             output_preview: "",
+            is_turn: false,
+            turn_id: "",
+            agent_id: "",
+            queue_item_id: null,
+            budget_cents: 0,
+            spend: aq_core::RunSpend.zero(),
+            input_tokens: 0,
+            output_tokens: 0,
+            budget_exceeded: false,
+            has_result_frame: false,
+            result_outcome: ResultOutcome.Invalid,
+            summary: "",
+            assistant_text: "",
+            ndjson_buf: "",
+            ndjson_overflow: false,
         },
     )
     rt.active_executions = u64(rt.active_procs.len())
+    rt->sync_lifecycle_work_counts()
 
     let exec_json: String = started.execution.format_execution_json()
     let resp: String = build_http_json_response(
@@ -1111,6 +1317,14 @@ pub fn (rt: mut EngineRuntime)->handle_proc_output(
     if !found {
         return
     }
+    if rt.active_procs[idx].is_turn {
+        if stream_name == "stdout" {
+            rt->handle_turn_stdout_chunk(idx, chunk, mut srv)
+        } else {
+            rt->handle_turn_stderr_chunk(idx, chunk, mut srv)
+        }
+        return
+    }
     let new_prev: String = append_bounded_preview(rt.active_procs[idx].output_preview, chunk)
     rt.active_procs[idx].output_preview = new_prev.clone()
     let exec_id: String = rt.active_procs[idx].exec_id.clone()
@@ -1152,37 +1366,18 @@ pub fn (rt: mut EngineRuntime)->handle_proc_exited(
         return
     }
 
+    if rt.active_procs[found_idx].is_turn {
+        rt->handle_turn_proc_exited(found_idx, exit_code, signal_num, mut srv)
+        return
+    }
+
     let exec_id: String = rt.active_procs[found_idx].exec_id.clone()
     let cancel_req: bool = rt.active_procs[found_idx].cancel_requested
     let timed_out: bool = rt.active_procs[found_idx].timed_out
     let preview: String = rt.active_procs[found_idx].output_preview.clone()
 
-    var remaining: List<ActiveExec> = List<ActiveExec>.new()
-    var j: usize = 0
-    for j < rt.active_procs.len() {
-        if j != found_idx {
-            let item: ActiveExec = rt.active_procs[j]
-            remaining->push(
-                ActiveExec{
-                    handle_id: item.handle_id,
-                    exec_id: item.exec_id.clone(),
-                    pid: item.pid,
-                    started_at_ms: item.started_at_ms,
-                    timeout_ms: item.timeout_ms,
-                    grace_ms: item.grace_ms,
-                    cancel_requested: item.cancel_requested,
-                    timed_out: item.timed_out,
-                    term_sent: item.term_sent,
-                    term_sent_at_ms: item.term_sent_at_ms,
-                    kill_sent: item.kill_sent,
-                    output_preview: item.output_preview.clone(),
-                },
-            )
-        }
-        j += 1
-    }
-    rt.active_procs = own remaining
-    rt.active_executions = u64(rt.active_procs.len())
+    rt->remove_active_proc_at(found_idx)
+    rt->sync_lifecycle_work_counts()
 
     let final_state: ExecState = classify_exec_exit_state(
         cancel_req,
@@ -1267,19 +1462,36 @@ pub fn (rt: mut EngineRuntime)->shutdown_active_executions(srv: mut NetServer) {
     let now_ms: u64 = net_now_ms()
     var i: usize = 0
     for i < rt.active_procs.len() {
-        let fin: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
-            rt.active_procs[i].exec_id,
-            ExecState.Cancelled,
-            null,
-            null,
-            rt.active_procs[i].output_preview,
-            now_ms,
-        )
-        if fin.error != null {}
+        if rt.active_procs[i].is_turn {
+            let fin_t: TurnEventBundle!StoreError = rt.store->finish_turn_and_execution(
+                rt.active_procs[i].turn_id,
+                rt.active_procs[i].exec_id,
+                rt.active_procs[i].agent_id,
+                rt.active_procs[i].queue_item_id,
+                TurnState.Cancelled,
+                null,
+                null,
+                rt.active_procs[i].output_preview,
+                rt.active_procs[i].summary,
+                now_ms,
+            )
+            if fin_t.error != null {}
+        } else {
+            let fin: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
+                rt.active_procs[i].exec_id,
+                ExecState.Cancelled,
+                null,
+                null,
+                rt.active_procs[i].output_preview,
+                now_ms,
+            )
+            if fin.error != null {}
+        }
         i += 1
     }
     rt.active_procs = List<ActiveExec>.new()
     rt.active_executions = 0
+    rt->sync_lifecycle_work_counts()
 }
 
 // --- Embedded Control-Plane MCP (`POST /mcp/control`) ---
@@ -1485,6 +1697,7 @@ fn (rt: mut EngineRuntime)->handle_mcp_tool_call(
                 ),
             )
         }
+        McpTool.AqTurnReport => return rt->handle_mcp_turn_report(caller, id_raw, args_raw)
         McpTool.Unknown => {
             let nq: String = json_quote("unknown tool: ${name}")
             return http_outcome(mcp_tool_result(id_raw, true, "{\"error\":${nq}}"))
@@ -1606,7 +1819,7 @@ fn (rt: mut EngineRuntime)->handle_mcp_control(
             )
         }
         McpMethod.ToolsList => {
-            let tools_json = "{\"tools\":[{\"name\":\"aq_status\",\"description\":\"Return authenticated execution caller identity and engine status\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"aq_task_create\",\"description\":\"Create a persisted task validated by path_guard and dag_guard\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"},\"workspace_rel\":{\"type\":\"string\"},\"stay_count\":{\"type\":\"integer\"},\"leave_count\":{\"type\":\"integer\"},\"node_kind_tag\":{\"type\":\"integer\"}}}},{\"name\":\"aq_task_list\",\"description\":\"List all tasks persisted in SQLite WAL\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+            let tools_json = "{\"tools\":[{\"name\":\"aq_status\",\"description\":\"Return authenticated execution caller identity and engine status\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"aq_task_create\",\"description\":\"Create a persisted task validated by path_guard and dag_guard\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"},\"workspace_rel\":{\"type\":\"string\"},\"stay_count\":{\"type\":\"integer\"},\"leave_count\":{\"type\":\"integer\"},\"node_kind_tag\":{\"type\":\"integer\"}}}},{\"name\":\"aq_task_list\",\"description\":\"List all tasks persisted in SQLite WAL\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"aq_turn_report\",\"description\":\"Report progress for the caller's active running turn gated by aq_core report_gate\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"turn_id\"],\"properties\":{\"turn_id\":{\"type\":\"string\"},\"status\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}}}}]}"
             return http_outcome(jsonrpc_ok(id_raw, tools_json, null))
         }
         McpMethod.ToolsCall => {
@@ -1663,6 +1876,9 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_with_server(
     let xcsrf_sp: Span = find_http_header_span(bs, head_end, "x-aq-csrf".bytes())
     let lei_sp: Span = find_http_header_span(bs, head_end, "last-event-id".bytes())
     let cl_sp: Span = find_http_header_span(bs, head_end, "content-length".bytes())
+    let actor_kind_sp: Span = find_http_header_span(bs, head_end, "x-aq-actor-kind".bytes())
+    let actor_proj_sp: Span = find_http_header_span(bs, head_end, "x-aq-actor-project".bytes())
+    let actor_arch_sp: Span = find_http_header_span(bs, head_end, "x-aq-actor-archived".bytes())
 
     let empty_bs: []u8 = "".bytes()
     let host_bs: []u8
@@ -1993,6 +2209,93 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_with_server(
                 ),
             )
         }
+        HttpRoute.V1AgentQueue => {
+            let id_sp: Span = extract_agent_subroute_id_span(path_slice)
+            if !id_sp.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Agent not found"))
+            }
+            let agent_id: String = String.over(path_slice[id_sp.lo..<id_sp.hi]).clone()
+            if method == HttpMethod.Get {
+                return rt->handle_v1_agent_queue_get(agent_id)
+            }
+            var ak_opt: ?String = null
+            if actor_kind_sp.found && actor_kind_sp.lo < actor_kind_sp.hi {
+                ak_opt = String.over(bs[actor_kind_sp.lo..<actor_kind_sp.hi]).clone()
+            }
+            var ap_opt: ?String = null
+            if actor_proj_sp.found && actor_proj_sp.lo < actor_proj_sp.hi {
+                ap_opt = String.over(bs[actor_proj_sp.lo..<actor_proj_sp.hi]).clone()
+            }
+            let a_arch: bool = (
+                actor_arch_sp.found && is_truthy_header_val(bs[actor_arch_sp.lo..<actor_arch_sp.hi])
+            )
+            return rt->handle_v1_agent_queue_post(
+                agent_id,
+                body_str,
+                ak_opt,
+                ap_opt,
+                a_arch,
+                mut srv,
+            )
+        }
+        HttpRoute.V1AgentQueueItem => {
+            let id_sp: Span = extract_agent_subroute_id_span(path_slice)
+            let q_sp: Span = extract_agent_queue_item_id_span(path_slice)
+            if !id_sp.found || !q_sp.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Queue item not found"))
+            }
+            let agent_id: String = String.over(path_slice[id_sp.lo..<id_sp.hi]).clone()
+            let qid: String = String.over(path_slice[q_sp.lo..<q_sp.hi]).clone()
+            var ak_opt: ?String = null
+            if actor_kind_sp.found && actor_kind_sp.lo < actor_kind_sp.hi {
+                ak_opt = String.over(bs[actor_kind_sp.lo..<actor_kind_sp.hi]).clone()
+            }
+            var ap_opt: ?String = null
+            if actor_proj_sp.found && actor_proj_sp.lo < actor_proj_sp.hi {
+                ap_opt = String.over(bs[actor_proj_sp.lo..<actor_proj_sp.hi]).clone()
+            }
+            let a_arch: bool = (
+                actor_arch_sp.found && is_truthy_header_val(bs[actor_arch_sp.lo..<actor_arch_sp.hi])
+            )
+            return rt->handle_v1_agent_queue_delete(agent_id, qid, ak_opt, ap_opt, a_arch)
+        }
+        HttpRoute.V1AgentTurns => {
+            let id_sp: Span = extract_agent_subroute_id_span(path_slice)
+            if !id_sp.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Agent not found"))
+            }
+            let agent_id: String = String.over(path_slice[id_sp.lo..<id_sp.hi]).clone()
+            if method == HttpMethod.Get {
+                return rt->handle_v1_agent_turns_get(agent_id)
+            }
+            var ak_opt: ?String = null
+            if actor_kind_sp.found && actor_kind_sp.lo < actor_kind_sp.hi {
+                ak_opt = String.over(bs[actor_kind_sp.lo..<actor_kind_sp.hi]).clone()
+            }
+            var ap_opt: ?String = null
+            if actor_proj_sp.found && actor_proj_sp.lo < actor_proj_sp.hi {
+                ap_opt = String.over(bs[actor_proj_sp.lo..<actor_proj_sp.hi]).clone()
+            }
+            let a_arch: bool = (
+                actor_arch_sp.found && is_truthy_header_val(bs[actor_arch_sp.lo..<actor_arch_sp.hi])
+            )
+            return rt->handle_v1_agent_turns_post(
+                agent_id,
+                body_str,
+                ak_opt,
+                ap_opt,
+                a_arch,
+                mut srv,
+            )
+        }
+        HttpRoute.V1TurnDetail => {
+            let t_sp: Span = extract_turn_id_span(path_slice)
+            if !t_sp.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Turn not found"))
+            }
+            let turn_id: String = String.over(path_slice[t_sp.lo..<t_sp.hi]).clone()
+            return rt->handle_v1_turn_detail_get(turn_id)
+        }
         HttpRoute.McpControl => {
             let auth_str: String
             if auth_sp.found {
@@ -2059,10 +2362,13 @@ pub fn (rt: mut EngineRuntime)->dispatch_control_with_server(
         ControlOp.Stop => {
             let force_opt: ?bool = doc.get_bool("force")
             let force: bool = force_opt != null && force_opt
-            if should_confirm_stop(rt.active_executions, force) {
+            rt->sync_lifecycle_work_counts()
+            let stop_dec: LifecycleStopDecision = rt.lifecycle.lifecycle_request_stop(force)
+            if !stop_dec.should_stop || should_confirm_stop(rt.active_executions, force) {
                 let resp: String = "{\"ok\":false,\"error\":{\"code\":\"confirmation_required\",\"message\":\"active executions running\",\"retryable\":false,\"details\":{\"active_executions\":${rt.active_executions}}}}\n"
                 return ControlDispatchOutcome{ response_line: own resp, should_stop: false }
             }
+            rt.lifecycle.phase = stop_dec.next_phase
             return ControlDispatchOutcome{
                 response_line: "{\"ok\":true,\"error\":null}\n",
                 should_stop: true,

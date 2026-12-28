@@ -2440,6 +2440,14 @@ fn (unit: LoadedUnit).expr_reaches_fn(
             }
             return false
         }
+        checked::ExprKind.Variant => {
+            for f in unit.module.bodies.item_run(k.fields) {
+                if unit.expr_reaches_fn(f, target_row, mut visited) {
+                    return true
+                }
+            }
+            return false
+        }
         checked::ExprKind.ArrayLit => {
             for item in unit.module.bodies.item_run(k.items) {
                 if unit.expr_reaches_fn(item, target_row, mut visited) {
@@ -3288,6 +3296,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                         let pref: String = ctx->fresh("mut_${callee.name}_${mname}")
                         post_v = ctx->make_fresh_enum(
                             unit,
+                            contracts,
                             mty.type_raw,
                             mty.name,
                             mty.variant_count,
@@ -3399,6 +3408,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     let pref: String = ctx->fresh("call_${callee.name}")
                     ret_val = ctx->make_fresh_enum(
                         unit,
+                        contracts,
                         ret_ktype.type_raw,
                         ret_ktype.name,
                         ret_ktype.variant_count,
@@ -4622,14 +4632,23 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                             return Sval.Void
                         }
                         let fexprs: []checked::ExprId = unit.module.bodies.item_run(k.fields)
-                        var active_vals = List<ScalarVal>.new()
+                        var active_svals = List<Sval>.new()
+                        var active_vals = List<EnumPayloadVal>.new()
                         for fe in fexprs {
                             let fv: Sval = ctx->eval_expr(unit, contracts, fe, mut env)
                             if ctx.fail_kind != null {
                                 return Sval.Void
                             }
-                            let sc: ?ScalarVal = fv.to_scalar()
-                            if sc == null {
+                            ctx->check_sval_struct_invariants(
+                                unit,
+                                contracts,
+                                fv,
+                                env.path_cond,
+                                line,
+                                col,
+                            )
+                            let pv: ?EnumPayloadVal = fv.to_enum_payload()
+                            if pv == null {
                                 ctx->abort(
                                     VerdictKind.Unsupported,
                                     line,
@@ -4638,7 +4657,8 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                 )
                                 return Sval.Void
                             }
-                            active_vals->push(own sc)
+                            active_svals->push(own fv)
+                            active_vals->push(own pv)
                         }
                         for vf in vfields {
                             if vf.variant_idx == k.index {
@@ -4652,20 +4672,43 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                     )
                                     return Sval.Void
                                 }
+                                // Enforce payload integer range if declared kind differs.
+                                match vf.ty {
+                                    Ktype.Int => {
+                                        let asv: Sval = active_svals[idx].clone_val()
+                                        match asv {
+                                            Sval.Int => {
+                                                if asv.kind != vf.ty.kind {
+                                                    ctx->push_vc(
+                                                        "range",
+                                                        line,
+                                                        col,
+                                                        "enum payload `${ty.name}.${vf.name}` within `${vf.ty.kind.name()}` range",
+                                                        env.path_cond,
+                                                        vf.ty.kind.smt_in_range(asv.smt),
+                                                    )
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 payloads->push(
                                     EnumFieldVal{
                                         variant_idx: vf.variant_idx,
                                         field_idx: vf.field_idx,
                                         name: vf.name.clone(),
-                                        val: active_vals[idx].clone_scalar(),
+                                        val: active_vals[idx].clone_enum_payload(),
                                     },
                                 )
                             } else {
-                                let dsc: ?ScalarVal = ctx->make_dummy_scalar_field(
+                                let dval: ?EnumPayloadVal = ctx->make_dummy_enum_payload(
+                                    unit,
                                     vf.ty,
                                     "ev_${vf.variant_idx}_${vf.name}",
                                 )
-                                if dsc == null {
+                                if dval == null {
                                     ctx->abort(
                                         VerdictKind.Unsupported,
                                         line,
@@ -4679,7 +4722,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                         variant_idx: vf.variant_idx,
                                         field_idx: vf.field_idx,
                                         name: vf.name.clone(),
-                                        val: own dsc,
+                                        val: own dval,
                                     },
                                 )
                             }
@@ -5676,6 +5719,118 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                     }
                 }
             }
+            checked::PathStep.VariantField => {
+                let prev_ref: ?Sval = env.locals.get(a.local)
+                if prev_ref == null {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        a.loc.line,
+                        a.loc.col,
+                        "variant field assignment to uninitialized local",
+                    )
+                    return
+                }
+                let prev_obj: Sval = prev_ref.clone_val()
+                let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
+                if ctx.fail_kind != null {
+                    return
+                }
+                let latest_ref: ?Sval = env.locals.get(a.local)
+                if latest_ref == null {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        a.loc.line,
+                        a.loc.col,
+                        "variant field assignment target missing after RHS evaluation",
+                    )
+                    return
+                }
+                let latest_obj: Sval = latest_ref.clone_val()
+                let arm: checked::VariantArm = unit.module.bodies.arm(step.arm)
+                match latest_obj {
+                    Sval.Enum => {
+                        var pidx: ?usize = null
+                        for pi, pf in latest_obj.payloads {
+                            if pf.variant_idx == arm.index && pf.field_idx == step.index {
+                                pidx = pi
+                                break
+                            }
+                        }
+                        if pidx == null {
+                            ctx->abort(
+                                VerdictKind.Error,
+                                a.loc.line,
+                                a.loc.col,
+                                "enum `${latest_obj.type_name}` variant field not found for assignment",
+                            )
+                            return
+                        }
+                        var new_val: Sval = own rhs
+                        if a.op != null {
+                            var lhs_val: Sval = latest_obj.payloads[pidx].val.to_sval()
+                            match prev_obj {
+                                Sval.Enum => {
+                                    if pidx < prev_obj.payloads.len() {
+                                        lhs_val = prev_obj.payloads[pidx].val.to_sval()
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let aty: Ktype = unit.classify_type(a.type)
+                            new_val = ctx->eval_binop(
+                                a.op,
+                                lhs_val,
+                                new_val,
+                                aty,
+                                a.loc,
+                                env.path_cond,
+                            )
+                            if ctx.fail_kind != null {
+                                return
+                            }
+                        }
+                        let new_pv: ?EnumPayloadVal = new_val.to_enum_payload()
+                        if new_pv == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "unsupported enum variant field assignment value",
+                            )
+                            return
+                        }
+                        var updated_payloads: List<EnumFieldVal> = clone_enum_fields(
+                            latest_obj.payloads,
+                        )
+                        updated_payloads[pidx] = EnumFieldVal{
+                            variant_idx: updated_payloads[pidx].variant_idx,
+                            field_idx: updated_payloads[pidx].field_idx,
+                            name: updated_payloads[pidx].name.clone(),
+                            val: own new_pv,
+                        }
+                        env.locals->put(
+                            a.local,
+                            Sval.Enum{
+                                type_name: latest_obj.type_name.clone(),
+                                type_raw: latest_obj.type_raw,
+                                variant_count: latest_obj.variant_count,
+                                tag_smt: latest_obj.tag_smt.clone(),
+                                payloads: own updated_payloads,
+                            },
+                        )
+                        return
+                    }
+                    _ => {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            a.loc.line,
+                            a.loc.col,
+                            "variant field assignment on non-enum",
+                        )
+                        return
+                    }
+                }
+            }
             _ => {
                 ctx->abort(
                     VerdictKind.Unsupported,
@@ -5972,6 +6127,480 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                     _ => {}
                 }
             }
+            checked::PathStep.VariantField => {
+                let arm: checked::VariantArm = unit.module.bodies.arm(s0.arm)
+                match s1 {
+                    checked::PathStep.Field => {
+                        let prev_ref: ?Sval = env.locals.get(a.local)
+                        if prev_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "variant struct field assignment to uninitialized local",
+                            )
+                            return
+                        }
+                        let prev_obj: Sval = prev_ref.clone_val()
+                        let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        let latest_ref: ?Sval = env.locals.get(a.local)
+                        if latest_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "variant struct field target missing after RHS evaluation",
+                            )
+                            return
+                        }
+                        let latest_obj: Sval = latest_ref.clone_val()
+                        match latest_obj {
+                            Sval.Enum => {
+                                var pidx: ?usize = null
+                                for pi, pf in latest_obj.payloads {
+                                    if pf.variant_idx == arm.index && pf.field_idx == s0.index {
+                                        pidx = pi
+                                        break
+                                    }
+                                }
+                                if pidx == null {
+                                    ctx->abort(
+                                        VerdictKind.Error,
+                                        a.loc.line,
+                                        a.loc.col,
+                                        "enum `${latest_obj.type_name}` variant payload not found",
+                                    )
+                                    return
+                                }
+                                let pv: EnumPayloadVal = latest_obj.payloads[pidx].val.clone_enum_payload()
+                                match pv {
+                                    EnumPayloadVal.Struct => {
+                                        let fidx: usize = usize(s1.field)
+                                        if fidx >= pv.fields.len() {
+                                            ctx->abort(
+                                                VerdictKind.Error,
+                                                a.loc.line,
+                                                a.loc.col,
+                                                "variant struct field index out of range",
+                                            )
+                                            return
+                                        }
+                                        var new_val: Sval = own rhs
+                                        if a.op != null {
+                                            var lhs_fval: Sval = pv.fields[fidx].val.to_sval()
+                                            match prev_obj {
+                                                Sval.Enum => {
+                                                    if pidx < prev_obj.payloads.len() {
+                                                        let ppv: EnumPayloadVal = prev_obj.payloads[pidx].val.clone_enum_payload()
+                                                        match ppv {
+                                                            EnumPayloadVal.Struct => {
+                                                                if fidx < ppv.fields.len() {
+                                                                    lhs_fval = ppv.fields[fidx].val.to_sval()
+                                                                }
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                            let aty: Ktype = unit.classify_type(a.type)
+                                            new_val = ctx->eval_binop(
+                                                a.op,
+                                                lhs_fval,
+                                                new_val,
+                                                aty,
+                                                a.loc,
+                                                env.path_cond,
+                                            )
+                                            if ctx.fail_kind != null {
+                                                return
+                                            }
+                                        }
+                                        let new_sc: ?ScalarVal = new_val.to_scalar()
+                                        if new_sc == null {
+                                            ctx->abort(
+                                                VerdictKind.Unsupported,
+                                                a.loc.line,
+                                                a.loc.col,
+                                                "non-scalar field assignment inside enum payload struct",
+                                            )
+                                            return
+                                        }
+                                        var updated_fields: List<StructFieldVal> = clone_struct_fields(
+                                            pv.fields,
+                                        )
+                                        updated_fields[fidx] = StructFieldVal{
+                                            name: updated_fields[fidx].name.clone(),
+                                            val: own new_sc,
+                                        }
+                                        var updated_payloads: List<EnumFieldVal> = clone_enum_fields(
+                                            latest_obj.payloads,
+                                        )
+                                        updated_payloads[pidx] = EnumFieldVal{
+                                            variant_idx: updated_payloads[pidx].variant_idx,
+                                            field_idx: updated_payloads[pidx].field_idx,
+                                            name: updated_payloads[pidx].name.clone(),
+                                            val: EnumPayloadVal.Struct{
+                                                type_name: pv.type_name.clone(),
+                                                type_raw: pv.type_raw,
+                                                fields: own updated_fields,
+                                            },
+                                        }
+                                        env.locals->put(
+                                            a.local,
+                                            Sval.Enum{
+                                                type_name: latest_obj.type_name.clone(),
+                                                type_raw: latest_obj.type_raw,
+                                                variant_count: latest_obj.variant_count,
+                                                tag_smt: latest_obj.tag_smt.clone(),
+                                                payloads: own updated_payloads,
+                                            },
+                                        )
+                                        return
+                                    }
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            a.loc.line,
+                                            a.loc.col,
+                                            "field assignment on non-struct enum payload",
+                                        )
+                                        return
+                                    }
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    a.loc.line,
+                                    a.loc.col,
+                                    "variant field assignment on non-enum",
+                                )
+                                return
+                            }
+                        }
+                    }
+                    checked::PathStep.Item => {
+                        let prev_ref: ?Sval = env.locals.get(a.local)
+                        if prev_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "variant array element assignment to uninitialized local",
+                            )
+                            return
+                        }
+                        let idx_v: Sval = ctx->eval_expr(unit, contracts, s1.at.index, mut env)
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        let pre_rhs_ref: ?Sval = env.locals.get(a.local)
+                        if pre_rhs_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "variant array target missing after index evaluation",
+                            )
+                            return
+                        }
+                        let pre_rhs_obj: Sval = pre_rhs_ref.clone_val()
+                        let rhs: Sval = ctx->eval_expr(unit, contracts, a.value, mut env)
+                        if ctx.fail_kind != null {
+                            return
+                        }
+                        let latest_ref: ?Sval = env.locals.get(a.local)
+                        if latest_ref == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                a.loc.line,
+                                a.loc.col,
+                                "variant array target missing after RHS evaluation",
+                            )
+                            return
+                        }
+                        let latest_obj: Sval = latest_ref.clone_val()
+                        match latest_obj {
+                            Sval.Enum => {
+                                var pidx: ?usize = null
+                                for pi, pf in latest_obj.payloads {
+                                    if pf.variant_idx == arm.index && pf.field_idx == s0.index {
+                                        pidx = pi
+                                        break
+                                    }
+                                }
+                                if pidx == null {
+                                    ctx->abort(
+                                        VerdictKind.Error,
+                                        a.loc.line,
+                                        a.loc.col,
+                                        "enum `${latest_obj.type_name}` variant payload not found",
+                                    )
+                                    return
+                                }
+                                let pv: EnumPayloadVal = latest_obj.payloads[pidx].val.clone_enum_payload()
+                                match pv {
+                                    EnumPayloadVal.Scalar => {
+                                        match pv.val {
+                                            ScalarVal.Array => {
+                                                match idx_v {
+                                                    Sval.Int => {
+                                                        ctx->push_vc(
+                                                            "bounds",
+                                                            s1.at.loc.line,
+                                                            s1.at.loc.col,
+                                                            "0 <= index && index < ${pv.val.len}",
+                                                            env.path_cond,
+                                                            "(and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${pv.val.len}))",
+                                                        )
+                                                        var new_val: Sval = own rhs
+                                                        if a.op != null {
+                                                            var lhs_arr: String = pv.val.arr.clone()
+                                                            match pre_rhs_obj {
+                                                                Sval.Enum => {
+                                                                    if (
+                                                                        pidx
+                                                                        < pre_rhs_obj.payloads.len()
+                                                                    ) {
+                                                                        let ppv: EnumPayloadVal = pre_rhs_obj.payloads[pidx].val.clone_enum_payload()
+                                                                        match ppv {
+                                                                            EnumPayloadVal.Scalar => {
+                                                                                match ppv.val {
+                                                                                    ScalarVal.Array => {
+                                                                                        lhs_arr = ppv.val.arr.clone()
+                                                                                    }
+                                                                                    _ => {}
+                                                                                }
+                                                                            }
+                                                                            _ => {}
+                                                                        }
+                                                                    }
+                                                                }
+                                                                _ => {}
+                                                            }
+                                                            let sel: String = "(select ${lhs_arr} ${idx_v.smt})"
+                                                            let old_el: Sval
+                                                            match pv.val.elem {
+                                                                ElemType.Int => {
+                                                                    ctx.facts->push(
+                                                                        "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${pv.val.len})) ${pv.val.elem.kind.smt_in_range(sel)})",
+                                                                    )
+                                                                    let ov: String = ctx->bind_int(
+                                                                        "elem",
+                                                                        sel,
+                                                                    )
+                                                                    old_el = Sval.Int{
+                                                                        smt: own ov,
+                                                                        kind: pv.val.elem.kind,
+                                                                    }
+                                                                }
+                                                                ElemType.Bool => {
+                                                                    let ov: String = ctx->bind_bool(
+                                                                        "elem",
+                                                                        sel,
+                                                                    )
+                                                                    old_el = Sval.Bool{
+                                                                        smt: own ov,
+                                                                    }
+                                                                }
+                                                                ElemType.Float => {
+                                                                    let ov: String = ctx->bind_real(
+                                                                        "elem",
+                                                                        sel,
+                                                                    )
+                                                                    let ofv: String = ctx->fresh(
+                                                                        "elem_fin",
+                                                                    )
+                                                                    ctx.decls->push(
+                                                                        "(declare-const ${ofv} Bool)",
+                                                                    )
+                                                                    ctx.facts->push(
+                                                                        "(=> ${ofv} ${pv.val.elem.kind.smt_in_range(ov)})",
+                                                                    )
+                                                                    old_el = Sval.Float{
+                                                                        smt: own ov,
+                                                                        finite: own ofv,
+                                                                        kind: pv.val.elem.kind,
+                                                                    }
+                                                                }
+                                                                ElemType.Opaque => {
+                                                                    let ov: String = ctx->bind_opaque(
+                                                                        "elem",
+                                                                        sel,
+                                                                    )
+                                                                    old_el = Sval.Opaque{
+                                                                        smt: own ov,
+                                                                        type_raw: pv.val.elem.type_raw,
+                                                                    }
+                                                                }
+                                                            }
+                                                            let aty: Ktype = unit.classify_type(
+                                                                a.type,
+                                                            )
+                                                            new_val = ctx->eval_binop(
+                                                                a.op,
+                                                                old_el,
+                                                                new_val,
+                                                                aty,
+                                                                a.loc,
+                                                                env.path_cond,
+                                                            )
+                                                            if ctx.fail_kind != null {
+                                                                return
+                                                            }
+                                                        }
+                                                        let elem_sort: String = pv.val.elem.elem_type_smt_sort()
+                                                        let val_smt: String
+                                                        match pv.val.elem {
+                                                            ElemType.Int => {
+                                                                match new_val {
+                                                                    Sval.Int => {
+                                                                        val_smt = new_val.smt.clone()
+                                                                    }
+                                                                    _ => {
+                                                                        ctx->abort(
+                                                                            VerdictKind.Unsupported,
+                                                                            a.loc.line,
+                                                                            a.loc.col,
+                                                                            "non-integer element stored into enum payload array",
+                                                                        )
+                                                                        return
+                                                                    }
+                                                                }
+                                                            }
+                                                            ElemType.Bool => {
+                                                                match new_val {
+                                                                    Sval.Bool => {
+                                                                        val_smt = new_val.smt.clone()
+                                                                    }
+                                                                    _ => {
+                                                                        ctx->abort(
+                                                                            VerdictKind.Unsupported,
+                                                                            a.loc.line,
+                                                                            a.loc.col,
+                                                                            "non-bool element stored into enum payload array",
+                                                                        )
+                                                                        return
+                                                                    }
+                                                                }
+                                                            }
+                                                            ElemType.Float => {
+                                                                match new_val {
+                                                                    Sval.Float => {
+                                                                        val_smt = new_val.smt.clone()
+                                                                    }
+                                                                    _ => {
+                                                                        ctx->abort(
+                                                                            VerdictKind.Unsupported,
+                                                                            a.loc.line,
+                                                                            a.loc.col,
+                                                                            "non-float element stored into enum payload array",
+                                                                        )
+                                                                        return
+                                                                    }
+                                                                }
+                                                            }
+                                                            ElemType.Opaque => {
+                                                                match new_val {
+                                                                    Sval.Opaque => {
+                                                                        val_smt = new_val.smt.clone()
+                                                                    }
+                                                                    _ => {
+                                                                        ctx->abort(
+                                                                            VerdictKind.Unsupported,
+                                                                            a.loc.line,
+                                                                            a.loc.col,
+                                                                            "mismatched element stored into enum payload array",
+                                                                        )
+                                                                        return
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        let new_arr: String = ctx->bind_array(
+                                                            "earr",
+                                                            elem_sort,
+                                                            "(store ${pv.val.arr} ${idx_v.smt} ${val_smt})",
+                                                        )
+                                                        var updated_payloads: List<EnumFieldVal> = clone_enum_fields(
+                                                            latest_obj.payloads,
+                                                        )
+                                                        updated_payloads[pidx] = EnumFieldVal{
+                                                            variant_idx: updated_payloads[pidx].variant_idx,
+                                                            field_idx: updated_payloads[pidx].field_idx,
+                                                            name: updated_payloads[pidx].name.clone(),
+                                                            val: EnumPayloadVal.Scalar{
+                                                                val: ScalarVal.Array{
+                                                                    arr: own new_arr,
+                                                                    len: pv.val.len,
+                                                                    elem: pv.val.elem,
+                                                                },
+                                                            },
+                                                        }
+                                                        env.locals->put(
+                                                            a.local,
+                                                            Sval.Enum{
+                                                                type_name: latest_obj.type_name.clone(),
+                                                                type_raw: latest_obj.type_raw,
+                                                                variant_count: latest_obj.variant_count,
+                                                                tag_smt: latest_obj.tag_smt.clone(),
+                                                                payloads: own updated_payloads,
+                                                            },
+                                                        )
+                                                        return
+                                                    }
+                                                    _ => {
+                                                        ctx->abort(
+                                                            VerdictKind.Unsupported,
+                                                            s1.at.loc.line,
+                                                            s1.at.loc.col,
+                                                            "non-integer index in enum array assignment",
+                                                        )
+                                                        return
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                ctx->abort(
+                                                    VerdictKind.Unsupported,
+                                                    a.loc.line,
+                                                    a.loc.col,
+                                                    "element assignment on non-array enum payload",
+                                                )
+                                                return
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        ctx->abort(
+                                            VerdictKind.Unsupported,
+                                            a.loc.line,
+                                            a.loc.col,
+                                            "element assignment on non-array enum payload",
+                                        )
+                                        return
+                                    }
+                                }
+                            }
+                            _ => {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    a.loc.line,
+                                    a.loc.col,
+                                    "variant array assignment on non-enum",
+                                )
+                                return
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -6052,20 +6681,14 @@ fn (ctx: mut VerifierCtx)->exec_vir_return(
             let pv: ?Sval = env.locals.get(pi)
             if pv != null {
                 if ploc.by_ref && !ploc.read_only {
-                    match pv {
-                        Sval.Struct => {
-                            ctx->check_struct_invariants(
-                                unit,
-                                contracts,
-                                pv.type_name,
-                                pv,
-                                env.path_cond,
-                                loc.line,
-                                loc.col,
-                            )
-                        }
-                        _ => {}
-                    }
+                    ctx->check_sval_struct_invariants(
+                        unit,
+                        contracts,
+                        pv,
+                        env.path_cond,
+                        loc.line,
+                        loc.col,
+                    )
                 }
                 exit_params->put(own pname, pv.clone_val())
             }
@@ -6741,8 +7364,15 @@ pub fn (unit: LoadedUnit).verify_function(
                 entry_params->put(own pname, own sv)
             }
             Ktype.Enum => {
+                if (
+                    pty.has_payloads
+                    && unit.enum_has_payload_struct_invariants(contracts, pty.type_raw)
+                ) {
+                    has_struct_inv_assumptions = true
+                }
                 let sv: Sval = ctx->make_fresh_enum(
                     unit,
+                    contracts,
                     pty.type_raw,
                     pty.name,
                     pty.variant_count,
@@ -6757,6 +7387,40 @@ pub fn (unit: LoadedUnit).verify_function(
                 entry_params->put(own pname, own sv)
             }
             Ktype.Result => {
+                match pty.ok {
+                    ResPart.Struct => {
+                        let sc_ok: ?StructContracts = contracts.by_struct.get(pty.ok.name)
+                        if sc_ok != null && sc_ok.invariants.len() > 0 {
+                            has_struct_inv_assumptions = true
+                        }
+                    }
+                    ResPart.Enum => {
+                        if (
+                            pty.ok.has_payloads
+                            && unit.enum_has_payload_struct_invariants(contracts, pty.ok.type_raw)
+                        ) {
+                            has_struct_inv_assumptions = true
+                        }
+                    }
+                    _ => {}
+                }
+                match pty.err {
+                    ResPart.Struct => {
+                        let sc_err: ?StructContracts = contracts.by_struct.get(pty.err.name)
+                        if sc_err != null && sc_err.invariants.len() > 0 {
+                            has_struct_inv_assumptions = true
+                        }
+                    }
+                    ResPart.Enum => {
+                        if (
+                            pty.err.has_payloads
+                            && unit.enum_has_payload_struct_invariants(contracts, pty.err.type_raw)
+                        ) {
+                            has_struct_inv_assumptions = true
+                        }
+                    }
+                    _ => {}
+                }
                 let sv: Sval = ctx->make_fresh_result(
                     unit,
                     contracts,
@@ -6814,6 +7478,26 @@ pub fn (unit: LoadedUnit).verify_function(
                 entry_params->put(own pname, own sv)
             }
             Ktype.Optional => {
+                match pty.inner {
+                    OptInner.Struct => {
+                        let sc_in: ?StructContracts = contracts.by_struct.get(pty.inner.name)
+                        if sc_in != null && sc_in.invariants.len() > 0 {
+                            has_struct_inv_assumptions = true
+                        }
+                    }
+                    OptInner.Enum => {
+                        if (
+                            pty.inner.has_payloads
+                            && unit.enum_has_payload_struct_invariants(
+                                contracts,
+                                pty.inner.type_raw,
+                            )
+                        ) {
+                            has_struct_inv_assumptions = true
+                        }
+                    }
+                    _ => {}
+                }
                 let sv: Sval = ctx->make_fresh_opt(
                     unit,
                     contracts,
@@ -7054,20 +7738,14 @@ pub fn (unit: LoadedUnit).verify_function(
                 let pv: ?Sval = env.locals.get(pi)
                 if pv != null {
                     if ploc.by_ref && !ploc.read_only {
-                        match pv {
-                            Sval.Struct => {
-                                ctx->check_struct_invariants(
-                                    unit,
-                                    contracts,
-                                    pv.type_name,
-                                    pv,
-                                    env.path_cond,
-                                    end_ln ?? fn_line,
-                                    1,
-                                )
-                            }
-                            _ => {}
-                        }
+                        ctx->check_sval_struct_invariants(
+                            unit,
+                            contracts,
+                            pv,
+                            env.path_cond,
+                            end_ln ?? fn_line,
+                            1,
+                        )
                     }
                     exit_params->put(own pname, pv.clone_val())
                 }

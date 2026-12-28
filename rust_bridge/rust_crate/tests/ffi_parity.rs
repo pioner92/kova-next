@@ -1994,8 +1994,8 @@ fn abi_v15_batch13_bug_reports_errors_triggers_tasks_backlog_portraits_roles_fol
 fn abi_v16_batch14_checks_settle_incidents_wakes_and_updates() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 16);
-    assert_eq!(abi_version(), 16);
+    assert_eq!(EXPECTED_ABI_VERSION, 17);
+    assert_eq!(abi_version(), 17);
 
     // Batch 10 / 11 updates (#140, #141)
     let lf = team_step_check_limits_flags(4, false, false, false, true, false, None, None);
@@ -2080,4 +2080,93 @@ fn abi_v16_batch14_checks_settle_incidents_wakes_and_updates() {
     assert!(!wake_begins_at_once(true, 1, true, false));
     assert!(wake_is_wanted_since(false, false, 0, true, None, 100, 50));
     assert!(!wake_is_wanted_since(false, false, 20, true, None, 100, 50));
+}
+
+#[test]
+fn batch15_abi_v17_parity() {
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert_eq!(EXPECTED_ABI_VERSION, 17);
+
+    assert!(aq_kova_bridge::delegation_state_is_final(6));
+    assert_eq!(aq_kova_bridge::delegation_state_next_mask(0, 0), 62);
+    assert_eq!(aq_kova_bridge::delegation_state_next_mask(2, 1), 256);
+    assert_eq!(aq_kova_bridge::epic_run_free_places(3, 1), 2);
+    assert_eq!(aq_kova_bridge::epic_run_how_long_minutes(60_001, 0), 2);
+    assert!(aq_kova_bridge::epic_ticket_activity_is_live(3));
+    assert!(aq_kova_bridge::epic_word_is_epic_token(b"epics"));
+    assert_eq!(
+        aq_kova_bridge::session_fork_begins_with(true, true, false, true, true, true),
+        1
+    );
+    assert!(aq_kova_bridge::session_lineage_is_successor(0));
+    assert!(aq_kova_bridge::team_scope_valid(2, false, true));
+    assert_eq!(
+        aq_kova_bridge::team_run_spend_shown_cents(100, 5_000_000_000, 100, false),
+        101
+    );
+    assert_eq!(aq_kova_bridge::team_flag_text_bool_tag(b"TrUe"), 1);
+    assert!(aq_kova_bridge::team_lead_calls_person(
+        true, false, 1, 1000, 601_000
+    ));
+    assert_eq!(
+        aq_kova_bridge::team_lint_header_flags(true, true, 0, 0, 11),
+        15
+    );
+    assert!(aq_kova_bridge::team_warn_shared_tree_needed(2));
+    assert_eq!(aq_kova_bridge::team_flag_command_kind(b"mcp.team_save"), 1);
+    assert_eq!(aq_kova_bridge::notice_utf16_len_verdict(300), 1);
+    assert_eq!(aq_kova_bridge::notice_setting_key_tag(b"quiet_hours"), 10);
+    assert!(aq_kova_bridge::setup_encoded_path_key_valid(b"x:deadBEEF"));
+    assert!(aq_kova_bridge::setup_ledger_is_fresh_clean(
+        true, false, false, false, false, 0, 0, 0
+    ));
+    assert_eq!(
+        aq_kova_bridge::backlog_why_not_next(false, true, false, false, false, false),
+        2
+    );
+    assert_eq!(
+        aq_kova_bridge::backlog_responsible_role(true, false, true, false),
+        1
+    );
+    assert_eq!(
+        aq_kova_bridge::trigger_stands_still(false, true, 500, 499),
+        2
+    );
+    assert!(aq_kova_bridge::trigger_built_in_field_editable(b"schedule"));
+    assert_eq!(aq_kova_bridge::trigger_filter_operator(b"startsWith"), 3);
+    assert_eq!(
+        aq_kova_bridge::mcp_server_name_check(b"AgentsQuarters_x"),
+        2
+    );
+    assert_eq!(aq_kova_bridge::knowledge_working_dir_check(b"a/../b"), 3);
+    assert!(aq_kova_bridge::lesson_review_line_valid(160, false));
+    assert_eq!(
+        aq_kova_bridge::ops_code_end_of_text(br#"abc\"def"#, b'"', true),
+        3
+    );
+    assert_eq!(
+        aq_kova_bridge::ops_code_end_of_text(br#"abc"def"#, b'"', false),
+        3
+    );
+    assert!(aq_kova_bridge::ops_cut_has_sealed_token(
+        b"tok eyJabcdefghij.0123456789abcdef.sig"
+    ));
+    assert!(aq_kova_bridge::ops_key_block_is_header(
+        b"Proc-Type: 4,ENCRYPTED"
+    ));
+    assert!(aq_kova_bridge::ops_named_is_simple_placeholder(b"$DB_PASS"));
+    assert!(aq_kova_bridge::ops_telling_has_login(
+        b"postgres://u:p@host/db"
+    ));
+    assert_eq!(
+        aq_kova_bridge::wake_batch_report_deadline(true, 1000, 2999, 1, false),
+        3000
+    );
+    assert_eq!(
+        aq_kova_bridge::project_folder_claim_strength(true, false, true),
+        4
+    );
+    assert!(aq_kova_bridge::kept_out_contains_not_kept(
+        b"a (not kept) b"
+    ));
 }

@@ -1016,7 +1016,67 @@ static bool aq_env_key_excluded(const char *entry) {
         strncmp(entry, "AQ_EXEC_TOKEN=", 14) == 0
         || strncmp(entry, "AQ_ENGINE_URL=", 14) == 0
         || strncmp(entry, "AQ_EXECUTION_ID=", 16) == 0
+        || strncmp(entry, "AQ_TURN_ID=", 11) == 0
+        || strncmp(entry, "AQ_AGENT_ID=", 12) == 0
+        || strncmp(entry, "AQ_PROMPT=", 10) == 0
     );
+}
+
+static bool aq_resolve_executable_path(const char *cmd, char *out, size_t out_cap) {
+    if (cmd == NULL || cmd[0] == '\0' || out == NULL || out_cap == 0) {
+        return false;
+    }
+    if (strchr(cmd, '/') != NULL) {
+        struct stat st;
+        if (stat(cmd, &st) != 0 || S_ISDIR(st.st_mode) || access(cmd, X_OK) != 0) {
+            return false;
+        }
+        size_t len = strlen(cmd);
+        if (len + 1U > out_cap) {
+            return false;
+        }
+        memcpy(out, cmd, len + 1U);
+        return true;
+    }
+    const char *path_env = getenv("PATH");
+    if (path_env == NULL || path_env[0] == '\0') {
+        path_env = "/usr/bin:/bin";
+    }
+    const char *p = path_env;
+    while (*p != '\0') {
+        const char *colon = strchr(p, ':');
+        size_t dlen = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+        char dir_buf[PATH_MAX];
+        if (dlen == 0) {
+            dir_buf[0] = '.';
+            dir_buf[1] = '\0';
+        } else if (dlen < sizeof(dir_buf)) {
+            memcpy(dir_buf, p, dlen);
+            dir_buf[dlen] = '\0';
+        } else {
+            if (colon == NULL) {
+                break;
+            }
+            p = colon + 1;
+            continue;
+        }
+        char cand[PATH_MAX];
+        if (aq_join_path(dir_buf, cmd, cand, sizeof(cand))) {
+            struct stat st;
+            if (stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) && access(cand, X_OK) == 0) {
+                size_t clen = strlen(cand);
+                if (clen + 1U <= out_cap) {
+                    memcpy(out, cand, clen + 1U);
+                    return true;
+                }
+            }
+        }
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+    return false;
 }
 
 static char **aq_get_environ(void) {
@@ -1385,6 +1445,341 @@ int32_t aq_net_proc_spawn(
     free(url_kv);
     free(id_kv);
     free(child_envp);
+
+    srv->next_proc_handle++;
+    if (srv->next_proc_handle == 0) {
+        srv->next_proc_handle = 1;
+    }
+    AqProcSlot *slot = &srv->procs[free_idx];
+    slot->active = true;
+    slot->handle_id = srv->next_proc_handle;
+    slot->pid = pid;
+    slot->stdout_fd = out_pipe[0];
+    slot->stderr_fd = err_pipe[0];
+    slot->exited = false;
+    slot->exit_code = -1;
+    slot->signal_num = 0;
+
+    if (handle_out != NULL) {
+        *handle_out = slot->handle_id;
+    }
+    if (pid_out != NULL) {
+        *pid_out = (uint32_t)pid;
+    }
+    return AQ_PROC_SPAWN_OK;
+}
+
+int32_t aq_net_proc_spawn_turn(
+    AqNetServer *srv,
+    const uint8_t *cmd,
+    size_t cmd_len,
+    const uint8_t *args_nul,
+    size_t args_nul_len,
+    size_t argc_extra,
+    const uint8_t *workspace_root,
+    size_t workspace_root_len,
+    const uint8_t *cwd_rel,
+    size_t cwd_rel_len,
+    const uint8_t *exec_id,
+    size_t exec_id_len,
+    const uint8_t *exec_token,
+    size_t exec_token_len,
+    const uint8_t *engine_url,
+    size_t engine_url_len,
+    const uint8_t *turn_id,
+    size_t turn_id_len,
+    const uint8_t *agent_id,
+    size_t agent_id_len,
+    const uint8_t *prompt,
+    size_t prompt_len,
+    uint64_t *handle_out,
+    uint32_t *pid_out
+) {
+    if (handle_out != NULL) {
+        *handle_out = 0;
+    }
+    if (pid_out != NULL) {
+        *pid_out = 0;
+    }
+    if (srv == NULL) {
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+
+    int free_idx = -1;
+    for (int i = 0; i < AQ_MAX_PROCS; i++) {
+        if (!srv->procs[i].active) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx < 0) {
+        return AQ_PROC_SPAWN_FULL;
+    }
+
+    if (argc_extra > AQ_MAX_TURN_ARGS || prompt_len > AQ_MAX_PROMPT_BYTES) {
+        return AQ_PROC_SPAWN_INVALID_INPUT;
+    }
+    if (prompt_len > 0 && (prompt == NULL || memchr(prompt, 0, prompt_len) != NULL)) {
+        return AQ_PROC_SPAWN_INVALID_INPUT;
+    }
+
+    char cmd_buf[AQ_MAX_CMD_BUF];
+    char root_buf[AQ_MAX_PATH_BUF];
+    char cwd_buf[AQ_MAX_PATH_BUF];
+    char id_buf[AQ_MAX_EXEC_ID_BUF];
+    char tok_buf[AQ_MAX_TOKEN_BUF];
+    char url_buf[AQ_MAX_URL_BUF];
+    char turn_buf[AQ_MAX_EXEC_ID_BUF];
+    char agent_buf[AQ_MAX_EXEC_ID_BUF];
+    char target_real[PATH_MAX];
+    char exec_path[PATH_MAX];
+
+    if (!aq_copy_cstr(cmd, cmd_len, cmd_buf, sizeof(cmd_buf))
+        || !aq_copy_cstr(workspace_root, workspace_root_len, root_buf, sizeof(root_buf))
+        || !aq_copy_cstr(exec_id, exec_id_len, id_buf, sizeof(id_buf))
+        || !aq_copy_cstr(exec_token, exec_token_len, tok_buf, sizeof(tok_buf))
+        || !aq_copy_cstr(engine_url, engine_url_len, url_buf, sizeof(url_buf))
+        || !aq_copy_cstr(turn_id, turn_id_len, turn_buf, sizeof(turn_buf))
+        || !aq_copy_cstr(agent_id, agent_id_len, agent_buf, sizeof(agent_buf))) {
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_INVALID_INPUT;
+    }
+
+    if (cwd_rel_len == 0) {
+        cwd_buf[0] = '.';
+        cwd_buf[1] = '\0';
+    } else if (!aq_copy_cstr(cwd_rel, cwd_rel_len, cwd_buf, sizeof(cwd_buf))) {
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_INVALID_CWD;
+    }
+
+    if (!aq_resolve_cwd_in_root(root_buf, cwd_buf, target_real, sizeof(target_real))) {
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_INVALID_CWD;
+    }
+
+    char *args_copy = NULL;
+    char *direct_argv[AQ_MAX_TURN_ARGS + 2];
+    char *shell_argv[4];
+    char **chosen_argv = NULL;
+    const char *chosen_exec = NULL;
+
+    if (argc_extra == 0) {
+        shell_argv[0] = (char *)"/bin/sh";
+        shell_argv[1] = (char *)"-c";
+        shell_argv[2] = cmd_buf;
+        shell_argv[3] = NULL;
+        chosen_argv = shell_argv;
+        chosen_exec = "/bin/sh";
+    } else {
+        if (args_nul == NULL || args_nul_len == 0) {
+            aq_secure_zero(tok_buf, sizeof(tok_buf));
+            return AQ_PROC_SPAWN_INVALID_INPUT;
+        }
+        if (!aq_resolve_executable_path(cmd_buf, exec_path, sizeof(exec_path))) {
+            aq_secure_zero(tok_buf, sizeof(tok_buf));
+            return AQ_PROC_SPAWN_INVALID_INPUT;
+        }
+        args_copy = (char *)malloc(args_nul_len + 1U);
+        if (args_copy == NULL) {
+            aq_secure_zero(tok_buf, sizeof(tok_buf));
+            return AQ_PROC_SPAWN_SYS_ERR;
+        }
+        memcpy(args_copy, args_nul, args_nul_len);
+        args_copy[args_nul_len] = '\0';
+
+        direct_argv[0] = cmd_buf;
+        size_t pos = 0;
+        for (size_t ai = 0; ai < argc_extra; ai++) {
+            if (pos >= args_nul_len) {
+                free(args_copy);
+                aq_secure_zero(tok_buf, sizeof(tok_buf));
+                return AQ_PROC_SPAWN_INVALID_INPUT;
+            }
+            direct_argv[ai + 1U] = args_copy + pos;
+            void *z = memchr(args_copy + pos, 0, args_nul_len - pos);
+            if (z == NULL) {
+                free(args_copy);
+                aq_secure_zero(tok_buf, sizeof(tok_buf));
+                return AQ_PROC_SPAWN_INVALID_INPUT;
+            }
+            pos = (size_t)((char *)z - args_copy) + 1U;
+        }
+        direct_argv[argc_extra + 1U] = NULL;
+        chosen_argv = direct_argv;
+        chosen_exec = exec_path;
+    }
+
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        free(args_copy);
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        free(args_copy);
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+    aq_set_cloexec(out_pipe[0]);
+    aq_set_cloexec(out_pipe[1]);
+    aq_set_cloexec(err_pipe[0]);
+    aq_set_cloexec(err_pipe[1]);
+    if (!aq_set_nonblock(out_pipe[0]) || !aq_set_nonblock(err_pipe[0])) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        free(args_copy);
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+
+    char **parent_env = aq_get_environ();
+    size_t env_count = 0;
+    if (parent_env != NULL) {
+        for (size_t i = 0; parent_env[i] != NULL; i++) {
+            if (!aq_env_key_excluded(parent_env[i])) {
+                env_count++;
+            }
+        }
+    }
+
+    size_t tok_kv_len = 14U + strlen(tok_buf) + 1U;
+    size_t url_kv_len = 14U + strlen(url_buf) + 1U;
+    size_t id_kv_len = 16U + strlen(id_buf) + 1U;
+    size_t turn_kv_len = 11U + strlen(turn_buf) + 1U;
+    size_t agent_kv_len = 12U + strlen(agent_buf) + 1U;
+    size_t prompt_kv_len = 10U + prompt_len + 1U;
+
+    char *tok_kv = (char *)malloc(tok_kv_len);
+    char *url_kv = (char *)malloc(url_kv_len);
+    char *id_kv = (char *)malloc(id_kv_len);
+    char *turn_kv = (char *)malloc(turn_kv_len);
+    char *agent_kv = (char *)malloc(agent_kv_len);
+    char *prompt_kv = (char *)malloc(prompt_kv_len);
+    char **child_envp = (char **)calloc(env_count + 7U, sizeof(char *));
+    if (tok_kv == NULL || url_kv == NULL || id_kv == NULL || turn_kv == NULL
+        || agent_kv == NULL || prompt_kv == NULL || child_envp == NULL) {
+        if (tok_kv != NULL) {
+            aq_secure_zero(tok_kv, tok_kv_len);
+            free(tok_kv);
+        }
+        free(url_kv);
+        free(id_kv);
+        free(turn_kv);
+        free(agent_kv);
+        free(prompt_kv);
+        free(child_envp);
+        free(args_copy);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        aq_secure_zero(tok_buf, sizeof(tok_buf));
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+
+    snprintf(tok_kv, tok_kv_len, "AQ_EXEC_TOKEN=%s", tok_buf);
+    snprintf(url_kv, url_kv_len, "AQ_ENGINE_URL=%s", url_buf);
+    snprintf(id_kv, id_kv_len, "AQ_EXECUTION_ID=%s", id_buf);
+    snprintf(turn_kv, turn_kv_len, "AQ_TURN_ID=%s", turn_buf);
+    snprintf(agent_kv, agent_kv_len, "AQ_AGENT_ID=%s", agent_buf);
+    memcpy(prompt_kv, "AQ_PROMPT=", 10U);
+    if (prompt_len > 0) {
+        memcpy(prompt_kv + 10U, prompt, prompt_len);
+    }
+    prompt_kv[10U + prompt_len] = '\0';
+    aq_secure_zero(tok_buf, sizeof(tok_buf));
+
+    size_t epos = 0;
+    if (parent_env != NULL) {
+        for (size_t i = 0; parent_env[i] != NULL; i++) {
+            if (!aq_env_key_excluded(parent_env[i])) {
+                child_envp[epos++] = parent_env[i];
+            }
+        }
+    }
+    child_envp[epos++] = tok_kv;
+    child_envp[epos++] = url_kv;
+    child_envp[epos++] = id_kv;
+    child_envp[epos++] = turn_kv;
+    child_envp[epos++] = agent_kv;
+    child_envp[epos++] = prompt_kv;
+    child_envp[epos] = NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        aq_secure_zero(tok_kv, tok_kv_len);
+        free(tok_kv);
+        free(url_kv);
+        free(id_kv);
+        free(turn_kv);
+        free(agent_kv);
+        free(prompt_kv);
+        free(child_envp);
+        free(args_copy);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return AQ_PROC_SPAWN_SYS_ERR;
+    }
+
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        } else {
+            close(STDIN_FILENO);
+        }
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+
+        if (srv->lock_fd > STDERR_FILENO) {
+            close(srv->lock_fd);
+        }
+        if (srv->unix_fd > STDERR_FILENO) {
+            close(srv->unix_fd);
+        }
+        if (srv->tcp_fd > STDERR_FILENO) {
+            close(srv->tcp_fd);
+        }
+        for (int fd = 3; fd < 1024; fd++) {
+            close(fd);
+        }
+
+        if (chdir(target_real) != 0) {
+            _exit(126);
+        }
+        execve(chosen_exec, chosen_argv, child_envp);
+        _exit(127);
+    }
+
+    (void)setpgid(pid, pid);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    aq_secure_zero(tok_kv, tok_kv_len);
+    free(tok_kv);
+    free(url_kv);
+    free(id_kv);
+    free(turn_kv);
+    free(agent_kv);
+    free(prompt_kv);
+    free(child_envp);
+    free(args_copy);
 
     srv->next_proc_handle++;
     if (srv->next_proc_handle == 0) {

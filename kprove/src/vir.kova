@@ -1229,7 +1229,47 @@ fn (unit: LoadedUnit).format_expr_brief(
         }
         checked::ExprKind.Field => {
             let o: String = unit.format_expr_brief(body, ex.kind.object, depth + 1)
+            if ex.kind.arm != null {
+                let arm: checked::VariantArm = unit.module.bodies.arm(ex.kind.arm)
+                let obj_e: checked::Expr = unit.module.bodies.expr(ex.kind.object)
+                let fname: ?String = unit.enum_variant_field_name(
+                    obj_e.type.word(),
+                    arm.index,
+                    ex.kind.index,
+                )
+                if fname != null {
+                    return "${o}.@v${arm.index}.${fname}"
+                }
+                return "${o}.@v${arm.index}.#${ex.kind.index}"
+            }
             return "${o}.#${ex.kind.index}"
+        }
+        checked::ExprKind.Variant => {
+            let ename: String = short_type_name(unit.type_name(ex.type))
+            let vname: String = (
+                unit.enum_variant_name(ex.type.word(), ex.kind.index) ?? "v${ex.kind.index}"
+            )
+            let fids: []checked::ExprId = unit.module.bodies.item_run(ex.kind.fields)
+            if fids.len() == 0 {
+                return "${ename}.${vname}"
+            }
+            var out = "${ename}.${vname}{"
+            for fi, fid in fids {
+                if fi > 0 {
+                    out->append(", ")
+                }
+                let fn_opt: ?String = unit.enum_variant_field_name(
+                    ex.type.word(),
+                    ex.kind.index,
+                    u32(fi),
+                )
+                if fn_opt != null {
+                    out->append("${fn_opt}: ")
+                }
+                out->append(unit.format_expr_brief(body, fid, depth + 1))
+            }
+            out->append("}")
+            return out
         }
         checked::ExprKind.ListIndex => {
             let t: String = unit.format_expr_brief(body, ex.kind.object, depth + 1)
@@ -1302,6 +1342,11 @@ pub fn (vf: VirFunction).format_dump(unit: LoadedUnit, bound: BoundContracts) St
                                 is_f = true
                                 target_suffix = ".#${stp.field}"
                             }
+                            checked::PathStep.VariantField => {
+                                is_f = true
+                                let arm: checked::VariantArm = unit.module.bodies.arm(stp.arm)
+                                target_suffix = ".@v${arm.index}.#${stp.index}"
+                            }
                             checked::PathStep.Item => {
                                 is_e = true
                                 target_suffix = "[${unit.format_expr_brief(body, stp.at.index, 0)}]"
@@ -1319,6 +1364,21 @@ pub fn (vf: VirFunction).format_dump(unit: LoadedUnit, bound: BoundContracts) St
                                         is_f = true
                                         is_e = true
                                         target_suffix = ".#${s0.field}[${unit.format_expr_brief(body, s1.at.index, 0)}]"
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            checked::PathStep.VariantField => {
+                                let arm: checked::VariantArm = unit.module.bodies.arm(s0.arm)
+                                match s1 {
+                                    checked::PathStep.Field => {
+                                        is_f = true
+                                        target_suffix = ".@v${arm.index}.#${s0.index}.#${s1.field}"
+                                    }
+                                    checked::PathStep.Item => {
+                                        is_f = true
+                                        is_e = true
+                                        target_suffix = ".@v${arm.index}.#${s0.index}[${unit.format_expr_brief(body, s1.at.index, 0)}]"
                                     }
                                     _ => {}
                                 }

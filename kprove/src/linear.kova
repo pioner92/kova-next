@@ -113,6 +113,16 @@ fn (unit: LoadedUnit).must_consume_name_depth(
             }
         }
     }
+    if decl.variants != null && decl.interface_ == null && decl.c_record == null {
+        for v in unit.module.variant_run(decl.variants) {
+            for fld in unit.module.field_run(v.fields) {
+                let sub: ?String = unit.must_consume_name_depth(bound, fld.type, depth + 1)
+                if sub != null {
+                    return sname
+                }
+            }
+        }
+    }
     return null
 }
 
@@ -295,6 +305,22 @@ fn (unit: LoadedUnit).lin_expr(
                     ctx->consume_local(direct, mut st, k.loc.line, k.loc.col)
                 } else {
                     unit.lin_expr(bound, mut ctx, f, mut st, k.loc.line)
+                }
+            }
+        }
+        checked::ExprKind.Variant => {
+            var vline: u32 = line
+            var vcol: u32 = col
+            if k.loc != null {
+                vline = k.loc.line
+                vcol = k.loc.col
+            }
+            for f in unit.module.bodies.item_run(k.fields) {
+                let direct: ?u32 = unit.extract_direct_local(f)
+                if direct != null && ctx.tracked.contains(direct) {
+                    ctx->consume_local(direct, mut st, vline, vcol)
+                } else {
+                    unit.lin_expr(bound, mut ctx, f, mut st, vline)
                 }
             }
         }

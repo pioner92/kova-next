@@ -249,6 +249,78 @@ pub fn (srv: mut NetServer)->proc_spawn(
 
 //@ effects c
 #c(never_blocks)
+pub fn (srv: mut NetServer)->proc_spawn_turn(
+    cmd: String,
+    args_nul: []u8,
+    argc_extra: usize,
+    workspace_root: String,
+    cwd_rel: String,
+    exec_id: String,
+    exec_token: String,
+    engine_url: String,
+    turn_id: String,
+    agent_id: String,
+    prompt: String,
+) ProcSpawnResult!ProcSpawnError {
+    if srv.raw == null {
+        return ProcSpawnError.SupervisorUnavailable
+    }
+    let cmd_bs: []u8 = cmd.bytes()
+    let root_bs: []u8 = workspace_root.bytes()
+    let cwd_bs: []u8 = cwd_rel.bytes()
+    let id_bs: []u8 = exec_id.bytes()
+    let tok_bs: []u8 = exec_token.bytes()
+    let url_bs: []u8 = engine_url.bytes()
+    let turn_bs: []u8 = turn_id.bytes()
+    let agent_bs: []u8 = agent_id.bytes()
+    let prompt_bs: []u8 = prompt.bytes()
+    if (
+        cmd_bs.len() == 0
+        || root_bs.len() == 0
+        || id_bs.len() == 0
+        || tok_bs.len() == 0
+        || url_bs.len() == 0
+        || turn_bs.len() == 0
+        || agent_bs.len() == 0
+    ) {
+        return ProcSpawnError.InvalidInput
+    }
+    var handle_id: u64 = 0
+    var pid: u32 = 0
+    let rc: i32 = c::aq_net_proc_spawn_turn(
+        srv.raw,
+        cmd_bs,
+        cmd_bs.len(),
+        args_nul,
+        args_nul.len(),
+        argc_extra,
+        root_bs,
+        root_bs.len(),
+        cwd_bs,
+        cwd_bs.len(),
+        id_bs,
+        id_bs.len(),
+        tok_bs,
+        tok_bs.len(),
+        url_bs,
+        url_bs.len(),
+        turn_bs,
+        turn_bs.len(),
+        agent_bs,
+        agent_bs.len(),
+        prompt_bs,
+        prompt_bs.len(),
+        mut handle_id,
+        mut pid,
+    )
+    if rc != c::AQ_PROC_SPAWN_OK || handle_id == 0 || pid == 0 {
+        return map_proc_spawn_error(rc)
+    }
+    return ProcSpawnResult{ handle_id: handle_id, pid: pid }
+}
+
+//@ effects c
+#c(never_blocks)
 pub fn (srv: mut NetServer)->proc_signal_group(handle_id: u64, use_sigkill: bool) bool {
     if srv.raw == null || handle_id == 0 {
         return false
