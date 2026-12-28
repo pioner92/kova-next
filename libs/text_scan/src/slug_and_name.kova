@@ -1,0 +1,382 @@
+//! Zero-allocation column slug/icon/name helpers and folder-setup validation primitives.
+//!
+//! Ported from `crates/core/src/backlog/columns.rs` and `crates/core/src/backlog/folder_setup.rs`.
+//! Every function here is `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, has zero `requires`
+//! on `pub fn` (0 new `--audit-callers` audits), and is SMT-verified by `kprove` (Z3 + cvc5).
+
+pub const MAX_SETUP_COMMAND_CHARS: usize = 4000
+
+pub const SETUP_CMD_OK: u8 = 0
+pub const SETUP_CMD_EMPTY_WORKSPACE: u8 = 1
+pub const SETUP_CMD_CONTAINS_NUL: u8 = 2
+pub const SETUP_CMD_TOO_LONG: u8 = 3
+
+/// Exact byte-slice equality helper for short literal matching.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn eq_bytes_lit(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Returns the first index in `bs` that is not ASCII whitespace (`32` or `9..=13`), or `bs.len()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= bs.len()
+fn trim_ascii_start(bs: []u8) usize {
+    let n: usize = bs.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && is_ascii_ws(bs[lo]) {
+        lo += 1
+    }
+    return lo
+}
+
+/// Returns the exclusive end index after trimming trailing ASCII whitespace (`32` or `9..=13`)
+/// in `bs[lo..]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires lo <= bs.len()
+//@ ensures lo <= result && result <= bs.len()
+fn trim_ascii_end(bs: []u8, lo: usize) usize {
+    var hi: usize = bs.len()
+    //@ invariant lo <= hi && hi <= bs.len()
+    //@ decreases hi - lo
+    for hi > lo && is_ascii_ws(bs[hi - 1]) {
+        hi -= 1
+    }
+    return hi
+}
+
+/// Generates a column slug base key into `out`, matching `backlog/columns.rs::free_key`.
+/// Every ASCII alphanumeric byte (`0-9`, `A-Z`, `a-z`) is lowercased; every other byte
+/// (including UTF-8 >= 0x80) acts as separator `_`. Consecutive separators collapse into a single
+/// `_`; leading and trailing `_` (including at `cap = min(max_len, out.len())`) are omitted.
+/// Returns written length (`0..=cap`). Caller falls back to `"column"` when `result == 0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= max_len && result <= out.len()
+pub fn slugify_ascii_key_into(name: []u8, max_len: usize, out: mut []u8) usize {
+    let cap: usize
+    if max_len < out.len() {
+        cap = max_len
+    } else {
+        cap = out.len()
+    }
+    if cap == 0 {
+        return 0
+    }
+    let n: usize = name.len()
+    var i: usize = 0
+    var w: usize = 0
+    var need_sep: bool = false
+    //@ invariant i <= n && w <= cap && cap <= max_len && cap <= out.len()
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = name[i]
+        if is_ascii_alnum(b) {
+            if need_sep {
+                if cap - w < 2 {
+                    break
+                }
+                out[w] = 95
+                out[w + 1] = to_ascii_lower(b)
+                w += 2
+                need_sep = false
+            } else {
+                if w >= cap {
+                    break
+                }
+                out[w] = to_ascii_lower(b)
+                w += 1
+            }
+        } else if w > 0 {
+            need_sep = true
+        }
+        i += 1
+    }
+    return w
+}
+
+/// Returns `true` iff every byte in `path` is ASCII alphanumeric or one of `.` (46), `_` (95),
+/// `-` (45), `/` (47). Empty slice returns `true`, matching `folder_setup.rs::suggest_setup_command`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures path.len() == 0 ==> result
+pub fn is_plain_env_file_path(path: []u8) bool {
+    let n: usize = path.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = path[i]
+        if !(is_ascii_alnum(b) || b == 46 || b == 95 || b == 45 || b == 47) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Validates a folder setup command entry, matching `folder_setup.rs::validate_setup_commands`.
+/// Returns:
+/// - `1` (EmptyWorkspace) if `ws_id` is empty or contains only ASCII whitespace (`32` or `9..=13`)
+/// - `2` (ContainsNul) if `cmd` contains byte `0` (NUL)
+/// - `3` (TooLong) if `count_utf8_scalars(cmd, 0, cmd.len()) > 4000`
+/// - `0` (Ok) otherwise
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures ws_id.len() == 0 ==> result == 1
+pub fn validate_setup_command_bytes(ws_id: []u8, cmd: []u8) u8 {
+    let wn: usize = ws_id.len()
+    var has_ws_char: bool = false
+    var wi: usize = 0
+    //@ invariant wi <= wn
+    //@ invariant wn == 0 ==> !has_ws_char
+    //@ decreases wn - wi
+    for wi < wn {
+        if !is_ascii_ws(ws_id[wi]) {
+            has_ws_char = true
+            break
+        }
+        wi += 1
+    }
+    if !has_ws_char {
+        return SETUP_CMD_EMPTY_WORKSPACE
+    }
+    let cn: usize = cmd.len()
+    var ci: usize = 0
+    //@ invariant ci <= cn
+    //@ decreases cn - ci
+    for ci < cn {
+        if cmd[ci] == 0 {
+            return SETUP_CMD_CONTAINS_NUL
+        }
+        ci += 1
+    }
+    if count_utf8_scalars(cmd, 0, cn) > MAX_SETUP_COMMAND_CHARS {
+        return SETUP_CMD_TOO_LONG
+    }
+    return SETUP_CMD_OK
+}
+
+/// Trims leading and trailing ASCII whitespace (`32` or `9..=13`) from `a` and `b`,
+/// then compares them ASCII case-insensitively with zero heap allocations.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn eq_trimmed_ascii_ci(a: []u8, b: []u8) bool {
+    let a_lo: usize = trim_ascii_start(a)
+    let a_hi: usize = trim_ascii_end(a, a_lo)
+    let b_lo: usize = trim_ascii_start(b)
+    let b_hi: usize = trim_ascii_end(b, b_lo)
+    let a_len: usize = a_hi - a_lo
+    let b_len: usize = b_hi - b_lo
+    if a_len != b_len {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= a_len
+    //@ decreases a_len - i
+    for i < a_len {
+        if to_ascii_lower(a[a_lo + i]) != to_ascii_lower(b[b_lo + i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Collapses runs of ASCII whitespace (`32` or `9..=13`) into a single ASCII space (`32`),
+/// trimming leading and trailing whitespace, writing the normalized bytes into `out`.
+/// Returns `0` if `out.len() < raw.len()`; otherwise returns the written length (`<= raw.len()`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out.len() < raw.len() ==> result == 0
+//@ ensures result <= raw.len() && result <= out.len()
+pub fn normalize_ascii_ws_into(raw: []u8, out: mut []u8) usize {
+    let n: usize = raw.len()
+    if out.len() < n {
+        return 0
+    }
+    var i: usize = 0
+    var w: usize = 0
+    var need_space: bool = false
+    //@ invariant i <= n && w <= i
+    //@ invariant need_space ==> w < i
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = raw[i]
+        if is_ascii_ws(b) {
+            if w > 0 {
+                need_space = true
+            }
+        } else {
+            if need_space {
+                out[w] = 32
+                out[w + 1] = b
+                w += 2
+                need_space = false
+            } else {
+                out[w] = b
+                w += 1
+            }
+        }
+        i += 1
+    }
+    return w
+}
+
+/// Returns `true` iff `slug` equals one of the 5 built-in column slugs:
+/// `"todo"`, `"in_progress"`, `"pending"`, `"in_review"`, or `"done"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (slug.len() < 4 || slug.len() > 11) ==> !result
+pub fn is_builtin_column_slug(slug: []u8) bool {
+    let n: usize = slug.len()
+    if n == 4 {
+        let c0: u8 = slug[0]
+        if c0 == 116 {
+            return eq_bytes_lit(slug, "todo".bytes())
+        }
+        if c0 == 100 {
+            return eq_bytes_lit(slug, "done".bytes())
+        }
+        return false
+    }
+    if n == 7 {
+        return eq_bytes_lit(slug, "pending".bytes())
+    }
+    if n == 9 {
+        return eq_bytes_lit(slug, "in_review".bytes())
+    }
+    if n == 11 {
+        return eq_bytes_lit(slug, "in_progress".bytes())
+    }
+    return false
+}
+
+/// Returns `true` iff `icon` equals one of the 28 exact `COLUMN_ICONS` from `backlog/columns.rs`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (icon.len() < 3 || icon.len() > 9) ==> !result
+pub fn is_valid_column_icon(icon: []u8) bool {
+    let n: usize = icon.len()
+    if n < 3 || n > 9 {
+        return false
+    }
+    let c0: u8 = icon[0]
+    if n == 3 {
+        if c0 == 98 {
+            return eq_bytes_lit(icon, "bug".bytes()) || eq_bytes_lit(icon, "box".bytes())
+        }
+        if c0 == 101 {
+            return eq_bytes_lit(icon, "eye".bytes())
+        }
+        if c0 == 103 {
+            return eq_bytes_lit(icon, "git".bytes())
+        }
+        if c0 == 112 {
+            return eq_bytes_lit(icon, "pin".bytes())
+        }
+        return false
+    }
+    if n == 4 {
+        if c0 == 98 {
+            return eq_bytes_lit(icon, "bolt".bytes()) || eq_bytes_lit(icon, "bulb".bytes())
+        }
+        if c0 == 99 {
+            return eq_bytes_lit(icon, "chat".bytes())
+        }
+        if c0 == 101 {
+            return eq_bytes_lit(icon, "edit".bytes())
+        }
+        if c0 == 104 {
+            return eq_bytes_lit(icon, "hand".bytes())
+        }
+        if c0 == 112 {
+            return eq_bytes_lit(icon, "play".bytes())
+        }
+        if c0 == 116 {
+            return eq_bytes_lit(icon, "tool".bytes()) || eq_bytes_lit(icon, "team".bytes())
+        }
+        return false
+    }
+    if n == 5 {
+        if c0 == 99 {
+            return eq_bytes_lit(icon, "check".bytes()) || eq_bytes_lit(icon, "clock".bytes())
+        }
+        if c0 == 102 {
+            return eq_bytes_lit(icon, "flask".bytes())
+        }
+        if c0 == 103 {
+            return eq_bytes_lit(icon, "globe".bytes())
+        }
+        if c0 == 112 {
+            return eq_bytes_lit(icon, "pause".bytes())
+        }
+        if c0 == 114 {
+            return eq_bytes_lit(icon, "robot".bytes())
+        }
+        if c0 == 115 {
+            return eq_bytes_lit(icon, "scale".bytes())
+        }
+        return false
+    }
+    if n == 6 {
+        if c0 == 108 {
+            return eq_bytes_lit(icon, "layers".bytes())
+        }
+        if c0 == 115 {
+            return eq_bytes_lit(icon, "shield".bytes()) || eq_bytes_lit(icon, "search".bytes())
+        }
+        return false
+    }
+    if n == 7 {
+        if c0 == 98 {
+            return eq_bytes_lit(icon, "backlog".bytes())
+        }
+        if c0 == 112 {
+            return eq_bytes_lit(icon, "palette".bytes())
+        }
+        return false
+    }
+    if n == 8 {
+        if c0 == 100 {
+            return eq_bytes_lit(icon, "document".bytes())
+        }
+        return false
+    }
+    if c0 == 104 {
+        return eq_bytes_lit(icon, "hourglass".bytes())
+    }
+    if c0 == 109 {
+        return eq_bytes_lit(icon, "megaphone".bytes())
+    }
+    return false
+}

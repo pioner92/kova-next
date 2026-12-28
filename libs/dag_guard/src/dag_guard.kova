@@ -1,0 +1,209 @@
+//! Verified zero-allocation graph topology planning, branch-decision classification,
+//! reopen target validation, bounded planning limits, and CSR reachability primitives.
+//!
+//! Mirrors `crates/core/src/teams/planner.rs`, `crates/core/src/teams/planner_frontier.rs`,
+//! and `crates/core/src/teams/linter_reopen.rs` with zero heap allocation and full Z3+cvc5
+//! panic-freedom, termination, and specification proofs.
+
+import std
+
+/// Bounded work budget for graph planning so pathological graphs fail closed cleanly.
+pub const MAX_PLAN_WORK_UNITS: usize = 10000
+
+/// Maximum distinct synthetic-frontier certification contexts explored per graph plan.
+pub const MAX_FRONTIER_CONTEXTS: usize = 256
+
+/// Maximum distinct terminal exit sets allowed per private branch lane.
+pub const MAX_EXIT_SETS_PER_LANE: usize = 64
+
+/// Maximum distinct promoted frontier union products computed for a split certificate.
+pub const MAX_FRONTIER_UNION_PRODUCTS: usize = 256
+
+/// Classification of a single routing decision leaving a node inside a private branch interior.
+pub enum BranchDecisionVerdict implements std::Equality {
+    /// Decision leaves no runnable targets (`stay_count == 0 && leave_count == 0`, e.g., End).
+    OkTerminate,
+    /// Decision stays strictly inside the current branch with a single next step.
+    OkStay,
+    /// Decision exits the private interior cleanly to one or more boundary/forced targets.
+    OkLeave,
+    /// Rejected: decision splits work inside an already-open branch (`stay > 1` or mixed stay/leave).
+    BranchSplits,
+}
+
+/// Consumes `units` from `remaining` planning work budget, returning `null` if exhausted.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures units > remaining ==> result == null
+//@ ensures units <= remaining ==> result == remaining - units
+pub fn plan_budget_consume(remaining: usize, units: usize) ?usize {
+    if units > remaining {
+        return null
+    }
+    return remaining - units
+}
+
+/// Classifies a private-branch routing decision by its `(stay_count, leave_count)` target counts.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (stay_count > 1 || (stay_count > 0 && leave_count > 0)) ==> result == BranchDecisionVerdict.BranchSplits
+//@ ensures (stay_count == 1 && leave_count == 0) ==> result == BranchDecisionVerdict.OkStay
+//@ ensures (stay_count == 0 && leave_count > 0) ==> result == BranchDecisionVerdict.OkLeave
+//@ ensures (stay_count == 0 && leave_count == 0) ==> result == BranchDecisionVerdict.OkTerminate
+pub fn classify_branch_decision(stay_count: usize, leave_count: usize) BranchDecisionVerdict {
+    if stay_count > 1 || (stay_count > 0 && leave_count > 0) {
+        return BranchDecisionVerdict.BranchSplits
+    }
+    if stay_count == 1 {
+        return BranchDecisionVerdict.OkStay
+    }
+    if leave_count > 0 {
+        return BranchDecisionVerdict.OkLeave
+    }
+    return BranchDecisionVerdict.OkTerminate
+}
+
+/// Returns `true` iff `kind_tag` denotes a runnable work node (`1 = Agent`, `2 = Await`).
+/// Node kind tags: `0 = Start`, `1 = Agent`, `2 = Await`, `3 = Group`, `4 = End`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 1 || kind_tag == 2)
+pub fn is_work_node_kind_tag(kind_tag: u8) bool {
+    return kind_tag == 1 || kind_tag == 2
+}
+
+/// Returns `true` iff `kind_tag` is a valid reopen exit target (`1 = Agent`, `2 = Await`, `4 = End`),
+/// excluding `0 = Start`, `3 = Group`, and out-of-range tags.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 1 || kind_tag == 2 || kind_tag == 4)
+pub fn is_valid_reopen_exit_target_tag(kind_tag: u8) bool {
+    return kind_tag == 1 || kind_tag == 2 || kind_tag == 4
+}
+
+/// Returns `true` iff inserting an exit set into a lane is permitted within `MAX_EXIT_SETS_PER_LANE`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (already_contains || current_len < MAX_EXIT_SETS_PER_LANE)
+pub fn check_exit_set_limit(current_len: usize, already_contains: bool) bool {
+    return already_contains || current_len < MAX_EXIT_SETS_PER_LANE
+}
+
+/// Returns `true` iff inserting a frontier union product is permitted within `MAX_FRONTIER_UNION_PRODUCTS`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (already_contains || current_len < MAX_FRONTIER_UNION_PRODUCTS)
+pub fn check_frontier_union_limit(current_len: usize, already_contains: bool) bool {
+    return already_contains || current_len < MAX_FRONTIER_UNION_PRODUCTS
+}
+
+/// Returns `true` iff the visited synthetic-frontier context count is within `MAX_FRONTIER_CONTEXTS`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (visited_len <= MAX_FRONTIER_CONTEXTS)
+pub fn check_frontier_contexts_limit(visited_len: usize) bool {
+    return visited_len <= MAX_FRONTIER_CONTEXTS
+}
+
+/// Verified zero-allocation bounded BFS stopping at `stop_mask` over a CSR graph.
+///
+/// Clears `out_visited[0..<num_nodes]` and `out_hits[0..<num_nodes]` before traversing from `start`.
+/// Returns:
+/// - `>= 0`: remaining work budget on successful completion.
+/// - `-1`: work budget exhausted before traversal finished.
+/// - `-2`: invalid arguments or malformed CSR offsets/indices.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -2
+//@ ensures result <= 1000000
+pub fn bfs_reach_csr(
+    num_nodes: usize,
+    row_ptr: []usize,
+    col_idx: []usize,
+    start: usize,
+    stop_mask: []u8,
+    queue_buf: mut []usize,
+    out_visited: mut []u8,
+    out_hits: mut []u8,
+    budget: usize,
+) i64 {
+    if (
+        num_nodes == 0
+        || start >= num_nodes
+        || row_ptr.len() <= num_nodes
+        || stop_mask.len() < num_nodes
+        || queue_buf.len() < num_nodes
+        || out_visited.len() < num_nodes
+        || out_hits.len() < num_nodes
+        || budget > 1000000
+    ) {
+        return -2
+    }
+    var ci: usize = 0
+    //@ invariant ci <= num_nodes
+    //@ decreases num_nodes - ci
+    for ci < num_nodes {
+        out_visited[ci] = 0
+        out_hits[ci] = 0
+        ci += 1
+    }
+    if stop_mask[start] != 0 {
+        out_hits[start] = 1
+        return i64(budget)
+    }
+    out_visited[start] = 1
+    queue_buf[0] = start
+    var q_head: usize = 0
+    var q_tail: usize = 1
+    var rem: usize = budget
+    //@ invariant q_head <= q_tail && q_tail <= num_nodes && rem <= budget
+    //@ decreases num_nodes - q_head
+    for q_head < q_tail {
+        if rem == 0 {
+            return -1
+        }
+        rem -= 1
+        let cur: usize = queue_buf[q_head]
+        q_head += 1
+        if cur >= num_nodes {
+            return -2
+        }
+        let e_lo: usize = row_ptr[cur]
+        let e_hi: usize = row_ptr[cur + 1]
+        if e_lo > e_hi || e_hi > col_idx.len() {
+            return -2
+        }
+        var ei: usize = e_lo
+        //@ invariant e_lo <= ei && ei <= e_hi && q_head <= q_tail && q_tail <= num_nodes && rem <= budget
+        //@ decreases e_hi - ei
+        for ei < e_hi {
+            if rem == 0 {
+                return -1
+            }
+            rem -= 1
+            let nxt: usize = col_idx[ei]
+            if nxt >= num_nodes {
+                return -2
+            }
+            if stop_mask[nxt] != 0 {
+                out_hits[nxt] = 1
+            } else if out_visited[nxt] == 0 {
+                out_visited[nxt] = 1
+                if q_tail < num_nodes {
+                    queue_buf[q_tail] = nxt
+                    q_tail += 1
+                }
+            }
+            ei += 1
+        }
+    }
+    return i64(rem)
+}

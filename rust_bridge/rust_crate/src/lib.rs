@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 9;
+pub const EXPECTED_ABI_VERSION: u32 = 10;
 
 mod ffi {
     use std::ffi::c_char;
@@ -482,6 +482,124 @@ mod ffi {
             out_num: *mut u64,
             out_num_len: usize,
         ) -> bool;
+
+        pub fn aq_bridge_slugify_ascii_key_into(
+            name: *const u8,
+            name_len: usize,
+            max_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_is_plain_env_file_path(path: *const u8, path_len: usize) -> bool;
+        pub fn aq_bridge_validate_setup_command(
+            ws_id: *const u8,
+            ws_id_len: usize,
+            cmd: *const u8,
+            cmd_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_eq_trimmed_ascii_ci(
+            a: *const u8,
+            a_len: usize,
+            b: *const u8,
+            b_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_normalize_ascii_ws_into(
+            raw: *const u8,
+            raw_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_is_builtin_column_slug(slug: *const u8, slug_len: usize) -> bool;
+        pub fn aq_bridge_is_valid_column_icon(icon: *const u8, icon_len: usize) -> bool;
+
+        pub fn aq_bridge_dag_plan_budget_consume(
+            remaining: usize,
+            units: usize,
+            out_next: *mut usize,
+            out_next_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_dag_classify_branch_decision(stay_count: usize, leave_count: usize) -> u8;
+        pub fn aq_bridge_dag_is_work_node_kind(kind_tag: u8) -> bool;
+        pub fn aq_bridge_dag_is_valid_reopen_target(kind_tag: u8) -> bool;
+        pub fn aq_bridge_dag_check_exit_set_limit(
+            current_len: usize,
+            already_contains: bool,
+        ) -> bool;
+        pub fn aq_bridge_dag_check_frontier_union_limit(
+            current_len: usize,
+            already_contains: bool,
+        ) -> bool;
+        pub fn aq_bridge_dag_check_frontier_contexts_limit(visited_len: usize) -> bool;
+        pub fn aq_bridge_dag_bfs_reach_csr(
+            num_nodes: usize,
+            row_ptr: *const usize,
+            row_ptr_len: usize,
+            col_idx: *const usize,
+            col_idx_len: usize,
+            start: usize,
+            stop_mask: *const u8,
+            stop_mask_len: usize,
+            queue_buf: *mut usize,
+            queue_buf_len: usize,
+            out_visited: *mut u8,
+            out_visited_len: usize,
+            out_hits: *mut u8,
+            out_hits_len: usize,
+            budget: usize,
+        ) -> i64;
+
+        pub fn aq_bridge_ticket_is_reviewed_by(
+            in_review: bool,
+            reviewer_matches_principal: bool,
+        ) -> bool;
+        pub fn aq_bridge_ticket_is_with_another(
+            in_review: bool,
+            reviewer_matches_principal: bool,
+            has_worker: bool,
+            worker_matches_agent: bool,
+            ticket_has_team_run: bool,
+            team_run_matches: bool,
+        ) -> bool;
+        pub fn aq_bridge_select_agent_ticket_source(
+            has_unfinished_taken: bool,
+            has_turn: bool,
+            turn_is_running: bool,
+            turn_has_ticket: bool,
+            turn_with_another: bool,
+            has_made_for: bool,
+            made_for_with_another: bool,
+        ) -> u8;
+        pub fn aq_bridge_has_work_type(kind_tag: u8) -> bool;
+        pub fn aq_bridge_select_work_type(
+            kind_tag: u8,
+            ticket_has_type: bool,
+            has_named: bool,
+        ) -> u8;
+        pub fn aq_bridge_setup_state_flags(state_tag: u8) -> u8;
+        pub fn aq_bridge_setup_note_kind(state_tag: u8, writer_epoch_open: bool) -> u8;
+        pub fn aq_bridge_classify_setup_reason(has_nonblank_output: bool, uses_secrets: bool)
+            -> u8;
+        pub fn aq_bridge_refuse_one_more_assistant(others: usize) -> bool;
+        pub fn aq_bridge_refuse_return_assistant(name_taken: bool, at_work_count: usize) -> u8;
+        pub fn aq_bridge_compare_assistant_standing(
+            a_main: bool,
+            a_has_ans: bool,
+            a_ans_ms: u64,
+            a_created_ms: u64,
+            b_main: bool,
+            b_has_ans: bool,
+            b_ans_ms: u64,
+            b_created_ms: u64,
+        ) -> i8;
+        pub fn aq_bridge_is_valid_quota_poll_interval(secs: u64) -> bool;
+        pub fn aq_bridge_window_pin_matches(
+            pin_has_window_id: bool,
+            window_id_matches: bool,
+            scope_label_matches: bool,
+            scope_label_count: usize,
+        ) -> bool;
+        pub fn aq_bridge_can_add_custom_column(custom_count: usize) -> bool;
+        pub fn aq_bridge_check_column_name_len(char_count: usize) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -2637,6 +2755,421 @@ pub fn parse_list_version_number(version: &str, name: &str, current_version: u64
         )
     };
     ok.then_some(out[0])
+}
+
+/// Single-pass column key slugifier into caller buffer `out` (`text_scan::slugify_ascii_key_into`).
+pub fn slugify_ascii_key_into(name: &str, max_len: usize, out: &mut [u8]) -> usize {
+    let b = name.as_bytes();
+    unsafe {
+        ffi::aq_bridge_slugify_ascii_key_into(
+            b.as_ptr(),
+            b.len(),
+            max_len,
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    }
+}
+
+/// Plain env-file path predicate (`text_scan::is_plain_env_file_path`).
+pub fn is_plain_env_file_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    unsafe { ffi::aq_bridge_is_plain_env_file_path(b.as_ptr(), b.len()) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupCommandVerdict {
+    Ok = 0,
+    EmptyWorkspace = 1,
+    ContainsNul = 2,
+    TooLong = 3,
+}
+
+/// Setup command validator (`text_scan::validate_setup_command_bytes`).
+pub fn validate_setup_command(ws_id: &str, cmd: &str) -> SetupCommandVerdict {
+    let wb = ws_id.as_bytes();
+    let cb = cmd.as_bytes();
+    match unsafe {
+        ffi::aq_bridge_validate_setup_command(wb.as_ptr(), wb.len(), cb.as_ptr(), cb.len())
+    } {
+        0 => SetupCommandVerdict::Ok,
+        1 => SetupCommandVerdict::EmptyWorkspace,
+        2 => SetupCommandVerdict::ContainsNul,
+        _ => SetupCommandVerdict::TooLong,
+    }
+}
+
+/// Zero-allocation trimmed ASCII case-insensitive equality (`text_scan::eq_trimmed_ascii_ci`).
+pub fn eq_trimmed_ascii_ci(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    unsafe { ffi::aq_bridge_eq_trimmed_ascii_ci(ab.as_ptr(), ab.len(), bb.as_ptr(), bb.len()) }
+}
+
+/// Zero-allocation ASCII whitespace collapser into `out` (`text_scan::normalize_ascii_ws_into`).
+pub fn normalize_ascii_ws_into(raw: &str, out: &mut [u8]) -> usize {
+    let b = raw.as_bytes();
+    unsafe {
+        ffi::aq_bridge_normalize_ascii_ws_into(b.as_ptr(), b.len(), out.as_mut_ptr(), out.len())
+    }
+}
+
+/// Built-in backlog column slug check (`todo`, `in_progress`, `pending`, `in_review`, `done`).
+pub fn is_builtin_column_slug(slug: &str) -> bool {
+    let b = slug.as_bytes();
+    unsafe { ffi::aq_bridge_is_builtin_column_slug(b.as_ptr(), b.len()) }
+}
+
+/// Valid backlog column icon check (all 28 `COLUMN_ICONS`).
+pub fn is_valid_column_icon(icon: &str) -> bool {
+    let b = icon.as_bytes();
+    unsafe { ffi::aq_bridge_is_valid_column_icon(b.as_ptr(), b.len()) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchDecisionVerdict {
+    OkTerminate = 0,
+    OkStay = 1,
+    OkLeave = 2,
+    BranchSplits = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamNodeKindTag {
+    Start = 0,
+    Agent = 1,
+    Await = 2,
+    Group = 3,
+    End = 4,
+}
+
+/// Bounded planning work-budget deduction (`dag_guard::plan_budget_consume`).
+pub fn dag_plan_budget_consume(remaining: usize, units: usize) -> Option<usize> {
+    let mut out = [0usize; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_dag_plan_budget_consume(remaining, units, out.as_mut_ptr(), out.len())
+    };
+    ok.then_some(out[0])
+}
+
+/// Private-branch routing decision classifier (`dag_guard::classify_branch_decision`).
+pub fn dag_classify_branch_decision(
+    stay_count: usize,
+    leave_count: usize,
+) -> BranchDecisionVerdict {
+    match unsafe { ffi::aq_bridge_dag_classify_branch_decision(stay_count, leave_count) } {
+        0 => BranchDecisionVerdict::OkTerminate,
+        1 => BranchDecisionVerdict::OkStay,
+        2 => BranchDecisionVerdict::OkLeave,
+        _ => BranchDecisionVerdict::BranchSplits,
+    }
+}
+
+/// Runnable team work node kind (`Agent` or `Await`).
+pub fn dag_is_work_node_kind(kind: TeamNodeKindTag) -> bool {
+    unsafe { ffi::aq_bridge_dag_is_work_node_kind(kind as u8) }
+}
+
+/// Valid reopen exit target kind (`Agent`, `Await`, or `End`).
+pub fn dag_is_valid_reopen_target(kind: TeamNodeKindTag) -> bool {
+    unsafe { ffi::aq_bridge_dag_is_valid_reopen_target(kind as u8) }
+}
+
+/// Exit-set capacity check (`MAX_EXIT_SETS_PER_LANE = 64`).
+pub fn dag_check_exit_set_limit(current_len: usize, already_contains: bool) -> bool {
+    unsafe { ffi::aq_bridge_dag_check_exit_set_limit(current_len, already_contains) }
+}
+
+/// Frontier union product capacity check (`MAX_FRONTIER_UNION_PRODUCTS = 256`).
+pub fn dag_check_frontier_union_limit(current_len: usize, already_contains: bool) -> bool {
+    unsafe { ffi::aq_bridge_dag_check_frontier_union_limit(current_len, already_contains) }
+}
+
+/// Synthetic frontier context capacity check (`MAX_FRONTIER_CONTEXTS = 256`).
+pub fn dag_check_frontier_contexts_limit(visited_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_dag_check_frontier_contexts_limit(visited_len) }
+}
+
+/// Zero-allocation bounded CSR BFS reachability kernel (`dag_guard::bfs_reach_csr`).
+#[allow(clippy::too_many_arguments)]
+pub fn dag_bfs_reach_csr(
+    num_nodes: usize,
+    row_ptr: &[usize],
+    col_idx: &[usize],
+    start: usize,
+    stop_mask: &[u8],
+    queue_buf: &mut [usize],
+    out_visited: &mut [u8],
+    out_hits: &mut [u8],
+    budget: usize,
+) -> i64 {
+    unsafe {
+        ffi::aq_bridge_dag_bfs_reach_csr(
+            num_nodes,
+            row_ptr.as_ptr(),
+            row_ptr.len(),
+            col_idx.as_ptr(),
+            col_idx.len(),
+            start,
+            stop_mask.as_ptr(),
+            stop_mask.len(),
+            queue_buf.as_mut_ptr(),
+            queue_buf.len(),
+            out_visited.as_mut_ptr(),
+            out_visited.len(),
+            out_hits.as_mut_ptr(),
+            out_hits.len(),
+            budget,
+        )
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTicketSource {
+    None = 0,
+    Taken = 1,
+    Turn = 2,
+    MadeFor = 3,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkTypeChoice {
+    None = 0,
+    FromTicket = 1,
+    FromNamed = 2,
+}
+
+/// `agent_ticket::is_reviewed_by`.
+pub fn ticket_is_reviewed_by(in_review: bool, reviewer_matches_principal: bool) -> bool {
+    unsafe { ffi::aq_bridge_ticket_is_reviewed_by(in_review, reviewer_matches_principal) }
+}
+
+/// `agent_ticket::is_with_another`.
+pub fn ticket_is_with_another(
+    in_review: bool,
+    reviewer_matches_principal: bool,
+    has_worker: bool,
+    worker_matches_agent: bool,
+    ticket_has_team_run: bool,
+    team_run_matches: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_ticket_is_with_another(
+            in_review,
+            reviewer_matches_principal,
+            has_worker,
+            worker_matches_agent,
+            ticket_has_team_run,
+            team_run_matches,
+        )
+    }
+}
+
+/// `agent_ticket::ticket_of_agent` source selector.
+#[allow(clippy::too_many_arguments)]
+pub fn select_agent_ticket_source(
+    has_unfinished_taken: bool,
+    has_turn: bool,
+    turn_is_running: bool,
+    turn_has_ticket: bool,
+    turn_with_another: bool,
+    has_made_for: bool,
+    made_for_with_another: bool,
+) -> AgentTicketSource {
+    match unsafe {
+        ffi::aq_bridge_select_agent_ticket_source(
+            has_unfinished_taken,
+            has_turn,
+            turn_is_running,
+            turn_has_ticket,
+            turn_with_another,
+            has_made_for,
+            made_for_with_another,
+        )
+    } {
+        1 => AgentTicketSource::Taken,
+        2 => AgentTicketSource::Turn,
+        3 => AgentTicketSource::MadeFor,
+        _ => AgentTicketSource::None,
+    }
+}
+
+/// `agent_ticket::has_work_type`.
+pub fn has_work_type(kind: AgentKind) -> bool {
+    unsafe { ffi::aq_bridge_has_work_type(kind as u8) }
+}
+
+/// `agent_ticket::work_type_of_agent` selector.
+pub fn select_work_type(kind: AgentKind, ticket_has_type: bool, has_named: bool) -> WorkTypeChoice {
+    match unsafe { ffi::aq_bridge_select_work_type(kind as u8, ticket_has_type, has_named) } {
+        1 => WorkTypeChoice::FromTicket,
+        2 => WorkTypeChoice::FromNamed,
+        _ => WorkTypeChoice::None,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupStateTag {
+    None = 0,
+    Waiting = 1,
+    Running = 2,
+    Ready = 3,
+    Failed = 4,
+    Interrupted = 5,
+    AsIs = 6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupStateFlags {
+    pub is_going_on: bool,
+    pub is_undecided: bool,
+    pub is_usable: bool,
+}
+
+/// G-21 `SetupState` flags (`is_going_on`, `is_undecided`, `is_usable`).
+pub fn setup_state_flags(state: SetupStateTag) -> SetupStateFlags {
+    let bits = unsafe { ffi::aq_bridge_setup_state_flags(state as u8) };
+    SetupStateFlags {
+        is_going_on: (bits & 1) != 0,
+        is_undecided: (bits & 2) != 0,
+        is_usable: (bits & 4) != 0,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupNoteKind {
+    NoNote = 0,
+    MissingIgnoredFiles = 1,
+    AsIsClosedEpoch = 2,
+    AsIsOpenEpoch = 3,
+}
+
+/// `FolderSetup::note` kind.
+pub fn setup_note_kind(state: SetupStateTag, writer_epoch_open: bool) -> SetupNoteKind {
+    match unsafe { ffi::aq_bridge_setup_note_kind(state as u8, writer_epoch_open) } {
+        1 => SetupNoteKind::MissingIgnoredFiles,
+        2 => SetupNoteKind::AsIsClosedEpoch,
+        3 => SetupNoteKind::AsIsOpenEpoch,
+        _ => SetupNoteKind::NoNote,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupReasonKind {
+    DescribeOnly = 0,
+    RedactedSecrets = 1,
+    IncludeLastLines = 2,
+}
+
+/// `SetupFailure::reason` classifier.
+pub fn classify_setup_reason(has_nonblank_output: bool, uses_secrets: bool) -> SetupReasonKind {
+    match unsafe { ffi::aq_bridge_classify_setup_reason(has_nonblank_output, uses_secrets) } {
+        1 => SetupReasonKind::RedactedSecrets,
+        2 => SetupReasonKind::IncludeLastLines,
+        _ => SetupReasonKind::DescribeOnly,
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnAssistantVerdict {
+    Allowed = 0,
+    NameTaken = 1,
+    AtLimit = 2,
+}
+
+/// AG-228 `refuse_one_more`.
+pub fn refuse_one_more_assistant(others: usize) -> bool {
+    unsafe { ffi::aq_bridge_refuse_one_more_assistant(others) }
+}
+
+/// AG-228 `refuse_return_of_assistant`.
+pub fn refuse_return_assistant(name_taken: bool, at_work_count: usize) -> ReturnAssistantVerdict {
+    match unsafe { ffi::aq_bridge_refuse_return_assistant(name_taken, at_work_count) } {
+        1 => ReturnAssistantVerdict::NameTaken,
+        2 => ReturnAssistantVerdict::AtLimit,
+        _ => ReturnAssistantVerdict::Allowed,
+    }
+}
+
+/// AG-217 `AssistantStanding` comparator (`std::cmp::Ordering`).
+#[allow(clippy::too_many_arguments)]
+pub fn compare_assistant_standing(
+    a_main: bool,
+    a_answered_at_ms: Option<u64>,
+    a_created_at_ms: u64,
+    b_main: bool,
+    b_answered_at_ms: Option<u64>,
+    b_created_at_ms: u64,
+) -> std::cmp::Ordering {
+    match unsafe {
+        ffi::aq_bridge_compare_assistant_standing(
+            a_main,
+            a_answered_at_ms.is_some(),
+            a_answered_at_ms.unwrap_or(0),
+            a_created_at_ms,
+            b_main,
+            b_answered_at_ms.is_some(),
+            b_answered_at_ms.unwrap_or(0),
+            b_created_at_ms,
+        )
+    } {
+        x if x < 0 => std::cmp::Ordering::Less,
+        x if x > 0 => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// US-46 `QuotaDisplayPrefs.poll_interval_secs` range check (`15..=3600`).
+pub fn is_valid_quota_poll_interval(secs: u64) -> bool {
+    unsafe { ffi::aq_bridge_is_valid_quota_poll_interval(secs) }
+}
+
+/// US-46 `WindowPin::matches` rule.
+pub fn window_pin_matches(
+    pin_has_window_id: bool,
+    window_id_matches: bool,
+    scope_label_matches: bool,
+    scope_label_count: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_window_pin_matches(
+            pin_has_window_id,
+            window_id_matches,
+            scope_label_matches,
+            scope_label_count,
+        )
+    }
+}
+
+/// K-1 `MAX_CUSTOM_COLUMNS = 12` board capacity check.
+pub fn can_add_custom_column(custom_count: usize) -> bool {
+    unsafe { ffi::aq_bridge_can_add_custom_column(custom_count) }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnNameVerdict {
+    Ok = 0,
+    Empty = 1,
+    TooLong = 2,
+}
+
+/// K-2 column name length check (`1..=80` chars).
+pub fn check_column_name_len(char_count: usize) -> ColumnNameVerdict {
+    match unsafe { ffi::aq_bridge_check_column_name_len(char_count) } {
+        1 => ColumnNameVerdict::Empty,
+        2 => ColumnNameVerdict::TooLong,
+        _ => ColumnNameVerdict::Ok,
+    }
 }
 
 /// Raw adversarial test entry points exposing invalid `u8` tags cleanly to integration tests.

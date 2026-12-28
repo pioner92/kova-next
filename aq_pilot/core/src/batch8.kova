@@ -1,0 +1,380 @@
+//! Verified Batch Kova-8 domain policies:
+//!   - `backlog/agent_ticket.rs` (AG-142..AG-148): ticket ownership, review detection, work type
+//!   - `backlog/folder_setup.rs` (G-18..G-26): SetupState, note/reason/duration classifiers
+//!   - `assistant/others.rs` (AG-217/224/228/229): assistant limits, return/close rules, ordering
+//!   - `telemetry/quota_prefs.rs` (US-46): QuotaDisplayMode, poll interval bounds, WindowPin match
+//!   - `backlog/columns.rs` (K-1..K-3): custom column limit and name length rules
+
+import std
+
+// ── 1. backlog/agent_ticket.rs (AG-142..AG-148) ─────────────────────────────────────────────
+
+/// Source slot selected by `ticket_of_agent`.
+pub enum AgentTicketSource implements std::Equality {
+    None,
+    Taken,
+    Turn,
+    MadeFor,
+}
+
+/// True iff the ticket is in review and `principal` is its reviewer.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (in_review && reviewer_matches_principal)
+pub fn ticket_is_reviewed_by(in_review: bool, reviewer_matches_principal: bool) bool {
+    return in_review && reviewer_matches_principal
+}
+
+/// True iff the ticket currently belongs to a different worker or team run (not this agent).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (in_review && reviewer_matches_principal) ==> !result
+//@ ensures (!has_worker && !ticket_has_team_run) ==> !result
+pub fn ticket_is_with_another(
+    in_review: bool,
+    reviewer_matches_principal: bool,
+    has_worker: bool,
+    worker_matches_agent: bool,
+    ticket_has_team_run: bool,
+    team_run_matches: bool,
+) bool {
+    if ticket_is_reviewed_by(in_review, reviewer_matches_principal) {
+        return false
+    }
+    if has_worker {
+        return !worker_matches_agent
+    }
+    return ticket_has_team_run && !team_run_matches
+}
+
+/// Selects which ticket source `ticket_of_agent` displays (AG-142..AG-146):
+///   1) unfinished `taken` ticket wins unconditionally;
+///   2) running `turn` ticket wins regardless of current owner;
+///   3) idle `turn` ticket only if not with another;
+///   4) `made_for` ticket only when there is no turn and it is not with another.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_unfinished_taken ==> result == AgentTicketSource.Taken
+//@ ensures (!has_unfinished_taken && has_turn && turn_is_running && turn_has_ticket) ==> result == AgentTicketSource.Turn
+//@ ensures (!has_unfinished_taken && has_turn && !turn_has_ticket) ==> result == AgentTicketSource.None
+//@ ensures (!has_unfinished_taken && !has_turn && has_made_for && !made_for_with_another) ==> result == AgentTicketSource.MadeFor
+pub fn select_agent_ticket_source(
+    has_unfinished_taken: bool,
+    has_turn: bool,
+    turn_is_running: bool,
+    turn_has_ticket: bool,
+    turn_with_another: bool,
+    has_made_for: bool,
+    made_for_with_another: bool,
+) AgentTicketSource {
+    if has_unfinished_taken {
+        return AgentTicketSource.Taken
+    }
+    if has_turn {
+        if !turn_has_ticket {
+            return AgentTicketSource.None
+        }
+        if turn_is_running || !turn_with_another {
+            return AgentTicketSource.Turn
+        }
+        return AgentTicketSource.None
+    }
+    if has_made_for && !made_for_with_another {
+        return AgentTicketSource.MadeFor
+    }
+    return AgentTicketSource.None
+}
+
+/// Rule AG-148: only workers and ephemeral agents display a work type (coordinators/assistants do not).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind == AgentKind.Worker || kind == AgentKind.Ephemeral)
+pub fn (kind: AgentKind).has_work_type() bool {
+    return kind == AgentKind.Worker || kind == AgentKind.Ephemeral
+}
+
+/// Choice of work type for `work_type_of_agent`.
+pub enum WorkTypeChoice implements std::Equality {
+    None,
+    FromTicket,
+    FromNamed,
+}
+
+/// Rule AG-147/AG-148: ticket task type takes precedence over self-reported `named` type.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !kind.has_work_type() ==> result == WorkTypeChoice.None
+//@ ensures (kind.has_work_type() && ticket_has_type) ==> result == WorkTypeChoice.FromTicket
+//@ ensures (kind.has_work_type() && !ticket_has_type && has_named) ==> result == WorkTypeChoice.FromNamed
+pub fn (kind: AgentKind).select_work_type(ticket_has_type: bool, has_named: bool) WorkTypeChoice {
+    if !kind.has_work_type() {
+        return WorkTypeChoice.None
+    }
+    if ticket_has_type {
+        return WorkTypeChoice.FromTicket
+    }
+    if has_named {
+        return WorkTypeChoice.FromNamed
+    }
+    return WorkTypeChoice.None
+}
+
+// ── 2. backlog/folder_setup.rs (G-18..G-26) ─────────────────────────────────────────────────
+
+/// Exact variants of `crates/core/src/backlog/folder_setup.rs::SetupState`.
+pub enum SetupState implements std::Equality {
+    None,
+    Waiting,
+    Running,
+    Ready,
+    Failed,
+    Interrupted,
+    AsIs,
+}
+
+/// Nobody works in the folder while setup is waiting or running.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (st == SetupState.Waiting || st == SetupState.Running)
+pub fn (st: SetupState).is_going_on() bool {
+    return st == SetupState.Waiting || st == SetupState.Running
+}
+
+/// Nobody works in the folder while setup is failed or interrupted without human decision.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (st == SetupState.Failed || st == SetupState.Interrupted)
+//@ ensures st.is_going_on() ==> !result
+pub fn (st: SetupState).is_undecided() bool {
+    return st == SetupState.Failed || st == SetupState.Interrupted
+}
+
+/// True iff agents may work in this folder (`None`, `Ready`, or `AsIs`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!st.is_going_on() && !st.is_undecided())
+pub fn (st: SetupState).is_usable() bool {
+    return !st.is_going_on() && !st.is_undecided()
+}
+
+/// Which advisory note `FolderSetup::note` emits.
+pub enum SetupNoteKind implements std::Equality {
+    NoNote,
+    MissingIgnoredFiles,
+    AsIsClosedEpoch,
+    AsIsOpenEpoch,
+}
+
+/// Classifies `FolderSetup::note` from state + provenance `writer_epoch_open`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures st == SetupState.None ==> result == SetupNoteKind.MissingIgnoredFiles
+//@ ensures (st == SetupState.AsIs && writer_epoch_open) ==> result == SetupNoteKind.AsIsOpenEpoch
+//@ ensures (st == SetupState.AsIs && !writer_epoch_open) ==> result == SetupNoteKind.AsIsClosedEpoch
+pub fn (st: SetupState).note_kind(writer_epoch_open: bool) SetupNoteKind {
+    if st == SetupState.None {
+        return SetupNoteKind.MissingIgnoredFiles
+    }
+    if st == SetupState.AsIs {
+        if writer_epoch_open {
+            return SetupNoteKind.AsIsOpenEpoch
+        }
+        return SetupNoteKind.AsIsClosedEpoch
+    }
+    return SetupNoteKind.NoNote
+}
+
+/// How `SetupFailure::reason` formats failure output (`G-25` secret redaction).
+pub enum SetupReasonKind implements std::Equality {
+    DescribeOnly,
+    RedactedSecrets,
+    IncludeLastLines,
+}
+
+/// Classifies `SetupFailure::reason`: secret-using setup output is never shown to agents.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_nonblank_output ==> result == SetupReasonKind.DescribeOnly
+//@ ensures (has_nonblank_output && uses_secrets) ==> result == SetupReasonKind.RedactedSecrets
+//@ ensures (has_nonblank_output && !uses_secrets) ==> result == SetupReasonKind.IncludeLastLines
+pub fn classify_setup_reason(has_nonblank_output: bool, uses_secrets: bool) SetupReasonKind {
+    if !has_nonblank_output {
+        return SetupReasonKind.DescribeOnly
+    }
+    if uses_secrets {
+        return SetupReasonKind.RedactedSecrets
+    }
+    return SetupReasonKind.IncludeLastLines
+}
+
+// ── 3. assistant/others.rs (AG-217, AG-224, AG-228, AG-229) ─────────────────────────────────
+
+pub const MAX_OTHER_ASSISTANTS: usize = 30
+pub const MAX_ASSISTANT_NAME_CHARS: usize = 60
+pub const MAX_ASSISTANT_ABOUT_CHARS: usize = 200
+
+/// True iff adding one more assistant beside the main one is refused (`others >= 30`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> others >= MAX_OTHER_ASSISTANTS
+pub fn refuse_one_more_assistant(others: usize) bool {
+    return others >= MAX_OTHER_ASSISTANTS
+}
+
+/// Verdict for `refuse_return_of_assistant`.
+pub enum ReturnAssistantVerdict implements std::Equality {
+    Allowed,
+    NameTaken,
+    AtLimit,
+}
+
+/// Rule AG-228: name collision takes priority over capacity limit (`at_work.saturating_sub(1) >= 30`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name_taken ==> result == ReturnAssistantVerdict.NameTaken
+//@ ensures (!name_taken && at_work_count > MAX_OTHER_ASSISTANTS) ==> result == ReturnAssistantVerdict.AtLimit
+//@ ensures (!name_taken && at_work_count <= MAX_OTHER_ASSISTANTS) ==> result == ReturnAssistantVerdict.Allowed
+pub fn refuse_return_assistant_rule(name_taken: bool, at_work_count: usize) ReturnAssistantVerdict {
+    if name_taken {
+        return ReturnAssistantVerdict.NameTaken
+    }
+    let others: usize
+    if at_work_count > 0 {
+        others = at_work_count - 1
+    } else {
+        others = 0
+    }
+    if others >= MAX_OTHER_ASSISTANTS {
+        return ReturnAssistantVerdict.AtLimit
+    }
+    return ReturnAssistantVerdict.Allowed
+}
+
+/// Compares two `AssistantStanding` records (`-1` = a before b, `0` = equal, `1` = a after b):
+///   1) `is_main = true` always comes first;
+///   2) most recent `answered_at_ms` (`Some` before `None`, larger before smaller);
+///   3) oldest `created_at_ms` first.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -1 && result <= 1
+//@ ensures (a_main && !b_main) ==> result == -1
+//@ ensures (!a_main && b_main) ==> result == 1
+pub fn compare_assistant_standing(
+    a_main: bool,
+    a_has_ans: bool,
+    a_ans_ms: u64,
+    a_created_ms: u64,
+    b_main: bool,
+    b_has_ans: bool,
+    b_ans_ms: u64,
+    b_created_ms: u64,
+) i8 {
+    if a_main && !b_main {
+        return -1
+    }
+    if !a_main && b_main {
+        return 1
+    }
+    if a_has_ans && !b_has_ans {
+        return -1
+    }
+    if !a_has_ans && b_has_ans {
+        return 1
+    }
+    if a_has_ans && b_has_ans {
+        if a_ans_ms > b_ans_ms {
+            return -1
+        }
+        if a_ans_ms < b_ans_ms {
+            return 1
+        }
+    }
+    if a_created_ms < b_created_ms {
+        return -1
+    }
+    if a_created_ms > b_created_ms {
+        return 1
+    }
+    return 0
+}
+
+// ── 4. telemetry/quota_prefs.rs (US-46) & backlog/columns.rs (K-1..K-3) ─────────────────────
+
+pub const MIN_QUOTA_POLL_INTERVAL_SECS: u64 = 15
+pub const MAX_QUOTA_POLL_INTERVAL_SECS: u64 = 3600
+pub const MAX_CUSTOM_COLUMNS: usize = 12
+pub const MAX_COLUMN_NAME_CHARS: usize = 80
+
+/// Validates `QuotaDisplayPrefs.poll_interval_secs` lies within `15..=3600`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (secs >= MIN_QUOTA_POLL_INTERVAL_SECS && secs <= MAX_QUOTA_POLL_INTERVAL_SECS)
+pub fn is_valid_quota_poll_interval(secs: u64) bool {
+    return secs >= MIN_QUOTA_POLL_INTERVAL_SECS && secs <= MAX_QUOTA_POLL_INTERVAL_SECS
+}
+
+/// US-46 `WindowPin::matches`: stable `window_id` wins when present; legacy `(scope, label)` must
+/// match AND be unique (`matching_count == 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures pin_has_window_id ==> (result <==> window_id_matches)
+//@ ensures !pin_has_window_id ==> (result <==> (scope_label_matches && scope_label_count == 1))
+pub fn window_pin_matches_rule(
+    pin_has_window_id: bool,
+    window_id_matches: bool,
+    scope_label_matches: bool,
+    scope_label_count: usize,
+) bool {
+    if pin_has_window_id {
+        return window_id_matches
+    }
+    return scope_label_matches && scope_label_count == 1
+}
+
+/// Rule K-1: a board permits at most `MAX_CUSTOM_COLUMNS = 30` custom columns.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> custom_count < MAX_CUSTOM_COLUMNS
+pub fn can_add_custom_column(custom_count: usize) bool {
+    return custom_count < MAX_CUSTOM_COLUMNS
+}
+
+/// Verdict for `backlog/columns.rs::checked_name`.
+pub enum ColumnNameVerdict implements std::Equality {
+    Ok,
+    Empty,
+    TooLong,
+}
+
+/// Rule K-2: a column name must have `1..=80` Unicode characters.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures char_count == 0 ==> result == ColumnNameVerdict.Empty
+//@ ensures char_count > MAX_COLUMN_NAME_CHARS ==> result == ColumnNameVerdict.TooLong
+//@ ensures (char_count >= 1 && char_count <= MAX_COLUMN_NAME_CHARS) ==> result == ColumnNameVerdict.Ok
+pub fn check_column_name_len(char_count: usize) ColumnNameVerdict {
+    if char_count == 0 {
+        return ColumnNameVerdict.Empty
+    }
+    if char_count > MAX_COLUMN_NAME_CHARS {
+        return ColumnNameVerdict.TooLong
+    }
+    return ColumnNameVerdict.Ok
+}

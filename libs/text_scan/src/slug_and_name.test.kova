@@ -1,0 +1,291 @@
+//! Comprehensive parity tests for `slug_and_name.kova`.
+//! Covers all 7 public functions across normal inputs, boundary truncation, UTF-8 handling,
+//! NUL/length validation, case-insensitive trimmed comparisons, whitespace collapsing,
+//! built-in column slugs, and all 28 column icons.
+
+import std::testing
+
+fn expect_slug(name: String, max_len: usize, expected: String) {
+    var buf: [128]u8 = [128]u8.filled(0)
+    let written: usize = slugify_ascii_key_into(name.bytes(), max_len, mut buf[0..])
+    testing::expect(written == expected.bytes().len())
+    testing::expect(String.over(buf[0..<written]) == expected)
+}
+
+fn expect_norm_ws(raw: String, expected: String) {
+    var buf: [128]u8 = [128]u8.filled(0)
+    let written: usize = normalize_ascii_ws_into(raw.bytes(), mut buf[0..])
+    testing::expect(written == expected.bytes().len())
+    testing::expect(String.over(buf[0..<written]) == expected)
+}
+
+test "slugify_ascii_key_into parity with columns.rs free_key" {
+    expect_slug("In Progress", 60, "in_progress")
+    expect_slug("QA Review 2", 60, "qa_review_2")
+    expect_slug("UPPER_case-123", 60, "upper_case_123")
+    expect_slug("___Hello   World---", 60, "hello_world")
+    expect_slug("a!!!b???c", 60, "a_b_c")
+    expect_slug("   ", 60, "")
+    expect_slug("___---...", 60, "")
+    expect_slug("", 60, "")
+
+    // Non-ASCII UTF-8 bytes treated as separators
+    expect_slug("café latte", 60, "caf_latte")
+    expect_slug("über-cool 42", 60, "ber_cool_42")
+    expect_slug("🚀🔥✨", 60, "")
+
+    // Truncation and trailing '_' stripping at the truncation point
+    expect_slug("abc def", 3, "abc")
+    expect_slug("abc def", 4, "abc")
+    expect_slug("abc def", 5, "abc_d")
+    expect_slug("abc def", 7, "abc_def")
+    expect_slug("a b c d", 1, "a")
+    expect_slug("a b c d", 2, "a")
+    expect_slug("a b c d", 3, "a_b")
+    expect_slug("a b c d", 4, "a_b")
+    expect_slug("a b c d", 5, "a_b_c")
+    expect_slug("abcde", 4, "abcd")
+    expect_slug("abc", 0, "")
+
+    // 60-char MAX_KEY_CHARS boundary with trailing underscore stripped
+    var s59 = ""
+    var k: usize = 0
+    for k < 59 {
+        s59->append("A")
+        k += 1
+    }
+    var s59_b: String = s59.clone()
+    s59_b->append(" B")
+    var expected59 = ""
+    k = 0
+    for k < 59 {
+        expected59->append("a")
+        k += 1
+    }
+    expect_slug(s59_b, 60, expected59)
+
+    var s58 = ""
+    k = 0
+    for k < 58 {
+        s58->append("a")
+        k += 1
+    }
+    var s58_b: String = s58.clone()
+    s58_b->append(" B")
+    var expected60: String = s58.clone()
+    expected60->append("_b")
+    expect_slug(s58_b, 60, expected60)
+
+    // Output buffer smaller than max_len caps output and strips trailing '_'
+    var small: [4]u8 = [4]u8.filled(0)
+    let w_small: usize = slugify_ascii_key_into("abc def".bytes(), 60, mut small[0..])
+    testing::expect(w_small == 3 && String.over(small[0..<w_small]) == "abc")
+
+    var tiny: [2]u8 = [2]u8.filled(0)
+    let w_tiny: usize = slugify_ascii_key_into("a b".bytes(), 60, mut tiny[0..])
+    testing::expect(w_tiny == 1 && String.over(tiny[0..<w_tiny]) == "a")
+
+    var empty_out: [0]u8 = []
+    testing::expect(slugify_ascii_key_into("abc".bytes(), 60, mut empty_out[0..]) == 0)
+}
+
+test "is_plain_env_file_path parity with folder_setup.rs" {
+    testing::expect(is_plain_env_file_path("".bytes()))
+    testing::expect(is_plain_env_file_path(".env".bytes()))
+    testing::expect(is_plain_env_file_path(".env.local".bytes()))
+    testing::expect(is_plain_env_file_path("apps/web/.env_dev-01".bytes()))
+    testing::expect(is_plain_env_file_path("AZaz09._-/".bytes()))
+
+    testing::expect(!is_plain_env_file_path(".env local".bytes()))
+    testing::expect(!is_plain_env_file_path("$HOME/.env".bytes()))
+    testing::expect(!is_plain_env_file_path("a;rm".bytes()))
+    testing::expect(!is_plain_env_file_path("a'b".bytes()))
+    testing::expect(!is_plain_env_file_path("a\"b".bytes()))
+    testing::expect(!is_plain_env_file_path("a\nb".bytes()))
+    testing::expect(!is_plain_env_file_path("a\\b".bytes()))
+    testing::expect(!is_plain_env_file_path("a*b".bytes()))
+    testing::expect(!is_plain_env_file_path("a:b".bytes()))
+    testing::expect(!is_plain_env_file_path("café/.env".bytes()))
+}
+
+test "validate_setup_command_bytes parity with folder_setup.rs" {
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), "bun install".bytes()) == 0)
+    testing::expect(validate_setup_command_bytes("  ws-1 \t".bytes(), "".bytes()) == 0)
+
+    // Empty or whitespace-only workspace id -> 1
+    testing::expect(validate_setup_command_bytes("".bytes(), "bun install".bytes()) == 1)
+    testing::expect(validate_setup_command_bytes("   \t\n\r  ".bytes(), "bun install".bytes()) == 1)
+    let vt_ff: [2]u8 = [11, 12]
+    testing::expect(validate_setup_command_bytes(vt_ff[0..], "bun install".bytes()) == 1)
+
+    // Precedence: empty workspace beats NUL and TooLong
+    let nul_cmd: [3]u8 = [97, 0, 98]
+    testing::expect(validate_setup_command_bytes("   ".bytes(), nul_cmd[0..]) == 1)
+
+    // NUL byte in cmd -> 2
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), nul_cmd[0..]) == 2)
+    let only_nul: [1]u8 = [0]
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), only_nul[0..]) == 2)
+
+    // Exact 4000 ASCII chars -> 0; 4001 -> 3
+    var cmd4000 = ""
+    var i: usize = 0
+    for i < 4000 {
+        cmd4000->append("x")
+        i += 1
+    }
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), cmd4000.bytes()) == 0)
+    var cmd4001: String = cmd4000.clone()
+    cmd4001->append("x")
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), cmd4001.bytes()) == 3)
+
+    // Multi-byte UTF-8 counts scalars (not bytes): 4000 x "é" = 8000 bytes -> Ok (0), 4001 -> TooLong (3)
+    var utf8_4000 = ""
+    i = 0
+    for i < 4000 {
+        utf8_4000->append("é")
+        i += 1
+    }
+    testing::expect(utf8_4000.bytes().len() == 8000)
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), utf8_4000.bytes()) == 0)
+    var utf8_4001: String = utf8_4000.clone()
+    utf8_4001->append("é")
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), utf8_4001.bytes()) == 3)
+
+    // Precedence: NUL beats TooLong
+    var over_with_nul: [4005]u8 = [4005]u8.filled(97)
+    over_with_nul[2000] = 0
+    testing::expect(validate_setup_command_bytes("ws-1".bytes(), over_with_nul[0..]) == 2)
+}
+
+test "eq_trimmed_ascii_ci zero-alloc comparisons" {
+    testing::expect(eq_trimmed_ascii_ci("".bytes(), "".bytes()))
+    testing::expect(eq_trimmed_ascii_ci("   ".bytes(), "\t\n\r".bytes()))
+    testing::expect(eq_trimmed_ascii_ci("  #6EA0E6 ".bytes(), "#6ea0e6".bytes()))
+    testing::expect(eq_trimmed_ascii_ci("In Progress".bytes(), "\t in progress \n".bytes()))
+    testing::expect(eq_trimmed_ascii_ci("café".bytes(), "CAFé".bytes()))
+
+    let padded: [5]u8 = [11, 65, 98, 67, 12]
+    testing::expect(eq_trimmed_ascii_ci(padded[0..], "abc".bytes()))
+
+    testing::expect(!eq_trimmed_ascii_ci("a  b".bytes(), "a b".bytes()))
+    testing::expect(!eq_trimmed_ascii_ci("abc".bytes(), "abcd".bytes()))
+    testing::expect(!eq_trimmed_ascii_ci("abc".bytes(), "abd".bytes()))
+    testing::expect(!eq_trimmed_ascii_ci("café".bytes(), "CAFÉ".bytes()))
+    testing::expect(!eq_trimmed_ascii_ci("  x  ".bytes(), "   ".bytes()))
+}
+
+test "normalize_ascii_ws_into collapsing and buffer bounds" {
+    expect_norm_ws("", "")
+    expect_norm_ws("   \t\n\r  ", "")
+    expect_norm_ws("Column", "Column")
+    expect_norm_ws("  Hello   \t\n  World \r!  ", "Hello World !")
+    expect_norm_ws("a\tb\nc\rd", "a b c d")
+    expect_norm_ws("  café   latte  ", "café latte")
+
+    // Vertical tab (11) and form feed (12) collapse into space (32)
+    let with_vt_ff: [5]u8 = [11, 97, 12, 98, 11]
+    var out_vt: [5]u8 = [5]u8.filled(0)
+    let w_vt: usize = normalize_ascii_ws_into(with_vt_ff[0..], mut out_vt[0..])
+    testing::expect(w_vt == 3 && String.over(out_vt[0..<w_vt]) == "a b")
+
+    // Exact buffer size succeeds
+    var exact: [5]u8 = [5]u8.filled(0)
+    let w_exact: usize = normalize_ascii_ws_into("hello".bytes(), mut exact[0..])
+    testing::expect(w_exact == 5 && String.over(exact[0..<w_exact]) == "hello")
+
+    // Undersized buffer returns 0 immediately
+    var short: [4]u8 = [4]u8.filled(0)
+    testing::expect(normalize_ascii_ws_into("hello".bytes(), mut short[0..]) == 0)
+    testing::expect(normalize_ascii_ws_into("  a  ".bytes(), mut short[0..]) == 0)
+
+    // Empty raw + empty out returns 0
+    var empty_out: [0]u8 = []
+    testing::expect(normalize_ascii_ws_into("".bytes(), mut empty_out[0..]) == 0)
+}
+
+test "is_builtin_column_slug and is_valid_column_icon" {
+    // All 5 built-in column slugs
+    let builtins: [_]String = ["todo", "in_progress", "pending", "in_review", "done"]
+    for s in builtins {
+        testing::expect(is_builtin_column_slug(s.bytes()))
+    }
+    let non_builtins: [_]String = [
+        "",
+        "to",
+        "start",
+        "TODO",
+        "Done",
+        "in-progress",
+        "in_progress ",
+        " pending",
+        "in_progres",
+        "in_progresss",
+        "review",
+        "backlog",
+    ]
+    for s in non_builtins {
+        testing::expect(!is_builtin_column_slug(s.bytes()))
+    }
+
+    // All 28 exact COLUMN_ICONS
+    let icons: [_]String = [
+        "layers",
+        "backlog",
+        "play",
+        "hourglass",
+        "eye",
+        "check",
+        "bolt",
+        "bug",
+        "bulb",
+        "flask",
+        "tool",
+        "shield",
+        "search",
+        "scale",
+        "edit",
+        "document",
+        "palette",
+        "chat",
+        "team",
+        "hand",
+        "robot",
+        "git",
+        "box",
+        "globe",
+        "megaphone",
+        "clock",
+        "pause",
+        "pin",
+    ]
+    testing::expect(icons.len() == 28)
+    for icon in icons {
+        testing::expect(is_valid_column_icon(icon.bytes()))
+    }
+
+    let invalid_icons: [_]String = [
+        "",
+        "a",
+        "pi",
+        "LAYERS",
+        "Layers",
+        "layers ",
+        " layers",
+        "star",
+        "bux",
+        "bugg",
+        "toot",
+        "cloc",
+        "clocks",
+        "docs",
+        "documents",
+        "hourglasss",
+        "megaphonex",
+        "megaphone!",
+        "unknown_icon_name",
+    ]
+    for bad in invalid_icons {
+        testing::expect(!is_valid_column_icon(bad.bytes()))
+    }
+}

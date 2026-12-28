@@ -7,12 +7,13 @@
 
 import aq_core
 import civil_time
+import dag_guard
 import http_wire
 import json_guard
 import path_guard
 import text_scan
 
-export c const AQ_BRIDGE_ABI_VERSION: u32 = 9
+export c const AQ_BRIDGE_ABI_VERSION: u32 = 10
 export c const AQ_BRIDGE_AUTH_ALLOWED: u8 = 0
 export c const AQ_BRIDGE_AUTH_ARCHIVED: u8 = 1
 export c const AQ_BRIDGE_AUTH_CROSS_PROJECT: u8 = 2
@@ -2105,6 +2106,437 @@ export c fn aq_bridge_parse_list_version_number(
     }
     out_num[0] = parsed
     return true
+}
+
+// ── ABI v10: Batch Kova-8 (`libs/text_scan::slug_and_name`, `libs/dag_guard`, `aq_core::batch8`)
+
+/// Single-pass column key slugifier (`text_scan::slugify_ascii_key_into`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= max_len && result <= out.len()
+export c fn aq_bridge_slugify_ascii_key_into(name: []u8, max_len: usize, out: mut []u8) usize {
+    return text_scan::slugify_ascii_key_into(name, max_len, mut out)
+}
+
+/// Plain env-file path check (`text_scan::is_plain_env_file_path`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_plain_env_file_path(path: []u8) bool {
+    return text_scan::is_plain_env_file_path(path)
+}
+
+/// Setup command validation (`0=Ok, 1=EmptyWorkspace, 2=ContainsNul, 3=TooLong4000`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_validate_setup_command(ws_id: []u8, cmd: []u8) u8 {
+    return text_scan::validate_setup_command_bytes(ws_id, cmd)
+}
+
+/// Zero-allocation trimmed ASCII case-insensitive equality (`text_scan::eq_trimmed_ascii_ci`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_eq_trimmed_ascii_ci(a: []u8, b: []u8) bool {
+    return text_scan::eq_trimmed_ascii_ci(a, b)
+}
+
+/// Zero-allocation ASCII whitespace collapser (`text_scan::normalize_ascii_ws_into`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out.len() < raw.len() ==> result == 0
+//@ ensures result <= raw.len() && result <= out.len()
+export c fn aq_bridge_normalize_ascii_ws_into(raw: []u8, out: mut []u8) usize {
+    return text_scan::normalize_ascii_ws_into(raw, mut out)
+}
+
+/// Built-in backlog column slug check (`todo`/`in_progress`/`pending`/`in_review`/`done`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_builtin_column_slug(slug: []u8) bool {
+    return text_scan::is_builtin_column_slug(slug)
+}
+
+/// Valid backlog column icon check (all 28 `COLUMN_ICONS`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_valid_column_icon(icon: []u8) bool {
+    return text_scan::is_valid_column_icon(icon)
+}
+
+/// Bounded planning work-budget deduction (`dag_guard::plan_budget_consume`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_next.len() < 1 || units > remaining) ==> !result
+export c fn aq_bridge_dag_plan_budget_consume(
+    remaining: usize,
+    units: usize,
+    out_next: mut []usize,
+) bool {
+    if out_next.len() < 1 {
+        return false
+    }
+    let next: ?usize = dag_guard::plan_budget_consume(remaining, units)
+    if next == null {
+        return false
+    }
+    out_next[0] = next
+    return true
+}
+
+/// Private-branch routing decision classifier (`0=OkTerminate, 1=OkStay, 2=OkLeave, 3=BranchSplits`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_dag_classify_branch_decision(stay_count: usize, leave_count: usize) u8 {
+    match dag_guard::classify_branch_decision(stay_count, leave_count) {
+        dag_guard::BranchDecisionVerdict.OkTerminate => return 0
+        dag_guard::BranchDecisionVerdict.OkStay => return 1
+        dag_guard::BranchDecisionVerdict.OkLeave => return 2
+        dag_guard::BranchDecisionVerdict.BranchSplits => return 3
+    }
+}
+
+/// Runnable team work node kind (`1=Agent`, `2=Await`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 1 || kind_tag == 2)
+export c fn aq_bridge_dag_is_work_node_kind(kind_tag: u8) bool {
+    return dag_guard::is_work_node_kind_tag(kind_tag)
+}
+
+/// Valid team reopen exit target kind (`1=Agent`, `2=Await`, `4=End`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 1 || kind_tag == 2 || kind_tag == 4)
+export c fn aq_bridge_dag_is_valid_reopen_target(kind_tag: u8) bool {
+    return dag_guard::is_valid_reopen_exit_target_tag(kind_tag)
+}
+
+/// Exit-set capacity check (`MAX_EXIT_SETS_PER_LANE = 64`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_dag_check_exit_set_limit(current_len: usize, already_contains: bool) bool {
+    return dag_guard::check_exit_set_limit(current_len, already_contains)
+}
+
+/// Frontier union product capacity check (`MAX_FRONTIER_UNION_PRODUCTS = 256`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_dag_check_frontier_union_limit(
+    current_len: usize,
+    already_contains: bool,
+) bool {
+    return dag_guard::check_frontier_union_limit(current_len, already_contains)
+}
+
+/// Synthetic frontier context capacity check (`MAX_FRONTIER_CONTEXTS = 256`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_dag_check_frontier_contexts_limit(visited_len: usize) bool {
+    return dag_guard::check_frontier_contexts_limit(visited_len)
+}
+
+/// Zero-allocation bounded CSR BFS reachability kernel (`dag_guard::bfs_reach_csr`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -2 && result <= 1000000
+export c fn aq_bridge_dag_bfs_reach_csr(
+    num_nodes: usize,
+    row_ptr: []usize,
+    col_idx: []usize,
+    start: usize,
+    stop_mask: []u8,
+    queue_buf: mut []usize,
+    out_visited: mut []u8,
+    out_hits: mut []u8,
+    budget: usize,
+) i64 {
+    return dag_guard::bfs_reach_csr(
+        num_nodes,
+        row_ptr,
+        col_idx,
+        start,
+        stop_mask,
+        mut queue_buf,
+        mut out_visited,
+        mut out_hits,
+        budget,
+    )
+}
+
+/// `agent_ticket::is_reviewed_by`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (in_review && reviewer_matches_principal)
+export c fn aq_bridge_ticket_is_reviewed_by(
+    in_review: bool,
+    reviewer_matches_principal: bool,
+) bool {
+    return aq_core::ticket_is_reviewed_by(in_review, reviewer_matches_principal)
+}
+
+/// `agent_ticket::is_with_another`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_ticket_is_with_another(
+    in_review: bool,
+    reviewer_matches_principal: bool,
+    has_worker: bool,
+    worker_matches_agent: bool,
+    ticket_has_team_run: bool,
+    team_run_matches: bool,
+) bool {
+    return aq_core::ticket_is_with_another(
+        in_review,
+        reviewer_matches_principal,
+        has_worker,
+        worker_matches_agent,
+        ticket_has_team_run,
+        team_run_matches,
+    )
+}
+
+/// `agent_ticket::ticket_of_agent` source selector (`0=None, 1=Taken, 2=Turn, 3=MadeFor`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+export c fn aq_bridge_select_agent_ticket_source(
+    has_unfinished_taken: bool,
+    has_turn: bool,
+    turn_is_running: bool,
+    turn_has_ticket: bool,
+    turn_with_another: bool,
+    has_made_for: bool,
+    made_for_with_another: bool,
+) u8 {
+    match aq_core::select_agent_ticket_source(
+        has_unfinished_taken,
+        has_turn,
+        turn_is_running,
+        turn_has_ticket,
+        turn_with_another,
+        has_made_for,
+        made_for_with_another,
+    ) {
+        aq_core::AgentTicketSource.None => return 0
+        aq_core::AgentTicketSource.Taken => return 1
+        aq_core::AgentTicketSource.Turn => return 2
+        aq_core::AgentTicketSource.MadeFor => return 3
+    }
+}
+
+/// `agent_ticket::has_work_type` (`Worker` or `Ephemeral`; false on invalid tag).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_has_work_type(kind_tag: u8) bool {
+    let k: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    if k == null {
+        return false
+    }
+    return k.has_work_type()
+}
+
+/// `agent_ticket::work_type_of_agent` selector (`0=None, 1=FromTicket, 2=FromNamed`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_select_work_type(kind_tag: u8, ticket_has_type: bool, has_named: bool) u8 {
+    let k: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
+    if k == null {
+        return 0
+    }
+    match k.select_work_type(ticket_has_type, has_named) {
+        aq_core::WorkTypeChoice.None => return 0
+        aq_core::WorkTypeChoice.FromTicket => return 1
+        aq_core::WorkTypeChoice.FromNamed => return 2
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > 6 ==> result == null
+//@ ensures tag <= 6 ==> result != null
+fn decode_setup_state(tag: u8) ?aq_core::SetupState {
+    match tag {
+        0 => return aq_core::SetupState.None
+        1 => return aq_core::SetupState.Waiting
+        2 => return aq_core::SetupState.Running
+        3 => return aq_core::SetupState.Ready
+        4 => return aq_core::SetupState.Failed
+        5 => return aq_core::SetupState.Interrupted
+        6 => return aq_core::SetupState.AsIs
+        _ => return null
+    }
+}
+
+/// G-21 `SetupState` flags bitmask: bit 0=`is_going_on`, bit 1=`is_undecided`, bit 2=`is_usable`, `255`=invalid.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag > 6 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_setup_state_flags(state_tag: u8) u8 {
+    let st: ?aq_core::SetupState = decode_setup_state(state_tag)
+    if st == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    var bits: u8 = 0
+    if st.is_going_on() {
+        bits = bits | 1
+    }
+    if st.is_undecided() {
+        bits = bits | 2
+    }
+    if st.is_usable() {
+        bits = bits | 4
+    }
+    return bits
+}
+
+/// `FolderSetup::note` kind (`0=NoNote, 1=MissingIgnoredFiles, 2=AsIsClosedEpoch, 3=AsIsOpenEpoch, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag > 6 ==> result == AQ_BRIDGE_INVALID_TAG
+export c fn aq_bridge_setup_note_kind(state_tag: u8, writer_epoch_open: bool) u8 {
+    let st: ?aq_core::SetupState = decode_setup_state(state_tag)
+    if st == null {
+        return AQ_BRIDGE_INVALID_TAG
+    }
+    match st.note_kind(writer_epoch_open) {
+        aq_core::SetupNoteKind.NoNote => return 0
+        aq_core::SetupNoteKind.MissingIgnoredFiles => return 1
+        aq_core::SetupNoteKind.AsIsClosedEpoch => return 2
+        aq_core::SetupNoteKind.AsIsOpenEpoch => return 3
+    }
+}
+
+/// `SetupFailure::reason` classifier (`0=DescribeOnly, 1=RedactedSecrets, 2=IncludeLastLines`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_classify_setup_reason(has_nonblank_output: bool, uses_secrets: bool) u8 {
+    match aq_core::classify_setup_reason(has_nonblank_output, uses_secrets) {
+        aq_core::SetupReasonKind.DescribeOnly => return 0
+        aq_core::SetupReasonKind.RedactedSecrets => return 1
+        aq_core::SetupReasonKind.IncludeLastLines => return 2
+    }
+}
+
+/// AG-228 `refuse_one_more` (`others >= 30`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_refuse_one_more_assistant(others: usize) bool {
+    return aq_core::refuse_one_more_assistant(others)
+}
+
+/// AG-228 `refuse_return_of_assistant` (`0=Allowed, 1=NameTaken, 2=AtLimit`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_refuse_return_assistant(name_taken: bool, at_work_count: usize) u8 {
+    match aq_core::refuse_return_assistant_rule(name_taken, at_work_count) {
+        aq_core::ReturnAssistantVerdict.Allowed => return 0
+        aq_core::ReturnAssistantVerdict.NameTaken => return 1
+        aq_core::ReturnAssistantVerdict.AtLimit => return 2
+    }
+}
+
+/// AG-217 `AssistantStanding` comparator (`-1`, `0`, `1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -1 && result <= 1
+export c fn aq_bridge_compare_assistant_standing(
+    a_main: bool,
+    a_has_ans: bool,
+    a_ans_ms: u64,
+    a_created_ms: u64,
+    b_main: bool,
+    b_has_ans: bool,
+    b_ans_ms: u64,
+    b_created_ms: u64,
+) i8 {
+    return aq_core::compare_assistant_standing(
+        a_main,
+        a_has_ans,
+        a_ans_ms,
+        a_created_ms,
+        b_main,
+        b_has_ans,
+        b_ans_ms,
+        b_created_ms,
+    )
+}
+
+/// US-46 `QuotaDisplayPrefs.poll_interval_secs` range check (`15..=3600`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_valid_quota_poll_interval(secs: u64) bool {
+    return aq_core::is_valid_quota_poll_interval(secs)
+}
+
+/// US-46 `WindowPin::matches` rule.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_window_pin_matches(
+    pin_has_window_id: bool,
+    window_id_matches: bool,
+    scope_label_matches: bool,
+    scope_label_count: usize,
+) bool {
+    return aq_core::window_pin_matches_rule(
+        pin_has_window_id,
+        window_id_matches,
+        scope_label_matches,
+        scope_label_count,
+    )
+}
+
+/// K-1 `MAX_CUSTOM_COLUMNS = 12` board capacity check.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_can_add_custom_column(custom_count: usize) bool {
+    return aq_core::can_add_custom_column(custom_count)
+}
+
+/// K-2 column name length check (`0=Ok, 1=Empty, 2=TooLong`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+export c fn aq_bridge_check_column_name_len(char_count: usize) u8 {
+    match aq_core::check_column_name_len(char_count) {
+        aq_core::ColumnNameVerdict.Ok => return 0
+        aq_core::ColumnNameVerdict.Empty => return 1
+        aq_core::ColumnNameVerdict.TooLong => return 2
+    }
 }
 
 /// M3 Max 4-way NEON `u32x4` dot product exported to Rust/C with zero caller preconditions.

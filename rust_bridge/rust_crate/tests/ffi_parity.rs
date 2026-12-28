@@ -1101,3 +1101,123 @@ fn abi_v9_pulls_later_start_live_status_and_list_parts() {
     );
     assert_eq!(parse_list_version_number("this run.2", "this run", 1), None);
 }
+
+#[test]
+fn abi_v10_dag_guard_slug_and_batch8_modules() {
+    use aq_kova_bridge::*;
+
+    // 1. text_scan::slug_and_name
+    let mut slug_buf = [0u8; 64];
+    let n = slugify_ascii_key_into("  Ready for QA!  ", 60, &mut slug_buf);
+    assert_eq!(&slug_buf[..n], b"ready_for_qa");
+    assert_eq!(slugify_ascii_key_into("...", 60, &mut slug_buf), 0);
+    assert!(is_plain_env_file_path(".env.local"));
+    assert!(!is_plain_env_file_path("odd name/.env"));
+    assert_eq!(
+        validate_setup_command("ws-1", "bun install"),
+        SetupCommandVerdict::Ok
+    );
+    assert_eq!(
+        validate_setup_command("  ", "bun install"),
+        SetupCommandVerdict::EmptyWorkspace
+    );
+    assert_eq!(
+        validate_setup_command("ws-1", "echo \0"),
+        SetupCommandVerdict::ContainsNul
+    );
+    assert!(eq_trimmed_ascii_ci(" Ada ", "ada"));
+    assert!(!eq_trimmed_ascii_ci("Ada", "Adam"));
+    let mut ws_buf = [0u8; 32];
+    let wn = normalize_ascii_ws_into("  Shipped   now \n", &mut ws_buf);
+    assert_eq!(&ws_buf[..wn], b"Shipped now");
+    assert!(is_builtin_column_slug("in_progress"));
+    assert!(!is_builtin_column_slug("qa"));
+    assert!(is_valid_column_icon("hourglass"));
+    assert!(!is_valid_column_icon("unicorn"));
+
+    // 2. libs/dag_guard (including CSR BFS reachability kernel)
+    assert_eq!(dag_plan_budget_consume(10, 3), Some(7));
+    assert_eq!(dag_plan_budget_consume(2, 3), None);
+    assert_eq!(
+        dag_classify_branch_decision(2, 0),
+        BranchDecisionVerdict::BranchSplits
+    );
+    assert_eq!(
+        dag_classify_branch_decision(1, 0),
+        BranchDecisionVerdict::OkStay
+    );
+    assert!(dag_is_work_node_kind(TeamNodeKindTag::Agent));
+    assert!(!dag_is_work_node_kind(TeamNodeKindTag::End));
+    assert!(dag_is_valid_reopen_target(TeamNodeKindTag::End));
+    assert!(!dag_is_valid_reopen_target(TeamNodeKindTag::Group));
+    assert!(dag_check_exit_set_limit(63, false));
+    assert!(!dag_check_exit_set_limit(64, false));
+    assert!(dag_check_frontier_union_limit(256, true));
+    assert!(dag_check_frontier_contexts_limit(256));
+    assert!(!dag_check_frontier_contexts_limit(257));
+
+    // Diamond graph: 0 -> {1, 2}, 1 -> 3, 2 -> 3, stop at 3.
+    let row_ptr = [0usize, 2, 3, 4, 4];
+    let col_idx = [1usize, 2, 3, 3];
+    let stop_mask = [0u8, 0, 0, 1];
+    let mut q = [0usize; 4];
+    let mut visited = [0u8; 4];
+    let mut hits = [0u8; 4];
+    let rem = dag_bfs_reach_csr(
+        4,
+        &row_ptr,
+        &col_idx,
+        0,
+        &stop_mask,
+        &mut q,
+        &mut visited,
+        &mut hits,
+        100,
+    );
+    assert_eq!(rem, 93);
+    assert_eq!(visited, [1, 1, 1, 0]);
+    assert_eq!(hits, [0, 0, 0, 1]);
+
+    // 3. Batch Kova-8 domain policies
+    assert!(ticket_is_reviewed_by(true, true));
+    assert!(!ticket_is_with_another(
+        true, true, true, false, false, false
+    ));
+    assert_eq!(
+        select_agent_ticket_source(false, true, true, true, true, false, false),
+        AgentTicketSource::Turn
+    );
+    assert!(has_work_type(AgentKind::Worker));
+    assert!(!has_work_type(AgentKind::ProjectOrchestrator));
+    assert_eq!(
+        select_work_type(AgentKind::Worker, true, true),
+        WorkTypeChoice::FromTicket
+    );
+    let sf = setup_state_flags(SetupStateTag::AsIs);
+    assert!(!sf.is_going_on && !sf.is_undecided && sf.is_usable);
+    assert_eq!(
+        setup_note_kind(SetupStateTag::AsIs, true),
+        SetupNoteKind::AsIsOpenEpoch
+    );
+    assert_eq!(
+        classify_setup_reason(true, true),
+        SetupReasonKind::RedactedSecrets
+    );
+    assert!(refuse_one_more_assistant(30));
+    assert_eq!(
+        refuse_return_assistant(false, 31),
+        ReturnAssistantVerdict::AtLimit
+    );
+    assert_eq!(
+        compare_assistant_standing(true, None, 9, false, Some(100), 1),
+        std::cmp::Ordering::Less
+    );
+    assert!(is_valid_quota_poll_interval(15));
+    assert!(!is_valid_quota_poll_interval(14));
+    assert!(window_pin_matches(false, false, true, 1));
+    assert!(!window_pin_matches(false, false, true, 2));
+    assert!(can_add_custom_column(11));
+    assert!(!can_add_custom_column(12));
+    assert_eq!(check_column_name_len(80), ColumnNameVerdict::Ok);
+    assert_eq!(check_column_name_len(81), ColumnNameVerdict::TooLong);
+}

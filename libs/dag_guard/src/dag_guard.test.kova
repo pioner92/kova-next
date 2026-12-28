@@ -1,0 +1,437 @@
+import std::testing
+
+test "dag_guard constants, budget, branch verdicts, node tags, and frontier limits" {
+    // 1. Constants
+    testing::expect(MAX_PLAN_WORK_UNITS == 10000)
+    testing::expect(MAX_FRONTIER_CONTEXTS == 256)
+    testing::expect(MAX_EXIT_SETS_PER_LANE == 64)
+    testing::expect(MAX_FRONTIER_UNION_PRODUCTS == 256)
+
+    // 2. Plan budget consumption
+    testing::expect(plan_budget_consume(MAX_PLAN_WORK_UNITS, 0) == 10000)
+    testing::expect(plan_budget_consume(MAX_PLAN_WORK_UNITS, 1) == 9999)
+    testing::expect(plan_budget_consume(42, 42) == 0)
+    testing::expect(plan_budget_consume(42, 43) == null)
+    testing::expect(plan_budget_consume(0, 0) == 0)
+    testing::expect(plan_budget_consume(0, 1) == null)
+
+    // 3. Branch decision classification
+    testing::expect(classify_branch_decision(0, 0) == BranchDecisionVerdict.OkTerminate)
+    testing::expect(classify_branch_decision(1, 0) == BranchDecisionVerdict.OkStay)
+    testing::expect(classify_branch_decision(0, 1) == BranchDecisionVerdict.OkLeave)
+    testing::expect(classify_branch_decision(0, 4) == BranchDecisionVerdict.OkLeave)
+    testing::expect(classify_branch_decision(2, 0) == BranchDecisionVerdict.BranchSplits)
+    testing::expect(classify_branch_decision(5, 0) == BranchDecisionVerdict.BranchSplits)
+    testing::expect(classify_branch_decision(1, 1) == BranchDecisionVerdict.BranchSplits)
+    testing::expect(classify_branch_decision(2, 3) == BranchDecisionVerdict.BranchSplits)
+
+    // 4. Work node kind tags (0=Start, 1=Agent, 2=Await, 3=Group, 4=End)
+    testing::expect(!is_work_node_kind_tag(0))
+    testing::expect(is_work_node_kind_tag(1))
+    testing::expect(is_work_node_kind_tag(2))
+    testing::expect(!is_work_node_kind_tag(3))
+    testing::expect(!is_work_node_kind_tag(4))
+    testing::expect(!is_work_node_kind_tag(5))
+    testing::expect(!is_work_node_kind_tag(255))
+
+    // 5. Reopen exit target tags (Agent=1, Await=2, End=4)
+    testing::expect(!is_valid_reopen_exit_target_tag(0))
+    testing::expect(is_valid_reopen_exit_target_tag(1))
+    testing::expect(is_valid_reopen_exit_target_tag(2))
+    testing::expect(!is_valid_reopen_exit_target_tag(3))
+    testing::expect(is_valid_reopen_exit_target_tag(4))
+    testing::expect(!is_valid_reopen_exit_target_tag(5))
+    testing::expect(!is_valid_reopen_exit_target_tag(255))
+
+    // 6. Exit set, frontier union, and frontier context limits
+    testing::expect(check_exit_set_limit(0, false))
+    testing::expect(check_exit_set_limit(63, false))
+    testing::expect(!check_exit_set_limit(64, false))
+    testing::expect(check_exit_set_limit(64, true))
+    testing::expect(check_exit_set_limit(128, true))
+    testing::expect(!check_exit_set_limit(128, false))
+
+    testing::expect(check_frontier_union_limit(0, false))
+    testing::expect(check_frontier_union_limit(255, false))
+    testing::expect(!check_frontier_union_limit(256, false))
+    testing::expect(check_frontier_union_limit(256, true))
+    testing::expect(check_frontier_union_limit(512, true))
+    testing::expect(!check_frontier_union_limit(512, false))
+
+    testing::expect(check_frontier_contexts_limit(0))
+    testing::expect(check_frontier_contexts_limit(255))
+    testing::expect(check_frontier_contexts_limit(256))
+    testing::expect(!check_frontier_contexts_limit(257))
+    testing::expect(!check_frontier_contexts_limit(1000))
+}
+
+test "dag_guard bfs_reach_csr diamond, stop mask, cycles, budget exhaustion, and invalid args" {
+    // Diamond graph (5 nodes):
+    //   0 -> 1, 2
+    //   1 -> 3
+    //   2 -> 3
+    //   3 -> 4
+    //   4 -> (none)
+    var d_row: [6]usize = [6]usize.filled(0)
+    d_row[0] = 0
+    d_row[1] = 2
+    d_row[2] = 3
+    d_row[3] = 4
+    d_row[4] = 5
+    d_row[5] = 5
+    var d_col: [5]usize = [5]usize.filled(0)
+    d_col[0] = 1
+    d_col[1] = 2
+    d_col[2] = 3
+    d_col[3] = 3
+    d_col[4] = 4
+
+    var stop_mask: [5]u8 = [5]u8.filled(0)
+    var queue_buf: [5]usize = [5]usize.filled(0)
+    // Pre-fill outputs with non-zero sentinels to verify clearing.
+    var visited: [5]u8 = [5]u8.filled(9)
+    var hits: [5]u8 = [5]u8.filled(9)
+
+    // Full diamond reachability without stop mask: 5 pops + 5 edges = 10 work units.
+    let r1: i64 = bfs_reach_csr(
+        5,
+        d_row[0..],
+        d_col[0..],
+        0,
+        stop_mask[0..],
+        mut queue_buf[0..],
+        mut visited[0..],
+        mut hits[0..],
+        100,
+    )
+    testing::expect(r1 == 90)
+    testing::expect(
+        visited[0] == 1 && visited[1] == 1 && visited[2] == 1 && visited[3] == 1 && visited[4] == 1,
+    )
+    testing::expect(hits[0] == 0 && hits[1] == 0 && hits[2] == 0 && hits[3] == 0 && hits[4] == 0)
+
+    // Diamond with stop mask at join node 3:
+    // visits {0, 1, 2}, hits {3}, never visits 3 or 4.
+    // 3 pops (0, 1, 2) + 4 edges (0->1, 0->2, 1->3, 2->3) = 7 work units.
+    stop_mask[3] = 1
+    let r2: i64 = bfs_reach_csr(
+        5,
+        d_row[0..],
+        d_col[0..],
+        0,
+        stop_mask[0..],
+        mut queue_buf[0..],
+        mut visited[0..],
+        mut hits[0..],
+        100,
+    )
+    testing::expect(r2 == 93)
+    testing::expect(
+        visited[0] == 1 && visited[1] == 1 && visited[2] == 1 && visited[3] == 0 && visited[4] == 0,
+    )
+    testing::expect(hits[0] == 0 && hits[1] == 0 && hits[2] == 0 && hits[3] == 1 && hits[4] == 0)
+
+    // Starting directly on a stopped node: zero budget consumed, hits={3}, visited={}.
+    let r3: i64 = bfs_reach_csr(
+        5,
+        d_row[0..],
+        d_col[0..],
+        3,
+        stop_mask[0..],
+        mut queue_buf[0..],
+        mut visited[0..],
+        mut hits[0..],
+        50,
+    )
+    testing::expect(r3 == 50)
+    testing::expect(
+        visited[0] == 0 && visited[1] == 0 && visited[2] == 0 && visited[3] == 0 && visited[4] == 0,
+    )
+    testing::expect(hits[0] == 0 && hits[1] == 0 && hits[2] == 0 && hits[3] == 1 && hits[4] == 0)
+
+    // Budget exhaustion checks on unmasked diamond (requires 10 units).
+    stop_mask[3] = 0
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            0,
+        )
+        == -1,
+    )
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            9,
+        )
+        == -1,
+    )
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            10,
+        )
+        == 0,
+    )
+
+    // Cyclic graph (4 nodes):
+    //   0 -> 1
+    //   1 -> 2
+    //   2 -> 0, 3
+    //   3 -> 3 (self-loop behind stop mask)
+    var c_row: [5]usize = [5]usize.filled(0)
+    c_row[0] = 0
+    c_row[1] = 1
+    c_row[2] = 2
+    c_row[3] = 4
+    c_row[4] = 5
+    var c_col: [5]usize = [5]usize.filled(0)
+    c_col[0] = 1
+    c_col[1] = 2
+    c_col[2] = 0
+    c_col[3] = 3
+    c_col[4] = 3
+    var c_stop: [4]u8 = [4]u8.filled(0)
+    c_stop[3] = 1
+    var c_q: [4]usize = [4]usize.filled(0)
+    var c_vis: [4]u8 = [4]u8.filled(0)
+    var c_hits: [4]u8 = [4]u8.filled(0)
+    // 3 pops (0, 1, 2) + 4 edges (0->1, 1->2, 2->0, 2->3) = 7 work units.
+    let rc: i64 = bfs_reach_csr(
+        4,
+        c_row[0..],
+        c_col[0..],
+        0,
+        c_stop[0..],
+        mut c_q[0..],
+        mut c_vis[0..],
+        mut c_hits[0..],
+        20,
+    )
+    testing::expect(rc == 13)
+    testing::expect(c_vis[0] == 1 && c_vis[1] == 1 && c_vis[2] == 1 && c_vis[3] == 0)
+    testing::expect(c_hits[0] == 0 && c_hits[1] == 0 && c_hits[2] == 0 && c_hits[3] == 1)
+
+    // Self-loop unmasked (1 node: 0 -> 0): 1 pop + 1 edge = 2 work units.
+    var s_row: [2]usize = [2]usize.filled(0)
+    s_row[0] = 0
+    s_row[1] = 1
+    var s_col: [1]usize = [1]usize.filled(0)
+    s_col[0] = 0
+    let s_stop: [1]u8 = [1]u8.filled(0)
+    var s_q: [1]usize = [1]usize.filled(0)
+    var s_vis: [1]u8 = [1]u8.filled(0)
+    var s_hits: [1]u8 = [1]u8.filled(0)
+    let rs: i64 = bfs_reach_csr(
+        1,
+        s_row[0..],
+        s_col[0..],
+        0,
+        s_stop[0..],
+        mut s_q[0..],
+        mut s_vis[0..],
+        mut s_hits[0..],
+        10,
+    )
+    testing::expect(rs == 8 && s_vis[0] == 1 && s_hits[0] == 0)
+
+    // Invalid argument & malformed CSR checks -> -2
+    // num_nodes == 0
+    testing::expect(
+        bfs_reach_csr(
+            0,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            10,
+        )
+        == -2,
+    )
+    // start >= num_nodes
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            5,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            10,
+        )
+        == -2,
+    )
+    // row_ptr too short (len == num_nodes, needs >= num_nodes + 1)
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..<5],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            10,
+        )
+        == -2,
+    )
+    // stop_mask / queue_buf / out_visited / out_hits too short
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..<4],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            10,
+        )
+        == -2,
+    )
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..<4],
+            mut visited[0..],
+            mut hits[0..],
+            10,
+        )
+        == -2,
+    )
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..<4],
+            mut hits[0..],
+            10,
+        )
+        == -2,
+    )
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..<4],
+            10,
+        )
+        == -2,
+    )
+    // budget > 1000000
+    testing::expect(
+        bfs_reach_csr(
+            5,
+            d_row[0..],
+            d_col[0..],
+            0,
+            stop_mask[0..],
+            mut queue_buf[0..],
+            mut visited[0..],
+            mut hits[0..],
+            1000001,
+        )
+        == -2,
+    )
+    // Non-monotonic row_ptr (e_lo > e_hi)
+    var bad_row: [3]usize = [3]usize.filled(0)
+    bad_row[0] = 2
+    bad_row[1] = 1
+    bad_row[2] = 2
+    var bad_col: [2]usize = [2]usize.filled(0)
+    let b_stop: [2]u8 = [2]u8.filled(0)
+    var b_q: [2]usize = [2]usize.filled(0)
+    var b_vis: [2]u8 = [2]u8.filled(0)
+    var b_hits: [2]u8 = [2]u8.filled(0)
+    testing::expect(
+        bfs_reach_csr(
+            2,
+            bad_row[0..],
+            bad_col[0..],
+            0,
+            b_stop[0..],
+            mut b_q[0..],
+            mut b_vis[0..],
+            mut b_hits[0..],
+            10,
+        )
+        == -2,
+    )
+    // e_hi > col_idx.len()
+    bad_row[0] = 0
+    bad_row[1] = 3
+    bad_row[2] = 3
+    testing::expect(
+        bfs_reach_csr(
+            2,
+            bad_row[0..],
+            bad_col[0..],
+            0,
+            b_stop[0..],
+            mut b_q[0..],
+            mut b_vis[0..],
+            mut b_hits[0..],
+            10,
+        )
+        == -2,
+    )
+    // Out-of-bounds target index nxt >= num_nodes
+    bad_row[0] = 0
+    bad_row[1] = 1
+    bad_row[2] = 1
+    bad_col[0] = 99
+    testing::expect(
+        bfs_reach_csr(
+            2,
+            bad_row[0..],
+            bad_col[0..],
+            0,
+            b_stop[0..],
+            mut b_q[0..],
+            mut b_vis[0..],
+            mut b_hits[0..],
+            10,
+        )
+        == -2,
+    )
+}

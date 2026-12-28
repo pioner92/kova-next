@@ -1,0 +1,77 @@
+//! Tests for Batch Kova-8 domain policies (`batch8.kova`).
+
+import std::testing
+
+test "batch8 agent_ticket AG-142..AG-148 rules" {
+    testing::expect(ticket_is_reviewed_by(true, true))
+    testing::expect(!ticket_is_reviewed_by(false, true))
+    testing::expect(!ticket_is_with_another(true, true, true, false, false, false))
+    testing::expect(ticket_is_with_another(false, false, true, false, false, false))
+    testing::expect(!ticket_is_with_another(false, false, true, true, false, false))
+    testing::expect(ticket_is_with_another(false, false, false, false, true, false))
+    testing::expect(!ticket_is_with_another(false, false, false, false, true, true))
+
+    testing::expect(
+        select_agent_ticket_source(true, true, true, true, false, true, false)
+        == AgentTicketSource.Taken,
+    )
+    testing::expect(
+        select_agent_ticket_source(false, true, true, true, true, true, false)
+        == AgentTicketSource.Turn,
+    )
+    testing::expect(
+        select_agent_ticket_source(false, true, false, true, true, true, false)
+        == AgentTicketSource.None,
+    )
+    testing::expect(
+        select_agent_ticket_source(false, false, false, false, false, true, false)
+        == AgentTicketSource.MadeFor,
+    )
+    testing::expect(AgentKind.Worker.has_work_type() && AgentKind.Ephemeral.has_work_type())
+    testing::expect(
+        !AgentKind.ProjectOrchestrator.has_work_type()
+        && !AgentKind.PersonalAssistant.has_work_type(),
+    )
+    testing::expect(AgentKind.Worker.select_work_type(true, true) == WorkTypeChoice.FromTicket)
+    testing::expect(AgentKind.Worker.select_work_type(false, true) == WorkTypeChoice.FromNamed)
+    testing::expect(
+        AgentKind.ProjectOrchestrator.select_work_type(true, true) == WorkTypeChoice.None,
+    )
+}
+
+test "batch8 folder_setup, assistant/others, quota_prefs, and columns rules" {
+    testing::expect(SetupState.Waiting.is_going_on() && SetupState.Running.is_going_on())
+    testing::expect(SetupState.Failed.is_undecided() && SetupState.Interrupted.is_undecided())
+    testing::expect(
+        SetupState.None.is_usable() && SetupState.Ready.is_usable() && SetupState.AsIs.is_usable(),
+    )
+    testing::expect(!SetupState.Running.is_usable() && !SetupState.Failed.is_usable())
+    testing::expect(SetupState.None.note_kind(false) == SetupNoteKind.MissingIgnoredFiles)
+    testing::expect(SetupState.AsIs.note_kind(false) == SetupNoteKind.AsIsClosedEpoch)
+    testing::expect(SetupState.AsIs.note_kind(true) == SetupNoteKind.AsIsOpenEpoch)
+    testing::expect(SetupState.Ready.note_kind(true) == SetupNoteKind.NoNote)
+    testing::expect(classify_setup_reason(false, true) == SetupReasonKind.DescribeOnly)
+    testing::expect(classify_setup_reason(true, true) == SetupReasonKind.RedactedSecrets)
+    testing::expect(classify_setup_reason(true, false) == SetupReasonKind.IncludeLastLines)
+
+    testing::expect(!refuse_one_more_assistant(29) && refuse_one_more_assistant(30))
+    testing::expect(refuse_return_assistant_rule(true, 1) == ReturnAssistantVerdict.NameTaken)
+    testing::expect(refuse_return_assistant_rule(false, 30) == ReturnAssistantVerdict.Allowed)
+    testing::expect(refuse_return_assistant_rule(false, 31) == ReturnAssistantVerdict.AtLimit)
+    testing::expect(compare_assistant_standing(true, false, 0, 99, false, true, 1000, 1) == -1)
+    testing::expect(compare_assistant_standing(false, true, 500, 10, false, true, 400, 1) == -1)
+    testing::expect(compare_assistant_standing(false, false, 0, 10, false, false, 0, 20) == -1)
+    testing::expect(compare_assistant_standing(false, false, 0, 10, false, false, 0, 10) == 0)
+
+    testing::expect(!is_valid_quota_poll_interval(14) && is_valid_quota_poll_interval(15))
+    testing::expect(is_valid_quota_poll_interval(3600) && !is_valid_quota_poll_interval(3601))
+    testing::expect(window_pin_matches_rule(true, true, false, 9))
+    testing::expect(!window_pin_matches_rule(true, false, true, 1))
+    testing::expect(window_pin_matches_rule(false, false, true, 1))
+    testing::expect(!window_pin_matches_rule(false, false, true, 2))
+
+    testing::expect(can_add_custom_column(11) && !can_add_custom_column(12))
+    testing::expect(check_column_name_len(0) == ColumnNameVerdict.Empty)
+    testing::expect(check_column_name_len(80) == ColumnNameVerdict.Ok)
+    testing::expect(check_column_name_len(81) == ColumnNameVerdict.TooLong)
+}
