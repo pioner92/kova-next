@@ -40,8 +40,10 @@ enum Sval {
     },
     Enum {
         type_name: String,
+        type_raw: u64,
         variant_count: u32,
         tag_smt: String,
+        payloads: List<EnumFieldVal>,
     },
     Slice {
         arr: String,
@@ -76,8 +78,10 @@ fn (v: Sval).clone_val() Sval {
         Sval.Enum => {
             return Sval.Enum{
                 type_name: v.type_name.clone(),
+                type_raw: v.type_raw,
                 variant_count: v.variant_count,
                 tag_smt: v.tag_smt.clone(),
+                payloads: clone_enum_fields(v.payloads),
             }
         }
         Sval.Slice => return Sval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
@@ -108,7 +112,13 @@ fn (v: Sval).to_cval() Cval {
         Sval.Int => return Cval.Int{ smt: v.smt.clone() }
         Sval.Bool => return Cval.Bool{ smt: v.smt.clone() }
         Sval.Str => return Cval.Str{ smt: v.smt.clone() }
-        Sval.Enum => return Cval.Enum{ type_name: v.type_name.clone(), tag_smt: v.tag_smt.clone() }
+        Sval.Enum => {
+            return Cval.Enum{
+                type_name: v.type_name.clone(),
+                tag_smt: v.tag_smt.clone(),
+                payloads: clone_enum_fields(v.payloads),
+            }
+        }
         Sval.Slice => return Cval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
         Sval.Struct => {
             return Cval.Struct{
@@ -271,6 +281,7 @@ enum Cval {
     Enum {
         type_name: String,
         tag_smt: String,
+        payloads: List<EnumFieldVal>,
     },
     Slice {
         arr: String,
@@ -428,16 +439,26 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
         }
         Cexpr.Ident => {
             let found: ?Sval = scope.get(node.name)
-            if found == null {
-                ctx->abort(
-                    VerdictKind.Error,
-                    line,
-                    col,
-                    "unknown identifier `${node.name}` in contract",
-                )
-                return Cval.Err
+            if found != null {
+                return found.to_cval()
             }
-            return found.to_cval()
+            let cval: ?ConstInfo = contracts.const_vals.get(node.name)
+            if cval != null {
+                if cval.kind == 0 {
+                    return Cval.Int{ smt: cval.smt.clone() }
+                }
+                if cval.kind == 1 {
+                    return Cval.Bool{ smt: cval.smt.clone() }
+                }
+                return Cval.Str{ smt: cval.smt.clone() }
+            }
+            ctx->abort(
+                VerdictKind.Error,
+                line,
+                col,
+                "unknown identifier `${node.name}` in contract",
+            )
+            return Cval.Err
         }
         Cexpr.Unary => {
             let inner: Cval = (
@@ -513,6 +534,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                             return Cval.Enum{
                                 type_name: econst.type_name.clone(),
                                 tag_smt: "${econst.tag}",
+                                payloads: List<EnumFieldVal>.new(),
                             }
                         }
                     }
@@ -559,6 +581,16 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         "struct `${target.type_name}` has no field `${node.field}`",
                     )
                     return Cval.Err
+                }
+                Cval.Enum => {
+                    return ctx->eval_enum_contract_field(
+                        target.type_name,
+                        target.tag_smt,
+                        target.payloads,
+                        node.field,
+                        line,
+                        col,
+                    )
                 }
                 _ => {
                     ctx->abort(
@@ -753,8 +785,16 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                     let p: Cval = lv.payload.to_cval()
                                     match p {
                                         Cval.Enum => {
-                                            if p.type_name == rv.type_name {
-                                                same = "(and ${lv.is_some} (= ${p.tag_smt} ${rv.tag_smt}))"
+                                            let eeq: ?String = enum_eq_smt(
+                                                p.type_name,
+                                                p.tag_smt,
+                                                p.payloads,
+                                                rv.type_name,
+                                                rv.tag_smt,
+                                                rv.payloads,
+                                            )
+                                            if eeq != null {
+                                                same = "(and ${lv.is_some} ${eeq})"
                                             }
                                         }
                                         _ => {}
@@ -827,16 +867,29 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         Cval.Enum => {
                             match rv {
                                 Cval.Enum => {
-                                    if lv.type_name == rv.type_name {
-                                        same = "(= ${lv.tag_smt} ${rv.tag_smt})"
-                                    }
+                                    same = enum_eq_smt(
+                                        lv.type_name,
+                                        lv.tag_smt,
+                                        lv.payloads,
+                                        rv.type_name,
+                                        rv.tag_smt,
+                                        rv.payloads,
+                                    )
                                 }
                                 Cval.Opt => {
                                     let p: Cval = rv.payload.to_cval()
                                     match p {
                                         Cval.Enum => {
-                                            if lv.type_name == p.type_name {
-                                                same = "(and ${rv.is_some} (= ${lv.tag_smt} ${p.tag_smt}))"
+                                            let eeq: ?String = enum_eq_smt(
+                                                lv.type_name,
+                                                lv.tag_smt,
+                                                lv.payloads,
+                                                p.type_name,
+                                                p.tag_smt,
+                                                p.payloads,
+                                            )
+                                            if eeq != null {
+                                                same = "(and ${rv.is_some} ${eeq})"
                                             }
                                         }
                                         _ => {}
@@ -870,9 +923,14 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                 Cval.Enum => {
                                     match ru {
                                         Cval.Enum => {
-                                            if lu.type_name == ru.type_name {
-                                                same = "(= ${lu.tag_smt} ${ru.tag_smt})"
-                                            }
+                                            same = enum_eq_smt(
+                                                lu.type_name,
+                                                lu.tag_smt,
+                                                lu.payloads,
+                                                ru.type_name,
+                                                ru.tag_smt,
+                                                ru.payloads,
+                                            )
                                         }
                                         _ => {}
                                     }
@@ -1811,6 +1869,13 @@ fn (ctx: mut VerifierCtx)->eval_call(
                             mut_arg_locals->push(target_loc)
                             mut_arg_names->push(pname.clone())
                             mut_arg_types->push(own pty)
+                            ctx->check_sval_struct_invariants(
+                                contracts,
+                                cur_v,
+                                env.path_cond,
+                                line,
+                                col,
+                            )
                             callee_old_scope->put(own pname, cur_v.clone_val())
                         }
                         _ => {
@@ -1828,6 +1893,7 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     if ctx.fail_kind != null {
                         return Sval.Void
                     }
+                    ctx->check_sval_struct_invariants(contracts, arg_val, env.path_cond, line, col)
                     callee_old_scope->put(own pname, own arg_val)
                 }
             }
@@ -1882,14 +1948,18 @@ fn (ctx: mut VerifierCtx)->eval_call(
                         post_v = Sval.Str{ smt: own sym }
                     }
                     Ktype.Enum => {
-                        let sym: String = ctx->fresh("mut_${callee.name}_${mname}")
-                        ctx.decls->push("(declare-const ${sym} Int)")
-                        ctx.facts->push("(and (<= 0 ${sym}) (< ${sym} ${mty.variant_count}))")
-                        post_v = Sval.Enum{
-                            type_name: mty.name.clone(),
-                            variant_count: mty.variant_count,
-                            tag_smt: own sym,
-                        }
+                        let pref: String = ctx->fresh("mut_${callee.name}_${mname}")
+                        post_v = ctx->make_fresh_enum(
+                            unit,
+                            mty.type_raw,
+                            mty.name,
+                            mty.variant_count,
+                            mty.has_payloads,
+                            pref,
+                            null,
+                            env.path_cond,
+                            true,
+                        )
                     }
                     Ktype.Result => {
                         let pref: String = ctx->fresh("mut_${callee.name}_${mname}")
@@ -1972,14 +2042,18 @@ fn (ctx: mut VerifierCtx)->eval_call(
                     ret_val = Sval.Str{ smt: own rname }
                 }
                 Ktype.Enum => {
-                    let rname: String = ctx->fresh("call_${callee.name}_tag")
-                    ctx.decls->push("(declare-const ${rname} Int)")
-                    ctx.facts->push("(and (<= 0 ${rname}) (< ${rname} ${ret_ktype.variant_count}))")
-                    ret_val = Sval.Enum{
-                        type_name: ret_ktype.name.clone(),
-                        variant_count: ret_ktype.variant_count,
-                        tag_smt: own rname,
-                    }
+                    let pref: String = ctx->fresh("call_${callee.name}")
+                    ret_val = ctx->make_fresh_enum(
+                        unit,
+                        ret_ktype.type_raw,
+                        ret_ktype.name,
+                        ret_ktype.variant_count,
+                        ret_ktype.has_payloads,
+                        pref,
+                        null,
+                        env.path_cond,
+                        true,
+                    )
                 }
                 Ktype.Result => {
                     let pref: String = ctx->fresh("call_${callee.name}")
@@ -2598,21 +2672,92 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             }
         }
         checked::ExprKind.Variant => {
-            if k.fields.count != 0 {
-                ctx->abort(
-                    VerdictKind.Unsupported,
-                    line,
-                    col,
-                    "enum variant with payload fields is not yet supported",
-                )
-                return Sval.Void
-            }
             match ty {
                 Ktype.Enum => {
+                    var payloads = List<EnumFieldVal>.new()
+                    if ty.has_payloads {
+                        let vfields: ?List<EnumVariantFieldInfo> = unit.enum_variant_fields(
+                            ty.type_raw,
+                        )
+                        if vfields == null {
+                            ctx->abort(
+                                VerdictKind.Unsupported,
+                                line,
+                                col,
+                                "unknown enum `${ty.name}`",
+                            )
+                            return Sval.Void
+                        }
+                        let fexprs: []checked::ExprId = unit.module.bodies.item_run(k.fields)
+                        var active_vals = List<ScalarVal>.new()
+                        for fe in fexprs {
+                            let fv: Sval = ctx->eval_expr(unit, contracts, fe, mut env)
+                            if ctx.fail_kind != null {
+                                return Sval.Void
+                            }
+                            let sc: ?ScalarVal = fv.to_scalar()
+                            if sc == null {
+                                ctx->abort(
+                                    VerdictKind.Unsupported,
+                                    line,
+                                    col,
+                                    "unsupported enum variant payload expression in `${ty.name}`",
+                                )
+                                return Sval.Void
+                            }
+                            active_vals->push(own sc)
+                        }
+                        for vf in vfields {
+                            if vf.variant_idx == k.index {
+                                let idx: usize = usize(vf.field_idx)
+                                if idx >= active_vals.len() {
+                                    ctx->abort(
+                                        VerdictKind.Error,
+                                        line,
+                                        col,
+                                        "enum variant field count mismatch in `${ty.name}`",
+                                    )
+                                    return Sval.Void
+                                }
+                                payloads->push(
+                                    EnumFieldVal{
+                                        variant_idx: vf.variant_idx,
+                                        field_idx: vf.field_idx,
+                                        name: vf.name.clone(),
+                                        val: active_vals[idx].clone_scalar(),
+                                    },
+                                )
+                            } else {
+                                let dsc: ?ScalarVal = ctx->make_dummy_scalar_field(
+                                    vf.ty,
+                                    "ev_${vf.variant_idx}_${vf.name}",
+                                )
+                                if dsc == null {
+                                    ctx->abort(
+                                        VerdictKind.Unsupported,
+                                        line,
+                                        col,
+                                        "unsupported enum payload field `${ty.name}.${vf.name}`",
+                                    )
+                                    return Sval.Void
+                                }
+                                payloads->push(
+                                    EnumFieldVal{
+                                        variant_idx: vf.variant_idx,
+                                        field_idx: vf.field_idx,
+                                        name: vf.name.clone(),
+                                        val: own dsc,
+                                    },
+                                )
+                            }
+                        }
+                    }
                     return Sval.Enum{
                         type_name: ty.name.clone(),
+                        type_raw: ty.type_raw,
                         variant_count: ty.variant_count,
                         tag_smt: "${k.index}",
+                        payloads: own payloads,
                     }
                 }
                 _ => {
@@ -2761,18 +2906,37 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             return found.clone_val()
         }
         checked::ExprKind.Field => {
-            if k.arm != null {
-                ctx->abort(
-                    VerdictKind.Unsupported,
-                    line,
-                    col,
-                    "enum variant field access is unsupported",
-                )
-                return Sval.Void
-            }
             let obj: Sval = ctx->eval_expr(unit, contracts, k.object, mut env)
             if ctx.fail_kind != null {
                 return Sval.Void
+            }
+            if k.arm != null {
+                let arm: checked::VariantArm = unit.module.bodies.arm(k.arm)
+                match obj {
+                    Sval.Enum => {
+                        for pf in obj.payloads {
+                            if pf.variant_idx == arm.index && pf.field_idx == k.index {
+                                return pf.val.to_sval()
+                            }
+                        }
+                        ctx->abort(
+                            VerdictKind.Error,
+                            line,
+                            col,
+                            "enum `${obj.type_name}` variant field not found",
+                        )
+                        return Sval.Void
+                    }
+                    _ => {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            line,
+                            col,
+                            "enum variant field access on non-enum",
+                        )
+                        return Sval.Void
+                    }
+                }
             }
             match obj {
                 Sval.Struct => {
@@ -2887,6 +3051,72 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                         val: ScalarVal.Bool{ smt: "false" },
                                     },
                                 )
+                            }
+                            Ktype.Str => {
+                                fvals->push(
+                                    StructFieldVal{
+                                        name: fi.name.clone(),
+                                        val: ScalarVal.Str{ smt: "\"\"" },
+                                    },
+                                )
+                            }
+                            Ktype.Optional => {
+                                let dsc: ?ScalarVal = ctx->make_dummy_scalar_field(
+                                    fi.ty,
+                                    "zero_${fi.name}",
+                                )
+                                if dsc != null {
+                                    match dsc {
+                                        ScalarVal.OptInt => {
+                                            fvals->push(
+                                                StructFieldVal{
+                                                    name: fi.name.clone(),
+                                                    val: ScalarVal.OptInt{
+                                                        is_some: "false",
+                                                        smt: dsc.smt.clone(),
+                                                        kind: dsc.kind,
+                                                    },
+                                                },
+                                            )
+                                        }
+                                        ScalarVal.OptBool => {
+                                            fvals->push(
+                                                StructFieldVal{
+                                                    name: fi.name.clone(),
+                                                    val: ScalarVal.OptBool{
+                                                        is_some: "false",
+                                                        smt: dsc.smt.clone(),
+                                                    },
+                                                },
+                                            )
+                                        }
+                                        ScalarVal.OptStr => {
+                                            fvals->push(
+                                                StructFieldVal{
+                                                    name: fi.name.clone(),
+                                                    val: ScalarVal.OptStr{
+                                                        is_some: "false",
+                                                        smt: dsc.smt.clone(),
+                                                    },
+                                                },
+                                            )
+                                        }
+                                        ScalarVal.OptEnum => {
+                                            fvals->push(
+                                                StructFieldVal{
+                                                    name: fi.name.clone(),
+                                                    val: ScalarVal.OptEnum{
+                                                        is_some: "false",
+                                                        smt: dsc.smt.clone(),
+                                                        type_name: dsc.type_name.clone(),
+                                                        variant_count: dsc.variant_count,
+                                                    },
+                                                },
+                                            )
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                             _ => {
                                 ctx->abort(
@@ -3119,14 +3349,9 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                                     type_raw: prev_obj.type_raw,
                                     fields: own updated_fields,
                                 }
-                                ctx->check_struct_invariants(
-                                    contracts,
-                                    prev_obj.type_name,
-                                    updated_s,
-                                    env.path_cond,
-                                    a.loc.line,
-                                    a.loc.col,
-                                )
+                                // P0-1: Defer struct invariant verification to observability boundaries
+                                // (return, outgoing calls, and `mut` function exit) so coupled multi-field
+                                // mutations (`sm.phase = ...; sm.deadline = ...`) do not trip midway.
                                 env.locals->put(a.local, own updated_s)
                                 return
                             }
@@ -3368,6 +3593,15 @@ fn (ctx: mut VerifierCtx)->exec_stmt(
                 ret_val = own rv
             }
             if !ctx.in_equiv_ref {
+                if ret_val != null {
+                    ctx->check_sval_struct_invariants(
+                        contracts,
+                        ret_val,
+                        env.path_cond,
+                        s.loc.line,
+                        s.loc.col,
+                    )
+                }
                 let cur_fn: checked::Function = unit.module.function_rows()[ctx.cur_fn_row]
                 var exit_params = Map<String, Sval>.new()
                 for pi in 0..<cur_fn.params {
@@ -3759,15 +3993,17 @@ pub fn (unit: LoadedUnit).verify_function(
                 entry_params->put(own pname, own sv)
             }
             Ktype.Enum => {
-                let sym: String = "p_${pi}_${pname}"
-                ctx.decls->push("(declare-const ${sym} Int)")
-                ctx.facts->push("(and (<= 0 ${sym}) (< ${sym} ${pty.variant_count}))")
-                ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
-                let sv = Sval.Enum{
-                    type_name: pty.name.clone(),
-                    variant_count: pty.variant_count,
-                    tag_smt: own sym,
-                }
+                let sv: Sval = ctx->make_fresh_enum(
+                    unit,
+                    pty.type_raw,
+                    pty.name,
+                    pty.variant_count,
+                    pty.has_payloads,
+                    "p_${pi}_${pname}",
+                    pname.clone(),
+                    null,
+                    true,
+                )
                 env.locals->put(pi, sv.clone_val())
                 entry_param_list->push(sv.clone_val())
                 entry_params->put(own pname, own sv)

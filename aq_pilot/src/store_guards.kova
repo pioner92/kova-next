@@ -1,0 +1,212 @@
+//! SQLite-backed AG-233 authority, circular-chat send guard, US-75 run budget, and journal queries.
+
+import aq_core
+import sqlite
+
+/// Cross-package pure policy wrapper verified by `kprove` across `aq_pilot -> aq_core`.
+/// Proves that `aq_core::team_send_limits()` satisfies `SendLimits`'s struct invariant
+/// and enforces duplicate + rate limits when invoked from `aq_pilot`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_dup ==> !result
+//@ ensures (!has_dup && sender_recent >= 12) ==> !result
+//@ ensures (!has_dup && sender_recent < 12 && pair_recent >= 10) ==> !result
+//@ ensures result <==> (!has_dup && sender_recent < 12 && pair_recent < 10)
+pub fn can_send_team_msg_now(has_dup: bool, sender_recent: u32, pair_recent: u32) bool {
+    let limits: aq_core::SendLimits = aq_core::team_send_limits()
+    return limits.evaluate(has_dup, sender_recent, pair_recent) == aq_core::SendGuardVerdict.Allowed
+}
+
+pub fn (s: mut AqStore)->authorize_agent_tool(
+    agent_id: String,
+    tool_name: String,
+    target_project_id: ?String,
+) aq_core::AuthDecision!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT kind, project_id, archived_at_ms FROM agents WHERE id = ?1",
+    )
+    try bind_text(mut st, 1, agent_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return StoreError.NotFound
+    }
+    let kind: ?aq_core::AgentKind = aq_core::parse_agent_kind(st->col_text(0))
+    if kind == null {
+        return StoreError.InvalidInput
+    }
+    let actor_project: ?String = read_opt_text(mut st, 1)
+    let archived: bool = !st->col_is_null(2)
+    let action: ?aq_core::AgentAction = aq_core::action_behind_tool(tool_name)
+    if action == null {
+        if archived {
+            return aq_core::AuthDecision{ allowed: false, code: aq_core::AuthDenyReason.Archived }
+        }
+        return aq_core::AuthDecision{ allowed: true, code: aq_core::AuthDenyReason.Allowed }
+    }
+    return kind.authorize_action(actor_project, archived, action, target_project_id)
+}
+
+fn (s: mut AqStore)->send_team_message_tx(
+    msg_id: String,
+    run_id: String,
+    from_node: String,
+    to_node: String,
+    body: String,
+    now_ms: u64,
+) !StoreError {
+    let limits: aq_core::SendLimits = aq_core::team_send_limits()
+    let cutoff: u64 = limits.since(now_ms)
+    let trimmed: String = body.trim()
+    var has_dup: bool = false
+    var sender_recent: u32 = 0
+    var pair_recent: u32 = 0
+
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT from_node_id, to_node_id, body, created_at_ms FROM team_messages WHERE run_id = ?1 AND created_at_ms >= ?2",
+    )
+    try bind_text(mut st, 1, run_id)
+    try bind_i64(mut st, 2, i64(cutoff))
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let m_from: String = st->col_text(0)
+        let m_to: String = st->col_text(1)
+        let m_body: String = st->col_text(2)
+        let m_at: u64 = u64(st->col_i64(3))
+        let age: u64
+        if now_ms >= m_at {
+            age = now_ms - m_at
+        } else {
+            age = 0
+        }
+        if (
+            m_from == from_node
+            && m_to == to_node
+            && m_body.trim() == trimmed
+            && age < limits.repeat_ms
+        ) {
+            has_dup = true
+        }
+        if age < limits.window_ms {
+            if m_from == from_node {
+                sender_recent += 1
+            }
+            if (
+                (m_from == from_node && m_to == to_node) || (m_from == to_node && m_to == from_node)
+            ) {
+                pair_recent += 1
+            }
+        }
+    }
+    // Z3-proved circular-chat guard!
+    let verdict: aq_core::SendGuardVerdict = limits.evaluate(has_dup, sender_recent, pair_recent)
+    if verdict != aq_core::SendGuardVerdict.Allowed {
+        return StoreError.RateLimited
+    }
+    var ins: sqlite::Stmt = try s->prep(
+        "INSERT INTO team_messages(id, run_id, from_node_id, to_node_id, body, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    try bind_text(mut ins, 1, msg_id)
+    try bind_text(mut ins, 2, run_id)
+    try bind_text(mut ins, 3, from_node)
+    try bind_text(mut ins, 4, to_node)
+    try bind_text(mut ins, 5, body)
+    try bind_i64(mut ins, 6, i64(now_ms))
+    try step_stmt(mut ins)
+}
+
+/// Atomic team message send guarded by Z3-proved `SendLimits.evaluate`.
+pub fn (s: mut AqStore)->send_team_message(
+    msg_id: String,
+    run_id: String,
+    from_node: String,
+    to_node: String,
+    body: String,
+    now_ms: u64,
+) !StoreError {
+    try s->begin_tx()
+    let res: !StoreError = s->send_team_message_tx(msg_id, run_id, from_node, to_node, body, now_ms)
+    if res.error != null {
+        s->rollback_silent()
+        return res.error
+    }
+    try s->commit_tx()
+}
+
+/// US-75: Checks run spend across executions and persists the first budget warning ONCE.
+pub fn (s: mut AqStore)->check_run_budget(run_id: String, now_ms: u64) ?String!StoreError {
+    var r_st: sqlite::Stmt = try s->prep(
+        "SELECT project_id, budget_cents, budget_warning FROM team_runs WHERE id = ?1",
+    )
+    try bind_text(mut r_st, 1, run_id)
+    let r_status: sqlite::StepStatus = try step_stmt(mut r_st)
+    if r_status != sqlite::StepStatus.Row {
+        return StoreError.NotFound
+    }
+    let project_id: String = r_st->col_text(0)
+    let budget_cents: u32 = u32(r_st->col_i64(1))
+    if !r_st->col_is_null(2) || budget_cents == 0 {
+        return null
+    }
+    var spend: aq_core::RunSpend = aq_core::RunSpend.zero()
+    var e_st: sqlite::Stmt = try s->prep(
+        "SELECT DISTINCT e.id, e.cost_nano_usd, e.is_partial FROM executions e JOIN team_step_attempts a ON a.agent_id = e.agent_id WHERE a.run_id = ?1",
+    )
+    try bind_text(mut e_st, 1, run_id)
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut e_st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let delta: ?u64
+        if e_st->col_is_null(1) {
+            delta = null
+        } else {
+            delta = u64(e_st->col_i64(1))
+        }
+        let partial: bool = e_st->col_i64(2) != 0
+        spend->add_turn_units(delta, partial)
+    }
+    if !spend.budget_reached(budget_cents) {
+        return null
+    }
+    let shown: u64 = spend.shown_cents()
+    let prefix: String
+    if spend.partial {
+        prefix = ">="
+    } else {
+        prefix = "~"
+    }
+    let msg = "Run budget ${budget_cents}c reached (estimated ${prefix} ${shown}c)"
+    try s->begin_tx()
+    var upd: sqlite::Stmt = try s->prep(
+        "UPDATE team_runs SET budget_warning = ?2, budget_warned_at_ms = ?3 WHERE id = ?1 AND budget_warning IS NULL",
+    )
+    try bind_text(mut upd, 1, run_id)
+    try bind_text(mut upd, 2, msg)
+    try bind_i64(mut upd, 3, i64(now_ms))
+    let step_r: sqlite::StepStatus!StoreError = step_stmt(mut upd)
+    if step_r.error != null {
+        s->rollback_silent()
+        return step_r.error
+    }
+    let j_r: !StoreError = s->append_journal("team.budget_warned", project_id, run_id, msg, now_ms)
+    if j_r.error != null {
+        s->rollback_silent()
+        return j_r.error
+    }
+    try s->commit_tx()
+    return msg
+}
+
+pub fn (s: mut AqStore)->journal_count() i64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT COUNT(*) FROM journal_events")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    return st->col_i64(0)
+}

@@ -1,0 +1,335 @@
+//! Atomic S-12 team step reporting & retry commands backed by Z3-proved `aq_core` gates.
+
+import aq_core
+import sqlite
+
+fn parse_attempt_state(s: String) aq_core::StepAttemptState {
+    if s == "entering" {
+        return aq_core::StepAttemptState.Entering
+    }
+    if s == "running" {
+        return aq_core::StepAttemptState.Running
+    }
+    if s == "checking" {
+        return aq_core::StepAttemptState.Checking
+    }
+    if s == "waiting" {
+        return aq_core::StepAttemptState.Waiting
+    }
+    if s == "completed" {
+        return aq_core::StepAttemptState.Completed
+    }
+    if s == "skipped" {
+        return aq_core::StepAttemptState.Skipped
+    }
+    if s == "failed" {
+        return aq_core::StepAttemptState.Failed
+    }
+    if s == "cancelled_not_delivered" {
+        return aq_core::StepAttemptState.CancelledNotDelivered
+    }
+    return aq_core::StepAttemptState.UnknownAfterRestart
+}
+
+fn parse_stall_reason(s: ?String) ?aq_core::TeamStallReason {
+    if s == null {
+        return null
+    }
+    if s == "awaiting_input" {
+        return aq_core::TeamStallReason.AwaitingInput
+    }
+    if s == "awaiting_approval" {
+        return aq_core::TeamStallReason.AwaitingApproval
+    }
+    if s == "agent_silent" {
+        return aq_core::TeamStallReason.AgentSilent
+    }
+    if s == "step_failed" {
+        return aq_core::TeamStallReason.StepFailed
+    }
+    if s == "check_failed" {
+        return aq_core::TeamStallReason.CheckFailed
+    }
+    if s == "entry_check_failed" {
+        return aq_core::TeamStallReason.EntryCheckFailed
+    }
+    if s == "no_route" {
+        return aq_core::TeamStallReason.NoRoute
+    }
+    if s == "unknown_outcome" {
+        return aq_core::TeamStallReason.UnknownOutcome
+    }
+    if s == "turns_held" {
+        return aq_core::TeamStallReason.TurnsHeld
+    }
+    return null
+}
+
+pub struct AttemptRow {
+    pub id: String,
+    pub run_id: String,
+    pub project_id: String,
+    pub node_id: String,
+    pub lane_id: ?String,
+    pub entry_id: ?String,
+    pub branch_name: ?String,
+    pub cycle: u32,
+    pub attempt_no: u32,
+    pub agent_id: ?String,
+    pub execution_id: ?String,
+    pub state: aq_core::StepAttemptState,
+    pub waits_for: ?aq_core::TeamStallReason,
+    pub summary: ?String,
+    pub report_revision: u32,
+}
+
+pub struct ReportOutcome {
+    pub attempt_id: String,
+    pub new_state: aq_core::StepAttemptState,
+    pub report_revision: u32,
+}
+
+fn (s: mut AqStore)->load_attempt_by_id(attempt_id: String) ?AttemptRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT a.id, a.run_id, r.project_id, a.node_id, a.lane_id, a.entry_id, a.branch_name, a.cycle, a.attempt_no, a.agent_id, a.execution_id, a.state, a.waits_for, a.summary, a.report_revision FROM team_step_attempts a JOIN team_runs r ON r.id = a.run_id WHERE a.id = ?1",
+    )
+    try bind_text(mut st, 1, attempt_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return AttemptRow{
+        id: st->col_text(0),
+        run_id: st->col_text(1),
+        project_id: st->col_text(2),
+        node_id: st->col_text(3),
+        lane_id: read_opt_text(mut st, 4),
+        entry_id: read_opt_text(mut st, 5),
+        branch_name: read_opt_text(mut st, 6),
+        cycle: u32(st->col_i64(7)),
+        attempt_no: u32(st->col_i64(8)),
+        agent_id: read_opt_text(mut st, 9),
+        execution_id: read_opt_text(mut st, 10),
+        state: parse_attempt_state(st->col_text(11)),
+        waits_for: parse_stall_reason(read_opt_text(mut st, 12)),
+        summary: read_opt_text(mut st, 13),
+        report_revision: u32(st->col_i64(14)),
+    }
+}
+
+fn (s: mut AqStore)->is_attempt_superseded(att: AttemptRow) bool!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT node_id, lane_id, entry_id, branch_name, cycle, attempt_no FROM team_step_attempts WHERE run_id = ?1 AND id <> ?2",
+    )
+    try bind_text(mut st, 1, att.run_id)
+    try bind_text(mut st, 2, att.id)
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let superseded: bool = aq_core::is_superseded_by(
+            att.node_id,
+            att.lane_id,
+            att.entry_id,
+            att.branch_name,
+            att.cycle,
+            att.attempt_no,
+            st->col_text(0),
+            read_opt_text(mut st, 1),
+            read_opt_text(mut st, 2),
+            read_opt_text(mut st, 3),
+            u32(st->col_i64(4)),
+            u32(st->col_i64(5)),
+        )
+        if superseded {
+            return true
+        }
+    }
+    return false
+}
+
+fn (s: mut AqStore)->is_attempt_queued(attempt_id: String) bool!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE source = 'team_step' AND source_id = ?1 AND state = 'queued')",
+    )
+    try bind_text(mut st, 1, attempt_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return false
+    }
+    return st->col_i64(0) != 0
+}
+
+fn (s: mut AqStore)->fetch_running_execution(agent_id: String) ?String!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id FROM executions WHERE agent_id = ?1 AND state IN ('starting', 'running') ORDER BY rowid DESC LIMIT 1",
+    )
+    try bind_text(mut st, 1, agent_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return st->col_text(0)
+}
+
+fn (s: mut AqStore)->report_team_step_tx(
+    attempt_id: String,
+    caller_agent_id: String,
+    caller_exec_id: String,
+    summary: String,
+    needs_input: bool,
+    now_ms: u64,
+) ReportOutcome!StoreError {
+    let att: ?AttemptRow = try s->load_attempt_by_id(attempt_id)
+    if att == null {
+        return StoreError.NotFound
+    }
+    if att.agent_id == null || att.agent_id != caller_agent_id {
+        return StoreError.Forbidden
+    }
+    if needs_input && summary.trim().len() == 0 {
+        return StoreError.InvalidInput
+    }
+    let superseded: bool = try s->is_attempt_superseded(att)
+    let queued: bool = try s->is_attempt_queued(att.id)
+    let active: ?String = try s->fetch_running_execution(caller_agent_id)
+    // Z3-proved S-12 report gate!
+    if !att.state.may_report(superseded, queued, att.execution_id, active, caller_exec_id) {
+        return StoreError.Conflict
+    }
+    let next_state_str: String
+    let next_state: aq_core::StepAttemptState
+    let next_waits: ?String
+    if needs_input {
+        next_state_str = "waiting"
+        next_state = aq_core::StepAttemptState.Waiting
+        next_waits = "awaiting_input"
+    } else {
+        next_state_str = "completed"
+        next_state = aq_core::StepAttemptState.Completed
+        next_waits = null
+    }
+    let next_rev: u32 = att.report_revision + 1
+    var upd: sqlite::Stmt = try s->prep(
+        "UPDATE team_step_attempts SET state = ?2, waits_for = ?3, summary = ?4, report_revision = ?5, updated_at_ms = ?6 WHERE id = ?1",
+    )
+    try bind_text(mut upd, 1, att.id)
+    try bind_text(mut upd, 2, next_state_str)
+    try bind_opt_text(mut upd, 3, next_waits)
+    try bind_text(mut upd, 4, summary)
+    try bind_i64(mut upd, 5, i64(next_rev))
+    try bind_i64(mut upd, 6, i64(now_ms))
+    try step_stmt(mut upd)
+
+    var upd_run: sqlite::Stmt = try s->prep("UPDATE team_runs SET updated_at_ms = ?2 WHERE id = ?1")
+    try bind_text(mut upd_run, 1, att.run_id)
+    try bind_i64(mut upd_run, 2, i64(now_ms))
+    try step_stmt(mut upd_run)
+
+    try s->append_journal("team.step_reported", att.project_id, att.id, summary, now_ms)
+    return ReportOutcome{
+        attempt_id: att.id.clone(),
+        new_state: next_state,
+        report_revision: next_rev,
+    }
+}
+
+/// Atomic S-12 team step report command (mirrors `Store::report_team_step_command`).
+pub fn (s: mut AqStore)->report_team_step(
+    attempt_id: String,
+    caller_agent_id: String,
+    caller_exec_id: String,
+    summary: String,
+    needs_input: bool,
+    now_ms: u64,
+) ReportOutcome!StoreError {
+    try s->begin_tx()
+    let res: ReportOutcome!StoreError = s->report_team_step_tx(
+        attempt_id,
+        caller_agent_id,
+        caller_exec_id,
+        summary,
+        needs_input,
+        now_ms,
+    )
+    if res.error != null {
+        s->rollback_silent()
+        return res.error
+    }
+    try s->commit_tx()
+    return res
+}
+
+fn (s: mut AqStore)->retry_team_step_tx(
+    attempt_id: String,
+    caller_is_agent: bool,
+    new_attempt_id: String,
+    new_exec_id: String,
+    now_ms: u64,
+) !StoreError {
+    let att: ?AttemptRow = try s->load_attempt_by_id(attempt_id)
+    if att == null {
+        return StoreError.NotFound
+    }
+    let superseded: bool = try s->is_attempt_superseded(att)
+    if superseded {
+        return StoreError.Conflict
+    }
+    var idle: bool = att.state.stands_still()
+    if att.state == aq_core::StepAttemptState.Running && att.agent_id != null {
+        let active: ?String = try s->fetch_running_execution(att.agent_id)
+        idle = active == null
+    }
+    if !idle {
+        return StoreError.Conflict
+    }
+    // Z3-proved retry guard: agents can never repeat human-waiting or UnknownAfterRestart steps!
+    if caller_is_agent && !att.state.may_be_repeated_by_agents(att.waits_for) {
+        return StoreError.Forbidden
+    }
+    if att.agent_id != null {
+        try s->start_execution(new_exec_id, att.agent_id, now_ms)
+    }
+    try s->create_step_attempt(
+        new_attempt_id,
+        att.run_id,
+        att.node_id,
+        att.lane_id,
+        att.entry_id,
+        att.branch_name,
+        att.cycle,
+        att.attempt_no + 1,
+        att.agent_id,
+        new_exec_id,
+        "running",
+        null,
+        now_ms,
+    )
+    try s->append_journal("team.step_retried", att.project_id, new_attempt_id, att.id, now_ms)
+}
+
+/// Atomic retry command creating attempt `attempt_no + 1` (which supersedes the previous attempt).
+pub fn (s: mut AqStore)->retry_team_step(
+    attempt_id: String,
+    caller_is_agent: bool,
+    new_attempt_id: String,
+    new_exec_id: String,
+    now_ms: u64,
+) !StoreError {
+    try s->begin_tx()
+    let res: !StoreError = s->retry_team_step_tx(
+        attempt_id,
+        caller_is_agent,
+        new_attempt_id,
+        new_exec_id,
+        now_ms,
+    )
+    if res.error != null {
+        s->rollback_silent()
+        return res.error
+    }
+    try s->commit_tx()
+}
+
+/// Loads `Agent` from SQLite and evaluates Z3-proved `action_behind_tool` + `authorize_action`.

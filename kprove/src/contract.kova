@@ -176,6 +176,7 @@ pub struct BoundContracts {
     pub by_fn: Map<usize, FnContracts>,
     pub by_struct: Map<String, StructContracts>,
     pub enum_consts: Map<String, EnumConstInfo>,
+    pub const_vals: Map<String, ConstInfo>,
     pub errors: List<String>,
 }
 
@@ -938,12 +939,19 @@ fn split_lines(text: String) List<String> {
     return out
 }
 
-pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
-    var arena = Carena{ .. }
-    var by_fn = Map<usize, FnContracts>.new()
-    var by_struct = Map<String, StructContracts>.new()
-    var errors = List<String>.new()
-    let src_lines: List<String> = split_lines(unit.text)
+fn (unit: LoadedUnit).bind_file_contracts(
+    match_file: String,
+    display_path: String,
+    text: String,
+    comments: []RawComment,
+    structs: []StructLoc,
+    report_errors: bool,
+    arena: mut Carena,
+    by_fn: mut Map<usize, FnContracts>,
+    by_struct: mut Map<String, StructContracts>,
+    errors: mut List<String>,
+) {
+    let src_lines: List<String> = split_lines(text)
 
     var fn_rows = List<usize>.new()
     var fn_starts = List<u32>.new()
@@ -956,7 +964,7 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
             continue
         }
         let fname: String = String.over(unit.module.text(f.file)).clone()
-        if fname != unit.path {
+        if fname != match_file {
             continue
         }
         let body: checked::Body = unit.module.bodies.body(f.body)
@@ -971,14 +979,16 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
         by_fn->put(row_idx, FnContracts{ fn_row: row_idx, .. })
     }
 
-    for st in unit.structs {
-        by_struct->put(
-            st.name.clone(),
-            StructContracts{ name: st.name.clone(), line: st.line, col: st.col, .. },
-        )
+    for st in structs {
+        if !by_struct.contains(st.name) {
+            by_struct->put(
+                st.name.clone(),
+                StructContracts{ name: st.name.clone(), line: st.line, col: st.col, .. },
+            )
+        }
     }
 
-    for c in unit.comments {
+    for c in comments {
         if !c.is_contract {
             continue
         }
@@ -989,9 +999,11 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
             mut arena,
         )
         if parsed.error != null {
-            errors->push(
-                "${unit.path}:${c.line}:${c.col}: contract parse error: ${parsed.error.msg}",
-            )
+            if report_errors {
+                errors->push(
+                    "${display_path}:${c.line}:${c.col}: contract parse error: ${parsed.error.msg}",
+                )
+            }
             continue
         }
         if parsed == null {
@@ -1014,21 +1026,27 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
                     }
                 }
                 if target_idx == null {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: unattached `//@ ${clause.raw}` (must directly precede a `fn` declaration without blank lines)",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: unattached `//@ ${clause.raw}` (must directly precede a `fn` declaration without blank lines)",
+                        )
+                    }
                     continue
                 }
                 if clause.kind == ClauseKind.Requires && arena.expr_uses_result(clause.expr) {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ requires`",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `result` is not allowed inside `//@ requires`",
+                        )
+                    }
                     continue
                 }
                 if clause.kind == ClauseKind.Requires && arena.expr_uses_old(clause.expr) {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `old(...)` is not allowed inside `//@ requires`",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `old(...)` is not allowed inside `//@ requires`",
+                        )
+                    }
                     continue
                 }
                 if (
@@ -1036,9 +1054,11 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
                     && !fn_has_ret[target_idx]
                     && arena.expr_uses_result(clause.expr)
                 ) {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `result` used in `//@ ensures` of a void function",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `result` used in `//@ ensures` of a void function",
+                        )
+                    }
                     continue
                 }
                 let row: usize = fn_rows[target_idx]
@@ -1057,16 +1077,18 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
             }
             ClauseKind.MaxSize => {
                 var struct_target: ?String = null
-                for st in unit.structs {
+                for st in structs {
                     if is_contiguous_comment_block(src_lines, c.line, st.line) {
                         struct_target = st.name.clone()
                         break
                     }
                 }
                 if struct_target == null {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `//@ max_size` must directly precede a `struct` declaration",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `//@ max_size` must directly precede a `struct` declaration",
+                        )
+                    }
                     continue
                 }
                 let entry: ?mut StructContracts = mut by_struct->get(struct_target)
@@ -1076,14 +1098,15 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
             }
             ClauseKind.Invariant => {
                 if arena.expr_uses_result(clause.expr) {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ invariant`",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `result` is not allowed inside `//@ invariant`",
+                        )
+                    }
                     continue
                 }
-                // Can attach either directly above a `struct` declaration OR inside a function body (before a loop)
                 var struct_target: ?String = null
-                for st in unit.structs {
+                for st in structs {
                     if is_contiguous_comment_block(src_lines, c.line, st.line) {
                         struct_target = st.name.clone()
                         break
@@ -1104,9 +1127,11 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
                     }
                 }
                 if owner_idx == null {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `//@ invariant` must directly precede a `struct` or appear before a `for` loop inside a function",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `//@ invariant` must directly precede a `struct` or appear before a `for` loop inside a function",
+                        )
+                    }
                     continue
                 }
                 let row: usize = fn_rows[owner_idx]
@@ -1117,9 +1142,11 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
             }
             ClauseKind.Decreases => {
                 if arena.expr_uses_result(clause.expr) {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ decreases`",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `result` is not allowed inside `//@ decreases`",
+                        )
+                    }
                     continue
                 }
                 var owner_idx: ?usize = null
@@ -1130,9 +1157,11 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
                     }
                 }
                 if owner_idx == null {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `//@ decreases` must appear before a `for` loop inside a function",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `//@ decreases` must appear before a `for` loop inside a function",
+                        )
+                    }
                     continue
                 }
                 let row: usize = fn_rows[owner_idx]
@@ -1143,9 +1172,11 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
             }
             ClauseKind.Assert => {
                 if arena.expr_uses_result(clause.expr) {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `result` is not allowed inside `//@ assert`",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `result` is not allowed inside `//@ assert`",
+                        )
+                    }
                     continue
                 }
                 var owner_idx: ?usize = null
@@ -1156,9 +1187,11 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
                     }
                 }
                 if owner_idx == null {
-                    errors->push(
-                        "${unit.path}:${c.line}:${c.col}: `//@ assert` must appear inside a function body",
-                    )
+                    if report_errors {
+                        errors->push(
+                            "${display_path}:${c.line}:${c.col}: `//@ assert` must appear inside a function body",
+                        )
+                    }
                     continue
                 }
                 let row: usize = fn_rows[owner_idx]
@@ -1169,13 +1202,49 @@ pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
             }
         }
     }
+}
+
+pub fn (unit: LoadedUnit).bind_contracts() BoundContracts {
+    var arena = Carena{ .. }
+    var by_fn = Map<usize, FnContracts>.new()
+    var by_struct = Map<String, StructContracts>.new()
+    var errors = List<String>.new()
+
+    unit.bind_file_contracts(
+        unit.target_file,
+        unit.path,
+        unit.text,
+        unit.comments,
+        unit.structs,
+        true,
+        mut arena,
+        mut by_fn,
+        mut by_struct,
+        mut errors,
+    )
+    for ef in unit.extra_files {
+        unit.bind_file_contracts(
+            ef.src_name,
+            ef.src_name,
+            ef.text,
+            ef.comments,
+            ef.structs,
+            false,
+            mut arena,
+            mut by_fn,
+            mut by_struct,
+            mut errors,
+        )
+    }
 
     let enum_consts: Map<String, EnumConstInfo> = unit.collect_enum_consts()
+    let const_vals: Map<String, ConstInfo> = unit.collect_const_vals()
     return BoundContracts{
         arena: own arena,
         by_fn: own by_fn,
         by_struct: own by_struct,
         enum_consts: own enum_consts,
+        const_vals: own const_vals,
         errors: own errors,
     }
 }

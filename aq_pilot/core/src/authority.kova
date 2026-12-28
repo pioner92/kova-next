@@ -1,0 +1,236 @@
+//! Real AgentsQuarters agent authority & capability policy (AG-233, AG-245, K-8, LB-150).
+//!
+//! Ported from `crates/core/src/authority.rs`.
+//! Authorizes strictly by `AgentKind` and project scope — never inspects agent name or role title.
+
+import std
+
+pub enum AgentKind implements std::Equality {
+    PersonalAssistant,
+    ProjectOrchestrator,
+    Worker,
+    Ephemeral,
+}
+
+pub enum AgentAction implements std::Equality {
+    DelegateTask,
+    SpawnWorker,
+    SetUpAgents,
+    DeleteTeam,
+    ChangeSettings,
+    KeepColumns,
+    ReviewLessons,
+    GuideUser,
+    RecoverAgent,
+    EndWorkerSession,
+    RelayQuestion,
+    CrossProjectRead,
+    ReadProjectSummary,
+}
+
+pub struct AgentCapabilities implements std::Equality {
+    pub can_delegate: bool,
+    pub can_spawn_worker: bool,
+    pub can_recover_agents: bool,
+    pub can_end_worker_sessions: bool,
+    pub can_relay_questions: bool,
+    pub can_work_on_tickets: bool,
+    pub can_cross_project: bool,
+    pub can_set_up_agents: bool,
+    pub can_guide_user: bool,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures action == AgentAction.DelegateTask ==> result == caps.can_delegate
+//@ ensures action == AgentAction.SpawnWorker ==> result == caps.can_spawn_worker
+//@ ensures (action == AgentAction.SetUpAgents || action == AgentAction.DeleteTeam || action == AgentAction.ChangeSettings || action == AgentAction.KeepColumns || action == AgentAction.ReviewLessons) ==> result == caps.can_set_up_agents
+//@ ensures action == AgentAction.GuideUser ==> result == caps.can_guide_user
+//@ ensures action == AgentAction.RecoverAgent ==> result == caps.can_recover_agents
+//@ ensures action == AgentAction.EndWorkerSession ==> result == caps.can_end_worker_sessions
+//@ ensures action == AgentAction.RelayQuestion ==> result == caps.can_relay_questions
+//@ ensures action == AgentAction.CrossProjectRead ==> result == caps.can_cross_project
+//@ ensures action == AgentAction.ReadProjectSummary ==> result == true
+pub fn (caps: AgentCapabilities).allows(action: AgentAction) bool {
+    match action {
+        AgentAction.DelegateTask => return caps.can_delegate
+        AgentAction.SpawnWorker => return caps.can_spawn_worker
+        AgentAction.SetUpAgents,
+        AgentAction.DeleteTeam,
+        AgentAction.ChangeSettings,
+        AgentAction.KeepColumns,
+        AgentAction.ReviewLessons => return caps.can_set_up_agents
+        AgentAction.GuideUser => return caps.can_guide_user
+        AgentAction.RecoverAgent => return caps.can_recover_agents
+        AgentAction.EndWorkerSession => return caps.can_end_worker_sessions
+        AgentAction.RelayQuestion => return caps.can_relay_questions
+        AgentAction.CrossProjectRead => return caps.can_cross_project
+        AgentAction.ReadProjectSummary => return true
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (kind == AgentKind.Worker || kind == AgentKind.Ephemeral) ==> (!result.can_delegate && !result.can_spawn_worker && !result.can_recover_agents && !result.can_end_worker_sessions && !result.can_relay_questions && result.can_work_on_tickets && !result.can_cross_project && !result.can_set_up_agents && !result.can_guide_user)
+//@ ensures kind == AgentKind.ProjectOrchestrator ==> (result.can_delegate && result.can_spawn_worker && result.can_recover_agents && result.can_end_worker_sessions && result.can_relay_questions && !result.can_work_on_tickets && !result.can_cross_project && result.can_set_up_agents && result.can_guide_user)
+//@ ensures kind == AgentKind.PersonalAssistant ==> (result.can_delegate && result.can_spawn_worker && result.can_recover_agents && !result.can_end_worker_sessions && result.can_relay_questions && !result.can_work_on_tickets && result.can_cross_project && result.can_set_up_agents && result.can_guide_user)
+pub fn (kind: AgentKind).capabilities() AgentCapabilities {
+    match kind {
+        AgentKind.PersonalAssistant => {
+            return AgentCapabilities{
+                can_delegate: true,
+                can_spawn_worker: true,
+                can_recover_agents: true,
+                can_end_worker_sessions: false,
+                can_relay_questions: true,
+                can_work_on_tickets: false,
+                can_cross_project: true,
+                can_set_up_agents: true,
+                can_guide_user: true,
+            }
+        }
+        AgentKind.ProjectOrchestrator => {
+            return AgentCapabilities{
+                can_delegate: true,
+                can_spawn_worker: true,
+                can_recover_agents: true,
+                can_end_worker_sessions: true,
+                can_relay_questions: true,
+                can_work_on_tickets: false,
+                can_cross_project: false,
+                can_set_up_agents: true,
+                can_guide_user: true,
+            }
+        }
+        AgentKind.Worker, AgentKind.Ephemeral => {
+            return AgentCapabilities{
+                can_delegate: false,
+                can_spawn_worker: false,
+                can_recover_agents: false,
+                can_end_worker_sessions: false,
+                can_relay_questions: false,
+                can_work_on_tickets: true,
+                can_cross_project: false,
+                can_set_up_agents: false,
+                can_guide_user: false,
+            }
+        }
+    }
+}
+
+pub enum AuthDenyReason implements std::Equality {
+    Allowed,
+    Archived,
+    CrossProjectDenied,
+    NeedsProject,
+    InsufficientKind,
+}
+
+pub struct AuthDecision implements std::Equality {
+    pub allowed: bool,
+    pub code: AuthDenyReason,
+}
+
+/// Authorizes an action strictly by `kind`, `archived`, and project scope.
+/// Never inspects agent name or role title.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures archived ==> (!result.allowed && result.code == AuthDenyReason.Archived)
+//@ ensures (!archived && kind != AgentKind.PersonalAssistant && target_project != null && target_project != actor_project) ==> (!result.allowed && result.code == AuthDenyReason.CrossProjectDenied)
+//@ ensures (action == AgentAction.EndWorkerSession && target_project == null) ==> !result.allowed
+//@ ensures (action == AgentAction.EndWorkerSession && result.allowed) ==> (kind == AgentKind.ProjectOrchestrator && target_project != null && target_project == actor_project)
+//@ ensures (kind == AgentKind.Worker || kind == AgentKind.Ephemeral) && action != AgentAction.ReadProjectSummary ==> !result.allowed
+//@ ensures (action == AgentAction.CrossProjectRead && result.allowed) ==> kind == AgentKind.PersonalAssistant
+//@ ensures result.allowed <==> (result.code == AuthDenyReason.Allowed)
+pub fn (kind: AgentKind).authorize_action(
+    actor_project: ?String,
+    archived: bool,
+    action: AgentAction,
+    target_project: ?String,
+) AuthDecision {
+    if archived {
+        return AuthDecision{ allowed: false, code: AuthDenyReason.Archived }
+    }
+    if kind != AgentKind.PersonalAssistant && target_project != null {
+        if actor_project == null || target_project != actor_project {
+            return AuthDecision{ allowed: false, code: AuthDenyReason.CrossProjectDenied }
+        }
+    }
+    if action == AgentAction.EndWorkerSession && target_project == null {
+        return AuthDecision{ allowed: false, code: AuthDenyReason.NeedsProject }
+    }
+    let caps: AgentCapabilities = kind.capabilities()
+    if caps.allows(action) {
+        return AuthDecision{ allowed: true, code: AuthDenyReason.Allowed }
+    }
+    return AuthDecision{ allowed: false, code: AuthDenyReason.InsufficientKind }
+}
+
+/// Maps MCP tool name to the privileged action it performs (`null` = any agent may call).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name == "task_delegate" ==> result == AgentAction.DelegateTask
+//@ ensures name == "agents_end_session" ==> result == AgentAction.EndWorkerSession
+//@ ensures name == "backlog_column_save" ==> result == AgentAction.KeepColumns
+pub fn action_behind_tool(name: String) ?AgentAction {
+    if name == "task_delegate" || name == "backlog_plan" || name == "backlog_run_epic" {
+        return AgentAction.DelegateTask
+    }
+    if name == "agents_close" {
+        return AgentAction.SpawnWorker
+    }
+    if (
+        name == "agents_get" || name == "agents_save" || name == "roles_get" || name == "roles_save"
+    ) {
+        return AgentAction.SetUpAgents
+    }
+    if name == "settings_set" {
+        return AgentAction.ChangeSettings
+    }
+    if (
+        name == "backlog_columns"
+        || name == "backlog_column_save"
+        || name == "backlog_column_delete"
+    ) {
+        return AgentAction.KeepColumns
+    }
+    if name == "lessons_review" {
+        return AgentAction.ReviewLessons
+    }
+    if name == "agents_recover" {
+        return AgentAction.RecoverAgent
+    }
+    if name == "agents_end_session" || name == "agents_set_auto_end" {
+        return AgentAction.EndWorkerSession
+    }
+    if name == "team_delete" {
+        return AgentAction.DeleteTeam
+    }
+    if name == "app_map" {
+        return AgentAction.GuideUser
+    }
+    return null
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn parse_agent_kind(s: String) ?AgentKind {
+    if s == "personal_assistant" {
+        return AgentKind.PersonalAssistant
+    }
+    if s == "project_orchestrator" {
+        return AgentKind.ProjectOrchestrator
+    }
+    if s == "worker" {
+        return AgentKind.Worker
+    }
+    if s == "ephemeral" {
+        return AgentKind.Ephemeral
+    }
+    return null
+}

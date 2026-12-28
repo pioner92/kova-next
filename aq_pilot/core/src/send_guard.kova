@@ -1,0 +1,156 @@
+//! Real AgentsQuarters circular-chat send guard & US-75 fixed-point run budget tracker.
+//!
+//! Ported from:
+//! - `crates/core/src/send_guard.rs`
+//! - `crates/core/src/teams/types.rs` (`RunSpend`, US-75)
+//!
+//! Note on US-75 precision: Rust uses `u128` trillionths of a dollar (`1e10` per cent).
+//! Kova 0.3.1 / `kprove` currently support up to `u64`, so we accumulate in billionths of a dollar
+//! (`10_000_000` units per cent — max ~$18.4B before saturating, exact to $0.000000001).
+
+import std
+
+pub const MINUTE_MS: u64 = 60000
+pub const UNITS_PER_CENT: u64 = 10000000
+
+//@ invariant window_ms > 0
+//@ invariant per_sender > 0
+//@ invariant per_pair > 0
+pub struct SendLimits implements std::Equality {
+    pub window_ms: u64,
+    pub per_sender: u32,
+    pub per_pair: u32,
+    pub repeat_ms: u64,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.window_ms == 600000 && result.per_sender == 12 && result.per_pair == 10 && result.repeat_ms == 3600000
+pub fn team_send_limits() SendLimits {
+    return SendLimits{
+        window_ms: 10 * MINUTE_MS,
+        per_sender: 12,
+        per_pair: 10,
+        repeat_ms: 60 * MINUTE_MS,
+    }
+}
+
+/// Oldest timestamp that still matters for rate limiting or duplicate rejection.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= now_ms
+pub fn (limits: SendLimits).since(now_ms: u64) u64 {
+    let span: u64
+    if limits.window_ms >= limits.repeat_ms {
+        span = limits.window_ms
+    } else {
+        span = limits.repeat_ms
+    }
+    if now_ms < span {
+        return 0
+    }
+    return now_ms - span
+}
+
+pub enum SendGuardVerdict implements std::Equality {
+    Allowed,
+    DuplicateMessage,
+    SenderRateLimit,
+    PairRateLimit,
+}
+
+/// Evaluates circular-chat guard given counts computed over recent messages.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_recent_duplicate ==> result == SendGuardVerdict.DuplicateMessage
+//@ ensures (!has_recent_duplicate && sender_recent_count >= limits.per_sender) ==> result == SendGuardVerdict.SenderRateLimit
+//@ ensures (!has_recent_duplicate && sender_recent_count < limits.per_sender && pair_recent_count >= limits.per_pair) ==> result == SendGuardVerdict.PairRateLimit
+//@ ensures result == SendGuardVerdict.Allowed <==> (!has_recent_duplicate && sender_recent_count < limits.per_sender && pair_recent_count < limits.per_pair)
+pub fn (limits: SendLimits).evaluate(
+    has_recent_duplicate: bool,
+    sender_recent_count: u32,
+    pair_recent_count: u32,
+) SendGuardVerdict {
+    if has_recent_duplicate {
+        return SendGuardVerdict.DuplicateMessage
+    }
+    if sender_recent_count >= limits.per_sender {
+        return SendGuardVerdict.SenderRateLimit
+    }
+    if pair_recent_count >= limits.per_pair {
+        return SendGuardVerdict.PairRateLimit
+    }
+    return SendGuardVerdict.Allowed
+}
+
+/// US-75: Accumulates estimated API spend in billionths of a dollar without overflow.
+pub struct RunSpend implements std::Equality {
+    pub units: u64,
+    pub partial: bool,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.units == 0 && !result.partial
+pub fn RunSpend.zero() RunSpend {
+    return RunSpend{ units: 0, partial: false }
+}
+
+/// Adds one turn's spend (`delta_units == null` marks spend as partial without adding cost).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures spend.units >= old(spend.units)
+//@ ensures old(spend.partial) ==> spend.partial
+//@ ensures (delta_units == null || turn_partial) ==> spend.partial
+pub fn (spend: mut RunSpend)->add_turn_units(delta_units: ?u64, turn_partial: bool) {
+    if delta_units == null {
+        spend.partial = true
+        return
+    }
+    if spend.units > u64.MAX - delta_units {
+        spend.units = u64.MAX
+    } else {
+        spend.units = spend.units + delta_units
+    }
+    if turn_partial {
+        spend.partial = true
+    }
+}
+
+/// Returns true iff a positive budget (in cents) has been reached.
+/// Note: `budget_cents == 0` disables warnings (matches AgentsQuarters US-75).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures budget_cents == 0 ==> !result
+pub fn (spend: RunSpend).budget_reached(budget_cents: u32) bool {
+    if budget_cents == 0 {
+        return false
+    }
+    let threshold: u64 = u64(budget_cents) * UNITS_PER_CENT
+    return spend.units >= threshold
+}
+
+/// Lower-bound cents for partial spend (`>=`), rounded-to-nearest cents for exact spend (`~`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures spend.partial ==> result == spend.units / UNITS_PER_CENT
+pub fn (spend: RunSpend).shown_cents() u64 {
+    if spend.partial {
+        return spend.units / UNITS_PER_CENT
+    }
+    let half: u64 = UNITS_PER_CENT / 2
+    let adjusted: u64
+    if spend.units > u64.MAX - half {
+        adjusted = u64.MAX
+    } else {
+        adjusted = spend.units + half
+    }
+    return adjusted / UNITS_PER_CENT
+}

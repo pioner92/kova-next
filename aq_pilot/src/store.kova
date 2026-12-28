@@ -1,0 +1,376 @@
+//! Real AgentsQuarters SQLite3 store core: schema migrations, transactions, and entity CRUD.
+
+import std
+import sqlite
+
+pub enum StoreError implements std::Error, std::Equality {
+    Sql,
+    Constraint,
+    NotFound,
+    Forbidden,
+    Conflict,
+    InvalidInput,
+    RateLimited,
+}
+
+fn map_sql_err(err: sqlite::SqlError) StoreError {
+    if err == sqlite::SqlError.Constraint {
+        return StoreError.Constraint
+    }
+    return StoreError.Sql
+}
+
+pub struct AqStore {
+    pub db: sqlite::Db,
+}
+
+pub fn AqStore.open(path: String) AqStore!StoreError {
+    let opened: sqlite::Db!sqlite::SqlError = sqlite::Db.open(path)
+    if opened.error != null {
+        return map_sql_err(opened.error)
+    }
+    var store = AqStore{ db: own opened }
+    try store->migrate()
+    return store
+}
+
+pub fn AqStore.open_memory() AqStore!StoreError {
+    return try AqStore.open(":memory:")
+}
+
+fn (s: mut AqStore)->exec_sql(sql: String) !StoreError {
+    let r: !sqlite::SqlError = s.db->exec(sql)
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+fn (s: mut AqStore)->prep(sql: String) sqlite::Stmt!StoreError {
+    let st: sqlite::Stmt!sqlite::SqlError = s.db->prepare(sql)
+    if st.error != null {
+        return map_sql_err(st.error)
+    }
+    return st
+}
+
+fn bind_opt_text(st: mut sqlite::Stmt, idx: i32, val: ?String) !StoreError {
+    let r: !sqlite::SqlError
+    if val == null {
+        r = st->bind_null(idx)
+    } else {
+        r = st->bind_text(idx, val)
+    }
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+fn bind_opt_i64(st: mut sqlite::Stmt, idx: i32, val: ?i64) !StoreError {
+    let r: !sqlite::SqlError
+    if val == null {
+        r = st->bind_null(idx)
+    } else {
+        r = st->bind_i64(idx, val)
+    }
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+fn bind_text(st: mut sqlite::Stmt, idx: i32, val: String) !StoreError {
+    let r: !sqlite::SqlError = st->bind_text(idx, val)
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+fn bind_i64(st: mut sqlite::Stmt, idx: i32, val: i64) !StoreError {
+    let r: !sqlite::SqlError = st->bind_i64(idx, val)
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+fn step_stmt(st: mut sqlite::Stmt) sqlite::StepStatus!StoreError {
+    let r: sqlite::StepStatus!sqlite::SqlError = st->step()
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+    return r
+}
+
+fn read_opt_text(st: mut sqlite::Stmt, col: i32) ?String {
+    if st->col_is_null(col) {
+        return null
+    }
+    return st->col_text(col)
+}
+
+fn (s: mut AqStore)->begin_tx() !StoreError {
+    let r: !sqlite::SqlError = s.db->begin()
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+fn (s: mut AqStore)->commit_tx() !StoreError {
+    let r: !sqlite::SqlError = s.db->commit()
+    if r.error != null {
+        return map_sql_err(r.error)
+    }
+}
+
+fn (s: mut AqStore)->rollback_silent() {
+    let rb: !sqlite::SqlError = s.db->rollback()
+    if rb.error != null {
+        return
+    }
+}
+
+/// Forward-only idempotent schema migration mirroring AgentsQuarters tables + FKs + indexes.
+pub fn (s: mut AqStore)->migrate() !StoreError {
+    try s->exec_sql("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            archived_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agents (
+            id TEXT PRIMARY KEY,
+            project_id TEXT REFERENCES projects(id),
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            archived_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS executions (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL REFERENCES agents(id),
+            state TEXT NOT NULL,
+            cost_nano_usd INTEGER,
+            is_partial INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS team_runs (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES projects(id),
+            title TEXT NOT NULL,
+            state TEXT NOT NULL,
+            budget_cents INTEGER NOT NULL DEFAULT 0,
+            budget_warning TEXT,
+            budget_warned_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS team_step_attempts (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES team_runs(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            lane_id TEXT,
+            entry_id TEXT,
+            branch_name TEXT,
+            cycle INTEGER NOT NULL,
+            attempt_no INTEGER NOT NULL,
+            agent_id TEXT REFERENCES agents(id),
+            execution_id TEXT REFERENCES executions(id),
+            state TEXT NOT NULL,
+            waits_for TEXT,
+            summary TEXT,
+            report_revision INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_team_attempts_entry
+            ON team_step_attempts(run_id, node_id, IFNULL(branch_name, ''), cycle, attempt_no);
+        CREATE INDEX IF NOT EXISTS idx_team_attempts_agent
+            ON team_step_attempts(agent_id, state);
+        CREATE TABLE IF NOT EXISTS agent_wakes (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            agent_id TEXT NOT NULL REFERENCES agents(id),
+            source TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            UNIQUE(source, source_id)
+        );
+        CREATE TABLE IF NOT EXISTS team_messages (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES team_runs(id) ON DELETE CASCADE,
+            from_node_id TEXT NOT NULL,
+            to_node_id TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS journal_events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            project_id TEXT REFERENCES projects(id),
+            entity_id TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (1, 0);
+        """)
+}
+
+pub fn (s: mut AqStore)->create_project(id: String, name: String, now_ms: u64) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO projects(id, name, created_at_ms) VALUES (?1, ?2, ?3)",
+    )
+    try bind_text(mut st, 1, id)
+    try bind_text(mut st, 2, name)
+    try bind_i64(mut st, 3, i64(now_ms))
+    try step_stmt(mut st)
+}
+
+pub fn (s: mut AqStore)->create_agent(
+    id: String,
+    project_id: ?String,
+    kind: String,
+    name: String,
+    archived_at_ms: ?i64,
+    now_ms: u64,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO agents(id, project_id, kind, name, archived_at_ms, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    try bind_text(mut st, 1, id)
+    try bind_opt_text(mut st, 2, project_id)
+    try bind_text(mut st, 3, kind)
+    try bind_text(mut st, 4, name)
+    try bind_opt_i64(mut st, 5, archived_at_ms)
+    try bind_i64(mut st, 6, i64(now_ms))
+    try step_stmt(mut st)
+}
+
+pub fn (s: mut AqStore)->start_execution(id: String, agent_id: String, now_ms: u64) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO executions(id, agent_id, state, created_at_ms) VALUES (?1, ?2, 'running', ?3)",
+    )
+    try bind_text(mut st, 1, id)
+    try bind_text(mut st, 2, agent_id)
+    try bind_i64(mut st, 3, i64(now_ms))
+    try step_stmt(mut st)
+}
+
+pub fn (s: mut AqStore)->finish_execution(
+    id: String,
+    state: String,
+    cost_nano_usd: ?i64,
+    is_partial: bool,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "UPDATE executions SET state = ?2, cost_nano_usd = ?3, is_partial = ?4 WHERE id = ?1",
+    )
+    try bind_text(mut st, 1, id)
+    try bind_text(mut st, 2, state)
+    try bind_opt_i64(mut st, 3, cost_nano_usd)
+    let pflag: i64
+    if is_partial {
+        pflag = 1
+    } else {
+        pflag = 0
+    }
+    try bind_i64(mut st, 4, pflag)
+    try step_stmt(mut st)
+}
+
+pub fn (s: mut AqStore)->create_team_run(
+    id: String,
+    project_id: String,
+    title: String,
+    budget_cents: u32,
+    now_ms: u64,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO team_runs(id, project_id, title, state, budget_cents, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?5)",
+    )
+    try bind_text(mut st, 1, id)
+    try bind_text(mut st, 2, project_id)
+    try bind_text(mut st, 3, title)
+    try bind_i64(mut st, 4, i64(budget_cents))
+    try bind_i64(mut st, 5, i64(now_ms))
+    try step_stmt(mut st)
+}
+
+pub fn (s: mut AqStore)->create_step_attempt(
+    id: String,
+    run_id: String,
+    node_id: String,
+    lane_id: ?String,
+    entry_id: ?String,
+    branch_name: ?String,
+    cycle: u32,
+    attempt_no: u32,
+    agent_id: ?String,
+    execution_id: ?String,
+    state: String,
+    waits_for: ?String,
+    now_ms: u64,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO team_step_attempts(id, run_id, node_id, lane_id, entry_id, branch_name, cycle, attempt_no, agent_id, execution_id, state, waits_for, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+    )
+    try bind_text(mut st, 1, id)
+    try bind_text(mut st, 2, run_id)
+    try bind_text(mut st, 3, node_id)
+    try bind_opt_text(mut st, 4, lane_id)
+    try bind_opt_text(mut st, 5, entry_id)
+    try bind_opt_text(mut st, 6, branch_name)
+    try bind_i64(mut st, 7, i64(cycle))
+    try bind_i64(mut st, 8, i64(attempt_no))
+    try bind_opt_text(mut st, 9, agent_id)
+    try bind_opt_text(mut st, 10, execution_id)
+    try bind_text(mut st, 11, state)
+    try bind_opt_text(mut st, 12, waits_for)
+    try bind_i64(mut st, 13, i64(now_ms))
+    try step_stmt(mut st)
+}
+
+pub fn (s: mut AqStore)->enqueue_step_wake(
+    id: String,
+    agent_id: String,
+    attempt_id: String,
+    now_ms: u64,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO agent_wakes(id, agent_id, source, source_id, state, created_at_ms) VALUES (?1, ?2, 'team_step', ?3, 'queued', ?4)",
+    )
+    try bind_text(mut st, 1, id)
+    try bind_text(mut st, 2, agent_id)
+    try bind_text(mut st, 3, attempt_id)
+    try bind_i64(mut st, 4, i64(now_ms))
+    try step_stmt(mut st)
+}
+
+pub fn (s: mut AqStore)->complete_step_wake(attempt_id: String) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "UPDATE agent_wakes SET state = 'done' WHERE source = 'team_step' AND source_id = ?1",
+    )
+    try bind_text(mut st, 1, attempt_id)
+    try step_stmt(mut st)
+}
+
+fn (s: mut AqStore)->append_journal(
+    kind: String,
+    project_id: ?String,
+    entity_id: String,
+    payload: String,
+    now_ms: u64,
+) !StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "INSERT INTO journal_events(kind, project_id, entity_id, payload, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    try bind_text(mut st, 1, kind)
+    try bind_opt_text(mut st, 2, project_id)
+    try bind_text(mut st, 3, entity_id)
+    try bind_text(mut st, 4, payload)
+    try bind_i64(mut st, 5, i64(now_ms))
+    try step_stmt(mut st)
+}

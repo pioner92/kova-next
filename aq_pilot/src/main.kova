@@ -1,0 +1,109 @@
+//! AgentsQuarters Kova vertical-slice runner & microbenchmark.
+//!
+//! Exercises:
+//! 1. Z3-proved pure policies (`aq_core`: S-12 `may_report`, AG-233 `authorize_action`,
+//!    S-40 `validate_command_prefix`, EN-51 `LifecycleState`, `SendLimits`, US-75 `RunSpend`).
+//! 2. Real SQLite3 transactional persistence (`AqStore` via `libs/sqlite`, WAL + FK).
+
+import std
+import std::stdout
+import std::time
+import aq_core
+
+fn run_pure_benchmark(iters: u64, cmd_ok: []u8, cmd_bad: []u8) u64 {
+    var acc: u64 = 0
+    var i: u64 = 0
+    for i < iters {
+        if aq_core::StepAttemptState.Running.may_report(
+            false,
+            false,
+            "exec-1",
+            "exec-1",
+            "exec-1",
+        ) {
+            acc += 1
+        }
+        let d: aq_core::AuthDecision = aq_core::AgentKind.ProjectOrchestrator.authorize_action(
+            "proj-a",
+            false,
+            aq_core::AgentAction.DelegateTask,
+            "proj-a",
+        )
+        if d.allowed {
+            acc += 1
+        }
+        if aq_core::validate_command_prefix(cmd_ok) && !aq_core::validate_command_prefix(cmd_bad) {
+            acc += 1
+        }
+        i += 1
+    }
+    return acc
+}
+
+fn run_store_benchmark(tx_count: u32) i64!StoreError {
+    var s: AqStore = try AqStore.open_memory()
+    try s->create_project("proj-1", "AgentsQuarters", 1000)
+    try s->create_agent("ag-1", "proj-1", "worker", "Builder", null, 1000)
+    try s->create_team_run("run-1", "proj-1", "Bench Run", 500, 1000)
+
+    var i: u32 = 0
+    for i < tx_count {
+        let ex_id = "exec-${i}"
+        let att_id = "att-${i}"
+        let ts: u64 = 2000 + u64(i)
+        try s->start_execution(ex_id, "ag-1", ts)
+        try s->create_step_attempt(
+            att_id,
+            "run-1",
+            "step-${i}",
+            "lane-1",
+            "entry-${i}",
+            "main",
+            1,
+            1,
+            "ag-1",
+            ex_id,
+            "running",
+            null,
+            ts,
+        )
+        try s->report_team_step(att_id, "ag-1", ex_id, "ok", false, ts + 1)
+        try s->finish_execution(ex_id, "completed", 1000000, false)
+        i += 1
+    }
+    return try s->journal_count()
+}
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    let ok_str: String
+    if args.len() > 1 {
+        ok_str = args[1]
+    } else {
+        ok_str = "cargo test --workspace"
+    }
+    let bad_str: String
+    if args.len() > 2 {
+        bad_str = args[2]
+    } else {
+        bad_str = "git -C /tmp status"
+    }
+    let t0: std::Instant = time::monotonic(io)
+    let pure_iters: u64 = 200000
+    let acc: u64 = run_pure_benchmark(pure_iters, ok_str.bytes(), bad_str.bytes())
+    let pure_dur: std::Duration = time::monotonic(io) - t0
+
+    let tx_count: u32 = 1000
+    let t2: std::Instant = time::monotonic(io)
+    let jcount: i64!StoreError = run_store_benchmark(tx_count)
+    let store_dur: std::Duration = time::monotonic(io) - t2
+    if jcount.error != null {
+        try stdout::print("ERROR: store benchmark failed\n", io)
+        return 1
+    }
+
+    try stdout::print(
+        "aq_pilot ok: pure_checks=${acc} (${pure_iters}x3 in ${pure_dur}) | sqlite_tx=${jcount} reports in ${store_dur}\n",
+        io,
+    )
+    return 0
+}

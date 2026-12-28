@@ -32,7 +32,7 @@ fn (unit: LoadedUnit).collect_user_fns() Map<String, usize> {
             continue
         }
         let ffile: String = String.over(unit.module.text(f.file)).clone()
-        if ffile != unit.path {
+        if ffile != unit.target_file {
             continue
         }
         let name: String = String.over(unit.module.text(f.name)).clone()
@@ -207,18 +207,18 @@ pub fn (old_unit: LoadedUnit).diff_units(
                     scope->put(own pname, Sval.Str{ smt: own sym })
                 }
                 Ktype.Enum => {
-                    let sym: String = "p_${pi}_${pname}"
-                    ctx.decls->push("(declare-const ${sym} Int)")
-                    ctx.facts->push("(and (<= 0 ${sym}) (< ${sym} ${pty.variant_count}))")
-                    ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
-                    scope->put(
-                        own pname,
-                        Sval.Enum{
-                            type_name: pty.name.clone(),
-                            variant_count: pty.variant_count,
-                            tag_smt: own sym,
-                        },
+                    let sv: Sval = ctx->make_fresh_enum(
+                        old_unit,
+                        pty.type_raw,
+                        pty.name,
+                        pty.variant_count,
+                        pty.has_payloads,
+                        "p_${pi}_${pname}",
+                        pname.clone(),
+                        null,
+                        true,
                     )
+                    scope->put(own pname, own sv)
                 }
                 Ktype.Result => {
                     let sv: Sval = ctx->make_fresh_result(
@@ -295,14 +295,17 @@ pub fn (old_unit: LoadedUnit).diff_units(
                     res_val = Sval.Str{ smt: "diff_result" }
                 }
                 Ktype.Enum => {
-                    ctx.decls->push("(declare-const diff_result Int)")
-                    ctx.facts->push("(and (<= 0 diff_result) (< diff_result ${rty.variant_count}))")
-                    ctx.model_vars->push(ModelVar{ display: "result", smt_expr: "diff_result" })
-                    res_val = Sval.Enum{
-                        type_name: rty.name.clone(),
-                        variant_count: rty.variant_count,
-                        tag_smt: "diff_result",
-                    }
+                    res_val = ctx->make_fresh_enum(
+                        old_unit,
+                        rty.type_raw,
+                        rty.name,
+                        rty.variant_count,
+                        rty.has_payloads,
+                        "diff_result",
+                        "result",
+                        null,
+                        true,
+                    )
                 }
                 Ktype.Result => {
                     res_val = ctx->make_fresh_result(

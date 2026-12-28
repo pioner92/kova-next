@@ -1,0 +1,82 @@
+//! Positive regression test for P0/P1 gaps:
+//! - Optional fields inside structs (`?bool`, `?u64`)
+//! - Boundary-checked struct invariants with coupled multi-field mutations
+//! - Data-carrying (tagged) enum variants + field access in match & ensures
+//! - Top-level `const` bindings referenced inside `//@ ensures`
+
+import std
+
+pub const MAX_LIMIT: u64 = 1000
+
+pub enum Access implements std::Equality {
+    Full,
+    ReadOnly,
+    Limited {
+        allow_edits: bool,
+    },
+}
+
+//@ invariant active ==> (deadline_ms != null)
+//@ invariant !active ==> (deadline_ms == null)
+pub struct Lease {
+    pub active: bool,
+    pub deadline_ms: ?u64,
+    pub note_flag: ?bool,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_limits ==> (result == Access.Limited && result.allow_edits == (can_edit && lim_edits))
+//@ ensures (!has_limits && can_edit) ==> result == Access.Full
+//@ ensures (!has_limits && !can_edit) ==> result == Access.ReadOnly
+pub fn resolve_access(can_edit: bool, has_limits: bool, lim_edits: bool) Access {
+    if has_limits {
+        return Access.Limited{ allow_edits: can_edit && lim_edits }
+    }
+    if can_edit {
+        return Access.Full
+    }
+    return Access.ReadOnly
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a == Access.Limited ==> (result == a.allow_edits)
+pub fn (a: Access).can_write() bool {
+    match a {
+        Access.Full => return true
+        Access.ReadOnly => return false
+        Access.Limited => return a.allow_edits
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures l.active && l.deadline_ms == deadline
+pub fn (l: mut Lease)->activate(deadline: u64) {
+    l.active = true
+    l.deadline_ms = deadline
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !l.active && l.deadline_ms == null
+pub fn (l: mut Lease)->deactivate() {
+    l.active = false
+    l.deadline_ms = null
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= MAX_LIMIT
+pub fn clamp_limit(x: u64) u64 {
+    if x > MAX_LIMIT {
+        return MAX_LIMIT
+    }
+    return x
+}

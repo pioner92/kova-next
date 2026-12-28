@@ -1,0 +1,21 @@
+//! Negative soundness test: mutating a struct to violate its invariant and passing it to a callee
+//! BEFORE restoring the invariant MUST be REFUTED at the call boundary!
+
+//@ invariant active ==> (deadline_ms != null)
+//@ invariant !active ==> (deadline_ms == null)
+pub struct Lease {
+    pub active: bool,
+    pub deadline_ms: ?u64,
+}
+
+fn (l: Lease).read_active() bool {
+    return l.active
+}
+
+pub fn (l: mut Lease)->leak_broken_to_callee(deadline: u64) bool {
+    l.active = true
+    // BUG: l.deadline_ms might still be null when calling read_active()!
+    let seen: bool = l.read_active()
+    l.deadline_ms = deadline
+    return seen
+}

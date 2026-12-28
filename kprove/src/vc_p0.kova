@@ -16,8 +16,10 @@ enum ResVal {
     },
     Enum {
         type_name: String,
+        type_raw: u64,
         variant_count: u32,
         tag_smt: String,
+        payloads: List<EnumFieldVal>,
     },
     Struct {
         type_name: String,
@@ -35,8 +37,10 @@ fn (rv: ResVal).clone_res_val() ResVal {
         ResVal.Enum => {
             return ResVal.Enum{
                 type_name: rv.type_name.clone(),
+                type_raw: rv.type_raw,
                 variant_count: rv.variant_count,
                 tag_smt: rv.tag_smt.clone(),
+                payloads: clone_enum_fields(rv.payloads),
             }
         }
         ResVal.Struct => {
@@ -58,8 +62,10 @@ fn (rv: ResVal).to_sval() Sval {
         ResVal.Enum => {
             return Sval.Enum{
                 type_name: rv.type_name.clone(),
+                type_raw: rv.type_raw,
                 variant_count: rv.variant_count,
                 tag_smt: rv.tag_smt.clone(),
+                payloads: clone_enum_fields(rv.payloads),
             }
         }
         ResVal.Struct => {
@@ -79,7 +85,11 @@ fn (rv: ResVal).to_cval() Cval {
         ResVal.Bool => return Cval.Bool{ smt: rv.smt.clone() }
         ResVal.Str => return Cval.Str{ smt: rv.smt.clone() }
         ResVal.Enum => {
-            return Cval.Enum{ type_name: rv.type_name.clone(), tag_smt: rv.tag_smt.clone() }
+            return Cval.Enum{
+                type_name: rv.type_name.clone(),
+                tag_smt: rv.tag_smt.clone(),
+                payloads: clone_enum_fields(rv.payloads),
+            }
         }
         ResVal.Struct => {
             return Cval.Struct{
@@ -98,8 +108,10 @@ fn (rv: ResVal).to_opt_payload() ?OptPayloadVal {
         ResVal.Enum => {
             return OptPayloadVal.Enum{
                 type_name: rv.type_name.clone(),
+                type_raw: rv.type_raw,
                 variant_count: rv.variant_count,
                 tag_smt: rv.tag_smt.clone(),
+                payloads: clone_enum_fields(rv.payloads),
             }
         }
         ResVal.Struct => {
@@ -122,8 +134,10 @@ fn (v: Sval).to_res_val() ?ResVal {
         Sval.Enum => {
             return ResVal.Enum{
                 type_name: v.type_name.clone(),
+                type_raw: v.type_raw,
                 variant_count: v.variant_count,
                 tag_smt: v.tag_smt.clone(),
+                payloads: clone_enum_fields(v.payloads),
             }
         }
         Sval.Struct => {
@@ -216,26 +230,22 @@ fn (ctx: mut VerifierCtx)->make_fresh_res_part(
             return ResVal.Str{ smt: own sym }
         }
         ResPart.Enum => {
-            let sym: String = "${prefix}_tag"
-            ctx.decls->push("(declare-const ${sym} Int)")
-            if constrained {
-                let rng: String = "(and (<= 0 ${sym}) (< ${sym} ${part.variant_count}))"
-                if guard_cond != null && guard_cond != "true" {
-                    ctx.facts->push("(=> ${guard_cond} ${rng})")
-                } else {
-                    ctx.facts->push(own rng)
-                }
+            let sv: Sval = ctx->make_fresh_enum(
+                unit,
+                part.type_raw,
+                part.name,
+                part.variant_count,
+                part.has_payloads,
+                prefix,
+                display_prefix,
+                guard_cond,
+                constrained,
+            )
+            let rv: ?ResVal = sv.to_res_val()
+            if rv != null {
+                return rv
             }
-            if display_prefix != null {
-                ctx.model_vars->push(
-                    ModelVar{ display: display_prefix.clone(), smt_expr: sym.clone() },
-                )
-            }
-            return ResVal.Enum{
-                type_name: part.name.clone(),
-                variant_count: part.variant_count,
-                tag_smt: own sym,
-            }
+            return ResVal.Void
         }
         ResPart.Struct => {
             if constrained {
@@ -258,52 +268,12 @@ fn (ctx: mut VerifierCtx)->make_fresh_res_part(
             var fields = List<StructFieldVal>.new()
             if finfos != null {
                 for fi in finfos {
-                    match fi.ty {
-                        Ktype.Int => {
-                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
-                            ctx.decls->push("(declare-const ${sym} Int)")
-                            fields->push(
-                                StructFieldVal{
-                                    name: fi.name.clone(),
-                                    val: ScalarVal.Int{ smt: own sym, kind: fi.ty.kind },
-                                },
-                            )
-                        }
-                        Ktype.Bool => {
-                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
-                            ctx.decls->push("(declare-const ${sym} Bool)")
-                            fields->push(
-                                StructFieldVal{
-                                    name: fi.name.clone(),
-                                    val: ScalarVal.Bool{ smt: own sym },
-                                },
-                            )
-                        }
-                        Ktype.Str => {
-                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
-                            ctx.decls->push("(declare-const ${sym} String)")
-                            fields->push(
-                                StructFieldVal{
-                                    name: fi.name.clone(),
-                                    val: ScalarVal.Str{ smt: own sym },
-                                },
-                            )
-                        }
-                        Ktype.Enum => {
-                            let sym: String = ctx->fresh("${prefix}_${fi.name}")
-                            ctx.decls->push("(declare-const ${sym} Int)")
-                            fields->push(
-                                StructFieldVal{
-                                    name: fi.name.clone(),
-                                    val: ScalarVal.Enum{
-                                        smt: own sym,
-                                        type_name: fi.ty.name.clone(),
-                                        variant_count: fi.ty.variant_count,
-                                    },
-                                },
-                            )
-                        }
-                        _ => {}
+                    let dsc: ?ScalarVal = ctx->make_dummy_scalar_field(
+                        fi.ty,
+                        "${prefix}_${fi.name}",
+                    )
+                    if dsc != null {
+                        fields->push(StructFieldVal{ name: fi.name.clone(), val: own dsc })
                     }
                 }
             }

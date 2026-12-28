@@ -1,0 +1,310 @@
+//! Real AgentsQuarters engine lifecycle state machine (EN-51).
+//!
+//! Ported from `crates/core/src/lifecycle.rs`.
+//! Uses native `?u64` optional fields (`grace_deadline_ms: ?u64`) and idiomatic multi-field
+//! mutations verified by boundary-checked struct `//@ invariant`s + `mut`/`old()` SMT contracts.
+
+import std
+
+pub const CLIENT_SILENCE_MS: u64 = 90000
+
+pub enum EnginePhase implements std::Equality {
+    Running,
+    GraceShutdown,
+    Stopping,
+}
+
+pub enum WaitingReason implements std::Equality {
+    None,
+    ActiveExecutions,
+    QueuedTasks,
+    RunningCommands,
+}
+
+pub enum StopError implements std::Error, std::Equality {
+    ConfirmationRequired,
+}
+
+//@ invariant (phase == EnginePhase.GraceShutdown) ==> (grace_deadline_ms != null)
+//@ invariant (phase != EnginePhase.GraceShutdown) ==> (grace_deadline_ms == null)
+//@ invariant (phase != EnginePhase.GraceShutdown) ==> (waiting_reason == WaitingReason.None)
+pub struct LifecycleState implements std::Equality {
+    pub phase: EnginePhase,
+    pub background_mode: bool,
+    pub idle_grace_secs: u64,
+    pub grace_deadline_ms: ?u64,
+    pub connected_clients: u32,
+    pub active_executions: u32,
+    pub queued_tasks: u32,
+    pub epics_in_work: u32,
+    pub pending_decisions: u32,
+    pub running_commands: u32,
+    pub waiting_reason: WaitingReason,
+}
+
+pub struct LifecycleTransition implements std::Equality {
+    pub previous_phase: EnginePhase,
+    pub phase: EnginePhase,
+    pub changed: bool,
+    pub should_exit: bool,
+    pub waiting_reason: WaitingReason,
+    pub grace_deadline_ms: ?u64,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.phase == EnginePhase.Running
+//@ ensures result.grace_deadline_ms == null
+//@ ensures result.connected_clients == 0
+pub fn LifecycleState.new(idle_grace_secs: u64) LifecycleState {
+    return LifecycleState{
+        phase: EnginePhase.Running,
+        background_mode: false,
+        idle_grace_secs: idle_grace_secs,
+        grace_deadline_ms: null,
+        connected_clients: 0,
+        active_executions: 0,
+        queued_tasks: 0,
+        epics_in_work: 0,
+        pending_decisions: 0,
+        running_commands: 0,
+        waiting_reason: WaitingReason.None,
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (sm.active_executions > 0 || sm.queued_tasks > 0 || sm.running_commands > 0)
+pub fn (sm: LifecycleState).is_at_work() bool {
+    return sm.active_executions > 0 || sm.queued_tasks > 0 || sm.running_commands > 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (sm.active_executions > 0 || sm.queued_tasks > 0 || sm.running_commands > 0 || sm.pending_decisions > 0)
+pub fn (sm: LifecycleState).has_pending_work() bool {
+    return sm.is_at_work() || sm.pending_decisions > 0
+}
+
+/// EN-51: An epic counts by those who work in it, unless it has something to begin.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (sm.active_executions > silent || sm.queued_tasks > sm.epics_in_work || sm.running_commands > 0)
+pub fn (sm: LifecycleState).is_heard_at_work(silent: u32) bool {
+    return (
+        sm.active_executions > silent
+        || sm.queued_tasks > sm.epics_in_work
+        || sm.running_commands > 0
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= a
+fn saturating_add_u64(a: u64, b: u64) u64 {
+    if a > u64.MAX - b {
+        return u64.MAX
+    }
+    return a + b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn saturating_mul_1000(secs: u64) u64 {
+    if secs > u64.MAX / 1000 {
+        return u64.MAX
+    }
+    return secs * 1000
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.previous_phase == previous_phase
+//@ ensures result.phase == sm.phase
+//@ ensures result.changed <==> (sm.phase != previous_phase)
+//@ ensures result.should_exit == should_exit
+//@ ensures result.waiting_reason == sm.waiting_reason
+//@ ensures result.grace_deadline_ms == sm.grace_deadline_ms
+fn (sm: LifecycleState).make_transition(
+    previous_phase: EnginePhase,
+    should_exit: bool,
+) LifecycleTransition {
+    return LifecycleTransition{
+        previous_phase: previous_phase,
+        phase: sm.phase,
+        changed: sm.phase != previous_phase,
+        should_exit: should_exit,
+        waiting_reason: sm.waiting_reason,
+        grace_deadline_ms: sm.grace_deadline_ms,
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sm.connected_clients == old(sm.connected_clients)
+//@ ensures sm.background_mode == old(sm.background_mode)
+//@ ensures sm.active_executions == old(sm.active_executions)
+//@ ensures sm.queued_tasks == old(sm.queued_tasks)
+//@ ensures sm.running_commands == old(sm.running_commands)
+//@ ensures sm.pending_decisions == old(sm.pending_decisions)
+//@ ensures sm.epics_in_work == old(sm.epics_in_work)
+//@ ensures (old(sm.connected_clients) == 0 && !old(sm.background_mode) && old(sm.phase) == EnginePhase.Running) ==> (sm.phase == EnginePhase.GraceShutdown && sm.grace_deadline_ms != null)
+//@ ensures !(old(sm.connected_clients) == 0 && !old(sm.background_mode) && old(sm.phase) == EnginePhase.Running) ==> (sm.phase == old(sm.phase) && sm.grace_deadline_ms == old(sm.grace_deadline_ms))
+fn (sm: mut LifecycleState)->start_grace_if_unattended(now_ms: u64) {
+    if sm.connected_clients == 0 && !sm.background_mode && sm.phase == EnginePhase.Running {
+        let grace_ms: u64 = saturating_mul_1000(sm.idle_grace_secs)
+        sm.phase = EnginePhase.GraceShutdown
+        sm.grace_deadline_ms = saturating_add_u64(now_ms, grace_ms)
+        sm.waiting_reason = WaitingReason.None
+    }
+}
+
+/// Client connects or sends heartbeat; cancels any active grace shutdown.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires sm.connected_clients < u32.MAX
+//@ ensures sm.connected_clients == old(sm.connected_clients) + 1
+//@ ensures old(sm.phase) == EnginePhase.GraceShutdown ==> (sm.phase == EnginePhase.Running && sm.grace_deadline_ms == null)
+//@ ensures !result.should_exit
+pub fn (sm: mut LifecycleState)->on_client_connect() LifecycleTransition {
+    let previous: EnginePhase = sm.phase
+    sm.connected_clients = sm.connected_clients + 1
+    if sm.phase == EnginePhase.GraceShutdown {
+        sm.phase = EnginePhase.Running
+        sm.grace_deadline_ms = null
+        sm.waiting_reason = WaitingReason.None
+    }
+    return sm.make_transition(previous, false)
+}
+
+/// Client disconnects; if last client and not in background mode, starts grace shutdown.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires sm.connected_clients > 0
+//@ ensures sm.connected_clients == old(sm.connected_clients) - 1
+//@ ensures (old(sm.connected_clients) == 1 && !old(sm.background_mode) && old(sm.phase) == EnginePhase.Running) ==> (sm.phase == EnginePhase.GraceShutdown && sm.grace_deadline_ms != null)
+//@ ensures !result.should_exit
+pub fn (sm: mut LifecycleState)->on_client_disconnect(now_ms: u64) LifecycleTransition {
+    let previous: EnginePhase = sm.phase
+    sm.connected_clients = sm.connected_clients - 1
+    sm->start_grace_if_unattended(now_ms)
+    return sm.make_transition(previous, false)
+}
+
+/// Enables or disables background mode.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sm.background_mode == enabled
+//@ ensures (enabled && old(sm.phase) == EnginePhase.GraceShutdown) ==> (sm.phase == EnginePhase.Running && sm.grace_deadline_ms == null)
+//@ ensures (!enabled && old(sm.connected_clients) == 0 && old(sm.phase) == EnginePhase.Running) ==> sm.phase == EnginePhase.GraceShutdown
+pub fn (sm: mut LifecycleState)->set_background_mode(
+    enabled: bool,
+    now_ms: u64,
+) LifecycleTransition {
+    let previous: EnginePhase = sm.phase
+    sm.background_mode = enabled
+    if enabled && sm.phase == EnginePhase.GraceShutdown {
+        sm.phase = EnginePhase.Running
+        sm.grace_deadline_ms = null
+        sm.waiting_reason = WaitingReason.None
+    }
+    sm->start_grace_if_unattended(now_ms)
+    return sm.make_transition(previous, false)
+}
+
+/// Requests explicit stop. Refuses without confirmation whenever work or decisions are pending.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures ((old(sm.active_executions) > 0 || old(sm.queued_tasks) > 0 || old(sm.running_commands) > 0 || old(sm.pending_decisions) > 0) && !confirm_active) ==> (sm.phase == old(sm.phase))
+//@ ensures ((old(sm.active_executions) == 0 && old(sm.queued_tasks) == 0 && old(sm.running_commands) == 0 && old(sm.pending_decisions) == 0) || confirm_active) ==> (sm.phase == EnginePhase.Stopping && sm.grace_deadline_ms == null)
+pub fn (sm: mut LifecycleState)->request_stop(confirm_active: bool) LifecycleTransition!StopError {
+    if sm.has_pending_work() && !confirm_active {
+        return StopError.ConfirmationRequired
+    }
+    let previous: EnginePhase = sm.phase
+    sm.phase = EnginePhase.Stopping
+    sm.grace_deadline_ms = null
+    sm.waiting_reason = WaitingReason.None
+    return sm.make_transition(previous, true)
+}
+
+/// Updates active/queued/decision/command counts without changing phase.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sm.phase == old(sm.phase)
+//@ ensures sm.active_executions == active_executions
+//@ ensures sm.queued_tasks == queued_tasks
+//@ ensures sm.pending_decisions == pending_decisions
+//@ ensures sm.running_commands == running_commands
+pub fn (sm: mut LifecycleState)->set_work_counts(
+    active_executions: u32,
+    queued_tasks: u32,
+    pending_decisions: u32,
+    running_commands: u32,
+) {
+    sm.active_executions = active_executions
+    sm.queued_tasks = queued_tasks
+    sm.pending_decisions = pending_decisions
+    sm.running_commands = running_commands
+}
+
+/// Updates epics-in-work count (EN-51).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sm.epics_in_work == epics
+pub fn (sm: mut LifecycleState)->set_epics_in_work(epics: u32) {
+    sm.epics_in_work = epics
+}
+
+/// Periodic lifecycle tick.
+/// Never exits while `active_executions > 0 || queued_tasks > 0 || running_commands > 0`
+/// or while in background mode (unless already `Stopping`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (old(sm.phase) != EnginePhase.Stopping && (sm.active_executions > 0 || sm.queued_tasks > 0 || sm.running_commands > 0)) ==> !result.should_exit
+//@ ensures (old(sm.phase) != EnginePhase.Stopping && sm.background_mode) ==> !result.should_exit
+//@ ensures (old(sm.phase) == EnginePhase.GraceShutdown && !sm.background_mode && old(sm.grace_deadline_ms) != null && now_ms >= old(sm.grace_deadline_ms) && sm.active_executions == 0 && sm.queued_tasks == 0 && sm.running_commands == 0) ==> (sm.phase == EnginePhase.Stopping && result.should_exit)
+pub fn (sm: mut LifecycleState)->on_tick(now_ms: u64) LifecycleTransition {
+    let previous: EnginePhase = sm.phase
+    sm->start_grace_if_unattended(now_ms)
+    let deadline: ?u64 = sm.grace_deadline_ms
+    if (
+        sm.phase == EnginePhase.GraceShutdown
+        && deadline != null
+        && now_ms >= deadline
+        && !sm.background_mode
+    ) {
+        if sm.active_executions > 0 {
+            sm.waiting_reason = WaitingReason.ActiveExecutions
+            return sm.make_transition(previous, false)
+        }
+        if sm.queued_tasks > 0 {
+            sm.waiting_reason = WaitingReason.QueuedTasks
+            return sm.make_transition(previous, false)
+        }
+        if sm.running_commands > 0 {
+            sm.waiting_reason = WaitingReason.RunningCommands
+            return sm.make_transition(previous, false)
+        }
+        sm.waiting_reason = WaitingReason.None
+        sm.phase = EnginePhase.Stopping
+        sm.grace_deadline_ms = null
+        return sm.make_transition(previous, true)
+    }
+    return sm.make_transition(previous, sm.phase == EnginePhase.Stopping)
+}

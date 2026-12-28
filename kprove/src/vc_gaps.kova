@@ -1,0 +1,505 @@
+//! P0/P1 verifier extensions:
+//! - Optional fields (`?T`) inside structs (`ScalarVal.Opt*`)
+//! - Data-carrying (tagged) `enum`s (`EnumFieldVal`, `make_fresh_enum`, `enum_eq_smt`, `merge_enum_vals`)
+//! - Boundary-checked struct `//@ invariant` helpers (`check_sval_struct_invariants`)
+
+struct EnumFieldVal {
+    variant_idx: u32,
+    field_idx: u32,
+    name: String,
+    val: ScalarVal,
+}
+
+fn clone_enum_fields(fields: []EnumFieldVal) List<EnumFieldVal> {
+    var out = List<EnumFieldVal>.new()
+    for f in fields {
+        out->push(
+            EnumFieldVal{
+                variant_idx: f.variant_idx,
+                field_idx: f.field_idx,
+                name: f.name.clone(),
+                val: f.val.clone_scalar(),
+            },
+        )
+    }
+    return out
+}
+
+fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
+    ty: Ktype,
+    sym: String,
+    display_name: ?String,
+    guard_cond: ?String,
+) ?ScalarVal {
+    match ty {
+        Ktype.Int => {
+            ctx.decls->push("(declare-const ${sym} Int)")
+            let rng: String = ty.kind.smt_in_range(sym)
+            if guard_cond != null && guard_cond != "true" {
+                ctx.facts->push("(=> ${guard_cond} ${rng})")
+            } else {
+                ctx.facts->push(own rng)
+            }
+            if display_name != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_name.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ScalarVal.Int{ smt: sym.clone(), kind: ty.kind }
+        }
+        Ktype.Bool => {
+            ctx.decls->push("(declare-const ${sym} Bool)")
+            if display_name != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_name.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ScalarVal.Bool{ smt: sym.clone() }
+        }
+        Ktype.Str => {
+            ctx.decls->push("(declare-const ${sym} String)")
+            if display_name != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_name.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ScalarVal.Str{ smt: sym.clone() }
+        }
+        Ktype.Enum => {
+            if ty.has_payloads {
+                return null
+            }
+            ctx.decls->push("(declare-const ${sym} Int)")
+            let erng: String = "(and (<= 0 ${sym}) (< ${sym} ${ty.variant_count}))"
+            if guard_cond != null && guard_cond != "true" {
+                ctx.facts->push("(=> ${guard_cond} ${erng})")
+            } else {
+                ctx.facts->push(own erng)
+            }
+            if display_name != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: display_name.clone(), smt_expr: sym.clone() },
+                )
+            }
+            return ScalarVal.Enum{
+                smt: sym.clone(),
+                type_name: ty.name.clone(),
+                variant_count: ty.variant_count,
+            }
+        }
+        Ktype.Optional => {
+            let some_sym: String = "${sym}__some"
+            let val_sym: String = "${sym}__val"
+            ctx.decls->push("(declare-const ${some_sym} Bool)")
+            var vguard: String = some_sym.clone()
+            if guard_cond != null && guard_cond != "true" {
+                vguard = smt_and(guard_cond, some_sym)
+            }
+            if display_name != null {
+                ctx.model_vars->push(
+                    ModelVar{ display: "${display_name} != null", smt_expr: some_sym.clone() },
+                )
+            }
+            match ty.inner {
+                OptInner.Int => {
+                    ctx.decls->push("(declare-const ${val_sym} Int)")
+                    ctx.facts->push("(=> ${vguard} ${ty.inner.kind.smt_in_range(val_sym)})")
+                    if display_name != null {
+                        ctx.model_vars->push(
+                            ModelVar{ display: display_name.clone(), smt_expr: val_sym.clone() },
+                        )
+                    }
+                    return ScalarVal.OptInt{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        kind: ty.inner.kind,
+                    }
+                }
+                OptInner.Bool => {
+                    ctx.decls->push("(declare-const ${val_sym} Bool)")
+                    if display_name != null {
+                        ctx.model_vars->push(
+                            ModelVar{ display: display_name.clone(), smt_expr: val_sym.clone() },
+                        )
+                    }
+                    return ScalarVal.OptBool{ is_some: own some_sym, smt: own val_sym }
+                }
+                OptInner.Str => {
+                    ctx.decls->push("(declare-const ${val_sym} String)")
+                    if display_name != null {
+                        ctx.model_vars->push(
+                            ModelVar{ display: display_name.clone(), smt_expr: val_sym.clone() },
+                        )
+                    }
+                    return ScalarVal.OptStr{ is_some: own some_sym, smt: own val_sym }
+                }
+                OptInner.Enum => {
+                    if ty.inner.has_payloads {
+                        return null
+                    }
+                    ctx.decls->push("(declare-const ${val_sym} Int)")
+                    ctx.facts->push(
+                        "(=> ${vguard} (and (<= 0 ${val_sym}) (< ${val_sym} ${ty.inner.variant_count})))",
+                    )
+                    if display_name != null {
+                        ctx.model_vars->push(
+                            ModelVar{ display: display_name.clone(), smt_expr: val_sym.clone() },
+                        )
+                    }
+                    return ScalarVal.OptEnum{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        type_name: ty.inner.name.clone(),
+                        variant_count: ty.inner.variant_count,
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (ctx: mut VerifierCtx)->make_dummy_scalar_field(ty: Ktype, prefix: String) ?ScalarVal {
+    let sym: String = ctx->fresh(prefix)
+    match ty {
+        Ktype.Int => {
+            ctx.decls->push("(declare-const ${sym} Int)")
+            return ScalarVal.Int{ smt: own sym, kind: ty.kind }
+        }
+        Ktype.Bool => {
+            ctx.decls->push("(declare-const ${sym} Bool)")
+            return ScalarVal.Bool{ smt: own sym }
+        }
+        Ktype.Str => {
+            ctx.decls->push("(declare-const ${sym} String)")
+            return ScalarVal.Str{ smt: own sym }
+        }
+        Ktype.Enum => {
+            if ty.has_payloads {
+                return null
+            }
+            ctx.decls->push("(declare-const ${sym} Int)")
+            return ScalarVal.Enum{
+                smt: own sym,
+                type_name: ty.name.clone(),
+                variant_count: ty.variant_count,
+            }
+        }
+        Ktype.Optional => {
+            let some_sym: String = "${sym}__some"
+            let val_sym: String = "${sym}__val"
+            ctx.decls->push("(declare-const ${some_sym} Bool)")
+            match ty.inner {
+                OptInner.Int => {
+                    ctx.decls->push("(declare-const ${val_sym} Int)")
+                    return ScalarVal.OptInt{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        kind: ty.inner.kind,
+                    }
+                }
+                OptInner.Bool => {
+                    ctx.decls->push("(declare-const ${val_sym} Bool)")
+                    return ScalarVal.OptBool{ is_some: own some_sym, smt: own val_sym }
+                }
+                OptInner.Str => {
+                    ctx.decls->push("(declare-const ${val_sym} String)")
+                    return ScalarVal.OptStr{ is_some: own some_sym, smt: own val_sym }
+                }
+                OptInner.Enum => {
+                    if ty.inner.has_payloads {
+                        return null
+                    }
+                    ctx.decls->push("(declare-const ${val_sym} Int)")
+                    return ScalarVal.OptEnum{
+                        is_some: own some_sym,
+                        smt: own val_sym,
+                        type_name: ty.inner.name.clone(),
+                        variant_count: ty.inner.variant_count,
+                    }
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (ctx: mut VerifierCtx)->make_fresh_enum(
+    unit: LoadedUnit,
+    type_raw: u64,
+    type_name: String,
+    variant_count: u32,
+    has_payloads: bool,
+    prefix: String,
+    display_prefix: ?String,
+    guard_cond: ?String,
+    constrained: bool,
+) Sval {
+    let tag_sym: String = "${prefix}__tag"
+    ctx.decls->push("(declare-const ${tag_sym} Int)")
+    if constrained {
+        let trng: String = "(and (<= 0 ${tag_sym}) (< ${tag_sym} ${variant_count}))"
+        if guard_cond != null && guard_cond != "true" {
+            ctx.facts->push("(=> ${guard_cond} ${trng})")
+        } else {
+            ctx.facts->push(own trng)
+        }
+    }
+    if display_prefix != null {
+        ctx.model_vars->push(ModelVar{ display: display_prefix.clone(), smt_expr: tag_sym.clone() })
+    }
+    var payloads = List<EnumFieldVal>.new()
+    if has_payloads {
+        let vfields: ?List<EnumVariantFieldInfo> = unit.enum_variant_fields(type_raw)
+        if vfields == null {
+            ctx->abort(VerdictKind.Unsupported, ctx.cur_fn_line, 1, "unknown enum `${type_name}`")
+            return Sval.Void
+        }
+        for vf in vfields {
+            let fsym: String = "${prefix}__v${vf.variant_idx}_${vf.name}"
+            let fdisp: ?String
+            if display_prefix != null {
+                fdisp = "${display_prefix}.${vf.name}"
+            } else {
+                fdisp = null
+            }
+            var fguard: String = "(= ${tag_sym} ${vf.variant_idx})"
+            if guard_cond != null && guard_cond != "true" {
+                fguard = smt_and(guard_cond, fguard)
+            }
+            let fval: ?ScalarVal
+            if constrained {
+                fval = ctx->make_fresh_scalar_field(vf.ty, fsym, fdisp, fguard)
+            } else {
+                fval = ctx->make_dummy_scalar_field(vf.ty, fsym)
+            }
+            if fval == null {
+                ctx->abort(
+                    VerdictKind.Unsupported,
+                    ctx.cur_fn_line,
+                    1,
+                    "unsupported payload field `${type_name}.${vf.name}`",
+                )
+                return Sval.Void
+            }
+            payloads->push(
+                EnumFieldVal{
+                    variant_idx: vf.variant_idx,
+                    field_idx: vf.field_idx,
+                    name: vf.name.clone(),
+                    val: own fval,
+                },
+            )
+        }
+    }
+    return Sval.Enum{
+        type_name: type_name.clone(),
+        type_raw: type_raw,
+        variant_count: variant_count,
+        tag_smt: own tag_sym,
+        payloads: own payloads,
+    }
+}
+
+fn enum_eq_smt(
+    a_type: String,
+    a_tag: String,
+    a_payloads: []EnumFieldVal,
+    b_type: String,
+    b_tag: String,
+    b_payloads: []EnumFieldVal,
+) ?String {
+    if a_type != b_type {
+        return null
+    }
+    let tag_eq: String = "(= ${a_tag} ${b_tag})"
+    if a_payloads.len() == 0 || b_payloads.len() == 0 {
+        // One side is a unit enum or variant tag constant (`e == Enum.Variant`).
+        return tag_eq
+    }
+    if a_payloads.len() != b_payloads.len() {
+        return tag_eq
+    }
+    var acc: String = own tag_eq
+    for i in 0..<a_payloads.len() {
+        let af: EnumFieldVal = a_payloads[i]
+        let bf: EnumFieldVal = b_payloads[i]
+        if af.variant_idx != bf.variant_idx || af.field_idx != bf.field_idx {
+            continue
+        }
+        let feq: ?String = af.val.to_sval().sval_eq_smt(bf.val.to_sval())
+        if feq == null {
+            return null
+        }
+        acc = smt_and(acc, "(=> (= ${a_tag} ${af.variant_idx}) ${feq})")
+    }
+    return acc
+}
+
+fn (ctx: mut VerifierCtx)->merge_enum_vals(path_conds: []String, vals: []Sval) Sval {
+    let first: Sval = vals[0].clone_val()
+    match first {
+        Sval.Enum => {
+            var tag_scalars = List<ScalarVal>.new()
+            for v in vals {
+                match v {
+                    Sval.Enum => {
+                        tag_scalars->push(
+                            ScalarVal.Enum{
+                                smt: v.tag_smt.clone(),
+                                type_name: v.type_name.clone(),
+                                variant_count: v.variant_count,
+                            },
+                        )
+                    }
+                    _ => return first
+                }
+            }
+            let mtag: ScalarVal = ctx->merge_scalar_vals(path_conds, tag_scalars)
+            var merged_tag: String = first.tag_smt.clone()
+            match mtag {
+                ScalarVal.Enum => merged_tag = mtag.smt.clone()
+                _ => {}
+            }
+            var out_payloads = List<EnumFieldVal>.new()
+            for pi in 0..<first.payloads.len() {
+                var pvals = List<ScalarVal>.new()
+                for v in vals {
+                    match v {
+                        Sval.Enum => {
+                            if pi < v.payloads.len() {
+                                pvals->push(v.payloads[pi].val.clone_scalar())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if pvals.len() == vals.len() {
+                    let mp: ScalarVal = ctx->merge_scalar_vals(path_conds, pvals)
+                    out_payloads->push(
+                        EnumFieldVal{
+                            variant_idx: first.payloads[pi].variant_idx,
+                            field_idx: first.payloads[pi].field_idx,
+                            name: first.payloads[pi].name.clone(),
+                            val: own mp,
+                        },
+                    )
+                } else {
+                    out_payloads->push(
+                        EnumFieldVal{
+                            variant_idx: first.payloads[pi].variant_idx,
+                            field_idx: first.payloads[pi].field_idx,
+                            name: first.payloads[pi].name.clone(),
+                            val: first.payloads[pi].val.clone_scalar(),
+                        },
+                    )
+                }
+            }
+            return Sval.Enum{
+                type_name: first.type_name.clone(),
+                type_raw: first.type_raw,
+                variant_count: first.variant_count,
+                tag_smt: own merged_tag,
+                payloads: own out_payloads,
+            }
+        }
+        _ => return first
+    }
+}
+
+fn (ctx: mut VerifierCtx)->eval_enum_contract_field(
+    type_name: String,
+    tag_smt: String,
+    payloads: []EnumFieldVal,
+    field_name: String,
+    line: u32,
+    col: u32,
+) Cval {
+    var matched_conds = List<String>.new()
+    var matched_vals = List<ScalarVal>.new()
+    for pf in payloads {
+        if pf.name == field_name {
+            matched_conds->push("(= ${tag_smt} ${pf.variant_idx})")
+            matched_vals->push(pf.val.clone_scalar())
+        }
+    }
+    if matched_vals.len() == 0 {
+        ctx->abort(
+            VerdictKind.Error,
+            line,
+            col,
+            "enum `${type_name}` has no payload field `${field_name}`",
+        )
+        return Cval.Err
+    }
+    if matched_vals.len() == 1 {
+        return matched_vals[0].to_cval()
+    }
+    let merged: ScalarVal = ctx->merge_scalar_vals(matched_conds, matched_vals)
+    return merged.to_cval()
+}
+
+/// Checks struct `//@ invariant`s at observability boundaries (returns, calls, `mut` exits),
+/// including structs wrapped inside `?Struct` or `Struct!E` / `T!Struct`.
+fn (ctx: mut VerifierCtx)->check_sval_struct_invariants(
+    contracts: BoundContracts,
+    sv: Sval,
+    path_cond: String,
+    line: u32,
+    col: u32,
+) {
+    match sv {
+        Sval.Struct => {
+            ctx->check_struct_invariants(contracts, sv.type_name, sv, path_cond, line, col)
+        }
+        Sval.Opt => {
+            match sv.payload {
+                OptPayloadVal.Struct => {
+                    let inner: Sval = sv.payload.to_sval()
+                    ctx->check_struct_invariants(
+                        contracts,
+                        sv.payload.type_name,
+                        inner,
+                        smt_and(path_cond, sv.is_some),
+                        line,
+                        col,
+                    )
+                }
+                _ => {}
+            }
+        }
+        Sval.Result => {
+            match sv.ok_val {
+                ResVal.Struct => {
+                    let inner: Sval = sv.ok_val.to_sval()
+                    ctx->check_struct_invariants(
+                        contracts,
+                        sv.ok_val.type_name,
+                        inner,
+                        smt_and(path_cond, sv.is_ok),
+                        line,
+                        col,
+                    )
+                }
+                _ => {}
+            }
+            match sv.err_val {
+                ResVal.Struct => {
+                    let inner: Sval = sv.err_val.to_sval()
+                    ctx->check_struct_invariants(
+                        contracts,
+                        sv.err_val.type_name,
+                        inner,
+                        smt_and(path_cond, "(not ${sv.is_ok})"),
+                        line,
+                        col,
+                    )
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}

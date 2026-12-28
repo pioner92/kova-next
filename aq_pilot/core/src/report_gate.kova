@@ -1,0 +1,231 @@
+//! Real AgentsQuarters team step report gate (S-12), step lifecycle predicates,
+//! step rights decay (P-9 / P-18 / BW-13), and attempt supersession.
+//!
+//! Ported from:
+//! - `crates/core/src/teams/report_gate.rs`
+//! - `crates/core/src/teams/run_types.rs`
+//! - `crates/core/src/teams/rights.rs`
+//! - `crates/core/src/teams/progress.rs`
+
+import std
+
+pub enum TeamRunState implements std::Equality {
+    Running,
+    AwaitingInput,
+    AwaitingFinalization,
+    Blocked,
+    Completed,
+    Cancelled,
+    UnknownAfterRestart,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state == TeamRunState.Completed || state == TeamRunState.Cancelled)
+pub fn (state: TeamRunState).is_terminal() bool {
+    match state {
+        TeamRunState.Completed, TeamRunState.Cancelled => return true
+        _ => return false
+    }
+}
+
+pub enum TeamStallReason implements std::Equality {
+    AwaitingInput,
+    AwaitingApproval,
+    AgentSilent,
+    StepFailed,
+    CheckFailed,
+    EntryCheckFailed,
+    NoRoute,
+    UnknownOutcome,
+    TurnsHeld,
+}
+
+pub enum StepAttemptState implements std::Equality {
+    Entering,
+    Running,
+    Checking,
+    Waiting,
+    Completed,
+    Skipped,
+    Failed,
+    CancelledNotDelivered,
+    UnknownAfterRestart,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state == StepAttemptState.Waiting || state == StepAttemptState.Failed || state == StepAttemptState.UnknownAfterRestart)
+pub fn (state: StepAttemptState).stands_still() bool {
+    match state {
+        StepAttemptState.Waiting, StepAttemptState.Failed, StepAttemptState.UnknownAfterRestart => {
+            return true
+        }
+        _ => return false
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state == StepAttemptState.Completed || state == StepAttemptState.Skipped || state == StepAttemptState.CancelledNotDelivered)
+pub fn (state: StepAttemptState).has_ended() bool {
+    match state {
+        StepAttemptState.Completed,
+        StepAttemptState.Skipped,
+        StepAttemptState.CancelledNotDelivered => return true
+        _ => return false
+    }
+}
+
+/// S-12: Compare both the owner of the attempt (`assigned`) and the live execution (`active`)
+/// with the authenticated caller. Never infer ownership from the agent's identity alone.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> state == StepAttemptState.Running
+//@ ensures result ==> !superseded
+//@ ensures result ==> !queued
+//@ ensures result ==> assigned != null && active != null
+//@ ensures result <==> (state == StepAttemptState.Running && !superseded && !queued && assigned != null && active != null && assigned == caller && caller == active)
+pub fn (state: StepAttemptState).may_report(
+    superseded: bool,
+    queued: bool,
+    assigned: ?String,
+    active: ?String,
+    caller: String,
+) bool {
+    if state != StepAttemptState.Running || superseded || queued {
+        return false
+    }
+    if assigned == null || active == null {
+        return false
+    }
+    return assigned == caller && caller == active
+}
+
+/// Waiting for a human answer (no specific reason or explicit `AwaitingInput`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state == StepAttemptState.Waiting && (waits_for == null || waits_for == TeamStallReason.AwaitingInput))
+pub fn (state: StepAttemptState).waits_for_an_answer(waits_for: ?TeamStallReason) bool {
+    if state != StepAttemptState.Waiting {
+        return false
+    }
+    return waits_for == null || waits_for == TeamStallReason.AwaitingInput
+}
+
+/// Held on a turn queue until the user releases it.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state == StepAttemptState.Waiting && waits_for == TeamStallReason.TurnsHeld)
+pub fn (state: StepAttemptState).is_held(waits_for: ?TeamStallReason) bool {
+    return state == StepAttemptState.Waiting && waits_for == TeamStallReason.TurnsHeld
+}
+
+/// Nothing went wrong: the step goes on as soon as the person answers, approves, or releases holds.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state == StepAttemptState.Waiting && (waits_for == null || waits_for == TeamStallReason.AwaitingInput || waits_for == TeamStallReason.TurnsHeld || waits_for == TeamStallReason.AwaitingApproval))
+pub fn (state: StepAttemptState).waits_for_the_person(waits_for: ?TeamStallReason) bool {
+    if state.waits_for_an_answer(waits_for) || state.is_held(waits_for) {
+        return true
+    }
+    return state == StepAttemptState.Waiting && waits_for == TeamStallReason.AwaitingApproval
+}
+
+/// An agent outside of the run may repeat what went wrong (`Failed`, or `Waiting` for non-human
+/// reasons such as `CheckFailed`/`AgentSilent`). Questions, approvals, holds, and unknown outcomes
+/// are strictly for the person alone.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> (state == StepAttemptState.Failed || state == StepAttemptState.Waiting)
+//@ ensures state == StepAttemptState.UnknownAfterRestart ==> !result
+//@ ensures (state == StepAttemptState.Waiting && (waits_for == null || waits_for == TeamStallReason.AwaitingInput || waits_for == TeamStallReason.AwaitingApproval || waits_for == TeamStallReason.TurnsHeld)) ==> !result
+pub fn (state: StepAttemptState).may_be_repeated_by_agents(waits_for: ?TeamStallReason) bool {
+    match state {
+        StepAttemptState.Failed => return true
+        StepAttemptState.Waiting => return !state.waits_for_the_person(waits_for)
+        _ => return false
+    }
+}
+
+/// Step tool-right delta (rules P-9, P-18, BW-13).
+/// `browser == null`: inherit agent setting; `true`: step opened browser; `false`: step closed browser.
+pub struct StepRights implements std::Equality {
+    pub read_only: bool,
+    pub browser: ?bool,
+    pub is_over: bool,
+}
+
+/// P-18 / BW-13: What the step gave (`browser == true`) goes away when the step is over.
+/// What it took away (`read_only`, `browser == false`) stays so a teammate's question cannot bypass it.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.is_over == true
+//@ ensures result.read_only == r.read_only
+//@ ensures r.browser == true ==> result.browser == null
+//@ ensures r.browser == false ==> result.browser == false
+//@ ensures r.browser == null ==> result.browser == null
+pub fn (r: StepRights).once_over() StepRights {
+    let next_browser: ?bool
+    if r.browser == false {
+        next_browser = false
+    } else {
+        next_browser = null
+    }
+    return StepRights{ read_only: r.read_only, browser: next_browser, is_over: true }
+}
+
+/// Pairwise supersession predicate (v2 durable `(node_id, lane_id, entry_id)` + v1 `(node_id, branch_name)`).
+/// Returns true iff attempt `other` replaces attempt `att`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (att_node != other_node) ==> !result
+//@ ensures (att_cycle == other_cycle && att_no == other_no) ==> !result
+pub fn is_superseded_by(
+    att_node: String,
+    att_lane: ?String,
+    att_entry: ?String,
+    att_branch: ?String,
+    att_cycle: u32,
+    att_no: u32,
+    other_node: String,
+    other_lane: ?String,
+    other_entry: ?String,
+    other_branch: ?String,
+    other_cycle: u32,
+    other_no: u32,
+) bool {
+    if att_node != other_node {
+        return false
+    }
+    if att_lane != null && other_lane != null {
+        if att_lane != other_lane {
+            return false
+        }
+        if att_entry != null && other_entry != null && att_entry == other_entry {
+            return other_no > att_no
+        }
+        return other_cycle > att_cycle || (other_cycle == att_cycle && other_no > att_no)
+    }
+    if att_lane == null && other_lane == null {
+        let same_branch: bool = (
+            (att_branch == null && other_branch == null)
+            || (att_branch != null && other_branch != null && att_branch == other_branch)
+        )
+        if !same_branch {
+            return false
+        }
+        return other_cycle > att_cycle || (other_cycle == att_cycle && other_no > att_no)
+    }
+    return false
+}

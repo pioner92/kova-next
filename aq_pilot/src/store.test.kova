@@ -1,0 +1,269 @@
+//! End-to-end SQLite3 integration tests for AgentsQuarters vertical slice (`aq_pilot`).
+//!
+//! Tests S-12 report gate enforcement, rollback atomicity, foreign-key constraints,
+//! WAL file persistence across reopen, retry supersession, AG-233 authority,
+//! circular-chat send guard, and US-75 once-only run budget warning.
+
+import std
+import std::fs
+import std::testing
+import aq_core
+
+fn (s: mut AqStore)->setup_basic_run() !StoreError {
+    try s->create_project("proj-a", "Alpha", 1000)
+    try s->create_project("proj-b", "Beta", 1000)
+    try s->create_agent("ag-worker", "proj-a", "worker", "Orchestrator", null, 1000)
+    try s->create_agent("ag-coord", "proj-a", "project_orchestrator", "Chief", null, 1000)
+    try s->create_agent("ag-assist", null, "personal_assistant", "Assistant", null, 1000)
+    try s->create_agent("ag-archived", "proj-a", "project_orchestrator", "Old Chief", 1500, 1000)
+    try s->start_execution("exec-1", "ag-worker", 1100)
+    try s->create_team_run("run-1", "proj-a", "Release Check", 25, 1100)
+    try s->create_step_attempt(
+        "att-1",
+        "run-1",
+        "step-build",
+        "lane-1",
+        "entry-1",
+        "main",
+        1,
+        1,
+        "ag-worker",
+        "exec-1",
+        "running",
+        null,
+        1100,
+    )
+}
+
+test "S-12 report_team_step enforces caller, queued wake, supersession, and atomic rollback" {
+    var s: AqStore = try AqStore.open_memory()
+    try s->setup_basic_run()
+
+    // Attack 1: wrong agent tries to report -> Forbidden, 0 journal events
+    let r_wrong_agent: ReportOutcome!StoreError = s->report_team_step(
+        "att-1",
+        "ag-coord",
+        "exec-1",
+        "spoofed",
+        false,
+        1200,
+    )
+    testing::expect(r_wrong_agent.error == StoreError.Forbidden)
+    testing::expect(try s->journal_count() == 0)
+
+    // Attack 2: wrong execution token (stale/spoofed exec) -> Conflict, 0 journal events
+    let r_wrong_exec: ReportOutcome!StoreError = s->report_team_step(
+        "att-1",
+        "ag-worker",
+        "exec-spoof",
+        "spoofed",
+        false,
+        1200,
+    )
+    testing::expect(r_wrong_exec.error == StoreError.Conflict)
+    testing::expect(try s->journal_count() == 0)
+
+    // Attack 3: queued wake blocks reporting -> Conflict
+    try s->enqueue_step_wake("wake-1", "ag-worker", "att-1", 1210)
+    let r_queued: ReportOutcome!StoreError = s->report_team_step(
+        "att-1",
+        "ag-worker",
+        "exec-1",
+        "early report",
+        false,
+        1220,
+    )
+    testing::expect(r_queued.error == StoreError.Conflict)
+    try s->complete_step_wake("att-1")
+
+    // Legitimate report with needs_input=true transitions to Waiting(AwaitingInput) & writes journal
+    let r_ask: ReportOutcome = try s->report_team_step(
+        "att-1",
+        "ag-worker",
+        "exec-1",
+        "Need confirmation on deploy target?",
+        true,
+        1300,
+    )
+    testing::expect(r_ask.new_state == aq_core::StepAttemptState.Waiting)
+    testing::expect(r_ask.report_revision == 1)
+    testing::expect(try s->journal_count() == 1)
+
+    // Repeat report on now-Waiting attempt fails cleanly
+    let r_again: ReportOutcome!StoreError = s->report_team_step(
+        "att-1",
+        "ag-worker",
+        "exec-1",
+        "second try",
+        false,
+        1350,
+    )
+    testing::expect(r_again.error == StoreError.Conflict)
+
+    // Retry rule: agent CANNOT repeat a step waiting for human input; person CAN!
+    let r_agent_retry: !StoreError = s->retry_team_step("att-1", true, "att-2", "exec-2", 1400)
+    testing::expect(r_agent_retry.error == StoreError.Forbidden)
+    try s->finish_execution("exec-1", "completed", 100000000, false)
+    try s->retry_team_step("att-1", false, "att-2", "exec-2", 1450)
+    testing::expect(try s->journal_count() == 2)
+
+    // New attempt att-2 supersedes att-1 and can report completion with exec-2!
+    let r_done: ReportOutcome = try s->report_team_step(
+        "att-2",
+        "ag-worker",
+        "exec-2",
+        "All green!",
+        false,
+        1500,
+    )
+    testing::expect(r_done.new_state == aq_core::StepAttemptState.Completed)
+    testing::expect(try s->journal_count() == 3)
+}
+
+test "AG-233 SQLite authorize_agent_tool & FK constraints" {
+    var s: AqStore = try AqStore.open_memory()
+    try s->setup_basic_run()
+
+    let fk_err: !StoreError = s->create_step_attempt(
+        "bad-att",
+        "no-such-run",
+        "n1",
+        null,
+        null,
+        null,
+        1,
+        1,
+        null,
+        null,
+        "running",
+        null,
+        1000,
+    )
+    testing::expect(fk_err.error == StoreError.Constraint)
+
+    let d_worker: aq_core::AuthDecision = try s->authorize_agent_tool(
+        "ag-worker",
+        "task_delegate",
+        "proj-a",
+    )
+    testing::expect(!d_worker.allowed && d_worker.code == aq_core::AuthDenyReason.InsufficientKind)
+
+    let d_coord_home: aq_core::AuthDecision = try s->authorize_agent_tool(
+        "ag-coord",
+        "agents_end_session",
+        "proj-a",
+    )
+    testing::expect(d_coord_home.allowed)
+    let d_coord_other: aq_core::AuthDecision = try s->authorize_agent_tool(
+        "ag-coord",
+        "task_delegate",
+        "proj-b",
+    )
+    testing::expect(
+        !d_coord_other.allowed && d_coord_other.code == aq_core::AuthDenyReason.CrossProjectDenied,
+    )
+
+    let d_assist_col: aq_core::AuthDecision = try s->authorize_agent_tool(
+        "ag-assist",
+        "backlog_column_save",
+        "proj-b",
+    )
+    testing::expect(d_assist_col.allowed)
+    let d_assist_end: aq_core::AuthDecision = try s->authorize_agent_tool(
+        "ag-assist",
+        "agents_end_session",
+        "proj-a",
+    )
+    testing::expect(!d_assist_end.allowed)
+
+    let d_arch: aq_core::AuthDecision = try s->authorize_agent_tool(
+        "ag-archived",
+        "backlog_list",
+        "proj-a",
+    )
+    testing::expect(!d_arch.allowed && d_arch.code == aq_core::AuthDenyReason.Archived)
+}
+
+test "send_guard circular-chat blocking & US-75 once-only run budget warning" {
+    var s: AqStore = try AqStore.open_memory()
+    try s->setup_basic_run()
+
+    try s->send_team_message("m-1", "run-1", "node-a", "node-b", "please check PR", 10000)
+    let dup: !StoreError = s->send_team_message(
+        "m-2",
+        "run-1",
+        "node-a",
+        "node-b",
+        "  please check PR ",
+        20000,
+    )
+    testing::expect(dup.error == StoreError.RateLimited)
+
+    var i: u32 = 2
+    for i <= 10 {
+        let sender: String
+        let recv: String
+        if i % 2 == 0 {
+            sender = "node-b"
+            recv = "node-a"
+        } else {
+            sender = "node-a"
+            recv = "node-b"
+        }
+        try s->send_team_message(
+            "m-${i}",
+            "run-1",
+            sender,
+            recv,
+            "msg #${i}",
+            10000 + u64(i) * 1000,
+        )
+        i += 1
+    }
+    let over_pair: !StoreError = s->send_team_message(
+        "m-11",
+        "run-1",
+        "node-a",
+        "node-b",
+        "msg #11",
+        30000,
+    )
+    testing::expect(over_pair.error == StoreError.RateLimited)
+
+    try s->finish_execution("exec-1", "completed", 150000000, false)
+    let w0: ?String = try s->check_run_budget("run-1", 40000)
+    testing::expect(w0 == null)
+
+    try s->start_execution("exec-2", "ag-worker", 41000)
+    try s->finish_execution("exec-2", "completed", 120000000, false)
+    let w1: ?String = try s->check_run_budget("run-1", 42000)
+    testing::expect(w1 != null)
+
+    let w2: ?String = try s->check_run_budget("run-1", 43000)
+    testing::expect(w2 == null)
+}
+
+fn run_wal_write(db_path: String) !StoreError {
+    var s: AqStore = try AqStore.open(db_path)
+    try s->setup_basic_run()
+    try s->report_team_step("att-1", "ag-worker", "exec-1", "persisted via WAL", false, 5000)
+}
+
+test "WAL file persistence survives close and reopen" (io: std::Io) {
+    let db_path = "/tmp/aq_pilot_wal_test.db"
+    let r1: !std::IoError = fs::remove(db_path, io)
+    let r2: !std::IoError = fs::remove("${db_path}-wal", io)
+    let r3: !std::IoError = fs::remove("${db_path}-shm", io)
+    if r1.error != null || r2.error != null || r3.error != null {}
+
+    try run_wal_write(db_path)
+
+    var reopened: AqStore = try AqStore.open(db_path)
+    let jcount: i64 = try reopened->journal_count()
+    testing::expect(jcount == 1)
+
+    let c1: !std::IoError = fs::remove(db_path, io)
+    let c2: !std::IoError = fs::remove("${db_path}-wal", io)
+    let c3: !std::IoError = fs::remove("${db_path}-shm", io)
+    if c1.error != null || c2.error != null || c3.error != null {}
+}

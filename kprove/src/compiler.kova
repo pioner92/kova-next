@@ -7,6 +7,7 @@ import std::mem
 import std::path
 import std::process
 import kova_compiler
+import kova_compiler::c_build
 import kova_compiler::c_table
 import kova_compiler::checked
 import kova_compiler::checker
@@ -103,11 +104,20 @@ pub struct StructFieldInfo {
     pub ty: Ktype,
 }
 
-pub struct LoadedUnit {
-    pub path: String,
+pub struct LoadedFileSource {
+    pub src_name: String,
     pub text: String,
     pub comments: List<RawComment>,
     pub structs: List<StructLoc>,
+}
+
+pub struct LoadedUnit {
+    pub path: String,
+    pub target_file: String,
+    pub text: String,
+    pub comments: List<RawComment>,
+    pub structs: List<StructLoc>,
+    pub extra_files: List<LoadedFileSource>,
     pub module: checked::Module,
     pub library: ?tables::Prefix,
 }
@@ -146,6 +156,18 @@ pub struct EnumConstInfo {
     pub tag: u32,
 }
 
+pub struct EnumVariantFieldInfo {
+    pub variant_idx: u32,
+    pub field_idx: u32,
+    pub name: String,
+    pub ty: Ktype,
+}
+
+pub struct ConstInfo {
+    pub kind: u8,
+    pub smt: String,
+}
+
 pub enum OptInner implements std::Equality {
     Int {
         kind: IntKind,
@@ -156,6 +178,7 @@ pub enum OptInner implements std::Equality {
         type_raw: u64,
         name: String,
         variant_count: u32,
+        has_payloads: bool,
     },
     Struct {
         type_raw: u64,
@@ -174,6 +197,7 @@ pub enum ResPart implements std::Equality {
         type_raw: u64,
         name: String,
         variant_count: u32,
+        has_payloads: bool,
     },
     Struct {
         type_raw: u64,
@@ -191,6 +215,7 @@ pub enum Ktype implements std::Equality {
         type_raw: u64,
         name: String,
         variant_count: u32,
+        has_payloads: bool,
     },
     Slice {
         elem: ElemType,
@@ -273,6 +298,7 @@ fn (k: Ktype).to_res_part() ?ResPart {
                 type_raw: k.type_raw,
                 name: k.name.clone(),
                 variant_count: k.variant_count,
+                has_payloads: k.has_payloads,
             }
         }
         Ktype.Struct => return ResPart.Struct{ type_raw: k.type_raw, name: k.name.clone() }
@@ -306,6 +332,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
                         type_raw: inner.type_raw,
                         name: inner.name.clone(),
                         variant_count: inner.variant_count,
+                        has_payloads: inner.has_payloads,
                     },
                 }
             }
@@ -368,7 +395,7 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
             _ => return Ktype.Unsupported{ name: "slice-of-unsupported" }
         }
     }
-    // Check user-defined unit-variant enums and plain structs (Stage 2+)
+    // Check user-defined unit & data-carrying enums and plain structs (Stage 2+ / P0-2)
     let decl: ?checked::TypeDecl = u.module.declaration(ty)
     if (
         decl != null
@@ -379,19 +406,30 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
     ) {
         let vars: []checked::Variant = u.module.variant_run(decl.variants)
         if vars.len() > 0 {
-            var all_unit: bool = true
+            var has_payloads: bool = false
+            var supported_payloads: bool = true
             for v in vars {
                 if v.fields.count != 0 {
-                    all_unit = false
-                    break
+                    has_payloads = true
+                    let vfields: []checked::Field = u.module.field_run(v.fields)
+                    for fld in vfields {
+                        if !u.is_supported_field_type(fld.type) {
+                            supported_payloads = false
+                            break
+                        }
+                    }
+                    if !supported_payloads {
+                        break
+                    }
                 }
             }
-            if all_unit {
+            if supported_payloads {
                 let ename: String = short_type_name(String.over(u.module.text(decl.name)).clone())
                 return Ktype.Enum{
                     type_raw: ty.word(),
                     name: own ename,
                     variant_count: u32(vars.len()),
+                    has_payloads: has_payloads,
                 }
             }
         }
@@ -408,18 +446,14 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
         && decl.fields.count > 0
     ) {
         let fields: []checked::Field = u.module.field_run(decl.fields)
-        var all_scalar: bool = true
+        var all_supported: bool = true
         for fld in fields {
-            let fty: Ktype = u.classify_type(fld.type)
-            match fty {
-                Ktype.Int, Ktype.Bool, Ktype.Str, Ktype.Enum => {}
-                _ => {
-                    all_scalar = false
-                    break
-                }
+            if !u.is_supported_field_type(fld.type) {
+                all_supported = false
+                break
             }
         }
-        if all_scalar {
+        if all_supported {
             let sname: String = short_type_name(String.over(u.module.text(decl.name)).clone())
             return Ktype.Struct{ type_raw: ty.word(), name: own sname }
         }
@@ -427,21 +461,173 @@ pub fn (u: LoadedUnit).classify_type(ty: checked::Type) Ktype {
     return Ktype.Unsupported{ name: u.type_name(ty) }
 }
 
+fn (u: LoadedUnit).is_supported_field_type(ty: checked::Type) bool {
+    let fty: Ktype = u.classify_type(ty)
+    match fty {
+        Ktype.Int, Ktype.Bool, Ktype.Str => return true
+        Ktype.Enum => return !fty.has_payloads
+        Ktype.Optional => {
+            match fty.inner {
+                OptInner.Int, OptInner.Bool, OptInner.Str => return true
+                OptInner.Enum => return !fty.inner.has_payloads
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+pub fn (u: LoadedUnit).enum_variant_fields(type_raw: u64) ?List<EnumVariantFieldInfo> {
+    let ty: checked::Type = checked::Type.of_word(type_raw)
+    let decl: ?checked::TypeDecl = u.module.declaration(ty)
+    if decl == null || decl.variants == null {
+        return null
+    }
+    let vars: []checked::Variant = u.module.variant_run(decl.variants)
+    var out = List<EnumVariantFieldInfo>.new()
+    for vi, v in vars {
+        if v.fields.count == 0 {
+            continue
+        }
+        let vfields: []checked::Field = u.module.field_run(v.fields)
+        for fi, fld in vfields {
+            let fname: String = String.over(u.module.text(fld.name)).clone()
+            let fty: Ktype = u.classify_type(fld.type)
+            out->push(
+                EnumVariantFieldInfo{
+                    variant_idx: u32(vi),
+                    field_idx: u32(fi),
+                    name: own fname,
+                    ty: own fty,
+                },
+            )
+        }
+    }
+    return out
+}
+
+pub fn (u: LoadedUnit).collect_const_vals() Map<String, ConstInfo> {
+    var out = Map<String, ConstInfo>.new()
+    if u.module.image != null {
+        for c in u.module.constant_run(u.module.image.constants) {
+            let cname: String = short_type_name(String.over(u.module.text(c.name)).clone())
+            let cty: Ktype = u.classify_type(c.type)
+            match cty {
+                Ktype.Int => {
+                    let lit: ?String = int128_to_smt(c.value)
+                    if lit != null {
+                        out->put(own cname, ConstInfo{ kind: 0, smt: own lit })
+                    }
+                }
+                Ktype.Bool => {
+                    let bsmt: String
+                    if c.value.low != 0 {
+                        bsmt = "true"
+                    } else {
+                        bsmt = "false"
+                    }
+                    out->put(own cname, ConstInfo{ kind: 1, smt: own bsmt })
+                }
+                _ => {}
+            }
+        }
+    }
+    // Also pick up simple top-level private `const NAME [: Type] = INT_OR_BOOL` from source tokens.
+    let lexed: lexer::Lexed = lexer::tokenize(u.text)
+    var depth: u32 = 0
+    for ti in 0..<lexed.tokens.len() {
+        let tag: lexer::Tag = lexed.tokens[ti].tag
+        if tag == lexer::Tag.Lbrace {
+            depth += 1
+            continue
+        }
+        if tag == lexer::Tag.Rbrace {
+            if depth > 0 {
+                depth -= 1
+            }
+            continue
+        }
+        let tok_txt: String = u.text[usize(lexed.tokens[ti].start)..<usize(lexed.tokens[ti].end)]
+        if (
+            depth == 0
+            && tag == lexer::Tag.Keyword
+            && tok_txt == "const"
+            && ti + 3 < lexed.tokens.len()
+        ) {
+            if lexed.tokens[ti + 1].tag != lexer::Tag.Ident {
+                continue
+            }
+            let nt: lexer::Token = lexed.tokens[ti + 1]
+            let cname: String = u.text[usize(nt.start)..<usize(nt.end)].clone()
+            if out.contains(cname) {
+                continue
+            }
+            var eq_idx: ?usize = null
+            var k: usize = ti + 2
+            for k < lexed.tokens.len() && k < ti + 8 {
+                if lexed.tokens[k].tag == lexer::Tag.Equal {
+                    eq_idx = k
+                    break
+                }
+                if lexed.tokens[k].tag == lexer::Tag.Lbrace {
+                    break
+                }
+                k += 1
+            }
+            if eq_idx == null || eq_idx + 1 >= lexed.tokens.len() {
+                continue
+            }
+            let vt: lexer::Token = lexed.tokens[eq_idx + 1]
+            let vtext: String = u.text[usize(vt.start)..<usize(vt.end)]
+            if vt.tag == lexer::Tag.Int {
+                var clean = ""
+                let vbs: []u8 = vtext.bytes()
+                var ok_dec: bool = vbs.len() > 0
+                for b in vbs {
+                    if b == '_' {
+                        continue
+                    }
+                    if b >= '0' && b <= '9' {
+                        clean->append(vtext[usize(0)..<usize(0)])
+                    } else {
+                        ok_dec = false
+                        break
+                    }
+                }
+                if ok_dec {
+                    var digits = ""
+                    for ci in 0..<vbs.len() {
+                        if vbs[ci] != '_' {
+                            digits->append(vtext[ci..<(ci + 1)])
+                        }
+                    }
+                    if digits.len() > 0 {
+                        out->put(own cname, ConstInfo{ kind: 0, smt: own digits })
+                    }
+                }
+            } else if vt.tag == lexer::Tag.KwTrue {
+                out->put(own cname, ConstInfo{ kind: 1, smt: "true" })
+            } else if vt.tag == lexer::Tag.KwFalse {
+                out->put(own cname, ConstInfo{ kind: 1, smt: "false" })
+            }
+        }
+    }
+    return out
+}
+
 pub fn (u: LoadedUnit).collect_enum_consts() Map<String, EnumConstInfo> {
     var out = Map<String, EnumConstInfo>.new()
     for decl in u.module.type_rows() {
-        if decl.variants == null || decl.generic {
+        if (
+            decl.variants == null
+            || decl.generic
+            || decl.interface_ != null
+            || decl.c_record != null
+        ) {
             continue
         }
         let vars: []checked::Variant = u.module.variant_run(decl.variants)
-        var all_unit: bool = vars.len() > 0
-        for v in vars {
-            if v.fields.count != 0 {
-                all_unit = false
-                break
-            }
-        }
-        if !all_unit {
+        if vars.len() == 0 {
             continue
         }
         let ename: String = short_type_name(String.over(u.module.text(decl.name)).clone())
@@ -874,24 +1060,8 @@ fn find_c_header_dir(file_path: String, io: std::Io) ?String {
     return null
 }
 
-pub fn load_file(file_path: String, io: std::Io) LoadResult {
-    let runtime_dir: ?String = find_runtime_dir(io)
-    if runtime_dir == null {
-        return LoadResult.Err{
-            message: "cannot locate kova-runtime (set KOVA_RUNTIME_DIR or put `kova` on PATH)",
-        }
-    }
-    var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
-    if reader.error != null {
-        return LoadResult.Err{ message: "cannot open `${file_path}`: ${reader.error}" }
-    }
-    let text: String!std::IoError = reader->read_all(16 * 1024 * 1024, io)
-    if text.error != null {
-        return LoadResult.Err{ message: "cannot read `${file_path}`: ${text.error}" }
-    }
-    let src_text: String = own text
-
-    var src_lines = diag::Source.init(file_path.clone(), src_text.clone())
+fn scan_file_meta(file_label: String, src_text: String) LoadedFileSource {
+    var src_lines = diag::Source.init(file_label.clone(), src_text.clone())
     src_lines->find_lines()
     let lexed: lexer::Lexed = lexer::tokenize(src_text)
     var comments = List<RawComment>.new()
@@ -909,8 +1079,6 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
             },
         )
     }
-
-    // Record top-level struct declaration lines for struct invariants & //@ max_size
     var structs = List<StructLoc>.new()
     for ti in 0..<lexed.tokens.len() {
         if (
@@ -924,6 +1092,89 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
             structs->push(StructLoc{ name: own sname, line: lc.line, col: lc.col })
         }
     }
+    return LoadedFileSource{
+        src_name: file_label.clone(),
+        text: src_text.clone(),
+        comments: own comments,
+        structs: own structs,
+    }
+}
+
+fn find_package_root(file_path: String, io: std::Io) ?String {
+    var hops: u32 = 0
+    for dir in path::ancestors(path::dirname(file_path)) {
+        if hops >= 6 {
+            break
+        }
+        let candidate: String
+        if dir.len() == 0 {
+            candidate = "kova.toml"
+        } else {
+            candidate = "${dir}/kova.toml"
+        }
+        let st: ?fs::Stat!std::IoError = fs::stat(candidate, io)
+        if st.error == null && st != null && st.kind == fs::Kind.File {
+            if dir.len() == 0 {
+                return "."
+            }
+            return dir.clone()
+        }
+        hops += 1
+    }
+    return null
+}
+
+fn canonical_path(p: String, io: std::Io) String {
+    let rp: ?String!std::IoError = fs::realpath(p, io)
+    if rp.error == null && rp != null {
+        return rp.clone()
+    }
+    return path::clean(p)
+}
+
+fn intern_pkg_row(
+    local: package::Local,
+    pkgs: mut package::Packages,
+    rows: mut List<?u32>,
+    id: ?u32,
+) ?u32 {
+    if id == null {
+        return null
+    }
+    let k: usize = usize(id)
+    for rows.len() <= k {
+        rows->push(null)
+    }
+    let known: ?u32 = rows[k]
+    if known != null {
+        return known
+    }
+    let p: ?package::Package = local.package_of(id)
+    if p == null {
+        return null
+    }
+    let row: u32 = pkgs->intern(p.clone())
+    rows[k] = row
+    return row
+}
+
+pub fn load_file(file_path: String, io: std::Io) LoadResult {
+    let runtime_dir: ?String = find_runtime_dir(io)
+    if runtime_dir == null {
+        return LoadResult.Err{
+            message: "cannot locate kova-runtime (set KOVA_RUNTIME_DIR or put `kova` on PATH)",
+        }
+    }
+    var reader: fs::FileReader!std::IoError = fs::FileReader.open(file_path, io)
+    if reader.error != null {
+        return LoadResult.Err{ message: "cannot open `${file_path}`: ${reader.error}" }
+    }
+    let text: String!std::IoError = reader->read_all(16 * 1024 * 1024, io)
+    if text.error != null {
+        return LoadResult.Err{ message: "cannot read `${file_path}`: ${text.error}" }
+    }
+    let src_text: String = own text
+    let target_meta: LoadedFileSource = scan_file_meta(file_path.clone(), src_text.clone())
 
     let inv: std_assets::Inventory!std::IoError = std_assets::inventory(runtime_dir, io)
     if inv.error != null {
@@ -952,27 +1203,11 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
     }
     let library: tables::Prefix = own opened
 
-    let c_dir: ?String = find_c_header_dir(file_path, io)
     var sources = List<diag::Source>.new()
-    var s0 = diag::Source.init(file_path.clone(), src_text.clone())
-    s0.source_index = 0
-    if c_dir != null {
-        s0.package = 0
-    }
-    sources->push(own s0)
-    var s1 = diag::Source.init("__kprove_anchor.test.kova", "test \"__kprove_anchor\" {}\n")
-    s1.source_index = 1
-    if c_dir != null {
-        s1.package = 0
-    }
-    sources->push(own s1)
-
-    var diags = diag::DiagnosticList{ .. }
-    var units: List<tables::Unit>!parser::Error = checker::read_units(mut sources, mut diags)
-    if units.error != null {
-        return LoadResult.Err{ message: format_diags(diags, "parse error") }
-    }
-
+    var extra_files = List<LoadedFileSource>.new()
+    var target_file: String = file_path.clone()
+    var pkg_mode: bool = false
+    var pkg_dir_used: String = "."
     var request = tables::Request{
         build_for: machine,
         purpose: tables::Purpose.Complete,
@@ -984,8 +1219,197 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
         std_modules: library.std_files().modules().clone(),
         ..
     }
+
+    // P0-3: If `file_path` belongs to a `kova.toml` package, load sibling files and `[deps]`!
+    let pkg_dir: ?String = find_package_root(file_path, io)
+    if pkg_dir != null {
+        let real_target: String = canonical_path(file_path, io)
+        var selection = diag::DiagnosticList.capturing_lines()
+        var layout = package::Layout.new()
+        let loc_res: package::Local!std::IoError = package::local_files(
+            pkg_dir,
+            package::Programs.None,
+            true,
+            mut layout,
+            mut selection,
+            io,
+        )
+        if loc_res.error == null && loc_res.manifest != null {
+            var local: package::Local = own loc_res
+            var matched_idx: ?usize = null
+            for fi, pf in local.files {
+                let candidate: String
+                if path::is_absolute(pf.read) {
+                    candidate = pf.read.clone()
+                } else {
+                    candidate = "${pkg_dir}/${pf.read}"
+                }
+                if canonical_path(candidate, io) == real_target {
+                    matched_idx = fi
+                    break
+                }
+            }
+            if matched_idx != null {
+                var deps_ok: bool = true
+                if local.manifest != null && local.manifest.requires.len() != 0 {
+                    var pins = package::Pins.new()
+                    let dr: bool!std::IoError = local->add_dependencies(
+                        machine,
+                        mut pins,
+                        mut layout,
+                        mut selection,
+                        io,
+                    )
+                    (own pins).finish(io)
+                    if dr.error != null || !dr {
+                        deps_ok = false
+                    }
+                }
+                if deps_ok {
+                    pkg_mode = true
+                    pkg_dir_used = pkg_dir.clone()
+                    request.packages.test_modules = local.test_modules()
+                    var pkg_rows = List<?u32>.new()
+                    var src_idx: usize = 0
+                    let target_is_test: bool = target::is_test(local.files[matched_idx].path)
+                    for fi, pf in local.files {
+                        let is_target: bool = fi == matched_idx
+                        if !is_target && target::is_test(pf.path) && !target_is_test {
+                            continue
+                        }
+                        if !is_target && target::is_test(pf.path) && pf.package != 0 {
+                            continue
+                        }
+                        let loaded_txt: String!std::IoError = pf.load(pkg_dir, io)
+                        if loaded_txt.error != null {
+                            return LoadResult.Err{
+                                message: "cannot read package file `${pf.path}`: ${loaded_txt.error}",
+                            }
+                        }
+                        let ftxt: String = own loaded_txt
+                        var src = diag::Source.empty()
+                        src.name = pf.path.clone()
+                        src.text = ftxt.clone()
+                        src->find_lines()
+                        src.module = pf.module.clone()
+                        src.root = pf.root
+                        src.partial_module = local.untested.contains(pf.module)
+                        src.partial_package = local.partial()
+                        src.package = intern_pkg_row(
+                            local,
+                            mut request.packages,
+                            mut pkg_rows,
+                            pf.package,
+                        )
+                        if pf.label_len != 0 {
+                            src.package_path = pf.path[pf.label_len..].clone()
+                        }
+                        src.source_index = src_idx
+                        src_idx += 1
+                        sources->push(own src)
+                        if is_target {
+                            target_file = pf.path.clone()
+                        } else {
+                            let ef: LoadedFileSource = scan_file_meta(pf.path.clone(), ftxt)
+                            extra_files->push(own ef)
+                        }
+                    }
+                    if !target_is_test && local.manifest != null {
+                        var anchor = diag::Source.empty()
+                        anchor.name = "__kprove_anchor.test.kova"
+                        anchor.text = "test \"__kprove_anchor\" {}\n"
+                        anchor->find_lines()
+                        anchor.module = local.manifest.name.clone()
+                        anchor.root = true
+                        anchor.package = intern_pkg_row(
+                            local,
+                            mut request.packages,
+                            mut pkg_rows,
+                            0,
+                        )
+                        anchor.source_index = src_idx
+                        sources->push(own anchor)
+                    }
+                }
+            }
+        }
+    }
+
+    let c_dir: ?String
+    if !pkg_mode {
+        c_dir = find_c_header_dir(file_path, io)
+        var s0 = diag::Source.init(file_path.clone(), src_text.clone())
+        s0.source_index = 0
+        if c_dir != null {
+            s0.package = 0
+        }
+        sources->push(own s0)
+        var s1 = diag::Source.init("__kprove_anchor.test.kova", "test \"__kprove_anchor\" {}\n")
+        s1.source_index = 1
+        if c_dir != null {
+            s1.package = 0
+        }
+        sources->push(own s1)
+    } else {
+        c_dir = null
+    }
+
+    var diags = diag::DiagnosticList{ .. }
+    var units: List<tables::Unit>!parser::Error = checker::read_units(mut sources, mut diags)
+    if units.error != null {
+        return LoadResult.Err{ message: format_diags(diags, "parse error") }
+    }
+
     var headers = List<?tables::ForeignHeader>.new()
-    if c_dir != null {
+    if pkg_mode {
+        let creader = c_build::Reader{
+            build: [32]u8.filled(0),
+            inputs: c_build::Inputs.from_process(io),
+            sdks: c_build::Sdks.new(),
+            ..
+        }
+        let read_h: kova_compiler::Headers!c_table::ReadError = kova_compiler::read_headers(
+            creader,
+            c_build::host_target(),
+            pkg_dir_used,
+            mut units,
+            request.packages,
+            false,
+            io,
+        )
+        if read_h.error != null {
+            return LoadResult.Err{
+                message: "cannot read C headers in `${pkg_dir_used}`: ${read_h.error}",
+            }
+        }
+        var rh: kova_compiler::Headers = own read_h
+        for d in rh.diagnostics {
+            var item: diag::Diagnostic = d.diagnostic.clone()
+            item.external_line = d.line.clone()
+            diags.items->push(own item)
+        }
+        for hi in 0..<rh.headers.len() {
+            let h: kova_compiler::Header = mem::replace(
+                mut rh.headers[hi],
+                kova_compiler::Header{ prefix: "", .. },
+            )
+            request.c_tables->push(h.table != null)
+            if h.table == null {
+                headers->push(null)
+            } else {
+                headers->push(
+                    tables::ForeignHeader.of(
+                        u32(hi),
+                        own h.prefix,
+                        own h.path,
+                        own h.shown,
+                        h.dep,
+                        own h.table,
+                    ),
+                )
+            }
+        }
+    } else if c_dir != null {
         request.packages.root = package::Package{ name: "pkg", dep: false, .. }
         let ch: ?tables::ForeignHeader!c_table::ReadError = kova_compiler::check_c_header(
             c_dir,
@@ -1043,9 +1467,11 @@ pub fn load_file(file_path: String, io: std::Io) LoadResult {
     return LoadResult.Ok{
         unit: LoadedUnit{
             path: file_path.clone(),
+            target_file: own target_file,
             text: own src_text,
-            comments: own comments,
-            structs: own structs,
+            comments: own target_meta.comments,
+            structs: own target_meta.structs,
+            extra_files: own extra_files,
             module: own finished,
             library: own saved_lib,
         },

@@ -1,0 +1,164 @@
+//! Real AgentsQuarters run limits & workspace access fencing (S-12, S-23, S-24, B-13, S-40).
+//!
+//! Ported from `crates/core/src/run_limits.rs`.
+
+import std
+
+pub const MAX_ALLOWED_TOOLS: usize = 64
+pub const MAX_ALLOWED_COMMANDS: usize = 32
+pub const MAX_COMMAND_BYTES: usize = 120
+
+pub enum PermissionMode implements std::Equality {
+    AcceptEdits,
+    Autonomous,
+}
+
+/// Returns the stricter of two permission modes (S-12, S-23, S-24).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (a == PermissionMode.AcceptEdits || b == PermissionMode.AcceptEdits) ==> result == PermissionMode.AcceptEdits
+//@ ensures (a == PermissionMode.Autonomous && b == PermissionMode.Autonomous) ==> result == PermissionMode.Autonomous
+pub fn (a: PermissionMode).strictest(b: PermissionMode) PermissionMode {
+    if a == PermissionMode.AcceptEdits || b == PermissionMode.AcceptEdits {
+        return PermissionMode.AcceptEdits
+    }
+    return PermissionMode.Autonomous
+}
+
+pub enum WorkspaceAccess implements std::Equality {
+    Full,
+    Edit,
+    Review,
+    ReadOnly,
+    Limited {
+        allow_edits: bool,
+    },
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures access == WorkspaceAccess.Full ==> result
+//@ ensures access == WorkspaceAccess.Edit ==> result
+//@ ensures access == WorkspaceAccess.Review ==> !result
+//@ ensures access == WorkspaceAccess.ReadOnly ==> !result
+//@ ensures access == WorkspaceAccess.Limited ==> (result == access.allow_edits)
+pub fn (access: WorkspaceAccess).can_edit() bool {
+    match access {
+        WorkspaceAccess.Full, WorkspaceAccess.Edit => return true
+        WorkspaceAccess.Review, WorkspaceAccess.ReadOnly => return false
+        WorkspaceAccess.Limited => return access.allow_edits
+    }
+}
+
+/// Resolves effective workspace access.
+/// Crucial security invariant: `RunLimits` can NEVER grant edit rights to a role with `!can_edit`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_limits ==> (result == WorkspaceAccess.Limited && result.allow_edits == (limits_allow_edits && can_edit))
+//@ ensures (!can_edit && has_limits) ==> (result == WorkspaceAccess.Limited && !result.allow_edits)
+//@ ensures (!has_limits && can_edit && mode == PermissionMode.Autonomous) ==> result == WorkspaceAccess.Full
+//@ ensures (!has_limits && can_edit && mode == PermissionMode.AcceptEdits) ==> result == WorkspaceAccess.Edit
+//@ ensures (!has_limits && !can_edit && mode == PermissionMode.Autonomous) ==> result == WorkspaceAccess.Review
+//@ ensures (!has_limits && !can_edit && mode == PermissionMode.AcceptEdits) ==> result == WorkspaceAccess.ReadOnly
+pub fn (mode: PermissionMode).resolve_workspace_access(
+    can_edit: bool,
+    has_limits: bool,
+    limits_allow_edits: bool,
+) WorkspaceAccess {
+    if has_limits {
+        return WorkspaceAccess.Limited{ allow_edits: limits_allow_edits && can_edit }
+    }
+    let autonomous: bool = mode == PermissionMode.Autonomous
+    if can_edit && autonomous {
+        return WorkspaceAccess.Full
+    }
+    if can_edit {
+        return WorkspaceAccess.Edit
+    }
+    if autonomous {
+        return WorkspaceAccess.Review
+    }
+    return WorkspaceAccess.ReadOnly
+}
+
+/// Whoever may not run arbitrary programs cannot write ad-hoc commands for the engine to run.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (access == WorkspaceAccess.Full || access == WorkspaceAccess.Limited)
+pub fn (access: WorkspaceAccess).allows_writing_commands() bool {
+    match access {
+        WorkspaceAccess.Full, WorkspaceAccess.Limited => return true
+        _ => return false
+    }
+}
+
+/// Returns true iff `b` is an ASCII control character or shell metacharacter (`()*\"'`$;&|<>\\`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b < 32 || b == 127) ==> result
+//@ ensures (b == 59 || b == 124 || b == 38 || b == 36 || b == 96) ==> result
+pub fn is_forbidden_command_byte(b: u8) bool {
+    if b < 32 || b == 127 {
+        return true
+    }
+    // Shell metacharacters: ( ) * " ' ` $ ; & | < > \
+    if (
+        b == 40
+        || b == 41
+        || b == 42
+        || b == 34
+        || b == 39
+        || b == 96
+        || b == 36
+        || b == 59
+        || b == 38
+        || b == 124
+        || b == 60
+        || b == 62
+        || b == 92
+    ) {
+        return true
+    }
+    return false
+}
+
+/// Validates a single `allowed_commands` prefix (S-40):
+/// - Non-empty, <= 120 bytes, no leading/trailing ASCII space or tab;
+/// - Zero control chars or shell metacharacters;
+/// - Rejects `git -...` (flags before git subcommand can run arbitrary programs via `-c` / `-C`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cmd.len() == 0 ==> !result
+//@ ensures cmd.len() > MAX_COMMAND_BYTES ==> !result
+//@ ensures result ==> (cmd.len() >= 1 && cmd.len() <= MAX_COMMAND_BYTES)
+//@ ensures result ==> (forall i in 0..<cmd.len(): cmd[i] >= 32 && cmd[i] != 127 && cmd[i] != 59 && cmd[i] != 124 && cmd[i] != 38 && cmd[i] != 36 && cmd[i] != 96)
+pub fn validate_command_prefix(cmd: []u8) bool {
+    let n: usize = cmd.len()
+    if n == 0 || n > MAX_COMMAND_BYTES {
+        return false
+    }
+    if cmd[0] == 32 || cmd[0] == 9 || cmd[n - 1] == 32 || cmd[n - 1] == 9 {
+        return false
+    }
+    // S-40: reject `git -` (`g`=103, `i`=105, `t`=116, ` `=32, `-`=45)
+    if n >= 5 && cmd[0] == 103 && cmd[1] == 105 && cmd[2] == 116 && cmd[3] == 32 && cmd[4] == 45 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant forall j in 0..<i: cmd[j] >= 32 && cmd[j] != 127 && cmd[j] != 59 && cmd[j] != 124 && cmd[j] != 38 && cmd[j] != 36 && cmd[j] != 96
+    //@ decreases n - i
+    for i < n {
+        if is_forbidden_command_byte(cmd[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}

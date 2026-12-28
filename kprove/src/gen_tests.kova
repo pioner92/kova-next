@@ -19,7 +19,12 @@ fn (unit: LoadedUnit).enum_variant_names(type_raw: u64) List<String> {
     return out
 }
 
-fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
+fn (a: Carena).cexpr_to_kova_scoped(
+    id: usize,
+    use_result_ident: String,
+    struct_fields: Set<String>,
+    struct_prefix: ?String,
+) ?String {
     let node: Cexpr = a.nodes[id]
     match node {
         Cexpr.IntLit => return node.text.clone()
@@ -46,7 +51,12 @@ fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
         }
         Cexpr.NullLit => return "null"
         Cexpr.Result => return use_result_ident.clone()
-        Cexpr.Ident => return node.name.clone()
+        Cexpr.Ident => {
+            if struct_prefix != null && struct_fields.contains(node.name) {
+                return "${struct_prefix}.${node.name}"
+            }
+            return node.name.clone()
+        }
         Cexpr.TypeBound => {
             if node.is_max {
                 return "${node.type_name}.MAX"
@@ -56,29 +66,54 @@ fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
         Cexpr.Old => return null
         Cexpr.Quant => return null
         Cexpr.Len => {
-            let t: ?String = a.cexpr_to_kova(node.target, use_result_ident)
+            let t: ?String = a.cexpr_to_kova_scoped(
+                node.target,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
             if t == null {
                 return null
             }
             return "${t}.len()"
         }
         Cexpr.Field => {
-            let t: ?String = a.cexpr_to_kova(node.target, use_result_ident)
+            let t: ?String = a.cexpr_to_kova_scoped(
+                node.target,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
             if t == null {
                 return null
             }
             return "${t}.${node.field}"
         }
         Cexpr.Index => {
-            let t: ?String = a.cexpr_to_kova(node.target, use_result_ident)
-            let i: ?String = a.cexpr_to_kova(node.index, use_result_ident)
+            let t: ?String = a.cexpr_to_kova_scoped(
+                node.target,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
+            let i: ?String = a.cexpr_to_kova_scoped(
+                node.index,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
             if t == null || i == null {
                 return null
             }
             return "${t}[${i}]"
         }
         Cexpr.Unary => {
-            let inner: ?String = a.cexpr_to_kova(node.operand, use_result_ident)
+            let inner: ?String = a.cexpr_to_kova_scoped(
+                node.operand,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
             if inner == null {
                 return null
             }
@@ -88,8 +123,18 @@ fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
             }
         }
         Cexpr.Binary => {
-            let l: ?String = a.cexpr_to_kova(node.lhs, use_result_ident)
-            let r: ?String = a.cexpr_to_kova(node.rhs, use_result_ident)
+            let l: ?String = a.cexpr_to_kova_scoped(
+                node.lhs,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
+            let r: ?String = a.cexpr_to_kova_scoped(
+                node.rhs,
+                use_result_ident,
+                struct_fields,
+                struct_prefix,
+            )
             if l == null || r == null {
                 return null
             }
@@ -114,6 +159,56 @@ fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
     }
 }
 
+fn (a: Carena).cexpr_to_kova(id: usize, use_result_ident: String) ?String {
+    return a.cexpr_to_kova_scoped(id, use_result_ident, Set<String>.new(), null)
+}
+
+fn (unit: LoadedUnit).collect_param_enums(
+    pty: Ktype,
+    enum_decls: mut Map<u64, List<String>>,
+    enum_names: mut Map<u64, String>,
+) {
+    match pty {
+        Ktype.Enum => {
+            if !pty.has_payloads && !enum_decls.contains(pty.type_raw) {
+                enum_decls->put(pty.type_raw, unit.enum_variant_names(pty.type_raw))
+                enum_names->put(pty.type_raw, pty.name.clone())
+            }
+        }
+        Ktype.Optional => {
+            match pty.inner {
+                OptInner.Enum => {
+                    if !pty.inner.has_payloads && !enum_decls.contains(pty.inner.type_raw) {
+                        enum_decls->put(
+                            pty.inner.type_raw,
+                            unit.enum_variant_names(pty.inner.type_raw),
+                        )
+                        enum_names->put(pty.inner.type_raw, pty.inner.name.clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ktype.Struct => {
+            let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
+            if finfos != null {
+                for fi in finfos {
+                    unit.collect_param_enums(fi.ty, mut enum_decls, mut enum_names)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (k: Ktype).matches_owner_name(ow: String) bool {
+    match k {
+        Ktype.Struct => return k.name == ow
+        Ktype.Enum => return k.name == ow
+        _ => return false
+    }
+}
+
 fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String {
     match pty {
         Ktype.Bool => return "((${idx_var} % 2) == 1)"
@@ -121,11 +216,28 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
         Ktype.Optional => {
             match pty.inner {
                 OptInner.Str => return "kprove_sample_opt_str(${idx_var})"
+                OptInner.Bool => return "kprove_sample_opt_bool(${idx_var})"
                 OptInner.Int => {
                     if pty.inner.kind == IntKind.Usize {
                         return "kprove_sample_opt_usize(${idx_var})"
                     }
+                    if pty.inner.kind == IntKind.U64 {
+                        return "kprove_sample_opt_u64(${idx_var})"
+                    }
+                    if pty.inner.kind == IntKind.U32 {
+                        return "kprove_sample_opt_u32(${idx_var})"
+                    }
                     return null
+                }
+                OptInner.Enum => {
+                    if pty.inner.has_payloads {
+                        return null
+                    }
+                    let names: List<String> = unit.enum_variant_names(pty.inner.type_raw)
+                    if names.len() == 0 {
+                        return null
+                    }
+                    return "__opt_enum_${pty.inner.type_raw}[usize(${idx_var}) % ${names.len() + 1}]"
                 }
                 _ => return null
             }
@@ -145,11 +257,33 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
             }
         }
         Ktype.Enum => {
+            if pty.has_payloads {
+                return null
+            }
             let names: List<String> = unit.enum_variant_names(pty.type_raw)
             if names.len() == 0 {
                 return null
             }
             return "__enum_vals_${pty.type_raw}[usize(${idx_var}) % ${names.len()}]"
+        }
+        Ktype.Struct => {
+            let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
+            if finfos == null || finfos.len() == 0 {
+                return null
+            }
+            var lit = "${pty.name}{ "
+            for fi, fld in finfos {
+                let fsmp: ?String = unit.sample_expr_for_param(fld.ty, idx_var)
+                if fsmp == null {
+                    return null
+                }
+                if fi > 0 {
+                    lit->append(", ")
+                }
+                lit->append("${fld.name}: ${fsmp}")
+            }
+            lit->append(" }")
+            return lit
         }
         Ktype.Slice => {
             match pty.elem {
@@ -175,6 +309,7 @@ fn (k: Ktype).kova_type_spelling() ?String {
         Ktype.Bool => return "bool"
         Ktype.Str => return "String"
         Ktype.Enum => return k.name.clone()
+        Ktype.Struct => return k.name.clone()
         Ktype.Optional => {
             match k.inner {
                 OptInner.Str => return "?String"
@@ -271,6 +406,19 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     out->append("    if (r % 3) == 0 { return null }\n")
     out->append("    return usize(r % 16)\n")
     out->append("}\n\n")
+    out->append("fn kprove_sample_opt_bool(r: u64) ?bool {\n")
+    out->append("    let m: u64 = r % 3\n")
+    out->append("    if m == 0 { return null }\n")
+    out->append("    return m == 1\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_opt_u64(r: u64) ?u64 {\n")
+    out->append("    if (r % 3) == 0 { return null }\n")
+    out->append("    return kprove_sample_u64(r / 3)\n")
+    out->append("}\n\n")
+    out->append("fn kprove_sample_opt_u32(r: u64) ?u32 {\n")
+    out->append("    if (r % 3) == 0 { return null }\n")
+    out->append("    return kprove_sample_u32(r / 3)\n")
+    out->append("}\n\n")
     out->append("fn kprove_sample_u8_list(r: u64) List<u8> {\n")
     out->append("    let m: u64 = r % 5\n")
     out->append("    if m == 0 { return List<u8>.new() }\n")
@@ -298,6 +446,12 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     out->append("    if f != null {\n        mix +%= u64(f.len())\n    }\n")
     out->append("    let g: ?usize = kprove_sample_opt_usize(r)\n")
     out->append("    if g != null {\n        mix +%= u64(g)\n    }\n")
+    out->append("    let ob: ?bool = kprove_sample_opt_bool(r)\n")
+    out->append("    if ob != null && ob {\n        mix +%= 1\n    }\n")
+    out->append("    let o64: ?u64 = kprove_sample_opt_u64(r)\n")
+    out->append("    if o64 != null {\n        mix +%= o64\n    }\n")
+    out->append("    let o32: ?u32 = kprove_sample_opt_u32(r)\n")
+    out->append("    if o32 != null {\n        mix +%= u64(o32)\n    }\n")
     out->append(
         "    mix +%= u64(kprove_sample_u8_list(r).len()) +% u64(kprove_sample_u32_list(r).len())\n",
     )
@@ -311,24 +465,27 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             continue
         }
         let ffile: String = String.over(unit.module.text(f.file)).clone()
-        if ffile != unit.path {
+        if ffile != unit.target_file {
             continue
         }
         let body: checked::Body = unit.module.bodies.body(f.body)
         let raw_name: String = String.over(unit.module.text(f.name)).clone()
         var display_name: String = raw_name.clone()
         var is_method: bool = false
+        var owner_short: String = ""
         if f.owner != null {
             is_method = true
-            let ow: String = short_type_name(String.over(unit.module.text(f.owner)).clone())
-            display_name = "${ow}.${raw_name}"
+            owner_short = short_type_name(String.over(unit.module.text(f.owner)).clone())
+            display_name = "${owner_short}.${raw_name}"
         }
         var ret_ty: Ktype = Ktype.Void
         if f.ret != null {
             ret_ty = unit.classify_type(f.ret)
         }
+        var ret_is_payload_enum: bool = false
         match ret_ty {
-            Ktype.Unsupported, Ktype.Slice, Ktype.Struct => continue
+            Ktype.Unsupported, Ktype.Slice => continue
+            Ktype.Enum => ret_is_payload_enum = ret_ty.has_payloads
             _ => {}
         }
 
@@ -337,6 +494,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         var param_types = List<Ktype>.new()
         var enum_decls = Map<u64, List<String>>.new()
         var enum_names = Map<u64, String>.new()
+        var opt_enum_used = Set<u64>.new()
         var ok_params: bool = true
         for pi in 0..<f.params {
             let loc: checked::Local = unit.module.bodies.local(body, pi)
@@ -352,11 +510,28 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 ok_params = false
                 break
             }
+            unit.collect_param_enums(pty, mut enum_decls, mut enum_names)
             match pty {
-                Ktype.Enum => {
-                    if !enum_decls.contains(pty.type_raw) {
-                        enum_decls->put(pty.type_raw, unit.enum_variant_names(pty.type_raw))
-                        enum_names->put(pty.type_raw, pty.name.clone())
+                Ktype.Optional => {
+                    match pty.inner {
+                        OptInner.Enum => opt_enum_used->add(pty.inner.type_raw)
+                        _ => {}
+                    }
+                }
+                Ktype.Struct => {
+                    let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
+                    if finfos != null {
+                        for fi in finfos {
+                            match fi.ty {
+                                Ktype.Optional => {
+                                    match fi.ty.inner {
+                                        OptInner.Enum => opt_enum_used->add(fi.ty.inner.type_raw)
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -369,10 +544,44 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         }
 
         let fcs: ?FnContracts = bound.by_fn.get(row_idx)
-        // Only emit if all requires can be checked at runtime (skip if requires uses unsupported syntax)
+        // Only emit if all requires & struct param invariants can be checked at runtime
         var req_exprs = List<String>.new()
         var req_ok: bool = true
-        if fcs != null {
+        for pi in 0..<param_names.len() {
+            let pty: Ktype = param_types[pi]
+            match pty {
+                Ktype.Struct => {
+                    let sc: ?StructContracts = bound.by_struct.get(pty.name)
+                    if sc != null && sc.invariants.len() > 0 {
+                        let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
+                        var fset = Set<String>.new()
+                        if finfos != null {
+                            for fi in finfos {
+                                fset->add(fi.name.clone())
+                            }
+                        }
+                        for inv in sc.invariants {
+                            let ki: ?String = bound.arena.cexpr_to_kova_scoped(
+                                inv.expr,
+                                "__res",
+                                fset,
+                                param_names[pi],
+                            )
+                            if ki == null {
+                                req_ok = false
+                                break
+                            }
+                            req_exprs->push(own ki)
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !req_ok {
+                break
+            }
+        }
+        if fcs != null && req_ok {
             for rq in fcs.requires {
                 let kr: ?String = bound.arena.cexpr_to_kova(rq.expr, "__res")
                 if kr == null {
@@ -388,7 +597,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
 
         var ens_exprs = List<String>.new()
         var ens_uses_res: bool = false
-        if fcs != null {
+        if fcs != null && !ret_is_payload_enum {
             for en in fcs.ensures {
                 let ke: ?String = bound.arena.cexpr_to_kova(en.expr, "__res")
                 if ke != null {
@@ -404,16 +613,56 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         out->append("test \"kprove_diff_${display_name}\" {\n")
         for ev in enum_decls.entries() {
             let ename: String = enum_names.at(ev.key).clone()
-            out->append("    let __enum_vals_${ev.key}: [${ev.value.len()}]${ename} = [")
-            for vi, vn in ev.value {
-                if vi > 0 {
-                    out->append(", ")
+            let used_as_opt: bool = opt_enum_used.contains(ev.key)
+            if used_as_opt {
+                out->append(
+                    "    let __opt_enum_${ev.key}: [${ev.value.len() + 1}]?${ename} = [null",
+                )
+                for vn in ev.value {
+                    out->append(", ${vn}")
                 }
-                out->append(vn)
+                out->append("]\n")
             }
-            out->append("]\n")
+            var used_as_plain: bool = false
+            for pty in param_types {
+                match pty {
+                    Ktype.Enum => {
+                        if pty.type_raw == ev.key {
+                            used_as_plain = true
+                        }
+                    }
+                    Ktype.Struct => {
+                        let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
+                        if finfos != null {
+                            for fi in finfos {
+                                match fi.ty {
+                                    Ktype.Enum => {
+                                        if fi.ty.type_raw == ev.key {
+                                            used_as_plain = true
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if used_as_plain {
+                out->append("    let __enum_vals_${ev.key}: [${ev.value.len()}]${ename} = [")
+                for vi, vn in ev.value {
+                    if vi > 0 {
+                        out->append(", ")
+                    }
+                    out->append(vn)
+                }
+                out->append("]\n")
+            }
         }
-        out->append("    var __rng: u64 = 0x9e3779b97f4a7c15\n")
+        if param_names.len() > 0 {
+            out->append("    var __rng: u64 = 0x9e3779b97f4a7c15\n")
+        }
         out->append("    var __executed: usize = 0\n")
         out->append("    for _ in 0..<256 {\n")
         for pi in 0..<param_names.len() {
@@ -436,10 +685,22 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             out->append("        if !(${rq}) {\n            continue\n        }\n")
         }
         var call_str = ""
-        if is_method && param_names.len() > 0 {
+        let has_receiver: bool = (
+            is_method && param_types.len() > 0 && param_types[0].matches_owner_name(owner_short)
+        )
+        if has_receiver {
             call_str->append("${param_names[0]}.${raw_name}(")
             for pi in 1..<param_names.len() {
                 if pi > 1 {
+                    call_str->append(", ")
+                }
+                call_str->append(param_names[pi])
+            }
+            call_str->append(")")
+        } else if is_method {
+            call_str->append("${display_name}(")
+            for pi in 0..<param_names.len() {
+                if pi > 0 {
                     call_str->append(", ")
                 }
                 call_str->append(param_names[pi])
