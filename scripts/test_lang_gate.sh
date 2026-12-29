@@ -394,4 +394,54 @@ python3 "$EVIDENCE_PY" validate "$PASS_EV" --expected-sha "$CLEAN_SHA" > "$TMPD/
 grep -Fq "EVIDENCE VALID" "$TMPD/assurance_pass_val.out"
 echo "PASS [8/8]: --assurance tier verified (missing->infrastructure_error + full passing unified evidence)"
 
-echo "=== ALL 8 lang-gate.sh TESTS PASSED ==="
+echo "=== 9. Testing OPT-07 (external KOVA_TIA override + in-process parity) and OPT-11 (honest timing + lazy fast plan) ==="
+# 9a. External KOVA_TIA override MUST execute via subprocess (never bypassed by in-process import).
+CUSTOM_TIA="$TMPD/custom_tia_override.py"
+CUSTOM_TIA_MARKER="$TMPD/custom_tia_called.txt"
+cat > "$CUSTOM_TIA" <<EOF
+#!/usr/bin/env python3
+import pathlib, sys
+pathlib.Path("${CUSTOM_TIA_MARKER}").write_text(" ".join(sys.argv[1:]) + "\\n", encoding="utf-8")
+print("kova-tia package=aq_core changed=1 selected=1/1 skipped=0 reason=override tia_select_ms=0.100")
+print("  run: executed=1 passed=1 failed=0 cached=1 test_run_ms=0.100")
+EOF
+chmod +x "$CUSTOM_TIA"
+KOVA_TIA="$CUSTOM_TIA" "$GATE" --fast --package aq_pilot/core --changed src/report_gate.kova --json > "$TMPD/opt07_override.json"
+[[ -f "$CUSTOM_TIA_MARKER" ]]
+python3 - "$TMPD/opt07_override.json" "$CUSTOM_TIA_MARKER" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+marker = open(sys.argv[2]).read()
+assert d["ok"] is True and d["exit_code"] == 0
+assert "--run" in marker and "src/report_gate.kova" in marker, marker
+assert "reason=override" in d["steps"][0]["stdout"], d["steps"][0]["stdout"]
+assert d["total_elapsed_ms"] >= d["steps_elapsed_ms"] >= 0.0
+assert d["planning_elapsed_ms"] >= 0.0
+PY
+
+# 9b. Default in-process TIA + OPT-11 lazy fast planning (no git subprocess in lang-gate planning when --with-proof is off).
+FAKE_BIN="$TMPD/opt11_fake_bin"
+mkdir -p "$FAKE_BIN"
+GIT_CALLED="$TMPD/opt11_git_called.log"
+REAL_GIT="$(command -v git)"
+cat > "$FAKE_BIN/git" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$GIT_CALLED"
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$FAKE_BIN/git"
+: > "$GIT_CALLED"
+PATH="$FAKE_BIN:$PATH" "$GATE" --fast --package aq_pilot/core --changed src/report_gate.kova --json > "$TMPD/opt11_fast.json"
+python3 - "$TMPD/opt11_fast.json" "$GIT_CALLED" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+git_log = open(sys.argv[2]).read().strip()
+assert d["ok"] is True and d["exit_code"] == 0
+assert git_log == "", f"expected 0 git calls in --fast --changed without --with-proof, got:\n{git_log}"
+assert d["total_elapsed_ms"] >= d["steps_elapsed_ms"] > 0.0
+assert d["planning_elapsed_ms"] >= 0.0
+assert "selected=3/62" in d["steps"][0]["stdout"], d["steps"][0]["stdout"]
+PY
+echo "PASS [9/9]: OPT-07 (in-process TIA + KOVA_TIA override) & OPT-11 (lazy fast plan + honest timing) passed"
+
+echo "=== ALL 9 lang-gate.sh TESTS PASSED ==="

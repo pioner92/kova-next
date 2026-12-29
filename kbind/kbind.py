@@ -851,6 +851,89 @@ def _parse_probe_value(desugared: str) -> Any:
     return int(raw)
 
 
+def _extract_probe_alias_vals(ast: Any, *, filtered: bool) -> Optional[dict[str, Any]]:
+    """Extracts `__kbind_probe` type-alias probe values from Clang AST JSON.
+
+    When `filtered` is True, requires a single unambiguous `__kbind_probe` NamespaceDecl
+    (either as the direct JSON root or as the sole matching child of TranslationUnitDecl)
+    and returns None on any unexpected AST shape so caller falls back to full dump.
+    """
+    if not isinstance(ast, dict):
+        return None
+
+    probe_nodes: list[dict[str, Any]] = []
+    kind = ast.get("kind")
+    if kind == "NamespaceDecl" and ast.get("name") == "__kbind_probe":
+        probe_nodes.append(ast)
+    elif kind == "TranslationUnitDecl":
+        inner = ast.get("inner")
+        if not isinstance(inner, list):
+            return None
+        for node in inner:
+            if (
+                isinstance(node, dict)
+                and node.get("kind") == "NamespaceDecl"
+                and node.get("name") == "__kbind_probe"
+            ):
+                probe_nodes.append(node)
+    else:
+        return None
+
+    if filtered and len(probe_nodes) != 1:
+        return None
+
+    alias_vals: dict[str, Any] = {}
+    for pnode in probe_nodes:
+        inner = pnode.get("inner")
+        if not isinstance(inner, list):
+            if filtered:
+                return None
+            continue
+        for child in inner:
+            if isinstance(child, dict) and child.get("kind") == "TypeAliasDecl":
+                aname = child.get("name", "")
+                if not aname:
+                    continue
+                if filtered and aname in alias_vals:
+                    return None
+                ty = child.get("type", {})
+                if not isinstance(ty, dict):
+                    if filtered:
+                        return None
+                    continue
+                desug = ty.get("desugaredQualType") or ty.get("qualType") or ""
+                alias_vals[aname] = _parse_probe_value(desug)
+    return alias_vals
+
+
+def _probe_aliases_complete(
+    alias_vals: dict[str, Any],
+    raw_enums: list[tuple[str, list[str]]],
+    raw_classes: list[str],
+) -> bool:
+    """Checks that every expected probe alias is present and parsed to its expected type."""
+    for ei, (_, vnames) in enumerate(raw_enums):
+        if not isinstance(alias_vals.get(f"e{ei}_bool"), bool):
+            return False
+        if not isinstance(alias_vals.get(f"e{ei}_signed"), bool):
+            return False
+        sz = alias_vals.get(f"e{ei}_size")
+        if not isinstance(sz, int) or isinstance(sz, bool):
+            return False
+        for vi in range(len(vnames)):
+            val = alias_vals.get(f"e{ei}_v{vi}")
+            if not isinstance(val, int) or isinstance(val, bool):
+                return False
+    for ci in range(len(raw_classes)):
+        if not isinstance(alias_vals.get(f"c{ci}_dest"), bool):
+            return False
+        if not isinstance(alias_vals.get(f"c{ci}_nt"), bool):
+            return False
+        if not isinstance(alias_vals.get(f"c{ci}_abs"), bool):
+            return False
+    return True
+
+
 def probe_cpp_semantics(
     header_path: Path,
     include_dirs: list[Path],
@@ -902,33 +985,52 @@ def probe_cpp_semantics(
     lines.append("} // namespace __kbind_probe")
     probe_src = "\n".join(lines) + "\n"
 
-    cmd = [
+    inc_flags: list[str] = []
+    for inc in include_dirs:
+        inc_flags.extend(["-I", str(inc.resolve())])
+
+    alias_vals: Optional[dict[str, Any]] = None
+    filtered_cmd = [
         "clang++",
         "-x",
         "c++",
         f"-std={std}",
         "-Xclang",
         "-ast-dump=json",
+        "-Xclang",
+        "-ast-dump-filter=__kbind_probe",
         "-fsyntax-only",
+        *inc_flags,
+        "-",
     ]
-    for inc in include_dirs:
-        cmd.extend(["-I", str(inc.resolve())])
-    cmd.append("-")
+    filtered_proc = subprocess.run(filtered_cmd, input=probe_src, capture_output=True, text=True)
+    if filtered_proc.returncode == 0 and filtered_proc.stdout.strip():
+        try:
+            filtered_ast = json.loads(filtered_proc.stdout)
+        except json.JSONDecodeError:
+            filtered_ast = None
+        if filtered_ast is not None:
+            cand_vals = _extract_probe_alias_vals(filtered_ast, filtered=True)
+            if cand_vals is not None and _probe_aliases_complete(cand_vals, raw_enums, raw_classes):
+                alias_vals = cand_vals
 
-    proc = subprocess.run(cmd, input=probe_src, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"clang++ semantic probe failed:\n{proc.stderr}")
-
-    ast = json.loads(proc.stdout)
-    alias_vals: dict[str, Any] = {}
-    for node in ast.get("inner", []):
-        if node.get("kind") == "NamespaceDecl" and node.get("name") == "__kbind_probe":
-            for child in node.get("inner", []):
-                if child.get("kind") == "TypeAliasDecl":
-                    aname = child.get("name", "")
-                    ty = child.get("type", {})
-                    desug = ty.get("desugaredQualType") or ty.get("qualType") or ""
-                    alias_vals[aname] = _parse_probe_value(desug)
+    if alias_vals is None:
+        full_cmd = [
+            "clang++",
+            "-x",
+            "c++",
+            f"-std={std}",
+            "-Xclang",
+            "-ast-dump=json",
+            "-fsyntax-only",
+            *inc_flags,
+            "-",
+        ]
+        proc = subprocess.run(full_cmd, input=probe_src, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"clang++ semantic probe failed:\n{proc.stderr}")
+        ast = json.loads(proc.stdout)
+        alias_vals = _extract_probe_alias_vals(ast, filtered=False) or {}
 
     enum_results: dict[str, dict[str, Any]] = {}
     for ei, (cpp_qual, vnames) in enumerate(raw_enums):
@@ -2906,9 +3008,30 @@ def write_if_changed(path: Path, text: str) -> bool:
     return True
 
 
+def _files_bytes_equal(src: Path, dst: Path, size: int, chunk_size: int = 262144) -> bool:
+    if size <= chunk_size:
+        with src.open("rb") as fs, dst.open("rb") as fd:
+            return fs.read() == fd.read()
+    with src.open("rb") as fs, dst.open("rb") as fd:
+        while True:
+            b1 = fs.read(chunk_size)
+            b2 = fd.read(chunk_size)
+            if b1 != b2:
+                return False
+            if not b1:
+                return True
+
+
 def copy_if_changed(src: Path, dst: Path) -> bool:
-    if dst.exists() and dst.stat().st_size == src.stat().st_size:
-        if hashlib.sha256(dst.read_bytes()).digest() == hashlib.sha256(src.read_bytes()).digest():
+    try:
+        dst_st = os.stat(dst)
+    except OSError:
+        dst_st = None
+    if dst_st is not None:
+        src_st = os.stat(src)
+        if os.path.samestat(src_st, dst_st):
+            return False
+        if dst_st.st_size == src_st.st_size and _files_bytes_equal(src, dst, src_st.st_size):
             return False
     shutil.copy2(src, dst)
     return True
@@ -3176,9 +3299,8 @@ def build_static_lib(
     for inc in resolved_incs:
         inc_flags.extend(["-I", str(inc)])
 
+    has_objc = any(lang == "objc" for _, lang, _ in unique_sources)
     cpp_sdk_meta = get_macos_target_sdk_meta(cpp_base_flags, lang="cpp")
-    objc_sdk_meta = get_macos_target_sdk_meta(objc_base_flags, lang="objc")
-
     cpp_fp_flag_meta = [
         compiler_ver,
         compiler_tgt,
@@ -3188,27 +3310,27 @@ def build_static_lib(
         *inc_flags,
         *cpp_sdk_meta,
     ]
-    objc_fp_flag_meta = [
-        objc_compiler_ver or compiler_ver,
-        objc_compiler_tgt or compiler_tgt,
-        "objc-arc",
-        "san" if sanitize else "norm",
-        *[f for f in objc_base_flags if not f.startswith("-ffile-prefix-map=")],
-        *inc_flags,
-        *objc_sdk_meta,
-    ]
+    objc_fp_flag_meta: list[str] = []
+    if has_objc:
+        objc_sdk_meta = get_macos_target_sdk_meta(objc_base_flags, lang="objc")
+        objc_fp_flag_meta = [
+            objc_compiler_ver or compiler_ver,
+            objc_compiler_tgt or compiler_tgt,
+            "objc-arc",
+            "san" if sanitize else "norm",
+            *[f for f in objc_base_flags if not f.startswith("-ffile-prefix-map=")],
+            *inc_flags,
+            *objc_sdk_meta,
+        ]
 
     objs: list[Path] = []
     objc_objs: list[Path] = []
     all_deps: set[Path] = set()
     obj_entries: list[str] = []
     any_recompiled = False
-    has_objc = False
 
     for rel_key, lang, src in unique_sources:
         is_objc = lang == "objc"
-        if is_objc:
-            has_objc = True
         stem = make_object_stem(src, rel_key)
         obj = obj_dir / f"{stem}.o"
         dep_path = obj_dir / f"{stem}.d"

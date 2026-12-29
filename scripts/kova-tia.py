@@ -22,6 +22,8 @@ Static, zero-dependency Python analyzer designed to complement `kprove --affecte
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import re
 import shutil
@@ -1540,11 +1542,17 @@ def _find_git_root(path: Path) -> Path | None:
     return None
 
 
-def _resolve_changed_path(raw: str, pkg_dir: Path, git_root: Path | None) -> Path | None:
+def _resolve_changed_path(
+    raw: str,
+    pkg_dir: Path,
+    git_root: Path | None,
+    base_cwd: Path | None = None,
+) -> Path | None:
     p = Path(raw)
     if p.is_absolute():
         return p.resolve() if p.exists() else None
-    candidates = [pkg_dir / p, Path.cwd() / p]
+    cwd = base_cwd if base_cwd is not None else Path.cwd()
+    candidates = [pkg_dir / p, cwd / p]
     if git_root is not None:
         candidates.append(git_root / p)
     for cand in candidates:
@@ -1661,6 +1669,7 @@ def analyze_impact(
     raw_changed: list[str],
     changed_from_git: str | None = None,
     use_git: bool = False,
+    base_cwd: Path | None = None,
 ) -> dict[str, Any]:
     """Perform conservative TIA and return selection report dict."""
     t0 = time.perf_counter()
@@ -1719,11 +1728,11 @@ def analyze_impact(
     for raw in effective_raw_changed:
         raw_name = Path(raw).name
         raw_suffix = Path(raw).suffix
-        resolved = _resolve_changed_path(raw, root_pkg.dir_path, git_root)
+        resolved = _resolve_changed_path(raw, root_pkg.dir_path, git_root, base_cwd=base_cwd)
         if resolved is None and git_root is None:
             git_root = _find_git_root(root_pkg.dir_path)
             if git_root is not None:
-                resolved = _resolve_changed_path(raw, root_pkg.dir_path, git_root)
+                resolved = _resolve_changed_path(raw, root_pkg.dir_path, git_root, base_cwd=base_cwd)
 
         display_changed.append(_display_path(raw, resolved))
 
@@ -2286,23 +2295,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
+def execute_cli(
+    argv: list[str] | None = None,
+    *,
+    base_cwd: Path | None = None,
+) -> tuple[int, str, str]:
+    """Run the TIA CLI logic in-process and return (exit_code, stdout, stderr)."""
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            args = parser.parse_args(argv)
+            if args.changed is None and args.changed_from_git is None:
+                parser.error("One of --changed or --changed-from-git is required.")
+            if args.changed is not None and args.changed_from_git is not None:
+                parser.error("Use either --changed or --changed-from-git, not both.")
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        return code, out_buf.getvalue(), err_buf.getvalue()
 
-    if args.changed is None and args.changed_from_git is None:
-        parser.error("One of --changed or --changed-from-git is required.")
-    if args.changed is not None and args.changed_from_git is not None:
-        parser.error("Use either --changed or --changed-from-git, not both.")
-
-    pkg_dir = Path(args.package).resolve()
+    pkg_dir = Path(args.package)
+    if not pkg_dir.is_absolute() and base_cwd is not None:
+        pkg_dir = (base_cwd / pkg_dir).resolve()
+    else:
+        pkg_dir = pkg_dir.resolve()
     if not pkg_dir.is_dir() or not (pkg_dir / "kova.toml").is_file():
         msg = f"error: '{args.package}' is not a Kova package directory (missing kova.toml)"
         if args.json:
-            print(json.dumps({"error": msg}, indent=2))
+            out_buf.write(json.dumps({"error": msg}, indent=2) + "\n")
         else:
-            print(msg, file=sys.stderr)
-        return 2
+            err_buf.write(msg + "\n")
+        return 2, out_buf.getvalue(), err_buf.getvalue()
 
     raw_changed: list[str] = []
     use_git = args.changed_from_git is not None
@@ -2320,14 +2344,15 @@ def main(argv: list[str] | None = None) -> int:
             raw_changed=raw_changed,
             changed_from_git=git_base,
             use_git=use_git,
+            base_cwd=base_cwd,
         )
     except Exception as exc:  # noqa: BLE001
         msg = f"error: TIA analysis failed: {exc}"
         if args.json:
-            print(json.dumps({"error": msg}, indent=2))
+            out_buf.write(json.dumps({"error": msg}, indent=2) + "\n")
         else:
-            print(msg, file=sys.stderr)
-        return 2
+            err_buf.write(msg + "\n")
+        return 2, out_buf.getvalue(), err_buf.getvalue()
 
     exit_code = 0
 
@@ -2337,10 +2362,10 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as exc:
             msg = f"error: {exc}"
             if args.json:
-                print(json.dumps({"error": msg}, indent=2))
+                out_buf.write(json.dumps({"error": msg}, indent=2) + "\n")
             else:
-                print(msg, file=sys.stderr)
-            return 2
+                err_buf.write(msg + "\n")
+            return 2, out_buf.getvalue(), err_buf.getvalue()
 
         effective_no_cache = args.no_cache or args.verify_oracle
         run_res = run_selected_tests(
@@ -2397,10 +2422,19 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = 1
 
     if args.json:
-        print(json.dumps(report, indent=2))
+        out_buf.write(json.dumps(report, indent=2) + "\n")
     else:
-        print(format_human_report(report))
+        out_buf.write(format_human_report(report) + "\n")
 
+    return exit_code, out_buf.getvalue(), err_buf.getvalue()
+
+
+def main(argv: list[str] | None = None) -> int:
+    exit_code, out_s, err_s = execute_cli(argv)
+    if out_s:
+        sys.stdout.write(out_s)
+    if err_s:
+        sys.stderr.write(err_s)
     return exit_code
 
 

@@ -14,6 +14,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LANG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 exec python3 - "$LANG_ROOT" "$@" <<'PY'
+import time
+
+T_GATE_START = time.monotonic()
+
 import json
 import os
 import re
@@ -21,7 +25,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 
@@ -609,7 +612,13 @@ def main() -> None:
     kova_proved_bin = os.environ.get("KOVA_PROVED_BIN") or str(
         lang_root / "kova_fork/src_work/kova-out/release/kova_proved"
     )
-    kova_tia = os.environ.get("KOVA_TIA") or str(lang_root / "scripts/kova-tia.py")
+    default_kova_tia = (lang_root / "scripts/kova-tia.py").resolve()
+    kova_tia_env = os.environ.get("KOVA_TIA")
+    kova_tia = kova_tia_env or str(default_kova_tia)
+    use_inprocess_tia = (
+        not kova_tia_env
+        or (Path(kova_tia_env).exists() and Path(kova_tia_env).resolve() == default_kova_tia)
+    ) and default_kova_tia.is_file()
     quint_cached = os.environ.get("QUINT_CACHED") or str(lang_root / "scripts/quint-cached.sh")
     quint_manifest = os.environ.get("QUINT_MANIFEST") or str(lang_root / "specs/quint-manifest.tsv")
     m3_prof = os.environ.get("M3_PROF") or str(lang_root / "tools/m3_prof/m3_prof.py")
@@ -621,7 +630,9 @@ def main() -> None:
     if cfg["audit_fns"] and tier != "deep":
         fail_usage("--audit-fn is only supported in --deep mode", json_mode)
 
-    has_buildable = package_has_buildable_entry(pkg_dir) if tier == "deep" else False
+    has_buildable = (
+        package_has_buildable_entry(pkg_dir) if (tier == "deep" and not cfg["no_proved"]) else False
+    )
     if cfg["audit_fns"] and (cfg["no_proved"] or not has_buildable):
         fail_usage(
             "--audit-fn requires a kova_proved Mach-O build (package must have `fn main` or `export c`, and --no-proved must not be set)",
@@ -643,11 +654,14 @@ def main() -> None:
             )
             proved_out_dir = scratch_dir / "proved_out"
 
+        need_proof_affected = has_changed_selector and (
+            tier == "pr" or (tier == "fast" and cfg["with_proof"])
+        )
         affected_files = (
             resolve_affected_kova_files(
                 pkg_dir, lang_root, cfg["changed"], cfg["changed_from_git"], cfg["git_ref"]
             )
-            if has_changed_selector and tier in ("fast", "pr")
+            if need_proof_affected
             else None
         )
 
@@ -656,19 +670,20 @@ def main() -> None:
 
         def build_tia_or_test_step(name: str, sanitize: bool = False, release: bool = False) -> dict:
             if has_changed_selector and not release:
-                cmd = [sys.executable, kova_tia, "--package", str(pkg_dir), "--run"]
+                tia_argv = ["--package", str(pkg_dir), "--run"]
                 for csv in cfg["changed"]:
-                    cmd.extend(["--changed", csv])
+                    tia_argv.extend(["--changed", csv])
                 if cfg["changed_from_git"]:
-                    cmd.append("--changed-from-git")
+                    tia_argv.append("--changed-from-git")
                     if cfg["git_ref"]:
-                        cmd.append(cfg["git_ref"])
+                        tia_argv.append(cfg["git_ref"])
                 if sanitize:
-                    cmd.append("--sanitize")
+                    tia_argv.append("--sanitize")
                 if cfg["no_cache"]:
-                    cmd.append("--no-cache")
-                cmd.extend(["--kova", kova_bin])
-                return {
+                    tia_argv.append("--no-cache")
+                tia_argv.extend(["--kova", kova_bin])
+                cmd = [sys.executable, kova_tia, *tia_argv]
+                step_rec = {
                     "name": name,
                     "cmd": cmd,
                     "cwd": str(lang_root),
@@ -677,6 +692,9 @@ def main() -> None:
                     "oracle": "kova-tia",
                     "tool_key": "kova",
                 }
+                if use_inprocess_tia:
+                    step_rec["inprocess_tia_argv"] = tia_argv
+                return step_rec
             cmd = [kova_bin, "test"]
             if sanitize:
                 cmd.append("--sanitize")
@@ -951,7 +969,9 @@ def main() -> None:
             sys.exit(0)
 
         # Execute steps fail-closed (with optional --fail-at-end).
-        t_total_start = time.monotonic()
+        t_steps_start = time.monotonic()
+        planning_ms = round((t_steps_start - T_GATE_START) * 1000.0, 2)
+        tia_inproc_mod = None
         step_results: list[dict] = []
         step_status_by_name: dict[str, str] = {}
         failed_steps: list[str] = []
@@ -1052,23 +1072,47 @@ def main() -> None:
 
             spawn_error = False
             t0 = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=st["cwd"],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                rc = proc.returncode
-                stdout_s = proc.stdout
-                stderr_s = proc.stderr
-            except OSError as exc:
-                rc = 127
-                stdout_s = ""
-                stderr_s = f"failed to execute {cmd[0]}: {exc}\n"
-                spawn_error = True
+            if st.get("inprocess_tia_argv") is not None and not st["env"]:
+                try:
+                    if tia_inproc_mod is None:
+                        import importlib.util
+
+                        spec = importlib.util.spec_from_file_location(
+                            "kova_tia_inproc", str(default_kova_tia)
+                        )
+                        if spec is None or spec.loader is None:
+                            raise OSError(f"cannot load module spec from {default_kova_tia}")
+                        mod = importlib.util.module_from_spec(spec)
+                        sys.modules["kova_tia_inproc"] = mod
+                        spec.loader.exec_module(mod)
+                        tia_inproc_mod = mod
+                    rc, stdout_s, stderr_s = tia_inproc_mod.execute_cli(
+                        st["inprocess_tia_argv"],
+                        base_cwd=Path(st["cwd"]),
+                    )
+                except OSError as exc:
+                    rc = 127
+                    stdout_s = ""
+                    stderr_s = f"failed to execute {cmd[0]}: {exc}\n"
+                    spawn_error = True
+            else:
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=st["cwd"],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    rc = proc.returncode
+                    stdout_s = proc.stdout
+                    stderr_s = proc.stderr
+                except OSError as exc:
+                    rc = 127
+                    stdout_s = ""
+                    stderr_s = f"failed to execute {cmd[0]}: {exc}\n"
+                    spawn_error = True
             elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
             extra_fail_reason = ""
@@ -1331,7 +1375,8 @@ def main() -> None:
                                 f"EVIDENCE VALIDATION FAILED: {evidence_validation_error}\n"
                             )
 
-        total_ms = round((time.monotonic() - t_total_start) * 1000.0, 2)
+        total_ms = round((time.monotonic() - T_GATE_START) * 1000.0, 2)
+        steps_ms = round(sum(r["elapsed_ms"] for r in step_results), 2)
         if json_mode:
             payload: dict = {
                 "tier": tier,
@@ -1341,6 +1386,8 @@ def main() -> None:
                 "ok": overall_rc == 0,
                 "exit_code": overall_rc,
                 "total_elapsed_ms": total_ms,
+                "planning_elapsed_ms": planning_ms,
+                "steps_elapsed_ms": steps_ms,
                 "cert_path": str(cert_path) if (tier == "deep" and cfg["cert_out"]) else None,
                 "failed_steps": failed_steps,
                 "steps": step_results,
@@ -1360,7 +1407,9 @@ def main() -> None:
             if evidence_out:
                 print(f"Evidence v1 written: {evidence_out}")
             verdict = "PASS" if overall_rc == 0 else f"FAIL (exit={overall_rc})"
-            print(f"=== lang-gate --{tier}: {verdict} ({total_ms} ms) ===")
+            print(
+                f"=== lang-gate --{tier}: {verdict} ({total_ms} ms total, {steps_ms} ms steps) ==="
+            )
 
         sys.exit(overall_rc)
     finally:

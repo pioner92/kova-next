@@ -191,10 +191,10 @@ python3 - "$OUT_CORE_SELF" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["fallback_reason"] is None
-assert doc["selected_count"] == 2 and doc["total_tests"] >= 6
-assert doc["executed_tests"] == 2 and doc["passed"] == 2 and doc["failed"] == 0
+assert doc["selected_count"] == 3 and doc["total_tests"] >= 60, doc
+assert doc["executed_tests"] == 3 and doc["passed"] == 3 and doc["failed"] == 0
 PY
-pass "aq_pilot/core direct package TIA selects 2 tests for report_gate.kova and --run passes"
+pass "aq_pilot/core direct package TIA selects 3 tests for report_gate.kova and --run passes"
 
 # ---------------------------------------------------------------------------
 # 3. Soundness oracle: negative mutant tests in isolated temp copy of aq_pilot
@@ -515,6 +515,67 @@ for label, path in [("client_registry.kova (3/14)", sys.argv[1]), ("http_securit
     assert sel_ms < 50.0, f"tia_select_ms unexpectedly high: {sel_ms}"
 PY
 pass "speed measurements recorded and verified"
+
+# ---------------------------------------------------------------------------
+# 7. OPT-07: In-process execute_cli() parity vs standalone CLI
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- [7] In-process execute_cli() parity vs standalone CLI (OPT-07) ---"
+python3 - "$TIA" "$AQ_CORE" "$LANG_ROOT" <<'PY'
+import importlib.util, json, subprocess, sys
+from pathlib import Path
+
+tia_path = Path(sys.argv[1])
+aq_core = Path(sys.argv[2])
+lang_root = Path(sys.argv[3])
+
+spec = importlib.util.spec_from_file_location("kova_tia_test_mod", str(tia_path))
+mod = importlib.util.module_from_spec(spec)
+sys.modules["kova_tia_test_mod"] = mod
+spec.loader.exec_module(mod)
+
+argv = ["--package", str(aq_core), "--changed", "src/report_gate.kova", "--run", "--json"]
+rc_in, out_in, err_in = mod.execute_cli(argv, base_cwd=lang_root)
+proc = subprocess.run(
+    [sys.executable, str(tia_path), *argv],
+    cwd=str(lang_root),
+    capture_output=True,
+    text=True,
+)
+assert rc_in == proc.returncode == 0, (rc_in, proc.returncode, err_in, proc.stderr)
+assert err_in == proc.stderr == "", (err_in, proc.stderr)
+d_in = json.loads(out_in)
+d_cli = json.loads(proc.stdout)
+for k in (
+    "package",
+    "changed_files",
+    "total_tests",
+    "selected_count",
+    "skipped_count",
+    "selected_tests",
+    "skipped_tests",
+    "fallback_reason",
+    "executed_tests",
+    "passed",
+    "failed",
+    "returncode",
+):
+    assert d_in[k] == d_cli[k], f"mismatch on {k}: {d_in[k]} vs {d_cli[k]}"
+
+# Relative --changed resolved against explicit base_cwd
+rc_rel, out_rel, err_rel = mod.execute_cli(
+    ["--package", str(aq_core), "--changed", "aq_pilot/core/src/report_gate.kova", "--json"],
+    base_cwd=lang_root,
+)
+assert rc_rel == 0 and err_rel == "", (rc_rel, err_rel)
+d_rel = json.loads(out_rel)
+assert d_rel["fallback_reason"] is None and d_rel["selected_count"] == d_cli["selected_count"]
+
+# Usage error returns exit code 2 without raising SystemExit
+rc_bad, _, err_bad = mod.execute_cli(["--package", str(aq_core)], base_cwd=lang_root)
+assert rc_bad == 2 and "required" in err_bad.lower(), (rc_bad, err_bad)
+PY
+pass "OPT-07 in-process execute_cli() matches standalone CLI (JSON, exit codes, base_cwd, error handling)"
 
 echo ""
 echo "ALL $PASS_COUNT CHECKS PASSED (0 failures, 0 false skips)"

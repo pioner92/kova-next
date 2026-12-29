@@ -3928,6 +3928,214 @@ def test_r8_04_relative_kova_proved_bin_override() -> None:
         assert "Expected executable kova_proved compiler" in sub_bad.stderr, sub_bad.stderr
 
 
+def test_opt27_filtered_semantic_probe_and_fallback() -> None:
+    import kbind as kb
+
+    with tempfile.TemporaryDirectory(prefix="kbind_opt27_") as td:
+        base = Path(td)
+        hdr = base / "heavy.hpp"
+        hdr.write_text(
+            """#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+enum class BigMask : uint64_t { Zero = 0, MaxVal = 18446744073709551615ULL };
+enum class FlagBool : bool { Off = false, On = true };
+
+class AbstractIface {
+public:
+    virtual ~AbstractIface() noexcept = default;
+    virtual int ping() const = 0;
+};
+
+class ThrowingDtor {
+public:
+    ~ThrowingDtor() noexcept(false) {}
+};
+
+class PlainHolder {
+public:
+    std::string label;
+    std::vector<int> vals;
+};
+""",
+            encoding="utf-8",
+        )
+        raw_enums = [("BigMask", ["Zero", "MaxVal"]), ("FlagBool", ["Off", "On"])]
+        raw_classes = ["AbstractIface", "ThrowingDtor", "PlainHolder"]
+
+        # 1. Filtered fast path produces exact semantic results on heavy STL header
+        enums_res, classes_res = kb.probe_cpp_semantics(
+            hdr, [base], "c++20", raw_enums, raw_classes
+        )
+        assert enums_res["BigMask"] == {
+            "is_bool": False,
+            "is_signed": False,
+            "byte_size": 8,
+            "values": [("Zero", 0), ("MaxVal", 18446744073709551615)],
+        }, enums_res
+        assert enums_res["FlagBool"] == {
+            "is_bool": True,
+            "is_signed": False,
+            "byte_size": 1,
+            "values": [("Off", 0), ("On", 1)],
+        }, enums_res
+        assert classes_res["AbstractIface"] == {
+            "destructible": True,
+            "nothrow_destructible": True,
+            "is_abstract": True,
+        }, classes_res
+        assert classes_res["ThrowingDtor"] == {
+            "destructible": True,
+            "nothrow_destructible": False,
+            "is_abstract": False,
+        }, classes_res
+        assert classes_res["PlainHolder"] == {
+            "destructible": True,
+            "nothrow_destructible": True,
+            "is_abstract": False,
+        }, classes_res
+
+        # 2. Substring collision in user header (multiple AST roots under -ast-dump-filter)
+        #    MUST fall back cleanly to full unfiltered AST dump with identical results.
+        collide_hdr = base / "collide.hpp"
+        collide_hdr.write_text(
+            hdr.read_text(encoding="utf-8") + "\nstruct user___kbind_probe_decoy { int x; };\n",
+            encoding="utf-8",
+        )
+        enums_fb, classes_fb = kb.probe_cpp_semantics(
+            collide_hdr, [base], "c++20", raw_enums, raw_classes
+        )
+        assert enums_fb == enums_res, (enums_fb, enums_res)
+        assert classes_fb == classes_res, (classes_fb, classes_res)
+
+        # 3. Structural validation helpers reject ambiguous / incomplete / unexpected ASTs
+        assert kb._extract_probe_alias_vals({"kind": "CXXRecordDecl", "name": "__kbind_probe"}, filtered=True) is None
+        assert (
+            kb._extract_probe_alias_vals(
+                {
+                    "kind": "TranslationUnitDecl",
+                    "inner": [
+                        {"kind": "NamespaceDecl", "name": "__kbind_probe", "inner": []},
+                        {"kind": "NamespaceDecl", "name": "__kbind_probe", "inner": []},
+                    ],
+                },
+                filtered=True,
+            )
+            is None
+        )
+        assert not kb._probe_aliases_complete({"e0_bool": False}, [("BigMask", ["Zero"])], [])
+
+
+def test_opt03_pure_cpp_skips_objc_sdk_probe() -> None:
+    import kbind as kb
+
+    with tempfile.TemporaryDirectory(prefix="kbind_opt03_") as td:
+        base = Path(td)
+        hdr = base / "pure.hpp"
+        cpp_src = base / "pure.cpp"
+        hdr.write_text("#pragma once\n#include <cstdint>\nint64_t pure_inc(int64_t x);\n", encoding="utf-8")
+        cpp_src.write_text('#include "pure.hpp"\nint64_t pure_inc(int64_t x) { return x + 1; }\n', encoding="utf-8")
+
+        out_dir = base / "out_cpp"
+        lib_dir = out_dir / "lib"
+        lib_dir.mkdir(parents=True)
+        out_lib = lib_dir / "libpure_bridge.a"
+        cver, ctgt = kb.get_compiler_identity("clang++")
+
+        seen_langs: list[str] = []
+        orig_sdk_meta = kb.get_macos_target_sdk_meta
+
+        def spy_sdk_meta(flags: list[str], *, lang: str = "cpp") -> list[str]:
+            seen_langs.append(lang)
+            return orig_sdk_meta(flags, lang=lang)
+
+        kb.get_macos_target_sdk_meta = spy_sdk_meta  # type: ignore[assignment]
+        try:
+            rebuilt1 = kb.build_static_lib(
+                [cpp_src], [base], out_lib, out_dir, base, cver, ctgt, std="c++20"
+            )
+            assert rebuilt1 is True
+            assert seen_langs == ["cpp"], f"Expected only cpp SDK probe, got {seen_langs}"
+
+            seen_langs.clear()
+            rebuilt2 = kb.build_static_lib(
+                [cpp_src], [base], out_lib, out_dir, base, cver, ctgt, std="c++20"
+            )
+            assert rebuilt2 is False, "Second pure C++ build must be a warm cache hit"
+            assert seen_langs == ["cpp"], f"Expected only cpp SDK probe on warm hit, got {seen_langs}"
+
+            if sys.platform == "darwin":
+                objc_src = base / "helper.m"
+                objc_src.write_text("#import <Foundation/Foundation.h>\nint objc_one(void) { return 1; }\n", encoding="utf-8")
+                over, otgt = kb.get_compiler_identity("clang")
+                seen_langs.clear()
+                rebuilt3 = kb.build_static_lib(
+                    [cpp_src],
+                    [base],
+                    base / "out_mixed/lib/libmixed_bridge.a",
+                    base / "out_mixed",
+                    base,
+                    cver,
+                    ctgt,
+                    std="c++20",
+                    objc_sources=[objc_src],
+                    objc_compiler_ver=over,
+                    objc_compiler_tgt=otgt,
+                )
+                assert rebuilt3 is True
+                assert seen_langs == ["cpp", "objc"], f"Expected cpp+objc SDK probes, got {seen_langs}"
+        finally:
+            kb.get_macos_target_sdk_meta = orig_sdk_meta  # type: ignore[assignment]
+
+
+def test_opt28_copy_if_changed_bounded_exact_compare() -> None:
+    import kbind as kb
+
+    with tempfile.TemporaryDirectory(prefix="kbind_opt28_") as td:
+        base = Path(td)
+        # Sizes spanning empty, small, and exact 256 KiB chunk boundaries
+        for sz in (0, 1, 1024, 262143, 262144, 262145, 524289):
+            src = base / f"src_{sz}.bin"
+            dst = base / f"dst_{sz}.bin"
+            payload = bytes((i * 31 + 7) & 0xFF for i in range(sz))
+            src.write_bytes(payload)
+
+            # Missing destination -> copies and returns True
+            assert kb.copy_if_changed(src, dst) is True
+            assert dst.read_bytes() == payload
+
+            # Equal content -> returns False and preserves mtime
+            old_ns = dst.stat().st_mtime_ns - 5_000_000_000
+            os.utime(dst, ns=(old_ns, old_ns))
+            assert kb.copy_if_changed(src, dst) is False
+            assert dst.stat().st_mtime_ns == old_ns
+
+            # Same inode -> returns False
+            assert kb.copy_if_changed(src, src) is False
+
+            # Early diff (byte 0) and late diff (last byte)
+            if sz > 0:
+                early = bytearray(payload)
+                early[0] ^= 0x01
+                src.write_bytes(bytes(early))
+                assert kb.copy_if_changed(src, dst) is True
+                assert dst.read_bytes() == bytes(early)
+
+                late = bytearray(early)
+                late[-1] ^= 0x80
+                src.write_bytes(bytes(late))
+                assert kb.copy_if_changed(src, dst) is True
+                assert dst.read_bytes() == bytes(late)
+
+            # Appended byte (size difference)
+            appended = src.read_bytes() + b"\x42"
+            src.write_bytes(appended)
+            assert kb.copy_if_changed(src, dst) is True
+            assert dst.read_bytes() == appended
+
+
 TESTS = [
     ("F1", test_f1_std_string_embedded_nul_empty_unicode),
     ("R2-014", test_r2_014_non_const_ref_mutations_and_rejection),
@@ -3962,6 +4170,9 @@ TESTS = [
     ("R2-02", test_r2_02_objc_categories_in_static_archive),
     ("R4-01", test_r4_01_mixed_objc_archive_skips_unused_dup_c_tu),
     ("R8-04", test_r8_04_relative_kova_proved_bin_override),
+    ("OPT-27", test_opt27_filtered_semantic_probe_and_fallback),
+    ("OPT-03", test_opt03_pure_cpp_skips_objc_sdk_probe),
+    ("OPT-28", test_opt28_copy_if_changed_bounded_exact_compare),
 ]
 
 

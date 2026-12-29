@@ -1254,13 +1254,50 @@ fn collect_raw_source_consts(src_text: String, decls: mut List<RawConstDecl>) {
                 }
                 rhs_end += 1
             }
+            var rhs_tokens = List<lexer::Token>.new()
+            var rhs_text: String = ""
+            if rhs_start < rhs_end {
+                var min_byte: usize = usize(lexed.tokens[rhs_start].start)
+                var max_byte: usize = usize(lexed.tokens[rhs_start].end)
+                for rti in rhs_start..<rhs_end {
+                    let bs: usize = usize(lexed.tokens[rti].start)
+                    let be: usize = usize(lexed.tokens[rti].end)
+                    if bs < min_byte {
+                        min_byte = bs
+                    }
+                    if be < min_byte {
+                        min_byte = be
+                    }
+                    if be > max_byte {
+                        max_byte = be
+                    }
+                }
+                if max_byte > src_text.len() {
+                    max_byte = src_text.len()
+                }
+                if min_byte <= max_byte {
+                    rhs_text = src_text[min_byte..<max_byte].clone()
+                }
+                let base_u32: u32 = u32(min_byte)
+                for rti in rhs_start..<rhs_end {
+                    let rtk: lexer::Token = lexed.tokens[rti]
+                    rhs_tokens->push(
+                        lexer::Token{
+                            tag: rtk.tag,
+                            start: rtk.start - base_u32,
+                            end: rtk.end - base_u32,
+                        },
+                    )
+                }
+            }
+            let rhs_count: usize = rhs_tokens.len()
             decls->push(
                 RawConstDecl{
                     name: own cname,
-                    src_text: src_text.clone(),
-                    rhs_start: rhs_start,
-                    rhs_end: rhs_end,
-                    tokens: lexed.tokens.clone(),
+                    src_text: own rhs_text,
+                    rhs_start: 0,
+                    rhs_end: rhs_count,
+                    tokens: own rhs_tokens,
                 },
             )
         }
@@ -1385,10 +1422,9 @@ pub fn (u: LoadedUnit).collect_scoped_const_vals() ScopedConstVals {
     var file_src_names = List<String>.new()
     var file_mod_names = List<String>.new()
     for fs_item in all_files {
-        var local_decls = List<RawConstDecl>.new()
-        collect_raw_source_consts(fs_item.text, mut local_decls)
-        for d in local_decls {
-            file_decls->push(d.clone())
+        let prev_len: usize = file_decls.len()
+        collect_raw_source_consts(fs_item.text, mut file_decls)
+        for _ in prev_len..<file_decls.len() {
             file_src_names->push(fs_item.src_name.clone())
             file_mod_names->push(fs_item.module_name.clone())
         }
