@@ -3892,6 +3892,239 @@ diff -ruN a/src/check_command.kova b/src/check_command.kova
      )
      let marked: bool
      if known != null {
+diff -ruN a/src/checker/check_declarations.kova b/src/checker/check_declarations.kova
+--- a/src/checker/check_declarations.kova	2026-12-28 01:21:47
++++ b/src/checker/check_declarations.kova	2026-12-29 12:07:45
+@@ -22,6 +22,10 @@
+ ) ?tables::CheckGap!tables::RowError {
+     let reads: Map<String, SiblingReads> = sibling_reads(mut units)
+     var constants = Map<String, tables::ExportSite>.new()
++    var decl_spans = List<?DeclSpanIndex>.new()
++    for _ in 0..<units.len() {
++        decl_spans->push(null)
++    }
+     for k in 0..<units.len() {
+         let u: tables::Unit = units[k]
+         var kept = List<usize>.new()
+@@ -32,6 +36,7 @@
+                 u32(k),
+                 units,
+                 reads,
++                mut decl_spans,
+                 mut constants,
+                 mut cross_constants,
+                 mut diags,
+@@ -52,6 +57,8 @@
+                 retained->push(u.file.decls[i].clone())
+             }
+             units[k].file.decls = own retained
++            // Projection mutated `units[k].file.decls`; invalidate any cached spans for unit `k`.
++            decl_spans[k] = null
+         }
+     }
+     return null
+@@ -253,6 +260,7 @@
+     file: u32,
+     units: []tables::Unit,
+     reads: Map<String, SiblingReads>,
++    decl_spans: mut List<?DeclSpanIndex>,
+     constants: mut Map<String, tables::ExportSite>,
+     cross_constants: mut List<CrossConstant>,
+     diags: mut diag::DiagnosticList,
+@@ -299,7 +307,7 @@
+                     },
+                 )
+             }
+-            sibling_constant_reads(units, reads, file, c, mut cross_constants)
++            sibling_constant_reads(units, reads, mut decl_spans, file, c, mut cross_constants)
+         }
+         _ => {}
+     }
+@@ -476,11 +484,137 @@
+     }
+ }
+ 
++const DECL_SPAN_INDEX_THRESHOLD: usize = 32
++
++// Sorted, disjoint half-open intervals `[start, end)` packed as `(u64(start) << 32) | u64(end)`.
++struct DeclSpanIndex {
++    const_spans: List<u64>,
++    body_spans: List<u64>,
++}
++
++fn push_span_u32(spans: mut List<u64>, prev_hi: mut u32, needs_merge: mut bool, lo: u32, hi: u32) {
++    if lo >= hi {
++        return
++    }
++    if spans.len() > 0 && lo < prev_hi {
++        needs_merge.* = true
++    }
++    if hi > prev_hi {
++        prev_hi.* = hi
++    }
++    spans->push((u64(lo) << 32) | u64(hi))
++}
++
++fn normalize_spans_u32(spans: mut List<u64>, needs_merge: bool) {
++    if !needs_merge || spans.len() <= 1 {
++        return
++    }
++    spans->sort()
++    var merged = List<u64>.new()
++    var cur_lo: u32 = u32(spans[0] >> 32)
++    var cur_hi: u32 = u32(spans[0] & 0xffffffff)
++    for i in 1..<spans.len() {
++        let w: u64 = spans[i]
++        let lo: u32 = u32(w >> 32)
++        let hi: u32 = u32(w & 0xffffffff)
++        if lo <= cur_hi {
++            if hi > cur_hi {
++                cur_hi = hi
++            }
++        } else {
++            merged->push((u64(cur_lo) << 32) | u64(cur_hi))
++            cur_lo = lo
++            cur_hi = hi
++        }
++    }
++    merged->push((u64(cur_lo) << 32) | u64(cur_hi))
++    spans.* = own merged
++}
++
++fn build_decl_span_index(file: ast::File) DeclSpanIndex {
++    var const_spans = List<u64>.new()
++    var const_prev_hi: u32 = 0
++    var const_needs_merge = false
++    var body_spans = List<u64>.new()
++    var body_prev_hi: u32 = 0
++    var body_needs_merge = false
++    for d in file.decls {
++        match d {
++            ast::Decl.Const => {
++                let value: ast::Expr = file.arena.expr(d.value.value)
++                push_span_u32(
++                    mut const_spans,
++                    mut const_prev_hi,
++                    mut const_needs_merge,
++                    value.start,
++                    value.end,
++                )
++                let written: ?ast::Name = d.value.type_name
++                if written != null {
++                    push_span_u32(
++                        mut const_spans,
++                        mut const_prev_hi,
++                        mut const_needs_merge,
++                        written.start,
++                        written.start + u32(written.spelling.size()),
++                    )
++                }
++            }
++            ast::Decl.Func => {
++                if d.value.open != 0 && d.value.open < u32.MAX && d.value.open + 1 < d.value.end {
++                    push_span_u32(
++                        mut body_spans,
++                        mut body_prev_hi,
++                        mut body_needs_merge,
++                        d.value.open + 1,
++                        d.value.end,
++                    )
++                }
++            }
++            ast::Decl.Test => {
++                if d.value.open < u32.MAX && d.value.open + 1 < d.value.end {
++                    push_span_u32(
++                        mut body_spans,
++                        mut body_prev_hi,
++                        mut body_needs_merge,
++                        d.value.open + 1,
++                        d.value.end,
++                    )
++                }
++            }
++            _ => {}
++        }
++    }
++    normalize_spans_u32(mut const_spans, const_needs_merge)
++    normalize_spans_u32(mut body_spans, body_needs_merge)
++    return DeclSpanIndex{ const_spans: own const_spans, body_spans: own body_spans }
++}
++
++fn span_contains_u32(spans: []u64, at: u32) bool {
++    var lo: usize = 0
++    var hi: usize = spans.len()
++    for lo < hi {
++        let mid: usize = lo + (hi - lo) / 2
++        let w: u64 = spans[mid]
++        let s: u32 = u32(w >> 32)
++        let e: u32 = u32(w & 0xffffffff)
++        if at < s {
++            hi = mid
++        } else if at >= e {
++            lo = mid + 1
++        } else {
++            return true
++        }
++    }
++    return false
++}
++
+ // Consume in declaration then file order. Earlier files may have lost
+ // initializers to inventory projection since we scanned their source.
+ fn sibling_constant_reads(
+     units: []tables::Unit,
+     reads: Map<String, SiblingReads>,
++    decl_spans: mut List<?DeclSpanIndex>,
+     file: u32,
+     c: ast::Const,
+     cross_constants: mut List<CrossConstant>,
+@@ -495,17 +629,38 @@
+             continue
+         }
+         let u: tables::Unit = units[k]
++        let use_index: bool = u.file.decls.len() > DECL_SPAN_INDEX_THRESHOLD
+         var read: ?ast::Name = null
+         var initializer = false
+-        for at in reader.positions {
+-            let in_value: bool = inside_constant_value(u.file, at.start)
+-            // The original source also includes tests removed by selection.
+-            if !in_value && !inside_checked_body(u.file, at.start) {
+-                continue
++        if use_index {
++            if decl_spans[k] == null {
++                decl_spans[k] = build_decl_span_index(u.file)
+             }
+-            if in_value || !initializer {
+-                initializer = in_value
+-                read = at
++            let idx: ?DeclSpanIndex = decl_spans[k]
++            if idx != null {
++                for at in reader.positions {
++                    let in_value: bool = span_contains_u32(idx.const_spans[0..], at.start)
++                    // The original source also includes tests removed by selection.
++                    if !in_value && !span_contains_u32(idx.body_spans[0..], at.start) {
++                        continue
++                    }
++                    if in_value || !initializer {
++                        initializer = in_value
++                        read = at
++                    }
++                }
++            }
++        } else {
++            for at in reader.positions {
++                let in_value: bool = inside_constant_value(u.file, at.start)
++                // The original source also includes tests removed by selection.
++                if !in_value && !inside_checked_body(u.file, at.start) {
++                    continue
++                }
++                if in_value || !initializer {
++                    initializer = in_value
++                    read = at
++                }
+             }
+         }
+         if read != null {
 diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
 --- a/src/code_reuse.kova	2026-12-28 01:21:47
 +++ b/src/code_reuse.kova	2026-12-29 09:43:54
@@ -4796,8 +5029,8 @@ diff -ruN a/src/native_release.kova b/src/native_release.kova
  }
 diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 --- a/src/noop_release_cache.kova	1970-01-01 01:00:00
-+++ b/src/noop_release_cache.kova	2026-12-29 11:03:29
-@@ -0,0 +1,2707 @@
++++ b/src/noop_release_cache.kova	2026-12-29 12:12:20
+@@ -0,0 +1,2760 @@
 +//! Fail-closed, content-addressed no-op release build fast-path (v3).
 +//!
 +//! Before loading `std-prefix.image` / `std-release.pack` or running the
@@ -6984,7 +7217,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    chosen_dir: String,
 +    chosen_name: String,
 +    local: package::Local,
-+    override_texts: ?Map<String, String>,
++    override_sources: ?[]diag::Source,
 +    started: Started,
 +    io: std::Io,
 +) ?NoopCompiledBase {
@@ -7133,12 +7366,36 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        return null
 +    }
 +
-+    // Transitive dependencies in deterministic sorted order.
-+    var deps: List<package::Found> = local.found.clone()
-+    deps->sort_by(noop_dep_order)
++    // Transitive dependencies in deterministic sorted order (sort indices, never clone Found/Manifest).
++    var deps_sorted = true
++    if local.found.len() > 1 {
++        for i in 1..<local.found.len() {
++            if noop_dep_order(local.found[i], local.found[i - 1]) {
++                deps_sorted = false
++                break
++            }
++        }
++    }
++    var dep_order = List<usize>.new()
++    if !deps_sorted {
++        dep_order->reserve(local.found.len())
++        for i in 0..<local.found.len() {
++            dep_order->push(i)
++        }
++        dep_order->sort_by(fn(a: usize, b: usize) bool {
++            return noop_dep_order(local.found[a], local.found[b])
++        })
++    }
 +    key->add("deps")
-+    key->add(u64.to_little_endian(u64(deps.len())))
-+    for dep in deps {
++    key->add(u64.to_little_endian(u64(local.found.len())))
++    for k in 0..<local.found.len() {
++        let dep_idx: usize
++        if deps_sorted {
++            dep_idx = k
++        } else {
++            dep_idx = dep_order[k]
++        }
++        let dep: package::Found = local.found[dep_idx]
 +        let drp: ?String!std::IoError = fs::realpath(dep.dir, io)
 +        if drp.error != null || drp == null {
 +            return null
@@ -7156,43 +7413,78 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    }
 +
 +    // Exact sorted file manifest (root src/, focused cmd/<target>/, and all transitive deps).
-+    var files: List<package::File> = local.files.clone()
-+    files->sort_by(noop_file_order)
++    // Sort indices instead of cloning package::File structs, and hash captured source bytes in place.
++    var files_sorted = true
++    if local.files.len() > 1 {
++        for i in 1..<local.files.len() {
++            if noop_file_order(local.files[i], local.files[i - 1]) {
++                files_sorted = false
++                break
++            }
++        }
++    }
++    var file_order = List<usize>.new()
++    if !files_sorted {
++        file_order->reserve(local.files.len())
++        for i in 0..<local.files.len() {
++            file_order->push(i)
++        }
++        file_order->sort_by(fn(a: usize, b: usize) bool {
++            return noop_file_order(local.files[a], local.files[b])
++        })
++    }
++    var override_idx: ?Map<String, usize> = null
++    if override_sources != null && override_sources.len() != 0 {
++        var idx_map = Map<String, usize>.new()
++        for i in 0..<override_sources.len() {
++            if !override_sources[i].in_std {
++                idx_map->put(override_sources[i].name.clone(), i)
++            }
++        }
++        if idx_map.len() != 0 {
++            override_idx = own idx_map
++        }
++    }
 +    key->add("files")
-+    key->add(u64.to_little_endian(u64(files.len())))
-+    for f in files {
++    key->add(u64.to_little_endian(u64(local.files.len())))
++    for k in 0..<local.files.len() {
++        let file_idx: usize
++        if files_sorted {
++            file_idx = k
++        } else {
++            file_idx = file_order[k]
++        }
++        let f: package::File = local.files[file_idx]
 +        key->add(f.path)
 +        key->add(f.module)
 +        key->add([u8(f.root)])
-+        let pkg_name: String
 +        let owner: ?package::Package = local.package_of(f.package)
 +        if owner != null {
-+            pkg_name = owner.name.clone()
++            key->add(owner.name)
 +        } else {
-+            pkg_name = ""
++            key->add("")
 +        }
-+        key->add(pkg_name)
 +        if f.text != null {
 +            key->add("syn")
 +            key->add(crypto::sha256(f.text))
 +        } else {
 +            key->add("disk")
 +            var used_override = false
-+            if override_texts != null {
-+                let text_opt: ?String = override_texts.get(f.path)
-+                if text_opt != null {
-+                    key->add(crypto::sha256(text_opt))
++            if override_sources != null && override_idx != null {
++                let idx_opt: ?usize = override_idx.get(f.path)
++                if idx_opt != null {
++                    key->add(crypto::sha256(override_sources[idx_opt].text))
 +                    used_override = true
 +                }
 +            }
 +            if !used_override {
-+                let full_path: String
++                let digest: ?NoopOutputDigest
 +                if path::is_absolute(f.read) {
-+                    full_path = f.read.clone()
++                    digest = noop_stream_sha256_file(f.read, mut buf, io)
 +                } else {
-+                    full_path = package::join(chosen_dir, f.read)
++                    let full_path: String = package::join(chosen_dir, f.read)
++                    digest = noop_stream_sha256_file(full_path, mut buf, io)
 +                }
-+                let digest: ?NoopOutputDigest = noop_stream_sha256_file(full_path, mut buf, io)
 +                if digest == null {
 +                    return null
 +                }
@@ -7392,12 +7684,6 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    if manifest == null || resolved.root == null {
 +        return null
 +    }
-+    var override_texts = Map<String, String>.new()
-+    for s in sources {
-+        if !s.in_std {
-+            override_texts->put(s.name.clone(), s.text.clone())
-+        }
-+    }
 +    if manifest.requires.len() != 0 && trial_local.found.len() == 0 {
 +        var local: package::Local = trial_local.clone()
 +        var probe_pins = package::Pins.new()
@@ -7418,7 +7704,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            chosen_dir,
 +            chosen_name,
 +            local,
-+            override_texts,
++            sources,
 +            started,
 +            io,
 +        )
@@ -7430,7 +7716,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        chosen_dir,
 +        chosen_name,
 +        trial_local,
-+        override_texts,
++        sources,
 +        started,
 +        io,
 +    )
@@ -7505,6 +7791,184 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        io,
 +    )
 +}
+diff -ruN a/src/package/layout.kova b/src/package/layout.kova
+--- a/src/package/layout.kova	2026-12-28 01:21:47
++++ b/src/package/layout.kova	2026-12-29 12:04:17
+@@ -247,12 +247,18 @@
+     return join(t.dir, rel)
+ }
+ 
+-// The names of `kind` directly in `path`, in byte order.
+-fn names(p: String, kind: fs::Kind, io: std::Io) List<String>!std::IoError {
++// The entries directly in `p`, in byte order.
++fn read_dir_entries(p: String, io: std::Io) List<fs::DirEntry>!std::IoError {
+     let listed: ?List<fs::DirEntry> = try fs::readdir(p, io)
+     if listed == null {
+         return std::IoError.NotFound
+     }
++    return listed
++}
++
++// The names of `kind` directly in `path`, in byte order.
++fn names(p: String, kind: fs::Kind, io: std::Io) List<String>!std::IoError {
++    let listed: List<fs::DirEntry> = try read_dir_entries(p, io)
+     var out = List<String>.new()
+     for e in listed {
+         if e.kind == kind {
+@@ -268,20 +274,24 @@
+     return st != null && st.kind == fs::Kind.Dir
+ }
+ 
+-// Adds the `.kova` files directly in `rel`, of module `path`, to `out`. A
+-// file whose name has a dotted part it can't have, or isn't lowercase
+-// `snake_case`, is reported, and still read, as the name it is told to take
+-// would be.
+-fn (t: Tree).module(
++// Adds the `.kova` files from an already-read directory listing of `rel`, of
++// module `path`, to `out`. A file whose name has a dotted part it can't have,
++// or isn't lowercase `snake_case`, is reported, and still read, as the name
++// it is told to take would be.
++fn (t: Tree).module_entries(
++    entries: []fs::DirEntry,
+     rel: String,
+     p: String,
+     root: bool,
+     layout: mut Layout,
+     diags: mut diag::DiagnosticList,
+     out: mut List<File>,
+-    io: std::Io,
+-) !std::IoError {
+-    for n in try names(t.at(rel), fs::Kind.File, io) {
++) {
++    for e in entries {
++        if e.kind != fs::Kind.File {
++            continue
++        }
++        let n: String = e.name
+         if !n.ends_with(".kova") {
+             continue
+         }
+@@ -332,6 +342,20 @@
+     }
+ }
+ 
++// Adds the `.kova` files directly in `rel`, of module `path`, to `out`.
++fn (t: Tree).module(
++    rel: String,
++    p: String,
++    root: bool,
++    layout: mut Layout,
++    diags: mut diag::DiagnosticList,
++    out: mut List<File>,
++    io: std::Io,
++) !std::IoError {
++    let entries: List<fs::DirEntry> = try read_dir_entries(t.at(rel), io)
++    t.module_entries(entries[0..], rel, p, root, mut layout, mut diags, mut out)
++}
++
+ // A directory being walked: its module path, its subdirectories and the
+ // next of them to read.
+ struct Frame {
+@@ -341,7 +365,7 @@
+     next: usize = 0,
+ }
+ 
+-// Reads module `p`, the files in `rel`, and opens its frame.
++// Reads module `p`, the files in `rel`, and opens its frame from one listing.
+ fn (t: Tree).open(
+     rel: String,
+     p: String,
+@@ -351,11 +375,12 @@
+     out: mut List<File>,
+     io: std::Io,
+ ) Frame!std::IoError {
+-    try t.module(rel, p, root, mut layout, mut diags, mut out, io)
++    let entries: List<fs::DirEntry> = try read_dir_entries(t.at(rel), io)
++    t.module_entries(entries[0..], rel, p, root, mut layout, mut diags, mut out)
+     var subs = List<String>.new()
+-    for sub in try names(t.at(rel), fs::Kind.Dir, io) {
+-        if sub[0] != '.' && sub != "testdata" {
+-            subs->push(sub.clone())
++    for e in entries {
++        if e.kind == fs::Kind.Dir && e.name[0] != '.' && e.name != "testdata" {
++            subs->push(e.name.clone())
+         }
+     }
+     return Frame{ rel: rel.clone(), path: p.clone(), subs: own subs, .. }
+@@ -563,14 +588,14 @@
+         waiting->push("js")
+     }
+     for let at = waiting->pop() {
+-        for name in try names(join(dir, at), fs::Kind.File, io) {
+-            if !name.starts_with(".") {
+-                out->push("${at}/${name}")
++        for e in try read_dir_entries(join(dir, at), io) {
++            if e.name.starts_with(".") {
++                continue
+             }
+-        }
+-        for name in try names(join(dir, at), fs::Kind.Dir, io) {
+-            if !name.starts_with(".") {
+-                waiting->push("${at}/${name}")
++            if e.kind == fs::Kind.File {
++                out->push("${at}/${e.name}")
++            } else if e.kind == fs::Kind.Dir {
++                waiting->push("${at}/${e.name}")
+             }
+         }
+     }
+@@ -663,10 +688,12 @@
+         )
+         return
+     }
+-    for sub in try names(t.at(rel), fs::Kind.Dir, io) {
+-        if sub == "testdata" {
++    let entries: List<fs::DirEntry> = try read_dir_entries(t.at(rel), io)
++    for e in entries {
++        if e.kind != fs::Kind.Dir || e.name == "testdata" {
+             continue
+         }
++        let sub: String = e.name
+         let p = "${rel}/${sub}"
+         t.issue(
+             mut layout,
+@@ -681,7 +708,7 @@
+         )
+     }
+     let start: usize = out.len()
+-    try t.module(rel, rel, false, mut layout, mut diags, mut out, io)
++    t.module_entries(entries[0..], rel, rel, false, mut layout, mut diags, mut out)
+     for f in out[start..] {
+         if !target::is_test(f.path) {
+             return
+@@ -789,9 +816,13 @@
+     var out = List<File>.new()
+     try t.tree(m, mut layout, mut diags, mut out, io)
+     let selected: List<String>
++    var all_programs_selected = false
+     match programs {
+         Programs.None => selected = List<String>.new()
+-        Programs.All, Programs.Group => selected = try program_names(dir, io)
++        Programs.All, Programs.Group => {
++            selected = try program_names(dir, io)
++            all_programs_selected = true
++        }
+         Programs.Selected => selected = programs.names.clone()
+         Programs.One => selected = List<String>.from([programs.name.clone()])
+     }
+@@ -801,8 +832,10 @@
+     t.manifest_module(m, 0, mut out)
+     try t.js_module(m, 0, mut diags, mut out, io)
+     var unread_programs = false
+-    for name in try program_names(dir, io) {
+-        unread_programs = unread_programs || !selected.contains(name)
++    if !all_programs_selected {
++        for name in try program_names(dir, io) {
++            unread_programs = unread_programs || !selected.contains(name)
++        }
+     }
+     return Local{
+         files: own out,
 diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
 --- a/src/package/manifest.kova	2026-12-28 01:21:47
 +++ b/src/package/manifest.kova	2026-12-29 09:43:54
@@ -7912,6 +8376,19 @@ diff -ruN a/src/package/package.test.kova b/src/package/package.test.kova
 +    testing::expect(built_ol.objc_libs[2].name == "shared_objc")
 +    testing::expect(built_ol.objc_libs[2].asked.len() == 2)
 +}
+diff -ruN a/src/package_io.kova b/src/package_io.kova
+--- a/src/package_io.kova	2026-12-28 01:21:47
++++ b/src/package_io.kova	2026-12-29 12:05:36
+@@ -485,6 +485,9 @@
+         } else {
+             text = try f.load(dir, io)
+         }
++        if !text.contains("export") {
++            continue
++        }
+         let run: lexer::Lexed = lexer::tokenize(text)
+         if parser::publishes(text, run.tokens) {
+             return true
 diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 --- a/src/proved_cert.kova	1970-01-01 01:00:00
 +++ b/src/proved_cert.kova	2026-12-29 09:43:54
