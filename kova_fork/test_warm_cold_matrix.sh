@@ -29,16 +29,18 @@ trap 'rm -rf "$TMPD"' EXIT
 
 EVIDENCE_PATH="${EVIDENCE_OUT:-${TMPD}/warm_cold_evidence.json}"
 NEG_EVIDENCE_PATH="${TMPD}/neg_mismatch_evidence.json"
+JOBS="${WARM_COLD_MATRIX_JOBS:-1}"
 
 echo "=== Pillar 4: Running Differential Warm vs --no-cache Native Toolchain Matrix ==="
 python3 "$MATRIX_PY" \
   --kova-proved="$KOVA_PROVED" \
   --fail-at-end \
+  --jobs="$JOBS" \
   --evidence-out="$EVIDENCE_PATH"
 
 echo "=== Validating kova-evidence-v1 JSON (${EVIDENCE_PATH}) ==="
 python3 "$EVIDENCE_VALIDATOR" validate --allow-dirty "$EVIDENCE_PATH"
-python3 - "$EVIDENCE_PATH" "$KOVA_PROVED" "$MATRIX_PY" <<'PY'
+python3 - "$EVIDENCE_PATH" "$KOVA_PROVED" "$MATRIX_PY" "$JOBS" <<'PY'
 import json
 import re
 import sys
@@ -56,6 +58,9 @@ def require(condition, message):
 
 require(doc.get("schema") == "kova-evidence-v1", f"unexpected schema: {doc.get('schema')!r}")
 require(doc.get("overall_status") == "pass", f"expected overall_status=pass, got {doc.get('overall_status')!r}")
+options = doc.get("options", {})
+require(type(options.get("jobs")) is int and options["jobs"] == int(sys.argv[4])
+        and options.get("fail_at_end") is True, "matrix execution options differ from wrapper request")
 
 want_sha = sha256_file(kova_path)
 got_sha = doc.get("kova_proved_sha256", "")
@@ -194,6 +199,7 @@ def require(condition, message):
 
 require(ev == out, "--json stdout and --evidence-out differ")
 require(ev.get("schema") == "kova-evidence-v1", "unexpected schema")
+require(ev.get("options", {}).get("jobs") == 1, "negative control must remain serial")
 require(ev.get("overall_status") == "fail", f"expected overall_status=fail, got {ev.get('overall_status')!r}")
 require(ev.get("summary", {}).get("failed") == 1, "negative case did not fail")
 case = ev["cases"][0]

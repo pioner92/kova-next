@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -87,6 +89,183 @@ class InventoryTests(unittest.TestCase):
         changed[-1]["cold_artifact_sha256"] = None
         with self.assertRaisesRegex(matrix.MatrixCheckError, "missing executable digest"):
             matrix.validate_case_report({**report, "steps": changed})
+
+
+class SchedulerTests(unittest.TestCase):
+    @staticmethod
+    def record_validation(tracker, validation):
+        kind, name = validation.split(":", 1)
+        if kind == "aux":
+            tracker.record_aux(name)
+        else:
+            tracker.record_step(matrix.StepRecord(
+                name, 1, 1, 0, 0, "expected", "expected",
+                warm_artifact_sha256="a" * 64, cold_artifact_sha256="b" * 64,
+            ))
+
+    def test_jobs_bounds_and_parallel_only_for_full_fail_at_end(self):
+        self.assertEqual(matrix.parse_args([]).jobs, 1)
+        for jobs in range(1, matrix.MAX_MATRIX_JOBS + 1):
+            self.assertEqual(matrix.parse_args(["--fail-at-end", "--jobs", str(jobs)]).jobs, jobs)
+        for argv in (
+            ["--jobs=0", "--fail-at-end"],
+            ["--jobs=5", "--fail-at-end"],
+            ["--jobs=invalid", "--fail-at-end"],
+            ["--jobs=2"],
+            ["--jobs=2", "--fail-at-end", "--case", matrix.MATRIX_CASES[0][0]],
+            ["--jobs=2", "--fail-at-end", "--list"],
+            ["--jobs=2", "--fail-at-end", "--build-work-dir", "/new"],
+            ["--jobs=2", "--fail-at-end", "--build-receipt-out", "/new.json"],
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                matrix.parse_args(argv)
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_serial_fail_fast_stops_after_first_failed_case(self):
+        calls = []
+
+        def fail(_h, tracker):
+            calls.append(tracker.id)
+            raise matrix.MatrixCheckError("intentional failure")
+
+        selected = [(*case[:4], fail) for case in matrix.MATRIX_CASES[:2]]
+        harness = Mock(kova_proved_sha256="a" * 64)
+        reports = list(matrix.iter_case_reports(harness, selected, jobs=1, fail_at_end=False))
+        self.assertEqual(calls, [selected[0][0]])
+        self.assertEqual([r["status"] for r in reports], ["fail"])
+        self.assertIn("intentional failure", reports[0]["diagnostics"])
+
+    def test_parallel_full_evidence_reports_every_case_in_canonical_order(self):
+        # Force two overlapping cases and out-of-order completion deterministically.
+        # Actual fixture actions, inventories, and native checks remain covered
+        # by the real matrix; these synthetic callbacks test only orchestration.
+        lock = threading.Lock()
+        rendezvous = threading.Barrier(2, timeout=5)
+        m07_finished = threading.Event()
+        started, finished = [], []
+        active = 0
+        peak = 0
+
+        def run(_h, tracker):
+            nonlocal active, peak
+            cid = tracker.id
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                started.append(cid)
+                isolated_m01 = active == 1 and len(started) == 1
+            try:
+                if cid.startswith("M01_"):
+                    if not isolated_m01:
+                        raise matrix.MatrixCheckError("M01 ran with other workers")
+                if cid.startswith(("M09_", "M07_")):
+                    rendezvous.wait()
+                if cid.startswith("M09_") and not m07_finished.wait(5):
+                    raise matrix.MatrixCheckError("M07 failed to complete first")
+                if cid.startswith("M06_"):
+                    raise matrix.MatrixCheckError("injected M06 failure")
+                for i, validation in enumerate(matrix.CASE_VALIDATIONS[cid]):
+                    self.record_validation(tracker, validation)
+                    if cid.startswith("M03_") and i == 0:
+                        raise matrix.MatrixCheckError("injected partial M03 failure")
+            finally:
+                with lock:
+                    finished.append(cid)
+                    active -= 1
+                if cid.startswith("M07_"):
+                    m07_finished.set()
+
+        selected = [(*case[:4], run) for case in matrix.MATRIX_CASES]
+        expected = [case[0] for case in selected]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            compiler, kbind, evidence = root / "compiler", root / "kbind", root / "evidence.json"
+            matrix.write_executable(compiler, "compiler fixture")
+            matrix.write_text(kbind, "kbind fixture")
+            snapshot = {
+                "git_sha": "a" * 40, "dirty": False, "source_digest": "a" * 64,
+                "compiler": {"sha256": matrix.sha256_file(compiler)},
+                "kbind": {"sha256": matrix.sha256_file(kbind)},
+                "host_tools_scope": matrix.HOST_TOOLS_SCOPE,
+                "host_tools": fixture_host_tools(root),
+            }
+            stdout = io.StringIO()
+            with patch.object(matrix, "MATRIX_CASES", selected), \
+                 patch.object(matrix, "capture_matrix_identity", return_value=snapshot) as capture, \
+                 patch.object(matrix, "probe_kova_version", return_value="dummy"), \
+                 patch.object(matrix, "detect_clang_version", return_value="dummy"), \
+                 patch.dict(os.environ, {"KOVA_PROVED_RECEIPT": ""}), \
+                 contextlib.redirect_stdout(stdout):
+                rc = matrix.main(["--kova-proved", str(compiler), "--kbind", str(kbind),
+                                  "--fail-at-end", "--jobs=2", "--json", "--evidence-out", str(evidence)])
+            self.assertEqual(capture.call_count, 2)
+            report = json.loads(evidence.read_text())
+            self.assertEqual(report, json.loads(stdout.getvalue()))
+        self.assertEqual(rc, 1)
+        self.assertEqual(peak, 2)
+        self.assertEqual(started[0], expected[0])
+        self.assertEqual(finished[0], expected[0])
+        self.assertLess(finished.index(expected[6]), finished.index(expected[8]))
+        self.assertCountEqual(finished, expected)
+        self.assertEqual(report["options"]["jobs"], 2)
+        self.assertEqual(report["required_checks"], expected)
+        self.assertEqual([c["id"] for c in report["cases"]], expected)
+        self.assertEqual(report["checks"], report["cases"])
+        self.assertEqual(report["overall_status"], "fail")
+        self.assertEqual(report["summary"]["executed"], 10)
+        self.assertEqual(report["summary"]["failed"], 2)
+        self.assertEqual(report["cases"][2]["actual_cases"], 1)
+        self.assertEqual(report["cases"][5]["actual_cases"], 0)
+        self.assertEqual([c["error"] for c in report["cases"] if c["status"] == "fail"],
+                         ["injected partial M03 failure", "injected M06 failure"])
+        for c in report["cases"]:
+            if c["status"] == "pass":
+                matrix.validate_case_report(c)
+
+
+    def test_interruption_cancels_pending_cases_and_stops_active_commands(self):
+        # Two workers and the caller rendezvous on the first Future.result.
+        # Inject the caller's Ctrl-C deterministically, without OS signals or
+        # real process launches. Both workers then try to start another tool.
+        barrier = threading.Barrier(3, timeout=5)
+        started = []
+        lock = threading.Lock()
+
+        def run(h, tracker):
+            with lock:
+                started.append(tracker.id)
+            if tracker.id.startswith("M01_"):
+                for validation in matrix.CASE_VALIDATIONS[tracker.id]:
+                    self.record_validation(tracker, validation)
+                return
+            if not tracker.id.startswith(("M09_", "M07_")):
+                raise AssertionError("queued fixture was invoked after interruption")
+            h.run_cmd(["fixture", tracker.id])
+            barrier.wait()
+            if not h._stop_event.wait(5):
+                raise AssertionError("worker never received cancellation")
+            h.run_cmd(["forbidden-next-command", tracker.id])
+
+        def interrupt(_future):
+            barrier.wait()
+            raise KeyboardInterrupt
+
+        selected = [(*case[:4], run) for case in matrix.MATRIX_CASES]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            compiler, kbind = root / "compiler", root / "kbind"
+            matrix.write_executable(compiler, "compiler fixture")
+            matrix.write_text(kbind, "kbind fixture")
+            h = matrix.MatrixHarness(compiler, kbind)
+            completed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            with patch.object(matrix.subprocess, "run", return_value=completed) as command, \
+                 patch.object(concurrent.futures.Future, "result", interrupt), \
+                 self.assertRaises(KeyboardInterrupt):
+                list(matrix.iter_case_reports(h, selected, jobs=2, fail_at_end=True))
+            self.assertTrue(h._stop_event.is_set())
+            self.assertCountEqual(started, [selected[i][0] for i in (0, 6, 8)])
+            self.assertCountEqual([c.args[0] for c in command.call_args_list],
+                                  [["fixture", selected[i][0]] for i in (6, 8)])
 
 
 class ArchiveMutationTests(unittest.TestCase):

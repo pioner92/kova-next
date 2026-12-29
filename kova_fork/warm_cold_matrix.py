@@ -31,9 +31,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 SCHEMA_VERSION = "kova-evidence-v1"
@@ -51,6 +52,7 @@ HOST_TOOLS_SCOPE = (
 NOOP_STAMP_SCHEMA = "kova-noop-rel-v3"
 NOOP_CACHE_SUBDIR = Path("kova") / "noop-rel-v3"
 DEFAULT_NOOP_MAX_MS = 1000.0
+MAX_MATRIX_JOBS = 4
 M10_OVERFLOW_RC = -signal.SIGABRT
 # The checked_inc fixture below is kept at this source location.  A launch
 # failure, unrelated signal, or another panic is not the expected outcome.
@@ -224,6 +226,11 @@ class MatrixHarness:
             raise FileNotFoundError(f"kbind.py not found at {self.kbind}")
         self.kova_proved_sha256 = sha256_file(self.kova_proved)
         self.kbind_sha256 = sha256_file(self.kbind)
+        self._stop_event: threading.Event | None = None
+
+    def check_cancelled(self) -> None:
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise MatrixCheckError("matrix execution cancelled")
 
     def clean_env(self, extra: dict[str, str | None] | None = None) -> dict[str, str]:
         env = os.environ.copy()
@@ -248,7 +255,10 @@ class MatrixHarness:
         env: dict[str, str] | None = None,
         timeout: float = 180.0,
     ) -> CmdResult:
+        self.check_cancelled()
         t0 = time.perf_counter()
+        # Inherit the caller's process group: terminal Ctrl-C and the outer
+        # Assurance gate's group timeout must still reach nested tool processes.
         proc = subprocess.run(
             argv,
             cwd=str(cwd) if cwd is not None else None,
@@ -259,6 +269,7 @@ class MatrixHarness:
             errors="replace",
             timeout=timeout,
         )
+        self.check_cancelled()
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return CmdResult(
             argv=argv,
@@ -2831,7 +2842,10 @@ fn main(args: []String, io: std::Io) !std::IoError {
         _ = ov4
 
 
-MATRIX_CASES: list[tuple[str, str, str, str, Callable[[MatrixHarness, CaseTracker], None]]] = [
+MatrixCase = tuple[str, str, str, str, Callable[[MatrixHarness, CaseTracker], None]]
+
+
+MATRIX_CASES: list[MatrixCase] = [
     (
         "M01_noop_hit_c_objc",
         "noop-rel-v3",
@@ -3335,6 +3349,99 @@ def produce_build_receipt(args: argparse.Namespace, repo: Path) -> int:
     return 0
 
 
+def execute_case(harness: MatrixHarness, case: MatrixCase) -> dict[str, Any]:
+    cid, bug_class, desc, oracle, fn = case
+    tracker = CaseTracker(id=cid, bug_class=bug_class, description=desc)
+    t_case = time.perf_counter()
+    status = "pass"
+    err_msg: str | None = None
+    artifact_sha: str | None = None
+    try:
+        harness.check_cancelled()
+        fn(harness, tracker)
+        step_dicts = [s.to_dict() for s in tracker.steps]
+        validate_case_inventory(cid, tracker.validations, step_dicts)
+        artifact_sha = artifact_receipt_digest(step_dicts)
+    except Exception as exc:
+        status = "fail"
+        err_msg = str(exc)
+    case_ms = round((time.perf_counter() - t_case) * 1000.0, 3)
+
+    expected = CASE_VALIDATIONS[cid]
+    # A duplicate/unexpected record never increases passed coverage; the
+    # exact ordered inventory above separately rejects such a case.
+    completed = {v["id"] for v in tracker.validations if v["ok"] is True}
+    actual = sum(1 for i in expected if i in completed)
+    return {
+        "id": cid,
+        "status": status,
+        "duration_ms": case_ms,
+        "expected_cases": len(expected),
+        "actual_cases": actual,
+        "oracle": oracle,
+        "requires_binary": True,
+        "requires_artifact": True,
+        "binary_sha256": harness.kova_proved_sha256,
+        "artifact_sha256": artifact_sha,
+        "diagnostics": [] if err_msg is None else [err_msg],
+        "bug_class": bug_class,
+        "description": desc,
+        "warm_duration_ms": round(tracker.warm_duration_ms, 3),
+        "cold_duration_ms": round(tracker.cold_duration_ms, 3),
+        "warm_noop_ms": tracker.warm_noop_ms,
+        "noop_hit": tracker.noop_hit.to_dict() if tracker.noop_hit is not None else None,
+        "steps": [s.to_dict() for s in tracker.steps],
+        "required_validations": list(expected),
+        "validations": tracker.validations,
+        "error": err_msg,
+    }
+
+
+def iter_case_reports(harness: MatrixHarness, selected: list[MatrixCase], *, jobs: int,
+                      fail_at_end: bool) -> Iterator[dict[str, Any]]:
+    if jobs == 1:
+        for case in selected:
+            report = execute_case(harness, case)
+            yield report
+            if report["status"] == "fail" and not fail_at_end:
+                return
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Only the complete fail-at-end gate requests parallelism. Keep M01's
+    # primary no-op latency check isolated from the other matrix workers.
+    # Every remaining case owns its temporary dirs and warm/cold caches;
+    # do not parallelize mutations/builds within a case or share caches.
+    yield execute_case(harness, selected[0])
+    # Start historically expensive cases first; this affects scheduling only,
+    # never the case inventory, report order or individual validation order.
+    heavy_first = {prefix: i for i, prefix in enumerate(
+        ("M09", "M07", "M04", "M08", "M06", "M05", "M03", "M10", "M02")
+    )}
+    pending = sorted(selected[1:], key=lambda c: heavy_first.get(c[0].split("_", 1)[0], len(heavy_first)))
+    stop = threading.Event()
+    harness._stop_event = stop
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
+        futures = {case[0]: pool.submit(execute_case, harness, case) for case in pending}
+        # Await in canonical order, regardless of completion order. Individual
+        # case failures are reports, not reasons to abandon other cases.
+        for case in selected[1:]:
+            yield futures[case[0]].result()
+    except BaseException:
+        # KeyboardInterrupt / generator close is not an ordinary case failure.
+        # Cancel queued work before waiting. Active fixtures finish their
+        # current command (which retains the caller's process-group semantics)
+        # and stop before launching another, unwinding their temporary dirs.
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+        harness._stop_event = None
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     script_dir = Path(__file__).resolve().parent
     default_kova = Path(
@@ -3394,6 +3501,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Run all selected matrix cases even after failures and report all failures",
     )
     parser.add_argument(
+        "--jobs", type=int, choices=range(1, MAX_MATRIX_JOBS + 1), default=1,
+        help="Parallel case workers (default: 1; >1 requires the full --fail-at-end matrix; M01 runs alone first)",
+    )
+    parser.add_argument(
         "--case",
         action="append",
         default=[],
@@ -3404,7 +3515,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="List all matrix case IDs and exit",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.jobs > 1 and (not args.fail_at_end or args.case or args.list
+                          or args.build_work_dir is not None or args.build_receipt_out is not None):
+        parser.error("--jobs > 1 requires the full --fail-at-end matrix")
+    return args
 
 
 def main(argv: list[str]) -> int:
@@ -3456,73 +3571,27 @@ def main(argv: list[str]) -> int:
     failed = 0
     noop_latencies: list[float] = []
 
-    for cid, bug_class, desc, oracle, fn in selected:
-        tracker = CaseTracker(id=cid, bug_class=bug_class, description=desc)
-        t_case = time.perf_counter()
-        status = "pass"
-        err_msg: str | None = None
-        artifact_sha: str | None = None
-        try:
-            fn(harness, tracker)
-            step_dicts = [s.to_dict() for s in tracker.steps]
-            validate_case_inventory(cid, tracker.validations, step_dicts)
-            artifact_sha = artifact_receipt_digest(step_dicts)
+    for report in iter_case_reports(harness, selected, jobs=args.jobs, fail_at_end=args.fail_at_end):
+        case_reports.append(report)
+        if report["status"] == "pass":
             passed += 1
-        except Exception as exc:
-            status = "fail"
+        else:
             failed += 1
-            err_msg = str(exc)
-        case_ms = round((time.perf_counter() - t_case) * 1000.0, 3)
-
-        if tracker.warm_noop_ms is not None:
-            noop_latencies.append(tracker.warm_noop_ms)
-
-        expected = CASE_VALIDATIONS[cid]
-        # A duplicate/unexpected record never increases passed coverage; the
-        # exact ordered inventory above separately rejects such a case.
-        completed = {v["id"] for v in tracker.validations if v["ok"] is True}
-        actual = sum(1 for i in expected if i in completed)
-
-        case_reports.append(
-            {
-                "id": cid,
-                "status": status,
-                "duration_ms": case_ms,
-                "expected_cases": len(expected),
-                "actual_cases": actual,
-                "oracle": oracle,
-                "requires_binary": True,
-                "requires_artifact": True,
-                "binary_sha256": harness.kova_proved_sha256,
-                "artifact_sha256": artifact_sha,
-                "diagnostics": [] if err_msg is None else [err_msg],
-                "bug_class": bug_class,
-                "description": desc,
-                "warm_duration_ms": round(tracker.warm_duration_ms, 3),
-                "cold_duration_ms": round(tracker.cold_duration_ms, 3),
-                "warm_noop_ms": tracker.warm_noop_ms,
-                "noop_hit": tracker.noop_hit.to_dict() if tracker.noop_hit is not None else None,
-                "steps": [s.to_dict() for s in tracker.steps],
-                "required_validations": list(expected),
-                "validations": tracker.validations,
-                "error": err_msg,
-            }
-        )
+        if report["warm_noop_ms"] is not None:
+            noop_latencies.append(report["warm_noop_ms"])
 
         if not args.json:
-            noop_str = f" noop={tracker.warm_noop_ms:.2f}ms" if tracker.warm_noop_ms is not None else ""
-            tag = "PASS" if status == "pass" else "FAIL"
+            noop_ms = report["warm_noop_ms"]
+            noop_str = f" noop={noop_ms:.2f}ms" if noop_ms is not None else ""
+            tag = "PASS" if report["status"] == "pass" else "FAIL"
             print(
-                f"[{tag}] {cid} ({bug_class}): "
-                f"total={case_ms:.1f}ms warm={tracker.warm_duration_ms:.1f}ms "
-                f"cold={tracker.cold_duration_ms:.1f}ms{noop_str}",
+                f"[{tag}] {report['id']} ({report['bug_class']}): "
+                f"total={report['duration_ms']:.1f}ms warm={report['warm_duration_ms']:.1f}ms "
+                f"cold={report['cold_duration_ms']:.1f}ms{noop_str}",
                 flush=True,
             )
-            if err_msg:
-                sys.stderr.write(f"  ERROR [{cid}]: {err_msg}\n")
-
-        if status == "fail" and not args.fail_at_end:
-            break
+            if report["error"]:
+                sys.stderr.write(f"  ERROR [{report['id']}]: {report['error']}\n")
 
     total_ms = round((time.perf_counter() - t_all) * 1000.0, 3)
     provenance_error = None
@@ -3622,6 +3691,7 @@ def main(argv: list[str]) -> int:
         },
         "options": {
             "fail_at_end": bool(args.fail_at_end),
+            "jobs": args.jobs,
             "selected_cases": [c[0] for c in selected],
         },
         "summary": {
