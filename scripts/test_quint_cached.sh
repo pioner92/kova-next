@@ -2,7 +2,7 @@
 # Regression tests for scripts/quint-cached.sh:
 #   - K8 (P1): Multiline imports hashed transitively; unresolved imports bypass cache.
 #   - R2-018 (P1): Bare runs refused; manifest gate cold/warm; broken invariants/tests fail.
-#   - R3-011 (P1): Effective main module identity included in quint-cache-v3 key (no cross-reuse
+#   - R3-011 (P1): Effective main module identity included in quint-cache-v4 key (no cross-reuse
 #     for identical bytes under different filenames / effective main modules).
 #   - R3-012 (P1): Exact Quint `.qnt` import resolution when extensionless `foo` and `foo.qnt`
 #     coexist in the same directory.
@@ -243,7 +243,7 @@ assert_fail "R2-018.5c-manifest-missing-invariant" \
   "$QUINT_CACHED" --manifest="$BAD_MAN"
 
 # ==============================================================================
-# R3-011: Cache key seals resolved effective main module identity (quint-cache-v3)
+# R3-011: Cache key seals resolved effective main module identity (quint-cache-v4)
 # ==============================================================================
 echo "=== R3-011: Identical bytes under two filenames / effective main modules must NOT cross-reuse ==="
 R311_DIR="$TMPD/r3_011"
@@ -496,7 +496,7 @@ if [[ -z "$S1" || -z "$S2" || "$S1" == "$S2" || "$H1" == "$H2" ]]; then
 fi
 
 RECEIPT_1="$KPROVE_CACHE_DIR/quint/entries/${H1}.ok"
-for field in "schema=quint-cache-v3" "effective_main=seed_spec" "effective_seed=${S1}" "seed_source=generated"; do
+for field in "schema=quint-cache-v4" "effective_main=seed_spec" "effective_seed=${S1}" "seed_source=generated"; do
   if ! grep -Fqx "$field" "$RECEIPT_1"; then
     echo "FAIL [R4-019]: receipt missing '$field':" >&2
     cat "$RECEIPT_1" >&2

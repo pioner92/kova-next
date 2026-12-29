@@ -851,6 +851,14 @@ def validate_child_cache_policy(name: str, child: dict, no_cache: bool) -> list[
     return errors
 
 
+def validate_matrix_job_count(child: dict, expected_jobs: int) -> list[str]:
+    options = child.get("options")
+    jobs = options.get("jobs") if isinstance(options, dict) else None
+    if not _is_strict_int(jobs) or jobs != expected_jobs:
+        return ["matrix receipt job count differs from selected gate setting"]
+    return []
+
+
 def _validate_gate_context(doc: dict, checks_by_id: dict, require_complete: bool) -> list[str]:
     errors: list[str] = []
     identity = doc.get("input_identity")
@@ -881,6 +889,22 @@ def _validate_gate_context(doc: dict, checks_by_id: dict, require_complete: bool
         if doc.get("assurance_profile") is not None:
             errors.append("unknown aggregate assurance profile")
         return errors
+    matrix_child = checks_by_id.get("warm_cold_matrix", {}).get("child_evidence")
+    matrix_options = matrix_child.get("options") if isinstance(matrix_child, dict) else None
+    # Older receipts predate both the parent settings and the child jobs option.
+    # New job-aware receipts must carry both parent settings; do not silently
+    # accept a dropped field or an unverified advertised matrix job count.
+    job_aware = ("assurance_jobs" in doc or "warm_cold_matrix_jobs" in doc
+                 or (isinstance(matrix_options, dict) and "jobs" in matrix_options))
+    assurance_jobs = doc.get("assurance_jobs")
+    matrix_jobs = doc.get("warm_cold_matrix_jobs")
+    if job_aware:
+        if not _is_strict_int(assurance_jobs) or assurance_jobs not in (1, 2):
+            errors.append("invalid aggregate assurance_jobs (expected 1 or 2)")
+        if not _is_strict_int(matrix_jobs) or matrix_jobs not in (1, 2, 3, 4):
+            errors.append("invalid aggregate warm_cold_matrix_jobs (expected 1..4)")
+        if assurance_jobs == 2 and matrix_jobs != 1:
+            errors.append("aggregate assurance receipt cannot claim nested parallel jobs")
     claims = doc.get("required_checks")
     if not isinstance(claims, list) or not all(isinstance(x, str) for x in claims) or set(claims) != ASSURANCE_GATE_CHECKS:
         errors.append("aggregate assurance gate requires the complete independent model and pillar inventory")
@@ -921,6 +945,8 @@ def _validate_gate_context(doc: dict, checks_by_id: dict, require_complete: bool
             child_rows = child.get("checks", [])
             if isinstance(cache_policy, dict):
                 errors.extend(validate_child_cache_policy(name, child, cache_policy.get("no_cache_requested") is True))
+            if name == "warm_cold_matrix" and job_aware:
+                errors.extend(validate_matrix_job_count(child, matrix_jobs))
             if isinstance(child_rows, list) and all(isinstance(r, dict) and _is_strict_int(r.get("expected_cases")) and _is_strict_int(r.get("actual_cases")) for r in child_rows):
                 if sum(r["expected_cases"] for r in child_rows) != row.get("expected_cases") or sum(r["actual_cases"] for r in child_rows) != row.get("actual_cases"):
                     errors.append(f"{name}: aggregate counts do not match validated child rows")
@@ -966,6 +992,8 @@ def _validate_core(
         errors.append(
             f"invalid mode: {mode!r} (allowed: {sorted(ALLOWED_MODES)})"
         )
+    if ("assurance_jobs" in doc or "warm_cold_matrix_jobs" in doc) and (mode != "assurance" or doc.get("assurance_profile") != "assurance-gate-v1"):
+        errors.append("job settings are only valid on aggregate assurance evidence")
 
     # 3. git_sha & expected_sha
     git_sha = doc.get("git_sha")
@@ -1385,7 +1413,8 @@ def _cmd_emit(args: argparse.Namespace) -> int:
     checks: list[dict[str, Any]] = []
     merge_context: dict[str, Any] | None = None
     context_fields = ("source_receipt", "input_identity", "assurance_profile", "abi_scope",
-                      "runner_scope", "aq_reference_rev", "cache_policy", "tool_paths")
+                      "runner_scope", "aq_reference_rev", "cache_policy", "tool_paths",
+                      "assurance_jobs", "warm_cold_matrix_jobs")
     merged_verdicts: list[str] = []
     merged_validation_errors: list[str] = []
 

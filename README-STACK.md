@@ -78,6 +78,11 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 ./scripts/lang-gate.sh --assurance --no-cache --evidence-out=/tmp/assurance_evidence.json
 # Optional required pinned Rust ABI reference: --aq-root <dir> --aq-rev <full-sha>
 # External tool binaries must be explicitly selected; use --assurance-timeout for opt-in check bounds.
+# Experimental bounded speed modes (choose one, never nest them):
+WARM_COLD_MATRIX_JOBS=3 ./scripts/lang-gate.sh --assurance --no-cache --evidence-out=/tmp/assurance-matrix.json
+WARM_COLD_MATRIX_JOBS=1 ./scripts/lang-gate.sh --assurance --assurance-jobs=2 --no-cache --evidence-out=/tmp/assurance-outer.json
+# Default remains serial. Use on a sufficiently idle host; matrix timings under
+# contention are correctness evidence, not uncontended runtime benchmarks.
 
 # Inspect planned commands without executing
 ./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi --dry-run

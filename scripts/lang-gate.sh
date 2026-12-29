@@ -63,6 +63,8 @@ Options:
   --require-clean            Reject dirty git working trees when validating --evidence-out
   --allow-dirty              Explicitly allow a stable dirty input snapshot for evidence
   --assurance-timeout <sec>  Bound each Assurance model/pillar subprocess (default 900 seconds)
+  --assurance-jobs <1|2>     Opt-in parallel Assurance steps; default 1, fail-at-end only.
+                             With 2 jobs, WARM_COLD_MATRIX_JOBS must be unset or 1.
   --aq-root <dir>            --assurance: explicitly select external Rust AQ reference checkout
   --aq-rev <full-sha>        --assurance: expected clean revision of that reference (required with --aq-root)
   --dry-run                  Print planned gate steps without executing commands
@@ -99,6 +101,8 @@ def parse_args(argv: list[str]) -> dict:
         "aq_root": None,
         "aq_rev": None,
         "assurance_timeout": None,
+        "assurance_jobs": None,
+        "warm_cold_matrix_jobs": None,
         "dry_run": False,
         "json": False,
     }
@@ -203,6 +207,17 @@ def parse_args(argv: list[str]) -> dict:
             if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 86400:
                 fail_usage("--assurance-timeout must be an integer from 1 to 86400 seconds", json_hint)
             cfg["assurance_timeout"] = int(value)
+        elif arg == "--assurance-jobs" or arg.startswith("--assurance-jobs="):
+            if arg == "--assurance-jobs":
+                if i + 1 >= n:
+                    fail_usage("--assurance-jobs requires 1 or 2", json_hint)
+                i += 1
+                value = argv[i]
+            else:
+                value = arg.split("=", 1)[1]
+            if value not in ("1", "2"):
+                fail_usage("--assurance-jobs must be 1 or 2", json_hint)
+            cfg["assurance_jobs"] = int(value)
         elif arg in ("--aq-root", "--aq-rev"):
             if i + 1 >= n or argv[i + 1].startswith("--"):
                 fail_usage(f"{arg} requires a value", json_hint)
@@ -229,6 +244,18 @@ def parse_args(argv: list[str]) -> dict:
         cfg["aq_root"] = str(Path(cfg["aq_root"]).resolve())
     if cfg["fail_at_end"] is None:
         cfg["fail_at_end"] = cfg["tier"] in ("pr", "deep", "assurance")
+    if cfg["assurance_jobs"] is not None and cfg["tier"] != "assurance":
+        fail_usage("--assurance-jobs is only supported in --assurance", json_hint)
+    if cfg["tier"] == "assurance":
+        matrix_jobs = os.environ.get("WARM_COLD_MATRIX_JOBS") or "1"
+        if matrix_jobs not in ("1", "2", "3", "4"):
+            fail_usage("WARM_COLD_MATRIX_JOBS must be 1..4", json_hint)
+        cfg["warm_cold_matrix_jobs"] = int(matrix_jobs)
+    if cfg["assurance_jobs"] == 2:
+        if not cfg["fail_at_end"]:
+            fail_usage("--assurance-jobs=2 requires fail-at-end", json_hint)
+        if cfg["warm_cold_matrix_jobs"] != 1:
+            fail_usage("--assurance-jobs=2 requires WARM_COLD_MATRIX_JOBS=1 (or unset); nested parallelism is not supported", json_hint)
     return cfg
 
 
@@ -623,6 +650,8 @@ def assurance_step_metrics(evidence, step, result, input_identity, abi_scope, aq
         if child_doc is not None:
             if r["status"] == "pass":
                 context_errors = evidence.validate_child_cache_policy(sname, child_doc, no_cache)
+                if sname == "warm_cold_matrix":
+                    context_errors.extend(evidence.validate_matrix_job_count(child_doc, int(st["env"]["WARM_COLD_MATRIX_JOBS"])))
                 reference = input_identity.get("reference")
                 if sname == "abi_manifest" and abi_scope == "cross_repo" and isinstance(reference, dict):
                     child_ref = child_doc.get("reference")
@@ -658,12 +687,14 @@ def assurance_step_metrics(evidence, step, result, input_identity, abi_scope, aq
     return metrics, child_doc
 
 
-def run_assurance_step(cmd, cwd, env, timeout_seconds):
+def run_assurance_step(cmd, cwd, env, timeout_seconds, cancelled=None):
     """Bound the owned subprocess group; reserve its leader PID until cleanup."""
     import signal
     # Files avoid a surviving child's pipe preventing completion. waitid without
     # reaping keeps the process-group identifier tied to our own child until all
     # signals have been delivered, even if the script exits after an inner timeout.
+    if cancelled is not None and cancelled():
+        return 124, "", "assurance execution cancelled before launch\n", True
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=output, stderr=errors,
                                 start_new_session=True)
@@ -671,8 +702,10 @@ def run_assurance_step(cmd, cwd, env, timeout_seconds):
         def exited():
             return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
-        def wait_until(deadline):
+        def wait_until(deadline, observe_cancellation=False):
             while not exited():
+                if observe_cancellation and cancelled is not None and cancelled():
+                    return False
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -704,7 +737,11 @@ def run_assurance_step(cmd, cwd, env, timeout_seconds):
             proc.wait(timeout=3)
 
         try:
-            completed = wait_until(time.monotonic() + timeout_seconds)
+            completed = wait_until(time.monotonic() + timeout_seconds, observe_cancellation=True)
+        except ChildProcessError as exc:
+            # A reaped/lost leader no longer reserves its group ID. Never send
+            # a signal to a potentially recycled ID; report infrastructure fail.
+            raise OSError(f"lost owned assurance child before cleanup: {exc}") from exc
         except BaseException:
             stop_group(False)
             raise
@@ -717,8 +754,81 @@ def run_assurance_step(cmd, cwd, env, timeout_seconds):
         stdout = output.read().decode("utf-8", errors="replace")
         stderr = errors.read().decode("utf-8", errors="replace")
         if not completed:
+            if cancelled is not None and cancelled():
+                return 124, stdout, stderr + "\nassurance execution cancelled; owned process group terminated\n", True
             return 124, stdout, stderr + f"\nassurance step exceeded {timeout_seconds}s timeout; owned process group terminated\n", True
         return proc.returncode, stdout, stderr, False
+
+
+def run_assurance_parallel(steps, timeout_seconds):
+    """Two independent process-owning workers; the main thread alone handles signals.
+
+    Results are reduced later in the original plan order, not completion order.
+    Each worker preserves the serial runner's timeout and group cleanup, including
+    the cooperative SIGTERM grace for runners that own nested sessions.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import signal
+
+    interrupted = 0
+    stopping = False
+
+    def on_interrupt(signum, _frame):
+        # A plain flag is enough for the workers' bounded polling loop, and
+        # unlike locking/cancelling futures is safe inside a signal handler.
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    def cancelled():
+        return bool(interrupted) or stopping
+
+    def execute(st):
+        t0 = time.monotonic()
+        spawn_error = False
+        env = os.environ.copy()
+        env.update(st["env"])
+        try:
+            rc, stdout, stderr, timed_out = run_assurance_step(
+                list(st["cmd"]), st["cwd"], env, timeout_seconds, cancelled=cancelled
+            )
+        except OSError as exc:
+            rc, stdout, stderr = 127, "", f"failed to execute {st['cmd'][0]}: {exc}\n"
+            timed_out = False
+            spawn_error = True
+        return rc, stdout, stderr, timed_out, spawn_error, round((time.monotonic() - t0) * 1000.0, 2)
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig in handlers:
+            signal.signal(sig, on_interrupt)
+        # The matrix is the longest check by far. Start it alongside the
+        # first ordinary step instead of leaving it on the critical path at
+        # the end. Worker count stays fixed, and inner matrix jobs must be 1.
+        independently_runnable = [st for st in steps if not st.get("require_script_exists") or Path(st["script_path"]).is_file()]
+        launch_order = sorted(independently_runnable, key=lambda st: st["name"] != "warm_cold_matrix")
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="assurance") as executor:
+            futures = {}
+            try:
+                for st in launch_order:
+                    if cancelled():
+                        break
+                    futures[st["name"]] = executor.submit(execute, st)
+                names_by_future = {future: name for name, future in futures.items()}
+                results = {names_by_future[future]: future.result() for future in as_completed(names_by_future)}
+            finally:
+                # If any worker unexpectedly raises, do not wait indefinitely
+                # for the other worker or permit a queued task to launch.
+                stopping = True
+                for future in futures.values():
+                    future.cancel()
+                # The executor context exits only after every started worker
+                # has terminated/reaped its group. Scratch cleanup comes after.
+        if interrupted:
+            raise SystemExit(128 + interrupted)
+        return results
+    finally:
+        for sig, old_handler in handlers.items():
+            signal.signal(sig, old_handler)
 
 
 def main() -> None:
@@ -1067,6 +1177,8 @@ def main() -> None:
                     child_env["EVIDENCE_OUT"] = str(receipt_path)
                 if chk_id == "warm_cold_matrix" and os.environ.get("KOVA_PROVED_RECEIPT"):
                     child_env["KOVA_PROVED_RECEIPT"] = str(Path(os.environ["KOVA_PROVED_RECEIPT"]).resolve())
+                if chk_id == "warm_cold_matrix":
+                    child_env["WARM_COLD_MATRIX_JOBS"] = str(cfg["warm_cold_matrix_jobs"])
                 if chk_id == "assurance_numeric_oracle":
                     cmd.extend(["--kova", kova_bin, "--kprove", kprove_bin])
                 elif chk_id == "abi_manifest" and cfg["aq_root"]:
@@ -1108,6 +1220,8 @@ def main() -> None:
                             "exit_code": 0,
                             "total_elapsed_ms": 0.0,
                             "steps": results,
+                            **({"assurance_jobs": cfg["assurance_jobs"] or 1,
+                                "warm_cold_matrix_jobs": cfg["warm_cold_matrix_jobs"]} if tier == "assurance" else {}),
                         },
                         indent=2,
                     )
@@ -1180,6 +1294,14 @@ def main() -> None:
         if not json_mode:
             mode_note = " | fail-at-end" if fail_at_end else ""
             print(f"=== lang-gate --{tier} | package={pkg_dir}{mode_note} ===")
+
+        parallel_results = None
+        if tier == "assurance" and cfg["assurance_jobs"] == 2:
+            if any(st.get("depends_on") for st in steps):
+                fail_usage("parallel Assurance plan contains dependent checks", json_mode)
+            if not json_mode:
+                print("Running independent checks with up to 2 jobs (matrix jobs=1); results in plan order.", flush=True)
+            parallel_results = run_assurance_parallel(steps, cfg["assurance_timeout"] or 900)
 
         for idx, st in enumerate(steps, 1):
             dep = st.get("depends_on")
@@ -1268,9 +1390,14 @@ def main() -> None:
 
             spawn_error = False
             timed_out = False
+            worker_elapsed_ms = None
             t0 = time.monotonic()
             try:
-                if tier == "assurance":
+                if parallel_results is not None:
+                    rc, stdout_s, stderr_s, timed_out, spawn_error, worker_elapsed_ms = parallel_results.get(
+                        st["name"], (127, "", "required assurance check was not dispatched\n", False, True, 0.0)
+                    )
+                elif tier == "assurance":
                     rc, stdout_s, stderr_s, timed_out = run_assurance_step(
                         cmd, st["cwd"], env, cfg["assurance_timeout"] or 900
                     )
@@ -1308,7 +1435,7 @@ def main() -> None:
                 stdout_s = ""
                 stderr_s = f"failed to execute {cmd[0]}: {exc}\n"
                 spawn_error = True
-            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            elapsed_ms = worker_elapsed_ms if worker_elapsed_ms is not None else round((time.monotonic() - t0) * 1000.0, 2)
 
             extra_fail_reason = ""
             if rc == 0 and st.get("check_ffi_audit"):
@@ -1528,6 +1655,8 @@ def main() -> None:
                 "tool_source_scope": "exact selected executable bytes; source-built linkage only where independently established by child receipt"}
             if tier == "assurance":
                 evidence_doc["assurance_profile"] = "assurance-gate-v1"
+                evidence_doc["assurance_jobs"] = cfg["assurance_jobs"] or 1
+                evidence_doc["warm_cold_matrix_jobs"] = cfg["warm_cold_matrix_jobs"]
                 evidence_doc["abi_scope"] = abi_scope
                 evidence_doc["runner_scope"] = runner_scope
                 evidence_doc["aq_reference_rev"] = cfg["aq_rev"]
@@ -1591,6 +1720,8 @@ def main() -> None:
                 "cert_path": str(cert_path) if (tier == "deep" and cfg["cert_out"]) else None,
                 "failed_steps": failed_steps,
                 "steps": step_results,
+                **({"assurance_jobs": cfg["assurance_jobs"] or 1,
+                    "warm_cold_matrix_jobs": cfg["warm_cold_matrix_jobs"]} if tier == "assurance" else {}),
             }
             if evidence_out:
                 payload["evidence_out"] = str(Path(evidence_out).resolve())
@@ -1608,7 +1739,7 @@ def main() -> None:
                 print(f"Evidence v1 written: {evidence_out}")
             verdict = "PASS" if overall_rc == 0 else f"FAIL (exit={overall_rc})"
             print(
-                f"=== lang-gate --{tier}: {verdict} ({total_ms} ms total, {steps_ms} ms steps) ==="
+                f"=== lang-gate --{tier}: {verdict} ({total_ms} ms total, {steps_ms} ms {'sum of parallel steps' if parallel_results is not None else 'steps'}) ==="
             )
 
         sys.exit(overall_rc)
