@@ -634,15 +634,11 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
 
     // 7. Existing pre-`paused` profile migration (R4-04 + R6-06 + R8-05): transition only older
     //    `'queued'` items (`retry_count == 0`) causally held behind an unrecovered failure/unknown_outcome
-    //    turn on genuine pre-`paused` profiles (determined via `journal_events.seq`/`turns.rowid`,
-    //    NEVER wall-clock timestamps), leaving post-`paused` (`1007c95`+) DBs completely untouched.
+    //    in this agent's history. A paused row elsewhere cannot establish profile-wide completeness.
+    //    Explicit later enqueues/resumes stay runnable; NEVER compare wall-clock timestamps.
     let has_paused_mig: bool = try s->has_schema_meta_flag_in_tx("queue_paused_v1_migrated")
     if !has_paused_mig {
-        let db_has_paused_markers: bool = try s->db_already_has_paused_support_in_tx()
-        let migrated_p: u64 = try s->migrate_legacy_held_queue_items_in_tx(
-            net_now_ms(),
-            db_has_paused_markers,
-        )
+        let migrated_p: u64 = try s->migrate_legacy_held_queue_items_in_tx(net_now_ms())
         if migrated_p > 0 {}
         try s->exec_sql(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('queue_paused_v1_migrated', '1');",

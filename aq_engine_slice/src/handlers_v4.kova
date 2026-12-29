@@ -497,6 +497,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                     is_terminal_fail: false,
                     failed_at_ms: 0,
                     persist_attempts: 1,
+                    attempted_in_http: false,
                 },
             )
         }
@@ -1055,6 +1056,17 @@ pub fn (rt: mut EngineRuntime)->hydrate_persisted_queue_retry_deadlines() {
 /// Once committed, applies any attached queue retry/fail transition cleanly and broadcasts events.
 //@ effects c
 pub fn (rt: mut EngineRuntime)->tick_pending_pre_exec_compensates(srv: mut NetServer) {
+    rt->run_pending_pre_exec_compensates(mut srv, null, false)
+}
+
+/// HTTP source-id retries must only attempt the matching compensation; all other agents are
+/// handled by the scheduled poll. A failed immediate attempt is not retried again that poll.
+//@ effects c
+fn (rt: mut EngineRuntime)->run_pending_pre_exec_compensates(
+    srv: mut NetServer,
+    target_exec_id: ?String,
+    skip_http_attempts: bool,
+) {
     if rt.pending_pre_exec_compensates.len() == 0 {
         return
     }
@@ -1078,21 +1090,34 @@ pub fn (rt: mut EngineRuntime)->tick_pending_pre_exec_compensates(srv: mut NetSe
         let failed_at_p: u64 = p.failed_at_ms
         let attempts_p: u32 = p.persist_attempts
 
+        let skip_target: bool = target_exec_id != null && exec_id_p != target_exec_id
+        let skip_poll: bool = skip_http_attempts && p.attempted_in_http
+        let should_attempt: bool = !skip_target && !skip_poll
+        var attempted_in_http: bool = p.attempted_in_http
+        var attempts_out: u32 = attempts_p
         var ab_err: ?StoreError = null
-        if is_turn_p {
-            let ab: !StoreError = rt.store->abort_failed_turn_spawn(
-                exec_id_p,
-                turn_id_p,
-                qid_p,
-                aid_p,
-            )
-            ab_err = ab.error
-        } else {
-            let ab: !StoreError = rt.store->abort_failed_spawn(exec_id_p)
-            ab_err = ab.error
+        if should_attempt {
+            attempted_in_http = target_exec_id != null
+            if is_turn_p {
+                let ab: !StoreError = rt.store->abort_failed_turn_spawn(
+                    exec_id_p,
+                    turn_id_p,
+                    qid_p,
+                    aid_p,
+                )
+                ab_err = ab.error
+            } else {
+                let ab: !StoreError = rt.store->abort_failed_spawn(exec_id_p)
+                ab_err = ab.error
+            }
+        } else if skip_poll {
+            attempted_in_http = false
         }
 
-        if ab_err != null {
+        if !should_attempt || ab_err != null {
+            if should_attempt {
+                attempts_out = attempts_p + 1
+            }
             remaining->push(
                 PendingPreExecCompensate{
                     is_turn: is_turn_p,
@@ -1108,7 +1133,8 @@ pub fn (rt: mut EngineRuntime)->tick_pending_pre_exec_compensates(srv: mut NetSe
                     last_error: own err_p,
                     is_terminal_fail: is_term_p,
                     failed_at_ms: failed_at_p,
-                    persist_attempts: attempts_p + 1,
+                    persist_attempts: attempts_out,
+                    attempted_in_http: attempted_in_http,
                 },
             )
         } else {
@@ -1651,7 +1677,7 @@ fn (rt: mut EngineRuntime)->tick_agent_queues_after_compensate(srv: mut NetServe
 /// 4. Pending retry metadata persists, stale timer pruning, and runnable queue drains.
 //@ effects c
 pub fn (rt: mut EngineRuntime)->tick_poll_cycle(srv: mut NetServer) {
-    rt->tick_pending_pre_exec_compensates(mut srv)
+    rt->run_pending_pre_exec_compensates(mut srv, null, true)
     rt->tick_pending_finalizations(mut srv)
     rt->tick_execution_timeouts(mut srv)
     rt->tick_agent_queues_after_compensate(mut srv)
@@ -1973,7 +1999,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
         source_id,
     )
     if pre_pend != null {
-        rt->tick_pending_pre_exec_compensates(mut srv)
+        rt->run_pending_pre_exec_compensates(mut srv, pre_pend.exec_id, false)
         let still_pend: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
             agent.id,
             source_id,
@@ -2033,7 +2059,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
             enq.existing_turn != null && enq.existing_turn.state == "starting"
         )
         if match_pend != null {
-            rt->tick_pending_pre_exec_compensates(mut srv)
+            rt->run_pending_pre_exec_compensates(mut srv, match_pend.exec_id, false)
             let retry_enq: QueueEnqueueResult!StoreError = rt.store->enqueue_agent_queue_item(
                 agent.id,
                 source_id,
@@ -2607,7 +2633,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
             source_id,
         )
         if pre_pend != null {
-            rt->tick_pending_pre_exec_compensates(mut srv)
+            rt->run_pending_pre_exec_compensates(mut srv, pre_pend.exec_id, false)
             let still_pend: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
                 agent.id,
                 source_id,
@@ -2655,7 +2681,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
             match_qid,
         )
         if mp != null {
-            rt->tick_pending_pre_exec_compensates(mut srv)
+            rt->run_pending_pre_exec_compensates(mut srv, mp.exec_id, false)
             let ures2_res: SourceIdLookupResult!StoreError = rt.store->lookup_source_id_unified(
                 agent.id,
                 source_id,
