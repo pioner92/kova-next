@@ -265,6 +265,93 @@ test "R1-12 independent RingIdAllocator.new_unique instances never collide acros
     testing::expect(p_alloc_a->verify_cross_domain_allocators_isolated(mut p_alloc_b))
 }
 
+test "R1-12 disjoint explicit with_domain vs automatic new_unique namespaces never collide" {
+    testing::expect(AUTO_DOMAIN_BIT == 9223372036854775808)
+
+    // Explicit manual namespace rejects 0 and any value with high bit set (>= AUTO_DOMAIN_BIT).
+    testing::expect(RingIdAllocator.with_domain(0).error == GpuError.InvalidToken)
+    testing::expect(RingIdAllocator.with_domain(AUTO_DOMAIN_BIT).error == GpuError.InvalidToken)
+    testing::expect(RingIdAllocator.with_domain(AUTO_DOMAIN_BIT + 1).error == GpuError.InvalidToken)
+    testing::expect(RingIdAllocator.with_domain(u64.MAX).error == GpuError.InvalidToken)
+
+    // Upper boundary of manual namespace succeeds cleanly.
+    let max_manual: RingIdAllocator = try RingIdAllocator.with_domain(AUTO_DOMAIN_BIT - 1)
+    testing::expect(
+        max_manual.domain_id == AUTO_DOMAIN_BIT - 1
+        && max_manual.domain_id < AUTO_DOMAIN_BIT
+        && max_manual.next_id == 1,
+    )
+
+    // Internal auto constructor rejects 0, manual IDs, and AUTO_DOMAIN_BIT itself.
+    testing::expect(RingIdAllocator.from_auto_domain(0).error == GpuError.IdExhausted)
+    testing::expect(RingIdAllocator.from_auto_domain(1).error == GpuError.IdExhausted)
+    testing::expect(RingIdAllocator.from_auto_domain(AUTO_DOMAIN_BIT).error == GpuError.IdExhausted)
+
+    // Mix explicit with_domain(1), with_domain(2), and multiple new_unique() allocators in one process!
+    var exp_1: RingIdAllocator = try RingIdAllocator.with_domain(1)
+    var exp_2: RingIdAllocator = try RingIdAllocator.with_domain(2)
+    var auto_1: RingIdAllocator = try RingIdAllocator.new_unique()
+    var auto_2: RingIdAllocator = try RingIdAllocator.new_unique()
+    testing::expect(
+        exp_1.domain_id == 1
+        && exp_2.domain_id == 2
+        && exp_1.domain_id < AUTO_DOMAIN_BIT
+        && exp_2.domain_id < AUTO_DOMAIN_BIT
+        && auto_1.domain_id > AUTO_DOMAIN_BIT
+        && auto_2.domain_id > auto_1.domain_id,
+    )
+
+    // All four allocate ring_id == 1 at epoch == 1, slot == 0, gen == 1; cross-domain ops MUST fail!
+    var r_exp1: FrameRingState = try exp_1->alloc_frame_ring()
+    var r_exp2: FrameRingState = try exp_2->alloc_frame_ring()
+    var r_auto1: FrameRingState = try auto_1->alloc_frame_ring()
+    var r_auto2: FrameRingState = try auto_2->alloc_frame_ring()
+    testing::expect(
+        r_exp1.ring_id == 1 && r_exp2.ring_id == 1 && r_auto1.ring_id == 1 && r_auto2.ring_id == 1,
+    )
+
+    let rec_exp1: FrameCompletionReceipt = try r_exp1->submit_verified_frame(1, false)
+    let rec_exp2: FrameCompletionReceipt = try r_exp2->submit_verified_frame(1, false)
+    let rec_auto1: FrameCompletionReceipt = try r_auto1->submit_verified_frame(1, false)
+    let rec_auto2: FrameCompletionReceipt = try r_auto2->submit_verified_frame(1, false)
+
+    // 100% cross-domain rejection between explicit and automatic allocators (and across pairs).
+    testing::expect(r_exp1->complete_frame(rec_auto1).error == GpuError.InvalidToken)
+    testing::expect(r_exp1->complete_frame(rec_auto2).error == GpuError.InvalidToken)
+    testing::expect(r_exp2->complete_frame(rec_auto1).error == GpuError.InvalidToken)
+    testing::expect(r_auto1->complete_frame(rec_exp1).error == GpuError.InvalidToken)
+    testing::expect(r_auto1->complete_frame(rec_exp2).error == GpuError.InvalidToken)
+    testing::expect(r_auto2->complete_frame(rec_exp1).error == GpuError.InvalidToken)
+    testing::expect(r_auto1->complete_frame(rec_auto2).error == GpuError.InvalidToken)
+    testing::expect(r_exp1->complete_frame(rec_exp2).error == GpuError.InvalidToken)
+    testing::expect(
+        r_exp1.is_slot_busy(0)
+        && r_exp2.is_slot_busy(0)
+        && r_auto1.is_slot_busy(0)
+        && r_auto2.is_slot_busy(0),
+    )
+
+    // Cross-domain abort between explicit and automatic ring returns token and succeeds on true owner.
+    testing::expect(r_exp1->verify_two_ring_abort_recovery(mut r_auto1))
+    testing::expect(r_auto2->verify_two_ring_abort_recovery(mut r_exp2))
+
+    // Drain each ring cleanly with its own receipt.
+    try r_exp1->complete_frame(rec_exp1)
+    try r_exp2->complete_frame(rec_exp2)
+    try r_auto1->complete_frame(rec_auto1)
+    try r_auto2->complete_frame(rec_auto2)
+    testing::expect(
+        r_exp1.in_flight_count() == 0
+        && r_exp2.in_flight_count() == 0
+        && r_auto1.in_flight_count() == 0
+        && r_auto2.in_flight_count() == 0,
+    )
+
+    // Exercise the Z3+cvc5 explicit-vs-auto disjointness theorem across boundary values.
+    testing::expect(verify_explicit_and_auto_domains_disjoint(1, AUTO_DOMAIN_BIT + 1))
+    testing::expect(verify_explicit_and_auto_domains_disjoint(AUTO_DOMAIN_BIT - 1, u64.MAX))
+}
+
 test "R1-12 & R3-05 cross-ring recovery, stale-gen rejection, RingIdAllocator, and drained reset_frame_ring" {
     var ring_alloc: RingIdAllocator = try RingIdAllocator.with_domain(500)
     testing::expect(ring_alloc.domain_id == 500 && ring_alloc.next_id == 1)

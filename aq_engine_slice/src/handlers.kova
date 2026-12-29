@@ -33,6 +33,7 @@ pub struct PendingPreExecCompensate {
     pub turn_id: String,
     pub queue_item_id: ?String,
     pub agent_id: String,
+    pub source_id: ?String,
     pub has_queue_followup: bool,
     pub retry_count: u32,
     pub retry_after_wall_ms: u64,
@@ -311,6 +312,82 @@ pub fn (rt: EngineRuntime).has_pending_pre_exec_compensate_for_queue(qid: String
 }
 
 //@ effects c
+pub fn (rt: EngineRuntime).find_pending_pre_exec_compensate_for_source(
+    agent_id: String,
+    source_id: String,
+) ?PendingPreExecCompensate {
+    var i: usize = 0
+    for i < rt.pending_pre_exec_compensates.len() {
+        let cur: PendingPreExecCompensate = rt.pending_pre_exec_compensates[i]
+        if (
+            cur.is_turn
+            && cur.agent_id == agent_id
+            && cur.source_id != null
+            && cur.source_id == source_id
+        ) {
+            return PendingPreExecCompensate{
+                is_turn: cur.is_turn,
+                exec_id: cur.exec_id.clone(),
+                turn_id: cur.turn_id.clone(),
+                queue_item_id: cur.queue_item_id.clone(),
+                agent_id: cur.agent_id.clone(),
+                source_id: cur.source_id.clone(),
+                has_queue_followup: cur.has_queue_followup,
+                retry_count: cur.retry_count,
+                retry_after_wall_ms: cur.retry_after_wall_ms,
+                retry_after_mono_ms: cur.retry_after_mono_ms,
+                last_error: cur.last_error.clone(),
+                is_terminal_fail: cur.is_terminal_fail,
+                failed_at_ms: cur.failed_at_ms,
+                persist_attempts: cur.persist_attempts,
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).find_pending_pre_exec_compensate_for_turn_or_queue(
+    agent_id: String,
+    turn_id: ?String,
+    queue_item_id: ?String,
+) ?PendingPreExecCompensate {
+    var i: usize = 0
+    for i < rt.pending_pre_exec_compensates.len() {
+        let cur: PendingPreExecCompensate = rt.pending_pre_exec_compensates[i]
+        if cur.is_turn && cur.agent_id == agent_id {
+            let match_turn: bool = turn_id != null && cur.turn_id == turn_id
+            let match_q: bool = (
+                queue_item_id != null
+                && cur.queue_item_id != null
+                && cur.queue_item_id == queue_item_id
+            )
+            if match_turn || match_q {
+                return PendingPreExecCompensate{
+                    is_turn: cur.is_turn,
+                    exec_id: cur.exec_id.clone(),
+                    turn_id: cur.turn_id.clone(),
+                    queue_item_id: cur.queue_item_id.clone(),
+                    agent_id: cur.agent_id.clone(),
+                    source_id: cur.source_id.clone(),
+                    has_queue_followup: cur.has_queue_followup,
+                    retry_count: cur.retry_count,
+                    retry_after_wall_ms: cur.retry_after_wall_ms,
+                    retry_after_mono_ms: cur.retry_after_mono_ms,
+                    last_error: cur.last_error.clone(),
+                    is_terminal_fail: cur.is_terminal_fail,
+                    failed_at_ms: cur.failed_at_ms,
+                    persist_attempts: cur.persist_attempts,
+                }
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+//@ effects c
 pub fn (rt: mut EngineRuntime)->upsert_pending_pre_exec_compensate(
     entry: PendingPreExecCompensate,
 ) {
@@ -320,6 +397,7 @@ pub fn (rt: mut EngineRuntime)->upsert_pending_pre_exec_compensate(
         turn_id: entry.turn_id.clone(),
         queue_item_id: entry.queue_item_id.clone(),
         agent_id: entry.agent_id.clone(),
+        source_id: entry.source_id.clone(),
         has_queue_followup: entry.has_queue_followup,
         retry_count: entry.retry_count,
         retry_after_wall_ms: entry.retry_after_wall_ms,
@@ -1812,6 +1890,7 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
                     turn_id: "",
                     queue_item_id: null,
                     agent_id: agent_id.clone(),
+                    source_id: null,
                     has_queue_followup: false,
                     retry_count: 0,
                     retry_after_wall_ms: 0,

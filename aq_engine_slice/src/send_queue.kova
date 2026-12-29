@@ -76,6 +76,12 @@ pub enum QueueDeliveryAction implements std::Equality {
     RejectBudgetReached,
 }
 
+pub enum SourceIdDedupVerdict implements std::Equality {
+    ProceedFresh,
+    AllowDurableDedup,
+    RejectCompensationPending,
+}
+
 /// Pure verified per-agent queue capacity, single-active-claim, and FIFO sequence tracker.
 /// Every transition is total (zero caller obligations -> audit=0) and inductively preserves
 /// `active_count <= 1`, `queued_count <= max_cap`, and `next_claim_seq <= next_enqueue_seq`.
@@ -756,6 +762,83 @@ pub fn should_migrate_legacy_queued_to_paused(
     retry_count: u32,
 ) bool {
     return has_unrecovered_failure && status == QueueItemStatus.Queued && retry_count == 0
+}
+
+/// Causal turn ordering comparator (R4-04): returns `true` iff candidate turn `cand` is strictly
+/// later than `best` using ONLY durable causal order (`journal_events.seq`, falling back to
+/// SQLite `turns.rowid`), NEVER wall-clock timestamps.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (cand_seq > 0 && best_seq > 0 && cand_seq > best_seq) ==> result
+//@ ensures (cand_seq > 0 && best_seq > 0 && cand_seq < best_seq) ==> !result
+//@ ensures (cand_seq > 0 && best_seq > 0 && cand_seq == best_seq) ==> (result <==> cand_rowid > best_rowid)
+//@ ensures (cand_seq == 0 || best_seq == 0) ==> (result <==> cand_rowid > best_rowid)
+pub fn is_causally_later_turn(cand_seq: u64, cand_rowid: i64, best_seq: u64, best_rowid: i64) bool {
+    if cand_seq > 0 && best_seq > 0 {
+        if cand_seq != best_seq {
+            return cand_seq > best_seq
+        }
+    }
+    return cand_rowid > best_rowid
+}
+
+/// Causal per-item migration decision for legacy pre-`paused` SQLite profiles (R4-04 + R8-05).
+/// - Post-`paused` databases (`db_has_paused_markers == true`, e.g. containing `'paused'` rows or
+///   `queue_paused`/`queue_resumed` journal events) NEVER migrate `'queued'` items.
+/// - Only `'queued'` items with `retry_count == 0` on an agent with an unrecovered causal failure
+///   (determined via `journal_events.seq` / `turns.rowid`, NEVER wall-clock timestamps) are eligible.
+/// - When `item_enq_seq > 0 && failure_cutoff_seq > 0 && item_enq_seq > failure_cutoff_seq`, the
+///   item was explicitly submitted AFTER the causal failure/cutoff and stays `'queued'`.
+/// - Otherwise (item preceded/overlapped the failure, or journal seq is absent/uncertain), migrate
+///   conservatively to `'paused'`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures db_has_paused_markers ==> !result
+//@ ensures (!has_unrecovered_failure || status != QueueItemStatus.Queued || retry_count > 0) ==> !result
+//@ ensures (!db_has_paused_markers && has_unrecovered_failure && status == QueueItemStatus.Queued && retry_count == 0 && item_enq_seq > 0 && failure_cutoff_seq > 0 && item_enq_seq > failure_cutoff_seq) ==> !result
+//@ ensures (!db_has_paused_markers && has_unrecovered_failure && status == QueueItemStatus.Queued && retry_count == 0 && (item_enq_seq == 0 || failure_cutoff_seq == 0 || item_enq_seq <= failure_cutoff_seq)) ==> result
+pub fn should_migrate_legacy_item_causal(
+    db_has_paused_markers: bool,
+    has_unrecovered_failure: bool,
+    item_enq_seq: u64,
+    failure_cutoff_seq: u64,
+    status: QueueItemStatus,
+    retry_count: u32,
+) bool {
+    if db_has_paused_markers {
+        return false
+    }
+    if !should_migrate_legacy_queued_to_paused(has_unrecovered_failure, status, retry_count) {
+        return false
+    }
+    if item_enq_seq > 0 && failure_cutoff_seq > 0 && item_enq_seq > failure_cutoff_seq {
+        return false
+    }
+    return true
+}
+
+/// R1-07: Never acknowledge a `source_id` match as durable `200` success while its provisional
+/// pre-exec rollback is pending compensation or the matched turn row is still in `'starting'`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (has_pending_compensate || matched_turn_is_starting) ==> result == SourceIdDedupVerdict.RejectCompensationPending
+//@ ensures (!has_pending_compensate && !matched_turn_is_starting && has_durable_match) ==> result == SourceIdDedupVerdict.AllowDurableDedup
+//@ ensures (!has_pending_compensate && !matched_turn_is_starting && !has_durable_match) ==> result == SourceIdDedupVerdict.ProceedFresh
+pub fn decide_source_id_dedup(
+    has_pending_compensate: bool,
+    matched_turn_is_starting: bool,
+    has_durable_match: bool,
+) SourceIdDedupVerdict {
+    if has_pending_compensate || matched_turn_is_starting {
+        return SourceIdDedupVerdict.RejectCompensationPending
+    }
+    if has_durable_match {
+        return SourceIdDedupVerdict.AllowDurableDedup
+    }
+    return SourceIdDedupVerdict.ProceedFresh
 }
 
 /// Only a confirmed pre-exec failure (`DefinitePreExecFailure`) may enter the retry/fail path.

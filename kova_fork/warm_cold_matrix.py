@@ -457,8 +457,17 @@ class MatrixHarness:
             raise MatrixCheckError(f"[{tracker.id}:{step_name}] " + "; ".join(errors))
         return outcome
 
-    def clang_compile_obj(self, src: Path, obj: Path, *, objc: bool = False) -> None:
+    def clang_compile_obj(
+        self,
+        src: Path,
+        obj: Path,
+        *,
+        objc: bool = False,
+        extra_flags: list[str] | None = None,
+    ) -> None:
         cmd = ["clang", "-O2"]
+        if extra_flags:
+            cmd.extend(extra_flags)
         if objc:
             cmd.append("-fobjc-arc")
         cmd.extend(["-c", str(src), "-o", str(obj)])
@@ -1218,7 +1227,7 @@ def case_m05_mixed_c_objc_archive_lazy_c(h: MatrixHarness, tracker: CaseTracker)
         lib_dir.mkdir()
         obj_dir.mkdir()
 
-        def build_mixed_archive(cat_tag: str) -> None:
+        def build_mixed_archive(cat_tag: str, lto_flags: list[str] | None = None) -> None:
             cat_m = obj_dir / "cat.m"
             used_m = obj_dir / "used_c.m"
             unused_c = obj_dir / "unused_dup.c"
@@ -1267,9 +1276,9 @@ int32_t m05_used_helper(void) { return 42; }
 int32_t m05_dup_sym(void) { return 9999; }
 """,
             )
-            h.clang_compile_obj(cat_m, obj_dir / "cat.o", objc=True)
-            h.clang_compile_obj(used_m, obj_dir / "used_c.o", objc=True)
-            h.clang_compile_obj(unused_c, obj_dir / "unused_dup.o", objc=False)
+            h.clang_compile_obj(cat_m, obj_dir / "cat.o", objc=True, extra_flags=lto_flags)
+            h.clang_compile_obj(used_m, obj_dir / "used_c.o", objc=True, extra_flags=lto_flags)
+            h.clang_compile_obj(unused_c, obj_dir / "unused_dup.o", objc=False, extra_flags=lto_flags)
             h.make_static_archive(
                 lib_dir / "libm05_mixed.a",
                 [obj_dir / "cat.o", obj_dir / "used_c.o", obj_dir / "unused_dup.o"],
@@ -1404,7 +1413,7 @@ int32_t m05_dup_sym(void) { return 5678; }
         w2 = h.build_warm(pkg, warm_cache, extra_env=env_lib)
         c2_dir = base / "cold_2"
         c2 = h.build_cold(pkg, cold_cache, c2_dir, extra_env=env_lib)
-        h.diff_step(
+        out2 = h.diff_step(
             tracker,
             step_name="mixed_archive_auto_mode_local_edit",
             warm_bin=warm_bin,
@@ -1419,9 +1428,53 @@ int32_t m05_dup_sym(void) { return 5678; }
             expect_rebuild=True,
         )
 
+        # Mutation 3 (R8-01): Full LTO (-flto) mixed archive retains category and excludes unused C LTO object
+        ino3 = file_inode(warm_bin)
+        build_mixed_archive("M05_FLTO", lto_flags=["-flto"])
+        w3 = h.build_warm(pkg, warm_cache, extra_env=env_lib)
+        c3_dir = base / "cold_3"
+        c3 = h.build_cold(pkg, cold_cache, c3_dir, extra_env=env_lib)
+        out3 = h.diff_step(
+            tracker,
+            step_name="mixed_archive_r801_full_lto",
+            warm_bin=warm_bin,
+            cold_bin=c3_dir / "m05_app",
+            warm_build_ms=w3.duration_ms,
+            cold_build_ms=c3.duration_ms,
+            expected_stdout="M05_FLTO[M3]:42:5678\n",
+            expected_rc=0,
+            prev_outcome=out2,
+            expect_change=True,
+            prev_inode=ino3,
+            expect_rebuild=True,
+        )
+
+        # Mutation 4 (R8-01): ThinLTO (-flto=thin) mixed archive retains category and excludes unused C LTO object
+        ino4 = file_inode(warm_bin)
+        build_mixed_archive("M05_THIN", lto_flags=["-flto=thin"])
+        w4 = h.build_warm(pkg, warm_cache, extra_env=env_lib)
+        c4_dir = base / "cold_4"
+        c4 = h.build_cold(pkg, cold_cache, c4_dir, extra_env=env_lib)
+        h.diff_step(
+            tracker,
+            step_name="mixed_archive_r801_thin_lto",
+            warm_bin=warm_bin,
+            cold_bin=c4_dir / "m05_app",
+            warm_build_ms=w4.duration_ms,
+            cold_build_ms=c4.duration_ms,
+            expected_stdout="M05_THIN[M3]:42:5678\n",
+            expected_rc=0,
+            prev_outcome=out3,
+            expect_change=True,
+            prev_inode=ino4,
+            expect_rebuild=True,
+        )
+
 
 def case_m06_unrelated_objc_archive_isolation(h: MatrixHarness, tracker: CaseTracker) -> None:
-    """M06 (R5-01): [c] objc_libs = ["catlib"] + unrelated [c] libs = ["other_objc_dup"]."""
+    """M06 (R5-01, R7-01, R7-04): Unrelated ObjC archive outside [c] libs/objc_libs stays isolated,
+    while ordinary [c] libs retain BOTH categories and NSClassFromString classes independently of
+    [c] objc_libs, and native -Wl,-ObjC / -Wl,-all_load coordinate cleanly."""
     with tempfile.TemporaryDirectory(prefix="kova_wc_m06_") as td:
         base = Path(td)
         pkg = base / "m06_app"
@@ -1472,6 +1525,67 @@ int32_t m06_call_cat(void) {
                 [obj_dir / "cat_impl.o", obj_dir / "cat_caller.o"],
             )
 
+        def build_r701_ordinary_libs(cat2_val: int, cls_val: int) -> None:
+            cat2_m = obj_dir / "cat2.m"
+            cls_m = obj_dir / "dyncls.m"
+            caller2_m = obj_dir / "caller2.m"
+            write_text(
+                cat2_m,
+                f"""#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaM06Cat2)
+- (int32_t)kova_m06_cat2_val;
+@end
+@implementation NSString (KovaM06Cat2)
+- (int32_t)kova_m06_cat2_val {{ return {cat2_val}; }}
+@end
+""",
+            )
+            write_text(
+                cls_m,
+                f"""#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface KovaM06DynClass : NSObject
++ (int32_t)m06_cls_val;
+@end
+@implementation KovaM06DynClass
++ (int32_t)m06_cls_val {{ return {cls_val}; }}
+@end
+""",
+            )
+            write_text(
+                caller2_m,
+                """#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaM06Cat2)
+- (int32_t)kova_m06_cat2_val;
+@end
+@interface KovaM06DynClass : NSObject
++ (int32_t)m06_cls_val;
+@end
+int32_t m06_call_cat2_and_cls(void) {
+    @autoreleasepool {
+        NSString *s = @"m06";
+        int32_t c2 = [s respondsToSelector:@selector(kova_m06_cat2_val)] ? [s kova_m06_cat2_val] : 0;
+        Class cls = NSClassFromString(@"KovaM06DynClass");
+        int32_t cv = cls != Nil ? [cls m06_cls_val] : 0;
+        return c2 + cv;
+    }
+}
+""",
+            )
+            h.clang_compile_obj(cat2_m, obj_dir / "cat2.o", objc=True)
+            h.clang_compile_obj(cls_m, obj_dir / "dyncls.o", objc=True)
+            h.clang_compile_obj(caller2_m, obj_dir / "caller2.o", objc=True)
+            h.make_static_archive(
+                lib_dir / "libcat2_ordinary.a",
+                [obj_dir / "cat2.o", obj_dir / "caller2.o"],
+            )
+            h.make_static_archive(
+                lib_dir / "libdyncls_ordinary.a",
+                [obj_dir / "dyncls.o"],
+            )
+
         def build_other_objc_dup(other_val: int) -> None:
             other_used = obj_dir / "other_used.c"
             other_cls_dup = obj_dir / "other_unused_cls_dup.m"
@@ -1517,6 +1631,7 @@ int32_t m06_dup_cat(void) { return 9992; }
             )
 
         build_catlib(17)
+        build_r701_ordinary_libs(13, 103)
         build_other_objc_dup(33)
 
         write_text(
@@ -1530,6 +1645,7 @@ int32_t m06_dup_cat(void) { return 222; }
             pkg / "c.h",
             """#include <stdint.h>
 int32_t m06_call_cat(void);
+int32_t m06_call_cat2_and_cls(void);
 int32_t m06_other_used(void);
 int32_t m06_dup_cls(void);
 int32_t m06_dup_cat(void);
@@ -1542,7 +1658,7 @@ version = "0.1.0"
 
 [c]
 sources = ["local_dups.c"]
-libs = ["catlib", "other_objc_dup"]
+libs = ["catlib", "cat2_ordinary", "dyncls_ordinary"]
 objc_libs = ["catlib"]
 frameworks = ["Foundation"]
 """,
@@ -1558,6 +1674,11 @@ fn call_cat() i32 {
     return c::m06_call_cat()
 }
 
+#c(thread_bound)
+fn call_r701() i32 {
+    return c::m06_call_cat2_and_cls()
+}
+
 #c(never_blocks)
 fn call_rest() i32 {
     return c::m06_other_used() + c::m06_dup_cls() + c::m06_dup_cat()
@@ -1565,47 +1686,50 @@ fn call_rest() i32 {
 
 fn main(io: std::Io) !std::IoError {
     let a: i32 = call_cat()
+    let r: i32 = call_r701()
     let b: i32 = call_rest()
-    try stdout::print("${a}:${b}\\n", io)
+    try stdout::print("${a}:${r}:${b}\\n", io)
 }
 """,
         )
 
-        env_lib = {"LIBRARY_PATH": str(lib_dir)}
+        # Unrelated colliding ObjC archive passed OUTSIDE [c] libs/objc_libs via CC
+        env_r501: dict[str, str | None] = {
+            "LIBRARY_PATH": str(lib_dir),
+            "CC": f"clang -Wl,{lib_dir / 'libother_objc_dup.a'}",
+        }
         warm_bin = pkg / "kova-out" / "release" / "m06_app"
 
-        # Baseline
-        w0 = h.build_warm(pkg, warm_cache, extra_env=env_lib)
+        # Step 0 (R5-01 + R7-01): catlib (17) + ordinary cat2+cls (116) + unrelated archive isolated (366)
+        w0 = h.build_warm(pkg, warm_cache, extra_env=env_r501)
         c0_dir = base / "cold_0"
-        c0 = h.build_cold(pkg, cold_cache, c0_dir, extra_env=env_lib)
+        c0 = h.build_cold(pkg, cold_cache, c0_dir, extra_env=env_r501)
         out0 = h.diff_step(
             tracker,
-            step_name="scoped_objc_isolation_baseline",
+            step_name="scoped_objc_isolation_and_r701_baseline",
             warm_bin=warm_bin,
             cold_bin=c0_dir / "m06_app",
             warm_build_ms=w0.duration_ms,
             cold_build_ms=c0.duration_ms,
-            expected_stdout="17:366\n",
+            expected_stdout="17:116:366\n",
             expected_rc=0,
         )
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env_lib)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
 
-        # Mutation 1: update category return value in libcatlib.a (17 -> 29)
+        # Mutation 1: update catlib (17->29) and ordinary cat2+cls (13+103 -> 19+200 = 219)
         ino1 = file_inode(warm_bin)
         build_catlib(29)
-        w1 = h.build_warm(pkg, warm_cache, extra_env=env_lib)
+        build_r701_ordinary_libs(19, 200)
+        w1 = h.build_warm(pkg, warm_cache, extra_env=env_r501)
         c1_dir = base / "cold_1"
-        c1 = h.build_cold(pkg, cold_cache, c1_dir, extra_env=env_lib)
+        c1 = h.build_cold(pkg, cold_cache, c1_dir, extra_env=env_r501)
         out1 = h.diff_step(
             tracker,
-            step_name="mutate_catlib_category",
+            step_name="mutate_catlib_and_r701_ordinary_libs",
             warm_bin=warm_bin,
             cold_bin=c1_dir / "m06_app",
             warm_build_ms=w1.duration_ms,
             cold_build_ms=c1.duration_ms,
-            expected_stdout="29:366\n",
+            expected_stdout="29:219:366\n",
             expected_rc=0,
             prev_outcome=out0,
             expect_change=True,
@@ -1613,26 +1737,63 @@ fn main(io: std::Io) !std::IoError {
             expect_rebuild=True,
         )
 
-        # Mutation 2: update used C member in libother_objc_dup.a (33 -> 44) keeping colliding ObjC members
+        # Mutation 2: update used C member in unrelated libother_objc_dup.a (33 -> 44) keeping colliding ObjC members
         ino2 = file_inode(warm_bin)
         build_other_objc_dup(44)
-        w2 = h.build_warm(pkg, warm_cache, extra_env=env_lib)
+        w2 = h.build_warm(pkg, warm_cache, extra_env=env_r501)
         c2_dir = base / "cold_2"
-        c2 = h.build_cold(pkg, cold_cache, c2_dir, extra_env=env_lib)
-        h.diff_step(
+        c2 = h.build_cold(pkg, cold_cache, c2_dir, extra_env=env_r501)
+        out2 = h.diff_step(
             tracker,
             step_name="mutate_unrelated_other_objc_dup",
             warm_bin=warm_bin,
             cold_bin=c2_dir / "m06_app",
             warm_build_ms=w2.duration_ms,
             cold_build_ms=c2.duration_ms,
-            expected_stdout="29:377\n",
+            expected_stdout="29:219:377\n",
             expected_rc=0,
             prev_outcome=out1,
             expect_change=True,
             prev_inode=ino2,
             expect_rebuild=True,
         )
+
+        # Step 3 (R7-04): Native -Wl,-ObjC and -Wl,-all_load coordinate without duplicate symbols
+        # (using clean non-colliding other_used.o so -ObjC/-all_load itself does not collide on local_dups)
+        write_text(
+            pkg / "local_dups.c",
+            """#include <stdint.h>
+int32_t m06_other_used(void) { return 55; }
+int32_t m06_dup_cls(void) { return 111; }
+int32_t m06_dup_cat(void) { return 222; }
+""",
+        )
+        for r704_idx, (r704_name, r704_flag) in enumerate(
+            [("r704_native_wl_objc", "-Wl,-ObjC"), ("r704_native_wl_all_load", "-Wl,-all_load")],
+            start=3,
+        ):
+            env_r704: dict[str, str | None] = {
+                "LIBRARY_PATH": str(lib_dir),
+                "CC": f"clang {r704_flag}",
+            }
+            ino_r = file_inode(warm_bin)
+            wr = h.build_warm(pkg, warm_cache, extra_env=env_r704)
+            cr_dir = base / f"cold_{r704_idx}"
+            cr = h.build_cold(pkg, cold_cache, cr_dir, extra_env=env_r704)
+            out2 = h.diff_step(
+                tracker,
+                step_name=r704_name,
+                warm_bin=warm_bin,
+                cold_bin=cr_dir / "m06_app",
+                warm_build_ms=wr.duration_ms,
+                cold_build_ms=cr.duration_ms,
+                expected_stdout="29:219:388\n",
+                expected_rc=0,
+                prev_outcome=out2 if r704_idx == 3 else None,
+                expect_change=(r704_idx == 3),
+                prev_inode=ino_r,
+                expect_rebuild=True,
+            )
 
 
 def _setup_dylib_vs_static_objc_fixture(
@@ -1842,6 +2003,46 @@ def case_m07_split_and_joined_linker_flags_dylib_first(
                 prev_outcome=prev_out,
                 expect_change=True,
                 prev_inode=ino_prev,
+                expect_rebuild=True,
+            )
+
+        # R8-02: @response_file mutated in-place (static-first 17 -> dylib-first 200)
+        rsp_path = base / "link_args.rsp"
+        rsp_cc = f"clang @{rsp_path}"
+        for rsp_idx, (rsp_step, rsp_body, rsp_want) in enumerate(
+            [
+                ("response_file_r802_static_first", f"-L{dir_a}\n-L{dir_dylib}\n", "17\n"),
+                ("response_file_r802_mutated_dylib_first", f"-L{dir_dylib}\n-L{dir_a}\n", "200\n"),
+            ],
+            start=len(flag_steps) + 1,
+        ):
+            write_text(rsp_path, rsp_body)
+            env_rsp: dict[str, str | None] = {"CC": rsp_cc, "LIBRARY_PATH": None}
+            ino_rsp = file_inode(warm_bin)
+            wr = h.build_warm(pkg, warm_cache, extra_env=env_rsp)
+            cr_dir = base / f"cold_{rsp_idx}"
+            cr = h.build_cold(pkg, cold_cache, cr_dir, extra_env=env_rsp)
+            ref_rsp = h.link_native_clang_ref(
+                ref_main_c,
+                base / f"ref_{rsp_idx}",
+                cc_str=rsp_cc,
+                lib_name="kova_m07",
+                extra_env={"LIBRARY_PATH": None},
+                objc_flag=True,
+            )
+            prev_out = h.diff_step(
+                tracker,
+                step_name=rsp_step,
+                warm_bin=warm_bin,
+                cold_bin=cr_dir / "m07_app",
+                ref_bin=ref_rsp,
+                warm_build_ms=wr.duration_ms,
+                cold_build_ms=cr.duration_ms,
+                expected_stdout=rsp_want,
+                expected_rc=0,
+                prev_outcome=prev_out,
+                expect_change=True,
+                prev_inode=ino_rsp,
                 expect_rebuild=True,
             )
 

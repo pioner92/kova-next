@@ -22,6 +22,11 @@ import std
 /// Sentinel slot index indicating an empty freelist or absent link (`u32.MAX`).
 pub const SLOT_NONE: u32 = 4294967295
 
+/// High bit (`1 << 63` = `0x8000_0000_0000_0000`) strictly partitioning the 64-bit `domain_id` space:
+/// - Explicit manual domains (`OwnerIdAllocator.with_domain`): `[1 ..< AUTO_DOMAIN_BIT]` (bit 63 == 0).
+/// - Automatic process-unique domains (`OwnerIdAllocator.new_unique`): `(AUTO_DOMAIN_BIT ..= u64.MAX]` (bit 63 == 1).
+pub const AUTO_DOMAIN_BIT: u64 = 9223372036854775808
+
 /// Errors returned by `OwnerIdAllocator` when the domain ID is invalid or the 64-bit owner ID space is exhausted.
 pub enum SlotError implements std::Error, std::Equality {
     IdExhausted,
@@ -35,19 +40,39 @@ pub struct OwnerIdAllocator implements std::Equality {
     pub next_id: u64,
 }
 
-/// Constructs a fresh pure `OwnerIdAllocator` bound to an explicit non-zero `domain_id`,
-/// starting at `next_id = 1` (never issuing `0`).
+/// Constructs a fresh pure `OwnerIdAllocator` bound to an explicit manual `domain_id` in
+/// `[1 ..< AUTO_DOMAIN_BIT]` (`bit 63 == 0`), starting at `next_id = 1` (never issuing `0`).
 ///
-/// Returns `SlotError.InvalidDomain` if `domain_id == 0`. For automatic process-unique domains
-/// across independent allocator instances, call `OwnerIdAllocator.new_unique()`.
+/// Returns `SlotError.InvalidDomain` if `domain_id == 0` or `domain_id >= AUTO_DOMAIN_BIT`
+/// (the high-bit namespace is reserved exclusively for `OwnerIdAllocator.new_unique()`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures domain_id == 0 ==> result.error == SlotError.InvalidDomain
-//@ ensures domain_id > 0 ==> (result.error == null && result.domain_id == domain_id && result.next_id == 1)
+//@ ensures (domain_id == 0 || domain_id >= AUTO_DOMAIN_BIT) ==> result.error == SlotError.InvalidDomain
+//@ ensures (domain_id >= 1 && domain_id < AUTO_DOMAIN_BIT) ==> (result.error == null && result.domain_id == domain_id && result.domain_id >= 1 && result.domain_id < AUTO_DOMAIN_BIT && result.next_id == 1)
+//@ ensures result.error == null ==> (result.domain_id >= 1 && result.domain_id < AUTO_DOMAIN_BIT)
 pub fn OwnerIdAllocator.with_domain(domain_id: u64) OwnerIdAllocator!SlotError {
-    if domain_id == 0 {
+    if domain_id == 0 || domain_id >= AUTO_DOMAIN_BIT {
         return SlotError.InvalidDomain
+    }
+    return OwnerIdAllocator{ domain_id: domain_id, next_id: 1 }
+}
+
+/// Internal pure constructor for automatic process-unique domains (`domain_id > AUTO_DOMAIN_BIT`,
+/// bit 63 == 1) allocated by `OwnerIdAllocator.new_unique()`.
+///
+/// Returns `SlotError.IdExhausted` if `domain_id <= AUTO_DOMAIN_BIT` (including `0` on counter
+/// exhaustion or any manual-namespace value), statically guaranteeing strict disjointness from
+/// `OwnerIdAllocator.with_domain()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures domain_id <= AUTO_DOMAIN_BIT ==> result.error == SlotError.IdExhausted
+//@ ensures domain_id > AUTO_DOMAIN_BIT ==> (result.error == null && result.domain_id == domain_id && result.domain_id > AUTO_DOMAIN_BIT && result.domain_id >= AUTO_DOMAIN_BIT && result.next_id == 1)
+//@ ensures result.error == null ==> (result.domain_id > AUTO_DOMAIN_BIT && result.domain_id >= AUTO_DOMAIN_BIT)
+fn OwnerIdAllocator.from_auto_domain(domain_id: u64) OwnerIdAllocator!SlotError {
+    if domain_id <= AUTO_DOMAIN_BIT {
+        return SlotError.IdExhausted
     }
     return OwnerIdAllocator{ domain_id: domain_id, next_id: 1 }
 }
@@ -554,5 +579,50 @@ pub fn (alloc_a: mut OwnerIdAllocator)->verify_cross_domain_tables_isolated(
         && hb.is_valid_in(st_b, g_b, o_b)
         && st_a.live_count == 1
         && st_b.live_count == 1
+    )
+}
+
+/// Machine-checked R1-12 namespace-disjointness proof: ANY explicit allocator from
+/// `with_domain(manual_dom)` (`1 <= manual_dom < AUTO_DOMAIN_BIT`) and ANY automatic allocator
+/// from `from_auto_domain(auto_dom)` (`auto_dom > AUTO_DOMAIN_BIT`) ALWAYS receive strictly
+/// disjoint `domain_id`s (`manual.domain_id < AUTO_DOMAIN_BIT < auto.domain_id`), and their
+/// tables (even with identical `owner_id == 1`, `epoch == 1`, `index == 0`, `gen == 1`) NEVER
+/// accept each other's handles on `is_valid_in`, `slot_lookup_index`, or `slot_free`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (manual_dom >= 1 && manual_dom < AUTO_DOMAIN_BIT && auto_dom > AUTO_DOMAIN_BIT && g_m.len() > 0 && g_m.len() == o_m.len() && g_m.len() == n_m.len() && g_m.len() <= SLOT_NONE && g_a.len() > 0 && g_a.len() == o_a.len() && g_a.len() == n_a.len() && g_a.len() <= SLOT_NONE) ==> result
+pub fn verify_explicit_and_auto_domains_disjoint(
+    manual_dom: u64,
+    auto_dom: u64,
+    g_m: mut []u32,
+    o_m: mut []bool,
+    n_m: mut []u32,
+    g_a: mut []u32,
+    o_a: mut []bool,
+    n_a: mut []u32,
+) bool {
+    let m_res: OwnerIdAllocator!SlotError = OwnerIdAllocator.with_domain(manual_dom)
+    let a_res: OwnerIdAllocator!SlotError = OwnerIdAllocator.from_auto_domain(auto_dom)
+    if m_res.error != null || a_res.error != null {
+        return false
+    }
+    var m_alloc: OwnerIdAllocator = m_res
+    var a_alloc: OwnerIdAllocator = a_res
+    if (
+        m_alloc.domain_id >= AUTO_DOMAIN_BIT
+        || a_alloc.domain_id <= AUTO_DOMAIN_BIT
+        || m_alloc.domain_id == a_alloc.domain_id
+    ) {
+        return false
+    }
+    return m_alloc->verify_cross_domain_tables_isolated(
+        mut a_alloc,
+        mut g_m,
+        mut o_m,
+        mut n_m,
+        mut g_a,
+        mut o_a,
+        mut n_a,
     )
 }

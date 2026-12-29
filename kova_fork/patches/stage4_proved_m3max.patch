@@ -1,6 +1,6 @@
 diff -ruN a/src/build_command.kova b/src/build_command.kova
 --- a/src/build_command.kova	2026-12-28 01:21:47
-+++ b/src/build_command.kova	2026-12-29 01:22:15
++++ b/src/build_command.kova	2026-12-29 09:43:54
 @@ -248,6 +248,9 @@
      checks: bool,
      use_packs: bool,
@@ -223,7 +223,7 @@ diff -ruN a/src/build_command.kova b/src/build_command.kova
              "error: use `--internal-wasm-compact` only for a pure Kova `--release --target=browser-wasm` build\n",
 diff -ruN a/src/build_javascript.kova b/src/build_javascript.kova
 --- a/src/build_javascript.kova	2026-12-28 01:21:47
-+++ b/src/build_javascript.kova	2026-12-29 01:22:15
++++ b/src/build_javascript.kova	2026-12-29 09:43:54
 @@ -78,6 +78,7 @@
                      checks: input.checks,
                      use_packs: made.use_packs,
@@ -234,7 +234,7 @@ diff -ruN a/src/build_javascript.kova b/src/build_javascript.kova
              for d in made.snapshot.diags {
 diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
 --- a/src/build_package_c.kova	2026-12-28 01:21:47
-+++ b/src/build_package_c.kova	2026-12-29 01:22:15
++++ b/src/build_package_c.kova	2026-12-29 09:43:54
 @@ -344,6 +344,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
@@ -269,83 +269,300 @@ diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
          target::Os.Macos => {
 diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 --- a/src/c_build/apple_link.kova	2026-12-28 01:21:47
-+++ b/src/c_build/apple_link.kova	2026-12-29 09:41:54
-@@ -2,8 +2,12 @@
++++ b/src/c_build/apple_link.kova	2026-12-29 11:05:29
+@@ -2,9 +2,26 @@
  //! -why_load trace tells us which members actually joined the program.
  
  import std
++import std::crypto
 +import std::fs
++import std::hex
++import std::math
 +import std::path
++import std::random
 +import kova_compiler::host
  import kova_compiler::link
  import kova_compiler::package
++import kova_compiler::store
 +import kova_compiler::target
  
++const STREAM_CHUNK_BYTES: usize = 65536
++const MAX_MACHO_BUFFERED_CMDS: u64 = 1024 * 1024
++const MAX_AR_LONG_NAME_BYTES: u64 = 65536
++const MAX_RESPONSE_FILE_BYTES: usize = 4 * 1024 * 1024
++const MAX_RESPONSE_DEPTH: usize = 16
++const MAX_LOADED_MEMBER_BYTES: u64 = 256 * 1024 * 1024
++const NM_BATCH_SIZE: usize = 64
++
  // Remove the trace from either output stream without dropping warnings or
  // changing line endings. The runtime archive is traced too, but isn't a lib.
-@@ -136,4 +140,999 @@
+ fn load_report(members: mut List<LinkMember>, libs: []package::Clib, bytes: []u8) List<u8> {
+@@ -74,24 +91,137 @@
+     return false
+ }
+ 
+-// Positions are one-based, including the symbol index. Read each library
+-// once, in manifest order; only parse objects named by the trace.
++struct StreamMemberLoc {
++    name: List<u8>,
++    body_off: u64,
++    body_size: u64,
++}
++
++// Positions are one-based, including the symbol index. Stream each library's
++// archive headers once in manifest order and read only the member bodies named
++// by the linker's -why_load trace (avoiding reading multi-hundred-MiB unused members).
+ fn read_loaded_members(members: mut []LinkMember, io: std::Io) {
+     var start: usize = 0
+     for start < members.len() {
+-        let path: String = members[start].archive
++        let archive_path: String = members[start].archive
+         var end: usize = start + 1
+-        for end < members.len() && members[end].archive == path {
++        for end < members.len() && members[end].archive == archive_path {
+             end += 1
+         }
+-        let file: String!std::IoError = package::read_file(path, io)
+-        if file.error == null && file.starts_with("!<arch>\n") {
+-            read_archive_members(mut members[start..<end], file)
+-        }
++        read_loaded_archive_members_stream(archive_path.clone(), mut members[start..<end], io)
+         start = end
+     }
+ }
+ 
++fn read_loaded_archive_members_stream(
++    archive_path: String,
++    members: mut []LinkMember,
++    io: std::Io,
++) {
++    let opened: fs::FileReader!std::IoError = fs::FileReader.open(archive_path, io)
++    if opened.error != null {
++        return
++    }
++    let file: fs::FileReader = own opened
++    let st: fs::Stat!std::IoError = file.stat(io)
++    if st.error != null || st.kind != fs::Kind.File || st.size < 8 {
++        return
++    }
++    let range_res: ArchiveSliceRange!SystemLinkError = resolve_archive_slice_range(
++        file,
++        st.size,
++        archive_path,
++        io,
++    )
++    if range_res.error != null {
++        return
++    }
++    let range: ArchiveSliceRange = range_res
++    let slice_end: u64 = range.start + range.size
++    var index = List<StreamMemberLoc>.new()
++    var cursor: u64 = range.start + 8
++    var hdr = [60]u8.filled(0)
++    for cursor < slice_end {
++        if slice_end - cursor < 60 {
++            break
++        }
++        if file.read_exact_at(cursor, mut hdr[0..], io).error != null {
++            break
++        }
++        if hdr[58] != 96 || hdr[59] != 10 {
++            break
++        }
++        let total_opt: ?u64 = parse_ar_decimal_u64(trim_ar_spaces(hdr[48..<58]))
++        if total_opt == null || total_opt > slice_end - (cursor + 60) {
++            break
++        }
++        let member_total: u64 = total_opt
++        let field: []u8 = trim_ar_spaces(hdr[0..<16])
++        var name_bytes = List<u8>.new()
++        var body_off: u64 = cursor + 60
++        var body_size: u64 = member_total
++        if field.len() >= 3 && field[0] == 35 && field[1] == 49 && field[2] == 47 {
++            let long_opt: ?u64 = parse_ar_decimal_u64(field[3..])
++            if long_opt == null || long_opt > member_total || long_opt > MAX_AR_LONG_NAME_BYTES {
++                break
++            }
++            let long_len = usize(long_opt)
++            var name_buf = List<u8>.filled(long_len, 0)
++            if file.read_exact_at(cursor + 60, mut name_buf[0..<long_len], io).error != null {
++                break
++            }
++            var nlen: usize = 0
++            for nlen < long_len && name_buf[nlen] != 0 {
++                nlen += 1
++            }
++            name_bytes->append(name_buf[0..<nlen])
++            body_off = cursor + 60 + long_opt
++            body_size = member_total - long_opt
++        } else {
++            name_bytes->append(field)
++        }
++        index->push(
++            StreamMemberLoc{ name: own name_bytes, body_off: body_off, body_size: body_size },
++        )
++        let member_end: u64 = cursor + 60 + member_total
++        let rel_end: u64 = member_end - range.start
++        if rel_end % 2 != 0 && member_end < slice_end {
++            cursor = member_end + 1
++        } else {
++            cursor = member_end
++        }
++    }
++    for i in 0..<members.len() {
++        let member: mut LinkMember = mut members[i]
++        let position: ?usize = member.position
++        let lo: usize
++        let hi: usize
++        if position == null {
++            lo = 0
++            hi = index.len()
++        } else if position <= index.len() {
++            lo = position - 1
++            hi = position
++        } else {
++            continue
++        }
++        for j in lo..<hi {
++            let row: StreamMemberLoc = index[j]
++            let name = String.over(row.name)
++            if name == member.name || name == "${member.name}/" {
++                if row.body_size <= MAX_LOADED_MEMBER_BYTES {
++                    let sz = usize(row.body_size)
++                    var body = List<u8>.filled(sz, 0)
++                    if file.read_exact_at(row.body_off, mut body[0..<sz], io).error == null {
++                        member->read_definitions(body)
++                    }
++                }
++                break
++            }
++        }
++    }
++}
++
+ fn read_archive_members(members: mut []LinkMember, file: []u8) {
+     var index = List<link::ArMember>.new()
+     var offset: usize = 8
+@@ -136,4 +266,2010 @@
              member.symbols->push(String.over(symbol.name(body)).clone())
          }
      }
 +}
 +
-+fn cstr16(bytes: []u8) String {
++// OPT-05: Zero-allocation borrowed NUL-trimmed slice over 16-byte Mach-O names.
++fn cstr16_slice(bytes: []u8) []u8 in bytes {
 +    var n: usize = 0
 +    for n < bytes.len() && bytes[n] != 0 {
 +        n += 1
 +    }
-+    return String.over(bytes[0..<n]).clone()
++    return bytes[0..<n]
 +}
 +
-+fn macho_bytes_has_objc_metadata(body: []u8, include_classlist: bool) bool {
-+    if body.len() < 32 {
-+        return false
++fn is_objc_segment_name(seg: []u8) bool {
++    return (
++        seg == "__DATA".bytes()
++        || seg == "__DATA_CONST".bytes()
++        || seg == "__DATA_DIRTY".bytes()
++        || seg == "__OBJC".bytes()
++    )
++}
++
++fn is_objc_section_name(sect: []u8) bool {
++    return (
++        sect == "__objc_catlist".bytes()
++        || sect == "__objc_catlist2".bytes()
++        || sect == "__objc_nlcatlist".bytes()
++        || sect == "__objc_nlclslist".bytes()
++        || sect == "__objc_classlist".bytes()
++    )
++}
++
++fn trim_ar_spaces(field: []u8) []u8 in field {
++    var end: usize = field.len()
++    for end > 0 && field[end - 1] == 32 {
++        end -= 1
 +    }
-+    // MH_MAGIC_64 (little-endian)
-+    if u32.from_little_endian(body[0..<4]) != 0xfeedfacf {
-+        return false
++    return field[0..<end]
++}
++
++fn parse_ar_decimal_u64(text: []u8) ?u64 {
++    if text.len() == 0 {
++        return null
 +    }
-+    let ncmds = usize(u32.from_little_endian(body[16..<20]))
-+    let sizeofcmds = usize(u32.from_little_endian(body[20..<24]))
-+    if sizeofcmds > body.len() - 32 {
-+        return false
-+    }
-+    let end_cmds: usize = 32 + sizeofcmds
-+    var pos: usize = 32
-+    for _ in 0..<ncmds {
-+        if pos + 8 > end_cmds {
-+            break
++    var n: u64 = 0
++    for b in text {
++        if b < 48 || b > 57 {
++            return null
 +        }
-+        let cmd: u32 = u32.from_little_endian(body[pos..<(pos + 4)])
-+        let cmdsize = usize(u32.from_little_endian(body[(pos + 4)..<(pos + 8)]))
-+        if cmdsize < 8 || cmdsize > end_cmds - pos {
-+            break
++        let tens: ?u64 = math::checked_mul(n, 10)
++        if tens == null {
++            return null
++        }
++        let next: ?u64 = math::checked_add(tens, u64(b - 48))
++        if next == null {
++            return null
++        }
++        n = next
++    }
++    return n
++}
++
++fn is_llvm_bitcode_magic(head: []u8) bool {
++    if head.len() < 4 {
++        return false
++    }
++    // Raw LLVM bitcode (`BC\xc0\xde`) or Darwin bitcode wrapper (`0x0B17C0DE` little-endian).
++    if head[0] == 0x42 && head[1] == 0x43 && head[2] == 0xc0 && head[3] == 0xde {
++        return true
++    }
++    return head[0] == 0xde && head[1] == 0xc0 && head[2] == 0x17 && head[3] == 0x0b
++}
++
++fn is_darwin_bitcode_wrapper(head: []u8) bool {
++    return (
++        head.len() >= 4 && head[0] == 0xde && head[1] == 0xc0 && head[2] == 0x17 && head[3] == 0x0b
++    )
++}
++
++fn macho_load_cmds_has_objc_metadata(
++    cmds: []u8,
++    ncmds: usize,
++    archive_path: String,
++    member_name: String,
++) bool!SystemLinkError {
++    var pos: usize = 0
++    for _ in 0..<ncmds {
++        if pos + 8 > cmds.len() {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed Mach-O load commands in member `${member_name}` of static archive `${archive_path}`\n",
++            }
++        }
++        let cmd: u32 = u32.from_little_endian(cmds[pos..<(pos + 4)])
++        let cmdsize = usize(u32.from_little_endian(cmds[(pos + 4)..<(pos + 8)]))
++        if cmdsize < 8 || cmdsize > cmds.len() - pos {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed Mach-O load command size in member `${member_name}` of static archive `${archive_path}`\n",
++            }
 +        }
 +        // LC_SEGMENT_64 (0x19)
-+        if cmd == 0x19 && cmdsize >= 72 {
-+            let nsects = usize(u32.from_little_endian(body[(pos + 64)..<(pos + 68)]))
++        if cmd == 0x19 {
++            if cmdsize < 72 {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: truncated LC_SEGMENT_64 command in member `${member_name}` of static archive `${archive_path}`\n",
++                }
++            }
++            let nsects = usize(u32.from_little_endian(cmds[(pos + 64)..<(pos + 68)]))
++            let sect_bytes: ?usize = math::checked_mul(nsects, 80)
++            if sect_bytes == null || sect_bytes > cmdsize - 72 {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: truncated Mach-O section table in member `${member_name}` of static archive `${archive_path}`\n",
++                }
++            }
 +            var sec: usize = pos + 72
 +            for _ in 0..<nsects {
-+                if sec + 80 > pos + cmdsize {
-+                    break
-+                }
-+                let sect: String = cstr16(body[sec..<(sec + 16)])
-+                let seg: String = cstr16(body[(sec + 16)..<(sec + 32)])
-+                if (
-+                    (
-+                        seg == "__DATA"
-+                        || seg == "__DATA_CONST"
-+                        || seg == "__DATA_DIRTY"
-+                        || seg == "__OBJC"
-+                    )
-+                    && (
-+                        sect == "__objc_catlist"
-+                        || sect == "__objc_catlist2"
-+                        || sect == "__objc_nlcatlist"
-+                        || sect == "__objc_nlclslist"
-+                        || (include_classlist && sect == "__objc_classlist")
-+                    )
-+                ) {
++                let sect: []u8 = cstr16_slice(cmds[sec..<(sec + 16)])
++                let seg: []u8 = cstr16_slice(cmds[(sec + 16)..<(sec + 32)])
++                if is_objc_segment_name(seg) && is_objc_section_name(sect) {
 +                    return true
 +                }
 +                sec += 80
@@ -356,208 +573,985 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    return false
 +}
 +
-+fn archive_arm64_slice(file: []u8) ?[]u8 in file {
-+    if file.len() >= 8 && file[0..<8] == "!<arch>\n".bytes() {
-+        return file
-+    }
-+    // Universal (fat) Mach-O archive (FAT_MAGIC 0xcafebabe, 32-bit offsets): arm64 slice.
-+    if file.len() >= 8 && u32.from_big_endian(file[0..<4]) == 0xcafebabe {
-+        let nfat = usize(u32.from_big_endian(file[4..<8]))
-+        if nfat > 32 {
-+            return null
-+        }
-+        for i in 0..<nfat {
-+            let at: usize = 8 + i * 20
-+            if at + 20 > file.len() {
-+                break
++fn macho_stream_large_cmds_has_objc_metadata(
++    file: fs::FileReader,
++    cmds_off: u64,
++    ncmds: usize,
++    sizeofcmds: u64,
++    archive_path: String,
++    member_name: String,
++    io: std::Io,
++) bool!SystemLinkError {
++    var pos: u64 = 0
++    var lc_hdr = [8]u8.filled(0)
++    var seg_tail = [64]u8.filled(0)
++    var sec_names = [32]u8.filled(0)
++    for _ in 0..<ncmds {
++        if sizeofcmds - pos < 8 {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed Mach-O load commands in member `${member_name}` of static archive `${archive_path}`\n",
 +            }
-+            let cputype: u32 = u32.from_big_endian(file[at..<(at + 4)])
-+            let slice_off = usize(u32.from_big_endian(file[(at + 8)..<(at + 12)]))
-+            let slice_sz = usize(u32.from_big_endian(file[(at + 12)..<(at + 16)]))
-+            if (
-+                cputype == 0x0100000c
-+                && slice_off <= file.len()
-+                && slice_sz <= file.len() - slice_off
-+            ) {
-+                let slice: []u8 = file[slice_off..<(slice_off + slice_sz)]
-+                if slice.len() >= 8 && slice[0..<8] == "!<arch>\n".bytes() {
-+                    return slice
++        }
++        if file.read_exact_at(cmds_off + pos, mut lc_hdr[0..], io).error != null {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: I/O error reading Mach-O load commands in member `${member_name}` of static archive `${archive_path}`\n",
++            }
++        }
++        let cmd: u32 = u32.from_little_endian(lc_hdr[0..<4])
++        let cmdsize = u64(u32.from_little_endian(lc_hdr[4..<8]))
++        if cmdsize < 8 || cmdsize > sizeofcmds - pos {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed Mach-O load command size in member `${member_name}` of static archive `${archive_path}`\n",
++            }
++        }
++        if cmd == 0x19 {
++            if cmdsize < 72 {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: truncated LC_SEGMENT_64 command in member `${member_name}` of static archive `${archive_path}`\n",
 +                }
 +            }
-+        }
-+    }
-+    // Universal (fat) Mach-O 64-bit archive (FAT_MAGIC_64 0xcafebabf): arm64 slice.
-+    if file.len() >= 8 && u32.from_big_endian(file[0..<4]) == 0xcafebabf {
-+        let nfat = usize(u32.from_big_endian(file[4..<8]))
-+        if nfat > 32 {
-+            return null
-+        }
-+        for i in 0..<nfat {
-+            let at: usize = 8 + i * 32
-+            if at + 32 > file.len() {
-+                break
++            if file.read_exact_at(cmds_off + pos + 8, mut seg_tail[0..], io).error != null {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: I/O error reading LC_SEGMENT_64 in member `${member_name}` of static archive `${archive_path}`\n",
++                }
 +            }
-+            let cputype: u32 = u32.from_big_endian(file[at..<(at + 4)])
-+            let off_opt: ?usize = usize.checked(u64.from_big_endian(file[(at + 8)..<(at + 16)]))
-+            let sz_opt: ?usize = usize.checked(u64.from_big_endian(file[(at + 16)..<(at + 24)]))
-+            if cputype == 0x0100000c && off_opt != null && sz_opt != null {
-+                let slice_off: usize = off_opt
-+                let slice_sz: usize = sz_opt
-+                if slice_off <= file.len() && slice_sz <= file.len() - slice_off {
-+                    let slice: []u8 = file[slice_off..<(slice_off + slice_sz)]
-+                    if slice.len() >= 8 && slice[0..<8] == "!<arch>\n".bytes() {
-+                        return slice
++            let nsects = u64(u32.from_little_endian(seg_tail[56..<60]))
++            let sect_bytes: ?u64 = math::checked_mul(nsects, 80)
++            if sect_bytes == null || sect_bytes > cmdsize - 72 {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: truncated Mach-O section table in member `${member_name}` of static archive `${archive_path}`\n",
++                }
++            }
++            var sec_off: u64 = cmds_off + pos + 72
++            var sidx: u64 = 0
++            for sidx < nsects {
++                if file.read_exact_at(sec_off, mut sec_names[0..], io).error != null {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: I/O error reading Mach-O section header in member `${member_name}` of static archive `${archive_path}`\n",
 +                    }
 +                }
++                let sect: []u8 = cstr16_slice(sec_names[0..<16])
++                let seg: []u8 = cstr16_slice(sec_names[16..<32])
++                if is_objc_segment_name(seg) && is_objc_section_name(sect) {
++                    return true
++                }
++                sec_off += 80
++                sidx += 1
 +            }
 +        }
-+    }
-+    return null
-+}
-+
-+// Appends one Mach-O member to a BSD archive using `#1/<len>` padded with NULs so the
-+// member body starts on an 8-byte boundary (required by Apple ld64 for 64-bit Mach-O).
-+fn append_bsd_aligned_member(out: mut List<u8>, name_bytes: []u8, body: []u8) bool {
-+    if out.len() % 2 != 0 {
-+        out->push('\n')
-+    }
-+    let name: []u8
-+    if name_bytes.len() != 0 {
-+        name = name_bytes
-+    } else {
-+        name = "member.o".bytes()
-+    }
-+    let off: usize = out.len()
-+    let min_len: usize = name.len() + 1
-+    let rem: usize = (off + 60 + min_len) % 8
-+    let pad: usize = (8 - rem) % 8
-+    let long_len: usize = min_len + pad
-+    let total_size: usize = long_len + body.len()
-+    let tag = "#1/${long_len}"
-+    let sz_text = "${total_size}"
-+    if tag.len() > 16 || sz_text.len() > 10 {
-+        return false
-+    }
-+    out->append(tag)
-+    for _ in tag.len()..<16 {
-+        out->push(' ')
-+    }
-+    out->append("0           0     0     100644  ")
-+    out->append(sz_text)
-+    for _ in sz_text.len()..<10 {
-+        out->push(' ')
-+    }
-+    out->append("`\n")
-+    out->append(name)
-+    for _ in name.len()..<long_len {
-+        out->push(0)
-+    }
-+    out->append(body)
-+    if out.len() % 2 != 0 {
-+        out->push('\n')
-+    }
-+    return true
-+}
-+
-+// Extracts only Mach-O `.o` members carrying Objective-C metadata into a standalone
-+// 8-byte-aligned BSD static archive. Returns null if no matching members exist.
-+fn extract_objc_archive_bytes(file: []u8, include_classlist: bool) ?List<u8> {
-+    let slice: ?[]u8 = archive_arm64_slice(file)
-+    if slice == null {
-+        return null
-+    }
-+    let iter_res: link::Members!link::LinkError = link::Members.of(slice)
-+    if iter_res.error != null {
-+        return null
-+    }
-+    var iter: link::Members = iter_res
-+    var out = List<u8>.new()
-+    for {
-+        let next: ?link::ArMember!link::LinkError = iter->next(slice)
-+        if next.error != null || next == null {
-+            break
-+        }
-+        let row: link::ArMember = next
-+        if row.body > slice.len() || row.size > slice.len() - row.body {
-+            break
-+        }
-+        let body: []u8 = slice[row.body..<(row.body + row.size)]
-+        if macho_bytes_has_objc_metadata(body, include_classlist) {
-+            if out.len() == 0 {
-+                out->append("!<arch>\n")
-+            }
-+            let name: []u8 = slice[row.name_start..<(row.name_start + row.name_len)]
-+            if !append_bsd_aligned_member(mut out, name, body) {
-+                return null
-+            }
-+        }
-+    }
-+    if out.len() == 0 {
-+        return null
-+    }
-+    return out
-+}
-+
-+fn archive_bytes_has_objc_metadata(file: []u8, include_classlist: bool) bool {
-+    let slice: ?[]u8 = archive_arm64_slice(file)
-+    if slice == null {
-+        return false
-+    }
-+    let iter_res: link::Members!link::LinkError = link::Members.of(slice)
-+    if iter_res.error != null {
-+        return false
-+    }
-+    var iter: link::Members = iter_res
-+    for {
-+        let next: ?link::ArMember!link::LinkError = iter->next(slice)
-+        if next.error != null || next == null {
-+            break
-+        }
-+        let row: link::ArMember = next
-+        if row.body > slice.len() || row.size > slice.len() - row.body {
-+            break
-+        }
-+        if macho_bytes_has_objc_metadata(
-+            slice[row.body..<(row.body + row.size)],
-+            include_classlist,
-+        ) {
-+            return true
-+        }
++        pos += cmdsize
 +    }
 +    return false
 +}
 +
-+fn read_archive_file(path: String, io: std::Io) ?String {
-+    let st: ?fs::Stat!std::IoError = fs::stat(path, io)
-+    if st.error != null || st == null || st.kind != fs::Kind.File || st.size > 128 * 1024 * 1024 {
++struct ArchiveSliceRange {
++    start: u64,
++    size: u64,
++}
++
++fn resolve_archive_slice_range(
++    file: fs::FileReader,
++    file_size: u64,
++    archive_path: String,
++    io: std::Io,
++) ArchiveSliceRange!SystemLinkError {
++    if file_size < 8 {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: malformed static archive `${archive_path}` (smaller than 8-byte archive header)\n",
++        }
++    }
++    var magic = [8]u8.filled(0)
++    if file.read_exact_at(0, mut magic[0..], io).error != null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: I/O error reading header of static archive `${archive_path}`\n",
++        }
++    }
++    if magic[0..<8] == "!<arch>\n".bytes() {
++        return ArchiveSliceRange{ start: 0, size: file_size }
++    }
++    let fat_magic: u32 = u32.from_big_endian(magic[0..<4])
++    // Universal (fat) Mach-O archive (FAT_MAGIC 0xcafebabe, 32-bit offsets): arm64 slice.
++    if fat_magic == 0xcafebabe {
++        let nfat = u64(u32.from_big_endian(magic[4..<8]))
++        if nfat == 0 || nfat > 64 || nfat * 20 > file_size - 8 {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed universal archive header in `${archive_path}`\n",
++            }
++        }
++        var entry = [20]u8.filled(0)
++        var i: u64 = 0
++        for i < nfat {
++            if file.read_exact_at(8 + i * 20, mut entry[0..], io).error != null {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: I/O error reading universal archive directory in `${archive_path}`\n",
++                }
++            }
++            let cputype: u32 = u32.from_big_endian(entry[0..<4])
++            let slice_off = u64(u32.from_big_endian(entry[8..<12]))
++            let slice_sz = u64(u32.from_big_endian(entry[12..<16]))
++            if cputype == 0x0100000c {
++                if slice_off > file_size || slice_sz > file_size - slice_off || slice_sz < 8 {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: truncated arm64 slice in universal archive `${archive_path}`\n",
++                    }
++                }
++                var smagic = [8]u8.filled(0)
++                if file.read_exact_at(slice_off, mut smagic[0..], io).error != null {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: I/O error reading arm64 slice of `${archive_path}`\n",
++                    }
++                }
++                if smagic[0..<8] != "!<arch>\n".bytes() {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: arm64 slice in `${archive_path}` is not a valid BSD static archive\n",
++                    }
++                }
++                return ArchiveSliceRange{ start: slice_off, size: slice_sz }
++            }
++            i += 1
++        }
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: universal static archive `${archive_path}` contains no arm64 slice\n",
++        }
++    }
++    // Universal (fat) Mach-O 64-bit archive (FAT_MAGIC_64 0xcafebabf): arm64 slice.
++    if fat_magic == 0xcafebabf {
++        let nfat = u64(u32.from_big_endian(magic[4..<8]))
++        if nfat == 0 || nfat > 64 || nfat * 32 > file_size - 8 {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed 64-bit universal archive header in `${archive_path}`\n",
++            }
++        }
++        var entry = [32]u8.filled(0)
++        var i: u64 = 0
++        for i < nfat {
++            if file.read_exact_at(8 + i * 32, mut entry[0..], io).error != null {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: I/O error reading 64-bit universal archive directory in `${archive_path}`\n",
++                }
++            }
++            let cputype: u32 = u32.from_big_endian(entry[0..<4])
++            let slice_off: u64 = u64.from_big_endian(entry[8..<16])
++            let slice_sz: u64 = u64.from_big_endian(entry[16..<24])
++            if cputype == 0x0100000c {
++                if slice_off > file_size || slice_sz > file_size - slice_off || slice_sz < 8 {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: truncated arm64 slice in 64-bit universal archive `${archive_path}`\n",
++                    }
++                }
++                var smagic = [8]u8.filled(0)
++                if file.read_exact_at(slice_off, mut smagic[0..], io).error != null {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: I/O error reading arm64 slice of `${archive_path}`\n",
++                    }
++                }
++                if smagic[0..<8] != "!<arch>\n".bytes() {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: arm64 slice in `${archive_path}` is not a valid BSD static archive\n",
++                    }
++                }
++                return ArchiveSliceRange{ start: slice_off, size: slice_sz }
++            }
++            i += 1
++        }
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: universal static archive `${archive_path}` contains no arm64 slice\n",
++        }
++    }
++    return SystemLinkError.Diagnostic{
++        text: "error[c-lib]: malformed or unsupported static archive `${archive_path}` (expected `!<arch>` or universal Mach-O archive)\n",
++    }
++}
++
++enum MemberKind implements std::Equality {
++    MachoObjc,
++    Bitcode,
++}
++
++struct ScannedMember {
++    name: List<u8>,
++    body_off: u64,
++    body_size: u64,
++    kind: MemberKind,
++    is_objc: bool = false,
++}
++
++struct ArchiveScan {
++    total_objects: usize = 0,
++    objc_count: usize = 0,
++    members: List<ScannedMember> = List<ScannedMember>.new(),
++}
++
++fn is_lto_objc_symbol(sym: String) bool {
++    return (
++        sym.starts_with("_OBJC_CLASS_$_")
++        || sym.starts_with("__OBJC_CLASS_RO_$_")
++        || sym.starts_with("__OBJC_$_CATEGORY_")
++        || sym.starts_with("_OBJC_CATEGORY_")
++        || sym.starts_with("l_OBJC_LABEL_CATEGORY_")
++        || sym.starts_with("l_OBJC_LABEL_NONLAZY_CATEGORY_")
++        || sym.starts_with("l_OBJC_LABEL_CLASS_")
++        || sym.starts_with("l_OBJC_LABEL_NONLAZY_CLASS_")
++        || sym.starts_with(".objc_class_name_")
++        || sym.starts_with(".objc_category_name_")
++    )
++}
++
++fn copy_reader_range_to_writer(
++    reader: fs::FileReader,
++    offset: u64,
++    size: u64,
++    writer: mut fs::FileWriter,
++    buf: mut []u8,
++    io: std::Io,
++) !std::IoError {
++    var pos: u64 = 0
++    for pos < size {
++        let remain: u64 = size - pos
++        let take = usize(math::min(u64(buf.len()), remain))
++        try reader.read_exact_at(offset + pos, mut buf[0..<take], io)
++        try writer->write(buf[0..<take], io)
++        pos += u64(take)
++    }
++}
++
++fn write_member_to_temp_file(
++    reader: fs::FileReader,
++    offset: u64,
++    size: u64,
++    dest_path: String,
++    buf: mut []u8,
++    io: std::Io,
++) !std::IoError {
++    var writer: fs::FileWriter = try fs::FileWriter.open(dest_path, fs::IfExists.Truncate, io)
++    try copy_reader_range_to_writer(reader, offset, size, mut writer, mut buf, io)
++}
++
++fn resolve_macos_nm_tool(env: []String, io: std::Io) ?String {
++    let st: ?fs::Stat!std::IoError = fs::stat("/usr/bin/nm", io)
++    if st.error == null && st != null && st.kind == fs::Kind.File {
++        return "/usr/bin/nm"
++    }
++    return host::find_program(env, "nm", io)
++}
++
++fn nm_stderr_is_clean(stderr_text: String) bool {
++    for raw_line in stderr_text.split("\n") {
++        let line: String = raw_line.trim_suffix("\r")
++        if line.len() == 0 {
++            continue
++        }
++        if !line.ends_with(": no symbols") {
++            return false
++        }
++    }
++    return true
++}
++
++fn parse_nm_lto_line_objc(line: String, prefix: String) ?usize {
++    if !line.starts_with(prefix) {
 +        return null
 +    }
-+    let opened: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
++    let after_prefix: String = line[prefix.len()..]
++    let cut: ?std::Cut = after_prefix.cut(".o: ")
++    if cut == null {
++        return null
++    }
++    let idx: ?usize = usize.parse(cut.before)
++    if idx == null {
++        return null
++    }
++    let rest: String = cut.after.trim_suffix("\r")
++    let lto_cut: ?std::Cut = rest.cut("(LTO,")
++    if lto_cut == null {
++        return null
++    }
++    let ext_cut: ?std::Cut = lto_cut.after.cut("external ")
++    if ext_cut == null {
++        return null
++    }
++    let sym: String = ext_cut.after
++    if is_lto_objc_symbol(sym) {
++        return idx
++    }
++    return null
++}
++
++// R8-01: Classifies LLVM Full LTO and ThinLTO bitcode archive members (both raw
++// `BC\xc0\xde` and Darwin-wrapped `0x0B17C0DE`) via Apple `nm -m -A` on streamed
++// per-member temp files so duplicate member names, universal archives, and raw
++// bitcode all work deterministically, while corrupt/uninspectable bitcode fails closed.
++fn classify_bitcode_members(
++    reader: fs::FileReader,
++    archive_path: String,
++    scan: mut ArchiveScan,
++    env: []String,
++    io: std::Io,
++) !SystemLinkError {
++    var bc_indices = List<usize>.new()
++    for i, m in scan.members {
++        if m.kind == MemberKind.Bitcode {
++            bc_indices->push(i)
++        }
++    }
++    if bc_indices.len() == 0 {
++        return
++    }
++    let nm_tool: ?String = resolve_macos_nm_tool(env, io)
++    if nm_tool == null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot inspect LLVM bitcode archive `${archive_path}` because `/usr/bin/nm` is unavailable\n",
++        }
++    }
++    let bc_dir_res: String!std::IoError = fs::mkdtemp(io)
++    if bc_dir_res.error != null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot create temporary directory to inspect LLVM bitcode archive `${archive_path}` (${bc_dir_res.error})\n",
++        }
++    }
++    let bc_dir: String = own bc_dir_res
++    var buf = [STREAM_CHUNK_BYTES]u8.filled(0)
++    var env_list = List<String>.new()
++    for e in env {
++        env_list->push(e.clone())
++    }
++    let prefix = "${bc_dir}/m_"
++    var batch_start: usize = 0
++    for batch_start < bc_indices.len() {
++        let batch_end: usize = math::min(batch_start + NM_BATCH_SIZE, bc_indices.len())
++        var argv = List<String>.from([nm_tool.clone(), "-m", "-A"])
++        var batch_files = List<String>.new()
++        for k in batch_start..<batch_end {
++            let member_idx: usize = bc_indices[k]
++            let m: ScannedMember = scan.members[member_idx]
++            let tmp_path = "${prefix}${member_idx}.o"
++            let wrote: !std::IoError = write_member_to_temp_file(
++                reader,
++                m.body_off,
++                m.body_size,
++                tmp_path,
++                mut buf[0..],
++                io,
++            )
++            if wrote.error != null {
++                if fs::remove_tree(bc_dir, io).error != null {}
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: failed to stage LLVM bitcode member `${String.over(m.name)}` from `${archive_path}` (${wrote.error})\n",
++                }
++            }
++            argv->push(tmp_path.clone())
++            batch_files->push(own tmp_path)
++        }
++        let run: host::RunResult!host::RunError = host::run_tool(
++            argv,
++            host::RunOptions{ env: env_list.clone(), test_timeout: 30, .. },
++            io,
++        )
++        for f in batch_files {
++            if fs::remove(f, io).error != null {}
++        }
++        if run.error != null {
++            if fs::remove_tree(bc_dir, io).error != null {}
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: failed to run `nm` on LLVM bitcode archive `${archive_path}` (${run.error})\n",
++            }
++        }
++        let err_text = String.over(run.stderr)
++        if run.term != host::Term.Exited{ code: 0 } || !nm_stderr_is_clean(err_text) {
++            if fs::remove_tree(bc_dir, io).error != null {}
++            let detail: String
++            if err_text.len() != 0 {
++                detail = err_text.clone()
++            } else {
++                detail = "nm exited abnormally"
++            }
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: unsupported or corrupt LLVM bitcode member in static archive `${archive_path}`: ${detail}\n",
++            }
++        }
++        let out_text = String.over(run.stdout)
++        for line in out_text.split("\n") {
++            let hit: ?usize = parse_nm_lto_line_objc(line, prefix)
++            if hit != null && hit < scan.members.len() {
++                if !scan.members[hit].is_objc {
++                    scan.members[hit].is_objc = true
++                    scan.objc_count += 1
++                }
++            }
++        }
++        batch_start = batch_end
++    }
++    if fs::remove_tree(bc_dir, io).error != null {}
++}
++
++// Streaming BSD / GNU / universal archive scanner (R7-02, R8-01, OPT-05, OPT-22).
++// Reads only 60-byte member headers and Mach-O load commands, seeking past unrelated
++// multi-hundred-MiB C members without loading them into RAM. Fails explicitly on
++// I/O errors, malformed archives, or unsupported/corrupt object members.
++fn scan_archive_file(archive_path: String, env: []String, io: std::Io) ArchiveScan!SystemLinkError {
++    let opened: fs::FileReader!std::IoError = fs::FileReader.open(archive_path, io)
 +    if opened.error != null {
-+        return null
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot open static archive `${archive_path}` for Objective-C inspection (${opened.error})\n",
++        }
 +    }
-+    var reader: fs::FileReader = own opened
-+    let bytes: String!std::IoError = reader->read_all(128 * 1024 * 1024, io)
-+    if bytes.error != null {
-+        return null
++    let file: fs::FileReader = own opened
++    let st: fs::Stat!std::IoError = file.stat(io)
++    if st.error != null || st.kind != fs::Kind.File {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot stat static archive `${archive_path}` for Objective-C inspection\n",
++        }
 +    }
-+    return bytes
++    let range: ArchiveSliceRange = try resolve_archive_slice_range(file, st.size, archive_path, io)
++    let slice_end: u64 = range.start + range.size
++    var scan = ArchiveScan{ .. }
++    var cursor: u64 = range.start + 8
++    var gnu_names_off: u64 = 0
++    var gnu_names_size: u64 = 0
++    var has_gnu_names = false
++    var has_bitcode = false
++    var hdr = [60]u8.filled(0)
++    var head = [32]u8.filled(0)
++
++    for cursor < slice_end {
++        if slice_end - cursor < 60 {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: truncated archive member header in `${archive_path}`\n",
++            }
++        }
++        if file.read_exact_at(cursor, mut hdr[0..], io).error != null {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: I/O error reading archive member header in `${archive_path}`\n",
++            }
++        }
++        if hdr[58] != 96 || hdr[59] != 10 {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed archive member header terminator in `${archive_path}`\n",
++            }
++        }
++        let total_opt: ?u64 = parse_ar_decimal_u64(trim_ar_spaces(hdr[48..<58]))
++        if total_opt == null || total_opt > slice_end - (cursor + 60) {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed or truncated member size in static archive `${archive_path}`\n",
++            }
++        }
++        let member_total: u64 = total_opt
++        let member_end: u64 = cursor + 60 + member_total
++        let rel_end: u64 = member_end - range.start
++        let next_cursor: u64
++        if rel_end % 2 != 0 && member_end < slice_end {
++            next_cursor = member_end + 1
++        } else {
++            next_cursor = member_end
++        }
++
++        let field: []u8 = trim_ar_spaces(hdr[0..<16])
++        var name_bytes = List<u8>.new()
++        var body_off: u64 = cursor + 60
++        var body_size: u64 = member_total
++
++        if field.len() >= 3 && field[0] == 35 && field[1] == 49 && field[2] == 47 {
++            let long_opt: ?u64 = parse_ar_decimal_u64(field[3..])
++            if long_opt == null || long_opt > member_total || long_opt > MAX_AR_LONG_NAME_BYTES {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: malformed BSD long member name in static archive `${archive_path}`\n",
++                }
++            }
++            let long_len = usize(long_opt)
++            var name_buf = List<u8>.filled(long_len, 0)
++            if file.read_exact_at(cursor + 60, mut name_buf[0..<long_len], io).error != null {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: I/O error reading BSD long member name in `${archive_path}`\n",
++                }
++            }
++            var nlen: usize = 0
++            for nlen < long_len && name_buf[nlen] != 0 {
++                nlen += 1
++            }
++            name_bytes->append(name_buf[0..<nlen])
++            body_off = cursor + 60 + long_opt
++            body_size = member_total - long_opt
++        } else if field == "//".bytes() {
++            gnu_names_off = cursor + 60
++            gnu_names_size = member_total
++            has_gnu_names = true
++            cursor = next_cursor
++            continue
++        } else if field.len() > 1 && field[0] == 47 && field[1] >= 48 && field[1] <= 57 {
++            let off_opt: ?u64 = parse_ar_decimal_u64(field[1..])
++            if !has_gnu_names || off_opt == null || off_opt >= gnu_names_size {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: malformed GNU extended member name in static archive `${archive_path}`\n",
++                }
++            }
++            let take = usize(math::min(u64(4096), gnu_names_size - off_opt))
++            var gbuf = List<u8>.filled(take, 0)
++            if file.read_exact_at(gnu_names_off + off_opt, mut gbuf[0..<take], io).error != null {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: I/O error reading GNU member name table in `${archive_path}`\n",
++                }
++            }
++            var nlen: usize = 0
++            for nlen < take && gbuf[nlen] != 10 {
++                nlen += 1
++            }
++            if nlen > 0 && gbuf[nlen - 1] == 47 {
++                nlen -= 1
++            }
++            name_bytes->append(gbuf[0..<nlen])
++        } else {
++            if field == "/".bytes() || field == "/SYM64/".bytes() {
++                cursor = next_cursor
++                continue
++            }
++            var nlen: usize = field.len()
++            if nlen > 0 && field[nlen - 1] == 47 {
++                nlen -= 1
++            }
++            name_bytes->append(field[0..<nlen])
++        }
++
++        let name_text = String.over(name_bytes)
++        if (
++            name_text == "/"
++            || name_text == "/SYM64/"
++            || name_text == "//"
++            || name_text.starts_with("__.SYMDEF")
++        ) {
++            cursor = next_cursor
++            continue
++        }
++
++        scan.total_objects += 1
++        if body_size < 4 {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: malformed or truncated object member `${name_text}` in static archive `${archive_path}`\n",
++            }
++        }
++        let head_len = usize(math::min(u64(32), body_size))
++        if file.read_exact_at(body_off, mut head[0..<head_len], io).error != null {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: I/O error reading header of member `${name_text}` in static archive `${archive_path}`\n",
++            }
++        }
++        if is_llvm_bitcode_magic(head[0..<head_len]) {
++            if is_darwin_bitcode_wrapper(head[0..<head_len]) {
++                if body_size < 20 {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: truncated LLVM bitcode wrapper in member `${name_text}` of static archive `${archive_path}`\n",
++                    }
++                }
++                let wrap_off = u64(u32.from_little_endian(head[8..<12]))
++                let wrap_sz = u64(u32.from_little_endian(head[12..<16]))
++                if wrap_off > body_size || wrap_sz > body_size - wrap_off {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: malformed LLVM bitcode wrapper bounds in member `${name_text}` of static archive `${archive_path}`\n",
++                    }
++                }
++            }
++            has_bitcode = true
++            scan.members->push(
++                ScannedMember{
++                    name: own name_bytes,
++                    body_off: body_off,
++                    body_size: body_size,
++                    kind: MemberKind.Bitcode,
++                    is_objc: false,
++                },
++            )
++        } else if u32.from_little_endian(head[0..<4]) == 0xfeedfacf {
++            if body_size < 32 {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: truncated 64-bit Mach-O header in member `${name_text}` of static archive `${archive_path}`\n",
++                }
++            }
++            let ncmds = usize(u32.from_little_endian(head[16..<20]))
++            let sizeofcmds = u64(u32.from_little_endian(head[20..<24]))
++            if sizeofcmds > body_size - 32 {
++                return SystemLinkError.Diagnostic{
++                    text: "error[c-lib]: truncated Mach-O load commands in member `${name_text}` of static archive `${archive_path}`\n",
++                }
++            }
++            let has_objc: bool
++            if sizeofcmds <= MAX_MACHO_BUFFERED_CMDS {
++                let sz = usize(sizeofcmds)
++                var cmds = List<u8>.filled(sz, 0)
++                if (
++                    sz != 0 && file.read_exact_at(body_off + 32, mut cmds[0..<sz], io).error != null
++                ) {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: I/O error reading Mach-O load commands in member `${name_text}` of static archive `${archive_path}`\n",
++                    }
++                }
++                has_objc = try macho_load_cmds_has_objc_metadata(
++                    cmds[0..<sz],
++                    ncmds,
++                    archive_path,
++                    name_text,
++                )
++            } else {
++                has_objc = try macho_stream_large_cmds_has_objc_metadata(
++                    file,
++                    body_off + 32,
++                    ncmds,
++                    sizeofcmds,
++                    archive_path,
++                    name_text,
++                    io,
++                )
++            }
++            if has_objc {
++                scan.objc_count += 1
++                scan.members->push(
++                    ScannedMember{
++                        name: own name_bytes,
++                        body_off: body_off,
++                        body_size: body_size,
++                        kind: MemberKind.MachoObjc,
++                        is_objc: true,
++                    },
++                )
++            }
++        } else {
++            return SystemLinkError.Diagnostic{
++                text: "error[c-lib]: unsupported or malformed object member `${name_text}` in macOS static archive `${archive_path}` (expected 64-bit Mach-O or LLVM bitcode)\n",
++            }
++        }
++        cursor = next_cursor
++    }
++
++    if has_bitcode {
++        try classify_bitcode_members(file, archive_path, mut scan, env, io)
++    }
++    return scan
 +}
 +
 +pub fn archive_has_objc_metadata(path: String, io: std::Io) bool {
-+    let bytes: ?String = read_archive_file(path, io)
-+    if bytes == null {
++    let scan: ArchiveScan!SystemLinkError = scan_archive_file(path, [], io)
++    if scan.error != null {
 +        return false
 +    }
-+    return archive_bytes_has_objc_metadata(bytes.bytes(), true)
++    return scan.objc_count != 0
 +}
 +
-+fn extract_objc_archive_from_file(path: String, include_classlist: bool, io: std::Io) ?List<u8> {
-+    let bytes: ?String = read_archive_file(path, io)
-+    if bytes == null {
-+        return null
++fn (scan: ArchiveScan).expected_scoped_archive_size() ?u64 {
++    var total: u64 = 8
++    for m in scan.members {
++        if !m.is_objc {
++            continue
++        }
++        if total % 2 != 0 {
++            total += 1
++        }
++        let name_len: u64
++        if m.name.len() != 0 {
++            name_len = u64(m.name.len())
++        } else {
++            name_len = 8
++        }
++        let min_len: u64 = name_len + 1
++        let rem: u64 = (total + 60 + min_len) % 8
++        let pad: u64 = (8 - rem) % 8
++        let long_len: u64 = min_len + pad
++        let total_member: ?u64 = math::checked_add(long_len, m.body_size)
++        if total_member == null {
++            return null
++        }
++        let tag = "#1/${long_len}"
++        let sz_text = "${total_member}"
++        if tag.len() > 16 || sz_text.len() > 10 {
++            return null
++        }
++        let next: ?u64 = math::checked_add(total, 60 + total_member)
++        if next == null {
++            return null
++        }
++        total = next
++        if total % 2 != 0 {
++            total += 1
++        }
 +    }
-+    return extract_objc_archive_bytes(bytes.bytes(), include_classlist)
++    return total
++}
++
++fn hash_scoped_objc_members(
++    reader: fs::FileReader,
++    lib: String,
++    scan: ArchiveScan,
++    buf: mut []u8,
++    io: std::Io,
++) String!std::IoError {
++    var h = crypto::Sha256.new()
++    h->update("kova-objc-scoped-v1\x00")
++    h->update(u64.to_little_endian(u64(lib.len())))
++    h->update(lib.bytes())
++    for m in scan.members {
++        if !m.is_objc {
++            continue
++        }
++        let name: []u8
++        if m.name.len() != 0 {
++            name = m.name
++        } else {
++            name = "member.o".bytes()
++        }
++        h->update(u64.to_little_endian(u64(name.len())))
++        h->update(name)
++        h->update(u64.to_little_endian(m.body_size))
++        var pos: u64 = 0
++        for pos < m.body_size {
++            let take = usize(math::min(u64(buf.len()), m.body_size - pos))
++            try reader.read_exact_at(m.body_off + pos, mut buf[0..<take], io)
++            h->update(buf[0..<take])
++            pos += u64(take)
++        }
++    }
++    let dig: [32]u8 = h.digest()
++    return hex::encode(dig[0..])
++}
++
++// Streams selected ObjC members directly into an 8-byte-aligned BSD archive file
++// using bounded 64 KiB chunks (OPT-22), closing the writer on return.
++fn write_scoped_archive_stream(
++    file: own fs::FileWriter,
++    reader: fs::FileReader,
++    scan: ArchiveScan,
++    buf: mut []u8,
++    io: std::Io,
++) !std::IoError {
++    var writer: fs::FileWriter = own file
++    try writer->write("!<arch>\n".bytes(), io)
++    var written: u64 = 8
++    let zeros = [16]u8.filled(0)
++    let nl = [1]u8.filled(10)
++    for m in scan.members {
++        if !m.is_objc {
++            continue
++        }
++        if written % 2 != 0 {
++            try writer->write(nl[0..], io)
++            written += 1
++        }
++        let name: []u8
++        if m.name.len() != 0 {
++            name = m.name
++        } else {
++            name = "member.o".bytes()
++        }
++        let min_len = u64(name.len() + 1)
++        let rem: u64 = (written + 60 + min_len) % 8
++        let pad: u64 = (8 - rem) % 8
++        let long_len: u64 = min_len + pad
++        let total_size: u64 = long_len + m.body_size
++        let tag = "#1/${long_len}"
++        let sz_text = "${total_size}"
++        var header = List<u8>.new()
++        header->append(tag)
++        for _ in tag.len()..<16 {
++            header->push(' ')
++        }
++        header->append("0           0     0     100644  ")
++        header->append(sz_text)
++        for _ in sz_text.len()..<10 {
++            header->push(' ')
++        }
++        header->append("`\n")
++        try writer->write(header, io)
++        try writer->write(name, io)
++        var zrem: u64 = long_len - u64(name.len())
++        for zrem > 0 {
++            let chunk = usize(math::min(u64(zeros.len()), zrem))
++            try writer->write(zeros[0..<chunk], io)
++            zrem -= u64(chunk)
++        }
++        try copy_reader_range_to_writer(reader, m.body_off, m.body_size, mut writer, mut buf, io)
++        written = written + 60 + total_size
++        if written % 2 != 0 {
++            try writer->write(nl[0..], io)
++            written += 1
++        }
++    }
++}
++
++fn absolutize_path(raw: String, io: std::Io) String {
++    if raw.len() == 0 || path::is_absolute(raw) {
++        return raw.clone()
++    }
++    let here: String!std::IoError = fs::cwd(io)
++    if here.error != null {
++        return raw.clone()
++    }
++    return "${here}/${raw}"
++}
++
++fn canonical_path_key(raw: String, io: std::Io) String {
++    let rp: ?String!std::IoError = fs::realpath(raw, io)
++    if rp.error == null && rp != null {
++        return rp
++    }
++    return absolutize_path(raw, io)
++}
++
++fn resolve_objc_scoped_cache_root(env: []String, io: std::Io) ?String {
++    let xdg: ?String = host::env_value(env, "XDG_CACHE_HOME")
++    if xdg != null && xdg.len() != 0 {
++        return "${absolutize_path(xdg, io)}/kova/objc-scoped"
++    }
++    let home: ?String = host::env_value(env, "HOME")
++    if home != null && home.len() != 0 {
++        return "${absolutize_path(home, io)}/.cache/kova/objc-scoped"
++    }
++    let fallback: ?String = store::cache_path("objc-scoped", io)
++    if fallback != null && fallback.len() != 0 {
++        return absolutize_path(fallback, io)
++    }
++    return null
++}
++
++// R8-03 Case B + OPT-22: Streams only the Objective-C members of a mixed archive
++// into a content-addressed persistent cache path (<cache>/objc-scoped/<sha256>/lib<lib>.a)
++// using atomic publish_replace so dsymutil/dwarfdump always find the DWARF objects
++// with 0 target-dir bloat and deduplication across repeated builds.
++fn stage_cached_objc_archive(
++    archive_path: String,
++    lib: String,
++    scan: ArchiveScan,
++    env: []String,
++    scratch: String,
++    index: usize,
++    temp_dirs: mut List<String>,
++    io: std::Io,
++) String!SystemLinkError {
++    let expected_size: ?u64 = scan.expected_scoped_archive_size()
++    if expected_size == null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: Objective-C member headers in `${archive_path}` exceed BSD archive header limits\n",
++        }
++    }
++    let opened: fs::FileReader!std::IoError = fs::FileReader.open(archive_path, io)
++    if opened.error != null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot reopen static archive `${archive_path}` for Objective-C extraction (${opened.error})\n",
++        }
++    }
++    let reader: fs::FileReader = own opened
++    var buf = [STREAM_CHUNK_BYTES]u8.filled(0)
++    let digest_res: String!std::IoError = hash_scoped_objc_members(
++        reader,
++        lib,
++        scan,
++        mut buf[0..],
++        io,
++    )
++    if digest_res.error != null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: I/O error hashing Objective-C members of `${archive_path}` (${digest_res.error})\n",
++        }
++    }
++    let digest_hex: String = own digest_res
++    let target_name = "lib${lib}.a"
++
++    let cache_root: ?String = resolve_objc_scoped_cache_root(env, io)
++    if cache_root != null {
++        let entry_dir = "${cache_root}/${digest_hex}"
++        if fs::mkdir(entry_dir, io).error == null {
++            let opened_dir: fs::Dir!std::IoError = fs::Dir.open(entry_dir, io)
++            if opened_dir.error == null {
++                let dir: fs::Dir = own opened_dir
++                let final_path = "${entry_dir}/${target_name}"
++                let existing: ?fs::Stat!std::IoError = fs::stat(final_path, io)
++                if (
++                    existing.error == null
++                    && existing != null
++                    && existing.kind == fs::Kind.File
++                    && existing.size == expected_size
++                ) {
++                    return final_path
++                }
++                var entropy = [16]u8.filled(0)
++                random::fill(mut entropy, io)
++                let stage = ".tmp-${hex::encode(entropy[0..])}"
++                let created: fs::FileWriter!std::IoError = dir.create_file(stage, io)
++                if created.error != null {
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: cannot create scoped Objective-C cache file in `${entry_dir}` (${created.error})\n",
++                    }
++                }
++                let wrote: !std::IoError = write_scoped_archive_stream(
++                    own created,
++                    reader,
++                    scan,
++                    mut buf[0..],
++                    io,
++                )
++                if wrote.error != null {
++                    if dir.remove_file(stage, io).error != null {}
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: failed writing scoped Objective-C archive for `${lib}` (${wrote.error})\n",
++                    }
++                }
++                let pub_res: !std::IoError = dir.publish_replace(stage, dir, target_name, io)
++                if pub_res.error != null {
++                    if dir.remove_file(stage, io).error != null {}
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: failed publishing scoped Objective-C archive `${final_path}` (${pub_res.error})\n",
++                    }
++                }
++                return final_path
++            }
++        }
++    }
++
++    // Fallback when no persistent cache directory is available: stage in scratch.
++    let base: String
++    if scratch.len() == 0 {
++        base = "."
++    } else {
++        base = scratch
++    }
++    var stage_dir = ""
++    for attempt in 0..<64 {
++        let cand: String
++        if attempt == 0 {
++            cand = "${base}/.kova_objc_scoped_${index}"
++        } else {
++            cand = "${base}/.kova_objc_scoped_${index}_${attempt}"
++        }
++        if fs::mkdir(cand, io).error == null {
++            stage_dir = own cand
++            break
++        }
++    }
++    if stage_dir.len() == 0 {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot create staging directory for scoped Objective-C archive `${lib}`\n",
++        }
++    }
++    temp_dirs->push(stage_dir.clone())
++    let scoped_path = "${stage_dir}/${target_name}"
++    let created: fs::FileWriter!std::IoError = fs::FileWriter.open(
++        scoped_path,
++        fs::IfExists.Fail,
++        io,
++    )
++    if created.error != null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot create scoped Objective-C archive `${scoped_path}` (${created.error})\n",
++        }
++    }
++    let wrote: !std::IoError = write_scoped_archive_stream(
++        own created,
++        reader,
++        scan,
++        mut buf[0..],
++        io,
++    )
++    if wrote.error != null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: failed writing scoped Objective-C archive `${scoped_path}` (${wrote.error})\n",
++        }
++    }
++    return scoped_path
 +}
 +
 +enum MacosLibKind {
@@ -573,7 +1567,137 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    dylibs_first: bool = false,
 +    syslibroots: List<String> = List<String>.new(),
 +    no_std_search: bool = false,
++    has_objc_flag: bool = false,
++    has_all_load: bool = false,
++    force_loaded_paths: Set<String> = Set<String>.new(),
 +    opaque_wrapper: bool = false,
++}
++
++fn is_rsp_space(b: u8) bool {
++    return b == ' ' || b == '\t' || b == '\r' || b == '\n'
++}
++
++// GNU / Clang response file tokenizer (handles single quotes, double quotes,
++// backslash escapes, and unquoted whitespace).
++fn tokenize_response_file(text: String) List<String> {
++    var tokens = List<String>.new()
++    let bs: []u8 = text.bytes()
++    let n: usize = bs.len()
++    var i: usize = 0
++    for i < n {
++        for i < n && is_rsp_space(bs[i]) {
++            i += 1
++        }
++        if i >= n {
++            break
++        }
++        var tok = ""
++        var in_single = false
++        var in_double = false
++        for i < n {
++            let ch: u8 = bs[i]
++            if in_single {
++                if ch == '\'' {
++                    in_single = false
++                } else {
++                    tok->push(ch)
++                }
++                i += 1
++                continue
++            }
++            if in_double {
++                if ch == '"' {
++                    in_double = false
++                    i += 1
++                    continue
++                }
++                if ch == '\\' && i + 1 < n {
++                    let next: u8 = bs[i + 1]
++                    if next == '"' || next == '\\' {
++                        tok->push(next)
++                        i += 2
++                        continue
++                    }
++                }
++                tok->push(ch)
++                i += 1
++                continue
++            }
++            if is_rsp_space(ch) {
++                break
++            }
++            if ch == '\'' {
++                in_single = true
++                i += 1
++                continue
++            }
++            if ch == '"' {
++                in_double = true
++                i += 1
++                continue
++            }
++            if ch == '\\' && i + 1 < n {
++                tok->push(bs[i + 1])
++                i += 2
++                continue
++            }
++            tok->push(ch)
++            i += 1
++        }
++        tokens->push(own tok)
++    }
++    return tokens
++}
++
++fn expand_response_files(words: []String, depth: usize, io: std::Io) List<String> {
++    var out = List<String>.new()
++    for w in words {
++        if depth < MAX_RESPONSE_DEPTH && w.starts_with("@") && w.len() > 1 {
++            let rsp_path: String = w[1..]
++            let opened: fs::FileReader!std::IoError = fs::FileReader.open(rsp_path, io)
++            if opened.error == null {
++                var reader: fs::FileReader = own opened
++                let body: String!std::IoError = reader->read_all(MAX_RESPONSE_FILE_BYTES, io)
++                if body.error == null {
++                    let inner: List<String> = tokenize_response_file(body)
++                    let expanded: List<String> = expand_response_files(inner, depth + 1, io)
++                    for item in expanded {
++                        out->push(item.clone())
++                    }
++                    continue
++                }
++            }
++        }
++        out->push(w.clone())
++    }
++    return out
++}
++
++fn words_have_response_file(words: []String) bool {
++    for w in words {
++        if (w.starts_with("@") && w.len() > 1) || w.contains(",@") {
++            return true
++        }
++    }
++    return false
++}
++
++fn add_force_loaded_path(paths: mut Set<String>, raw_path: String, io: std::Io) {
++    if raw_path.len() == 0 {
++        return
++    }
++    paths->add(absolutize_path(raw_path, io))
++    paths->add(canonical_path_key(raw_path, io))
++}
++
++fn (search: MacosLinkSearch).is_already_force_loaded(resolved_path: String, io: std::Io) bool {
++    if search.force_loaded_paths.len() == 0 {
++        return false
++    }
++    if search.force_loaded_paths.contains(resolved_path) {
++        return true
++    }
++    return search.force_loaded_paths.contains(canonical_path_key(resolved_path, io))
 +}
 +
 +fn is_driver_two_arg_flag(w: String) bool {
@@ -612,7 +1736,6 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        || w == "-exported_symbols_list"
 +        || w == "-unexported_symbols_list"
 +        || w == "-filelist"
-+        || w == "-force_load"
 +        || w == "-u"
 +        || w == "-e"
 +        || w == "-init"
@@ -673,7 +1796,6 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        || tok == "-reexported_symbols_list"
 +        || tok == "-exported_symbol"
 +        || tok == "-unexported_symbol"
-+        || tok == "-force_load"
 +        || tok == "-load_hidden"
 +        || tok == "-needed-l"
 +        || tok == "-weak-l"
@@ -730,12 +1852,17 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +}
 +
 +fn collect_driver_words(
-+    words: []String,
++    raw_words: []String,
 +    driver_dirs: mut List<String>,
 +    linker_args: mut List<String>,
 +    syslibroots: mut List<String>,
 +    no_std_search: mut bool,
++    has_objc_flag: mut bool,
++    has_all_load: mut bool,
++    force_loaded_paths: mut Set<String>,
++    io: std::Io,
 +) {
++    let words: List<String> = expand_response_files(raw_words, 0, io)
 +    var i: usize = 0
 +    for i < words.len() {
 +        let w: String = words[i]
@@ -749,6 +1876,21 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                linker_args->push(p.clone())
 +            }
 +            i += 1
++            continue
++        }
++        if w == "-ObjC" {
++            has_objc_flag.* = true
++            i += 1
++            continue
++        }
++        if w == "-all_load" {
++            has_all_load.* = true
++            i += 1
++            continue
++        }
++        if w == "-force_load" && i + 1 < words.len() {
++            add_force_loaded_path(mut force_loaded_paths, words[i + 1], io)
++            i += 2
 +            continue
 +        }
 +        if (w == "-L" || w == "--library-directory") && i + 1 < words.len() {
@@ -790,14 +1932,20 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +}
 +
 +fn parse_ld64_args(
-+    args: []String,
++    raw_args: []String,
 +    dirs: mut List<String>,
 +    dylibs_first: mut bool,
 +    syslibroots: mut List<String>,
 +    no_std_search: mut bool,
++    has_objc_flag: mut bool,
++    has_all_load: mut bool,
++    force_loaded_paths: mut Set<String>,
++    io: std::Io,
 +) {
++    let args: List<String> = expand_response_files(raw_args, 0, io)
 +    var expect_dir = false
 +    var expect_syslibroot = false
++    var expect_force_load = false
 +    var skip: usize = 0
 +    for tok in args {
 +        if expect_dir {
@@ -812,6 +1960,11 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                syslibroots->push(tok.clone())
 +            }
 +            expect_syslibroot = false
++            continue
++        }
++        if expect_force_load {
++            add_force_loaded_path(mut force_loaded_paths, tok, io)
++            expect_force_load = false
 +            continue
 +        }
 +        if skip != 0 {
@@ -830,17 +1983,26 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            expect_syslibroot = true
 +        } else if tok == "-Z" {
 +            no_std_search.* = true
++        } else if tok == "-ObjC" {
++            has_objc_flag.* = true
++        } else if tok == "-all_load" {
++            has_all_load.* = true
++        } else if tok == "-force_load" {
++            expect_force_load = true
 +        } else {
 +            skip = ld64_extra_arg_count(tok)
 +        }
 +    }
 +}
 +
-+fn (flags: Flags).parse_driver_macos_search(env: []String) MacosLinkSearch {
++fn (flags: Flags).parse_driver_macos_search(env: []String, io: std::Io) MacosLinkSearch {
 +    var driver_dirs = List<String>.new()
 +    var linker_args = List<String>.new()
 +    var syslibroots = List<String>.new()
 +    var no_std_search = false
++    var has_objc_flag = false
++    var has_all_load = false
++    var force_loaded_paths = Set<String>.new()
 +    if flags.cc.len() > 1 {
 +        collect_driver_words(
 +            flags.cc[1..],
@@ -848,6 +2010,10 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            mut linker_args,
 +            mut syslibroots,
 +            mut no_std_search,
++            mut has_objc_flag,
++            mut has_all_load,
++            mut force_loaded_paths,
++            io,
 +        )
 +    }
 +    collect_driver_words(
@@ -856,6 +2022,10 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        mut linker_args,
 +        mut syslibroots,
 +        mut no_std_search,
++        mut has_objc_flag,
++        mut has_all_load,
++        mut force_loaded_paths,
++        io,
 +    )
 +    var linker_dirs = List<String>.new()
 +    var dylibs_first = false
@@ -865,6 +2035,10 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        mut dylibs_first,
 +        mut syslibroots,
 +        mut no_std_search,
++        mut has_objc_flag,
++        mut has_all_load,
++        mut force_loaded_paths,
++        io,
 +    )
 +    // Match Apple clang -> ld64 precedence:
 +    //   1. driver `-L` / `--library-directory`
@@ -896,6 +2070,9 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        dylibs_first: dylibs_first,
 +        syslibroots: own syslibroots,
 +        no_std_search: no_std_search,
++        has_objc_flag: has_objc_flag,
++        has_all_load: has_all_load,
++        force_loaded_paths: own force_loaded_paths,
 +        opaque_wrapper: false,
 +    }
 +}
@@ -1009,12 +2186,28 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    var dylibs_first = false
 +    var syslibroots = List<String>.new()
 +    var no_std_search = false
-+    parse_ld64_args(ld_words[1..], mut dirs, mut dylibs_first, mut syslibroots, mut no_std_search)
++    var has_objc_flag = false
++    var has_all_load = false
++    var force_loaded_paths = Set<String>.new()
++    parse_ld64_args(
++        ld_words[1..],
++        mut dirs,
++        mut dylibs_first,
++        mut syslibroots,
++        mut no_std_search,
++        mut has_objc_flag,
++        mut has_all_load,
++        mut force_loaded_paths,
++        io,
++    )
 +    return MacosLinkSearch{
 +        dirs: own dirs,
 +        dylibs_first: dylibs_first,
 +        syslibroots: own syslibroots,
 +        no_std_search: no_std_search,
++        has_objc_flag: has_objc_flag,
++        has_all_load: has_all_load,
++        force_loaded_paths: own force_loaded_paths,
 +        opaque_wrapper: false,
 +    }
 +}
@@ -1025,15 +2218,20 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    probe_object: String,
 +    io: std::Io,
 +) MacosLinkSearch {
-+    if flags.is_standard_apple_cc(env, io) {
-+        return flags.parse_driver_macos_search(env)
++    let standard_cc: bool = flags.is_standard_apple_cc(env, io)
++    let has_rsp: bool = (
++        (flags.cc.len() > 1 && words_have_response_file(flags.cc[1..]))
++        || words_have_response_file(flags.machine)
++    )
++    if standard_cc && !has_rsp {
++        return flags.parse_driver_macos_search(env, io)
 +    }
 +    let probed: ?MacosLinkSearch = flags.probe_wrapper_cc_search(env, ordered, probe_object, io)
 +    if probed != null {
 +        return probed
 +    }
-+    var fallback: MacosLinkSearch = flags.parse_driver_macos_search(env)
-+    fallback.opaque_wrapper = true
++    var fallback: MacosLinkSearch = flags.parse_driver_macos_search(env, io)
++    fallback.opaque_wrapper = !standard_cc
 +    return fallback
 +}
 +
@@ -1089,11 +2287,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    let acand: String = package::join(dir, "lib${library}.a")
 +    let ast: ?fs::Stat!std::IoError = fs::stat(acand, io)
 +    if ast.error == null && ast != null && ast.kind == fs::Kind.File {
-+        let rp: ?String!std::IoError = fs::realpath(acand, io)
-+        if rp.error == null && rp != null {
-+            return rp
-+        }
-+        return acand
++        return absolutize_path(acand, io)
 +    }
 +    return null
 +}
@@ -1148,46 +2342,6 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    return ordered
 +}
 +
-+fn stage_scoped_objc_archive(
-+    scratch: String,
-+    index: usize,
-+    lib: String,
-+    bytes: []u8,
-+    temp_dirs: mut List<String>,
-+    io: std::Io,
-+) ?String {
-+    let base: String
-+    if scratch.len() == 0 {
-+        base = "."
-+    } else {
-+        base = scratch
-+    }
-+    var dir = ""
-+    for attempt in 0..<64 {
-+        let cand: String
-+        if attempt == 0 {
-+            cand = "${base}/.kova_objc_scoped_${index}"
-+        } else {
-+            cand = "${base}/.kova_objc_scoped_${index}_${attempt}"
-+        }
-+        let mk: !std::IoError = fs::mkdir(cand, io)
-+        if mk.error == null {
-+            dir = own cand
-+            break
-+        }
-+    }
-+    if dir.len() == 0 {
-+        return null
-+    }
-+    temp_dirs->push(dir.clone())
-+    let scoped_path = "${dir}/lib${lib}.a"
-+    let wrote: !std::IoError = write_link_input(scoped_path, bytes, io)
-+    if wrote.error != null {
-+        return null
-+    }
-+    return scoped_path
-+}
-+
 +pub fn cleanup_macos_objc_temp(temp_dirs: []String, io: std::Io) {
 +    for dir in temp_dirs {
 +        let removed: !std::IoError = fs::remove_tree(dir, io)
@@ -1197,17 +2351,23 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +
 +// Appends macOS library link flags using native `-l<name>` resolution and
 +// strictly scoped per-archive Objective-C member force-loading:
-+//   - Never emits global `-Wl,-ObjC` for standard or `-###`-resolved compiler links,
-+//     so unrelated archives (R5-01) and unused ordinary C members (R4-01) are never
-+//     pulled into the link.
-+//   - Parses driver `-L`/`--library-directory`, `LIBRARY_PATH`, and flattened
-+//     forwarded `-Wl,-L`/`-Xlinker -L` streams (both joined and split forms, R6-01),
-+//     and dry-run probes non-standard wrapper `CC` drivers via `-###` so both forward
-+//     and inverse wrapper search orders match Apple ld64 (R4-02).
-+//   - When a target archive resolves to `.a` (not shadowed by `.dylib`/`.tbd`), extracts
-+//     only its Objective-C metadata `.o` members into an 8-byte-aligned BSD archive
-+//     under `scratch` and passes `-Xlinker -force_load -Xlinker <scoped.a>` right
-+//     before ordinary `-l<name>`.
++//   - NEVER emits global `-Wl,-ObjC` (even for opaque wrapper drivers), so
++//     unrelated archives outside `[c] libs`/`objc_libs` (R5-01) and unused
++//     ordinary C members in mixed archives (R4-01) are never pulled in.
++//   - Coordinates with native `-ObjC`, `-all_load`, and `-force_load <path>`
++//     (R7-04) so duplicate `-force_load` flags are never emitted.
++//   - Expands `@response_file` arguments (both via Clang `-###` and in-process
++//     GNU/Clang tokenization, R8-02) and runs scoped resolution even through
++//     opaque wrappers that reject `-###` (R7-03), failing closed if an explicit
++//     `objc_libs` archive cannot be located in visible search paths.
++//   - Scans EVERY archive in `ordered` (`libraries` + `objc_libs`) independently
++//     for BOTH Objective-C classes and categories (R7-01) across 64-bit Mach-O
++//     and LLVM Full/ThinLTO bitcode members (R8-01) via streaming header reads
++//     with no size ceiling and zero-alloc section comparisons (R7-02, OPT-05, OPT-22).
++//   - Preserves native DWARF/dsymutil debug provenance (R8-03): pure ObjC archives
++//     use `-force_load <original.a>` directly (0 extracted bytes), while mixed
++//     C+ObjC archives stream only their ObjC members into a content-addressed
++//     persistent cache path (`<cache>/objc-scoped/<sha256>/lib<lib>.a`).
 +pub fn append_macos_libraries(
 +    argv: mut List<String>,
 +    libraries: []String,
@@ -1218,17 +2378,13 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    probe_object: String,
 +    temp_dirs: mut List<String>,
 +    io: std::Io,
-+) {
++) !SystemLinkError {
 +    let ordered: List<String> = ordered_macos_libraries(libraries, objc_libs)
 +    if ordered.len() == 0 {
 +        return
 +    }
 +    let search: MacosLinkSearch = flags.resolve_macos_link_search(env, ordered, probe_object, io)
-+    let has_explicit_objc: bool = objc_libs.len() != 0
-+    if search.opaque_wrapper {
-+        if has_explicit_objc {
-+            argv->push("-Wl,-ObjC")
-+        }
++    if search.has_objc_flag || search.has_all_load {
 +        for lib in ordered {
 +            argv->push("-l${lib}")
 +        }
@@ -1237,34 +2393,49 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    let effective_dirs: List<String> = search.effective_macos_search_dirs(io)
 +    for idx, lib in ordered {
 +        let explicit_objc: bool = objc_libs.contains(lib)
-+        if explicit_objc || !has_explicit_objc {
-+            let resolved: MacosLibKind = resolve_macos_library(lib, search, effective_dirs, io)
-+            match resolved {
-+                MacosLibKind.Archive => {
-+                    let scoped: ?List<u8> = extract_objc_archive_from_file(
++        let resolved: MacosLibKind = resolve_macos_library(lib, search, effective_dirs, io)
++        match resolved {
++            MacosLibKind.Archive => {
++                if search.is_already_force_loaded(resolved.path, io) {
++                    argv->push("-l${lib}")
++                    continue
++                }
++                let scan: ArchiveScan = try scan_archive_file(resolved.path, env, io)
++                if scan.objc_count == 0 {
++                    argv->push("-l${lib}")
++                } else if scan.objc_count == scan.total_objects {
++                    argv->append(["-Xlinker", "-force_load", "-Xlinker", resolved.path.clone()])
++                } else {
++                    let staged: String = try stage_cached_objc_archive(
 +                        resolved.path,
-+                        explicit_objc,
++                        lib,
++                        scan,
++                        env,
++                        scratch,
++                        idx,
++                        mut temp_dirs,
 +                        io,
 +                    )
-+                    if scoped != null {
-+                        let staged: ?String = stage_scoped_objc_archive(
-+                            scratch,
-+                            idx,
-+                            lib,
-+                            scoped,
-+                            mut temp_dirs,
-+                            io,
-+                        )
-+                        if staged != null {
-+                            argv->append(["-Xlinker", "-force_load", "-Xlinker", own staged])
-+                        }
++                    argv->append(["-Xlinker", "-force_load", "-Xlinker", own staged])
++                    argv->push("-l${lib}")
++                }
++            }
++            MacosLibKind.Dynamic => argv->push("-l${lib}")
++            MacosLibKind.NotFound => {
++                if search.opaque_wrapper && explicit_objc {
++                    let driver: String
++                    if flags.cc.len() != 0 {
++                        driver = flags.cc[0]
++                    } else {
++                        driver = "cc"
++                    }
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: cannot locate `[c] objc_libs` archive `${lib}` through opaque C driver `${driver}` (the driver did not respond to `-###` and `lib${lib}.a` was not found in visible `-L`/`LIBRARY_PATH` search paths): pass its search directory via `-L` or `LIBRARY_PATH`, or use a clang-compatible driver that supports `-###`\n",
 +                    }
 +                }
-+                MacosLibKind.Dynamic => {}
-+                MacosLibKind.NotFound => {}
++                argv->push("-l${lib}")
 +            }
 +        }
-+        argv->push("-l${lib}")
 +    }
 +}
 +
@@ -1285,7 +2456,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
  }
 diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
 --- a/src/c_build/compile.kova	2026-12-28 01:21:47
-+++ b/src/c_build/compile.kova	2026-12-29 01:22:15
++++ b/src/c_build/compile.kova	2026-12-29 09:43:54
 @@ -109,6 +109,9 @@
      var words = List<String>.new()
      target::append_c_flags(mut words, prefix)
@@ -1320,7 +2491,7 @@ diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
      key->add(u64.to_little_endian(u64(env.len())))
 diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
 --- a/src/c_build/cross.kova	2026-12-28 01:21:47
-+++ b/src/c_build/cross.kova	2026-12-29 01:22:15
++++ b/src/c_build/cross.kova	2026-12-29 09:43:54
 @@ -71,6 +71,31 @@
      }
  }
@@ -1363,7 +2534,7 @@ diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
              text: "error[not-supported]: this program links the system library `${c.libs[0].name}`, and kova has no copy of it for ${t.name()}: a program for ${t.name()} links only the C library\n",
 diff -ruN a/src/c_build/link_diagnostics.kova b/src/c_build/link_diagnostics.kova
 --- a/src/c_build/link_diagnostics.kova	2026-12-28 01:21:47
-+++ b/src/c_build/link_diagnostics.kova	2026-12-29 01:22:15
++++ b/src/c_build/link_diagnostics.kova	2026-12-29 09:43:54
 @@ -398,7 +398,8 @@
          if member == null {
              return
@@ -1386,7 +2557,7 @@ diff -ruN a/src/c_build/link_diagnostics.kova b/src/c_build/link_diagnostics.kov
      let module: String = program.std_objects[slot - program.package_objects.len()].module
 diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
 --- a/src/c_build/link_failure.kova	2026-12-28 01:21:47
-+++ b/src/c_build/link_failure.kova	2026-12-29 01:22:15
++++ b/src/c_build/link_failure.kova	2026-12-29 09:43:54
 @@ -92,6 +92,9 @@
              if phrase == "library '" && line != "ld: library '${name}' not found" {
                  return null
@@ -1469,7 +2640,7 @@ diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
              )
 diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 --- a/src/c_build/system_link.kova	2026-12-28 01:21:47
-+++ b/src/c_build/system_link.kova	2026-12-29 09:40:30
++++ b/src/c_build/system_link.kova	2026-12-29 11:03:29
 @@ -18,6 +18,8 @@
      pub kova_object: String,
      pub inputs: LinkObjects,
@@ -1662,7 +2833,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
      }
 -    var argv: List<String> = program.system_words(machine, flags, fragments, names)
      let scratch: String = path::dirname(program.output)
-+    var argv: List<String> = program.system_words_with_env(
++    var argv: List<String> = try program.system_words_with_env(
 +        machine,
 +        flags,
 +        fragments,
@@ -1761,7 +2932,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +    scratch: String,
 +    temp_dirs: mut List<String>,
 +    io: std::Io,
-+) List<String> {
++) List<String>!SystemLinkError {
 +    var argv: List<String> = program.system_words_prefix(machine, flags, fragments, names)
 +    let other: ?Cross = flags.cross
 +    if other != null && !other.page {
@@ -1769,7 +2940,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +        return argv
 +    }
 +    if machine.os == target::Os.Macos {
-+        append_macos_libraries(
++        try append_macos_libraries(
 +            mut argv,
 +            program.libraries,
 +            program.objc_libs,
@@ -1791,7 +2962,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
  
 diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kova
 --- a/src/c_build/system_link.test.kova	2026-12-28 01:21:47
-+++ b/src/c_build/system_link.test.kova	2026-12-29 09:41:04
++++ b/src/c_build/system_link.test.kova	2026-12-29 11:05:30
 @@ -5,6 +5,7 @@
  import kova_compiler::host
  import kova_compiler::image
@@ -1808,7 +2979,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
      }
      let fragments = image::Packet<image::Image>.new(image::Image.new())
      let names = link::ObjectNames.new()
-@@ -224,5 +226,559 @@
+@@ -224,5 +226,765 @@
              testing::expect(other.std_archive(own_sources, io) == null)
          }
      }
@@ -1935,6 +3106,14 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    return ar
 +}
 +
++fn synthetic_pure_objc_archive() List<u8> {
++    var ar = List<u8>.new()
++    ar->append("!<arch>\n")
++    let cat: List<u8> = synthetic_macho_object("__objc_catlist", "__DATA_CONST")
++    synthetic_ar_append(mut ar, "pure_cat.o", cat)
++    return ar
++}
++
 +fn expect_scoped_force_load(argv: []String, lib: String, io: std::Io) String {
 +    testing::expect(!argv.contains("-Wl,-ObjC"))
 +    var found = ""
@@ -1982,26 +3161,31 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    return found
 +}
 +
-+test "R4-01, R4-02, R5-01, R6-01: macOS link scopes ObjC extraction without global -Wl,-ObjC" (
++test "R4-01..R8-03: macOS link scopes ObjC extraction, response files, flags, cache, and diagnostics" (
 +    io: std::Io,
 +) {
 +    let dir: String = try fs::mkdtemp(io)
 +    let d1 = "${dir}/d1"
 +    let d2 = "${dir}/d2"
 +    let scratch = "${dir}/scratch"
++    let cache = "${dir}/cache"
 +    try fs::mkdir(d1, io)
 +    try fs::mkdir(d2, io)
 +    try fs::mkdir(scratch, io)
++    try fs::mkdir(cache, io)
 +
 +    let objc_ar: List<u8> = synthetic_macho_archive(true)
 +    let plain_ar: List<u8> = synthetic_macho_archive(false)
 +    let class_ar: List<u8> = synthetic_classlist_archive()
++    let pure_ar: List<u8> = synthetic_pure_objc_archive()
 +
-+    // Mixed/ObjC archive, plain C archive, and unrelated ObjC archives in d1.
++    // Mixed ObjC, plain C, classlist-only mixed, pure ObjC, and malformed archives in d1.
 +    try write_link_input("${d1}/libmixed.a", objc_ar, io)
 +    try write_link_input("${d1}/libplain.a", plain_ar, io)
 +    try write_link_input("${d1}/libother_cls.a", class_ar, io)
 +    try write_link_input("${d1}/libother_cat.a", objc_ar, io)
++    try write_link_input("${d1}/libpure.a", pure_ar, io)
++    try write_link_input("${d1}/libcorrupt.a", "NOT_AN_ARCHIVE", io)
 +    // Both libboth.dylib and ObjC libboth.a in the same directory d1.
 +    try write_link_input("${d1}/libboth.a", objc_ar, io)
 +    try write_link_input("${d1}/libboth.dylib", "stub", io)
@@ -2016,15 +3200,18 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        release: true,
 +        ..
 +    }
-+    let env_d1: List<String> = List<String>.from(["LIBRARY_PATH=${d1}"])
-+    let env_both: List<String> = List<String>.from(["LIBRARY_PATH=${d1}:${d2}"])
-+    let env_d2: List<String> = List<String>.from(["LIBRARY_PATH=${d2}"])
-+    let env_empty = List<String>.new()
++    let env_d1: List<String> = List<String>.from(["XDG_CACHE_HOME=${cache}", "LIBRARY_PATH=${d1}"])
++    let env_both: List<String> = List<String>.from([
++        "XDG_CACHE_HOME=${cache}",
++        "LIBRARY_PATH=${d1}:${d2}",
++    ])
++    let env_d2: List<String> = List<String>.from(["XDG_CACHE_HOME=${cache}", "LIBRARY_PATH=${d2}"])
++    let env_empty: List<String> = List<String>.from(["XDG_CACHE_HOME=${cache}"])
 +
 +    // 1. Plain non-ObjC static archive: NO -Wl,-ObjC and NO -force_load.
 +    var temp = List<String>.new()
 +    var argv_plain = List<String>.new()
-+    append_macos_libraries(
++    try append_macos_libraries(
 +        mut argv_plain,
 +        ["plain"],
 +        [],
@@ -2038,12 +3225,59 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    testing::expect(argv_plain == ["-lplain"])
 +    testing::expect(temp.len() == 0)
 +
-+    // 2. R4-01 & R5-01 auto mode: extracts ONLY category `.o` from `mixed` (skipping unused_c.o)
-+    //    and leaves unrelated `other_cls` (__objc_classlist only) and `plain` untouched!
-+    var argv_auto = List<String>.new()
-+    append_macos_libraries(
-+        mut argv_auto,
-+        ["mixed", "other_cls", "plain"],
++    // 2. R7-01 & R8-03: Ordinary `libraries` retain BOTH categories AND `__objc_classlist`
++    //    independently of `objc_libs`, and pure ObjC archives force-load original path directly!
++    var argv_r701 = List<String>.new()
++    try append_macos_libraries(
++        mut argv_r701,
++        ["mixed", "other_cls", "other_cat", "pure", "plain"],
++        ["mixed"],
++        base_flags,
++        env_d1,
++        scratch,
++        "",
++        mut temp,
++        io,
++    )
++    let scoped_mixed: String = expect_scoped_force_load(argv_r701, "mixed", io)
++    let scoped_cls: String = expect_scoped_force_load(argv_r701, "other_cls", io)
++    let scoped_cat: String = expect_scoped_force_load(argv_r701, "other_cat", io)
++    // Mixed caches live persistently under <cache>/kova/objc-scoped/ and survive cleanup_macos_objc_temp.
++    testing::expect(scoped_mixed.starts_with("${cache}/kova/objc-scoped/"))
++    testing::expect(scoped_cls.starts_with("${cache}/kova/objc-scoped/"))
++    testing::expect(scoped_cat.starts_with("${cache}/kova/objc-scoped/"))
++    testing::expect(temp.len() == 0)
++    // Pure ObjC archive force-loads original path directly and omits redundant -lpure!
++    testing::expect(
++        argv_r701
++        == [
++            "-Xlinker",
++            "-force_load",
++            "-Xlinker",
++            scoped_mixed.clone(),
++            "-lmixed",
++            "-Xlinker",
++            "-force_load",
++            "-Xlinker",
++            own scoped_cls,
++            "-lother_cls",
++            "-Xlinker",
++            "-force_load",
++            "-Xlinker",
++            own scoped_cat,
++            "-lother_cat",
++            "-Xlinker",
++            "-force_load",
++            "-Xlinker",
++            "${d1}/libpure.a",
++            "-lplain",
++        ],
++    )
++    // Repeated call reuses identical content-addressed cache path (0 disk bloat).
++    var argv_r701_again = List<String>.new()
++    try append_macos_libraries(
++        mut argv_r701_again,
++        ["mixed"],
 +        [],
 +        base_flags,
 +        env_d1,
@@ -2052,29 +3286,17 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        mut temp,
 +        io,
 +    )
-+    let scoped_auto: String = expect_scoped_force_load(argv_auto, "mixed", io)
 +    testing::expect(
-+        argv_auto
-+        == [
-+            "-Xlinker",
-+            "-force_load",
-+            "-Xlinker",
-+            own scoped_auto,
-+            "-lmixed",
-+            "-lother_cls",
-+            "-lplain",
-+        ],
++        argv_r701_again == ["-Xlinker", "-force_load", "-Xlinker", own scoped_mixed, "-lmixed"],
 +    )
-+    cleanup_macos_objc_temp(temp, io)
-+    temp->clear()
 +
-+    // 3. R5-01 explicit objc_libs: extracts ONLY `mixed`, leaves BOTH `other_cls` AND `other_cat`
-+    //    untouched with ZERO global `-Wl,-ObjC`!
-+    var argv_explicit = List<String>.new()
-+    append_macos_libraries(
-+        mut argv_explicit,
-+        ["mixed", "other_cls", "other_cat", "plain"],
-+        ["mixed", "external_objc"],
++    // 3. R7-02 & R8-01: Malformed archive, unsupported member format, and corrupt bitcode
++    //    return explicit SystemLinkError.Diagnostic (never silent null).
++    var argv_corrupt = List<String>.new()
++    let corrupt_res: !SystemLinkError = append_macos_libraries(
++        mut argv_corrupt,
++        ["corrupt"],
++        [],
 +        base_flags,
 +        env_d1,
 +        scratch,
@@ -2082,28 +3304,95 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        mut temp,
 +        io,
 +    )
-+    let scoped_exp: String = expect_scoped_force_load(argv_explicit, "mixed", io)
-+    testing::expect(
-+        argv_explicit
-+        == [
-+            "-Xlinker",
-+            "-force_load",
-+            "-Xlinker",
-+            own scoped_exp,
-+            "-lmixed",
-+            "-lother_cls",
-+            "-lother_cat",
-+            "-lplain",
-+            "-lexternal_objc",
-+        ],
-+    )
-+    cleanup_macos_objc_temp(temp, io)
-+    temp->clear()
++    testing::expect(corrupt_res.error != null)
 +
-+    // 4. R4-02: Same directory has BOTH .dylib and ObjC .a -> keeps native -lboth (no -force_load,
++    var elf_ar = List<u8>.new()
++    elf_ar->append("!<arch>\n")
++    synthetic_ar_append(mut elf_ar, "bad.o", "\x7fELF\x02\x01\x01\x00".bytes())
++    try write_link_input("${d1}/libbad_elf.a", elf_ar, io)
++    var argv_elf = List<String>.new()
++    let elf_res: !SystemLinkError = append_macos_libraries(
++        mut argv_elf,
++        ["bad_elf"],
++        [],
++        base_flags,
++        env_d1,
++        scratch,
++        "",
++        mut temp,
++        io,
++    )
++    testing::expect(elf_res.error != null)
++
++    var bc_bad_ar = List<u8>.new()
++    bc_bad_ar->append("!<arch>\n")
++    synthetic_ar_append(mut bc_bad_ar, "bad_bc.o", [u8(0xde), 0xc0, 0x17, 0x0b, 0, 0, 0, 0])
++    try write_link_input("${d1}/libbad_bc.a", bc_bad_ar, io)
++    var argv_bc = List<String>.new()
++    let bc_res: !SystemLinkError = append_macos_libraries(
++        mut argv_bc,
++        ["bad_bc"],
++        [],
++        base_flags,
++        env_d1,
++        scratch,
++        "",
++        mut temp,
++        io,
++    )
++    testing::expect(bc_res.error != null)
++
++    // 4. R7-04: Native -ObjC / -all_load / -force_load suppress duplicate -force_load.
++    for native_cc in [
++        List<String>.from(["cc", "-ObjC"]),
++        List<String>.from(["cc", "-Wl,-ObjC"]),
++        List<String>.from(["cc", "-Xlinker", "-ObjC"]),
++        List<String>.from(["cc", "-all_load"]),
++        List<String>.from(["cc", "-Wl,-all_load"]),
++        List<String>.from(["cc", "-Xlinker", "-all_load"]),
++    ] {
++        let f_nat = Flags{ cc: native_cc.clone(), machine: native_flags(t), release: true, .. }
++        var argv_nat = List<String>.new()
++        try append_macos_libraries(
++            mut argv_nat,
++            ["mixed", "pure"],
++            ["mixed"],
++            f_nat,
++            env_d1,
++            scratch,
++            "",
++            mut temp,
++            io,
++        )
++        testing::expect(argv_nat == ["-lmixed", "-lpure"])
++    }
++    for fl_cc in [
++        List<String>.from(["cc", "-force_load", "${d1}/libmixed.a"]),
++        List<String>.from(["cc", "-Wl,-force_load,${d1}/libmixed.a"]),
++        List<String>.from(["cc", "-Xlinker", "-force_load", "-Xlinker", "${d1}/libmixed.a"]),
++    ] {
++        let f_fl = Flags{ cc: fl_cc.clone(), machine: native_flags(t), release: true, .. }
++        var argv_fl = List<String>.new()
++        try append_macos_libraries(
++            mut argv_fl,
++            ["mixed", "pure"],
++            ["mixed"],
++            f_fl,
++            env_d1,
++            scratch,
++            "",
++            mut temp,
++            io,
++        )
++        testing::expect(
++            argv_fl == ["-lmixed", "-Xlinker", "-force_load", "-Xlinker", "${d1}/libpure.a"],
++        )
++    }
++
++    // 5. R4-02: Same directory has BOTH .dylib and ObjC .a -> keeps native -lboth (no -force_load,
 +    //    no -Wl,-ObjC) for both plain libs and explicit objc_libs.
 +    var argv_both_plain = List<String>.new()
-+    append_macos_libraries(
++    try append_macos_libraries(
 +        mut argv_both_plain,
 +        ["both"],
 +        [],
@@ -2116,7 +3405,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    )
 +    testing::expect(argv_both_plain == ["-lboth"])
 +    var argv_both_objc = List<String>.new()
-+    append_macos_libraries(
++    try append_macos_libraries(
 +        mut argv_both_objc,
 +        ["both"],
 +        ["both"],
@@ -2129,12 +3418,12 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    )
 +    testing::expect(argv_both_objc == ["-lboth"])
 +
-+    // 5. R4-02: Across dirs (d1=.a, d2=.dylib):
++    // 6. R4-02: Across dirs (d1=.a, d2=.dylib):
 +    //    - default (-search_paths_first): selects d1's ObjC .a -> scoped force_load + -lsplit
 +    //    - -Wl,-search_dylibs_first / -Xlinker -search_dylibs_first: selects d2's .dylib -> -lsplit
 +    //    - driver -L d2 before LIBRARY_PATH=d1: selects d2's .dylib -> -lsplit
 +    var argv_split_default = List<String>.new()
-+    append_macos_libraries(
++    try append_macos_libraries(
 +        mut argv_split_default,
 +        ["split"],
 +        [],
@@ -2146,8 +3435,6 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        io,
 +    )
 +    expect_scoped_force_load(argv_split_default, "split", io)
-+    cleanup_macos_objc_temp(temp, io)
-+    temp->clear()
 +
 +    for df_cc in [
 +        List<String>.from(["cc", "-Wl,-search_dylibs_first"]),
@@ -2155,7 +3442,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    ] {
 +        let flags_df = Flags{ cc: df_cc.clone(), machine: native_flags(t), release: true, .. }
 +        var argv_df = List<String>.new()
-+        append_macos_libraries(
++        try append_macos_libraries(
 +            mut argv_df,
 +            ["split"],
 +            ["split"],
@@ -2169,8 +3456,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        testing::expect(argv_df == ["-lsplit"])
 +    }
 +
-+    // 6. R6-01: Split and joined forwarded linker args MUST preserve exact search order!
-+    //    Here d1 (.a) precedes d2 (.dylib) via every split/joined form (no LIBRARY_PATH).
++    // 7. R6-01: Split and joined forwarded linker args MUST preserve exact search order!
 +    let r601_cases: [9]List<String> = [
 +        List<String>.from([
 +            "cc",
@@ -2195,7 +3481,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    for cc_case in r601_cases {
 +        let f_case = Flags{ cc: cc_case.clone(), machine: native_flags(t), release: true, .. }
 +        var argv_case = List<String>.new()
-+        append_macos_libraries(
++        try append_macos_libraries(
 +            mut argv_case,
 +            ["split"],
 +            [],
@@ -2207,12 +3493,10 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +            io,
 +        )
 +        expect_scoped_force_load(argv_case, "split", io)
-+        cleanup_macos_objc_temp(temp, io)
-+        temp->clear()
 +    }
 +
-+    // Precedence check: LIBRARY_PATH=d2 beats forwarded `-Xlinker -L -Xlinker d1` and `-Xlinker -Ld1`,
-+    // whereas driver `-L d1` beats LIBRARY_PATH=d2 (matching Apple clang -> ld64 exactly).
++    // Precedence check: LIBRARY_PATH=d2 beats forwarded `-Xlinker -L -Xlinker d1`,
++    // whereas driver `-L d1` beats LIBRARY_PATH=d2.
 +    for xl_d1 in [
 +        List<String>.from(["cc", "-Xlinker", "-L", "-Xlinker", d1.clone()]),
 +        List<String>.from(["cc", "-Xlinker", "-L${d1}"]),
@@ -2220,7 +3504,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    ] {
 +        let f_xl = Flags{ cc: xl_d1.clone(), machine: native_flags(t), release: true, .. }
 +        var argv_xl = List<String>.new()
-+        append_macos_libraries(
++        try append_macos_libraries(
 +            mut argv_xl,
 +            ["split"],
 +            ["split"],
@@ -2240,7 +3524,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        ..
 +    }
 +    var argv_drv = List<String>.new()
-+    append_macos_libraries(
++    try append_macos_libraries(
 +        mut argv_drv,
 +        ["split"],
 +        ["split"],
@@ -2252,11 +3536,80 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        io,
 +    )
 +    expect_scoped_force_load(argv_drv, "split", io)
-+    cleanup_macos_objc_temp(temp, io)
-+    temp->clear()
 +
-+    // 7. R4-02 wrapper CC: forward wrapper (-L d2 ahead of LIBRARY_PATH=d1) picks dylib,
-+    //    inverse wrapper (-L d1 ahead of LIBRARY_PATH=d2) extracts scoped ObjC archive!
++    // 8. R8-02: @response_file expansion (nested, quoted, and -Wl,@ld.rsp).
++    let rsp_inner = "${dir}/inner.rsp"
++    let rsp_outer = "${dir}/outer.rsp"
++    let rsp_objc = "${dir}/objc.rsp"
++    try write_link_input(rsp_inner, "\"-L${d1}\"\n", io)
++    try write_link_input(rsp_outer, "@${rsp_inner}\n-L${d2}\n", io)
++    try write_link_input(rsp_objc, "-L${d1} -Wl,-ObjC\n", io)
++
++    let f_rsp = Flags{
++        cc: List<String>.from(["cc", "@${rsp_outer}"]),
++        machine: native_flags(t),
++        release: true,
++        ..
++    }
++    var argv_rsp = List<String>.new()
++    try append_macos_libraries(
++        mut argv_rsp,
++        ["split"],
++        [],
++        f_rsp,
++        env_empty,
++        scratch,
++        "",
++        mut temp,
++        io,
++    )
++    expect_scoped_force_load(argv_rsp, "split", io)
++
++    let f_rsp_wl = Flags{
++        cc: List<String>.from(["cc", "-Wl,@${rsp_inner}", "-Wl,-L,${d2}"]),
++        machine: native_flags(t),
++        release: true,
++        ..
++    }
++    var argv_rsp_wl = List<String>.new()
++    try append_macos_libraries(
++        mut argv_rsp_wl,
++        ["split"],
++        [],
++        f_rsp_wl,
++        env_empty,
++        scratch,
++        "",
++        mut temp,
++        io,
++    )
++    expect_scoped_force_load(argv_rsp_wl, "split", io)
++
++    let f_rsp_objc = Flags{
++        cc: List<String>.from(["cc", "@${rsp_objc}"]),
++        machine: native_flags(t),
++        release: true,
++        ..
++    }
++    var argv_rsp_objc = List<String>.new()
++    try append_macos_libraries(
++        mut argv_rsp_objc,
++        ["split"],
++        ["split"],
++        f_rsp_objc,
++        env_empty,
++        scratch,
++        "",
++        mut temp,
++        io,
++    )
++    testing::expect(argv_rsp_objc == ["-lsplit"])
++
++    // 9. R4-02, R7-03, R5-01 wrapper CC:
++    //    - forward wrapper (-L d2 ahead of LIBRARY_PATH=d1) picks dylib
++    //    - inverse wrapper (-L d1 ahead of LIBRARY_PATH=d2) extracts scoped ObjC archive
++    //    - opaque wrapper without -### still scopes visible LIBRARY_PATH archives (no global -Wl,-ObjC!)
++    //      and fails closed when explicit objc_libs cannot be resolved!
 +    if host::running_target().os == target::Os.Macos {
 +        let wrap_fwd = "${dir}/wrap_fwd.sh"
 +        let wrap_inv = "${dir}/wrap_inv.sh"
@@ -2270,11 +3623,17 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +
 +        let env_wrap_d1: List<String> = List<String>.from([
 +            "PATH=/usr/bin:/bin",
++            "XDG_CACHE_HOME=${cache}",
 +            "LIBRARY_PATH=${d1}",
 +        ])
 +        let env_wrap_d2: List<String> = List<String>.from([
 +            "PATH=/usr/bin:/bin",
++            "XDG_CACHE_HOME=${cache}",
 +            "LIBRARY_PATH=${d2}",
++        ])
++        let env_wrap_none: List<String> = List<String>.from([
++            "PATH=/usr/bin:/bin",
++            "XDG_CACHE_HOME=${cache}",
 +        ])
 +        let f_fwd = Flags{
 +            cc: List<String>.from([wrap_fwd.clone()]),
@@ -2295,9 +3654,9 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +            ..
 +        }
 +
-+        // Forward wrapper -> d2/libsplit.dylib wins -> plain -lsplit (no -force_load, no -Wl,-ObjC)
++        // Forward wrapper -> d2/libsplit.dylib wins -> plain -lsplit
 +        var argv_fwd = List<String>.new()
-+        append_macos_libraries(
++        try append_macos_libraries(
 +            mut argv_fwd,
 +            ["split"],
 +            ["split"],
@@ -2310,10 +3669,10 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        )
 +        testing::expect(argv_fwd == ["-lsplit"])
 +
-+        // Inverse wrapper -> d1/libsplit.a wins -> scoped force_load + -lsplit (for BOTH libs & objc_libs!)
++        // Inverse wrapper -> d1/libsplit.a wins -> scoped force_load + -lsplit
 +        for ol_list in [List<String>.new(), List<String>.from(["split"])] {
 +            var argv_inv = List<String>.new()
-+            append_macos_libraries(
++            try append_macos_libraries(
 +                mut argv_inv,
 +                ["split"],
 +                ol_list,
@@ -2325,27 +3684,45 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +                io,
 +            )
 +            expect_scoped_force_load(argv_inv, "split", io)
-+            cleanup_macos_objc_temp(temp, io)
-+            temp->clear()
 +        }
 +
-+        // Opaque non-clang wrapper fallback -> -Wl,-ObjC only when objc_libs is non-empty
-+        var argv_op = List<String>.new()
-+        append_macos_libraries(
-+            mut argv_op,
++        // R7-03: Opaque wrapper without -### still scopes visible LIBRARY_PATH=d1 archives
++        // cleanly without ever emitting global -Wl,-ObjC!
++        for ol_list in [List<String>.new(), List<String>.from(["split"])] {
++            var argv_op_ok = List<String>.new()
++            try append_macos_libraries(
++                mut argv_op_ok,
++                ["split"],
++                ol_list,
++                f_op,
++                env_wrap_d1,
++                scratch,
++                "",
++                mut temp,
++                io,
++            )
++            expect_scoped_force_load(argv_op_ok, "split", io)
++        }
++
++        // R5-01 + R7-03: Opaque wrapper + unresolvable explicit objc_libs fails closed
++        // (never falls back to global -Wl,-ObjC!).
++        var argv_op_missing = List<String>.new()
++        let op_missing_res: !SystemLinkError = append_macos_libraries(
++            mut argv_op_missing,
 +            ["split"],
 +            ["split"],
 +            f_op,
-+            env_wrap_d2,
++            env_wrap_none,
 +            scratch,
 +            "",
 +            mut temp,
 +            io,
 +        )
-+        testing::expect(argv_op == ["-Wl,-ObjC", "-lsplit"])
++        testing::expect(op_missing_res.error != null)
++        testing::expect(!argv_op_missing.contains("-Wl,-ObjC"))
 +    }
 +
-+    // 8. system_words deduplicates libraries and objc_libs without emitting global -Wl,-ObjC.
++    // 10. system_words deduplicates libraries and objc_libs without emitting global -Wl,-ObjC.
 +    let program = SystemProgram{
 +        output: "build/app",
 +        kova_object: "build/code.o",
@@ -2370,7 +3747,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
  }
 diff -ruN a/src/c_build/text_objects.kova b/src/c_build/text_objects.kova
 --- a/src/c_build/text_objects.kova	2026-12-28 01:21:47
-+++ b/src/c_build/text_objects.kova	2026-12-29 01:22:15
++++ b/src/c_build/text_objects.kova	2026-12-29 09:43:54
 @@ -37,6 +37,7 @@
      env: List<String>,
      cwd: String,
@@ -2418,7 +3795,7 @@ diff -ruN a/src/c_build/text_objects.kova b/src/c_build/text_objects.kova
  
 diff -ruN a/src/c_build/text_objects.test.kova b/src/c_build/text_objects.test.kova
 --- a/src/c_build/text_objects.test.kova	2026-12-28 01:21:47
-+++ b/src/c_build/text_objects.test.kova	2026-12-29 01:22:15
++++ b/src/c_build/text_objects.test.kova	2026-12-29 09:43:54
 @@ -352,6 +352,7 @@
          env: List<String>.from(["PATH=/usr/bin:/bin"]),
          cwd: "${f.root}/one",
@@ -2472,7 +3849,7 @@ diff -ruN a/src/c_build/text_objects.test.kova b/src/c_build/text_objects.test.k
  }
 diff -ruN a/src/c_objects.kova b/src/c_objects.kova
 --- a/src/c_objects.kova	2026-12-28 01:21:47
-+++ b/src/c_objects.kova	2026-12-29 01:22:15
++++ b/src/c_objects.kova	2026-12-29 09:43:54
 @@ -141,6 +141,7 @@
      sides: mut c_build::Sides,
      io: std::Io,
@@ -2483,7 +3860,7 @@ diff -ruN a/src/c_objects.kova b/src/c_objects.kova
          origins.c,
 diff -ruN a/src/check_command.kova b/src/check_command.kova
 --- a/src/check_command.kova	2026-12-28 01:21:47
-+++ b/src/check_command.kova	2026-12-29 01:22:15
++++ b/src/check_command.kova	2026-12-29 09:43:54
 @@ -1530,6 +1530,16 @@
              asked.owner = usize(rows[asked.owner])
          }
@@ -2517,7 +3894,7 @@ diff -ruN a/src/check_command.kova b/src/check_command.kova
      if known != null {
 diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
 --- a/src/code_reuse.kova	2026-12-28 01:21:47
-+++ b/src/code_reuse.kova	2026-12-29 01:22:15
++++ b/src/code_reuse.kova	2026-12-29 09:43:54
 @@ -15,6 +15,7 @@
  import kova_compiler::image
  import kova_compiler::index
@@ -2574,7 +3951,7 @@ diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
      }
 diff -ruN a/src/command_target.kova b/src/command_target.kova
 --- a/src/command_target.kova	2026-12-28 01:21:47
-+++ b/src/command_target.kova	2026-12-29 01:22:15
++++ b/src/command_target.kova	2026-12-29 09:43:54
 @@ -53,7 +53,10 @@
      }
      return ManifestFlags{
@@ -2589,7 +3966,7 @@ diff -ruN a/src/command_target.kova b/src/command_target.kova
  }
 diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
 --- a/src/library_outputs.kova	2026-12-28 01:21:47
-+++ b/src/library_outputs.kova	2026-12-29 09:43:46
++++ b/src/library_outputs.kova	2026-12-29 11:03:29
 @@ -21,6 +21,8 @@
      pub kova_object: String,
      pub objects: c_build::LinkObjects,
@@ -2635,7 +4012,7 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
              c_build::append_repeatable(mut argv, scratch)
          } else {
              argv->append([
-@@ -507,14 +525,38 @@
+@@ -507,14 +525,42 @@
              core::Sanitizer.Address => target::append_c_flags(mut argv, target::C_ADDRESS)
              core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
          }
@@ -2645,7 +4022,7 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
 +        argv->append(["-o", made.clone(), object.clone()])
 +        var objc_temp_dirs = List<String>.new()
 +        if darwin {
-+            c_build::append_macos_libraries(
++            let mac_libs: !c_build::SystemLinkError = c_build::append_macos_libraries(
 +                mut argv,
 +                inputs.libraries,
 +                inputs.objc_libs,
@@ -2656,6 +4033,10 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
 +                mut objc_temp_dirs,
 +                io,
 +            )
++            if mac_libs.error != null {
++                c_build::cleanup_macos_objc_temp(objc_temp_dirs, io)
++                return LibraryBuildError.Preflight{ why: own mac_libs.error }
++            }
 +            for fw in inputs.frameworks {
 +                argv->push("-framework")
 +                argv->push(fw.clone())
@@ -2680,7 +4061,7 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
          }
 diff -ruN a/src/link/macho_relocatable.kova b/src/link/macho_relocatable.kova
 --- a/src/link/macho_relocatable.kova	2026-12-28 01:21:47
-+++ b/src/link/macho_relocatable.kova	2026-12-29 01:22:15
++++ b/src/link/macho_relocatable.kova	2026-12-29 09:43:54
 @@ -186,6 +186,17 @@
  // An arm64 `MH_OBJECT` of `p`'s fragments, its external names spelled by
  // `names` behind Mach-O's `_`. Nothing is returned on refusal.
@@ -2716,7 +4097,7 @@ diff -ruN a/src/link/macho_relocatable.kova b/src/link/macho_relocatable.kova
              starts[at] = id
 diff -ruN a/src/mir/allocate.kova b/src/mir/allocate.kova
 --- a/src/mir/allocate.kova	2026-12-28 01:21:47
-+++ b/src/mir/allocate.kova	2026-12-29 01:22:15
++++ b/src/mir/allocate.kova	2026-12-29 09:43:54
 @@ -544,7 +544,7 @@
      }
      // The register of a two-address definition's first input, which ends there.
@@ -2739,7 +4120,7 @@ diff -ruN a/src/mir/allocate.kova b/src/mir/allocate.kova
              if def == NO_PREG {
 diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
 --- a/src/mir/assign.kova	2026-12-28 01:21:47
-+++ b/src/mir/assign.kova	2026-12-29 01:22:15
++++ b/src/mir/assign.kova	2026-12-29 09:43:54
 @@ -302,7 +302,13 @@
              continue
          }
@@ -2757,7 +4138,7 @@ diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
              a->pair(l.gid[usize(u)], i.dst, 0)
 diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
 --- a/src/mir/emit_arm64.kova	2026-12-28 01:21:47
-+++ b/src/mir/emit_arm64.kova	2026-12-29 01:22:15
++++ b/src/mir/emit_arm64.kova	2026-12-29 09:43:54
 @@ -3268,7 +3268,21 @@
              w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
              after = false
@@ -2783,7 +4164,7 @@ diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
          // the top two of the 32-bit swap.
 diff -ruN a/src/mir/select.kova b/src/mir/select.kova
 --- a/src/mir/select.kova	2026-12-28 01:21:47
-+++ b/src/mir/select.kova	2026-12-29 01:22:15
++++ b/src/mir/select.kova	2026-12-29 09:43:54
 @@ -158,6 +158,10 @@
      defs: List<u32> = List<u32>.new(),
      core_values: usize = 0,
@@ -2860,7 +4241,7 @@ diff -ruN a/src/mir/select.kova b/src/mir/select.kova
                      _ => s->select_inst(mut m, g, p, inputs, inst, mut frame)
 diff -ruN a/src/mir/select_memory.kova b/src/mir/select_memory.kova
 --- a/src/mir/select_memory.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_memory.kova	2026-12-29 01:22:15
++++ b/src/mir/select_memory.kova	2026-12-29 09:43:54
 @@ -1059,6 +1059,81 @@
          s.access(mut m, g, store, ptr, lane_bytes(ty), null)
      }
@@ -3150,7 +4531,7 @@ diff -ruN a/src/mir/select_memory.kova b/src/mir/select_memory.kova
  // `kind` of `operands` in a shifted-register form: reading a fold deferred
 diff -ruN a/src/mir/select_term.kova b/src/mir/select_term.kova
 --- a/src/mir/select_term.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_term.kova	2026-12-29 01:22:15
++++ b/src/mir/select_term.kova	2026-12-29 09:43:54
 @@ -1575,16 +1575,25 @@
              }
              // A fold reads what `write_def` will make it from.
@@ -3205,7 +4586,7 @@ diff -ruN a/src/mir/select_term.kova b/src/mir/select_term.kova
  }
 diff -ruN a/src/mir/select_vector.kova b/src/mir/select_vector.kova
 --- a/src/mir/select_vector.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_vector.kova	2026-12-29 01:22:15
++++ b/src/mir/select_vector.kova	2026-12-29 09:43:54
 @@ -330,6 +330,150 @@
      }
  }
@@ -3369,7 +4750,7 @@ diff -ruN a/src/mir/select_vector.kova b/src/mir/select_vector.kova
          core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
 diff -ruN a/src/native_pipeline.kova b/src/native_pipeline.kova
 --- a/src/native_pipeline.kova	2026-12-28 01:21:47
-+++ b/src/native_pipeline.kova	2026-12-29 01:22:15
++++ b/src/native_pipeline.kova	2026-12-29 09:43:54
 @@ -51,6 +51,8 @@
      pub note_facts: bool = false,
      // Keep whose each definition of a development image is.
@@ -3396,7 +4777,7 @@ diff -ruN a/src/native_pipeline.kova b/src/native_pipeline.kova
      plan.result_home = target.result_home
 diff -ruN a/src/native_release.kova b/src/native_release.kova
 --- a/src/native_release.kova	2026-12-28 01:21:47
-+++ b/src/native_release.kova	2026-12-29 01:22:15
++++ b/src/native_release.kova	2026-12-29 09:43:54
 @@ -50,6 +50,7 @@
      }
      config = config.image(true, false)
@@ -3415,8 +4796,8 @@ diff -ruN a/src/native_release.kova b/src/native_release.kova
  }
 diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 --- a/src/noop_release_cache.kova	1970-01-01 01:00:00
-+++ b/src/noop_release_cache.kova	2026-12-29 01:22:15
-@@ -0,0 +1,2691 @@
++++ b/src/noop_release_cache.kova	2026-12-29 11:03:29
+@@ -0,0 +1,2707 @@
 +//! Fail-closed, content-addressed no-op release build fast-path (v3).
 +//!
 +//! Before loading `std-prefix.image` / `std-release.pack` or running the
@@ -4109,6 +5490,22 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    let cc_st: c_build::Stamp!c_build::StatError = c_build::stat_path(cc_real)
 +    if cc_st.error != null || cc_st.kind != c_build::KIND_FILE {
 +        return null
++    }
++    // Wrapper scripts (#!) may inject hidden -L dirs, @response_files, or flags
++    // not visible in CC/LIBRARY_PATH; fail closed to a full build.
++    if opts.here.os == target::Os.Macos {
++        let opened_cc: fs::FileReader!std::IoError = fs::FileReader.open(cc_real, io)
++        if opened_cc.error != null {
++            return null
++        }
++        var shebang = [2]u8.filled(0)
++        if (
++            opened_cc.read_exact_at(0, mut shebang[0..], io).error == null
++            && shebang[0] == '#'
++            && shebang[1] == '!'
++        ) {
++            return null
++        }
 +    }
 +
 +    key->add("c-toolchain:v3")
@@ -6110,7 +7507,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +}
 diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
 --- a/src/package/manifest.kova	2026-12-28 01:21:47
-+++ b/src/package/manifest.kova	2026-12-29 01:22:15
++++ b/src/package/manifest.kova	2026-12-29 09:43:54
 @@ -2,9 +2,9 @@
  //! and tables. `name`, `version`, `public = ["api", …]`, the modules below the
  //! root that other packages may import; `targets = ["linux-x86_64", …]`, the
@@ -6357,7 +7754,7 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
      }
 diff -ruN a/src/package/package.kova b/src/package/package.kova
 --- a/src/package/package.kova	2026-12-28 01:21:47
-+++ b/src/package/package.kova	2026-12-29 01:22:15
++++ b/src/package/package.kova	2026-12-29 09:43:54
 @@ -126,7 +126,7 @@
          deps->push(r.name.clone())
      }
@@ -6421,7 +7818,7 @@ diff -ruN a/src/package/package.kova b/src/package/package.kova
      return out
 diff -ruN a/src/package/package.test.kova b/src/package/package.test.kova
 --- a/src/package/package.test.kova	2026-12-28 01:21:47
-+++ b/src/package/package.test.kova	2026-12-29 01:22:15
++++ b/src/package/package.test.kova	2026-12-29 09:43:54
 @@ -390,3 +390,92 @@
      testing::expect(got[0] == "z" && got[1] == "" && got[2] == "p::x" && got[3] == "a")
      testing::expect(local.untested.len() == 6)
@@ -6517,7 +7914,7 @@ diff -ruN a/src/package/package.test.kova b/src/package/package.test.kova
 +}
 diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 --- a/src/proved_cert.kova	1970-01-01 01:00:00
-+++ b/src/proved_cert.kova	2026-12-29 01:22:15
++++ b/src/proved_cert.kova	2026-12-29 09:43:54
 @@ -0,0 +1,836 @@
 +//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 + membership verifier.
 +//!
@@ -7357,7 +8754,7 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +}
 diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
 --- a/src/sanitized_image.kova	2026-12-28 01:21:47
-+++ b/src/sanitized_image.kova	2026-12-29 01:22:15
++++ b/src/sanitized_image.kova	2026-12-29 09:43:54
 @@ -239,6 +239,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
@@ -7384,7 +8781,7 @@ diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
      let linked: host::RunResult!c_build::SystemLinkError = program.link_package(
 diff -ruN a/src/start.kova b/src/start.kova
 --- a/src/start.kova	2026-12-28 01:21:47
-+++ b/src/start.kova	2026-12-29 01:22:15
++++ b/src/start.kova	2026-12-29 09:43:54
 @@ -237,18 +237,16 @@
          }
      }
@@ -7422,7 +8819,7 @@ diff -ruN a/src/start.kova b/src/start.kova
      let file: ?String = std_assets::installed_path("commit", io)
 diff -ruN a/src/std_assets/snapshot.kova b/src/std_assets/snapshot.kova
 --- a/src/std_assets/snapshot.kova	2026-12-28 01:21:47
-+++ b/src/std_assets/snapshot.kova	2026-12-29 01:22:15
++++ b/src/std_assets/snapshot.kova	2026-12-29 09:43:54
 @@ -73,8 +73,11 @@
          return false
      }
@@ -7448,7 +8845,7 @@ diff -ruN a/src/std_assets/snapshot.kova b/src/std_assets/snapshot.kova
          var count: usize = 0
 diff -ruN a/src/tables/answers_values.kova b/src/tables/answers_values.kova
 --- a/src/tables/answers_values.kova	2026-12-28 01:21:47
-+++ b/src/tables/answers_values.kova	2026-12-29 01:22:15
++++ b/src/tables/answers_values.kova	2026-12-29 09:43:54
 @@ -234,6 +234,8 @@
          dir: "",
          c: package::Ctable{
@@ -7460,7 +8857,7 @@ diff -ruN a/src/tables/answers_values.kova b/src/tables/answers_values.kova
          c_src: null,
 diff -ruN a/src/test_command.kova b/src/test_command.kova
 --- a/src/test_command.kova	2026-12-28 01:21:47
-+++ b/src/test_command.kova	2026-12-29 01:22:15
++++ b/src/test_command.kova	2026-12-29 09:43:54
 @@ -505,6 +505,11 @@
      if settings.error != null {
          return invalid_optimiser(io)
