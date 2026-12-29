@@ -28,7 +28,7 @@ extern char **environ;
 
 #define AQ_MAX_PATH_BUF 4096
 #define AQ_MAX_ENV_NAME 256
-#define AQ_MAX_SSE_OUTBUF 262144
+#define AQ_MAX_SSE_OUTBUF 4194304
 #define AQ_MAX_CMD_BUF 4097
 #define AQ_MAX_EXEC_ID_BUF 129
 #define AQ_MAX_TOKEN_BUF 256
@@ -40,7 +40,13 @@ typedef struct AqSseClient {
     size_t out_len;
     size_t out_cap;
     size_t out_off;
+    uint64_t last_sent_seq;
 } AqSseClient;
+
+typedef struct AqUtf8Pending {
+    uint8_t bytes[4];
+    uint8_t len;
+} AqUtf8Pending;
 
 typedef struct AqProcSlot {
     bool active;
@@ -48,6 +54,8 @@ typedef struct AqProcSlot {
     pid_t pid;
     int stdout_fd;
     int stderr_fd;
+    AqUtf8Pending stdout_utf8;
+    AqUtf8Pending stderr_utf8;
     bool exited;
     int32_t exit_code;
     int32_t signal_num;
@@ -253,6 +261,7 @@ static void aq_sse_free_client(AqSseClient *c) {
     c->out_len = 0;
     c->out_cap = 0;
     c->out_off = 0;
+    c->last_sent_seq = 0;
 }
 
 static void aq_sse_compact(AqNetServer *srv) {
@@ -731,6 +740,14 @@ uint64_t aq_net_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+uint64_t aq_net_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 int32_t aq_net_write_file_atomic(
     const uint8_t *path,
     size_t path_len,
@@ -907,53 +924,185 @@ static int32_t aq_accept_http_req(
     return AQ_EV_HTTP_REQ;
 }
 
-static void aq_sanitize_utf8_inplace(uint8_t *buf, size_t len) {
+static size_t aq_utf8_stream_sanitize(
+    AqUtf8Pending *pending,
+    uint8_t *buf,
+    size_t total,
+    bool is_eof
+) {
     size_t i = 0;
-    while (i < len) {
+    while (i < total) {
         uint8_t b = buf[i];
         if (b >= 0x01 && b <= 0x7F) {
             i += 1;
             continue;
         }
-        if (b >= 0xC2 && b <= 0xDF && i + 1 < len) {
+        if (b >= 0xC2 && b <= 0xDF) {
+            if (i + 1 >= total) {
+                if (!is_eof && pending != NULL) {
+                    pending->bytes[0] = b;
+                    pending->len = 1;
+                    return i;
+                }
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
             uint8_t b1 = buf[i + 1];
             if ((b1 & 0xC0) == 0x80) {
                 i += 2;
                 continue;
             }
-        } else if (b >= 0xE0 && b <= 0xEF && i + 2 < len) {
+            buf[i] = '?';
+            i += 1;
+            continue;
+        }
+        if (b >= 0xE0 && b <= 0xEF) {
+            if (i + 1 >= total) {
+                if (!is_eof && pending != NULL) {
+                    pending->bytes[0] = b;
+                    pending->len = 1;
+                    return i;
+                }
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
             uint8_t b1 = buf[i + 1];
+            bool b1_ok = ((b1 & 0xC0) == 0x80)
+                && !(b == 0xE0 && b1 < 0xA0)
+                && !(b == 0xED && b1 >= 0xA0);
+            if (!b1_ok) {
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
+            if (i + 2 >= total) {
+                if (!is_eof && pending != NULL) {
+                    pending->bytes[0] = b;
+                    pending->bytes[1] = b1;
+                    pending->len = 2;
+                    return i;
+                }
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
             uint8_t b2 = buf[i + 2];
-            bool ok = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80);
-            if (b == 0xE0 && b1 < 0xA0) {
-                ok = false;
-            }
-            if (b == 0xED && b1 >= 0xA0) {
-                ok = false;
-            }
-            if (ok) {
+            if ((b2 & 0xC0) == 0x80) {
                 i += 3;
                 continue;
             }
-        } else if (b >= 0xF0 && b <= 0xF4 && i + 3 < len) {
+            buf[i] = '?';
+            i += 1;
+            continue;
+        }
+        if (b >= 0xF0 && b <= 0xF4) {
+            if (i + 1 >= total) {
+                if (!is_eof && pending != NULL) {
+                    pending->bytes[0] = b;
+                    pending->len = 1;
+                    return i;
+                }
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
             uint8_t b1 = buf[i + 1];
+            bool b1_ok = ((b1 & 0xC0) == 0x80)
+                && !(b == 0xF0 && b1 < 0x90)
+                && !(b == 0xF4 && b1 >= 0x90);
+            if (!b1_ok) {
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
+            if (i + 2 >= total) {
+                if (!is_eof && pending != NULL) {
+                    pending->bytes[0] = b;
+                    pending->bytes[1] = b1;
+                    pending->len = 2;
+                    return i;
+                }
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
             uint8_t b2 = buf[i + 2];
+            if ((b2 & 0xC0) != 0x80) {
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
+            if (i + 3 >= total) {
+                if (!is_eof && pending != NULL) {
+                    pending->bytes[0] = b;
+                    pending->bytes[1] = b1;
+                    pending->bytes[2] = b2;
+                    pending->len = 3;
+                    return i;
+                }
+                buf[i] = '?';
+                i += 1;
+                continue;
+            }
             uint8_t b3 = buf[i + 3];
-            bool ok = ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) && ((b3 & 0xC0) == 0x80);
-            if (b == 0xF0 && b1 < 0x90) {
-                ok = false;
-            }
-            if (b == 0xF4 && b1 >= 0x90) {
-                ok = false;
-            }
-            if (ok) {
+            if ((b3 & 0xC0) == 0x80) {
                 i += 4;
                 continue;
             }
+            buf[i] = '?';
+            i += 1;
+            continue;
         }
         buf[i] = '?';
         i += 1;
     }
+    return total;
+}
+
+size_t aq_net_utf8_stream_step(
+    uint8_t *pending_buf4,
+    uint8_t *pending_len_io,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    bool is_eof,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (pending_buf4 == NULL || pending_len_io == NULL || out_buf == NULL) {
+        return 0;
+    }
+    AqUtf8Pending st;
+    memset(&st, 0, sizeof(st));
+    uint8_t plen = *pending_len_io;
+    if (plen > 3) {
+        plen = 3;
+    }
+    if (plen > out_cap) {
+        return 0;
+    }
+    if (plen > 0) {
+        memcpy(out_buf, pending_buf4, plen);
+    }
+    size_t copy_len = chunk_len;
+    if (copy_len > out_cap - (size_t)plen) {
+        copy_len = out_cap - (size_t)plen;
+    }
+    if (chunk != NULL && copy_len > 0) {
+        memcpy(out_buf + plen, chunk, copy_len);
+    }
+    size_t total = (size_t)plen + copy_len;
+    size_t emitted = aq_utf8_stream_sanitize(&st, out_buf, total, is_eof);
+    if (is_eof) {
+        st.len = 0;
+    }
+    memset(pending_buf4, 0, 4);
+    if (st.len > 0) {
+        memcpy(pending_buf4, st.bytes, st.len);
+    }
+    *pending_len_io = st.len;
+    return emitted;
 }
 
 static bool aq_resolve_cwd_in_root(
@@ -1103,6 +1252,8 @@ static void aq_proc_clear_slot(AqProcSlot *slot) {
     slot->active = false;
     slot->handle_id = 0;
     slot->pid = -1;
+    slot->stdout_utf8.len = 0;
+    slot->stderr_utf8.len = 0;
     slot->exited = false;
     slot->exit_code = -1;
     slot->signal_num = 0;
@@ -1139,6 +1290,76 @@ static void aq_proc_reap_nonblock(AqNetServer *srv) {
     }
 }
 
+static bool aq_proc_read_stream_chunk(
+    int *fd_io,
+    AqUtf8Pending *pending,
+    bool proc_exited,
+    uint8_t *buf_out,
+    size_t chunk_cap,
+    size_t *emitted_out
+) {
+    *emitted_out = 0;
+    if (*fd_io < 0) {
+        if (pending->len > 0 && chunk_cap >= (size_t)pending->len) {
+            size_t plen = (size_t)pending->len;
+            memcpy(buf_out, pending->bytes, plen);
+            pending->len = 0;
+            *emitted_out = aq_utf8_stream_sanitize(NULL, buf_out, plen, true);
+            return *emitted_out > 0;
+        }
+        return false;
+    }
+    for (;;) {
+        size_t plen = (size_t)pending->len;
+        if (plen > 3) {
+            plen = 3;
+        }
+        if (chunk_cap <= plen) {
+            return false;
+        }
+        if (plen > 0) {
+            memcpy(buf_out, pending->bytes, plen);
+        }
+        ssize_t n = read(*fd_io, buf_out + plen, chunk_cap - plen);
+        if (n > 0) {
+            pending->len = 0;
+            size_t emitted = aq_utf8_stream_sanitize(pending, buf_out, plen + (size_t)n, false);
+            if (emitted > 0) {
+                *emitted_out = emitted;
+                return true;
+            }
+            /* Entire read was an incomplete valid UTF-8 prefix held in `pending`; try more. */
+            continue;
+        }
+        bool reached_eof = false;
+        if (n == 0) {
+            reached_eof = true;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (proc_exited) {
+                reached_eof = true;
+            } else {
+                return false;
+            }
+        } else {
+            reached_eof = true;
+        }
+        if (reached_eof) {
+            close(*fd_io);
+            *fd_io = -1;
+            if (pending->len > 0 && chunk_cap >= (size_t)pending->len) {
+                size_t rem = (size_t)pending->len;
+                memcpy(buf_out, pending->bytes, rem);
+                pending->len = 0;
+                *emitted_out = aq_utf8_stream_sanitize(NULL, buf_out, rem, true);
+                return *emitted_out > 0;
+            }
+            return false;
+        }
+    }
+}
+
 static int32_t aq_proc_try_emit_event(
     AqNetServer *srv,
     uint64_t *proc_handle_out,
@@ -1155,59 +1376,51 @@ static int32_t aq_proc_try_emit_event(
         if (!slot->active) {
             continue;
         }
-        if (slot->stdout_fd >= 0) {
-            ssize_t n = read(slot->stdout_fd, buf_out, chunk_cap);
-            if (n > 0) {
-                aq_sanitize_utf8_inplace(buf_out, (size_t)n);
+        if (slot->stdout_fd >= 0 || slot->stdout_utf8.len > 0) {
+            size_t emitted = 0;
+            if (aq_proc_read_stream_chunk(
+                    &slot->stdout_fd,
+                    &slot->stdout_utf8,
+                    slot->exited,
+                    buf_out,
+                    chunk_cap,
+                    &emitted
+                )) {
                 if (proc_handle_out != NULL) {
                     *proc_handle_out = slot->handle_id;
                 }
                 if (len_out != NULL) {
-                    *len_out = (size_t)n;
+                    *len_out = emitted;
                 }
                 srv->proc_rr_cursor = (uint32_t)((idx + 1U) % AQ_MAX_PROCS);
                 return AQ_EV_PROC_STDOUT;
             }
-            if (n == 0) {
-                close(slot->stdout_fd);
-                slot->stdout_fd = -1;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (slot->exited) {
-                    close(slot->stdout_fd);
-                    slot->stdout_fd = -1;
-                }
-            } else if (errno != EINTR) {
-                close(slot->stdout_fd);
-                slot->stdout_fd = -1;
-            }
         }
-        if (slot->stderr_fd >= 0) {
-            ssize_t n = read(slot->stderr_fd, buf_out, chunk_cap);
-            if (n > 0) {
-                aq_sanitize_utf8_inplace(buf_out, (size_t)n);
+        if (slot->stderr_fd >= 0 || slot->stderr_utf8.len > 0) {
+            size_t emitted = 0;
+            if (aq_proc_read_stream_chunk(
+                    &slot->stderr_fd,
+                    &slot->stderr_utf8,
+                    slot->exited,
+                    buf_out,
+                    chunk_cap,
+                    &emitted
+                )) {
                 if (proc_handle_out != NULL) {
                     *proc_handle_out = slot->handle_id;
                 }
                 if (len_out != NULL) {
-                    *len_out = (size_t)n;
+                    *len_out = emitted;
                 }
                 srv->proc_rr_cursor = (uint32_t)((idx + 1U) % AQ_MAX_PROCS);
                 return AQ_EV_PROC_STDERR;
             }
-            if (n == 0) {
-                close(slot->stderr_fd);
-                slot->stderr_fd = -1;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (slot->exited) {
-                    close(slot->stderr_fd);
-                    slot->stderr_fd = -1;
-                }
-            } else if (errno != EINTR) {
-                close(slot->stderr_fd);
-                slot->stderr_fd = -1;
-            }
         }
-        if (slot->exited && slot->stdout_fd < 0 && slot->stderr_fd < 0) {
+        if (slot->exited
+            && slot->stdout_fd < 0
+            && slot->stderr_fd < 0
+            && slot->stdout_utf8.len == 0
+            && slot->stderr_utf8.len == 0) {
             if (proc_handle_out != NULL) {
                 *proc_handle_out = slot->handle_id;
             }
@@ -1456,6 +1669,8 @@ int32_t aq_net_proc_spawn(
     slot->pid = pid;
     slot->stdout_fd = out_pipe[0];
     slot->stderr_fd = err_pipe[0];
+    slot->stdout_utf8.len = 0;
+    slot->stderr_utf8.len = 0;
     slot->exited = false;
     slot->exit_code = -1;
     slot->signal_num = 0;
@@ -1791,6 +2006,8 @@ int32_t aq_net_proc_spawn_turn(
     slot->pid = pid;
     slot->stdout_fd = out_pipe[0];
     slot->stderr_fd = err_pipe[0];
+    slot->stdout_utf8.len = 0;
+    slot->stderr_utf8.len = 0;
     slot->exited = false;
     slot->exit_code = -1;
     slot->signal_num = 0;
@@ -1855,8 +2072,8 @@ void aq_net_proc_kill_all_and_reap(AqNetServer *srv, uint32_t grace_ms) {
         }
     }
     if (any) {
-        uint64_t deadline = aq_net_now_ms() + (uint64_t)grace_ms;
-        while (aq_net_now_ms() < deadline) {
+        uint64_t deadline = aq_net_monotonic_ms() + (uint64_t)grace_ms;
+        while (aq_net_monotonic_ms() < deadline) {
             aq_proc_reap_nonblock(srv);
             bool still_alive = false;
             for (size_t i = 0; i < AQ_MAX_PROCS; i++) {
@@ -2184,11 +2401,53 @@ int32_t aq_net_poll_next(
     return AQ_EV_TIMEOUT;
 }
 
+static uint64_t aq_sse_extract_frame_seq(const uint8_t *frame, size_t frame_len) {
+    size_t pos = 0;
+    while (pos < frame_len) {
+        size_t end = pos;
+        while (end < frame_len && frame[end] != '\n') {
+            end++;
+        }
+        size_t lend = end;
+        if (lend > pos && frame[lend - 1] == '\r') {
+            lend--;
+        }
+        if (lend - pos > 4 && memcmp(frame + pos, "id: ", 4) == 0) {
+            size_t dstart = pos + 4;
+            size_t dlen = lend - dstart;
+            if (dlen > 0 && dlen <= 20) {
+                uint64_t acc = 0;
+                bool ok = true;
+                for (size_t i = dstart; i < lend; i++) {
+                    uint8_t c = frame[i];
+                    if (c < '0' || c > '9') {
+                        ok = false;
+                        break;
+                    }
+                    uint64_t d = (uint64_t)(c - '0');
+                    if (acc > 1844674407370955161ULL
+                        || (acc == 1844674407370955161ULL && d > 5ULL)) {
+                        ok = false;
+                        break;
+                    }
+                    acc = acc * 10ULL + d;
+                }
+                if (ok) {
+                    return acc;
+                }
+            }
+        }
+        pos = (end < frame_len) ? (end + 1U) : frame_len;
+    }
+    return 0;
+}
+
 int32_t aq_net_sse_register(
     AqNetServer *srv,
     int32_t client_fd,
     const uint8_t *initial_data,
-    size_t initial_len
+    size_t initial_len,
+    uint64_t initial_seq
 ) {
     if (srv == NULL || client_fd < 0) {
         if (client_fd >= 0) {
@@ -2207,6 +2466,7 @@ int32_t aq_net_sse_register(
     AqSseClient *slot = &srv->sse_clients[srv->sse_count];
     memset(slot, 0, sizeof(AqSseClient));
     slot->fd = client_fd;
+    slot->last_sent_seq = initial_seq;
     if (initial_data != NULL && initial_len > 0) {
         if (!aq_sse_send_nonblock(slot, initial_data, initial_len)) {
             aq_sse_free_client(slot);
@@ -2229,12 +2489,40 @@ uint64_t aq_net_sse_broadcast(
         return (uint64_t)srv->sse_count;
     }
     bool removed = false;
-    for (size_t i = 0; i < srv->sse_count; i++) {
-        AqSseClient *c = &srv->sse_clients[i];
-        if (!aq_sse_send_nonblock(c, data, len)) {
-            aq_sse_free_client(c);
-            removed = true;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t fend = pos;
+        bool found_sep = false;
+        while (fend + 1 < len) {
+            if (data[fend] == '\n' && data[fend + 1] == '\n') {
+                fend += 2;
+                found_sep = true;
+                break;
+            }
+            fend++;
         }
+        if (!found_sep) {
+            fend = len;
+        }
+        const uint8_t *fptr = data + pos;
+        size_t flen = fend - pos;
+        uint64_t fseq = aq_sse_extract_frame_seq(fptr, flen);
+        for (size_t i = 0; i < srv->sse_count; i++) {
+            AqSseClient *c = &srv->sse_clients[i];
+            if (c->fd < 0) {
+                continue;
+            }
+            if (fseq > 0 && fseq <= c->last_sent_seq) {
+                continue;
+            }
+            if (!aq_sse_send_nonblock(c, fptr, flen)) {
+                aq_sse_free_client(c);
+                removed = true;
+            } else if (fseq > c->last_sent_seq) {
+                c->last_sent_seq = fseq;
+            }
+        }
+        pos = fend;
     }
     if (removed) {
         aq_sse_compact(srv);

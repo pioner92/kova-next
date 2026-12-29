@@ -1,10 +1,12 @@
 import std::testing
 
-test "FrameRingState triple buffering lifecycle, wrap-around, and double-complete guard" {
-    var ring: FrameRingState = FrameRingState.new()
+test "FrameRingState triple buffering lifecycle, slot generations, wrap-around, and double-complete guard" {
+    var ring: FrameRingState = FrameRingState.new(101)
+    testing::expect(ring.ring_id == 101)
     testing::expect(ring.in_flight_count() == 0)
     testing::expect(ring.next_slot == 0)
     testing::expect(ring.frame_seq == 0)
+    testing::expect(ring.slot_generation(0) == 0 && ring.slot_generation(3) == 0)
     testing::expect(ring.can_write_slot(0))
     testing::expect(ring.can_write_slot(1))
     testing::expect(ring.can_write_slot(2))
@@ -12,49 +14,133 @@ test "FrameRingState triple buffering lifecycle, wrap-around, and double-complet
     testing::expect(!ring.is_slot_busy(0))
     testing::expect(!ring.is_slot_busy(99))
 
-    // Acquire all 3 slots in order 0 -> 1 -> 2.
-    let s0: ?usize = ring->acquire_frame_slot()
-    testing::expect(s0 == 0 && ring.is_slot_busy(0) && !ring.can_write_slot(0))
+    // Acquire all 3 slots in order 0 -> 1 -> 2; each gets gen == 1.
+    let s0_opt: ?AcquiredSlot = ring->acquire_frame_slot()
+    testing::expect(s0_opt == AcquiredSlot{ ring_id: 101, slot: 0, gen: 1, frame_seq: 1 })
+    testing::expect(ring.is_slot_busy(0) && !ring.can_write_slot(0) && ring.slot_generation(0) == 1)
     testing::expect(ring.in_flight_count() == 1 && ring.next_slot == 1 && ring.frame_seq == 1)
 
-    let s1: ?usize = ring->acquire_frame_slot()
-    testing::expect(s1 == 1 && ring.is_slot_busy(1) && !ring.can_write_slot(1))
+    let s1_opt: ?AcquiredSlot = ring->acquire_frame_slot()
+    testing::expect(s1_opt == AcquiredSlot{ ring_id: 101, slot: 1, gen: 1, frame_seq: 2 })
     testing::expect(ring.in_flight_count() == 2 && ring.next_slot == 2 && ring.frame_seq == 2)
 
-    let s2: ?usize = ring->acquire_frame_slot()
-    testing::expect(s2 == 2 && ring.is_slot_busy(2) && !ring.can_write_slot(2))
+    let s2_opt: ?AcquiredSlot = ring->acquire_frame_slot()
+    testing::expect(s2_opt == AcquiredSlot{ ring_id: 101, slot: 2, gen: 1, frame_seq: 3 })
     testing::expect(ring.in_flight_count() == 3 && ring.next_slot == 0 && ring.frame_seq == 3)
 
-    // Ring is full: next acquire must fail without advancing next_slot or frame_seq.
-    let full: ?usize = ring->acquire_frame_slot()
-    testing::expect(full == null)
-    testing::expect(ring.in_flight_count() == 3 && ring.next_slot == 0 && ring.frame_seq == 3)
+    // Ring is full: next acquire fails without advancing next_slot, frame_seq, or slot_gens.
+    testing::expect(ring->acquire_frame_slot() == null)
+    testing::expect(
+        ring.in_flight_count() == 3
+        && ring.next_slot == 0
+        && ring.frame_seq == 3
+        && ring.slot_generation(0) == 1,
+    )
 
-    // Out-of-range completion fails cleanly.
-    testing::expect(!ring->complete_frame_slot(3))
-    testing::expect(!ring->complete_frame_slot(usize.MAX))
+    // Out-of-range slot, wrong ring_id, zero gen, and wrong gen all fail cleanly.
+    testing::expect(!ring->complete_frame_slot(101, 3, 1))
+    testing::expect(!ring->complete_frame_slot(101, usize.MAX, 1))
+    testing::expect(!ring->complete_frame_slot(202, 0, 1))
+    testing::expect(!ring->complete_frame_slot(101, 0, 0))
+    testing::expect(!ring->complete_frame_slot(101, 0, 2))
     testing::expect(ring.in_flight_count() == 3)
 
     // Complete slot 0 once; second complete on slot 0 must fail (double-complete guard).
-    testing::expect(ring->complete_frame_slot(0))
-    testing::expect(!ring->complete_frame_slot(0))
+    testing::expect(ring->complete_frame_slot(101, 0, 1))
+    testing::expect(!ring->complete_frame_slot(101, 0, 1))
     testing::expect(ring.can_write_slot(0) && ring.in_flight_count() == 2)
 
-    // Re-acquire wraps cleanly onto slot 0.
-    let s3: ?usize = ring->acquire_frame_slot()
-    testing::expect(s3 == 0 && ring.is_slot_busy(0) && ring.next_slot == 1 && ring.frame_seq == 4)
+    // Re-acquire wraps cleanly onto slot 0 and strictly bumps gen 1 -> 2.
+    let s3_opt: ?AcquiredSlot = ring->acquire_frame_slot()
+    testing::expect(s3_opt == AcquiredSlot{ ring_id: 101, slot: 0, gen: 2, frame_seq: 4 })
+    testing::expect(ring.is_slot_busy(0) && ring.next_slot == 1 && ring.frame_seq == 4)
 
-    // Drain remaining slots.
-    testing::expect(ring->complete_frame_slot(1))
-    testing::expect(ring->complete_frame_slot(2))
-    testing::expect(ring->complete_frame_slot(0))
+    // Stale generation (gen=1) CANNOT release newly acquired slot 0 (gen=2)!
+    testing::expect(!ring->complete_frame_slot(101, 0, 1))
+    testing::expect(ring.is_slot_busy(0) && ring.in_flight_count() == 3)
+
+    // Drain remaining slots with exact generations.
+    testing::expect(ring->complete_frame_slot(101, 1, 1))
+    testing::expect(ring->complete_frame_slot(101, 2, 1))
+    testing::expect(ring->complete_frame_slot(101, 0, 2))
     testing::expect(ring.in_flight_count() == 0)
 
     // Saturating frame_seq near u64.MAX and out-of-range next_slot normalization.
-    var sat_ring = FrameRingState{ busy: [3]bool.filled(false), next_slot: 10, frame_seq: u64.MAX }
-    let sat_slot: ?usize = sat_ring->acquire_frame_slot()
-    testing::expect(sat_slot == 1 && sat_ring.busy[1] && !sat_ring.busy[0] && !sat_ring.busy[2])
+    var sat_ring = FrameRingState{
+        ring_id: 77,
+        busy: [3]bool.filled(false),
+        slot_gens: [3]u64.filled(0),
+        next_slot: 10,
+        frame_seq: u64.MAX,
+    }
+    let sat_acq: ?AcquiredSlot = sat_ring->acquire_frame_slot()
+    testing::expect(sat_acq == AcquiredSlot{ ring_id: 77, slot: 1, gen: 1, frame_seq: u64.MAX })
+    testing::expect(sat_ring.busy[1] && !sat_ring.busy[0] && !sat_ring.busy[2])
     testing::expect(sat_ring.next_slot == 2 && sat_ring.frame_seq == u64.MAX)
+
+    // Generation exhaustion at u64.MAX refuses acquire rather than wrapping back to a stale gen.
+    var exhausted = FrameRingState{
+        ring_id: 88,
+        busy: [3]bool.filled(false),
+        slot_gens: [u64.MAX, 0, 0],
+        next_slot: 0,
+        frame_seq: 10,
+    }
+    testing::expect(exhausted->acquire_frame_slot() == null)
+    testing::expect(!exhausted.busy[0] && exhausted.next_slot == 0 && exhausted.frame_seq == 10)
+}
+
+test "R1-12 cross-ring and stale-generation token rejection leaves live slots untouched" {
+    var ring_a: FrameRingState = FrameRingState.new(1001)
+    var ring_b: FrameRingState = FrameRingState.new(2002)
+
+    // Both rings acquire slot 0 at gen 1.
+    let rec_a1: FrameCompletionReceipt = try ring_a->submit_verified_frame(3, false)
+    let rec_b1: FrameCompletionReceipt = try ring_b->submit_verified_frame(2, false)
+    testing::expect(rec_a1.ring_id == 1001 && rec_a1.slot == 0 && rec_a1.gen == 1)
+    testing::expect(rec_b1.ring_id == 2002 && rec_b1.slot == 0 && rec_b1.gen == 1)
+    testing::expect(ring_a.is_slot_busy(0) && ring_b.is_slot_busy(0))
+
+    // Ring B's receipt MUST NOT release Ring A's live slot 0!
+    let cross_complete: !GpuError = ring_a->complete_frame(rec_b1)
+    testing::expect(cross_complete.error == GpuError.InvalidToken)
+    testing::expect(ring_a.is_slot_busy(0) && ring_a.in_flight_count() == 1)
+
+    // Ring B's live CommandBufferToken aborted against Ring A MUST fail and leave Ring A busy!
+    let cmd_b2: CommandBufferToken = try ring_b->begin_command_buffer()
+    testing::expect(cmd_b2.ring_id == 2002 && cmd_b2.slot == 1 && cmd_b2.gen == 1)
+    // Also acquire slot 1 on Ring A so slot 1 is live on BOTH rings with identical (slot=1, gen=1).
+    let rec_a2: FrameCompletionReceipt = try ring_a->submit_verified_frame(1, false)
+    testing::expect(rec_a2.ring_id == 1001 && rec_a2.slot == 1 && rec_a2.gen == 1)
+    let cross_abort: !GpuError = cmd_b2.abort_frame(mut ring_a)
+    testing::expect(cross_abort.error == GpuError.InvalidToken)
+    testing::expect(ring_a.is_slot_busy(1) && ring_a.in_flight_count() == 2)
+
+    // Complete Ring A slot 0 with rec_a1, then fill slots 2 and 0 so slot 0 advances to gen 2.
+    try ring_a->complete_frame(rec_a1)
+    testing::expect(!ring_a.is_slot_busy(0))
+    let rec_a3: FrameCompletionReceipt = try ring_a->submit_verified_frame(1, false)
+    testing::expect(rec_a3.slot == 2 && rec_a3.gen == 1)
+    let rec_a4: FrameCompletionReceipt = try ring_a->submit_verified_frame(4, false)
+    testing::expect(rec_a4.slot == 0 && rec_a4.gen == 2)
+    testing::expect(ring_a.in_flight_count() == 3)
+
+    // Stale receipt rec_a1 (same ring_id=1001, same slot=0, stale gen=1) MUST be rejected!
+    let stale_complete: !GpuError = ring_a->complete_frame(rec_a1)
+    testing::expect(stale_complete.error == GpuError.InvalidToken)
+    testing::expect(ring_a.is_slot_busy(0) && ring_a.in_flight_count() == 3)
+
+    // Genuine receipt rec_a4 (gen=2) succeeds, and double-complete is rejected.
+    try ring_a->complete_frame(rec_a4)
+    testing::expect(!ring_a.is_slot_busy(0) && ring_a.in_flight_count() == 2)
+    let dbl: !GpuError = ring_a->complete_frame(rec_a4)
+    testing::expect(dbl.error == GpuError.InvalidToken)
+
+    // Cleanly drain remaining live slots.
+    try ring_a->complete_frame(rec_a2)
+    try ring_a->complete_frame(rec_a3)
+    try ring_b->complete_frame(rec_b1)
+    testing::expect(ring_a.in_flight_count() == 0)
 }
 
 test "Metal 256-byte alignment and overflow-free bounds math" {
@@ -94,53 +180,92 @@ test "Metal 256-byte alignment and overflow-free bounds math" {
     testing::expect(aligned_metal_stride(usize.MAX) == null)
 }
 
-test "Linear CommandBufferToken and RenderPassToken happy and error submission paths" {
-    var ring: FrameRingState = FrameRingState.new()
+test "R1-26 Linear CommandBufferToken -> RenderPassToken -> CommandBufferToken happy and error paths" {
+    var ring: FrameRingState = FrameRingState.new(55)
 
     // Happy path through submit_verified_frame.
-    let d0: u32 = try ring->submit_verified_frame(5, false)
-    testing::expect(d0 == 5 && ring.in_flight_count() == 1 && ring.is_slot_busy(0))
+    let r0: FrameCompletionReceipt = try ring->submit_verified_frame(5, false)
+    testing::expect(
+        r0.ring_id == 55
+        && r0.slot == 0
+        && r0.gen == 1
+        && r0.draw_calls == 5
+        && ring.in_flight_count() == 1
+        && ring.is_slot_busy(0),
+    )
 
     // Error path aborts command buffer and restores the acquired slot.
-    let fail_res: u32!GpuError = ring->submit_verified_frame(4, true)
+    let fail_res: FrameCompletionReceipt!GpuError = ring->submit_verified_frame(4, true)
     testing::expect(fail_res.error == GpuError.EncodingFailed)
     testing::expect(ring.in_flight_count() == 1)
     testing::expect(ring.is_slot_busy(0) && !ring.is_slot_busy(1) && !ring.is_slot_busy(2))
 
-    // Manual linear protocol: begin -> render pass -> draws -> end -> commit.
+    // Manual strict linear protocol: begin -> pass -> draw* -> end_render_pass -> commit.
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
-    testing::expect(cmd.slot == 2 && cmd.id == 3 && !cmd.committed)
+    testing::expect(
+        cmd.ring_id == 55 && cmd.slot == 2 && cmd.gen == 1 && cmd.id == 3 && !cmd.committed,
+    )
     var pass: RenderPassToken = cmd.begin_render_pass()
-    testing::expect(pass.cmd_id == cmd.id && pass.draw_calls == 0 && !pass.ended)
-    testing::expect(!pass->record_draw(0))
-    testing::expect(pass.draw_calls == 0)
-    testing::expect(pass->record_draw(3))
-    testing::expect(pass->record_draw(6))
-    testing::expect(pass.draw_calls == 2)
-    let draws: u32 = pass.end_render_pass()
-    testing::expect(draws == 2)
-    let committed_id: u64 = cmd.commit_command_buffer()
-    testing::expect(committed_id == 3)
+    testing::expect(
+        pass.ring_id == 55
+        && pass.cmd_id == 3
+        && pass.slot == 2
+        && pass.gen == 1
+        && pass.draw_calls == 0
+        && !pass.ended,
+    )
+    pass = pass.record_draw(0)
+    testing::expect(!pass.last_draw_ok && pass.draw_calls == 0)
+    pass = pass.draw(3)
+    testing::expect(pass.last_draw_ok && pass.draw_calls == 1)
+    pass = pass.record_draw(6)
+    testing::expect(pass.last_draw_ok && pass.draw_calls == 2)
+    let finished_cmd: CommandBufferToken = pass.end_render_pass()
+    testing::expect(
+        finished_cmd.ring_id == 55
+        && finished_cmd.id == 3
+        && finished_cmd.slot == 2
+        && finished_cmd.gen == 1
+        && finished_cmd.draw_calls == 2,
+    )
+    let rec2: FrameCompletionReceipt = finished_cmd.commit_command_buffer()
+    testing::expect(
+        rec2 == FrameCompletionReceipt{ ring_id: 55, frame_seq: 3, slot: 2, gen: 1, draw_calls: 2 },
+    )
     testing::expect(ring.in_flight_count() == 2)
 
     // next_slot wrapped to 0 while slot 0 is still busy: head-of-ring is blocked until slot 0 completes.
-    let head_busy: u32!GpuError = ring->submit_verified_frame(1, false)
+    let head_busy: FrameCompletionReceipt!GpuError = ring->submit_verified_frame(1, false)
     testing::expect(head_busy.error == GpuError.RingFull)
 
     // Complete slot 0, then fill slots 0 and 1 so all 3 slots are simultaneously in flight.
-    testing::expect(ring->complete_frame_slot(0))
-    let d1: u32 = try ring->submit_verified_frame(1, false)
-    testing::expect(d1 == 1 && ring.in_flight_count() == 2)
-    let d2: u32 = try ring->submit_verified_frame(2, false)
-    testing::expect(d2 == 2 && ring.in_flight_count() == 3)
-    let full_res: u32!GpuError = ring->submit_verified_frame(2, false)
+    try ring->complete_frame(r0)
+    let r1: FrameCompletionReceipt = try ring->submit_verified_frame(1, false)
+    testing::expect(
+        r1.slot == 0 && r1.gen == 2 && r1.draw_calls == 1 && ring.in_flight_count() == 2,
+    )
+    let r2: FrameCompletionReceipt = try ring->submit_verified_frame(2, false)
+    testing::expect(
+        r2.slot == 1 && r2.gen == 2 && r2.draw_calls == 2 && ring.in_flight_count() == 3,
+    )
+    let full_res: FrameCompletionReceipt!GpuError = ring->submit_verified_frame(2, false)
     testing::expect(full_res.error == GpuError.RingFull)
 
-    // Saturating draw_calls check at u32.MAX.
-    var sat_pass = RenderPassToken{ cmd_id: 99, draw_calls: u32.MAX, ended: false }
-    testing::expect(sat_pass->record_draw(12))
-    testing::expect(sat_pass.draw_calls == u32.MAX)
-    testing::expect(sat_pass.end_render_pass() == u32.MAX)
+    // Saturating draw_calls check at u32.MAX (still linearly consumed through end_render_pass -> commit).
+    var sat_pass = RenderPassToken{
+        ring_id: 55,
+        cmd_id: 99,
+        slot: 0,
+        gen: 1,
+        draw_calls: u32.MAX,
+        last_draw_ok: true,
+        ended: false,
+    }
+    sat_pass = sat_pass.draw(12)
+    testing::expect(sat_pass.last_draw_ok && sat_pass.draw_calls == u32.MAX)
+    let sat_cmd: CommandBufferToken = sat_pass.end_render_pass()
+    let sat_rec: FrameCompletionReceipt = sat_cmd.commit_command_buffer()
+    testing::expect(sat_rec.draw_calls == u32.MAX)
 }
 
 test "GpuBufferHandle aligned writes, backing copy, explicit release, and std::Cleanup" {

@@ -18,6 +18,29 @@ test "json_guard decimal canonicalizer and RFC 8259 duplicate-key rejection" {
     testing::expect(canon_str("-12.3e40") == "-1.23e41")
     testing::expect(canon_str("01") == "ERR:-5")
 
+    // R1-17: boundary exponent & canonical length idempotence (`canon(canon(x)) == canon(x)`)
+    testing::expect(canon_str("1e10000") == "1e10000")
+    testing::expect(canon_str("1.2e10000") == "1.2e10000")
+    testing::expect(canon_str("12e9999") == "1.2e10000")
+    testing::expect(canon_str(canon_str("12e9999")) == "1.2e10000")
+    testing::expect(canon_str("12e10000") == "ERR:-9")
+    testing::expect(canon_str("123e9999") == "ERR:-9")
+    testing::expect(canon_str("12e-10000") == "1.2e-9999")
+    testing::expect(canon_str(canon_str("12e-10000")) == "1.2e-9999")
+    testing::expect(canon_str("1.2e-10000") == "ERR:-9")
+    testing::expect(canon_str("1e-10000") == "1e-10000")
+    testing::expect(canon_str(canon_str("1e-10000")) == "1e-10000")
+    var all_nines = List<u8>.new()
+    for _ in 0..<256 {
+        all_nines->push(57)
+    }
+    var out_buf = List<u8>.new()
+    for _ in 0..<DECIMAL_CANON_BUF_CAP {
+        out_buf->push(0)
+    }
+    // 256 non-zero digits would emit 261-byte scientific notation (> MAX_DECIMAL_LEXEME_LEN=256)
+    testing::expect(canonicalize_decimal_lexeme_bytes(all_nines[0..], mut out_buf[0..]) == -1)
+
     // Valid JSON documents (including same key in sibling/nested objects)
     let ok1: JsonDupCheck = reject_duplicate_json_keys_bytes(
         "{\"a\":1,\"b\":{\"a\":2,\"c\":[{\"a\":3},{\"a\":4}]}}".bytes(),
@@ -27,6 +50,60 @@ test "json_guard decimal canonicalizer and RFC 8259 duplicate-key rejection" {
         " [ true , false , null , -12.34e+2 , \"\\uD83D\\uDE00\" ] ".bytes(),
     )
     testing::expect(ok2.code == 0)
+
+    // R1-18: valid multibyte UTF-8 strings (2-byte é, 3-byte €, 4-byte 😀) accepted
+    let ok_u2: [4]u8 = [34, 0xC3, 0xA9, 34]
+    testing::expect(scan_json_string_end(ok_u2[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(ok_u2[0..]).code == 0)
+    let ok_u3: [5]u8 = [34, 0xE2, 0x82, 0xAC, 34]
+    testing::expect(scan_json_string_end(ok_u3[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(ok_u3[0..]).code == 0)
+    let ok_u4: [6]u8 = [34, 0xF0, 0x9F, 0x98, 0x80, 34]
+    testing::expect(scan_json_string_end(ok_u4[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(ok_u4[0..]).code == 0)
+    // Boundary valid UTF-8: U+D7FF (ED 9F BF), U+E000 (EE 80 80), U+10FFFF (F4 8F BF BF)
+    let ok_d7ff: [5]u8 = [34, 0xED, 0x9F, 0xBF, 34]
+    let ok_e000: [5]u8 = [34, 0xEE, 0x80, 0x80, 34]
+    let ok_max: [6]u8 = [34, 0xF4, 0x8F, 0xBF, 0xBF, 34]
+    testing::expect(scan_json_string_end(ok_d7ff[0..], 0).ok)
+    testing::expect(scan_json_string_end(ok_e000[0..], 0).ok)
+    testing::expect(scan_json_string_end(ok_max[0..], 0).ok)
+
+    // R1-18: invalid non-UTF-8 byte sequences rejected by both scanner and duplicate-key validator
+    // Lone continuation byte 0x80 / 0xBF
+    let bad_cont: [3]u8 = [34, 0x80, 34]
+    testing::expect(!scan_json_string_end(bad_cont[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(bad_cont[0..]).code == -1)
+    // Overlong 2-byte (C0 AF, C1 BF)
+    let bad_ov2: [4]u8 = [34, 0xC0, 0xAF, 34]
+    testing::expect(!scan_json_string_end(bad_ov2[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(bad_ov2[0..]).code == -1)
+    // Overlong 3-byte (E0 80 AF)
+    let bad_ov3: [5]u8 = [34, 0xE0, 0x80, 0xAF, 34]
+    testing::expect(!scan_json_string_end(bad_ov3[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(bad_ov3[0..]).code == -1)
+    // UTF-16 surrogates U+D800 (ED A0 80) and U+DFFF (ED BF BF)
+    let bad_sur_lo: [5]u8 = [34, 0xED, 0xA0, 0x80, 34]
+    let bad_sur_hi: [5]u8 = [34, 0xED, 0xBF, 0xBF, 34]
+    testing::expect(!scan_json_string_end(bad_sur_lo[0..], 0).ok)
+    testing::expect(!scan_json_string_end(bad_sur_hi[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(bad_sur_lo[0..]).code == -1)
+    testing::expect(reject_duplicate_json_keys_bytes(bad_sur_hi[0..]).code == -1)
+    // Overlong 4-byte (F0 80 80 AF) and > U+10FFFF (F4 90 80 80, F5 80 80 80)
+    let bad_ov4: [6]u8 = [34, 0xF0, 0x80, 0x80, 0xAF, 34]
+    let bad_hi4: [6]u8 = [34, 0xF4, 0x90, 0x80, 0x80, 34]
+    let bad_f5: [6]u8 = [34, 0xF5, 0x80, 0x80, 0x80, 34]
+    testing::expect(!scan_json_string_end(bad_ov4[0..], 0).ok)
+    testing::expect(!scan_json_string_end(bad_hi4[0..], 0).ok)
+    testing::expect(!scan_json_string_end(bad_f5[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(bad_hi4[0..]).code == -1)
+    // Truncated multibyte before closing quote (C3 followed by '"')
+    let bad_trunc: [3]u8 = [34, 0xC3, 34]
+    testing::expect(!scan_json_string_end(bad_trunc[0..], 0).ok)
+    testing::expect(reject_duplicate_json_keys_bytes(bad_trunc[0..]).code == -1)
+    // Non-UTF-8 byte in object key rejected
+    let bad_key: [8]u8 = [123, 34, 0xFF, 34, 58, 49, 125, 32]
+    testing::expect(reject_duplicate_json_keys_bytes(bad_key[0..]).code == -1)
 
     // Duplicate keys (plain and escaped \u0061 == "a")
     let d1: JsonDupCheck = reject_duplicate_json_keys_bytes(

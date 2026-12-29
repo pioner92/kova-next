@@ -61,4 +61,40 @@ test "text_scan secret shapes, single-pass model_names, and wake_commands" {
     testing::expect(parse_list_version_number("this run.x".bytes(), "this run".bytes(), 5) == null)
     testing::expect(parse_list_version_number("this run.".bytes(), "this run".bytes(), 5) == null)
     testing::expect(parse_list_version_number("this run.+3".bytes(), "this run".bytes(), 5) == 3)
+
+    // R1-19: Unicode 17.0 char::is_alphanumeric() + '_' parity across BMP & non-BMP numeric letters
+    // Roman numerals (Nl: U+2160..U+2188), Runic (U+16EE..U+16F0), Ideographic zero/Hangzhou (U+3007, U+3021, U+3038)
+    testing::expect(is_unicode_alnum_cp(0x2160))
+    testing::expect(is_unicode_alnum_cp(0x2188))
+    testing::expect(is_unicode_alnum_cp(0x16EE))
+    testing::expect(is_unicode_alnum_cp(0x3007))
+    testing::expect(is_unicode_alnum_cp(0x3021))
+    testing::expect(is_unicode_alnum_cp(0x3038))
+    // Latin-1 superscripts, fractions, feminine/masculine ordinals, micro sign
+    testing::expect(is_unicode_alnum_cp(0x00AA))
+    testing::expect(is_unicode_alnum_cp(0x00B2))
+    testing::expect(is_unicode_alnum_cp(0x00B5))
+    testing::expect(is_unicode_alnum_cp(0x00BC))
+    // Non-BMP numeric letters & mathematical bold digits (U+10140, U+1D7CE, U+1D400)
+    testing::expect(is_unicode_alnum_cp(0x10140))
+    testing::expect(is_unicode_alnum_cp(0x1D7CE))
+    testing::expect(is_unicode_alnum_cp(0x1D400))
+    // Non-alphanumeric symbols, punctuation, spaces, surrogates, emoji, > U+10FFFF
+    testing::expect(!is_unicode_alnum_cp(0x00D7))
+    testing::expect(!is_unicode_alnum_cp(0x02C2))
+    testing::expect(!is_unicode_alnum_cp(0x2000))
+    testing::expect(!is_unicode_alnum_cp(0x2600))
+    testing::expect(!is_unicode_alnum_cp(0xD800))
+    testing::expect(!is_unicode_alnum_cp(0x1F600))
+    testing::expect(!is_unicode_alnum_cp(0x110000))
+    // UTF-8 byte-level is_word_char_at for Roman numeral I (E2 85 A0), math bold 0 (F0 9D 9F 8E), emoji (F0 9F 98 80)
+    let roman_i: [3]u8 = [0xE2, 0x85, 0xA0]
+    let math_zero: [4]u8 = [0xF0, 0x9D, 0x9F, 0x8E]
+    let emoji_grin: [4]u8 = [0xF0, 0x9F, 0x98, 0x80]
+    let bad_utf8: [2]u8 = [0xC0, 0xAF]
+    testing::expect(is_word_char_at(roman_i[0..], 0))
+    testing::expect(is_word_char_at(math_zero[0..], 0))
+    testing::expect(!is_word_char_at(emoji_grin[0..], 0))
+    testing::expect(!is_word_char_at(bad_utf8[0..], 0))
+    testing::expect(is_word_char_at("_".bytes(), 0))
 }

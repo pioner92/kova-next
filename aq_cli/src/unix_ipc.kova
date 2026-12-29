@@ -362,6 +362,63 @@ fn raw_unix_request_line(
     )
 }
 
+/// Validates and canonicalizes any RFC 8259 JSON value into a single-line LF-free JSON string.
+/// Validates via `libs/yyjson` before and after stripping insignificant unquoted JSON whitespace.
+//@ effects c
+pub fn canonicalize_json_value(raw: String) ?String {
+    let trimmed: String = raw.trim().clone()
+    if !is_valid_json_value_bytes(trimmed.bytes()) {
+        return null
+    }
+    let wrapped: String = "{\"v\":${trimmed}}"
+    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(wrapped)
+    if doc.error != null || doc.len() != 1 || !doc.has_key("v") {
+        return null
+    }
+    let bs: []u8 = trimmed.bytes()
+    var out: List<u8> = List<u8>.new()
+    var in_str: bool = false
+    var escaped: bool = false
+    var i: usize = 0
+    for i < bs.len() {
+        let b: u8 = bs[i]
+        if in_str {
+            if b < 32 {
+                return null
+            }
+            out->push(b)
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else {
+            if b != 32 && b != 9 && b != 10 && b != 13 {
+                if b == 34 {
+                    in_str = true
+                }
+                out->push(b)
+            }
+        }
+        i += 1
+    }
+    if in_str || out.len() == 0 {
+        return null
+    }
+    let minified: String = String.from(own out)
+    if !has_no_line_breaks(minified.bytes()) {
+        return null
+    }
+    let rewrapped: String = "{\"v\":${minified}}"
+    let doc2: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(rewrapped)
+    if doc2.error != null || doc2.len() != 1 || !doc2.has_key("v") {
+        return null
+    }
+    return minified
+}
+
 //@ effects c
 pub fn send_control_json(sock_path: String, req_json: String, timeout_ms: u32) RpcOutcome {
     if !is_direct_control_socket_path(sock_path.bytes()) {
@@ -371,12 +428,18 @@ pub fn send_control_json(sock_path: String, req_json: String, timeout_ms: u32) R
             err_msg: "ordinary control socket requires direct terminal component control.sock",
         }
     }
-    let line: String
-    if req_json.ends_with("\n") {
-        line = req_json.clone()
+    let trimmed: String = req_json.trim().clone()
+    let single_line: String
+    if has_no_line_breaks(trimmed.bytes()) {
+        single_line = own trimmed
     } else {
-        line = "${req_json}\n"
+        let canon: ?String = canonicalize_json_value(trimmed)
+        if canon == null {
+            return RpcOutcome{ ok: false, reply: null, err_msg: "invalid control request JSON" }
+        }
+        single_line = own canon
     }
+    let line: String = "${single_line}\n"
     var resp_buf: List<u8> = List<u8>.filled(MAX_CONTROL_RESPONSE_BYTES, 0)
     var resp_len: usize = 0
     let rc: i32 = raw_unix_request_line(sock_path, line, timeout_ms, mut resp_buf, mut resp_len)

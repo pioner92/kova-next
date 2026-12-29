@@ -453,13 +453,21 @@ pub fn epic_run_how_long_minutes(until_ms: u64, now_ms: u64) u64 {
 // 3. epics/ticket.rs
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
-/// `TicketActivity` tags: `0=Working, 1=Queued, 2=TeamWorking, 3=WaitsForOthers, 4=NobodyOnIt, 5=Interrupted, 6=Other`.
+/// Canonical `TicketActivity` tags (`canonical_tags.kova`: `0=Idle, 1=Queued, 2=Working,
+/// 3=TeamWorking, 4=WaitsForAnswer, 5=WaitsForOthers, 6=Stopped, 7=Interrupted, 8=NobodyOnIt`).
+/// Matches `crates/core/src/epics/ticket.rs::is_live`:
+/// `Working | Queued | TeamWorking | WaitsForOthers`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (activity_tag <= 3)
+//@ ensures result <==> (activity_tag == TICKET_ACTIVITY_QUEUED || activity_tag == TICKET_ACTIVITY_WORKING || activity_tag == TICKET_ACTIVITY_TEAM_WORKING || activity_tag == TICKET_ACTIVITY_WAITS_FOR_OTHERS)
 pub fn epic_ticket_activity_is_live(activity_tag: u8) bool {
-    return activity_tag <= 3
+    return (
+        activity_tag == TICKET_ACTIVITY_QUEUED
+        || activity_tag == TICKET_ACTIVITY_WORKING
+        || activity_tag == TICKET_ACTIVITY_TEAM_WORKING
+        || activity_tag == TICKET_ACTIVITY_WAITS_FOR_OTHERS
+    )
 }
 
 //@ no_alloc
@@ -474,7 +482,7 @@ pub fn epic_ticket_is_held(waits_for_answer: bool, has_inside: bool, has_outside
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (stands_tag == 1 || stands_tag == 2) ==> (result <==> (activity_tag <= 3 && !has_turn_held))
+//@ ensures (stands_tag == 1 || stands_tag == 2) ==> (result <==> (epic_ticket_activity_is_live(activity_tag) && !has_turn_held))
 //@ ensures stands_tag == 4 ==> (result <==> !not_merged_failed)
 //@ ensures (stands_tag == 0 || stands_tag == 3 || stands_tag > 4) ==> !result
 pub fn epic_ticket_is_going(
@@ -496,14 +504,16 @@ pub fn epic_ticket_is_going(
 //@ no_panic
 //@ effects pure
 //@ ensures stands_tag == 0 ==> result
-//@ ensures stands_tag == 1 ==> (result <==> (activity_tag == 1 || activity_tag == 4))
+//@ ensures stands_tag == 1 ==> (result <==> (activity_tag == TICKET_ACTIVITY_QUEUED || activity_tag == TICKET_ACTIVITY_NOBODY_ON_IT))
 //@ ensures stands_tag >= 2 ==> !result
 pub fn epic_ticket_is_to_begin(stands_tag: u8, activity_tag: u8) bool {
     if stands_tag == 0 {
         return true
     }
     if stands_tag == 1 {
-        return activity_tag == 1 || activity_tag == 4
+        return (
+            activity_tag == TICKET_ACTIVITY_QUEUED || activity_tag == TICKET_ACTIVITY_NOBODY_ON_IT
+        )
     }
     return false
 }
@@ -564,16 +574,18 @@ pub fn epic_ticket_could_start(
     return !locked && !has_parts && !is_held && is_free && !clock_holds
 }
 
-/// First-stage trouble classifier for `RunTicket::trouble` (going/answer/turn_held/stands/circle/parts/in_work/locked/outside/held/clock).
-/// Returns: `0=Answer, 1=TurnHeld, 2=NotReviewed, 3=Review, 4=NotMerged, 5=Aside, 6=Circle,
-///           7=WaitsOutside, 8=Stopped, 9=Locked, 10=Clock, 11=CheckQueued, 255=None`.
+/// First-stage trouble classifier for `RunTicket::trouble` (going/answer/turn_held/stands/circle).
+/// Returns canonical `TroubleKind` tags (`canonical_tags.kova`):
+///   `TROUBLE_KIND_ANSWER (9)`, `TROUBLE_KIND_TURN_HELD (10)`, `TROUBLE_KIND_NOT_REVIEWED (4)`,
+///   `TROUBLE_KIND_REVIEW (8)`, `TROUBLE_KIND_NOT_MERGED (3)`, `TROUBLE_KIND_ASIDE (6)`,
+///   `TROUBLE_KIND_CIRCLE (14)`, `TROUBLE_SENTINEL_CHECK_QUEUED (254)`, `TROUBLE_NONE (255)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <= 11 || result == 255
-//@ ensures is_going ==> result == 255
-//@ ensures (!is_going && waits_for_answer) ==> result == 0
-//@ ensures (!is_going && !waits_for_answer && has_turn_held) ==> result == 1
+//@ ensures result <= TROUBLE_KIND_MAX_TAG || result == TROUBLE_SENTINEL_CHECK_QUEUED || result == TROUBLE_NONE
+//@ ensures is_going ==> result == TROUBLE_NONE
+//@ ensures (!is_going && waits_for_answer) ==> result == TROUBLE_KIND_ANSWER
+//@ ensures (!is_going && !waits_for_answer && has_turn_held) ==> result == TROUBLE_KIND_TURN_HELD
 pub fn epic_ticket_trouble_stage1(
     is_going: bool,
     waits_for_answer: bool,
@@ -584,38 +596,40 @@ pub fn epic_ticket_trouble_stage1(
     has_circle: bool,
 ) u8 {
     if is_going {
-        return 255
+        return TROUBLE_NONE
     }
     if waits_for_answer {
-        return 0
+        return TROUBLE_KIND_ANSWER
     }
     if has_turn_held {
-        return 1
+        return TROUBLE_KIND_TURN_HELD
     }
     if stands_tag == 2 {
         if in_review_has_reviewer {
-            return 2
+            return TROUBLE_KIND_NOT_REVIEWED
         }
-        return 3
+        return TROUBLE_KIND_REVIEW
     }
     if stands_tag == 4 {
-        return 4
+        return TROUBLE_KIND_NOT_MERGED
     }
     if stands_tag == 3 && !aside_parked {
-        return 5
+        return TROUBLE_KIND_ASIDE
     }
     if has_circle {
-        return 6
+        return TROUBLE_KIND_CIRCLE
     }
-    return 11
+    return TROUBLE_SENTINEL_CHECK_QUEUED
 }
 
-/// Second-stage trouble classifier after stage1 returns `11`.
-/// Returns: `7=WaitsOutside, 8=Stopped, 9=Locked, 10=Clock, 11=CheckQueued, 255=None`.
+/// Second-stage trouble classifier after stage1 returns `TROUBLE_SENTINEL_CHECK_QUEUED (254)`.
+/// Returns canonical `TroubleKind` tags (`canonical_tags.kova`):
+///   `TROUBLE_KIND_WAITS (7)`, `TROUBLE_KIND_STOPPED (0)`, `TROUBLE_KIND_LOCKED (5)`,
+///   `TROUBLE_SENTINEL_CLOCK (253)`, `TROUBLE_SENTINEL_CHECK_QUEUED (254)`, `TROUBLE_NONE (255)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result == 7 || result == 8 || result == 9 || result == 10 || result == 11 || result == 255
+//@ ensures result == TROUBLE_KIND_WAITS || result == TROUBLE_KIND_STOPPED || result == TROUBLE_KIND_LOCKED || result == TROUBLE_SENTINEL_CLOCK || result == TROUBLE_SENTINEL_CHECK_QUEUED || result == TROUBLE_NONE
 pub fn epic_ticket_trouble_stage2(
     stands_tag: u8,
     has_parts: bool,
@@ -627,35 +641,37 @@ pub fn epic_ticket_trouble_stage2(
 ) u8 {
     if has_parts {
         if !has_open_part && has_waits_outside {
-            return 7
+            return TROUBLE_KIND_WAITS
         }
-        return 255
+        return TROUBLE_NONE
     }
     if stands_tag == 1 {
-        return 8
+        return TROUBLE_KIND_STOPPED
     }
     if locked {
-        return 9
+        return TROUBLE_KIND_LOCKED
     }
     if has_waits_outside {
-        return 7
+        return TROUBLE_KIND_WAITS
     }
     if is_held {
-        return 255
+        return TROUBLE_NONE
     }
     if clock_holds {
-        return 10
+        return TROUBLE_SENTINEL_CLOCK
     }
-    return 11
+    return TROUBLE_SENTINEL_CHECK_QUEUED
 }
 
-/// Third-stage queued-ticket trouble classifier:
-/// Returns `12=TakenBack, 13=NeedsWord, 14=TooOften, 15=NotStarted, 16=Limit, 255=None`.
+/// Third-stage queued-ticket trouble classifier.
+/// Returns canonical `TroubleKind` tags (`canonical_tags.kova`):
+///   `TROUBLE_KIND_TAKEN_BACK (11)`, `TROUBLE_KIND_NEEDS_WORD (12)`, `TROUBLE_KIND_TOO_OFTEN (2)`,
+///   `TROUBLE_KIND_NOT_STARTED (1)`, `TROUBLE_KIND_LIMIT (15)`, `TROUBLE_NONE (255)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result == 12 || result == 13 || result == 14 || result == 15 || result == 16 || result == 255
-//@ ensures stands_tag != 0 ==> result == 255
+//@ ensures result == TROUBLE_KIND_TAKEN_BACK || result == TROUBLE_KIND_NEEDS_WORD || result == TROUBLE_KIND_TOO_OFTEN || result == TROUBLE_KIND_NOT_STARTED || result == TROUBLE_KIND_LIMIT || result == TROUBLE_NONE
+//@ ensures stands_tag != 0 ==> result == TROUBLE_NONE
 pub fn epic_ticket_trouble_queued(
     stands_tag: u8,
     has_taken_back: bool,
@@ -666,24 +682,24 @@ pub fn epic_ticket_trouble_queued(
     has_limit: bool,
 ) u8 {
     if stands_tag != 0 {
-        return 255
+        return TROUBLE_NONE
     }
     if has_taken_back {
-        return 12
+        return TROUBLE_KIND_TAKEN_BACK
     }
     if has_needs_word {
-        return 13
+        return TROUBLE_KIND_NEEDS_WORD
     }
     if started_too_often {
-        return 14
+        return TROUBLE_KIND_TOO_OFTEN
     }
     if has_could_not_start && !may_try {
-        return 15
+        return TROUBLE_KIND_NOT_STARTED
     }
     if has_limit {
-        return 16
+        return TROUBLE_KIND_LIMIT
     }
-    return 255
+    return TROUBLE_NONE
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -914,19 +930,19 @@ pub fn team_node_may_repeat(
     return has_policy && trigger_matched && attempts < usize(max_attempts)
 }
 
-/// `TeamScope`: `0=Global, 1=Folder, 2=Project`.
+/// `TeamScope`: canonical `SCOPE_KIND_GLOBAL (0)`, `SCOPE_KIND_FOLDER (1)`, `SCOPE_KIND_PROJECT (2)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> ((scope_tag == 0 && !has_folder && !has_project) || (scope_tag == 1 && has_folder && !has_project) || (scope_tag == 2 && !has_folder && has_project))
+//@ ensures result <==> ((scope_tag == SCOPE_KIND_GLOBAL && !has_folder && !has_project) || (scope_tag == SCOPE_KIND_FOLDER && has_folder && !has_project) || (scope_tag == SCOPE_KIND_PROJECT && !has_folder && has_project))
 pub fn team_scope_valid(scope_tag: u8, has_folder: bool, has_project: bool) bool {
-    if scope_tag == 0 {
+    if scope_tag == SCOPE_KIND_GLOBAL {
         return !has_folder && !has_project
     }
-    if scope_tag == 1 {
+    if scope_tag == SCOPE_KIND_FOLDER {
         return has_folder && !has_project
     }
-    if scope_tag == 2 {
+    if scope_tag == SCOPE_KIND_PROJECT {
         return !has_folder && has_project
     }
     return false
@@ -2067,7 +2083,36 @@ pub fn mcp_is_http_header_valid(name: []u8, value: []u8) bool {
     return true
 }
 
-/// Validates ASCII-control/whitespace-free `http://` or `https://` URL with non-empty host.
+/// Exact match for Rust `char::is_whitespace() || char::is_control()` across ALL Unicode 17.0
+/// scalar values (`U+0000..=U+10FFFF`):
+///   - `0x0000..=0x0020`: C0 controls + ASCII space (includes `\t`, `\n`, `\x0B`, `\x0C`, `\r`)
+///   - `0x007F..=0x00A0`: DEL + C1 controls (`U+0080..=U+009F`, incl. `U+0085` NEL) + `U+00A0` NBSP
+///   - `0x1680`: Ogham space mark
+///   - `0x2000..=0x200A`: En quad..Hair space (incl. `U+2003` Em space)
+///   - `0x2028`, `0x2029`: Line / Paragraph separator
+///   - `0x202F`: Narrow no-break space
+///   - `0x205F`: Medium mathematical space
+///   - `0x3000`: Ideographic space
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b15_is_unicode_ws_or_control_cp(cp: u32) bool {
+    return (
+        cp <= 32
+        || (cp >= 127 && cp <= 160)
+        || cp == 5760
+        || (cp >= 8192 && cp <= 8202)
+        || cp == 8232
+        || cp == 8233
+        || cp == 8239
+        || cp == 8287
+        || cp == 12288
+    )
+}
+
+/// Validates a Unicode-whitespace/control-free `http://` or `https://` UTF-8 URL with non-empty host.
+/// Mirrors `crates/core/src/knowledge/mcp_servers.rs::remote_server` (`!c.is_whitespace() && !c.is_control()`),
+/// rejecting all 25 Unicode `White_Space` scalars, C0/DEL/C1 controls, and invalid UTF-8 sequences.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -2085,15 +2130,69 @@ pub fn mcp_is_http_url_valid(url: []u8) bool {
     if host_start >= n {
         return false
     }
-    var i: usize = 0
-    //@ invariant i <= n
+    var i: usize = host_start
+    //@ invariant i >= host_start && i <= n
     //@ decreases n - i
     for i < n {
-        let b: u8 = url[i]
-        if b <= 32 || b == 127 {
+        let b0: u8 = url[i]
+        if b0 < 128 {
+            if b0 <= 32 || b0 == 127 {
+                return false
+            }
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if n - i < 2 {
+                return false
+            }
+            let b1: u8 = url[i + 1]
+            if b1 < 128 || b1 > 191 {
+                return false
+            }
+            let cp: u32 = u32(b0 - 192) * 64 + u32(b1 - 128)
+            if b15_is_unicode_ws_or_control_cp(cp) {
+                return false
+            }
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if n - i < 3 {
+                return false
+            }
+            let b1: u8 = url[i + 1]
+            let b2: u8 = url[i + 2]
+            if b2 < 128 || b2 > 191 || b1 < 128 || b1 > 191 {
+                return false
+            }
+            if b0 == 224 && b1 < 160 {
+                return false
+            }
+            if b0 == 237 && b1 > 159 {
+                return false
+            }
+            let cp: u32 = u32(b0 - 224) * 4096 + u32(b1 - 128) * 64 + u32(b2 - 128)
+            if b15_is_unicode_ws_or_control_cp(cp) {
+                return false
+            }
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if n - i < 4 {
+                return false
+            }
+            let b1: u8 = url[i + 1]
+            let b2: u8 = url[i + 2]
+            let b3: u8 = url[i + 3]
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+                return false
+            }
+            if b0 == 240 && b1 < 144 {
+                return false
+            }
+            if b0 == 244 && b1 > 143 {
+                return false
+            }
+            i += 4
+        } else {
             return false
         }
-        i += 1
     }
     return true
 }
@@ -2756,13 +2855,13 @@ pub fn ops_telling_has_login(line: []u8) bool {
 const B15_WAKE_REPORT_WINDOW_MS: u64 = 2000
 const B15_MAX_WAKES_PER_TURN: usize = 20
 
-/// `WakeSource::Mail == 11`.
+/// Canonical `WakeSource::Mail == WAKE_SOURCE_MAIL (2)` (`canonical_tags.kova`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (source_tag == 11 && is_agent_sender_with_id)
+//@ ensures result <==> (source_tag == WAKE_SOURCE_MAIL && is_agent_sender_with_id)
 pub fn wake_batch_is_agent_mail(source_tag: u8, is_agent_sender_with_id: bool) bool {
-    return source_tag == 11 && is_agent_sender_with_id
+    return source_tag == WAKE_SOURCE_MAIL && is_agent_sender_with_id
 }
 
 /// M-2 `report_deadline`: returns `0` for `None`, else `due >= 2000`.
@@ -2800,14 +2899,14 @@ pub fn wake_batch_origin_is_root(is_policy: bool, is_channel: bool, is_root: boo
     return !is_policy && !is_channel && is_root
 }
 
-/// `past_a_stop`: `DecisionAnswer == 5`, `TeamMessage == 16`.
+/// `past_a_stop`: canonical `WAKE_SOURCE_DECISION_ANSWER (3)` and `WAKE_SOURCE_TEAM_MESSAGE (10)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures forced ==> result
-//@ ensures (!forced && source_tag == 5) ==> (result <==> (wake_names_work && first_names_work && !is_other_work))
-//@ ensures (!forced && source_tag == 16) ==> (result <==> first_is_team_msg)
-//@ ensures (!forced && source_tag != 5 && source_tag != 16) ==> !result
+//@ ensures (!forced && source_tag == WAKE_SOURCE_DECISION_ANSWER) ==> (result <==> (wake_names_work && first_names_work && !is_other_work))
+//@ ensures (!forced && source_tag == WAKE_SOURCE_TEAM_MESSAGE) ==> (result <==> first_is_team_msg)
+//@ ensures (!forced && source_tag != WAKE_SOURCE_DECISION_ANSWER && source_tag != WAKE_SOURCE_TEAM_MESSAGE) ==> !result
 pub fn wake_batch_past_stop_goes_along(
     forced: bool,
     source_tag: u8,
@@ -2819,10 +2918,10 @@ pub fn wake_batch_past_stop_goes_along(
     if forced {
         return true
     }
-    if source_tag == 5 {
+    if source_tag == WAKE_SOURCE_DECISION_ANSWER {
         return wake_names_work && first_names_work && !is_other_work
     }
-    if source_tag == 16 {
+    if source_tag == WAKE_SOURCE_TEAM_MESSAGE {
         return first_is_team_msg
     }
     return false

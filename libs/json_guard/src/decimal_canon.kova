@@ -1,9 +1,16 @@
 //! Zero-allocation exact JSON decimal lexeme canonicalizer for v2 request fingerprints.
 //! Mirrors `crates/core/src/json_numbers.rs::canonicalize_decimal_lexeme` bit-for-bit
-//! with full Z3+cvc5 bounds/overflow proofs and statically bounded output (`<= 280` bytes).
+//! with full Z3+cvc5 bounds/overflow proofs and strict idempotence (`canon(canon(x)) == Ok(canon(x))`).
+//!
+//! Accepted input/output domain:
+//!   - Input & canonical output byte length `1..=256` (`MAX_DECIMAL_LEXEME_LEN`)
+//!   - Parsed exponent `|e| <= 10_000` (`MAX_DECIMAL_EXPONENT`)
+//!   - Normalized integer-mantissa exponent `exp >= -10_000` AND canonical scientific exponent
+//!     `sci_exp = exp + (sig_len - 1) <= 10_000` (so every accepted value canonicalizes into a
+//!     lexeme that re-canonicalizes identically).
 //!
 //! Error codes returned on invalid input (`result < 0`):
-//!   -1 : numeric token length out of bounds (`len == 0 || len > 256`)
+//!   -1 : numeric token length out of bounds (`len == 0 || len > 256` or canonical length `> 256`)
 //!   -2 : malformed numeric token (missing mantissa after `-`)
 //!   -3 : malformed fractional digits
 //!   -4 : malformed integer digits
@@ -11,7 +18,7 @@
 //!   -6 : empty exponent
 //!   -7 : exponent out of range / non-numeric exponent
 //!   -8 : exponent magnitude exceeds limit (`|e| > 10_000`)
-//!   -9 : normalized exponent out of bounds (`|norm_e| > 10_000`)
+//!   -9 : normalized/scientific exponent out of bounds (`exp < -10_000 || sci_exp > 10_000`)
 //!  -10 : output buffer too small (`out.len() < 280`)
 
 pub const MAX_DECIMAL_LEXEME_LEN: usize = 256
@@ -54,12 +61,12 @@ fn mantissa_byte(
     return 48
 }
 
-/// Writes a signed integer `v` in `-10000..=10255` as ASCII decimal digits into `out[pos..]`.
+/// Writes a signed integer `v` in `-10000..=10000` as ASCII decimal digits into `out[pos..]`.
 /// Returns the new write position (`pos + 1..=pos + 6`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ requires v >= -10000 && v <= 10255
+//@ requires v >= -10000 && v <= 10000
 //@ requires out.len() >= DECIMAL_CANON_BUF_CAP
 //@ requires pos <= DECIMAL_CANON_BUF_CAP - 6
 //@ ensures result > pos && result <= pos + 6 && result <= DECIMAL_CANON_BUF_CAP
@@ -108,13 +115,13 @@ fn write_small_i64(v: i64, out: mut []u8, pos: usize) usize {
 }
 
 /// Canonicalizes a JSON decimal lexeme `raw` into `out[0..result]` with zero heap allocation.
-/// Returns written byte length (`1..=265`) on success or a negative error code (`-10..=-1`).
+/// Returns written byte length (`1..=256`) on success or a negative error code (`-10..=-1`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures out.len() < DECIMAL_CANON_BUF_CAP ==> result == -10
 //@ ensures (out.len() >= DECIMAL_CANON_BUF_CAP && (raw.len() == 0 || raw.len() > MAX_DECIMAL_LEXEME_LEN)) ==> result == -1
-//@ ensures result >= -10 && result <= 280
+//@ ensures result >= -10 && result <= 256
 //@ ensures result > 0 ==> result <= out.len()
 pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
     if out.len() < DECIMAL_CANON_BUF_CAP {
@@ -284,11 +291,15 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
     let sig_len: usize = last_nz - first_nz + 1
     let trailing_zeros: usize = (total_digits - 1) - last_nz
     exp += i64(trailing_zeros)
-    if exp < -MAX_DECIMAL_EXPONENT || exp > MAX_DECIMAL_EXPONENT {
+    let sig_len_i: i64 = i64(sig_len)
+    let sci_exp: i64 = exp + (sig_len_i - 1)
+    // Enforce idempotence domain: both normalized integer-mantissa exponent `exp` AND canonical
+    // scientific exponent `sci_exp` must stay within `-MAX_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT`
+    // so every emitted canonical token is accepted back unchanged by this parser.
+    if exp < -MAX_DECIMAL_EXPONENT || exp > MAX_DECIMAL_EXPONENT || sci_exp > MAX_DECIMAL_EXPONENT {
         return -9
     }
 
-    let sig_len_i: i64 = i64(sig_len)
     var wp: usize = 0
     if negative {
         out[0] = 45
@@ -414,8 +425,10 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
     }
     out[wp] = 101
     wp += 1
-    let sci_exp: i64 = exp + (sig_len_i - 1)
     let end_wp: usize = write_small_i64(sci_exp, mut out, wp)
+    if end_wp > MAX_DECIMAL_LEXEME_LEN {
+        return -1
+    }
     return i32(end_wp)
 }
 

@@ -20,9 +20,12 @@ Exercises:
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import queue
+import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -37,9 +40,23 @@ from pathlib import Path
 
 PKG_DIR = Path(__file__).resolve().parent
 DEFAULT_ENGINE_BIN = PKG_DIR / "kova-out" / "release" / "aq_engine_slice"
-KPROVE_BIN = Path(os.environ.get("KPROVE", "/tmp/aq_s12_bin/kprove"))
-KOVA_PROVED_BIN = Path(os.environ.get("KOVA_PROVED", "/tmp/aq_s12_bin/kova_proved"))
-CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", "/tmp/aq_engine_v4.kproof"))
+KPROVE_BIN = Path(
+    os.environ.get(
+        "KPROVE",
+        "/tmp/aq_r1r2_bin/kprove"
+        if Path("/tmp/aq_r1r2_bin/kprove").is_file()
+        else "/tmp/aq_s12_bin/kprove",
+    )
+)
+KOVA_PROVED_BIN = Path(
+    os.environ.get(
+        "KOVA_PROVED",
+        "/tmp/aq_r1r2_bin/kova_proved"
+        if Path("/tmp/aq_r1r2_bin/kova_proved").is_file()
+        else "/tmp/aq_s12_bin/kova_proved",
+    )
+)
+CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", "/tmp/aq_eng_r1r2.kproof"))
 
 
 def resolve_engine_bin() -> Path:
@@ -363,37 +380,91 @@ def summarize_ms(samples: list[float]) -> tuple[float, float, float]:
     return s[0], p50, p95
 
 
-def measure_warm_rebuild_ms() -> float:
-    if not KOVA_PROVED_BIN.is_file() or not CERT_PATH.is_file():
-        return -1.0
-    with tempfile.TemporaryDirectory(prefix="aq_v4_warm_") as out_tmp:
+def measure_rebuild_benchmarks_ms() -> tuple[float, float]:
+    """Measures warm no-op build vs genuine 1-file post-edit rebuild (`handlers_v4.kova`) inside an
+    isolated temp copy (R1-29: zero touch/mtime tricks; asserts compiled binary bytes change!).
+    """
+    if not KOVA_PROVED_BIN.is_file() or not KPROVE_BIN.is_file():
+        return -1.0, -1.0
+    with tempfile.TemporaryDirectory(prefix="aq_v4_warm_") as tmp_dir:
+        tmp_root = Path(tmp_dir).resolve()
+        pkg_copy = tmp_root / "pkg"
+        pkg_copy.mkdir()
+        shutil.copytree(PKG_DIR / "src", pkg_copy / "src")
+        shutil.copytree(PKG_DIR / "c", pkg_copy / "c")
+        shutil.copy2(PKG_DIR / "c.h", pkg_copy / "c.h")
+        toml = (PKG_DIR / "kova.toml").read_text(encoding="utf-8")
+        toml = re.sub(
+            r'path\s*=\s*"(\.\./[^"]+)"',
+            lambda m: f'path = "{os.path.relpath((PKG_DIR / m.group(1)).resolve(), pkg_copy)}"',
+            toml,
+        )
+        (pkg_copy / "kova.toml").write_text(toml, encoding="utf-8")
+
+        out_tmp = tmp_root / "out"
+        cert_tmp = tmp_root / "bench.kproof"
+        res_k = subprocess.run(
+            [
+                str(KPROVE_BIN),
+                "--package",
+                "--solver=both",
+                "--audit-callers",
+                f"--emit-proof-cert={cert_tmp}",
+                str(pkg_copy),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res_k.returncode == 0, f"kprove bench cert failed: {res_k.stdout}\n{res_k.stderr}"
+
         env = os.environ.copy()
-        env["KOVA_PROVED_CERT"] = str(CERT_PATH)
+        env["KOVA_PROVED_CERT"] = str(cert_tmp)
         # Prime cache in out_tmp
         res0 = subprocess.run(
-            [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(PKG_DIR)],
+            [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(pkg_copy)],
             capture_output=True,
             text=True,
             env=env,
             timeout=120,
         )
         assert res0.returncode == 0, f"prime build failed: {res0.stderr}"
+        out_bin = out_tmp / "aq_engine_slice"
+        h_prime = hashlib.sha256(out_bin.read_bytes()).hexdigest()
 
-        # Touch one source file without modifying content
-        target_src = PKG_DIR / "src" / "handlers_v4.kova"
-        st = target_src.stat()
-        os.utime(target_src, (st.st_atime, time.time()))
+        # 1. Warm no-op build (0 bytes modified)
         t0 = time.perf_counter_ns()
-        res1 = subprocess.run(
-            [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(PKG_DIR)],
+        res_noop = subprocess.run(
+            [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(pkg_copy)],
             capture_output=True,
             text=True,
             env=env,
             timeout=120,
         )
-        warm_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-        assert res1.returncode == 0, f"warm rebuild failed: {res1.stderr}"
-        return warm_ms
+        warm_noop_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        assert res_noop.returncode == 0, f"warm no-op build failed: {res_noop.stderr}"
+        assert hashlib.sha256(out_bin.read_bytes()).hexdigest() == h_prime
+
+        # 2. Genuine semantic + byte edit in src/handlers_v4.kova
+        target_src = pkg_copy / "src" / "handlers_v4.kova"
+        orig_txt = target_src.read_text(encoding="utf-8")
+        assert '"agent not found"' in orig_txt
+        target_src.write_text(
+            orig_txt.replace('"agent not found"', '"agent is absent"', 1),
+            encoding="utf-8",
+        )
+        t1 = time.perf_counter_ns()
+        res_edit = subprocess.run(
+            [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(pkg_copy)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+        real_edit_ms = (time.perf_counter_ns() - t1) / 1_000_000.0
+        assert res_edit.returncode == 0, f"real-edit rebuild failed: {res_edit.stderr}"
+        assert hashlib.sha256(out_bin.read_bytes()).hexdigest() != h_prime
+        return warm_noop_ms, real_edit_ms
 
 
 def write_mock_cli_scripts(work_dir: Path) -> dict[str, Path]:
@@ -1377,13 +1448,342 @@ def main() -> int:
                     except OSError:
                         pass
 
+        # --- Test 11: Live R1-06 v3->v4 upgrade + R1-21 empty snapshot id=0 + R1-10 >250-event
+        #     multi-page SSE replay + R1-22 split UTF-8 + R2-03 + R2-05 + R2-07 + R1-07 live drain ---
+        v3_dir = Path(tmp) / "v3_upgrade_profile"
+        v3_work = v3_dir / "work"
+        v3_work.mkdir(parents=True)
+
+        # Build a genuine v3 SQLite fixture BEFORE starting the daemon (no v4 columns/tables).
+        v3_db = v3_dir / "state.db"
+        conn = sqlite3.connect(str(v3_db))
+        conn.executescript(
+            """
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                workspace_rel_path TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'idle',
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace_rel TEXT NOT NULL,
+                node_kind TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                created_by_exec_id TEXT,
+                created_by_agent_id TEXT,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE execution_tokens (
+                token_sha256 TEXT PRIMARY KEY,
+                execution_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                expires_at_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE bootstrap_tokens (
+                token_sha256 TEXT PRIMARY KEY,
+                expires_at_ms INTEGER NOT NULL,
+                consumed INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE web_sessions (
+                session_id TEXT PRIMARY KEY,
+                token_sha256 TEXT NOT NULL UNIQUE,
+                csrf_sha256 TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                expires_at_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE executions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                command_redacted TEXT NOT NULL,
+                cwd_rel TEXT NOT NULL,
+                pid INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL,
+                exit_code INTEGER,
+                signal_num INTEGER,
+                output_preview TEXT NOT NULL DEFAULT '',
+                started_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER,
+                timeout_ms INTEGER NOT NULL
+            );
+            CREATE TABLE journal_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3');
+            INSERT INTO projects(id, name, workspace_rel_path, created_at_ms)
+                VALUES ('proj-v3-live', 'Live V3 Project', '.', 1700000000001);
+            INSERT INTO agents(id, project_id, name, kind, state, created_at_ms)
+                VALUES ('agent-v3-live', 'proj-v3-live', 'Migrated V3 Bot', 'claude', 'idle', 1700000000002);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        # Write a provider that splits 2/3/4-byte UTF-8 chars across separate os.write() calls (R1-22).
+        utf8_script = v3_work / "mock_utf8_split.py"
+        utf8_script.write_text(
+            """import json, os, sys, time
+prefix = b'{"type":"assistant_delta","text":"'
+payload = "a\\u00e9\\u4e2d\\U0001f680z".encode("utf-8")
+suffix = b'"}\\n'
+os.write(1, prefix)
+for b in payload:
+    os.write(1, bytes([b]))
+    time.sleep(0.01)
+os.write(1, suffix)
+os.write(1, (json.dumps({"type": "result", "outcome": "completed", "summary": "utf8-ok"}) + "\\n").encode("utf-8"))
+""",
+            encoding="utf-8",
+        )
+        fast_ok_script = v3_work / "mock_fast_ok.py"
+        fast_ok_script.write_text(
+            """import json, sys
+sys.stdout.write(json.dumps({"type": "assistant_delta", "text": "drained"}) + "\\n")
+sys.stdout.write(json.dumps({"type": "result", "outcome": "completed", "summary": "ok"}) + "\\n")
+sys.stdout.flush()
+""",
+            encoding="utf-8",
+        )
+
+        proc4 = start_daemon(engine_bin, v3_dir, profile_name="live-r1r2")
+        try:
+            port4 = wait_for_ready(v3_dir, proc4)
+            sock4 = v3_dir / "control.sock"
+
+            # 11a. R1-21: empty journal DB snapshot advertises id: 0 (NEVER id: 1) & reconnect receives seq 1
+            sc_e0, _, b_e0 = raw_http_request(port4, "GET", "/v1/events?count=1")
+            e0_txt = b_e0.decode("utf-8")
+            sc_v3a, _, b_v3a = raw_http_request(port4, "GET", "/v1/agents")
+            v3_agents = json.loads(b_v3a.decode("utf-8")).get("agents", [])
+            check(
+                "11a. R1-06 + R1-21 real on-disk v3 DB upgrades cleanly to v4 & empty SSE snapshot emits id: 0",
+                sc_e0 == 200
+                and "id: 0\nevent: status\n" in e0_txt
+                and "id: 1\n" not in e0_txt
+                and sc_v3a == 200
+                and len(v3_agents) == 1
+                and v3_agents[0]["id"] == "agent-v3-live"
+                and v3_agents[0]["timeout_ms"] == 30000,
+                f"e0={e0_txt!r} agents={v3_agents}",
+            )
+
+            # 11b. R2-07: live control.sock status matches HTTP /v1/status
+            http_st4 = json.loads(raw_http_request(port4, "GET", "/v1/status")[2].decode("utf-8"))
+            ctrl_st4 = unix_control_rpc(sock4, {"op": "status"})["status"]
+            check(
+                "11b. R2-07 live control.sock status matches HTTP /v1/status (background_mode, phase, awake, counts)",
+                ctrl_st4["background_mode"] == http_st4["background_mode"] is True
+                and ctrl_st4["phase"] == http_st4["phase"] == "running"
+                and ctrl_st4["awake"] == http_st4["awake"] == "idle"
+                and ctrl_st4["pending_queue_items"] == http_st4["pending_queue_items"] == 0
+                and ctrl_st4["agents_count"] == http_st4["agents_count"] == 1,
+                f"ctrl={ctrl_st4} http={http_st4}",
+            )
+
+            # 11c. R1-22: byte-by-byte split 2/3/4-byte UTF-8 across read() preserved intact
+            sc_u8, _, b_u8 = raw_http_request(
+                port4,
+                "POST",
+                "/v1/agents/agent-v3-live/turns",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "prompt": "utf8 split check",
+                        "cmd": f"{sys.executable} mock_utf8_split.py",
+                        "cwd_rel": "work",
+                        "source_id": "live-utf8-src",
+                    }
+                ).encode("utf-8"),
+            )
+            j_u8 = json.loads(b_u8.decode("utf-8"))
+            u8_tid = j_u8.get("turn_id", "")
+            u8_turn: dict = {}
+            deadline_u8 = time.monotonic() + 5.0
+            while time.monotonic() < deadline_u8:
+                _, _, bt = raw_http_request(port4, "GET", f"/v1/turns/{u8_tid}")
+                u8_turn = json.loads(bt.decode("utf-8")).get("turn", {})
+                if u8_turn.get("state") in ("completed", "failed", "unknown_outcome"):
+                    break
+                time.sleep(0.03)
+            check(
+                "11c. R1-22 byte-by-byte split 2/3/4-byte UTF-8 chars preserved intact across read()",
+                sc_u8 == 200
+                and u8_turn.get("state") == "completed"
+                and u8_turn.get("assistant_text") == "a\u00e9\u4e2d\U0001f680z",
+                f"sc={sc_u8} turn={u8_turn}",
+            )
+
+            # 11d. R2-03 + R2-05: re-submitting completed direct turn source_id to /queue returns
+            #      prior turn cleanly without blocking queue, and invalid timeout_ms -> 400 on both!
+            sc_dupq, _, b_dupq = raw_http_request(
+                port4,
+                "POST",
+                "/v1/agents/agent-v3-live/queue",
+                headers=xrw,
+                body=json.dumps({"text": "dup direct", "source_id": "live-utf8-src"}).encode("utf-8"),
+            )
+            j_dupq = json.loads(b_dupq.decode("utf-8"))
+            sc_badto_q, _, _ = raw_http_request(
+                port4,
+                "POST",
+                "/v1/agents/agent-v3-live/queue",
+                headers=xrw,
+                body=b'{"text":"bad timeout","timeout_ms":"invalid"}',
+            )
+            sc_badto_t, _, _ = raw_http_request(
+                port4,
+                "POST",
+                "/v1/agents/agent-v3-live/turns",
+                headers=xrw,
+                body=b'{"prompt":"bad timeout","cmd":"echo hi","timeout_ms":"invalid"}',
+            )
+            check(
+                "11d. R2-03 unified source_id dedup (/turns -> /queue) + R2-05 invalid timeout_ms 400 parity",
+                sc_dupq == 200
+                and j_dupq.get("deduplicated") is True
+                and j_dupq.get("turn_id") == u8_tid
+                and j_dupq.get("item") is None
+                and sc_badto_q == 400
+                and sc_badto_t == 400,
+                f"dup={j_dupq} badto=({sc_badto_q},{sc_badto_t})",
+            )
+
+            # 11e. R1-07: saturate MAX_CONCURRENT_EXECS (16) briefly so idle agent spawn fails
+            #      pre-exec (429), verify daemon poll() retries automatically and completes once free!
+            sc_ag_r, _, b_ag_r = raw_http_request(
+                port4,
+                "POST",
+                "/v1/agents",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "project_id": "proj-v3-live",
+                        "name": "Retry Drain Bot",
+                        "kind": "worker",
+                        "provider_cmd": f"{sys.executable} mock_fast_ok.py",
+                        "provider_cwd_rel": "work",
+                    }
+                ).encode("utf-8"),
+            )
+            ag_retry_id = json.loads(b_ag_r.decode("utf-8"))["agent"]["id"]
+            assert sc_ag_r == 200
+            for _ in range(16):
+                sc_fill, _, _ = raw_http_request(
+                    port4,
+                    "POST",
+                    "/v1/executions",
+                    headers=xrw,
+                    body=b'{"command":"sleep 0.8","cwd_rel":"work","timeout_ms":5000}',
+                )
+                assert sc_fill == 200
+            sc_qr, _, b_qr = raw_http_request(
+                port4,
+                "POST",
+                f"/v1/agents/{ag_retry_id}/queue",
+                headers=xrw,
+                body=json.dumps({"text": "retry drain", "source_id": "live-retry-1"}).encode("utf-8"),
+            )
+            j_qr = json.loads(b_qr.decode("utf-8"))
+            assert sc_qr == 200 and j_qr.get("started") is False
+            retry_done = False
+            deadline_r = time.monotonic() + 5.0
+            q_retry_items: list[dict] = []
+            while time.monotonic() < deadline_r:
+                _, _, bql = raw_http_request(port4, "GET", f"/v1/agents/{ag_retry_id}/queue")
+                q_retry_items = json.loads(bql.decode("utf-8")).get("items", [])
+                if q_retry_items and q_retry_items[0].get("status") == "completed":
+                    retry_done = True
+                    break
+                time.sleep(0.05)
+            check(
+                "11e. R1-07 temporarily saturated supervisor (429) retries automatically via poll() & completes queued work",
+                retry_done and q_retry_items[0].get("retry_count", 0) >= 1,
+                f"items={q_retry_items}",
+            )
+
+            # 11f. R1-10: generate >250 durable events and verify live SSE ?live=1&after_seq=0
+            #      delivers 100% of events across multiple pages + live handoff with 0 gaps & 0 dups!
+            for idx in range(260):
+                sc_tk, _, _ = raw_http_request(
+                    port4,
+                    "POST",
+                    "/v1/tasks",
+                    headers=xrw,
+                    body=json.dumps({"title": f"sse-page-{idx}", "workspace_rel": "."}).encode("utf-8"),
+                )
+                assert sc_tk == 200
+            latest_before_sub = json.loads(raw_http_request(port4, "GET", "/v1/status")[2].decode("utf-8"))["latest_seq"]
+            assert latest_before_sub >= 260
+            sse_mp = LiveSseSubscriber(port4, "/v1/events?live=1&after_seq=0")
+            sse_mp.start()
+            try:
+                mp_events, mp_snap = collect_sse_until(
+                    sse_mp, lambda e: e["event"] == "status", timeout_s=8.0
+                )
+                assert mp_snap is not None
+                replayed_ids = [
+                    int(e["id"]) for e in mp_events if e["event"] != "status" and e["id"] is not None
+                ]
+                # Trigger 1 live event after handoff and verify exact next seq with 0 duplicates!
+                sc_live_t, _, b_live_t = raw_http_request(
+                    port4,
+                    "POST",
+                    "/v1/tasks",
+                    headers=xrw,
+                    body=b'{"title":"post-handoff-live","workspace_rel":"."}',
+                )
+                live_seq = json.loads(b_live_t.decode("utf-8"))["seq"]
+                assert sc_live_t == 200
+                _, live_ev = collect_sse_until(
+                    sse_mp, lambda e: e["id"] == live_seq or str(e["id"]) == str(live_seq), timeout_s=5.0
+                )
+                expected_replayed = list(range(1, latest_before_sub + 1))
+                check(
+                    "11f. R1-10 >250 events multi-page SSE replay + live handoff: 0 gaps, 0 duplicates",
+                    replayed_ids == expected_replayed
+                    and live_ev is not None
+                    and live_ev["event"] == "task_created",
+                    f"replayed_count={len(replayed_ids)} expected={len(expected_replayed)} live_ev={live_ev}",
+                )
+            finally:
+                sse_mp.close()
+
+            proc4.send_signal(signal.SIGTERM)
+            _, err4 = proc4.communicate(timeout=5)
+            assert proc4.returncode == 0 and "ERROR: LeakSanitizer" not in err4, err4
+        finally:
+            if proc4.poll() is None:
+                proc4.kill()
+                proc4.wait(timeout=5)
+
     file_size = engine_bin.stat().st_size
     size_out = subprocess.check_output(["size", str(engine_bin)], text=True).strip()
     st_min, st_p50, st_p95 = summarize_ms(streaming_status_ms)
     sr_min, sr_p50, sr_p95 = summarize_ms(stress_latencies_ms)
     stress_rps = len(stress_latencies_ms) / stress_wall_s
     peak_rss_kib = max(rss_samples_kib)
-    warm_ms = -1.0 if is_sanitize else measure_warm_rebuild_ms()
+    warm_noop_ms, real_edit_ms = (-1.0, -1.0) if is_sanitize else measure_rebuild_benchmarks_ms()
 
     print(f"\nALL V4 LIVE CHECKS PASSED: {passed}/{total}")
     print("\n=== Measured Native Kova `aq_engine_slice` v4 Benchmarks ===")
@@ -1391,8 +1791,9 @@ def main() -> int:
     for line in size_out.splitlines():
         print(f"  {line}")
     print(f"Peak live daemon RSS (after stress+SSE) : {peak_rss_kib:,} KiB ({peak_rss_kib / 1024.0:.2f} MiB)")
-    if warm_ms >= 0:
-        print(f"Warm 1-file rebuild (`handlers_v4.kova`): {warm_ms:.1f} ms")
+    if warm_noop_ms >= 0:
+        print(f"Warm no-op build (0 bytes changed)      : {warm_noop_ms:.1f} ms")
+        print(f"Real 1-file post-edit rebuild (`handlers_v4`): {real_edit_ms:.1f} ms")
     print(
         f"GET /v1/status during active NDJSON (30x): min={st_min:.3f} ms  p50={st_p50:.3f} ms  p95={st_p95:.3f} ms"
     )

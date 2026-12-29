@@ -135,19 +135,23 @@ pub fn (self: NoteScopeKind).is_private() bool {
     return self == NoteScopeKind.Agent || self == NoteScopeKind.Assistant
 }
 
-/// Projects `NoteScopeKind` to `ScopeKind` tag (`0=Global, 1=Folder, 2=Project, 3=Agent`, `255=None`).
+/// Projects `NoteScopeKind` to canonical `ScopeKind` tag (`canonical_tags.kova`):
+/// `0=Global, 1=Folder, 2=Project, 4=Agent`, `255=None` (`Assistant`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (self == NoteScopeKind.Assistant) <==> (result == 255)
-//@ ensures (self != NoteScopeKind.Assistant) ==> (result <= 3)
+//@ ensures (self == NoteScopeKind.Assistant) <==> (result == SCOPE_KIND_NONE)
+//@ ensures self == NoteScopeKind.Global ==> result == SCOPE_KIND_GLOBAL
+//@ ensures self == NoteScopeKind.Folder ==> result == SCOPE_KIND_FOLDER
+//@ ensures self == NoteScopeKind.Project ==> result == SCOPE_KIND_PROJECT
+//@ ensures self == NoteScopeKind.Agent ==> result == SCOPE_KIND_AGENT
 pub fn (self: NoteScopeKind).scope_kind_tag() u8 {
     match self {
-        NoteScopeKind.Global => return 0
-        NoteScopeKind.Folder => return 1
-        NoteScopeKind.Project => return 2
-        NoteScopeKind.Agent => return 3
-        NoteScopeKind.Assistant => return 255
+        NoteScopeKind.Global => return SCOPE_KIND_GLOBAL
+        NoteScopeKind.Folder => return SCOPE_KIND_FOLDER
+        NoteScopeKind.Project => return SCOPE_KIND_PROJECT
+        NoteScopeKind.Agent => return SCOPE_KIND_AGENT
+        NoteScopeKind.Assistant => return SCOPE_KIND_NONE
     }
 }
 
@@ -319,15 +323,15 @@ pub enum SettingReachesKind implements std::Equality {
 }
 
 /// Exact classification for `setting_cards::reaches` (S-39).
-/// `scope_tag`: `0=Global, 1=Folder, 2=Project, 3=Role, 4=Agent, 5=Task`.
+/// `scope_tag`: canonical `ScopeKind` tag (`canonical_tags.kova`: `0=Global, 1=Folder, 2=Project, 3=Role, 4=Agent, 5=Task`).
 /// `key_tag`: `text_scan::classify_setting_key` (`8=memory_enabled`, `13=chained_turns_limit`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures is_by_folder ==> result == SettingReachesKind.WorktreeByFolder
 //@ ensures (!is_by_folder && page_is_assistant) ==> result == SettingReachesKind.EveryAssistant
-//@ ensures (!is_by_folder && !page_is_assistant && scope_tag >= 3) ==> result == SettingReachesKind.None
-//@ ensures (!is_by_folder && !page_is_assistant && scope_tag == 2 && !page_is_backlog && (key_tag == 8 || key_tag == 13)) ==> result == SettingReachesKind.ProjectEveryAgent
+//@ ensures (!is_by_folder && !page_is_assistant && scope_tag >= SCOPE_KIND_ROLE) ==> result == SettingReachesKind.None
+//@ ensures (!is_by_folder && !page_is_assistant && scope_tag == SCOPE_KIND_PROJECT && !page_is_backlog && (key_tag == 8 || key_tag == 13)) ==> result == SettingReachesKind.ProjectEveryAgent
 pub fn setting_reaches_kind(
     is_by_folder: bool,
     page_is_assistant: bool,
@@ -341,19 +345,19 @@ pub fn setting_reaches_kind(
     if page_is_assistant {
         return SettingReachesKind.EveryAssistant
     }
-    if scope_tag == 0 {
+    if scope_tag == SCOPE_KIND_GLOBAL {
         if page_is_backlog {
             return SettingReachesKind.GlobalTickets
         }
         return SettingReachesKind.GlobalAll
     }
-    if scope_tag == 1 {
+    if scope_tag == SCOPE_KIND_FOLDER {
         if page_is_backlog {
             return SettingReachesKind.FolderTickets
         }
         return SettingReachesKind.FolderAll
     }
-    if scope_tag == 2 {
+    if scope_tag == SCOPE_KIND_PROJECT {
         if page_is_backlog {
             return SettingReachesKind.ProjectTickets
         }

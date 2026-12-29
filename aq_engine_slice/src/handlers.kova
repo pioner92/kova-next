@@ -10,17 +10,22 @@ pub const ENGINE_VERSION: String = "0.1.0"
 
 const DUMMY_SHA256_HEX: String = "0000000000000000000000000000000000000000000000000000000000000000"
 
+pub struct QueueRetryDeadline {
+    pub queue_item_id: String,
+    pub retry_after_mono_ms: u64,
+}
+
 pub struct ActiveExec {
     pub handle_id: u64,
     pub exec_id: String,
     pub pid: u32,
-    pub started_at_ms: u64,
+    pub started_mono_ms: u64,
     pub timeout_ms: u64,
     pub grace_ms: u64,
     pub cancel_requested: bool,
     pub timed_out: bool,
     pub term_sent: bool,
-    pub term_sent_at_ms: u64,
+    pub term_sent_mono_ms: u64,
     pub kill_sent: bool,
     pub output_preview: String,
     pub is_turn: bool,
@@ -38,12 +43,47 @@ pub struct ActiveExec {
     pub assistant_text: String,
     pub ndjson_buf: String,
     pub ndjson_overflow: bool,
+    pub exited_pending_persist: bool,
+    pub pending_exit_code: i32,
+    pub pending_signal_num: i32,
+    pub pending_finished_at_ms: u64,
+    pub pending_final_exec_state: ExecState,
+    pub pending_final_turn_state: TurnState,
+    pub pending_persist_attempts: u32,
 }
 
 struct CancelExecResult {
     found: bool,
     cancelling: bool,
     state: String,
+}
+
+struct ParsedOptionalU64 {
+    ok: bool,
+    present: bool,
+    value: u64,
+    error_message: String,
+}
+
+struct StatusSnapshotData {
+    projects_count: u64,
+    agents_count: u64,
+    queued_tasks: u64,
+    executions_count: u64,
+    turns_count: u64,
+    pending_queue_items: u64,
+    latest_seq: u64,
+    journal_mode: String,
+    foreign_keys: bool,
+    phase: String,
+    background_mode: bool,
+    idle_grace_secs: u64,
+    grace_deadline_ms: ?u64,
+    waiting_reason: ?String,
+    awake: String,
+    active_executions: u64,
+    connected_clients: u64,
+    running_commands_json: String,
 }
 
 pub struct EngineRuntime {
@@ -61,7 +101,126 @@ pub struct EngineRuntime {
     pub require_auth: bool,
     pub lifecycle: EngineLifecycleSnapshot,
     pub active_procs: List<ActiveExec>,
+    pub queue_retry_deadlines: List<QueueRetryDeadline>,
+    pub clock_wall_override_ms: ?u64,
+    pub clock_mono_override_ms: ?u64,
     pub store: EngineStore,
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).wall_now_ms() u64 {
+    if rt.clock_wall_override_ms != null {
+        return rt.clock_wall_override_ms
+    }
+    return net_now_ms()
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).mono_now_ms() u64 {
+    if rt.clock_mono_override_ms != null {
+        return rt.clock_mono_override_ms
+    }
+    return net_monotonic_ms()
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).has_pending_finalizations() bool {
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        if rt.active_procs[i].exited_pending_persist {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->set_queue_retry_mono_deadline(qid: String, deadline_mono_ms: u64) {
+    var i: usize = 0
+    for i < rt.queue_retry_deadlines.len() {
+        if rt.queue_retry_deadlines[i].queue_item_id == qid {
+            rt.queue_retry_deadlines[i].retry_after_mono_ms = deadline_mono_ms
+            return
+        }
+        i += 1
+    }
+    rt.queue_retry_deadlines->push(
+        QueueRetryDeadline{ queue_item_id: qid.clone(), retry_after_mono_ms: deadline_mono_ms },
+    )
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->clear_queue_retry_mono_deadline(qid: String) {
+    var next: List<QueueRetryDeadline> = List<QueueRetryDeadline>.new()
+    var i: usize = 0
+    for i < rt.queue_retry_deadlines.len() {
+        if rt.queue_retry_deadlines[i].queue_item_id != qid {
+            next->push(
+                QueueRetryDeadline{
+                    queue_item_id: rt.queue_retry_deadlines[i].queue_item_id.clone(),
+                    retry_after_mono_ms: rt.queue_retry_deadlines[i].retry_after_mono_ms,
+                },
+            )
+        }
+        i += 1
+    }
+    rt.queue_retry_deadlines = own next
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).get_queue_retry_mono_deadline(qid: String) ?u64 {
+    var i: usize = 0
+    for i < rt.queue_retry_deadlines.len() {
+        if rt.queue_retry_deadlines[i].queue_item_id == qid {
+            return rt.queue_retry_deadlines[i].retry_after_mono_ms
+        }
+        i += 1
+    }
+    return null
+}
+
+/// Unified optional `timeout_ms` parser distinguishing missing (uses default) from invalid type
+/// or out-of-range (`1..=600000`) via `yyjson` `has_key` + `get_req_u64` (R2-05).
+//@ effects c
+fn parse_optional_timeout_ms(doc: yyjson::JsonDoc, default_val: u64) ParsedOptionalU64 {
+    if !doc.has_key("timeout_ms") {
+        return ParsedOptionalU64{ ok: true, present: false, value: default_val, error_message: "" }
+    }
+    let val_res: u64!yyjson::JsonError = doc.get_req_u64("timeout_ms")
+    if val_res.error != null || val_res == 0 || val_res > MAX_EXEC_TIMEOUT_MS {
+        return ParsedOptionalU64{
+            ok: false,
+            present: true,
+            value: 0,
+            error_message: "timeout_ms must be an integer in 1..=600000",
+        }
+    }
+    return ParsedOptionalU64{ ok: true, present: true, value: val_res, error_message: "" }
+}
+
+/// Unified optional `budget_cents` parser distinguishing missing (uses default) from invalid type
+/// or out-of-range (`0..=4294967295`) via `yyjson` `has_key` + `get_req_u64`.
+//@ effects c
+fn parse_optional_budget_cents(doc: yyjson::JsonDoc, default_val: u32) ParsedOptionalU64 {
+    if !doc.has_key("budget_cents") {
+        return ParsedOptionalU64{
+            ok: true,
+            present: false,
+            value: u64(default_val),
+            error_message: "",
+        }
+    }
+    let val_res: u64!yyjson::JsonError = doc.get_req_u64("budget_cents")
+    if val_res.error != null || val_res > 4294967295 {
+        return ParsedOptionalU64{
+            ok: false,
+            present: true,
+            value: 0,
+            error_message: "budget_cents must be an integer in 0..=4294967295",
+        }
+    }
+    return ParsedOptionalU64{ ok: true, present: true, value: val_res, error_message: "" }
 }
 
 //@ no_alloc
@@ -139,13 +298,13 @@ pub fn (rt: mut EngineRuntime)->remove_active_proc_at(found_idx: usize) {
                     handle_id: item.handle_id,
                     exec_id: item.exec_id.clone(),
                     pid: item.pid,
-                    started_at_ms: item.started_at_ms,
+                    started_mono_ms: item.started_mono_ms,
                     timeout_ms: item.timeout_ms,
                     grace_ms: item.grace_ms,
                     cancel_requested: item.cancel_requested,
                     timed_out: item.timed_out,
                     term_sent: item.term_sent,
-                    term_sent_at_ms: item.term_sent_at_ms,
+                    term_sent_mono_ms: item.term_sent_mono_ms,
                     kill_sent: item.kill_sent,
                     output_preview: item.output_preview.clone(),
                     is_turn: item.is_turn,
@@ -163,6 +322,13 @@ pub fn (rt: mut EngineRuntime)->remove_active_proc_at(found_idx: usize) {
                     assistant_text: item.assistant_text.clone(),
                     ndjson_buf: item.ndjson_buf.clone(),
                     ndjson_overflow: item.ndjson_overflow,
+                    exited_pending_persist: item.exited_pending_persist,
+                    pending_exit_code: item.pending_exit_code,
+                    pending_signal_num: item.pending_signal_num,
+                    pending_finished_at_ms: item.pending_finished_at_ms,
+                    pending_final_exec_state: item.pending_final_exec_state,
+                    pending_final_turn_state: item.pending_final_turn_state,
+                    pending_persist_attempts: item.pending_persist_attempts,
                 },
             )
         }
@@ -176,6 +342,7 @@ pub struct HttpDispatchOutcome {
     pub response: String,
     pub is_sse_stream: bool,
     pub broadcast_sse_frame: ?String,
+    pub sse_cursor_seq: u64,
 }
 
 pub struct ControlDispatchOutcome {
@@ -189,6 +356,7 @@ fn http_outcome(resp: String) HttpDispatchOutcome {
         response: resp.clone(),
         is_sse_stream: false,
         broadcast_sse_frame: null,
+        sse_cursor_seq: 0,
     }
 }
 
@@ -220,6 +388,7 @@ fn http_outcome_with_event(resp: String, ev: JournalEventRow) HttpDispatchOutcom
         response: resp.clone(),
         is_sse_stream: false,
         broadcast_sse_frame: own frame,
+        sse_cursor_seq: 0,
     }
 }
 
@@ -392,7 +561,8 @@ pub fn build_http_error_json(status: u16, code: String, message: String) String 
 }
 
 //@ effects c
-fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
+fn (rt: mut EngineRuntime)->collect_status_snapshot() StatusSnapshotData {
+    rt->sync_lifecycle_work_counts()
     var project_count: u64 = 0
     let pc: u64!StoreError = rt.store->count_projects()
     if pc.error == null {
@@ -438,7 +608,46 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     if fk.error == null {
         fk_on = fk
     }
+    var running_cmds: String = "["
+    var first_rc: bool = true
+    var ri: usize = 0
+    for ri < rt.active_procs.len() {
+        if !rt.active_procs[ri].exited_pending_persist {
+            if !first_rc {
+                running_cmds->append(",")
+            }
+            running_cmds->append(json_quote(rt.active_procs[ri].exec_id))
+            first_rc = false
+        }
+        ri += 1
+    }
+    running_cmds->append("]")
 
+    return StatusSnapshotData{
+        projects_count: project_count,
+        agents_count: agent_count,
+        queued_tasks: task_count,
+        executions_count: exec_count,
+        turns_count: turns_count,
+        pending_queue_items: pending_queue,
+        latest_seq: seq,
+        journal_mode: own jmode,
+        foreign_keys: fk_on,
+        phase: lifecycle_phase_name(rt.lifecycle.phase),
+        background_mode: rt.lifecycle.background_mode,
+        idle_grace_secs: rt.lifecycle.idle_grace_secs,
+        grace_deadline_ms: rt.lifecycle.grace_deadline_ms,
+        waiting_reason: lifecycle_waiting_reason_name(rt.lifecycle.waiting_reason),
+        awake: rt.lifecycle.lifecycle_awake_state(),
+        active_executions: rt.active_executions,
+        connected_clients: u64(rt.lifecycle.connected_clients),
+        running_commands_json: own running_cmds,
+    }
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
+    let st: StatusSnapshotData = rt->collect_status_snapshot()
     var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
     if w.error != null {
         return "{\"ok\":true,\"service\":\"aq_engine_slice\"}"
@@ -449,19 +658,29 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
     w->set_str("profile", rt.profile)
     w->set_str("instance_id", rt.instance_id)
     w->set_u64("pid", u64(rt.pid))
-    w->set_str("phase", lifecycle_phase_name(rt.lifecycle.phase))
+    w->set_u64("started_at_ms", rt.started_at_ms)
+    w->set_str("phase", st.phase)
+    w->set_bool("background_mode", st.background_mode)
+    w->set_u64("idle_grace_secs", st.idle_grace_secs)
+    if st.grace_deadline_ms == null {
+        w->set_null("grace_deadline_ms")
+    } else {
+        w->set_u64("grace_deadline_ms", st.grace_deadline_ms)
+    }
+    w->set_opt_str("waiting_reason", st.waiting_reason)
+    w->set_str("awake", st.awake)
     w->set_str("http_addr", rt.http_addr)
-    w->set_u64("projects_count", project_count)
-    w->set_u64("agents_count", agent_count)
-    w->set_u64("queued_tasks", task_count)
-    w->set_u64("executions_count", exec_count)
-    w->set_u64("turns_count", turns_count)
-    w->set_u64("pending_queue_items", pending_queue)
-    w->set_u64("active_executions", rt.active_executions)
-    w->set_u64("connected_clients", rt.connected_clients)
-    w->set_u64("latest_seq", seq)
-    w->set_str("journal_mode", jmode)
-    w->set_bool("foreign_keys", fk_on)
+    w->set_u64("projects_count", st.projects_count)
+    w->set_u64("agents_count", st.agents_count)
+    w->set_u64("queued_tasks", st.queued_tasks)
+    w->set_u64("executions_count", st.executions_count)
+    w->set_u64("turns_count", st.turns_count)
+    w->set_u64("pending_queue_items", st.pending_queue_items)
+    w->set_u64("active_executions", st.active_executions)
+    w->set_u64("connected_clients", st.connected_clients)
+    w->set_u64("latest_seq", st.latest_seq)
+    w->set_str("journal_mode", st.journal_mode)
+    w->set_bool("foreign_keys", st.foreign_keys)
     let encoded: String!yyjson::JsonError = w.to_string()
     if encoded.error != null {
         return "{\"ok\":true,\"service\":\"aq_engine_slice\"}"
@@ -485,14 +704,16 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
         }
     }
 
+    // Capture durable high-water mark BEFORE paginated replay (R1-10 + R1-21).
+    var hi_seq: u64 = 0
+    let sq: u64!StoreError = rt.store->latest_journal_seq()
+    if sq.error == null {
+        hi_seq = sq
+    }
+
     let snap: String = rt->build_v1_status_payload()
     if !status_json_has_no_secret_keys(snap.bytes()) {
         return http_outcome(build_http_error_json(500, "internal", "status invariant violation"))
-    }
-    var seq: u64 = 0
-    let sq: u64!StoreError = rt.store->latest_journal_seq()
-    if sq.error == null {
-        seq = sq
     }
 
     var body: String = ""
@@ -501,37 +722,86 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
         body->append("${retry_line}\n")
     }
 
+    var sse_cursor_seq: u64 = sse_snapshot_event_id(hi_seq)
+
     if has_after {
-        let missed: List<JournalEventRow>!StoreError = rt.store->list_journal_events_after(
-            after_seq,
-            1000,
-        )
-        if missed.error == null {
-            var mi: usize = 0
-            for mi < missed.len() {
-                let fopt: ?String = missed[mi].format_sse_event_frame()
-                if fopt != null {
-                    body->append(fopt)
+        // Multi-page paginated replay up to hi_seq with strictly monotonic cursor (R1-10).
+        var cursor: u64 = after_seq
+        var pages: u64 = 0
+        var replayed_any: bool = false
+        for pages < SSE_REPLAY_MAX_PAGES && cursor < hi_seq {
+            let batch: List<JournalEventRow>!StoreError = rt.store->list_journal_events_range(
+                cursor,
+                hi_seq,
+                SSE_REPLAY_PAGE_SIZE,
+            )
+            if batch.error != null || batch.len() == 0 {
+                break
+            }
+            var advanced: bool = false
+            var bi: usize = 0
+            for bi < batch.len() {
+                if should_deliver_live_sse_seq(batch[bi].seq, cursor) {
+                    let fopt: ?String = batch[bi].format_sse_event_frame()
+                    if fopt != null {
+                        body->append(fopt)
+                        replayed_any = true
+                    }
+                    cursor = batch[bi].seq
+                    advanced = true
                 }
-                mi += 1
+                bi += 1
+            }
+            if !advanced {
+                break
+            }
+            pages += 1
+        }
+        var snap_id: u64 = sse_snapshot_event_id(hi_seq)
+        if cursor < hi_seq {
+            snap_id = cursor
+        }
+        sse_cursor_seq = snap_id
+        let ev_line: String = "event: status"
+        let data_line: String = "data: ${snap}"
+        if replayed_any {
+            // Last replayed durable event already advertised `id: <cursor>`; omit duplicate `id:`
+            // on the trailing status frame so every emitted `id:` is strictly unique.
+            if (
+                validate_sse_wire_line(ev_line.bytes()) && validate_sse_wire_line(data_line.bytes())
+            ) {
+                body->append("${ev_line}\n${data_line}\n\n")
+            }
+        } else {
+            let id_line: String = "id: ${snap_id}"
+            if (
+                validate_sse_wire_line(id_line.bytes())
+                && validate_sse_wire_line(ev_line.bytes())
+                && validate_sse_wire_line(data_line.bytes())
+            ) {
+                body->append("${id_line}\n${ev_line}\n${data_line}\n\n")
             }
         }
-        let ev_line: String = "event: status"
-        let data_line: String = "data: ${snap}"
-        if validate_sse_wire_line(ev_line.bytes()) && validate_sse_wire_line(data_line.bytes()) {
-            body->append("${ev_line}\n${data_line}\n\n")
-        }
     } else if q.is_live {
+        let snap_id: u64 = sse_snapshot_event_id(hi_seq)
+        sse_cursor_seq = snap_id
+        let id_line: String = "id: ${snap_id}"
         let ev_line: String = "event: status"
         let data_line: String = "data: ${snap}"
-        if validate_sse_wire_line(ev_line.bytes()) && validate_sse_wire_line(data_line.bytes()) {
-            body->append("${ev_line}\n${data_line}\n\n")
+        if (
+            validate_sse_wire_line(id_line.bytes())
+            && validate_sse_wire_line(ev_line.bytes())
+            && validate_sse_wire_line(data_line.bytes())
+        ) {
+            body->append("${id_line}\n${ev_line}\n${data_line}\n\n")
         }
     } else {
+        // Snapshot mode (R1-21): emit actual last_durable_seq (e.g. 0 on empty DB, NEVER next_seq!).
+        let snap_id: u64 = sse_snapshot_event_id(hi_seq)
+        sse_cursor_seq = snap_id
         var i: u64 = 0
         for i < q.count {
-            let ev_id: u64 = seq + i + 1
-            let id_line: String = "id: ${ev_id}"
+            let id_line: String = "id: ${snap_id}"
             let ev_line: String = "event: status"
             let data_line: String = "data: ${snap}"
             if (
@@ -557,6 +827,7 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
         response: own resp,
         is_sse_stream: q.is_live,
         broadcast_sse_frame: null,
+        sse_cursor_seq: sse_cursor_seq,
     }
 }
 
@@ -891,26 +1162,17 @@ fn (rt: mut EngineRuntime)->handle_v1_agents_post(body: String) HttpDispatchOutc
     if pcwd_opt != null && pcwd_opt.len() > 0 {
         provider_cwd = own pcwd_opt
     }
-    var budget_cents: u32 = 0
-    let bud_opt: ?u64 = doc.get_u64("budget_cents")
-    if bud_opt != null {
-        if bud_opt > 4294967295 {
-            return http_outcome(
-                build_http_error_json(400, "invalid_input", "budget_cents exceeds u32 max"),
-            )
-        }
-        budget_cents = u32(bud_opt)
+    let parsed_bud: ParsedOptionalU64 = parse_optional_budget_cents(doc, 0)
+    if !parsed_bud.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_bud.error_message))
     }
-    var timeout_ms: u64 = DEFAULT_EXEC_TIMEOUT_MS
-    let to_opt: ?u64 = doc.get_u64("timeout_ms")
-    if to_opt != null {
-        if to_opt == 0 || to_opt > MAX_EXEC_TIMEOUT_MS {
-            return http_outcome(
-                build_http_error_json(400, "invalid_input", "timeout_ms must be 1..=600000"),
-            )
-        }
-        timeout_ms = to_opt
+    let budget_cents: u32 = u32(parsed_bud.value)
+
+    let parsed_to: ParsedOptionalU64 = parse_optional_timeout_ms(doc, DEFAULT_EXEC_TIMEOUT_MS)
+    if !parsed_to.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_to.error_message))
     }
+    let timeout_ms: u64 = parsed_to.value
     if provider_cmd.len() > 0 {
         let ev: ExecValidateVerdict = validate_exec_spawn_inputs(
             provider_cmd.bytes(),
@@ -1065,16 +1327,11 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
         cwd_rel = "."
     }
 
-    let has_timeout_field: bool = extract_json_field(body, "timeout_ms") != null
-    let timeout_opt: ?u64 = doc.get_u64("timeout_ms")
-    var timeout_ms: u64 = DEFAULT_EXEC_TIMEOUT_MS
-    if timeout_opt != null {
-        timeout_ms = timeout_opt
-    } else if has_timeout_field {
-        return http_outcome(
-            build_http_error_json(400, "invalid_input", "timeout_ms must be an integer"),
-        )
+    let parsed_to: ParsedOptionalU64 = parse_optional_timeout_ms(doc, DEFAULT_EXEC_TIMEOUT_MS)
+    if !parsed_to.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_to.error_message))
     }
+    let timeout_ms: u64 = parsed_to.value
 
     let grace_opt: ?u64 = doc.get_u64("grace_ms")
     var grace_ms: u64 = DEFAULT_EXEC_GRACE_MS
@@ -1215,14 +1472,27 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
     }
     let spawned: ProcSpawnResult = spawn_res
 
-    let start_ms: u64 = net_now_ms()
+    let start_wall_ms: u64 = rt.wall_now_ms()
+    let start_mono_ms: u64 = rt.mono_now_ms()
     let started_res: ExecutionEventResult!StoreError = rt.store->mark_execution_running(
         prepared,
         spawned.pid,
-        start_ms,
+        start_wall_ms,
     )
     if started_res.error != null {
+        // Child was already spawned (pid > 0): kill process group and mark unknown_outcome
+        // (NEVER delete or mark cancelled!). If DB is still unavailable, the durable 'starting'
+        // row reconciles strictly to unknown_outcome on restart (R1-09).
         srv->proc_signal_group(spawned.handle_id, true)
+        let uo: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
+            prepared.id,
+            ExecState.UnknownOutcome,
+            null,
+            null,
+            "",
+            rt.wall_now_ms(),
+        )
+        if uo.error != null {}
         return http_outcome(
             build_http_error_json(500, "store_error", "failed to mark execution running"),
         )
@@ -1234,13 +1504,13 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
             handle_id: spawned.handle_id,
             exec_id: started.execution.id.clone(),
             pid: spawned.pid,
-            started_at_ms: start_ms,
+            started_mono_ms: start_mono_ms,
             timeout_ms: timeout_ms,
             grace_ms: grace_ms,
             cancel_requested: false,
             timed_out: false,
             term_sent: false,
-            term_sent_at_ms: 0,
+            term_sent_mono_ms: 0,
             kill_sent: false,
             output_preview: "",
             is_turn: false,
@@ -1258,6 +1528,13 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
             assistant_text: "",
             ndjson_buf: "",
             ndjson_overflow: false,
+            exited_pending_persist: false,
+            pending_exit_code: -1,
+            pending_signal_num: 0,
+            pending_finished_at_ms: 0,
+            pending_final_exec_state: ExecState.Failed,
+            pending_final_turn_state: TurnState.UnknownOutcome,
+            pending_persist_attempts: 0,
         },
     )
     rt.active_executions = u64(rt.active_procs.len())
@@ -1280,11 +1557,14 @@ fn (rt: mut EngineRuntime)->request_cancel_execution(
     var i: usize = 0
     for i < rt.active_procs.len() {
         if rt.active_procs[i].exec_id == exec_id {
+            if rt.active_procs[i].exited_pending_persist {
+                return CancelExecResult{ found: true, cancelling: false, state: "finishing" }
+            }
             rt.active_procs[i].cancel_requested = true
             if !rt.active_procs[i].term_sent {
                 srv->proc_signal_group(rt.active_procs[i].handle_id, false)
                 rt.active_procs[i].term_sent = true
-                rt.active_procs[i].term_sent_at_ms = net_now_ms()
+                rt.active_procs[i].term_sent_mono_ms = rt.mono_now_ms()
             }
             return CancelExecResult{ found: true, cancelling: true, state: "running" }
         }
@@ -1314,7 +1594,7 @@ pub fn (rt: mut EngineRuntime)->handle_proc_output(
         }
         idx += 1
     }
-    if !found {
+    if !found || rt.active_procs[idx].exited_pending_persist {
         return
     }
     if rt.active_procs[idx].is_turn {
@@ -1333,13 +1613,117 @@ pub fn (rt: mut EngineRuntime)->handle_proc_output(
         stream_name,
         chunk,
         new_prev,
-        net_now_ms(),
+        rt.wall_now_ms(),
     )
     if ev_res.error == null {
         let frame_opt: ?String = ev_res.format_sse_event_frame()
         if frame_opt != null {
             srv->sse_broadcast(frame_opt)
-            rt.connected_clients = srv.sse_client_count()
+            rt->sync_lifecycle_clients(srv.sse_client_count(), rt.mono_now_ms())
+        }
+    }
+}
+
+/// Attempts durable SQLite persistence of an exited child/turn at `idx` BEFORE retiring in-memory
+/// ownership (R1-08). Returns `true` iff persisted & retired; on transient SQLite error keeps the
+/// pending-finalization entry in `active_procs` so queue advancement stays blocked until retried.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->try_persist_pending_finalization_at(
+    idx: usize,
+    srv: mut NetServer,
+) bool {
+    if idx >= rt.active_procs.len() || !rt.active_procs[idx].exited_pending_persist {
+        return false
+    }
+    let exit_code: i32 = rt.active_procs[idx].pending_exit_code
+    let signal_num: i32 = rt.active_procs[idx].pending_signal_num
+    let finished_at_ms: u64 = rt.active_procs[idx].pending_finished_at_ms
+    var exit_opt: ?i64 = null
+    if signal_num == 0 && exit_code >= 0 {
+        exit_opt = i64(exit_code)
+    }
+    var sig_opt: ?i64 = null
+    if signal_num > 0 {
+        sig_opt = i64(signal_num)
+    }
+
+    if rt.active_procs[idx].is_turn {
+        let turn_id: String = rt.active_procs[idx].turn_id.clone()
+        let exec_id: String = rt.active_procs[idx].exec_id.clone()
+        let agent_id: String = rt.active_procs[idx].agent_id.clone()
+        let queue_item_id: ?String = rt.active_procs[idx].queue_item_id.clone()
+        let final_turn_state: TurnState = rt.active_procs[idx].pending_final_turn_state
+        let preview: String = rt.active_procs[idx].output_preview.clone()
+        let summary: String = rt.active_procs[idx].summary.clone()
+
+        let fin_res: TurnEventBundle!StoreError = rt.store->finish_turn_and_execution(
+            turn_id,
+            exec_id,
+            agent_id,
+            queue_item_id,
+            final_turn_state,
+            exit_opt,
+            sig_opt,
+            preview,
+            summary,
+            finished_at_ms,
+        )
+        if fin_res.error != null {
+            rt.active_procs[idx].pending_persist_attempts += 1
+            return false
+        }
+        // Durable commit succeeded: NOW retire in-memory ownership, broadcast SSE, and drain queue!
+        rt->remove_active_proc_at(idx)
+        rt->sync_lifecycle_work_counts()
+        if fin_res.event.seq > 0 {
+            rt->broadcast_event_if_valid(fin_res.event, mut srv)
+        }
+        if final_turn_state.should_auto_drain_queue_after_turn() {
+            rt->try_drain_next_queued_turn(agent_id, mut srv)
+        }
+        return true
+    }
+
+    let exec_id: String = rt.active_procs[idx].exec_id.clone()
+    let final_state: ExecState = rt.active_procs[idx].pending_final_exec_state
+    let preview: String = rt.active_procs[idx].output_preview.clone()
+    let fin_res: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
+        exec_id,
+        final_state,
+        exit_opt,
+        sig_opt,
+        preview,
+        finished_at_ms,
+    )
+    if fin_res.error != null {
+        rt.active_procs[idx].pending_persist_attempts += 1
+        return false
+    }
+    rt->remove_active_proc_at(idx)
+    rt->sync_lifecycle_work_counts()
+    if fin_res.event.seq > 0 {
+        let frame_opt: ?String = fin_res.event.format_sse_event_frame()
+        if frame_opt != null {
+            srv->sse_broadcast(frame_opt)
+            rt->sync_lifecycle_clients(srv.sse_client_count(), rt.mono_now_ms())
+        }
+    }
+    return true
+}
+
+/// Retries durable SQLite persistence for any exited executions/turns that hit a transient write
+/// error (e.g. SQLITE_BUSY) on an earlier attempt (R1-08).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->tick_pending_finalizations(srv: mut NetServer) {
+    var i: usize = 0
+    for i < rt.active_procs.len() {
+        if rt.active_procs[i].exited_pending_persist {
+            let committed: bool = rt->try_persist_pending_finalization_at(i, mut srv)
+            if !committed {
+                i += 1
+            }
+        } else {
+            i += 1
         }
     }
 }
@@ -1365,66 +1749,55 @@ pub fn (rt: mut EngineRuntime)->handle_proc_exited(
     if !found {
         return
     }
+    if rt.active_procs[found_idx].exited_pending_persist {
+        // Duplicate waitpid/exit notification is idempotent while persistence is pending (R1-08).
+        return
+    }
 
     if rt.active_procs[found_idx].is_turn {
         rt->handle_turn_proc_exited(found_idx, exit_code, signal_num, mut srv)
         return
     }
 
-    let exec_id: String = rt.active_procs[found_idx].exec_id.clone()
     let cancel_req: bool = rt.active_procs[found_idx].cancel_requested
     let timed_out: bool = rt.active_procs[found_idx].timed_out
-    let preview: String = rt.active_procs[found_idx].output_preview.clone()
-
-    rt->remove_active_proc_at(found_idx)
-    rt->sync_lifecycle_work_counts()
-
     let final_state: ExecState = classify_exec_exit_state(
         cancel_req,
         timed_out,
         exit_code,
         signal_num,
     )
-    var exit_opt: ?i64 = null
-    if signal_num == 0 && exit_code >= 0 {
-        exit_opt = i64(exit_code)
-    }
-    var sig_opt: ?i64 = null
-    if signal_num > 0 {
-        sig_opt = i64(signal_num)
-    }
-
-    let fin_res: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
-        exec_id,
-        final_state,
-        exit_opt,
-        sig_opt,
-        preview,
-        net_now_ms(),
-    )
-    if fin_res.error == null {
-        let frame_opt: ?String = fin_res.event.format_sse_event_frame()
-        if frame_opt != null {
-            srv->sse_broadcast(frame_opt)
-            rt.connected_clients = srv.sse_client_count()
-        }
-    }
+    rt.active_procs[found_idx].exited_pending_persist = true
+    rt.active_procs[found_idx].pending_exit_code = exit_code
+    rt.active_procs[found_idx].pending_signal_num = signal_num
+    rt.active_procs[found_idx].pending_finished_at_ms = rt.wall_now_ms()
+    rt.active_procs[found_idx].pending_final_exec_state = final_state
+    rt.active_procs[found_idx].pending_persist_attempts = 0
+    let committed: bool = rt->try_persist_pending_finalization_at(found_idx, mut srv)
+    if committed {}
 }
 
-/// Evaluates verified timeout & SIGTERM -> SIGKILL grace escalation for all running executions.
+/// Evaluates verified timeout & SIGTERM -> SIGKILL grace escalation for all running executions
+/// strictly using `CLOCK_MONOTONIC` (`rt.mono_now_ms()`), insulated from wall-clock jumps (R2-08).
 //@ effects c
 pub fn (rt: mut EngineRuntime)->tick_execution_timeouts(srv: mut NetServer) {
     if rt.active_procs.len() == 0 {
         return
     }
-    let now_ms: u64 = net_now_ms()
+    let now_mono: u64 = rt.mono_now_ms()
     var i: usize = 0
     for i < rt.active_procs.len() {
-        if !rt.active_procs[i].kill_sent {
-            let elapsed_ms: u64 = saturating_elapsed_ms(now_ms, rt.active_procs[i].started_at_ms)
+        if !rt.active_procs[i].exited_pending_persist && !rt.active_procs[i].kill_sent {
+            let elapsed_ms: u64 = saturating_elapsed_ms(
+                now_mono,
+                rt.active_procs[i].started_mono_ms,
+            )
             var grace_elapsed_ms: u64 = 0
             if rt.active_procs[i].term_sent {
-                grace_elapsed_ms = saturating_elapsed_ms(now_ms, rt.active_procs[i].term_sent_at_ms)
+                grace_elapsed_ms = saturating_elapsed_ms(
+                    now_mono,
+                    rt.active_procs[i].term_sent_mono_ms,
+                )
             }
             let act: ExecTimeoutAction = decide_exec_timeout_action(
                 elapsed_ms,
@@ -1437,7 +1810,7 @@ pub fn (rt: mut EngineRuntime)->tick_execution_timeouts(srv: mut NetServer) {
                 ExecTimeoutAction.SendSigTerm => {
                     rt.active_procs[i].timed_out = true
                     rt.active_procs[i].term_sent = true
-                    rt.active_procs[i].term_sent_at_ms = now_ms
+                    rt.active_procs[i].term_sent_mono_ms = now_mono
                     srv->proc_signal_group(rt.active_procs[i].handle_id, false)
                 }
                 ExecTimeoutAction.SendSigKill => {
@@ -1452,38 +1825,67 @@ pub fn (rt: mut EngineRuntime)->tick_execution_timeouts(srv: mut NetServer) {
 }
 
 /// Cleanly terminates all running child process groups during graceful daemon shutdown
-/// (SIGTERM / forced stop) and updates SQLite rows to `cancelled` + revokes MCP tokens.
+/// (SIGTERM / forced stop) and updates SQLite rows + revokes MCP tokens.
+/// Any already-exited pending-finalization entry preserves its true terminal outcome (R1-08).
 //@ effects c
 pub fn (rt: mut EngineRuntime)->shutdown_active_executions(srv: mut NetServer) {
     if rt.active_procs.len() == 0 {
         return
     }
     srv->proc_kill_all_and_reap(200)
-    let now_ms: u64 = net_now_ms()
+    let now_wall: u64 = rt.wall_now_ms()
     var i: usize = 0
     for i < rt.active_procs.len() {
+        let is_pend: bool = rt.active_procs[i].exited_pending_persist
+        var exit_opt: ?i64 = null
+        var sig_opt: ?i64 = null
+        var fin_ts: u64 = now_wall
+        if is_pend {
+            if (
+                rt.active_procs[i].pending_signal_num == 0
+                && rt.active_procs[i].pending_exit_code >= 0
+            ) {
+                exit_opt = i64(rt.active_procs[i].pending_exit_code)
+            }
+            if rt.active_procs[i].pending_signal_num > 0 {
+                sig_opt = i64(rt.active_procs[i].pending_signal_num)
+            }
+            fin_ts = rt.active_procs[i].pending_finished_at_ms
+        }
         if rt.active_procs[i].is_turn {
+            let tstate: TurnState
+            if is_pend {
+                tstate = rt.active_procs[i].pending_final_turn_state
+            } else {
+                tstate = TurnState.Cancelled
+            }
             let fin_t: TurnEventBundle!StoreError = rt.store->finish_turn_and_execution(
                 rt.active_procs[i].turn_id,
                 rt.active_procs[i].exec_id,
                 rt.active_procs[i].agent_id,
                 rt.active_procs[i].queue_item_id,
-                TurnState.Cancelled,
-                null,
-                null,
+                tstate,
+                exit_opt,
+                sig_opt,
                 rt.active_procs[i].output_preview,
                 rt.active_procs[i].summary,
-                now_ms,
+                fin_ts,
             )
             if fin_t.error != null {}
         } else {
+            let estate: ExecState
+            if is_pend {
+                estate = rt.active_procs[i].pending_final_exec_state
+            } else {
+                estate = ExecState.Cancelled
+            }
             let fin: ExecutionEventResult!StoreError = rt.store->finish_execution_and_revoke_token(
                 rt.active_procs[i].exec_id,
-                ExecState.Cancelled,
-                null,
-                null,
+                estate,
+                exit_opt,
+                sig_opt,
                 rt.active_procs[i].output_preview,
-                now_ms,
+                fin_ts,
             )
             if fin.error != null {}
         }
@@ -2343,20 +2745,31 @@ pub fn (rt: mut EngineRuntime)->dispatch_control_with_server(
     let op: ControlOp = classify_control_op(op_str.bytes())
     match op {
         ControlOp.Status => {
-            var task_count: u64 = 0
-            let tc: u64!StoreError = rt.store->count_tasks()
-            if tc.error == null {
-                task_count = tc
-            }
-            var seq: u64 = 0
-            let sq: u64!StoreError = rt.store->latest_journal_seq()
-            if sq.error == null {
-                seq = sq
-            }
+            let st: StatusSnapshotData = rt->collect_status_snapshot()
             let pq: String = json_quote(rt.profile)
             let iq: String = json_quote(rt.instance_id)
             let hq: String = json_quote(rt.http_addr)
-            let resp: String = "{\"ok\":true,\"status\":{\"profile\":${pq},\"instance_id\":${iq},\"pid\":${rt.pid},\"started_at_ms\":${rt.started_at_ms},\"phase\":\"running\",\"background_mode\":false,\"idle_grace_secs\":60,\"grace_deadline_ms\":null,\"connected_clients\":${rt.connected_clients},\"active_executions\":${rt.active_executions},\"queued_tasks\":${task_count},\"pending_decisions\":0,\"running_commands\":[],\"affected_projects\":[],\"http_addr\":${hq},\"journal_id\":\"j-aq-engine-slice\",\"latest_seq\":${seq},\"waiting_reason\":null,\"awake\":\"idle\",\"modules\":{}},\"bootstrap_code\":null,\"error\":null}\n"
+            let phq: String = json_quote(st.phase)
+            let awq: String = json_quote(st.awake)
+            let bg_s: String
+            if st.background_mode {
+                bg_s = "true"
+            } else {
+                bg_s = "false"
+            }
+            let gd_s: String
+            if st.grace_deadline_ms == null {
+                gd_s = "null"
+            } else {
+                gd_s = "${st.grace_deadline_ms}"
+            }
+            let wr_s: String
+            if st.waiting_reason == null {
+                wr_s = "null"
+            } else {
+                wr_s = json_quote(st.waiting_reason)
+            }
+            let resp: String = "{\"ok\":true,\"status\":{\"profile\":${pq},\"instance_id\":${iq},\"pid\":${rt.pid},\"started_at_ms\":${rt.started_at_ms},\"phase\":${phq},\"background_mode\":${bg_s},\"idle_grace_secs\":${st.idle_grace_secs},\"grace_deadline_ms\":${gd_s},\"connected_clients\":${st.connected_clients},\"active_executions\":${st.active_executions},\"queued_tasks\":${st.queued_tasks},\"pending_queue_items\":${st.pending_queue_items},\"projects_count\":${st.projects_count},\"agents_count\":${st.agents_count},\"executions_count\":${st.executions_count},\"turns_count\":${st.turns_count},\"pending_decisions\":0,\"running_commands\":${st.running_commands_json},\"affected_projects\":[],\"http_addr\":${hq},\"journal_id\":\"j-aq-engine-slice\",\"latest_seq\":${st.latest_seq},\"waiting_reason\":${wr_s},\"awake\":${awq},\"modules\":{}},\"bootstrap_code\":null,\"error\":null}\n"
             return ControlDispatchOutcome{ response_line: own resp, should_stop: false }
         }
         ControlOp.Stop => {

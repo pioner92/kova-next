@@ -1,0 +1,184 @@
+//! Single canonical wire-tag registry and typed codecs for `aq_core` enums shared across
+//! `batch6`, `batch9`, `batch13`, `batch14`, `batch15`, `setting_rights`, and `rust_bridge`.
+//!
+//! Governance invariant (R1-11, R2-04, R2 supplemental):
+//!   Every cross-module / FFI enum tag is defined ONCE here in exact correspondence with the
+//!   authoritative AgentsQuarters Rust enums:
+//!   - `WakeSource`     (`crates/core/src/wakes.rs::WakeSource`, `0..=22`)
+//!   - `TicketActivity` (`crates/core/src/backlog/activity.rs::TicketActivity`, `0..=8`)
+//!   - `ScopeKind`      (`crates/core/src/scopes.rs::ScopeKind`, `0..=5`, `255 = None`)
+//!   - `TroubleKind`    (`crates/core/src/epics/trouble.rs::TroubleKind`, `0..=16`,
+//!                       sentinels `253 = Clock`, `254 = CheckQueued`, `255 = None`)
+
+// ── 1. WakeSource (0..=22) ───────────────────────────────────────────────────────────────────
+
+pub const WAKE_SOURCE_USER: u8 = 0
+pub const WAKE_SOURCE_OPEN_SPACE: u8 = 1
+pub const WAKE_SOURCE_MAIL: u8 = 2
+pub const WAKE_SOURCE_DECISION_ANSWER: u8 = 3
+pub const WAKE_SOURCE_DELEGATION_START: u8 = 4
+pub const WAKE_SOURCE_DELEGATION_RETURNED: u8 = 5
+pub const WAKE_SOURCE_DELEGATION_RESULT: u8 = 6
+pub const WAKE_SOURCE_TRIGGER: u8 = 7
+pub const WAKE_SOURCE_TEAM_STEP: u8 = 8
+pub const WAKE_SOURCE_TEAM_REMINDER: u8 = 9
+pub const WAKE_SOURCE_TEAM_MESSAGE: u8 = 10
+pub const WAKE_SOURCE_TEAM_NEWS: u8 = 11
+pub const WAKE_SOURCE_LANE_LAUNCH: u8 = 12
+pub const WAKE_SOURCE_HANDOVER: u8 = 13
+pub const WAKE_SOURCE_FIRST_MESSAGE: u8 = 14
+pub const WAKE_SOURCE_RESTART: u8 = 15
+pub const WAKE_SOURCE_RECOVERY: u8 = 16
+pub const WAKE_SOURCE_QUOTA_RESUME: u8 = 17
+pub const WAKE_SOURCE_REVIEW: u8 = 18
+pub const WAKE_SOURCE_TICKET_NEWS: u8 = 19
+pub const WAKE_SOURCE_RUN_INCIDENT: u8 = 20
+pub const WAKE_SOURCE_WRAP_UP: u8 = 21
+pub const WAKE_SOURCE_ROLE_CHANGE: u8 = 22
+pub const WAKE_SOURCE_MAX_TAG: u8 = 22
+
+// ── 2. TicketActivity (0..=8) ────────────────────────────────────────────────────────────────
+
+pub const TICKET_ACTIVITY_IDLE: u8 = 0
+pub const TICKET_ACTIVITY_QUEUED: u8 = 1
+pub const TICKET_ACTIVITY_WORKING: u8 = 2
+pub const TICKET_ACTIVITY_TEAM_WORKING: u8 = 3
+pub const TICKET_ACTIVITY_WAITS_FOR_ANSWER: u8 = 4
+pub const TICKET_ACTIVITY_WAITS_FOR_OTHERS: u8 = 5
+pub const TICKET_ACTIVITY_STOPPED: u8 = 6
+pub const TICKET_ACTIVITY_INTERRUPTED: u8 = 7
+pub const TICKET_ACTIVITY_NOBODY_ON_IT: u8 = 8
+pub const TICKET_ACTIVITY_MAX_TAG: u8 = 8
+
+// ── 3. ScopeKind (0..=5, 255=None) ───────────────────────────────────────────────────────────
+
+pub const SCOPE_KIND_GLOBAL: u8 = 0
+pub const SCOPE_KIND_FOLDER: u8 = 1
+pub const SCOPE_KIND_PROJECT: u8 = 2
+pub const SCOPE_KIND_ROLE: u8 = 3
+pub const SCOPE_KIND_AGENT: u8 = 4
+pub const SCOPE_KIND_TASK: u8 = 5
+pub const SCOPE_KIND_MAX_TAG: u8 = 5
+pub const SCOPE_KIND_NONE: u8 = 255
+
+/// Canonical decoder from `ScopeKind` wire tag (`0..=5`) into `SettingScopeKind`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > SCOPE_KIND_MAX_TAG ==> result == null
+//@ ensures tag <= SCOPE_KIND_MAX_TAG ==> result != null
+//@ ensures tag == SCOPE_KIND_GLOBAL ==> result == SettingScopeKind.Global
+//@ ensures tag == SCOPE_KIND_FOLDER ==> result == SettingScopeKind.Folder
+//@ ensures tag == SCOPE_KIND_PROJECT ==> result == SettingScopeKind.Project
+//@ ensures tag == SCOPE_KIND_ROLE ==> result == SettingScopeKind.Role
+//@ ensures tag == SCOPE_KIND_AGENT ==> result == SettingScopeKind.Agent
+//@ ensures tag == SCOPE_KIND_TASK ==> result == SettingScopeKind.Task
+pub fn decode_setting_scope_kind(tag: u8) ?SettingScopeKind {
+    match tag {
+        0 => return SettingScopeKind.Global
+        1 => return SettingScopeKind.Folder
+        2 => return SettingScopeKind.Project
+        3 => return SettingScopeKind.Role
+        4 => return SettingScopeKind.Agent
+        5 => return SettingScopeKind.Task
+        _ => return null
+    }
+}
+
+/// Canonical encoder from `SettingScopeKind` into `ScopeKind` wire tag (`0..=5`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= SCOPE_KIND_MAX_TAG
+//@ ensures decode_setting_scope_kind(result) == scope
+pub fn (scope: SettingScopeKind).to_canonical_tag() u8 {
+    match scope {
+        SettingScopeKind.Global => return SCOPE_KIND_GLOBAL
+        SettingScopeKind.Folder => return SCOPE_KIND_FOLDER
+        SettingScopeKind.Project => return SCOPE_KIND_PROJECT
+        SettingScopeKind.Role => return SCOPE_KIND_ROLE
+        SettingScopeKind.Agent => return SCOPE_KIND_AGENT
+        SettingScopeKind.Task => return SCOPE_KIND_TASK
+    }
+}
+
+// ── 4. TroubleKind (0..=16, sentinels 253/254/255) ───────────────────────────────────────────
+
+pub const TROUBLE_KIND_STOPPED: u8 = 0
+pub const TROUBLE_KIND_NOT_STARTED: u8 = 1
+pub const TROUBLE_KIND_TOO_OFTEN: u8 = 2
+pub const TROUBLE_KIND_NOT_MERGED: u8 = 3
+pub const TROUBLE_KIND_NOT_REVIEWED: u8 = 4
+pub const TROUBLE_KIND_LOCKED: u8 = 5
+pub const TROUBLE_KIND_ASIDE: u8 = 6
+pub const TROUBLE_KIND_WAITS: u8 = 7
+pub const TROUBLE_KIND_REVIEW: u8 = 8
+pub const TROUBLE_KIND_ANSWER: u8 = 9
+pub const TROUBLE_KIND_TURN_HELD: u8 = 10
+pub const TROUBLE_KIND_TAKEN_BACK: u8 = 11
+pub const TROUBLE_KIND_NEEDS_WORD: u8 = 12
+pub const TROUBLE_KIND_CONSENT: u8 = 13
+pub const TROUBLE_KIND_CIRCLE: u8 = 14
+pub const TROUBLE_KIND_LIMIT: u8 = 15
+pub const TROUBLE_KIND_SET_TIME: u8 = 16
+pub const TROUBLE_KIND_MAX_TAG: u8 = 16
+pub const TROUBLE_SENTINEL_CLOCK: u8 = 253
+pub const TROUBLE_SENTINEL_CHECK_QUEUED: u8 = 254
+pub const TROUBLE_NONE: u8 = 255
+
+/// Canonical decoder from `TroubleKind` wire tag (`0..=16`) into `TroubleKind`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures tag > TROUBLE_KIND_MAX_TAG ==> result == null
+//@ ensures tag <= TROUBLE_KIND_MAX_TAG ==> result != null
+pub fn decode_trouble_kind(tag: u8) ?TroubleKind {
+    match tag {
+        0 => return TroubleKind.Stopped
+        1 => return TroubleKind.NotStarted
+        2 => return TroubleKind.TooOften
+        3 => return TroubleKind.NotMerged
+        4 => return TroubleKind.NotReviewed
+        5 => return TroubleKind.Locked
+        6 => return TroubleKind.Aside
+        7 => return TroubleKind.Waits
+        8 => return TroubleKind.Review
+        9 => return TroubleKind.Answer
+        10 => return TroubleKind.TurnHeld
+        11 => return TroubleKind.TakenBack
+        12 => return TroubleKind.NeedsWord
+        13 => return TroubleKind.Consent
+        14 => return TroubleKind.Circle
+        15 => return TroubleKind.Limit
+        16 => return TroubleKind.SetTime
+        _ => return null
+    }
+}
+
+/// Canonical encoder from `TroubleKind` into `TroubleKind` wire tag (`0..=16`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= TROUBLE_KIND_MAX_TAG
+//@ ensures decode_trouble_kind(result) == k
+pub fn (k: TroubleKind).to_canonical_tag() u8 {
+    match k {
+        TroubleKind.Stopped => return TROUBLE_KIND_STOPPED
+        TroubleKind.NotStarted => return TROUBLE_KIND_NOT_STARTED
+        TroubleKind.TooOften => return TROUBLE_KIND_TOO_OFTEN
+        TroubleKind.NotMerged => return TROUBLE_KIND_NOT_MERGED
+        TroubleKind.NotReviewed => return TROUBLE_KIND_NOT_REVIEWED
+        TroubleKind.Locked => return TROUBLE_KIND_LOCKED
+        TroubleKind.Aside => return TROUBLE_KIND_ASIDE
+        TroubleKind.Waits => return TROUBLE_KIND_WAITS
+        TroubleKind.Review => return TROUBLE_KIND_REVIEW
+        TroubleKind.Answer => return TROUBLE_KIND_ANSWER
+        TroubleKind.TurnHeld => return TROUBLE_KIND_TURN_HELD
+        TroubleKind.TakenBack => return TROUBLE_KIND_TAKEN_BACK
+        TroubleKind.NeedsWord => return TROUBLE_KIND_NEEDS_WORD
+        TroubleKind.Consent => return TROUBLE_KIND_CONSENT
+        TroubleKind.Circle => return TROUBLE_KIND_CIRCLE
+        TroubleKind.Limit => return TROUBLE_KIND_LIMIT
+        TroubleKind.SetTime => return TROUBLE_KIND_SET_TIME
+    }
+}

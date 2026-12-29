@@ -112,7 +112,12 @@ pub fn check_frontier_contexts_limit(visited_len: usize) bool {
     return visited_len <= MAX_FRONTIER_CONTEXTS
 }
 
-/// Verified zero-allocation bounded BFS stopping at `stop_mask` over a CSR graph.
+/// Verified zero-allocation bounded BFS stopping at `stop_mask` over a canonical CSR graph.
+///
+/// Enforces canonical CSR validity once at entry:
+/// - `row_ptr.len() == num_nodes + 1`
+/// - `row_ptr[0] == 0` and `row_ptr[num_nodes] == col_idx.len()` (no skipped prefix or unused trailing edges)
+/// - `row_ptr[u] <= row_ptr[u + 1]` for every `0 <= u < num_nodes` (monotonic row offsets)
 ///
 /// Clears `out_visited[0..<num_nodes]` and `out_hits[0..<num_nodes]` before traversing from `start`.
 /// Returns:
@@ -124,6 +129,9 @@ pub fn check_frontier_contexts_limit(visited_len: usize) bool {
 //@ effects pure
 //@ ensures result >= -2
 //@ ensures result <= 1000000
+//@ ensures (num_nodes == 0 || start >= num_nodes || row_ptr.len() <= num_nodes || row_ptr.len() - 1 != num_nodes) ==> result == -2
+//@ ensures (num_nodes > 0 && row_ptr.len() == num_nodes + 1 && (row_ptr[0] != 0 || row_ptr[num_nodes] != col_idx.len())) ==> result == -2
+//@ ensures (num_nodes > 0 && row_ptr.len() == num_nodes + 1 && (exists u in 0..<num_nodes: row_ptr[u] > row_ptr[u + 1])) ==> result == -2
 pub fn bfs_reach_csr(
     num_nodes: usize,
     row_ptr: []usize,
@@ -139,6 +147,7 @@ pub fn bfs_reach_csr(
         num_nodes == 0
         || start >= num_nodes
         || row_ptr.len() <= num_nodes
+        || row_ptr.len() - 1 != num_nodes
         || stop_mask.len() < num_nodes
         || queue_buf.len() < num_nodes
         || out_visited.len() < num_nodes
@@ -146,6 +155,19 @@ pub fn bfs_reach_csr(
         || budget > 1000000
     ) {
         return -2
+    }
+    if row_ptr[0] != 0 || row_ptr[num_nodes] != col_idx.len() {
+        return -2
+    }
+    var vi: usize = 0
+    //@ invariant vi <= num_nodes
+    //@ invariant forall u in 0..<vi: (row_ptr[u] <= row_ptr[u + 1] && row_ptr[u + 1] <= col_idx.len())
+    //@ decreases num_nodes - vi
+    for vi < num_nodes {
+        if row_ptr[vi] > row_ptr[vi + 1] || row_ptr[vi + 1] > col_idx.len() {
+            return -2
+        }
+        vi += 1
     }
     var ci: usize = 0
     //@ invariant ci <= num_nodes

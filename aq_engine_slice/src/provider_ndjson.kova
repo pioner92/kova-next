@@ -28,6 +28,7 @@ pub enum ResultOutcome implements std::Equality {
 
 pub enum TurnState implements std::Equality {
     Queued,
+    Starting,
     Running,
     Completed,
     Failed,
@@ -137,27 +138,28 @@ pub fn classify_result_outcome(outcome: []u8) ResultOutcome {
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (s != TurnState.Queued && s != TurnState.Running)
+//@ ensures result <==> (s != TurnState.Queued && s != TurnState.Starting && s != TurnState.Running)
 pub fn (s: TurnState).is_turn_terminal() bool {
     match s {
-        TurnState.Queued, TurnState.Running => return false
+        TurnState.Queued, TurnState.Starting, TurnState.Running => return false
         _ => return true
     }
 }
 
-/// Startup crash reconciliation for turns: `Running -> UnknownOutcome` (NEVER retried/completed),
-/// `Queued -> Cancelled`, terminal states unchanged.
+/// Startup crash reconciliation for turns: `Starting -> UnknownOutcome`, `Running -> UnknownOutcome`
+/// (NEVER retried, cancelled, or marked completed), `Queued -> Cancelled`, terminal states unchanged.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
+//@ ensures prev == TurnState.Starting ==> result == TurnState.UnknownOutcome
 //@ ensures prev == TurnState.Running ==> result == TurnState.UnknownOutcome
-//@ ensures prev == TurnState.Running ==> (result != TurnState.Completed && result != TurnState.Queued && result != TurnState.Running)
+//@ ensures (prev == TurnState.Starting || prev == TurnState.Running) ==> (result != TurnState.Completed && result != TurnState.Cancelled && result != TurnState.Queued && result != TurnState.Starting && result != TurnState.Running)
 //@ ensures prev == TurnState.Queued ==> result == TurnState.Cancelled
 //@ ensures prev.is_turn_terminal() ==> result == prev
 //@ ensures result.is_turn_terminal()
 pub fn (prev: TurnState).reconcile_turn_on_startup() TurnState {
     match prev {
-        TurnState.Running => return TurnState.UnknownOutcome
+        TurnState.Starting, TurnState.Running => return TurnState.UnknownOutcome
         TurnState.Queued => return TurnState.Cancelled
         _ => return prev
     }
@@ -170,6 +172,7 @@ pub fn (prev: TurnState).reconcile_turn_on_startup() TurnState {
 pub fn (s: TurnState).turn_state_name() String {
     match s {
         TurnState.Queued => return "queued"
+        TurnState.Starting => return "starting"
         TurnState.Running => return "running"
         TurnState.Completed => return "completed"
         TurnState.Failed => return "failed"
@@ -191,6 +194,9 @@ pub fn parse_turn_state(bs: []u8) ?TurnState {
     }
     if eq_exact_range(bs, 0, n, "queued".bytes()) {
         return TurnState.Queued
+    }
+    if eq_exact_range(bs, 0, n, "starting".bytes()) {
+        return TurnState.Starting
     }
     if eq_exact_range(bs, 0, n, "running".bytes()) {
         return TurnState.Running
@@ -225,7 +231,7 @@ pub fn parse_turn_state(bs: []u8) ?TurnState {
 //@ ensures s == TurnState.Completed ==> result == StepAttemptState.Completed
 pub fn (s: TurnState).turn_state_to_step_attempt() aq_core::StepAttemptState {
     match s {
-        TurnState.Queued => return aq_core::StepAttemptState.Entering
+        TurnState.Queued, TurnState.Starting => return aq_core::StepAttemptState.Entering
         TurnState.Running => return aq_core::StepAttemptState.Running
         TurnState.Completed => return aq_core::StepAttemptState.Completed
         TurnState.Failed, TurnState.BudgetExceeded, TurnState.TimedOut => {
@@ -243,12 +249,12 @@ pub fn (s: TurnState).turn_state_to_step_attempt() aq_core::StepAttemptState {
 //@ ensures s == TurnState.Completed ==> result == QueueItemStatus.Completed
 //@ ensures s == TurnState.UnknownOutcome ==> result == QueueItemStatus.UnknownOutcome
 //@ ensures s == TurnState.Cancelled ==> result == QueueItemStatus.Cancelled
-//@ ensures s == TurnState.Running ==> result == QueueItemStatus.Running
+//@ ensures (s == TurnState.Running || s == TurnState.Starting) ==> result == QueueItemStatus.Running
 //@ ensures s == TurnState.Queued ==> result == QueueItemStatus.Queued
 pub fn (s: TurnState).turn_state_to_queue_status() QueueItemStatus {
     match s {
         TurnState.Queued => return QueueItemStatus.Queued
-        TurnState.Running => return QueueItemStatus.Running
+        TurnState.Starting, TurnState.Running => return QueueItemStatus.Running
         TurnState.Completed => return QueueItemStatus.Completed
         TurnState.Cancelled => return QueueItemStatus.Cancelled
         TurnState.UnknownOutcome => return QueueItemStatus.UnknownOutcome
@@ -262,6 +268,7 @@ pub fn (s: TurnState).turn_state_to_queue_status() QueueItemStatus {
 //@ no_alloc
 //@ no_panic
 //@ effects pure
+//@ ensures s == TurnState.Starting ==> result == ExecState.Starting
 //@ ensures s == TurnState.Completed ==> result == ExecState.Completed
 //@ ensures s == TurnState.UnknownOutcome ==> result == ExecState.UnknownOutcome
 //@ ensures s == TurnState.Cancelled ==> result == ExecState.Cancelled
@@ -269,6 +276,7 @@ pub fn (s: TurnState).turn_state_to_queue_status() QueueItemStatus {
 pub fn (s: TurnState).turn_state_to_exec_state() ExecState {
     match s {
         TurnState.Queued => return ExecState.Queued
+        TurnState.Starting => return ExecState.Starting
         TurnState.Running => return ExecState.Running
         TurnState.Completed => return ExecState.Completed
         TurnState.Failed, TurnState.BudgetExceeded => return ExecState.Failed

@@ -2170,3 +2170,198 @@ fn batch15_abi_v17_parity() {
         b"a (not kept) b"
     ));
 }
+
+#[test]
+fn r1_r2_audit_fixes_parity_and_scaling() {
+    use std::time::Instant;
+
+    // R1-11 + R2-04 + R2 supplemental: canonical WakeSource, TicketActivity, ScopeKind, TroubleKind
+    assert_eq!(
+        aq_kova_bridge::note_scope_kind_to_scope_tag(aq_kova_bridge::NoteScopeKindTag::Agent),
+        Some(aq_kova_bridge::SettingScopeKind::Agent as u8)
+    );
+    assert_eq!(aq_kova_bridge::SettingScopeKind::Role as u8, 3);
+    assert_eq!(aq_kova_bridge::SettingScopeKind::Agent as u8, 4);
+    assert_eq!(
+        aq_kova_bridge::setting_hold_at(
+            aq_kova_bridge::AgentKind::ProjectOrchestrator,
+            aq_kova_bridge::SettingScopeKind::Agent,
+        ),
+        aq_kova_bridge::HoldDecision::Leads
+    );
+    assert_eq!(
+        aq_kova_bridge::setting_hold_at(
+            aq_kova_bridge::AgentKind::ProjectOrchestrator,
+            aq_kova_bridge::SettingScopeKind::Role,
+        ),
+        aq_kova_bridge::HoldDecision::NoneRoleOrTask
+    );
+    // WakeSource::Mail == 2, DecisionAnswer == 3, TeamMessage == 10 across batch14 and batch15
+    assert!(aq_kova_bridge::wake_batch_is_agent_mail(2, true));
+    assert!(!aq_kova_bridge::wake_batch_is_agent_mail(11, true));
+    assert!(aq_kova_bridge::wake_batch_past_stop_goes_along(
+        false, 3, true, true, false, false
+    ));
+    assert!(aq_kova_bridge::wake_batch_past_stop_goes_along(
+        false, 10, false, false, false, true
+    ));
+    // TicketActivity composition (batch13 -> batch15)
+    let working_tag =
+        aq_kova_bridge::ticket_activity_tag(true, true, false, false, false, false, true, 0);
+    let waits_others_tag =
+        aq_kova_bridge::ticket_activity_tag(true, false, false, false, false, true, true, 0);
+    let waits_answer_tag =
+        aq_kova_bridge::ticket_activity_tag(true, false, false, false, true, false, true, 0);
+    let nobody_tag =
+        aq_kova_bridge::ticket_activity_tag(true, false, false, false, false, false, false, 0);
+    assert!(aq_kova_bridge::epic_ticket_activity_is_live(working_tag));
+    assert!(aq_kova_bridge::epic_ticket_activity_is_live(
+        waits_others_tag
+    ));
+    assert!(!aq_kova_bridge::epic_ticket_activity_is_live(
+        waits_answer_tag
+    ));
+    assert!(aq_kova_bridge::epic_ticket_is_to_begin(1, nobody_tag));
+    assert!(!aq_kova_bridge::epic_ticket_is_to_begin(1, working_tag));
+    // TroubleKind composition (batch15 -> batch6 trouble_kind_flags)
+    let t_ans =
+        aq_kova_bridge::epic_ticket_trouble_stage1(false, true, false, 1, false, false, false);
+    assert_eq!(t_ans, aq_kova_bridge::TroubleKindTag::Answer as u8);
+    assert_eq!(aq_kova_bridge::raw_trouble_kind_flags_tag(t_ans), 1);
+    let t_stopped =
+        aq_kova_bridge::epic_ticket_trouble_stage2(1, false, false, false, false, false, false);
+    assert_eq!(t_stopped, aq_kova_bridge::TroubleKindTag::Stopped as u8);
+    assert_eq!(aq_kova_bridge::raw_trouble_kind_flags_tag(t_stopped), 6);
+    let t_too_often =
+        aq_kova_bridge::epic_ticket_trouble_queued(0, false, false, true, false, false, false);
+    assert_eq!(t_too_often, aq_kova_bridge::TroubleKindTag::TooOften as u8);
+    assert_eq!(aq_kova_bridge::raw_trouble_kind_flags_tag(t_too_often), 6);
+
+    // R1-17: decimal canonicalizer idempotence at exponent & length boundaries
+    for raw in [
+        "1e10000",
+        "1.2e10000",
+        "12e9999",
+        "12e-10000",
+        "1e-10000",
+        "-12.3e40",
+    ] {
+        let c1 = aq_kova_bridge::canonicalize_decimal_lexeme(raw).expect(raw);
+        let c2 = aq_kova_bridge::canonicalize_decimal_lexeme(&c1).expect(&c1);
+        assert_eq!(c1, c2, "idempotence failed for {raw}");
+    }
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("12e10000").is_err());
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("123e9999").is_err());
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("1.2e-10000").is_err());
+    let nines_256 = "9".repeat(256);
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme(&nines_256).is_err());
+
+    // R1-18: strict RFC 3629 UTF-8 rejection in JSON string scanner
+    assert!(aq_kova_bridge::json_scan_string_end(b"\"caf\xC3\xA9\"", 0).is_some());
+    assert!(aq_kova_bridge::json_scan_string_end(b"\"\xE2\x82\xAC\"", 0).is_some());
+    assert!(aq_kova_bridge::json_scan_string_end(b"\"\xF0\x9F\x98\x80\"", 0).is_some());
+    for bad in [
+        &b"\"\x80\""[..],
+        &b"\"\xC0\xAF\""[..],
+        &b"\"\xE0\x80\xAF\""[..],
+        &b"\"\xED\xA0\x80\""[..],
+        &b"\"\xED\xBF\xBF\""[..],
+        &b"\"\xF0\x80\x80\xAF\""[..],
+        &b"\"\xF4\x90\x80\x80\""[..],
+        &b"\"\xF5\x80\x80\x80\""[..],
+        &b"\"\xC3\""[..],
+    ] {
+        assert!(
+            aq_kova_bridge::json_scan_string_end(bad, 0).is_none(),
+            "expected non-UTF-8 rejection for {bad:?}"
+        );
+    }
+
+    // R1-19: EXHAUSTIVE parity over ALL 1,112,064 Unicode scalars vs Rust char::is_alphanumeric()
+    for cp in 0u32..=0x10FFFF {
+        if let Some(c) = char::from_u32(cp) {
+            assert_eq!(
+                aq_kova_bridge::is_unicode_alnum_cp(cp),
+                c.is_alphanumeric(),
+                "Unicode is_alphanumeric mismatch at U+{cp:04X}"
+            );
+        } else {
+            assert!(!aq_kova_bridge::is_unicode_alnum_cp(cp));
+        }
+    }
+
+    // R1-20: malformed CSR (unused trailing edges, nonzero row_ptr[0]) rejected with -2
+    let mut q = [0usize; 2];
+    let mut vis = [0u8; 2];
+    let mut hits = [0u8; 2];
+    let stop = [0u8; 2];
+    assert_eq!(
+        aq_kova_bridge::dag_bfs_reach_csr(
+            2,
+            &[0, 1, 1],
+            &[1, 0],
+            0,
+            &stop,
+            &mut q,
+            &mut vis,
+            &mut hits,
+            10,
+        ),
+        -2
+    );
+    assert_eq!(
+        aq_kova_bridge::dag_bfs_reach_csr(
+            2,
+            &[1, 1, 2],
+            &[1, 0],
+            0,
+            &stop,
+            &mut q,
+            &mut vis,
+            &mut hits,
+            10,
+        ),
+        -2
+    );
+
+    // R1-24: MCP URL validation matches Rust char::is_whitespace() || char::is_control()
+    for bad_ws in [
+        '\u{00A0}', '\u{2003}', '\u{3000}', '\u{2028}', '\u{0085}', '\u{009F}',
+    ] {
+        let u = format!("https://example.com/a{bad_ws}b");
+        assert!(
+            !aq_kova_bridge::mcp_is_http_url_valid(u.as_bytes()),
+            "expected rejection for U+{:04X}",
+            bad_ws as u32
+        );
+    }
+    assert!(aq_kova_bridge::mcp_is_http_url_valid(
+        "https://example.com/caf\u{00E9}".as_bytes()
+    ));
+
+    // R1-25: escaped JSON key decoding parity (mixed UTF-8 + escapes) and O(N) scaling across 8/16/32 KB
+    assert!(aq_kova_bridge::reject_duplicate_json_keys(
+        "{\"caf\\u00e9\\n\\uD83D\\uDE00\":1,\"caf\u{00E9}\\u000a\u{1F600}\":2}"
+    )
+    .is_err());
+    assert!(aq_kova_bridge::reject_duplicate_json_keys(
+        "{\"caf\\u00e9\\n\\uD83D\\uDE00\":1,\"caf\u{00E9}\\t\u{1F600}\":2}"
+    )
+    .is_ok());
+    for kb in [8usize, 16, 32] {
+        let payload = format!(
+            "{{\"{}\\n\":1,\"{}\\u000a\":2}}",
+            "a".repeat(kb * 1024),
+            "a".repeat(kb * 1024)
+        );
+        let t0 = Instant::now();
+        let res = aq_kova_bridge::reject_duplicate_json_keys(&payload);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[R1-25 bench] {kb} KB escaped key: {dt_ms:.3} ms");
+        assert!(res.is_err(), "duplicate escaped key must be rejected");
+        assert!(
+            dt_ms < 5.0,
+            "R1-25 regression: {kb} KB escaped key took {dt_ms:.3} ms (expected << 1 ms)"
+        );
+    }
+}

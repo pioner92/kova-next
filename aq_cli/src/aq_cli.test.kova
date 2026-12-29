@@ -283,3 +283,74 @@ test "remote human formatting parity" {
     )
     testing::expect(kill_out == "killed_all sessions=3 master_epoch=9")
 }
+
+test "R1-23 pretty-printed multiline JSON canonicalizes to single LF-free line" {
+    let pretty = "{\n  \"request_id\": \"req-9\",\n  \"note\": \"line1\\nline2  keep spaces\",\n  \"nested\": [\n    1,\n    true,\n    {\n      \"k\": \"v\"\n    }\n  ]\n}\r\n"
+    let canon: ?String = canonicalize_json_value(pretty)
+    testing::expect(canon != null)
+    if canon != null {
+        testing::expect(has_no_line_breaks(canon.bytes()))
+        testing::expect(
+            canon
+            == "{\"request_id\":\"req-9\",\"note\":\"line1\\nline2  keep spaces\",\"nested\":[1,true,{\"k\":\"v\"}]}",
+        )
+    }
+
+    let ext_req: String = build_extension_request("remote", "pair.approve", pretty)
+    testing::expect(has_no_line_breaks(ext_req.bytes()))
+    let doc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(ext_req)
+    testing::expect(try doc.get_req_str("op") == "extension")
+    testing::expect(try doc.get_req_str("module") == "remote")
+    let pl: ?String = extract_json_field_slice(ext_req, "payload")
+    testing::expect(pl != null)
+    if pl != null {
+        let pdoc: yyjson::JsonDoc = try yyjson::JsonDoc.parse(pl)
+        testing::expect(try pdoc.get_req_str("request_id") == "req-9")
+        testing::expect(try pdoc.get_req_str("note") == "line1\nline2  keep spaces")
+    }
+
+    // Raw unescaped newline inside JSON string must be rejected
+    testing::expect(canonicalize_json_value("{\"bad\":\"a\nb\"}") == null)
+}
+
+test "R2-06 escaped JSON keys decoded accurately via protocol and control response parser" {
+    let esc_resp = "{\"ok\":true,\"\\u0073tatus\":{\"\\u0070rofile\":\"esc-prof\",\"instance_id\":\"inst-esc\",\"pid\":777,\"phase\":\"running\",\"connected_clients\":5,\"http_addr\":\"127.0.0.1:45555\"},\"\\u0064ata\":{\"\\u0064evices\":[{\"device_id\":\"d-esc\",\"label\":\"Phone\",\"client_kind\":\"ios\",\"scope\":\"owner_full\",\"revoked_at_ms\":null}]}}"
+    let sp_st: JsonSpan = find_json_field_span(esc_resp.bytes(), "status".bytes())
+    testing::expect(sp_st.found)
+    let sp_data: JsonSpan = find_json_field_span(esc_resp.bytes(), "data".bytes())
+    testing::expect(sp_data.found)
+
+    let parsed: ?ControlReply = parse_control_response(esc_resp)
+    testing::expect(parsed != null)
+    if parsed != null {
+        testing::expect(parsed.ok && parsed.status != null && parsed.data_json != null)
+        if parsed.status != null {
+            testing::expect(parsed.status.profile == "esc-prof")
+            testing::expect(parsed.status.instance_id == "inst-esc")
+            testing::expect(parsed.status.pid == 777)
+            testing::expect(parsed.status.connected_clients == 5)
+        }
+        if parsed.data_json != null {
+            let devs_out: String = RemoteOp.Devices.format_remote_human(parsed.data_json, "")
+            testing::expect(devs_out == "d-esc\tactive\tios\towner_full\tPhone")
+        }
+    }
+
+    let esc_err = "{\"ok\":false,\"\\u0065rror\":{\"code\":\"confirmation_required\",\"message\":\"busy\",\"\\u0064etails\":{\"active\":3}}}"
+    let parsed_err: ?ControlReply = parse_control_response(esc_err)
+    testing::expect(parsed_err != null)
+    if parsed_err != null {
+        testing::expect(!parsed_err.ok && parsed_err.cause != null)
+        if parsed_err.cause != null {
+            testing::expect(parsed_err.cause.code == "confirmation_required")
+            testing::expect(parsed_err.cause.details_json == "{\"active\":3}")
+        }
+    }
+
+    // Surrogate-pair and non-ASCII escaped key matching
+    let uni_obj = "{\"\\u00e9\":1,\"\\uD83D\\uDE80\":2}"
+    let sp_e: JsonSpan = find_json_field_span(uni_obj.bytes(), "é".bytes())
+    let sp_r: JsonSpan = find_json_field_span(uni_obj.bytes(), "🚀".bytes())
+    testing::expect(sp_e.found && String.over(uni_obj.bytes()[sp_e.start..<sp_e.end]) == "1")
+    testing::expect(sp_r.found && String.over(uni_obj.bytes()[sp_r.start..<sp_r.end]) == "2")
+}

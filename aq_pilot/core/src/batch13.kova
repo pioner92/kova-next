@@ -885,21 +885,20 @@ pub fn assistant_task_wait_minutes(at_ms: u64, now_ms: u64) u64 {
 
 /// 9-state live ticket activity precedence machine:
 /// `last_outcome_tag`: `0=None, 1=Completed, 2=NonCompleted`.
-/// Output: `0=Idle, 1=Queued, 2=Working, 3=TeamWorking, 4=WaitsForAnswer, 5=WaitsForOthers,
-///          6=Stopped, 7=Interrupted, 8=NobodyOnIt`.
+/// Output: canonical `TicketActivity` tag (`canonical_tags.kova`: `0=Idle..=8=NobodyOnIt`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <= 8
-//@ ensures running ==> result == 2
-//@ ensures (!running && open_question) ==> result == 4
-//@ ensures (!running && !open_question && team_running) ==> result == 3
-//@ ensures (!running && !open_question && !team_running && queued) ==> result == 1
-//@ ensures (!running && !open_question && !team_running && !queued && waits_for_others) ==> result == 5
-//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && !needs_worker) ==> result == 0
-//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && needs_worker && !has_worker) ==> result == 8
-//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && needs_worker && has_worker && last_outcome_tag == 2) ==> result == 7
-//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && needs_worker && has_worker && last_outcome_tag != 2) ==> result == 6
+//@ ensures result <= TICKET_ACTIVITY_MAX_TAG
+//@ ensures running ==> result == TICKET_ACTIVITY_WORKING
+//@ ensures (!running && open_question) ==> result == TICKET_ACTIVITY_WAITS_FOR_ANSWER
+//@ ensures (!running && !open_question && team_running) ==> result == TICKET_ACTIVITY_TEAM_WORKING
+//@ ensures (!running && !open_question && !team_running && queued) ==> result == TICKET_ACTIVITY_QUEUED
+//@ ensures (!running && !open_question && !team_running && !queued && waits_for_others) ==> result == TICKET_ACTIVITY_WAITS_FOR_OTHERS
+//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && !needs_worker) ==> result == TICKET_ACTIVITY_IDLE
+//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && needs_worker && !has_worker) ==> result == TICKET_ACTIVITY_NOBODY_ON_IT
+//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && needs_worker && has_worker && last_outcome_tag == 2) ==> result == TICKET_ACTIVITY_INTERRUPTED
+//@ ensures (!running && !open_question && !team_running && !queued && !waits_for_others && needs_worker && has_worker && last_outcome_tag != 2) ==> result == TICKET_ACTIVITY_STOPPED
 pub fn ticket_activity(
     needs_worker: bool,
     running: bool,
@@ -911,30 +910,30 @@ pub fn ticket_activity(
     last_outcome_tag: u8,
 ) u8 {
     if running {
-        return 2
+        return TICKET_ACTIVITY_WORKING
     }
     if open_question {
-        return 4
+        return TICKET_ACTIVITY_WAITS_FOR_ANSWER
     }
     if team_running {
-        return 3
+        return TICKET_ACTIVITY_TEAM_WORKING
     }
     if queued {
-        return 1
+        return TICKET_ACTIVITY_QUEUED
     }
     if waits_for_others {
-        return 5
+        return TICKET_ACTIVITY_WAITS_FOR_OTHERS
     }
     if !needs_worker {
-        return 0
+        return TICKET_ACTIVITY_IDLE
     }
     if !has_worker {
-        return 8
+        return TICKET_ACTIVITY_NOBODY_ON_IT
     }
     if last_outcome_tag == 2 {
-        return 7
+        return TICKET_ACTIVITY_INTERRUPTED
     }
-    return 6
+    return TICKET_ACTIVITY_STOPPED
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════

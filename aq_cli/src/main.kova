@@ -131,21 +131,19 @@ pub fn build_mint_bootstrap_request(ttl_secs: u64) String {
 pub fn build_extension_request(module: String, ext_op: String, payload_json: String) String {
     let mod_q: String = json_quote(module)
     let op_q: String = json_quote(ext_op)
-    return "{\"op\":\"extension\",\"module\":${mod_q},\"ext_op\":${op_q},\"payload\":${payload_json}}"
+    let canon: ?String = canonicalize_json_value(payload_json)
+    let safe_payload: String
+    if canon != null {
+        safe_payload = own canon
+    } else {
+        safe_payload = payload_json.trim().clone()
+    }
+    return "{\"op\":\"extension\",\"module\":${mod_q},\"ext_op\":${op_q},\"payload\":${safe_payload}}"
 }
 
 //@ effects c
 pub fn validate_json_payload(raw: String) bool {
-    let trimmed: String = raw.trim().clone()
-    if !is_valid_json_value_bytes(trimmed.bytes()) {
-        return false
-    }
-    let wrapped: String = "{\"v\":${trimmed}}"
-    let doc: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(wrapped)
-    if doc.error != null {
-        return false
-    }
-    return doc.len() == 1 && doc.has_key("v")
+    return canonicalize_json_value(raw) != null
 }
 
 //@ effects c
@@ -592,11 +590,12 @@ fn cmd_ext(args: []String, io: std::Io) u8!std::IoError {
 
     let payload_json: String
     if payload_raw != null {
-        if !validate_json_payload(payload_raw) {
+        let canon: ?String = canonicalize_json_value(payload_raw)
+        if canon == null {
             write_err("invalid --json payload\n")
             return 1
         }
-        payload_json = payload_raw.trim().clone()
+        payload_json = own canon
     } else {
         payload_json = "{}"
     }

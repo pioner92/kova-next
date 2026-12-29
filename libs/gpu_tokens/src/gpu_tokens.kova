@@ -1,155 +1,318 @@
-//! Linear `//@ must_consume` / `//@ consumes` protocol for Metal-style GPU command buffers
-//! and render-pass encoders, plus deterministic RAII `GpuBufferHandle` (`std::Cleanup`).
+//! Linear `//@ must_consume` / `//@ consumes` typestate protocol for Metal-style GPU command
+//! buffers and render-pass encoders, plus deterministic RAII `GpuBufferHandle` (`std::Cleanup`).
 //!
-//! Every `CommandBufferToken` must be terminated via `commit_command_buffer()` or
-//! `abort_command_buffer(mut ring)` on every control-flow path, and every `RenderPassToken`
-//! must be terminated via `end_render_pass()` before returning or aborting.
+//! Strict linear ownership ordering (`cmd -> render_pass -> cmd -> commit | abort`):
+//! - `ring->begin_command_buffer()` acquires `(ring_id, slot, gen)` and returns linear `CommandBufferToken`.
+//! - `cmd.begin_render_pass()` **consumes** `cmd` and returns linear `RenderPassToken` owning `(ring_id, slot, gen)`.
+//! - `pass.draw(vertices)` / `pass.record_draw(vertices)` **consumes** and returns `RenderPassToken`.
+//! - `pass.end_render_pass()` **consumes** `pass` and returns `CommandBufferToken` back.
+//! - `cmd.commit_command_buffer()` **consumes** `cmd` and returns a `FrameCompletionReceipt`.
+//! - `cmd.abort_frame(mut ring)` **consumes** `cmd` and releases its slot iff `(ring_id, slot, gen)` matches `ring`.
+//! - `ring->complete_frame(receipt)` releases the slot after GPU completion iff `(ring_id, slot, gen)` matches `ring`.
 
 import std
 
-/// Errors returned by GPU command encoding, frame-ring acquisition, and buffer writes.
+/// Errors returned by GPU command encoding, frame-ring acquisition, slot completion, and buffer writes.
 pub enum GpuError implements std::Error, std::Equality {
     DeviceLost,
     RingFull,
     EncodingFailed,
     BufferOverflow,
+    InvalidToken,
 }
 
-/// Linear token representing an active GPU command buffer bound to one triple-buffer slot.
+/// Linear token representing an active GPU command buffer bound to `(ring_id, slot, gen)`.
 ///
-/// Must be explicitly consumed via `commit_command_buffer()` or `abort_command_buffer(mut ring)`
-/// along every control-flow path.
+/// Must be explicitly transitioned via `begin_render_pass()`, or terminated via
+/// `commit_command_buffer()` or `abort_frame(mut ring)` along every control-flow path.
 //@ must_consume
 pub struct CommandBufferToken {
+    pub ring_id: u64,
     pub id: u64,
     pub slot: usize,
+    pub gen: u64,
+    pub draw_calls: u32,
     pub committed: bool,
 }
 
-/// Linear token representing an open Metal-style render-pass encoder.
+/// Linear token representing an open Metal-style render-pass encoder owning its command buffer's
+/// `(ring_id, slot, gen)`.
 ///
-/// Must be explicitly consumed via `end_render_pass()` along every control-flow path.
+/// While this token is live, the parent `CommandBufferToken` has already been consumed so
+/// committing or aborting mid-pass is statically impossible. Must be terminated via
+/// `end_render_pass()` to recover `CommandBufferToken`.
 //@ must_consume
 pub struct RenderPassToken {
+    pub ring_id: u64,
     pub cmd_id: u64,
+    pub slot: usize,
+    pub gen: u64,
     pub draw_calls: u32,
+    pub last_draw_ok: bool,
     pub ended: bool,
+}
+
+/// Immutable receipt returned when a `CommandBufferToken` is committed.
+///
+/// Carries `(ring_id, slot, gen)` so `ring->complete_frame(receipt)` can release the exact
+/// in-flight slot once the GPU finishes executing that frame while rejecting cross-ring or
+/// stale-generation receipts.
+pub struct FrameCompletionReceipt implements std::Equality {
+    pub ring_id: u64,
+    pub frame_seq: u64,
+    pub slot: usize,
+    pub gen: u64,
+    pub draw_calls: u32,
 }
 
 /// Acquires the next free triple-buffer slot and opens a linear `CommandBufferToken`.
 ///
-/// Returns `GpuError.RingFull` if all slots at the ring head are still busy in flight.
+/// Returns `GpuError.RingFull` if the head slot is still busy in flight or its generation is exhausted.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result.error == null ==> (result.slot < MAX_IN_FLIGHT && result.id == ring.frame_seq && !result.committed && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
-//@ ensures result.error == null ==> (!old(ring.busy)[result.slot] && ring.busy[result.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != result.slot ==> ring.busy[i] == old(ring.busy[i]))))
-//@ ensures result.error != null ==> (result.error == GpuError.RingFull && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq))
+//@ ensures ring.ring_id == old(ring.ring_id)
+//@ ensures result.error == null ==> (result.ring_id == ring.ring_id && result.slot < MAX_IN_FLIGHT && result.gen == ring.slot_gens[result.slot] && result.gen == old(ring.slot_gens)[result.slot] + 1 && result.gen > 0 && result.id == ring.frame_seq && result.draw_calls == 0 && !result.committed && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
+//@ ensures result.error == null ==> (!old(ring.busy)[result.slot] && ring.busy[result.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != result.slot ==> (ring.busy[i] == old(ring.busy[i]) && ring.slot_gens[i] == old(ring.slot_gens[i])))))
+//@ ensures result.error != null ==> (result.error == GpuError.RingFull && (forall i in 0..<MAX_IN_FLIGHT: (ring.busy[i] == old(ring.busy[i]) && ring.slot_gens[i] == old(ring.slot_gens[i]))) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq))
 pub fn (ring: mut FrameRingState)->begin_command_buffer() CommandBufferToken!GpuError {
-    let slot: ?usize = ring->acquire_frame_slot()
-    if slot == null {
+    let acq_opt: ?AcquiredSlot = ring->acquire_frame_slot()
+    if acq_opt == null {
         return GpuError.RingFull
     }
-    return CommandBufferToken{ id: ring.frame_seq, slot: slot, committed: false }
+    let acq: AcquiredSlot = acq_opt
+    return CommandBufferToken{
+        ring_id: acq.ring_id,
+        id: acq.frame_seq,
+        slot: acq.slot,
+        gen: acq.gen,
+        draw_calls: 0,
+        committed: false,
+    }
 }
 
-/// Opens a linear `RenderPassToken` associated with `cmd` (borrowing `cmd` so the caller
-/// remains responsible for committing or aborting `cmd` after ending the pass).
+/// Transitions `cmd -> pass`: consumes `CommandBufferToken` and opens a linear `RenderPassToken`
+/// owning `cmd`'s `(ring_id, slot, gen)` and accumulated `draw_calls`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result.cmd_id == cmd.id && result.draw_calls == 0 && !result.ended
+//@ consumes cmd
+//@ ensures result.ring_id == cmd.ring_id && result.cmd_id == cmd.id && result.slot == cmd.slot && result.gen == cmd.gen && result.draw_calls == cmd.draw_calls && result.last_draw_ok && !result.ended
 pub fn (cmd: CommandBufferToken).begin_render_pass() RenderPassToken {
-    return RenderPassToken{ cmd_id: cmd.id, draw_calls: 0, ended: false }
+    return RenderPassToken{
+        ring_id: cmd.ring_id,
+        cmd_id: cmd.id,
+        slot: cmd.slot,
+        gen: cmd.gen,
+        draw_calls: cmd.draw_calls,
+        last_draw_ok: true,
+        ended: false,
+    }
 }
 
-/// Records one draw call with `vertices` vertices into an open render pass.
+/// Consumes an active `RenderPassToken`, records one draw call with `vertices` vertices,
+/// and returns the updated linear `RenderPassToken`.
 ///
 /// Uses saturating increment on `draw_calls` so overflow panics are impossible.
-/// Returns `false` if the pass is already ended or `vertices == 0`.
-//@ no_alloc
-//@ no_panic
-//@ effects pure
-//@ ensures (old(pass.ended) || vertices == 0) ==> (!result && pass.draw_calls == old(pass.draw_calls))
-//@ ensures (!old(pass.ended) && vertices > 0 && old(pass.draw_calls) < u32.MAX) ==> (result && pass.draw_calls == old(pass.draw_calls) + 1)
-//@ ensures (!old(pass.ended) && vertices > 0 && old(pass.draw_calls) == u32.MAX) ==> (result && pass.draw_calls == u32.MAX)
-//@ ensures pass.cmd_id == old(pass.cmd_id) && pass.ended == old(pass.ended)
-pub fn (pass: mut RenderPassToken)->record_draw(vertices: u32) bool {
-    if pass.ended || vertices == 0 {
-        return false
-    }
-    if pass.draw_calls < u32.MAX {
-        pass.draw_calls += 1
-    }
-    return true
-}
-
-/// Explicitly consumes `RenderPassToken` and returns the total recorded draw-call count.
+/// Sets `last_draw_ok = false` without changing `draw_calls` if `pass.ended || vertices == 0`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ consumes pass
-//@ ensures result == pass.draw_calls
-pub fn (pass: RenderPassToken).end_render_pass() u32 {
-    return pass.draw_calls
+//@ ensures result.ring_id == pass.ring_id && result.cmd_id == pass.cmd_id && result.slot == pass.slot && result.gen == pass.gen && result.ended == pass.ended
+//@ ensures (pass.ended || vertices == 0) ==> (!result.last_draw_ok && result.draw_calls == pass.draw_calls)
+//@ ensures (!pass.ended && vertices > 0 && pass.draw_calls < u32.MAX) ==> (result.last_draw_ok && result.draw_calls == pass.draw_calls + 1)
+//@ ensures (!pass.ended && vertices > 0 && pass.draw_calls == u32.MAX) ==> (result.last_draw_ok && result.draw_calls == u32.MAX)
+pub fn (pass: RenderPassToken).record_draw(vertices: u32) RenderPassToken {
+    if pass.ended || vertices == 0 {
+        return RenderPassToken{
+            ring_id: pass.ring_id,
+            cmd_id: pass.cmd_id,
+            slot: pass.slot,
+            gen: pass.gen,
+            draw_calls: pass.draw_calls,
+            last_draw_ok: false,
+            ended: pass.ended,
+        }
+    }
+    var next_draws: u32 = pass.draw_calls
+    if next_draws < u32.MAX {
+        next_draws += 1
+    }
+    return RenderPassToken{
+        ring_id: pass.ring_id,
+        cmd_id: pass.cmd_id,
+        slot: pass.slot,
+        gen: pass.gen,
+        draw_calls: next_draws,
+        last_draw_ok: true,
+        ended: pass.ended,
+    }
 }
 
-/// Explicitly consumes `CommandBufferToken` on submission and returns its frame sequence ID.
+/// Linear typestate alias for `record_draw`: requires and returns an active `RenderPassToken`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ consumes pass
+//@ ensures result.ring_id == pass.ring_id && result.cmd_id == pass.cmd_id && result.slot == pass.slot && result.gen == pass.gen && result.ended == pass.ended
+//@ ensures (pass.ended || vertices == 0) ==> (!result.last_draw_ok && result.draw_calls == pass.draw_calls)
+//@ ensures (!pass.ended && vertices > 0 && pass.draw_calls < u32.MAX) ==> (result.last_draw_ok && result.draw_calls == pass.draw_calls + 1)
+//@ ensures (!pass.ended && vertices > 0 && pass.draw_calls == u32.MAX) ==> (result.last_draw_ok && result.draw_calls == u32.MAX)
+pub fn (pass: RenderPassToken).draw(vertices: u32) RenderPassToken {
+    if pass.ended || vertices == 0 {
+        return RenderPassToken{
+            ring_id: pass.ring_id,
+            cmd_id: pass.cmd_id,
+            slot: pass.slot,
+            gen: pass.gen,
+            draw_calls: pass.draw_calls,
+            last_draw_ok: false,
+            ended: pass.ended,
+        }
+    }
+    var next_draws: u32 = pass.draw_calls
+    if next_draws < u32.MAX {
+        next_draws += 1
+    }
+    return RenderPassToken{
+        ring_id: pass.ring_id,
+        cmd_id: pass.cmd_id,
+        slot: pass.slot,
+        gen: pass.gen,
+        draw_calls: next_draws,
+        last_draw_ok: true,
+        ended: pass.ended,
+    }
+}
+
+/// Transitions `pass -> cmd`: explicitly consumes `RenderPassToken` and returns its owning
+/// linear `CommandBufferToken` with `(ring_id, slot, gen)` and `draw_calls` preserved.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ consumes pass
+//@ ensures result.ring_id == pass.ring_id && result.id == pass.cmd_id && result.slot == pass.slot && result.gen == pass.gen && result.draw_calls == pass.draw_calls && !result.committed
+pub fn (pass: RenderPassToken).end_render_pass() CommandBufferToken {
+    return CommandBufferToken{
+        ring_id: pass.ring_id,
+        id: pass.cmd_id,
+        slot: pass.slot,
+        gen: pass.gen,
+        draw_calls: pass.draw_calls,
+        committed: false,
+    }
+}
+
+/// Explicitly consumes `CommandBufferToken` on submission and returns a `FrameCompletionReceipt`
+/// bound to `(ring_id, slot, gen)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ consumes cmd
-//@ ensures result == cmd.id
-pub fn (cmd: CommandBufferToken).commit_command_buffer() u64 {
-    return cmd.id
+//@ ensures result.ring_id == cmd.ring_id && result.frame_seq == cmd.id && result.slot == cmd.slot && result.gen == cmd.gen && result.draw_calls == cmd.draw_calls
+pub fn (cmd: CommandBufferToken).commit_command_buffer() FrameCompletionReceipt {
+    return FrameCompletionReceipt{
+        ring_id: cmd.ring_id,
+        frame_seq: cmd.id,
+        slot: cmd.slot,
+        gen: cmd.gen,
+        draw_calls: cmd.draw_calls,
+    }
 }
 
-/// Explicitly consumes `CommandBufferToken` on an error/abort path and releases its
-/// acquired frame slot back to `ring`.
+/// Releases the frame slot identified by `receipt` iff `receipt.ring_id == ring.ring_id`,
+/// `receipt.slot < MAX_IN_FLIGHT`, the slot is busy, and `receipt.gen == ring.slot_gens[receipt.slot]`.
+///
+/// Rejects any cross-ring or stale-generation receipt with `GpuError.InvalidToken` while
+/// leaving `ring.busy` and all ring metadata completely unchanged.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.error == null <==> (receipt.ring_id == old(ring.ring_id) && receipt.slot < MAX_IN_FLIGHT && old(ring.busy[receipt.slot]) && receipt.gen > 0 && old(ring.slot_gens[receipt.slot]) == receipt.gen)
+//@ ensures result.error != null ==> (result.error == GpuError.InvalidToken && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
+//@ ensures (receipt.ring_id != old(ring.ring_id) || receipt.slot >= MAX_IN_FLIGHT || receipt.gen == 0 || (receipt.slot < MAX_IN_FLIGHT && receipt.gen != old(ring.slot_gens[receipt.slot]))) ==> (result.error == GpuError.InvalidToken && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
+//@ ensures result.error == null ==> (receipt.slot < MAX_IN_FLIGHT && !ring.busy[receipt.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != receipt.slot ==> ring.busy[i] == old(ring.busy[i]))))
+//@ ensures forall i in 0..<MAX_IN_FLIGHT: ring.slot_gens[i] == old(ring.slot_gens[i])
+//@ ensures ring.ring_id == old(ring.ring_id) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq)
+pub fn (ring: mut FrameRingState)->complete_frame(receipt: FrameCompletionReceipt) !GpuError {
+    if !ring->complete_frame_slot(receipt.ring_id, receipt.slot, receipt.gen) {
+        return GpuError.InvalidToken
+    }
+}
+
+/// Explicitly consumes `CommandBufferToken` on an abort/error path and releases its acquired
+/// slot back to `ring` iff `cmd.ring_id == ring.ring_id` and `cmd.gen == ring.slot_gens[cmd.slot]`.
+///
+/// Rejects any cross-ring or stale-generation token with `GpuError.InvalidToken` without
+/// mutating `ring.busy`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ consumes cmd
-//@ ensures result ==> cmd.slot < MAX_IN_FLIGHT
-//@ ensures cmd.slot < MAX_IN_FLIGHT ==> (!ring.busy[cmd.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != cmd.slot ==> ring.busy[i] == old(ring.busy[i]))))
-//@ ensures cmd.slot >= MAX_IN_FLIGHT ==> (!result && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
-//@ ensures ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq)
-pub fn (cmd: CommandBufferToken).abort_command_buffer(ring: mut FrameRingState) bool {
-    return ring->complete_frame_slot(cmd.slot)
+//@ ensures result.error == null <==> (cmd.ring_id == old(ring.ring_id) && cmd.slot < MAX_IN_FLIGHT && old(ring.busy[cmd.slot]) && cmd.gen > 0 && old(ring.slot_gens[cmd.slot]) == cmd.gen)
+//@ ensures result.error != null ==> (result.error == GpuError.InvalidToken && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
+//@ ensures (cmd.ring_id != old(ring.ring_id) || cmd.slot >= MAX_IN_FLIGHT || cmd.gen == 0 || (cmd.slot < MAX_IN_FLIGHT && cmd.gen != old(ring.slot_gens[cmd.slot]))) ==> (result.error == GpuError.InvalidToken && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
+//@ ensures result.error == null ==> (cmd.slot < MAX_IN_FLIGHT && !ring.busy[cmd.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != cmd.slot ==> ring.busy[i] == old(ring.busy[i]))))
+//@ ensures forall i in 0..<MAX_IN_FLIGHT: ring.slot_gens[i] == old(ring.slot_gens[i])
+//@ ensures ring.ring_id == old(ring.ring_id) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq)
+pub fn (cmd: CommandBufferToken).abort_frame(ring: mut FrameRingState) !GpuError {
+    if !ring->complete_frame_slot(cmd.ring_id, cmd.slot, cmd.gen) {
+        return GpuError.InvalidToken
+    }
+}
+
+/// Compatibility alias for `abort_frame`: consumes `CommandBufferToken` and validates `(ring_id, slot, gen)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ consumes cmd
+//@ ensures result.error == null <==> (cmd.ring_id == old(ring.ring_id) && cmd.slot < MAX_IN_FLIGHT && old(ring.busy[cmd.slot]) && cmd.gen > 0 && old(ring.slot_gens[cmd.slot]) == cmd.gen)
+//@ ensures result.error != null ==> (result.error == GpuError.InvalidToken && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
+//@ ensures result.error == null ==> (cmd.slot < MAX_IN_FLIGHT && !ring.busy[cmd.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != cmd.slot ==> ring.busy[i] == old(ring.busy[i]))))
+//@ ensures forall i in 0..<MAX_IN_FLIGHT: ring.slot_gens[i] == old(ring.slot_gens[i])
+//@ ensures ring.ring_id == old(ring.ring_id) && ring.next_slot == old(ring.next_slot) && ring.frame_seq == old(ring.frame_seq)
+pub fn (cmd: CommandBufferToken).abort_command_buffer(ring: mut FrameRingState) !GpuError {
+    if !ring->complete_frame_slot(cmd.ring_id, cmd.slot, cmd.gen) {
+        return GpuError.InvalidToken
+    }
 }
 
 /// End-to-end verified frame encoding and submission protocol.
 ///
-/// Demonstrates BOTH:
-/// - Happy path: `begin_command_buffer` -> `begin_render_pass` -> draw loop -> `end_render_pass` -> `commit_command_buffer`.
-/// - Error path (`fail_mid_frame`): `end_render_pass` -> `abort_command_buffer` before returning `GpuError.EncodingFailed`,
-///   guaranteeing zero leaked linear tokens and exact frame-ring slot conservation.
+/// Enforces linear ownership ordering (`cmd -> pass -> draw* -> cmd -> commit | abort`):
+/// - Happy path returns a `FrameCompletionReceipt` carrying `(ring_id, slot, gen, frame_seq, draw_calls)`.
+/// - Error path (`fail_mid_frame`) closes the render pass to recover `CommandBufferToken`, calls
+///   `abort_frame(mut ring)`, and returns `GpuError.EncodingFailed` with exact slot conservation.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
+//@ ensures ring.ring_id == old(ring.ring_id)
 //@ ensures fail_mid_frame ==> (result.error != null && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
-//@ ensures result.error == null ==> (!fail_mid_frame && result == draw_count && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
+//@ ensures result.error == null ==> (!fail_mid_frame && result.ring_id == ring.ring_id && result.slot < MAX_IN_FLIGHT && result.gen == ring.slot_gens[result.slot] && result.gen > 0 && result.draw_calls == draw_count && ring.next_slot < MAX_IN_FLIGHT && ring.frame_seq >= old(ring.frame_seq))
 pub fn (ring: mut FrameRingState)->submit_verified_frame(
     draw_count: u32,
     fail_mid_frame: bool,
-) u32!GpuError {
+) FrameCompletionReceipt!GpuError {
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
     var pass: RenderPassToken = cmd.begin_render_pass()
     var i: u32 = 0
-    //@ invariant i <= draw_count && pass.draw_calls == i && !pass.ended && pass.cmd_id == cmd.id
+    //@ invariant i <= draw_count && pass.draw_calls == i && !pass.ended
+    //@ invariant pass.ring_id == ring.ring_id && pass.slot < MAX_IN_FLIGHT
+    //@ invariant pass.gen == ring.slot_gens[pass.slot] && pass.gen > 0
+    //@ invariant pass.cmd_id == ring.frame_seq && ring.busy[pass.slot] && !old(ring.busy)[pass.slot]
+    //@ invariant forall k in 0..<MAX_IN_FLIGHT: (k != pass.slot ==> ring.busy[k] == old(ring.busy[k]))
     //@ decreases draw_count - i
     for i < draw_count {
-        pass->record_draw(3)
+        pass = pass.draw(3)
         i += 1
     }
+    let finished_cmd: CommandBufferToken = pass.end_render_pass()
     if fail_mid_frame {
-        pass.end_render_pass()
-        cmd.abort_command_buffer(mut ring)
+        try finished_cmd.abort_frame(mut ring)
         return GpuError.EncodingFailed
     }
-    let submitted_draws: u32 = pass.end_render_pass()
-    cmd.commit_command_buffer()
-    return submitted_draws
+    return finished_cmd.commit_command_buffer()
 }
 
 /// Safe RAII wrapper for a 256-byte-aligned Metal-style GPU constant buffer.

@@ -13,6 +13,8 @@ import hashlib
 import json
 import os
 import queue
+import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -33,13 +35,17 @@ AQ_CLI_BIN = LANG_ROOT / "aq_cli" / "kova-out" / "release" / "aq_cli"
 KPROVE_BIN = Path(
     os.environ.get(
         "KPROVE",
-        str(LANG_ROOT / "kprove" / "kova-out" / "release" / "kprove"),
+        "/tmp/aq_r1r2_bin/kprove"
+        if Path("/tmp/aq_r1r2_bin/kprove").is_file()
+        else str(LANG_ROOT / "kprove" / "kova-out" / "release" / "kprove"),
     )
 )
 KOVA_PROVED_BIN = Path(
     os.environ.get(
         "KOVA_PROVED",
-        str(LANG_ROOT / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
+        "/tmp/aq_r1r2_bin/kova_proved"
+        if Path("/tmp/aq_r1r2_bin/kova_proved").is_file()
+        else str(LANG_ROOT / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
     )
 )
 CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", str(PKG_DIR / "aq_engine_slice.kproof")))
@@ -321,30 +327,49 @@ def extract_session_cookie(set_cookie_hdr: str) -> str:
     return first[len("aq_session="):]
 
 
-def measure_build_times_ms() -> tuple[float, float]:
-    with tempfile.TemporaryDirectory(prefix="aq_eng_bld_") as out_tmp:
-        cert_file = CERT_PATH
-        if not cert_file.is_file():
-            cert_file = Path(out_tmp) / "temp.kproof"
-            res_cert = subprocess.run(
-                [
-                    str(KPROVE_BIN),
-                    "--package",
-                    str(PKG_DIR),
-                    "--solver=both",
-                    "--audit-callers",
-                    f"--emit-proof-cert={cert_file}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            assert res_cert.returncode == 0, f"kprove cert generation failed: {res_cert.stderr}"
+def measure_build_times_ms() -> tuple[float, float, float]:
+    """Measures cold release build, warm no-op build, and genuine 1-file post-edit rebuild (R1-29)
+    inside an isolated temporary copy (never uses touch/mtime-only tricks and never edits workspace).
+    """
+    with tempfile.TemporaryDirectory(prefix="aq_eng_bld_") as tmp_dir:
+        tmp_root = Path(tmp_dir).resolve()
+        pkg_copy = tmp_root / "pkg"
+        pkg_copy.mkdir()
+        shutil.copytree(PKG_DIR / "src", pkg_copy / "src")
+        shutil.copytree(PKG_DIR / "c", pkg_copy / "c")
+        shutil.copy2(PKG_DIR / "c.h", pkg_copy / "c.h")
+        toml = (PKG_DIR / "kova.toml").read_text(encoding="utf-8")
+        toml = re.sub(
+            r'path\s*=\s*"(\.\./[^"]+)"',
+            lambda m: f'path = "{os.path.relpath((PKG_DIR / m.group(1)).resolve(), pkg_copy)}"',
+            toml,
+        )
+        (pkg_copy / "kova.toml").write_text(toml, encoding="utf-8")
 
-        env = os.environ.copy()
-        env["KOVA_PROVED_CERT"] = str(cert_file)
+        out_cold = tmp_root / "out_cold"
+        out_warm = tmp_root / "out_warm"
+        cert0 = tmp_root / "cert0.kproof"
+        cert1 = tmp_root / "cert1.kproof"
 
-        # Cold release build (--no-cache)
+        res_cert0 = subprocess.run(
+            [
+                str(KPROVE_BIN),
+                "--package",
+                "--solver=both",
+                "--audit-callers",
+                f"--emit-proof-cert={cert0}",
+                str(pkg_copy),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res_cert0.returncode == 0, f"kprove cert0 failed: {res_cert0.stdout}\n{res_cert0.stderr}"
+
+        env0 = os.environ.copy()
+        env0["KOVA_PROVED_CERT"] = str(cert0)
+
+        # 1. Cold release build (--no-cache)
         t0 = time.perf_counter_ns()
         res_cold = subprocess.run(
             [
@@ -352,38 +377,99 @@ def measure_build_times_ms() -> tuple[float, float]:
                 "build",
                 "--release",
                 "--no-cache",
-                f"--out-dir={out_tmp}",
-                str(PKG_DIR),
+                f"--out-dir={out_cold}",
+                str(pkg_copy),
             ],
             capture_output=True,
             text=True,
-            env=env,
+            env=env0,
             timeout=120,
         )
         cold_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
         assert res_cold.returncode == 0, f"cold build failed: {res_cold.stderr}"
 
-        # Warm 1-file rebuild (touch src/handlers.kova mtime without changing content)
-        handlers_file = PKG_DIR / "src" / "handlers.kova"
-        st = handlers_file.stat()
-        os.utime(handlers_file, (st.st_atime, time.time()))
-        t1 = time.perf_counter_ns()
-        res_warm = subprocess.run(
+        # Prime warm cache directory cleanly (without --no-cache)
+        res_prime = subprocess.run(
             [
                 str(KOVA_PROVED_BIN),
                 "build",
                 "--release",
-                f"--out-dir={out_tmp}",
-                str(PKG_DIR),
+                f"--out-dir={out_warm}",
+                str(pkg_copy),
             ],
             capture_output=True,
             text=True,
-            env=env,
+            env=env0,
             timeout=120,
         )
-        warm_ms = (time.perf_counter_ns() - t1) / 1_000_000.0
-        assert res_warm.returncode == 0, f"warm build failed: {res_warm.stderr}"
-    return cold_ms, warm_ms
+        assert res_prime.returncode == 0, f"prime build failed: {res_prime.stderr}"
+        out_bin = out_warm / "aq_engine_slice"
+        h_prime = hashlib.sha256(out_bin.read_bytes()).hexdigest()
+
+        # 2. Warm no-op build (0 bytes modified)
+        t1 = time.perf_counter_ns()
+        res_noop = subprocess.run(
+            [
+                str(KOVA_PROVED_BIN),
+                "build",
+                "--release",
+                f"--out-dir={out_warm}",
+                str(pkg_copy),
+            ],
+            capture_output=True,
+            text=True,
+            env=env0,
+            timeout=120,
+        )
+        warm_noop_ms = (time.perf_counter_ns() - t1) / 1_000_000.0
+        assert res_noop.returncode == 0, f"warm no-op build failed: {res_noop.stderr}"
+        h_noop = hashlib.sha256(out_bin.read_bytes()).hexdigest()
+        assert h_noop == h_prime, "warm no-op build unexpectedly changed binary"
+
+        # 3. Genuine 1-file semantic + byte edit in src/handlers.kova (re-sealed for kova_proved)
+        handlers_file = pkg_copy / "src" / "handlers.kova"
+        src_txt = handlers_file.read_text(encoding="utf-8")
+        assert '"Route not found"' in src_txt
+        handlers_file.write_text(
+            src_txt.replace('"Route not found"', '"Route is absent"', 1),
+            encoding="utf-8",
+        )
+        res_cert1 = subprocess.run(
+            [
+                str(KPROVE_BIN),
+                "--package",
+                "--solver=both",
+                "--audit-callers",
+                f"--emit-proof-cert={cert1}",
+                str(pkg_copy),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res_cert1.returncode == 0, f"kprove cert1 failed: {res_cert1.stdout}\n{res_cert1.stderr}"
+        env1 = os.environ.copy()
+        env1["KOVA_PROVED_CERT"] = str(cert1)
+
+        t2 = time.perf_counter_ns()
+        res_edit = subprocess.run(
+            [
+                str(KOVA_PROVED_BIN),
+                "build",
+                "--release",
+                f"--out-dir={out_warm}",
+                str(pkg_copy),
+            ],
+            capture_output=True,
+            text=True,
+            env=env1,
+            timeout=120,
+        )
+        real_edit_ms = (time.perf_counter_ns() - t2) / 1_000_000.0
+        assert res_edit.returncode == 0, f"real-edit rebuild failed: {res_edit.stderr}"
+        h_edit = hashlib.sha256(out_bin.read_bytes()).hexdigest()
+        assert h_edit != h_prime, "real semantic edit must produce a distinct compiled binary"
+    return cold_ms, warm_noop_ms, real_edit_ms
 
 
 def summarize_ms(samples: list[float]) -> tuple[float, float, float]:
@@ -2116,7 +2202,7 @@ def main() -> int:
     # Build time & binary size measurements
     file_size = engine_bin.stat().st_size
     size_out = subprocess.check_output(["size", str(engine_bin)], text=True).strip()
-    cold_ms, warm_ms = measure_build_times_ms()
+    cold_ms, warm_noop_ms, real_edit_ms = measure_build_times_ms()
 
     st_min, st_med, st_p95 = summarize_ms(http_status_ms)
     mcp_min, mcp_med, mcp_p95 = summarize_ms(mcp_ctrl_ms)
@@ -2143,7 +2229,8 @@ def main() -> int:
         print(f"  {line}")
     print(f"Peak live daemon RSS (after stress+SSE) : {peak_rss_kib:,} KiB ({peak_rss_kib / 1024.0:.2f} MiB)")
     print(f"Cold release build (`--no-cache`)       : {cold_ms:.1f} ms")
-    print(f"Warm 1-file rebuild (`handlers.kova`)   : {warm_ms:.1f} ms")
+    print(f"Warm no-op build (0 bytes changed)      : {warm_noop_ms:.1f} ms")
+    print(f"Real 1-file post-edit rebuild (`handlers`): {real_edit_ms:.1f} ms")
     print(f"GET /v1/status (100x single-client)     : min={st_min:.3f} ms  p50={st_med:.3f} ms  p95={st_p95:.3f} ms")
     _, nst_med, nst_p95 = summarize_ms(noisy_status_ms)
     print(f"GET /v1/status during noisy child (25x) : p50={nst_med:.3f} ms  p95={nst_p95:.3f} ms")

@@ -5,6 +5,7 @@
 //! - v4 HTTP routes, authority enforcement, MCP `aq_turn_report`, and crash reconciliation.
 
 import aq_core
+import sqlite
 import std::testing
 
 test "v4 zero-FFI aq_core RunSpend, authority, report_gate, and lifecycle integration" {
@@ -351,6 +352,9 @@ test "v4 in-memory SQLite queue idempotency, authority 403, NDJSON streaming chu
         require_auth: false,
         lifecycle: init_background_lifecycle(1700000000000),
         active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        clock_wall_override_ms: null,
+        clock_mono_override_ms: null,
         store: own store,
     }
 
@@ -422,13 +426,13 @@ test "v4 in-memory SQLite queue idempotency, authority 403, NDJSON streaming chu
                 handle_id: 99,
                 exec_id: started.turn.execution_id.clone(),
                 pid: 7777,
-                started_at_ms: 2001,
+                started_mono_ms: 2001,
                 timeout_ms: 30000,
                 grace_ms: 200,
                 cancel_requested: false,
                 timed_out: false,
                 term_sent: false,
-                term_sent_at_ms: 0,
+                term_sent_mono_ms: 0,
                 kill_sent: false,
                 output_preview: "",
                 is_turn: true,
@@ -446,6 +450,13 @@ test "v4 in-memory SQLite queue idempotency, authority 403, NDJSON streaming chu
                 assistant_text: "",
                 ndjson_buf: "",
                 ndjson_overflow: false,
+                exited_pending_persist: false,
+                pending_exit_code: -1,
+                pending_signal_num: 0,
+                pending_finished_at_ms: 0,
+                pending_final_exec_state: ExecState.Failed,
+                pending_final_turn_state: TurnState.UnknownOutcome,
+                pending_persist_attempts: 0,
             },
         )
         rt.active_executions = 1
@@ -517,6 +528,529 @@ test "v4 in-memory SQLite queue idempotency, authority 403, NDJSON streaming chu
         let tok_after: ?TokenRow = try rt.store->lookup_execution_token_by_hash(sha_c)
         testing::expect(tok_after != null && tok_after.revoked)
     }
+
+    try rt.store->close()
+}
+
+test "R1-09 starting intent turn left in SQLite reconciles strictly to unknown_outcome (never cancelled)" {
+    testing::expect(TurnState.Starting.reconcile_turn_on_startup() == TurnState.UnknownOutcome)
+    testing::expect(!TurnState.Starting.is_turn_terminal())
+
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("CrashStart Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent(
+        proj.project.id,
+        "CrashStart Agent",
+        "claude",
+        "idle",
+        1001,
+    )
+    let enq: QueueEnqueueResult = try store->enqueue_agent_queue_item(
+        ag.agent.id,
+        "start-intent-q1",
+        "work in flight",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1002,
+    )
+    testing::expect(enq.item != null)
+    let sha_s: ?String = net_sha256_hex("aqmcp_starting_intent_tok")
+    testing::expect(sha_s != null)
+    if enq.item != null && sha_s != null {
+        // Persist durable 'starting' intent BEFORE fork/exec, then simulate crash BEFORE mark_turn_running!
+        let prep: TurnStartPrepared = try store->prepare_turn_with_execution(
+            proj.project.id,
+            ag.agent.id,
+            enq.item.id.clone(),
+            "start-intent-q1",
+            "work in flight",
+            "mock-cli",
+            ".",
+            0,
+            30000,
+            sha_s,
+            9000000000000,
+            1003,
+        )
+        testing::expect(prep.turn.state == "starting")
+        testing::expect(prep.execution.state == "starting")
+
+        let rec: u64 = try store->reconcile_interrupted_executions(2000)
+        testing::expect(rec == 1)
+
+        let t_after: ?TurnRow = try store->get_turn_by_id(prep.turn.id)
+        let e_after: ?ExecutionRow = try store->get_execution_by_id(prep.execution.id)
+        let tok_after: ?TokenRow = try store->lookup_execution_token_by_hash(sha_s)
+        let q_list: List<QueueItemRow> = try store->list_agent_queue(ag.agent.id)
+        testing::expect(t_after != null && t_after.state == "unknown_outcome")
+        testing::expect(e_after != null && e_after.state == "unknown_outcome")
+        testing::expect(tok_after != null && tok_after.revoked)
+        testing::expect(q_list.len() == 1 && q_list[0].status == "unknown_outcome")
+    }
+    try store->close()
+}
+
+test "R2-03 unified source_id deduplication across turns and agent_queue without blocking queue" {
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("Dedup Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "Dedup Agent",
+        "claude",
+        "idle",
+        "",
+        ".",
+        0,
+        30000,
+        1001,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r203",
+        instance_id: "inst-r203",
+        pid: 4445,
+        started_at_ms: 1700000000000,
+        bound_port: 49992,
+        http_addr: "127.0.0.1:49992",
+        control_socket: "/tmp/unit_r203/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(1000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        clock_wall_override_ms: 1700000000000,
+        clock_mono_override_ms: 1000,
+        store: own store,
+    }
+
+    // 1. Create and complete a direct turn with source_id = "shared-src-1" (no row in agent_queue).
+    let sha1: ?String = net_sha256_hex("aqmcp_r203_direct_turn")
+    testing::expect(sha1 != null)
+    if sha1 != null {
+        let prep: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+            proj.project.id,
+            ag.agent.id,
+            null,
+            "shared-src-1",
+            "direct prompt",
+            "mock-cli",
+            ".",
+            0,
+            30000,
+            sha1,
+            9000000000000,
+            1002,
+        )
+        try rt.store->mark_turn_running(prep.turn, 6001, 1003)
+        try rt.store->finish_turn_and_execution(
+            prep.turn.id,
+            prep.execution.id,
+            ag.agent.id,
+            null,
+            TurnState.Completed,
+            0,
+            null,
+            "ok",
+            "done",
+            1004,
+        )
+
+        // 2. Re-submit the completed direct turn's source_id to POST /queue -> MUST resolve prior
+        //    durable turn cleanly WITHOUT inserting a duplicate blocking row into agent_queue!
+        let dup_q_body = "{\"text\":\"re-sent via queue\",\"source_id\":\"shared-src-1\"}"
+        let dup_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49992\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${dup_q_body.bytes().len()}\r\n\r\n${dup_q_body}",
+        )
+        testing::expect(dup_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(dup_resp.response.contains("\"deduplicated\":true"))
+        testing::expect(dup_resp.response.contains("\"item\":null"))
+        testing::expect(dup_resp.response.contains(prep.turn.id))
+
+        // Verify agent_queue is STILL completely empty (no poison head row!).
+        let q_after_dup: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+        testing::expect(q_after_dup.len() == 0)
+
+        // 3. Subsequent distinct item enqueues cleanly at head of queue.
+        let fresh_q_body = "{\"text\":\"next item\",\"source_id\":\"fresh-src-2\"}"
+        let fresh_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49992\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${fresh_q_body.bytes().len()}\r\n\r\n${fresh_q_body}",
+        )
+        testing::expect(fresh_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(fresh_resp.response.contains("\"deduplicated\":false"))
+        let head: ?QueueItemRow = try rt.store->peek_next_queued_item(ag.agent.id)
+        testing::expect(head != null && head.source_id == "fresh-src-2")
+
+        // 4. Reverse direction: POST /turns with source_id already reserved in agent_queue -> 409 Conflict!
+        let rev_body = "{\"prompt\":\"direct collide\",\"cmd\":\"echo hi\",\"source_id\":\"fresh-src-2\"}"
+        let rev_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "POST /v1/agents/${ag.agent.id}/turns HTTP/1.1\r\nHost: 127.0.0.1:49992\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${rev_body.bytes().len()}\r\n\r\n${rev_body}",
+        )
+        testing::expect(rev_resp.response.starts_with("HTTP/1.1 409 Conflict\r\n"))
+        testing::expect(rev_resp.response.contains("source_id_conflict"))
+    }
+    try rt.store->close()
+}
+
+test "R1-07 unavailable supervisor retries queued item with bounded backoff, exhausts to failed, never retries unknown_outcome" {
+    testing::expect(QueueItemStatus.Queued.can_retry_not_started_spawn())
+    testing::expect(!QueueItemStatus.UnknownOutcome.can_retry_not_started_spawn())
+    testing::expect(!QueueItemStatus.Failed.can_retry_not_started_spawn())
+    testing::expect(compute_queue_retry_backoff_ms(0, 100, 5000) == 100)
+    testing::expect(compute_queue_retry_backoff_ms(1, 100, 5000) == 200)
+    testing::expect(compute_queue_retry_backoff_ms(2, 100, 5000) == 400)
+    testing::expect(compute_queue_retry_backoff_ms(10, 100, 5000) == 5000)
+
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("Retry Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "Retry Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1001,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r107",
+        instance_id: "inst-r107",
+        pid: 4446,
+        started_at_ms: 1700000000000,
+        bound_port: 49991,
+        http_addr: "127.0.0.1:49991",
+        control_socket: "/tmp/unit_r107/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(10000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        clock_wall_override_ms: 1700000010000,
+        clock_mono_override_ms: 10000,
+        store: own store,
+    }
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+
+    // 1. Enqueue item while supervisor is inert (503 SupervisorUnavailable -> confirmed not started).
+    let qbody = "{\"text\":\"retry me\",\"source_id\":\"retry-src-1\"}"
+    let qresp: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49991\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${qbody.bytes().len()}\r\n\r\n${qbody}",
+        mut inert,
+    )
+    testing::expect(qresp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(qresp.response.contains("\"started\":false"))
+    let items1: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+    testing::expect(items1.len() == 1 && items1[0].status == "queued" && items1[0].retry_count == 1)
+    testing::expect(items1[0].retry_after_ms == 1700000010100)
+
+    // 2. Tick BEFORE monotonic backoff deadline (10050 < 10100) -> does NOT burn retry!
+    rt.clock_mono_override_ms = 10050
+    rt->tick_agent_queues(mut inert)
+    let items_early: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+    testing::expect(items_early[0].retry_count == 1 && items_early[0].status == "queued")
+
+    // 3. Advance monotonic clock across remaining bounded retries -> reaches MAX_QUEUE_SPAWN_RETRIES (5)
+    //    and transitions explicitly to `failed`!
+    var cur_mono: u64 = 10050
+    var cur_wall: u64 = 1700000010000
+    var step: u32 = 0
+    for step < MAX_QUEUE_SPAWN_RETRIES + 2 {
+        cur_mono += 10000
+        cur_wall += 10000
+        rt.clock_mono_override_ms = cur_mono
+        rt.clock_wall_override_ms = cur_wall
+        rt->tick_agent_queues(mut inert)
+        step += 1
+    }
+    let items_end: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+    testing::expect(items_end.len() == 1 && items_end[0].status == "failed")
+    testing::expect(items_end[0].retry_count == MAX_QUEUE_SPAWN_RETRIES)
+
+    // 4. Verify an unknown_outcome queue item is NEVER retried by tick_agent_queues!
+    let sha_u: ?String = net_sha256_hex("aqmcp_r107_uo_tok")
+    testing::expect(sha_u != null)
+    if sha_u != null {
+        let uenq: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+            ag.agent.id,
+            "uo-never-retry",
+            "must not retry",
+            QueueDeliveryMode.Queue,
+            "",
+            "",
+            0,
+            0,
+            1700000100000,
+        )
+        testing::expect(uenq.item != null)
+        if uenq.item != null {
+            let uprep: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+                proj.project.id,
+                ag.agent.id,
+                uenq.item.id.clone(),
+                "uo-never-retry",
+                "must not retry",
+                "echo ok",
+                ".",
+                0,
+                30000,
+                sha_u,
+                9000000000000,
+                1700000100001,
+            )
+            try rt.store->reconcile_interrupted_executions(1700000100002)
+            cur_mono += 20000
+            rt.clock_mono_override_ms = cur_mono
+            rt->tick_agent_queues(mut inert)
+            let qall: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+            testing::expect(
+                qall.len() == 2 && qall[1].status == "unknown_outcome" && qall[1].retry_count == 0,
+            )
+            let t_uo: ?TurnRow = try rt.store->get_turn_by_id(uprep.turn.id)
+            testing::expect(t_uo != null && t_uo.state == "unknown_outcome")
+        }
+    }
+    try rt.store->close()
+}
+
+test "R1-08 transient SQLite failure preserves terminal finalization and blocks queue until retry commits" {
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("Persist Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "Persist Agent",
+        "claude",
+        "idle",
+        "",
+        ".",
+        0,
+        30000,
+        1001,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r108",
+        instance_id: "inst-r108",
+        pid: 4447,
+        started_at_ms: 1700000000000,
+        bound_port: 49990,
+        http_addr: "127.0.0.1:49990",
+        control_socket: "/tmp/unit_r108/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(10000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        clock_wall_override_ms: 1700000005000,
+        clock_mono_override_ms: 10000,
+        store: own store,
+    }
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+
+    let sha_p: ?String = net_sha256_hex("aqmcp_r108_persist_tok")
+    testing::expect(sha_p != null)
+    if sha_p != null {
+        // Prepare running turn + queued follow-up item behind it.
+        let prep: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+            proj.project.id,
+            ag.agent.id,
+            null,
+            "r108-turn-1",
+            "finish me",
+            "mock-cli",
+            ".",
+            0,
+            30000,
+            sha_p,
+            9000000000000,
+            1700000001000,
+        )
+        try rt.store->mark_turn_running(prep.turn, 7001, 1700000001001)
+        try rt.store->enqueue_agent_queue_item(
+            ag.agent.id,
+            "r108-next-q",
+            "queued behind exiting turn",
+            QueueDeliveryMode.Queue,
+            "",
+            "",
+            0,
+            0,
+            1700000001002,
+        )
+        rt.active_procs->push(
+            ActiveExec{
+                handle_id: 77,
+                exec_id: prep.execution.id.clone(),
+                pid: 7001,
+                started_mono_ms: 10000,
+                timeout_ms: 30000,
+                grace_ms: 200,
+                cancel_requested: false,
+                timed_out: false,
+                term_sent: false,
+                term_sent_mono_ms: 0,
+                kill_sent: false,
+                output_preview: "ok",
+                is_turn: true,
+                turn_id: prep.turn.id.clone(),
+                agent_id: ag.agent.id.clone(),
+                queue_item_id: null,
+                budget_cents: 0,
+                spend: aq_core::RunSpend.zero(),
+                input_tokens: 0,
+                output_tokens: 0,
+                budget_exceeded: false,
+                has_result_frame: true,
+                result_outcome: ResultOutcome.Completed,
+                summary: "finished cleanly",
+                assistant_text: "done",
+                ndjson_buf: "",
+                ndjson_overflow: false,
+                exited_pending_persist: false,
+                pending_exit_code: -1,
+                pending_signal_num: 0,
+                pending_finished_at_ms: 0,
+                pending_final_exec_state: ExecState.Failed,
+                pending_final_turn_state: TurnState.UnknownOutcome,
+                pending_persist_attempts: 0,
+            },
+        )
+        rt.active_executions = 1
+
+        // Simulate transient SQLite write failure by holding an active transaction lock!
+        let hold_tx: sqlite::TxToken = try rt.store.db->begin_tx()
+        rt->handle_proc_exited(77, 0, 0, mut inert)
+
+        // Ownership MUST NOT be retired while terminal write failed!
+        testing::expect(rt.active_procs.len() == 1)
+        testing::expect(rt.active_procs[0].exited_pending_persist)
+        testing::expect(rt.active_procs[0].pending_persist_attempts == 1)
+        testing::expect(rt.agent_has_active_turn(ag.agent.id))
+        testing::expect(rt.active_exec_id_for_agent(ag.agent.id) == null)
+
+        // Duplicate exit notification is harmless and idempotent while pending.
+        rt->handle_proc_exited(77, 0, 0, mut inert)
+        testing::expect(
+            rt.active_procs.len() == 1 && rt.active_procs[0].pending_persist_attempts == 1,
+        )
+
+        // Retry tick while still failing keeps ownership & increments attempt counter.
+        rt->tick_pending_finalizations(mut inert)
+        testing::expect(
+            rt.active_procs.len() == 1 && rt.active_procs[0].pending_persist_attempts == 2,
+        )
+
+        // Release transient SQLite failure -> next retry tick commits finalization & retires ownership!
+        try rt.store.db->rollback_tx(hold_tx)
+        rt->tick_pending_finalizations(mut inert)
+        testing::expect(rt.active_procs.len() == 0 && rt.active_executions == 0)
+        testing::expect(!rt.agent_has_active_turn(ag.agent.id))
+
+        let t_done: ?TurnRow = try rt.store->get_turn_by_id(prep.turn.id)
+        let tok_done: ?TokenRow = try rt.store->lookup_execution_token_by_hash(sha_p)
+        testing::expect(
+            t_done != null && t_done.state == "completed" && t_done.summary == "finished cleanly",
+        )
+        testing::expect(tok_done != null && tok_done.revoked)
+    }
+    try rt.store->close()
+}
+
+test "R2-05 unified timeout_ms validation distinguishes missing from invalid type/range on /turns and /queue" {
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("Timeout Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "Timeout Agent",
+        "claude",
+        "idle",
+        "",
+        ".",
+        0,
+        25000,
+        1001,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r205",
+        instance_id: "inst-r205",
+        pid: 4448,
+        started_at_ms: 1700000000000,
+        bound_port: 49989,
+        http_addr: "127.0.0.1:49989",
+        control_socket: "/tmp/unit_r205/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(1000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        clock_wall_override_ms: null,
+        clock_mono_override_ms: null,
+        store: own store,
+    }
+
+    // Missing timeout_ms on /queue -> succeeds with default (0 override = agent default)
+    let q_ok_body = "{\"text\":\"no timeout\",\"source_id\":\"to-ok-1\"}"
+    let q_ok: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49989\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${q_ok_body.bytes().len()}\r\n\r\n${q_ok_body}",
+    )
+    testing::expect(q_ok.response.starts_with("HTTP/1.1 200 OK\r\n"))
+
+    // Invalid timeout_ms types & ranges MUST return 400 Bad Request on BOTH /queue AND /turns!
+    let bad_q_bodies: [6]String = [
+        "{\"text\":\"a\",\"timeout_ms\":\"fast\"}",
+        "{\"text\":\"a\",\"timeout_ms\":-5}",
+        "{\"text\":\"a\",\"timeout_ms\":null}",
+        "{\"text\":\"a\",\"timeout_ms\":0}",
+        "{\"text\":\"a\",\"timeout_ms\":600001}",
+        "{\"text\":\"a\",\"\\u0074imeout_ms\":\"escaped-bad\"}",
+    ]
+    var qi: usize = 0
+    for qi < bad_q_bodies.len() {
+        let b: String = bad_q_bodies[qi]
+        let r: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49989\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${b.bytes().len()}\r\n\r\n${b}",
+        )
+        testing::expect(r.response.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+        qi += 1
+    }
+
+    let bad_t_bodies: [6]String = [
+        "{\"prompt\":\"a\",\"cmd\":\"echo hi\",\"timeout_ms\":\"fast\"}",
+        "{\"prompt\":\"a\",\"cmd\":\"echo hi\",\"timeout_ms\":-5}",
+        "{\"prompt\":\"a\",\"cmd\":\"echo hi\",\"timeout_ms\":null}",
+        "{\"prompt\":\"a\",\"cmd\":\"echo hi\",\"timeout_ms\":0}",
+        "{\"prompt\":\"a\",\"cmd\":\"echo hi\",\"timeout_ms\":600001}",
+        "{\"prompt\":\"a\",\"cmd\":\"echo hi\",\"\\u0074imeout_ms\":\"escaped-bad\"}",
+    ]
+    var ti: usize = 0
+    for ti < bad_t_bodies.len() {
+        let b: String = bad_t_bodies[ti]
+        let r: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "POST /v1/agents/${ag.agent.id}/turns HTTP/1.1\r\nHost: 127.0.0.1:49989\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${b.bytes().len()}\r\n\r\n${b}",
+        )
+        testing::expect(r.response.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+        ti += 1
+    }
+
+    // Valid timeout_ms on /queue succeeds!
+    let q_valid = "{\"text\":\"good timeout\",\"source_id\":\"to-ok-2\",\"timeout_ms\":5000}"
+    let q_v_resp: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49989\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${q_valid.bytes().len()}\r\n\r\n${q_valid}",
+    )
+    testing::expect(q_v_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
 
     try rt.store->close()
 }

@@ -45,7 +45,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 KBIND = ROOT / "kbind.py"
-KPROVE = Path("/Users/alex/Documents/lang/kprove/kova-out/release/kprove")
+KPROVE = Path(os.environ.get("KPROVE_BIN", "/Users/alex/Documents/lang/kprove/kova-out/release/kprove"))
 KOVA_PROVED = Path("/Users/alex/Documents/lang/kova_fork/src_work/kova-out/release/kova_proved")
 
 
@@ -65,8 +65,13 @@ def run_cmd(
     return proc
 
 
-def run_kbind(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return run_cmd([sys.executable, str(KBIND)] + args, check=check)
+def run_kbind(
+    args: list[str],
+    *,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return run_cmd([sys.executable, str(KBIND)] + args, check=check, env=env)
 
 
 def kova_env(pkg_dir: Path, sanitize: bool = False) -> dict[str, str]:
@@ -3290,6 +3295,301 @@ test "kbind --objc-src + --framework Foundation executes ARC code cleanly" {
         assert ".m" in bad_objc.stderr, bad_objc.stderr
 
 
+def test_r1_05_macos_deployment_target_and_sdk_cache_key() -> None:
+    if sys.platform != "darwin":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="kbind_r1_05_") as td:
+        base = Path(td)
+        src_dir = base / "src"
+        pkg_warm = base / "pkg_warm"
+        pkg_clean_15 = base / "pkg_clean_15"
+        pkg_clean_14 = base / "pkg_clean_14"
+        src_dir.mkdir()
+
+        (src_dir / "dep_tgt.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+
+namespace deptgt {
+int32_t cpp_min_macos_ver();
+int32_t objc_min_macos_ver();
+} // namespace deptgt
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "dep_tgt.cpp").write_text(
+            """#include "dep_tgt.hpp"
+
+extern "C" int32_t kbind_r105_objc_min_ver(void);
+
+namespace deptgt {
+int32_t cpp_min_macos_ver() {
+    return static_cast<int32_t>(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__);
+}
+int32_t objc_min_macos_ver() {
+    return kbind_r105_objc_min_ver();
+}
+} // namespace deptgt
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "dep_tgt.m").write_text(
+            """#import <Foundation/Foundation.h>
+#include <stdint.h>
+
+int32_t kbind_r105_objc_min_ver(void) {
+    @autoreleasepool {
+        NSNumber *n = @(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__);
+        return [n intValue];
+    }
+}
+""",
+            encoding="utf-8",
+        )
+
+        def make_args(pkg_dir: Path) -> list[str]:
+            return [
+                "--header", str(src_dir / "dep_tgt.hpp"),
+                "--name", "dep_tgt",
+                "--out-dir", str(pkg_dir),
+                "--cpp-src", str(src_dir / "dep_tgt.cpp"),
+                "--objc-src", str(src_dir / "dep_tgt.m"),
+                "--framework", "Foundation",
+                "--strict",
+                "--build",
+            ]
+
+        env_14 = os.environ.copy()
+        env_14["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
+        env_15 = os.environ.copy()
+        env_15["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
+
+        # 1. Cold build at MACOSX_DEPLOYMENT_TARGET=14.0
+        r1 = run_kbind(make_args(pkg_warm), env=env_14)
+        assert "built " in r1.stdout, r1.stdout
+        obj_dir = pkg_warm / "lib" / "obj"
+        all_objs = sorted(obj_dir.glob("*.o"))
+        assert len(all_objs) == 3, f"Expected 3 objects (bridge cpp + user cpp + m), found {all_objs}"
+        shas_14 = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in all_objs}
+
+        # Verify warm hit at same deployment target 14.0
+        r2 = run_kbind(make_args(pkg_warm), env=env_14)
+        assert "cached bindings" in r2.stdout, r2.stdout
+        assert "cached " in r2.stdout and "libdep_tgt_cpp_bridge.a" in r2.stdout, r2.stdout
+
+        # Verify compiled archive at 14.0 returns 140000 for BOTH C++ and ObjC
+        if KOVA_PROVED.is_file():
+            (pkg_warm / "src" / "dep_tgt.test.kova").write_text(
+                """import std::testing
+
+test "R1-05 deployment target 14.0" {
+    testing::expect(try cpp_min_macos_ver() == 140000)
+    testing::expect(try objc_min_macos_ver() == 140000)
+}
+""",
+                encoding="utf-8",
+            )
+            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_warm, env=kova_env(pkg_warm, sanitize=False))
+
+        # 2. Switch MACOSX_DEPLOYMENT_TARGET 14.0 -> 15.0 in SAME pkg_warm!
+        #    MUST invalidate cache and recompile BOTH C++ and ObjC objects to match fresh 15.0 build.
+        r3 = run_kbind(make_args(pkg_warm), env=env_15)
+        assert "built " in r3.stdout, f"Expected rebuild when MACOSX_DEPLOYMENT_TARGET changed 14.0 -> 15.0:\n{r3.stdout}"
+        shas_15 = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in all_objs}
+        for name in shas_14:
+            assert shas_15[name] != shas_14[name], f"Object {name} was NOT recompiled on deployment target change!"
+
+        # Compare warm-rebuilt archive against a completely fresh 15.0 build
+        run_kbind(make_args(pkg_clean_15), env=env_15)
+        warm_a_sha15 = hashlib.sha256((pkg_warm / "lib" / "libdep_tgt_cpp_bridge.a").read_bytes()).hexdigest()
+        clean_a_sha15 = hashlib.sha256((pkg_clean_15 / "lib" / "libdep_tgt_cpp_bridge.a").read_bytes()).hexdigest()
+        assert warm_a_sha15 == clean_a_sha15, "Warm-invalidated 15.0 archive differs from fresh 15.0 archive!"
+
+        # Verify runtime output at 15.0 returns 150000 for BOTH C++ and ObjC
+        if KOVA_PROVED.is_file():
+            (pkg_warm / "src" / "dep_tgt.test.kova").write_text(
+                """import std::testing
+
+test "R1-05 deployment target 15.0" {
+    testing::expect(try cpp_min_macos_ver() == 150000)
+    testing::expect(try objc_min_macos_ver() == 150000)
+}
+""",
+                encoding="utf-8",
+            )
+            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_warm, env=kova_env(pkg_warm, sanitize=False))
+
+        # 3. Switch back 15.0 -> 14.0 -> MUST invalidate and match fresh 14.0 archive bit-for-bit!
+        r4 = run_kbind(make_args(pkg_warm), env=env_14)
+        assert "built " in r4.stdout, f"Expected rebuild when MACOSX_DEPLOYMENT_TARGET changed 15.0 -> 14.0:\n{r4.stdout}"
+        run_kbind(make_args(pkg_clean_14), env=env_14)
+        warm_a_sha14 = hashlib.sha256((pkg_warm / "lib" / "libdep_tgt_cpp_bridge.a").read_bytes()).hexdigest()
+        clean_a_sha14 = hashlib.sha256((pkg_clean_14 / "lib" / "libdep_tgt_cpp_bridge.a").read_bytes()).hexdigest()
+        assert warm_a_sha14 == clean_a_sha14, "Warm-invalidated 14.0 archive differs from fresh 14.0 archive!"
+
+
+def test_r2_02_objc_categories_in_static_archive() -> None:
+    if sys.platform != "darwin":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="kbind_r2_02_") as td:
+        base = Path(td)
+        src_dir = base / "src"
+        pkg_auto = base / "pkg_auto"
+        pkg_flag = base / "pkg_flag"
+        src_dir.mkdir()
+
+        (src_dir / "cat_api.hpp").write_text(
+            """#pragma once
+#include <string>
+
+namespace catbridge {
+std::string apply_objc_category(const std::string &text);
+} // namespace catbridge
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "cat_api.cpp").write_text(
+            """#include "cat_api.hpp"
+#include <cstdlib>
+
+extern "C" char *kbind_r202_run_category(const char *s, size_t len);
+extern "C" int kbind_r202_dead_cpp_tu(void) { return 424242; }
+
+namespace catbridge {
+std::string apply_objc_category(const std::string &text) {
+    char *raw = kbind_r202_run_category(text.data(), text.size());
+    std::string out(raw ? raw : "");
+    std::free(raw);
+    return out;
+}
+} // namespace catbridge
+""",
+            encoding="utf-8",
+        )
+        # Separate .m TU defining ONLY an Objective-C category (zero referenced C symbols!)
+        # plus an unreferenced dead C function to prove -dead_strip still strips dead code.
+        (src_dir / "cat_ext.m").write_text(
+            """#import <Foundation/Foundation.h>
+
+@interface NSString (KbindR202Ext)
+- (NSString *)kbind_r202_tag;
+@end
+
+@implementation NSString (KbindR202Ext)
+- (NSString *)kbind_r202_tag {
+    return [NSString stringWithFormat:@"KBIND_CAT<%@>", self];
+}
+@end
+
+int kbind_r202_dead_in_cat_tu(void) { return 999888; }
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "cat_caller.m").write_text(
+            """#import <Foundation/Foundation.h>
+#include <stdlib.h>
+#include <string.h>
+
+@interface NSString (KbindR202Ext)
+- (NSString *)kbind_r202_tag;
+@end
+
+char *kbind_r202_run_category(const char *s, size_t len) {
+    @autoreleasepool {
+        NSString *ns = [[NSString alloc] initWithBytes:s length:len encoding:NSUTF8StringEncoding];
+        NSString *res = [(ns ?: @"") kbind_r202_tag];
+        const char *utf8 = [res UTF8String];
+        return strdup(utf8 ? utf8 : "");
+    }
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 1. Auto-detected category retention (NO --objc-categories flag required!)
+        auto_args = [
+            "--header", str(src_dir / "cat_api.hpp"),
+            "--name", "cat_api",
+            "--out-dir", str(pkg_auto),
+            "--cpp-src", str(src_dir / "cat_api.cpp"),
+            "--objc-src", str(src_dir / "cat_ext.m"),
+            "--objc-src", str(src_dir / "cat_caller.m"),
+            "--framework", "Foundation",
+            "--strict",
+            "--build",
+        ]
+        run_kbind(auto_args)
+        run_kbind(auto_args + ["--sanitize"])
+        toml_auto = (pkg_auto / "kova.toml").read_text(encoding="utf-8")
+        assert 'objc_libs = ["cat_api_cpp_bridge"]' in toml_auto, f"Expected auto-detected objc_libs in kova.toml:\n{toml_auto}"
+
+        # 2. Explicit --objc-categories flag also emits scoped objc_libs
+        flag_args = [
+            "--header", str(src_dir / "cat_api.hpp"),
+            "--name", "cat_api",
+            "--out-dir", str(pkg_flag),
+            "--cpp-src", str(src_dir / "cat_api.cpp"),
+            "--objc-src", str(src_dir / "cat_ext.m"),
+            "--objc-src", str(src_dir / "cat_caller.m"),
+            "--framework", "Foundation",
+            "--objc-categories",
+            "--strict",
+            "--build",
+        ]
+        run_kbind(flag_args)
+        toml_flag = (pkg_flag / "kova.toml").read_text(encoding="utf-8")
+        assert 'objc_libs = ["cat_api_cpp_bridge"]' in toml_flag, f"Expected objc_libs with --objc-categories:\n{toml_flag}"
+
+        # 3. End-to-end execution in debug, sanitize, AND release builds + verify dead-stripping!
+        if KOVA_PROVED.is_file():
+            (pkg_auto / "src" / "cat_api.test.kova").write_text(
+                """import std::testing
+
+test "R2-02 Objective-C category in separate .m TU inside static .a executes cleanly" {
+    let out: String = try apply_objc_category("Antigravity")
+    testing::expect(out == "KBIND_CAT<Antigravity>")
+}
+""",
+                encoding="utf-8",
+            )
+            run_cmd([str(KOVA_PROVED), "check"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+            run_cmd([str(KOVA_PROVED), "test"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+            run_cmd([str(KOVA_PROVED), "test", "--sanitize"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=True))
+            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+
+            # Build standalone debug & release executables and verify category runs + dead fns stripped
+            (pkg_auto / "src" / "main.kova").write_text(
+                r"""import std
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    let out: String!CppError = apply_objc_category("ReleaseCheck")
+    if out.error != null {
+        try stdout::print("ERR\n", io)
+        return
+    }
+    try stdout::print("${out}\n", io)
+}
+""",
+                encoding="utf-8",
+            )
+            for mode in ("debug", "release"):
+                out_dir = base / f"bin_{mode}"
+                out_dir.mkdir()
+                bcmd = [str(KOVA_PROVED), "build", "--no-cache", f"--out-dir={out_dir}"]
+                if mode == "release":
+                    bcmd.insert(2, "--release")
+                run_cmd(bcmd, cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+                exe = out_dir / "cat_api"
+                got = run_cmd([str(exe)]).stdout.strip()
+                assert got == "KBIND_CAT<ReleaseCheck>", f"[{mode}] unexpected output: {got!r}"
+                nm_out = run_cmd(["nm", str(exe)]).stdout
+                assert "kbind_r202_dead_in_cat_tu" not in nm_out, f"[{mode}] dead ObjC TU fn not stripped!"
+                assert "kbind_r202_dead_cpp_tu" not in nm_out, f"[{mode}] dead C++ TU fn not stripped!"
+
+
 TESTS = [
     ("F1", test_f1_std_string_embedded_nul_empty_unicode),
     ("R2-014", test_r2_014_non_const_ref_mutations_and_rejection),
@@ -3320,6 +3620,8 @@ TESTS = [
     ("R5-011", test_r5_011_deleted_declarations_and_abstract_classes),
     ("A2-extern-C", test_a2_linkage_spec_extern_c),
     ("OBJC-FW", test_objc_src_and_frameworks),
+    ("R1-05", test_r1_05_macos_deployment_target_and_sdk_cache_key),
+    ("R2-02", test_r2_02_objc_categories_in_static_archive),
 ]
 
 

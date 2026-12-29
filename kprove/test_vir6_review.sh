@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage 6 Direct VIR Review Regression Suite:
-#   VIR6-001: Cross-prover modular fn-cache provenance separation (kprove-fn-v6 + direct-vir-v1)
+#   VIR6-001: Cross-prover modular fn-cache provenance separation (dynamic FN_CACHE_SCHEMA + KPROVE_PROVER_SEMANTICS)
 #   VIR6-002: Decouple VIR structural annotation attachment from dynamic CFG reachability
 #   VIR6-003: Flatten `else if` chains sharing outer_join (SMT size/decls + mutating conds + Z3/cvc5)
 #   RES-001:  Multi-file package unconditional `for { ... break }` line lookup in both file orders
@@ -41,7 +41,7 @@ fail() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. VIR6-001: Cross-prover modular fn-cache separation (5076129 kprove-fn-v5 -> HEAD kprove-fn-v6)
+# 1. VIR6-001: Cross-prover modular fn-cache separation (5076129 kprove-fn-v5 -> current HEAD)
 # ---------------------------------------------------------------------------
 cat > "$TMP/cache_prov.kova" <<'EOF'
 //@ ensures result >= a && result >= b
@@ -92,13 +92,47 @@ assert b2["stats"]["fn_cache_hits"] == 2, f"expected 2 hits on B2, got {b2['stat
 assert b2["stats"]["fn_cache_misses"] == 0, f"expected 0 misses on B2, got {b2['stats']}"
 PY
 else
-  # Fallback when 5076129 is unavailable in shallow clones: verify FN_CACHE_SCHEMA != kprove-fn-v5
-  if grep -q 'FN_CACHE_SCHEMA: String = "kprove-fn-v6"' "$ROOT/src/fn_cache.kova" \
-    && grep -q 'KPROVE_PROVER_SEMANTICS' "$ROOT/src/fn_cache.kova"; then
-    pass "VIR6-001: FN_CACHE_SCHEMA bumped to kprove-fn-v6 with KPROVE_PROVER_SEMANTICS"
-  else
-    fail "VIR6-001: missing kprove-fn-v6 or KPROVE_PROVER_SEMANTICS"
-  fi
+  # Fallback when 5076129 is unavailable (source archive / shallow clone):
+  # dynamically inspect current FN_CACHE_SCHEMA & KPROVE_PROVER_SEMANTICS and test old-schema rejection.
+  CUR_FN_SCHEMA="$(sed -n 's/^pub const FN_CACHE_SCHEMA: String = "\(.*\)"$/\1/p' "$ROOT/src/fn_cache.kova" | head -n 1)"
+  CUR_SEMANTICS="$(sed -n 's/^pub const KPROVE_PROVER_SEMANTICS: String = "\(.*\)"$/\1/p' "$ROOT/src/cert.kova" | head -n 1)"
+  mkdir -p "$CACHE_DIR/fn_verdicts"
+  python3 - "$CUR_FN_SCHEMA" "$CUR_SEMANTICS" "$ROOT/src/fn_cache.kova" "$CACHE_DIR/fn_verdicts" <<'PY'
+import hashlib, os, re, sys
+fn_schema, semantics, fn_cache_src, verdicts_dir = sys.argv[1:5]
+m_fn = re.fullmatch(r"kprove-fn-v(\d+)", fn_schema)
+m_sem = re.fullmatch(r"direct-vir-v(\d+)", semantics)
+assert m_fn and int(m_fn.group(1)) > 5, f"unexpected FN_CACHE_SCHEMA={fn_schema!r}"
+assert m_sem and int(m_sem.group(1)) >= 1, f"unexpected KPROVE_PROVER_SEMANTICS={semantics!r}"
+src_text = open(fn_cache_src, "r", encoding="utf-8").read()
+assert "${FN_CACHE_SCHEMA}" in src_text and "${KPROVE_PROVER_SEMANTICS}" in src_text, "fn_cache.kova must hash both schema and prover semantics"
+cur_fn_ver = int(m_fn.group(1))
+cur_sem_ver = int(m_sem.group(1))
+old_schemas = {
+    ("kprove-fn-v5", "direct-vir-v1"),
+    (f"kprove-fn-v{cur_fn_ver - 1}", semantics),
+}
+if cur_sem_ver > 1:
+    old_schemas.add((fn_schema, f"direct-vir-v{cur_sem_ver - 1}"))
+for old_fn, old_sem in old_schemas:
+    for tag in ("max2", "min2"):
+        fake_key = hashlib.sha256(f"{old_fn}\nPROVER:{old_sem}\n{tag}\n".encode()).hexdigest()
+        with open(os.path.join(verdicts_dir, f"{fake_key}.v1"), "w", encoding="utf-8") as fh:
+            fh.write("PROVED_OK\n999\n")
+PY
+  OUT_B1="$(KPROVE_CACHE_DIR="$CACHE_DIR" "$KPROVE" --json --stats "$TMP/cache_prov.kova")"
+  OUT_B2="$(KPROVE_CACHE_DIR="$CACHE_DIR" "$KPROVE" --json --stats "$TMP/cache_prov.kova")"
+  python3 - "$OUT_B1" "$OUT_B2" "$CUR_FN_SCHEMA" "$CUR_SEMANTICS" <<'PY' && pass "VIR6-001: archive-mode dynamic schema check ($CUR_FN_SCHEMA + $CUR_SEMANTICS) rejects old-schema cache (0 hits / 2 misses on B1, 2 hits / 0 misses on B2)" || fail "VIR6-001: archive-mode schema check failed ($CUR_FN_SCHEMA + $CUR_SEMANTICS)"
+import json, sys
+b1 = json.loads(sys.argv[1])
+b2 = json.loads(sys.argv[2])
+assert b1["exit_code"] == 0, b1
+assert b2["exit_code"] == 0, b2
+assert b1["stats"]["fn_cache_hits"] == 0, f"expected 0 hits on B1, got {b1['stats']}"
+assert b1["stats"]["fn_cache_misses"] == 2, f"expected 2 misses on B1, got {b1['stats']}"
+assert b2["stats"]["fn_cache_hits"] == 2, f"expected 2 hits on B2, got {b2['stats']}"
+assert b2["stats"]["fn_cache_misses"] == 0, f"expected 0 misses on B2, got {b2['stats']}"
+PY
 fi
 
 # Verify .kproof cert remains consumer-compatible (kprove-cert-v4)

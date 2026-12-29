@@ -8,32 +8,49 @@ Covers all 4 criteria:
   3. 8 parallel git worktrees (cold, warm, divergent edits: P50/P95, wall-clock, peak concurrent RSS,
      CPU, actual physical disk incl. shared caches + release outputs, zero stale reuse, plus
      interleaved 5-rep kprove compiler-build RSS check)
-  4. Real user-project release binary size, cold startup, certificate parity, and representative
-     runtime benchmarks (aq_pilot + kova_proved stage4_bench dot_simd/sum_simd/tightloop).
+  4. Real user-project release binary size, full Mach-O & __TEXT,__text SHA-256 digests, full
+     proof-certificate content SHA-256 parity, cold startup, and per-run digest-verified runtime
+     benchmarks (aq_pilot + kova_proved stage4_bench dot_simd/sum_simd/tightloop).
 """
 
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 LANG = Path(__file__).resolve().parent.parent
 CREAD = LANG / "vendor/cread/macos-arm64"
 KOVA_PROVED = LANG / "kova_fork/src_work/kova-out/release/kova_proved"
 OUT_JSON = LANG / "bench/results/stage6-vir-ab-full.json"
+DEFAULT_REV_A = "5076129"
+DEFAULT_REV_B = "HEAD"
+
+MH_MAGIC_64 = 0xFEEDFACF
+FAT_MAGIC = 0xCAFEBABE
+FAT_CIGAM = 0xBEBAFECA
+CPU_TYPE_ARM64 = 0x0100000C
+LC_SEGMENT_64 = 0x19
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(p: Path) -> str:
@@ -42,6 +59,449 @@ def sha256_file(p: Path) -> str:
         while chunk := f.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def hash_directory_tree(
+    root: Path,
+    ignore_names: tuple[str, ...] = (".git", "kova-out", "target", "__pycache__"),
+) -> str:
+    """Compute a deterministic SHA-256 digest over all files under `root`."""
+    if not root.exists():
+        raise FileNotFoundError(f"cannot hash missing directory: {root}")
+    h = hashlib.sha256()
+    ignore_set = set(ignore_names)
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in ignore_set)
+        for fn in sorted(filenames):
+            if fn in ignore_set:
+                continue
+            files.append(Path(dirpath) / fn)
+    for fp in sorted(files):
+        rel = fp.relative_to(root).as_posix()
+        if fp.is_symlink():
+            target = os.readlink(fp)
+            h.update(f"L\0{rel}\0{target}\n".encode("utf-8"))
+        elif fp.is_file():
+            st = fp.stat()
+            digest = sha256_file(fp)
+            h.update(f"F\0{rel}\0{st.st_size}\0{digest}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _extract_macho64_text_slice(data: bytes, base_off: int, slice_size: int) -> bytes:
+    if slice_size < 32 or base_off + slice_size > len(data):
+        raise ValueError("Mach-O 64-bit slice truncated")
+    magic, _cputype, _cpusub, _ft, ncmds, sizeofcmds, _flags, _res = struct.unpack_from(
+        "<IiiIIIII", data, base_off
+    )
+    if magic != MH_MAGIC_64:
+        raise ValueError(f"unsupported Mach-O magic: 0x{magic:08x}")
+    cmd_off = base_off + 32
+    cmds_end = cmd_off + sizeofcmds
+    if cmds_end > base_off + slice_size:
+        raise ValueError("Mach-O load commands exceed slice size")
+    for _ in range(ncmds):
+        if cmd_off + 8 > cmds_end:
+            raise ValueError("Mach-O load command truncated")
+        cmd, cmdsize = struct.unpack_from("<II", data, cmd_off)
+        if cmdsize < 8 or cmd_off + cmdsize > cmds_end:
+            raise ValueError("invalid Mach-O load command size")
+        if cmd == LC_SEGMENT_64:
+            if cmdsize < 72:
+                raise ValueError("LC_SEGMENT_64 command truncated")
+            segname = data[cmd_off + 8 : cmd_off + 24].split(b"\x00", 1)[0]
+            (nsects,) = struct.unpack_from("<I", data, cmd_off + 64)
+            if segname == b"__TEXT":
+                sect_off = cmd_off + 72
+                for _si in range(nsects):
+                    if sect_off + 80 > cmd_off + cmdsize:
+                        raise ValueError("section_64 entry truncated")
+                    sectname = data[sect_off : sect_off + 16].split(b"\x00", 1)[0]
+                    s_segname = data[sect_off + 16 : sect_off + 32].split(b"\x00", 1)[0]
+                    _addr, s_size, s_offset = struct.unpack_from("<QQI", data, sect_off + 32)
+                    if sectname == b"__text" and s_segname == b"__TEXT":
+                        abs_start = base_off + s_offset
+                        abs_end = abs_start + s_size
+                        if abs_end > base_off + slice_size:
+                            raise ValueError("__TEXT,__text section extends past file end")
+                        return data[abs_start:abs_end]
+                    sect_off += 80
+        cmd_off += cmdsize
+    raise ValueError("__TEXT,__text section not found in Mach-O binary")
+
+
+def extract_macho_text_section(bin_path: Path) -> bytes:
+    """Extract raw bytes of the `__TEXT,__text` section from a 64-bit Mach-O binary."""
+    data = bin_path.read_bytes()
+    if len(data) < 4:
+        raise ValueError(f"file too small to be Mach-O: {bin_path}")
+    (magic_le,) = struct.unpack_from("<I", data, 0)
+    if magic_le == MH_MAGIC_64:
+        return _extract_macho64_text_slice(data, 0, len(data))
+    (magic_be,) = struct.unpack_from(">I", data, 0)
+    if magic_be in (FAT_MAGIC, FAT_CIGAM):
+        if len(data) < 8:
+            raise ValueError(f"truncated fat Mach-O header: {bin_path}")
+        (nfat_arch,) = struct.unpack_from(">I", data, 4)
+        off = 8
+        chosen: tuple[int, int] | None = None
+        for _ in range(nfat_arch):
+            if off + 20 > len(data):
+                raise ValueError(f"truncated fat_arch table: {bin_path}")
+            cputype, _sub, slice_off, slice_sz, _align = struct.unpack_from(">IIIII", data, off)
+            if chosen is None or cputype == CPU_TYPE_ARM64:
+                chosen = (slice_off, slice_sz)
+                if cputype == CPU_TYPE_ARM64:
+                    break
+            off += 20
+        if chosen is None:
+            raise ValueError(f"empty fat Mach-O binary: {bin_path}")
+        return _extract_macho64_text_slice(data, chosen[0], chosen[1])
+    raise ValueError(f"not a supported 64-bit Mach-O binary: {bin_path} (magic=0x{magic_le:08x})")
+
+
+def inspect_macho_binary(bin_path: Path) -> dict[str, Any]:
+    """Return full file and `__TEXT,__text` byte sizes plus SHA-256 digests."""
+    raw = bin_path.read_bytes()
+    text_bytes = extract_macho_text_section(bin_path)
+    return {
+        "path": str(bin_path),
+        "bin_bytes": len(raw),
+        "bin_kib": round(len(raw) / 1024.0, 1),
+        "bin_sha256": sha256_bytes(raw),
+        "text_bytes": len(text_bytes),
+        "text_kib": round(len(text_bytes) / 1024.0, 1),
+        "text_sha256": sha256_bytes(text_bytes),
+    }
+
+
+def compare_macho_binaries(info_a: dict[str, Any], info_b: dict[str, Any]) -> dict[str, Any]:
+    """Compare two Mach-O binaries strictly by full binary and `__TEXT,__text` SHA-256 digests."""
+    return {
+        "bin_bytes": {
+            "A": info_a["bin_bytes"],
+            "B": info_b["bin_bytes"],
+            "delta_pct": pct_delta(info_b["bin_bytes"], info_a["bin_bytes"]),
+        },
+        "bin_kib": {
+            "A": info_a["bin_kib"],
+            "B": info_b["bin_kib"],
+            "delta_pct": pct_delta(info_b["bin_bytes"], info_a["bin_bytes"]),
+        },
+        "bin_sha256": {"A": info_a["bin_sha256"], "B": info_b["bin_sha256"]},
+        "bin_exact_match": info_a["bin_sha256"] == info_b["bin_sha256"],
+        "text_bytes": {
+            "A": info_a["text_bytes"],
+            "B": info_b["text_bytes"],
+            "delta_pct": pct_delta(info_b["text_bytes"], info_a["text_bytes"]),
+        },
+        "text_kib": {
+            "A": info_a["text_kib"],
+            "B": info_b["text_kib"],
+            "delta_pct": pct_delta(info_b["text_bytes"], info_a["text_bytes"]),
+        },
+        "text_sha256": {"A": info_a["text_sha256"], "B": info_b["text_sha256"]},
+        "text_exact_match": info_a["text_sha256"] == info_b["text_sha256"],
+    }
+
+
+def _normalize_cert_path(raw_path: str, workspace_root: Path) -> str:
+    norm_raw = os.path.normpath(raw_path)
+    roots = [os.path.normpath(str(workspace_root))]
+    try:
+        resolved = os.path.normpath(str(workspace_root.resolve()))
+        if resolved not in roots:
+            roots.append(resolved)
+    except OSError:
+        pass
+    for r in roots:
+        prefix = r.rstrip("/") + "/"
+        if norm_raw.startswith(prefix):
+            return "<ROOT>/" + norm_raw[len(prefix) :]
+        if norm_raw == r:
+            return "<ROOT>"
+    return norm_raw
+
+
+def inspect_proof_cert(cert_path: Path, workspace_root: Path) -> dict[str, Any]:
+    """Compute raw SHA-256 and normalized semantic SHA-256 (with full provenance/hashes) of a `.kproof` cert."""
+    raw_bytes = cert_path.read_bytes()
+    raw_sha256 = sha256_bytes(raw_bytes)
+    lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError(f"empty proof certificate: {cert_path}")
+    header = lines[0]
+    meta_lines: list[str] = []
+    dep_entries: list[str] = []
+    fn_entries: list[str] = []
+    for ln in lines[1:]:
+        parts = ln.split("\t")
+        if parts[0] == "@meta":
+            meta_lines.append("\t".join(parts))
+        elif parts[0] == "@dep":
+            if len(parts) < 3:
+                raise ValueError(f"malformed @dep line in {cert_path}: {ln}")
+            norm_p = _normalize_cert_path(parts[1], workspace_root)
+            dep_entries.append("\t".join(["@dep", norm_p, *parts[2:]]))
+        elif ln.startswith("@"):
+            meta_lines.append(ln)
+        else:
+            if len(parts) < 3:
+                raise ValueError(f"malformed function cert line in {cert_path}: {ln}")
+            norm_p = _normalize_cert_path(parts[0], workspace_root)
+            fn_entries.append("\t".join([norm_p, *parts[1:]]))
+
+    canonical_lines = [header, *sorted(meta_lines), *sorted(dep_entries), *sorted(fn_entries)]
+    normalized_payload = ("\n".join(canonical_lines) + "\n").encode("utf-8")
+    return {
+        "raw_bytes_len": len(raw_bytes),
+        "raw_sha256": raw_sha256,
+        "normalized_sha256": sha256_bytes(normalized_payload),
+        "header": header,
+        "meta_lines": sorted(meta_lines),
+        "dep_entries": sorted(dep_entries),
+        "fn_entries": sorted(fn_entries),
+        "fn_count": len(fn_entries),
+    }
+
+
+def compare_proof_certs(cert_a: dict[str, Any], cert_b: dict[str, Any]) -> dict[str, Any]:
+    """Compare two certificates strictly by raw bytes SHA-256 and normalized semantic content SHA-256."""
+    raw_exact = cert_a["raw_sha256"] == cert_b["raw_sha256"]
+    semantic_exact = (
+        cert_a["normalized_sha256"] == cert_b["normalized_sha256"]
+        and cert_a["header"] == cert_b["header"]
+        and cert_a["meta_lines"] == cert_b["meta_lines"]
+        and cert_a["dep_entries"] == cert_b["dep_entries"]
+        and cert_a["fn_entries"] == cert_b["fn_entries"]
+    )
+    return {
+        "count_A": cert_a["fn_count"],
+        "count_B": cert_b["fn_count"],
+        "raw_bytes_len": {"A": cert_a["raw_bytes_len"], "B": cert_b["raw_bytes_len"]},
+        "raw_sha256": {"A": cert_a["raw_sha256"], "B": cert_b["raw_sha256"]},
+        "raw_bytes_exact_match": raw_exact,
+        "normalized_sha256": {
+            "A": cert_a["normalized_sha256"],
+            "B": cert_b["normalized_sha256"],
+        },
+        "semantic_exact_match": semantic_exact,
+        "exact_match": semantic_exact,
+    }
+
+
+def inspect_git_worktree_state(repo: Path) -> dict[str, Any]:
+    """Inspect whether `repo` has uncommitted tracked changes or untracked files."""
+    head_rev = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    status_out = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain=v1"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    status_lines = [ln for ln in status_out.splitlines() if ln.strip()]
+    if not status_lines:
+        return {
+            "head_rev": head_rev,
+            "dirty": False,
+            "status_lines": [],
+            "dirty_diff_sha256": None,
+        }
+
+    h = hashlib.sha256()
+    tracked_diff = subprocess.run(
+        ["git", "-C", str(repo), "diff", "HEAD"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    h.update(b"TRACKED_DIFF\0")
+    h.update(tracked_diff)
+    untracked_out = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard", "-z"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    for raw_rel in sorted(x for x in untracked_out.split(b"\x00") if x):
+        rel = raw_rel.decode("utf-8", errors="surrogateescape")
+        fp = repo / rel
+        h.update(b"UNTRACKED\0" + raw_rel + b"\0")
+        if fp.is_file():
+            h.update(sha256_file(fp).encode("ascii"))
+        elif fp.is_symlink():
+            h.update(os.readlink(fp).encode("utf-8", errors="surrogateescape"))
+        h.update(b"\n")
+    return {
+        "head_rev": head_rev,
+        "dirty": True,
+        "status_lines": status_lines,
+        "dirty_diff_sha256": h.hexdigest(),
+    }
+
+
+def snapshot_git_revision(repo: Path, rev: str, dest: Path) -> str:
+    """Create an immutable snapshot of git commit `rev` in `dest` using `git archive`."""
+    full_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    archive_bytes = subprocess.run(
+        ["git", "-C", str(repo), "archive", "--format=tar", full_sha],
+        capture_output=True,
+        check=True,
+    ).stdout
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
+        try:
+            tf.extractall(path=dest, filter="data")
+        except TypeError:
+            tf.extractall(path=dest)
+    return full_sha
+
+
+def prepare_ab_snapshots(
+    repo: Path,
+    ab_root: Path,
+    rev_a: str,
+    rev_b: str,
+    allow_dirty: bool,
+) -> dict[str, Any]:
+    """Snapshot Side A and Side B cleanly from immutable git revisions (rejecting dirty B by default)."""
+    wt_state = inspect_git_worktree_state(repo)
+    if wt_state["dirty"] and not allow_dirty:
+        preview = "; ".join(wt_state["status_lines"][:5])
+        raise RuntimeError(
+            f"Refusing to run A/B gate on dirty working tree for Side B ({len(wt_state['status_lines'])} "
+            f"dirty path(s): {preview}). Commit/stash changes or explicitly pass --allow-dirty."
+        )
+
+    repo_a = ab_root / "repo_A"
+    repo_b = ab_root / "repo_B"
+    rev_a_full = snapshot_git_revision(repo, rev_a, repo_a)
+
+    if wt_state["dirty"]:
+        rev_b_full = wt_state["head_rev"]
+        shutil.copytree(
+            repo,
+            repo_b,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".git", "kova-out", "target", "__pycache__"),
+        )
+        diff_a_to_b_bytes = subprocess.run(
+            ["git", "-C", str(repo), "diff", rev_a_full],
+            capture_output=True,
+            check=True,
+        ).stdout
+        diff_a_to_b_sha256 = sha256_bytes(
+            diff_a_to_b_bytes + b"\0DIRTY\0" + (wt_state["dirty_diff_sha256"] or "").encode("ascii")
+        )
+        rev_b_mode = "dirty_worktree_snapshot"
+    else:
+        rev_b_full = snapshot_git_revision(repo, rev_b, repo_b)
+        diff_a_to_b_bytes = subprocess.run(
+            ["git", "-C", str(repo), "diff", rev_a_full, rev_b_full],
+            capture_output=True,
+            check=True,
+        ).stdout
+        diff_a_to_b_sha256 = sha256_bytes(diff_a_to_b_bytes)
+        rev_b_mode = "immutable_git_archive"
+
+    return {
+        "repo_a": repo_a,
+        "repo_b": repo_b,
+        "rev_a_input": rev_a,
+        "rev_a_full": rev_a_full,
+        "rev_b_input": rev_b,
+        "rev_b_full": rev_b_full,
+        "rev_b_mode": rev_b_mode,
+        "dirty": wt_state["dirty"],
+        "dirty_diff_sha256": wt_state["dirty_diff_sha256"],
+        "dirty_status_count": len(wt_state["status_lines"]),
+        "diff_a_to_b_sha256": diff_a_to_b_sha256,
+    }
+
+
+def run_verified_ab_benchmark(
+    mode_name: str,
+    run_fn_a: Callable[[], dict[str, Any]],
+    run_fn_b: Callable[[], dict[str, Any]],
+    warmup_reps: int = 1,
+    timed_reps: int = 7,
+    forbidden_substring: str = "unknown mode",
+) -> dict[str, Any]:
+    """Run interleaved A/B warmups + timed iterations, verifying stdout SHA-256 on EVERY run."""
+    if warmup_reps < 1 or timed_reps < 1:
+        raise ValueError("warmup_reps and timed_reps must be >= 1")
+
+    ref_digest: str | None = None
+    ref_preview: str = ""
+    warmup_checked = {"A": 0, "B": 0}
+    timed_checked = {"A": 0, "B": 0}
+    ms_a: list[float] = []
+    ms_b: list[float] = []
+    rss_a: list[float] = []
+    rss_b: list[float] = []
+
+    def check_output(phase: str, side: str, idx: int, stdout: str) -> None:
+        nonlocal ref_digest, ref_preview
+        if forbidden_substring and forbidden_substring in stdout:
+            raise RuntimeError(
+                f"benchmark {mode_name} {phase} {side}[{idx}] contained forbidden output "
+                f"({forbidden_substring!r}): {stdout.strip()!r}"
+            )
+        digest = sha256_bytes(stdout.encode("utf-8"))
+        if ref_digest is None:
+            ref_digest = digest
+            ref_preview = stdout.strip()
+        elif digest != ref_digest:
+            raise RuntimeError(
+                f"runtime output digest mismatch in {mode_name} ({phase} side={side} run={idx}): "
+                f"expected_sha256={ref_digest} actual_sha256={digest} actual_out={stdout.strip()!r}"
+            )
+
+    for wi in range(warmup_reps):
+        for side, fn in (("A", run_fn_a), ("B", run_fn_b)):
+            r = fn()
+            check_output("warmup", side, wi, r["stdout"])
+            warmup_checked[side] += 1
+
+    for ti in range(timed_reps):
+        for side, fn, l_ms, l_rss in (
+            ("A", run_fn_a, ms_a, rss_a),
+            ("B", run_fn_b, ms_b, rss_b),
+        ):
+            r = fn()
+            check_output("timed", side, ti, r["stdout"])
+            timed_checked[side] += 1
+            l_ms.append(r["wall_ms"])
+            l_rss.append(r["rss_mib"])
+
+    assert ref_digest is not None
+    total_verified = (
+        warmup_checked["A"] + warmup_checked["B"] + timed_checked["A"] + timed_checked["B"]
+    )
+    return {
+        "parity": f"bit-exact-all-runs ({ref_preview})",
+        "reference_stdout_sha256": ref_digest,
+        "warmup_runs_verified": warmup_checked,
+        "timed_runs_verified": timed_checked,
+        "total_runs_verified": total_verified,
+        "all_runs_digest_match": True,
+        "mismatch_count": 0,
+        "wall_ms": {
+            "A": summarize(ms_a),
+            "B": summarize(ms_b),
+            "delta_pct": pct_delta(statistics.median(ms_b), statistics.median(ms_a)),
+        },
+        "rss_mib": {"A": summarize(rss_a), "B": summarize(rss_b)},
+    }
 
 
 def percentile(vals: list[float], p: float) -> float:
@@ -131,11 +591,15 @@ def parse_kprove_stats(stdout: str) -> dict[str, int]:
     return res
 
 
-def size_m_text(bin_path: Path) -> tuple[int, int]:
-    fsize = bin_path.stat().st_size
-    out = subprocess.run(["size", "-m", str(bin_path)], capture_output=True, text=True, check=True).stdout
-    m = re.search(r"Section __text:\s*(\d+)", out)
-    return fsize, int(m.group(1)) if m else 0
+def resolve_tool_sha256(name_or_path: str | Path) -> tuple[str, str]:
+    p = Path(name_or_path)
+    if not p.is_file():
+        found = shutil.which(str(name_or_path))
+        if not found:
+            raise FileNotFoundError(f"tool binary not found: {name_or_path}")
+        p = Path(found)
+    resolved = p.resolve()
+    return str(resolved), sha256_file(resolved)
 
 
 class ProcTreeSampler:
@@ -181,7 +645,6 @@ class ProcTreeSampler:
                     rss_kb, cpu = int(parts[2]), float(parts[3])
                     children.setdefault(ppid, []).append(pid)
                     stats[pid] = (rss_kb, cpu)
-                # BFS from root_pid (exclude root python process itself to measure worker+tool RSS/CPU)
                 q = list(children.get(self.root_pid, []))
                 visited: set[int] = set()
                 tot_rss_kb = 0
@@ -213,41 +676,79 @@ def make_isolated_xdg(td: Path) -> Path:
     return xdg
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Strict interleaved Stage 6 Direct VIR A/B acceptance gate")
+    ap.add_argument("--repo", type=Path, default=LANG, help="Git repository root to snapshot A and B from")
+    ap.add_argument("--rev-a", default=DEFAULT_REV_A, help="Immutable baseline git revision for Side A")
+    ap.add_argument("--rev-b", default=DEFAULT_REV_B, help="Immutable candidate git revision for Side B")
+    ap.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Explicitly allow benchmarking a dirty working tree as Side B (records dirty=true and diff hash)",
+    )
+    ap.add_argument("--out", type=Path, default=OUT_JSON, help="Output JSON report path")
+    ap.add_argument("--kova-proved", type=Path, default=KOVA_PROVED, help="Path to kova_proved binary")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    repo_root = args.repo.resolve()
+    cread_dir = repo_root / "vendor/cread/macos-arm64"
+    kova_proved_bin = args.kova_proved.resolve()
+
     ab_root = Path(tempfile.mkdtemp(prefix="stage6-ab-"))
-    repo_a = ab_root / "repo_A"
     try:
         print(f"=== Workspace: {ab_root} ===", flush=True)
-        # Checkout clean Revision A (5076129) in detached worktree
-        subprocess.run(
-            ["git", "-C", str(LANG), "worktree", "add", "--detach", str(repo_a), "5076129"],
-            check=True,
-            capture_output=True,
-        )
+        try:
+            snaps = prepare_ab_snapshots(
+                repo=repo_root,
+                ab_root=ab_root,
+                rev_a=args.rev_a,
+                rev_b=args.rev_b,
+                allow_dirty=args.allow_dirty,
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
-        # Toolchain versions
+        repo_a: Path = snaps["repo_a"]
+        repo_b: Path = snaps["repo_b"]
+
+        # Toolchain versions and exact binary digests
         kova_ver = subprocess.run(["kova", "--version"], capture_output=True, text=True, check=True).stdout.strip()
         z3_ver = subprocess.run(["z3", "--version"], capture_output=True, text=True, check=True).stdout.strip()
         cvc5_ver = subprocess.run(["cvc5", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0].strip()
-        diff_hash = hashlib.sha256(
-            subprocess.run(["git", "-C", str(LANG), "diff", "5076129"], capture_output=True, check=True).stdout
-        ).hexdigest()[:16]
+        kova_bin_path, kova_bin_sha256 = resolve_tool_sha256("kova")
+        kova_proved_path, kova_proved_sha256 = resolve_tool_sha256(kova_proved_bin)
+        z3_bin_path, z3_bin_sha256 = resolve_tool_sha256("z3")
+        cvc5_bin_path, cvc5_bin_sha256 = resolve_tool_sha256("cvc5")
+
+        input_digests = {
+            "kprove_A_sha256": hash_directory_tree(repo_a / "kprove"),
+            "kprove_B_sha256": hash_directory_tree(repo_b / "kprove"),
+            "aq_pilot_A_sha256": hash_directory_tree(repo_a / "aq_pilot"),
+            "aq_pilot_B_sha256": hash_directory_tree(repo_b / "aq_pilot"),
+            "libs_A_sha256": hash_directory_tree(repo_a / "libs"),
+            "libs_B_sha256": hash_directory_tree(repo_b / "libs"),
+            "stage4_bench_B_sha256": hash_directory_tree(repo_b / "bench/stage4_bench"),
+        }
 
         # ------------------------------------------------------------------
         # 0. Interleaved 5-rep clean kprove build (checks build time & RSS!)
         # ------------------------------------------------------------------
         print("=== [0/4] Interleaved 5-rep kprove cold build (A vs B) ===", flush=True)
-        env_base = {**os.environ, "LIBRARY_PATH": str(CREAD), "CPATH": str(CREAD)}
+        env_base = {**os.environ, "LIBRARY_PATH": str(cread_dir), "CPATH": str(cread_dir)}
         build_a_ms, build_b_ms = [], []
         build_a_rss, build_b_rss = [], []
         build_a_foot, build_b_foot = [], []
         kprove_a_bin = repo_a / "kprove/kova-out/release/kprove"
-        kprove_b_bin = LANG / "kprove/kova-out/release/kprove"
+        kprove_b_bin = repo_b / "kprove/kova-out/release/kprove"
 
         for rep in range(5):
-            for label, kdir, l_ms, l_rss, l_foot in [
+            for _label, kdir, l_ms, l_rss, l_foot in [
                 ("A", repo_a / "kprove", build_a_ms, build_a_rss, build_a_foot),
-                ("B", LANG / "kprove", build_b_ms, build_b_rss, build_b_foot),
+                ("B", repo_b / "kprove", build_b_ms, build_b_rss, build_b_foot),
             ]:
                 with tempfile.TemporaryDirectory(dir=ab_root) as td:
                     xdg = make_isolated_xdg(Path(td))
@@ -265,16 +766,30 @@ def main() -> int:
                 flush=True,
             )
 
-        ka_sz, ka_txt = size_m_text(kprove_a_bin)
-        kb_sz, kb_txt = size_m_text(kprove_b_bin)
+        ka_info = inspect_macho_binary(kprove_a_bin)
+        kb_info = inspect_macho_binary(kprove_b_bin)
+        kprove_cmp = compare_macho_binaries(ka_info, kb_info)
         suite0 = {
-            "kprove_a_sha256": sha256_file(kprove_a_bin)[:16],
-            "kprove_b_sha256": sha256_file(kprove_b_bin)[:16],
-            "kprove_bin_kib": {"A": round(ka_sz / 1024, 1), "B": round(kb_sz / 1024, 1), "delta_pct": pct_delta(kb_sz, ka_sz)},
-            "kprove_text_kib": {"A": round(ka_txt / 1024, 1), "B": round(kb_txt / 1024, 1), "delta_pct": pct_delta(kb_txt, ka_txt)},
-            "kprove_cold_build_ms": {"A": summarize(build_a_ms), "B": summarize(build_b_ms), "delta_pct": pct_delta(statistics.median(build_b_ms), statistics.median(build_a_ms))},
-            "kprove_cold_build_rss_mib": {"A": summarize(build_a_rss), "B": summarize(build_b_rss), "delta_pct": pct_delta(statistics.median(build_b_rss), statistics.median(build_a_rss))},
-            "kprove_cold_build_footprint_mib": {"A": summarize(build_a_foot), "B": summarize(build_b_foot), "delta_pct": pct_delta(statistics.median(build_b_foot), statistics.median(build_a_foot))},
+            "kprove_a_sha256": ka_info["bin_sha256"],
+            "kprove_b_sha256": kb_info["bin_sha256"],
+            "kprove_binary_parity": kprove_cmp,
+            "kprove_bin_kib": kprove_cmp["bin_kib"],
+            "kprove_text_kib": kprove_cmp["text_kib"],
+            "kprove_cold_build_ms": {
+                "A": summarize(build_a_ms),
+                "B": summarize(build_b_ms),
+                "delta_pct": pct_delta(statistics.median(build_b_ms), statistics.median(build_a_ms)),
+            },
+            "kprove_cold_build_rss_mib": {
+                "A": summarize(build_a_rss),
+                "B": summarize(build_b_rss),
+                "delta_pct": pct_delta(statistics.median(build_b_rss), statistics.median(build_a_rss)),
+            },
+            "kprove_cold_build_footprint_mib": {
+                "A": summarize(build_a_foot),
+                "B": summarize(build_b_foot),
+                "delta_pct": pct_delta(statistics.median(build_b_foot), statistics.median(build_a_foot)),
+            },
         }
 
         # ------------------------------------------------------------------
@@ -286,21 +801,20 @@ def main() -> int:
             k: {"A_ms": [], "B_ms": [], "A_rss": [], "B_rss": []}
             for k in ["cold_check", "warm_check", "cold_build_rel", "warm_build_rel", "cold_test", "warm_test"]
         }
-        # Prepare two clean copies of the repo subset needed by aq_pilot (aq_pilot + libs)
+
         def copy_user_proj(dest: Path, src_repo: Path) -> Path:
             dest.mkdir(parents=True, exist_ok=True)
             shutil.copytree(src_repo / "aq_pilot", dest / "aq_pilot", ignore=shutil.ignore_patterns("kova-out"))
             shutil.copytree(src_repo / "libs", dest / "libs", ignore=shutil.ignore_patterns("kova-out"))
             return dest / "aq_pilot"
 
-        for rep in range(5):
-            for side, src_repo in [("A", repo_a), ("B", LANG)]:
+        for _rep in range(5):
+            for side, src_repo in [("A", repo_a), ("B", repo_b)]:
                 with tempfile.TemporaryDirectory(dir=ab_root) as td:
                     tdp = Path(td)
                     proj = copy_user_proj(tdp / "ws", src_repo)
                     xdg = make_isolated_xdg(tdp)
                     env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
-                    # Cold check -> warm check
                     r = run_time_l(["kova", "check"], cwd=proj, env=env)
                     s1_metrics["cold_check"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["cold_check"][f"{side}_rss"].append(r["rss_mib"])
@@ -312,7 +826,6 @@ def main() -> int:
                     proj = copy_user_proj(tdp / "ws", src_repo)
                     xdg = make_isolated_xdg(tdp)
                     env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
-                    # Cold build --release -> warm build --release
                     r = run_time_l(["kova", "build", "--release"], cwd=proj, env=env)
                     s1_metrics["cold_build_rel"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["cold_build_rel"][f"{side}_rss"].append(r["rss_mib"])
@@ -324,7 +837,6 @@ def main() -> int:
                     proj = copy_user_proj(tdp / "ws", src_repo)
                     xdg = make_isolated_xdg(tdp)
                     env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
-                    # Cold test -> warm test
                     r = run_time_l(["kova", "test"], cwd=proj, env=env)
                     s1_metrics["cold_test"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["cold_test"][f"{side}_rss"].append(r["rss_mib"])
@@ -335,8 +847,16 @@ def main() -> int:
         suite1 = {}
         for k, d in s1_metrics.items():
             suite1[k] = {
-                "wall_ms": {"A": summarize(d["A_ms"]), "B": summarize(d["B_ms"]), "delta_pct": pct_delta(statistics.median(d["B_ms"]), statistics.median(d["A_ms"]))},
-                "rss_mib": {"A": summarize(d["A_rss"]), "B": summarize(d["B_rss"]), "delta_pct": pct_delta(statistics.median(d["B_rss"]), statistics.median(d["A_rss"]))},
+                "wall_ms": {
+                    "A": summarize(d["A_ms"]),
+                    "B": summarize(d["B_ms"]),
+                    "delta_pct": pct_delta(statistics.median(d["B_ms"]), statistics.median(d["A_ms"])),
+                },
+                "rss_mib": {
+                    "A": summarize(d["A_rss"]),
+                    "B": summarize(d["B_rss"]),
+                    "delta_pct": pct_delta(statistics.median(d["B_rss"]), statistics.median(d["A_rss"])),
+                },
             }
             print(
                 f"  {k:16s}: A={suite1[k]['wall_ms']['A']['p50']:6.1f}ms | "
@@ -350,20 +870,18 @@ def main() -> int:
         print("=== [2/4] Interleaved 5-rep incremental verification (leaf & dependent edit) ===", flush=True)
         s2_dir = ab_root / "suite2"
         s2_ws: dict[str, dict[str, Path]] = {}
-        for side, src_repo, kp_bin in [("A", repo_a, kprove_a_bin), ("B", LANG, kprove_b_bin)]:
+        for side, src_repo, kp_bin in [("A", repo_a, kprove_a_bin), ("B", repo_b, kprove_b_bin)]:
             sd = s2_dir / side
             proj = copy_user_proj(sd / "ws", src_repo)
             xdg = make_isolated_xdg(sd)
             kcache = sd / "kprove_cache"
             kcache.mkdir(parents=True, exist_ok=True)
             env = {**os.environ, "XDG_CACHE_HOME": str(xdg), "KPROVE_CACHE_DIR": str(kcache)}
-            # Warm build, test, and kprove cache on baseline
             run_time_l(["kova", "build", "--release"], cwd=proj, env=env)
             run_time_l(["kova", "test"], cwd=proj, env=env)
             run_time_l([str(kp_bin), "--package", "--summary", "--stats", str(proj / "core")], env=env)
             s2_ws[side] = {"proj": proj, "xdg": xdg, "kcache": kcache, "kp": kp_bin}
 
-        # 2a. Leaf function edit in aq_pilot/core/src/send_guard.kova (shown_cents body tweak)
         orig_send = (s2_ws["A"]["proj"] / "core/src/send_guard.kova").read_text()
         leaf_res: dict[str, dict[str, Any]] = {
             "A": {"prove_ms": [], "e2e_ms": [], "rss": [], "vcs_tot": [], "vcs_recomp": [], "hit_rate": [], "fn_hits": [], "fn_misses": [], "solver_runs": []},
@@ -372,7 +890,6 @@ def main() -> int:
         anchor_leaf = "    let half: u64 = UNITS_PER_CENT / 2"
         assert anchor_leaf in orig_send, "anchor_leaf not found in send_guard.kova"
         for rep in range(7):
-            # Unique body edit (provably overflow-free & semantically equivalent, forces fresh fn_cache miss & VC re-check on 1 leaf fn!)
             mut_expr = f"    let _pad_{rep}: u64 = {rep + 1}\n    let half: u64 = (UNITS_PER_CENT / 2) + _pad_{rep} - _pad_{rep}"
             new_send = orig_send.replace(anchor_leaf, mut_expr, 1)
             for side in ["A", "B"]:
@@ -404,14 +921,9 @@ def main() -> int:
                 leaf_res[side]["fn_hits"].append(fn_h)
                 leaf_res[side]["fn_misses"].append(fn_m)
                 leaf_res[side]["solver_runs"].append(st.get("solver_runs", 0))
-        # Restore send_guard.kova
         for side in ["A", "B"]:
             (s2_ws[side]["proj"] / "core/src/send_guard.kova").write_text(orig_send)
 
-        # 2b. Dependent function / contract edit in aq_pilot/core/src/lifecycle.kova
-        # (make_transition is called by 5 mut/old() callers: on_client_connect, on_client_disconnect,
-        # set_background_mode, request_stop, on_tick; changing its ensures contract forces make_transition
-        # AND all 5 callers to miss fn_cache and re-verify while unaffected functions in lifecycle.kova stay cached!)
         orig_lc = (s2_ws["A"]["proj"] / "core/src/lifecycle.kova").read_text()
         dep_anchor = "//@ ensures result.should_exit == should_exit"
         assert dep_anchor in orig_lc, "dep_anchor not found in lifecycle.kova"
@@ -420,7 +932,6 @@ def main() -> int:
             "B": {"prove_ms": [], "e2e_ms": [], "rss": [], "vcs_tot": [], "vcs_recomp": [], "hit_rate": [], "selected": [], "fn_hits": [], "fn_misses": [], "solver_runs": []},
         }
         for rep in range(7):
-            # Unique contract conjunct so callee contract hash changes on every rep!
             new_lc = orig_lc.replace(
                 dep_anchor,
                 f"//@ ensures result.should_exit == should_exit && ({rep + 1} > 0)",
@@ -503,11 +1014,10 @@ def main() -> int:
         # ------------------------------------------------------------------
         N_WT = 8
         print(f"=== [3/4] Interleaved 3-rep {N_WT} parallel git worktrees (cold, warm, divergent) ===", flush=True)
-        # Build isolated local bare clone so creating/removing 8 worktrees NEVER touches LANG's .git
         s3_root = ab_root / "suite3"
         s3_root.mkdir(parents=True, exist_ok=True)
         seed_repo = s3_root / "seed.git"
-        subprocess.run(["git", "clone", "--bare", str(LANG), str(seed_repo)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "--bare", str(repo_root), str(seed_repo)], check=True, capture_output=True)
 
         wt_dirs: dict[str, list[Path]] = {"A": [], "B": []}
         wt_caches: dict[str, dict[str, Path]] = {}
@@ -521,7 +1031,7 @@ def main() -> int:
             for wi in range(N_WT):
                 wt = sd / f"wt_{wi}"
                 subprocess.run(
-                    ["git", "--git-dir", str(seed_repo), "worktree", "add", "--detach", str(wt), "5076129"],
+                    ["git", "--git-dir", str(seed_repo), "worktree", "add", "--detach", str(wt), snaps["rev_a_full"]],
                     check=True,
                     capture_output=True,
                 )
@@ -564,10 +1074,8 @@ def main() -> int:
         s3_warm: dict[str, list[dict[str, Any]]] = {"A": [], "B": []}
         s3_div: dict[str, list[dict[str, Any]]] = {"A": [], "B": []}
 
-        # 3a + 3b: Cold & Warm 8-worktree parallel waves (3 interleaved reps!)
         for rep in range(3):
             for side, kp_bin in [("A", kprove_a_bin), ("B", kprove_b_bin)]:
-                # Clear kprove cache before cold wave
                 shutil.rmtree(wt_caches[side]["kcache"], ignore_errors=True)
                 wt_caches[side]["kcache"].mkdir(parents=True, exist_ok=True)
                 cw = run_parallel_wave(side, kp_bin, task_kprove_pkg)
@@ -581,8 +1089,6 @@ def main() -> int:
                 flush=True,
             )
 
-        # 3c: 8 divergent edits (edit unique function per worker -> kova test + kprove --affected + kova build --release)
-        # Map each worker to one of the 5 core files with a unique valid edit!
         div_targets = [
             ("core/src/send_guard.kova", "    let half: u64 = UNITS_PER_CENT / 2", "    let _w{wi}_{rep}: u64 = {v}\n    let half: u64 = (UNITS_PER_CENT / 2) + _w{wi}_{rep} - _w{wi}_{rep}"),
             ("core/src/report_gate.kova", "    if state != StepAttemptState.Running || superseded || queued {", "    let _w{wi}_{rep}: u32 = {v}\n    if state != StepAttemptState.Running || superseded || queued || (_w{wi}_{rep} == 0) {{"),
@@ -590,7 +1096,6 @@ def main() -> int:
             ("core/src/lifecycle.kova", "    return sm.active_executions > 0 || sm.queued_tasks > 0 || sm.running_commands > 0", "    let _w{wi}_{rep}: u32 = {v}\n    return sm.active_executions > 0 || sm.queued_tasks > 0 || sm.running_commands > 0 || (_w{wi}_{rep} == 0)"),
             ("core/src/authority.kova", "    if archived {", "    let _w{wi}_{rep}: u32 = {v}\n    if archived || (_w{wi}_{rep} == 0) {{"),
         ]
-        # Verify anchors exist
         for rel, anch, _ in div_targets:
             txt = (wt_dirs["A"][0] / "aq_pilot" / rel).read_text()
             assert anch in txt, f"anchor not found in {rel}: {anch}"
@@ -601,7 +1106,6 @@ def main() -> int:
 
         for rep in range(3):
             for side, kp_bin in [("A", kprove_a_bin), ("B", kprove_b_bin)]:
-                # Apply 8 distinct valid edits (one per worktree)
                 edited_rels: list[str] = []
                 for wi in range(N_WT):
                     rel, anch, tmpl = div_targets[wi % len(div_targets)]
@@ -633,13 +1137,10 @@ def main() -> int:
                 flush=True,
             )
 
-        # Measure actual physical disk (du -sk) on all 8 worktrees + shared caches + local release outputs
         s3_disk: dict[str, dict[str, Any]] = {}
         for side in ["A", "B"]:
             wt_kib = sum(du_kib(wt) for wt in wt_dirs[side])
             rel_out_kib = sum(du_kib(wt / "aq_pilot/kova-out") for wt in wt_dirs[side])
-            kova_cache_kib = du_kib(wt_caches[side]["xdg"] / "kova/builds") + du_kib(wt_caches[side]["xdg"] / "kova/test") + du_kib(wt_caches[side]["xdg"] / "kova/reuse")
-            # Measure entire xdg minus symlinked deps (du -sk does not follow symlinks!)
             xdg_kib = du_kib(wt_caches[side]["xdg"])
             kprove_cache_kib = du_kib(wt_caches[side]["kcache"])
             s3_disk[side] = {
@@ -650,7 +1151,6 @@ def main() -> int:
                 "grand_total_mib": round((wt_kib + xdg_kib + kprove_cache_kib) / 1024.0, 2),
             }
 
-        # Stale-cache soundness check on worker 7: break postcondition, assert REFUTED (rc=1) for BOTH A & B!
         stale_check: dict[str, bool] = {}
         bad_send = orig_core_texts["core/src/send_guard.kova"].replace(
             "        return spend.units / UNITS_PER_CENT", "        return 0", 1
@@ -694,43 +1194,45 @@ def main() -> int:
         print("=== [4/4] Interleaved user-project release binary, certs & runtime benchmarks ===", flush=True)
         s4_root = ab_root / "suite4"
         s4_bins: dict[str, dict[str, Any]] = {}
-        for side, src_repo, kp_bin in [("A", repo_a, kprove_a_bin), ("B", LANG, kprove_b_bin)]:
+        for side, src_repo, kp_bin in [("A", repo_a, kprove_a_bin), ("B", repo_b, kprove_b_bin)]:
             sd = s4_root / side
             proj = copy_user_proj(sd / "ws", src_repo)
             xdg = make_isolated_xdg(sd)
             env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
             run_time_l(["kova", "build", "--release"], cwd=proj, env=env)
             aq_bin = proj / "kova-out/release/aq_pilot"
-            aq_sz, aq_txt = size_m_text(aq_bin)
+            aq_info = inspect_macho_binary(aq_bin)
 
-            # Build stage4_bench with kova_proved using kprove-cert-v4 emitted by kp_bin!
+            # Copy stage4_bench from the immutable snapshot B so both A & B prove identical inputs
             sb_dir = sd / "stage4_bench"
-            shutil.copytree(LANG / "bench/stage4_bench", sb_dir, ignore=shutil.ignore_patterns("kova-out"))
+            shutil.copytree(repo_b / "bench/stage4_bench", sb_dir, ignore=shutil.ignore_patterns("kova-out"))
             cert_path = sd / "stage4.kproof"
             run_time_l([str(kp_bin), "--package", "--no-cache", f"--emit-proof-cert={cert_path}", str(sb_dir)], env=env)
-            cert_lines = [ln for ln in cert_path.read_text().splitlines() if ln and not ln.startswith("@") and not ln.startswith("kprove-cert-")]
+            cert_info = inspect_proof_cert(cert_path, sb_dir)
             r_build = run_time_l(
-                [str(KOVA_PROVED), "build", "--release"],
+                [str(kova_proved_bin), "build", "--release"],
                 cwd=sb_dir,
                 env={**env, "KOVA_PROVED_CERT": str(cert_path), "KOVA_PROVED_LOG": "1"},
             )
             assert "kova-proved: verified cert" in r_build["stderr"], f"cert not verified on {side}: {r_build['stderr']}"
             sb_bin = sb_dir / "kova-out/release/stage4_bench"
-            sb_sz, sb_txt = size_m_text(sb_bin)
+            sb_info = inspect_macho_binary(sb_bin)
             s4_bins[side] = {
                 "aq_bin": aq_bin,
-                "aq_size_kib": round(aq_sz / 1024, 1),
-                "aq_text_kib": round(aq_txt / 1024, 1),
+                "aq_info": aq_info,
                 "sb_bin": sb_bin,
-                "sb_size_kib": round(sb_sz / 1024, 1),
-                "sb_text_kib": round(sb_txt / 1024, 1),
-                "cert_fn_count": len(cert_lines),
-                "cert_fns_sorted": sorted(ln.split("\t")[1] for ln in cert_lines),
+                "sb_info": sb_info,
+                "cert_info": cert_info,
             }
 
-        assert s4_bins["A"]["cert_fns_sorted"] == s4_bins["B"]["cert_fns_sorted"], (
-            f"Cert mismatch A={s4_bins['A']['cert_fns_sorted']} vs B={s4_bins['B']['cert_fns_sorted']}"
-        )
+        cert_parity = compare_proof_certs(s4_bins["A"]["cert_info"], s4_bins["B"]["cert_info"])
+        if not cert_parity["semantic_exact_match"]:
+            raise RuntimeError(
+                f"Proof certificate content digest mismatch: "
+                f"A={cert_parity['normalized_sha256']['A']} vs B={cert_parity['normalized_sha256']['B']}"
+            )
+        aq_bin_parity = compare_macho_binaries(s4_bins["A"]["aq_info"], s4_bins["B"]["aq_info"])
+        sb_bin_parity = compare_macho_binaries(s4_bins["A"]["sb_info"], s4_bins["B"]["sb_info"])
 
         # Interleaved 15-rep cold startup (stage4_bench no-args: pure binary load + exit 0)
         startup_run = {"A_ms": [], "B_ms": [], "A_rss": [], "B_rss": []}
@@ -748,41 +1250,31 @@ def main() -> int:
                 aq_run[f"{side}_ms"].append(r["wall_ms"])
                 aq_run[f"{side}_rss"].append(r["rss_mib"])
 
-        # Interleaved 7-rep representative runtime workloads (dot-simd, sum-simd, tightloop)
+        # Interleaved 1-warmup + 7-timed runtime workloads with per-run SHA-256 verification on EVERY run
         rt_runs: dict[str, dict[str, Any]] = {}
         for mode in ["dot-simd", "sum-simd", "tightloop"]:
-            ms_a, ms_b, rss_a, rss_b = [], [], [], []
-            out_a = out_b = ""
-            # 1 warmup each
-            for side in ["A", "B"]:
-                run_time_l([str(s4_bins[side]["sb_bin"]), mode])
-            for _ in range(7):
-                for side, l_ms, l_rss in [("A", ms_a, rss_a), ("B", ms_b, rss_b)]:
-                    r = run_time_l([str(s4_bins[side]["sb_bin"]), mode])
-                    l_ms.append(r["wall_ms"])
-                    l_rss.append(r["rss_mib"])
-                    if side == "A":
-                        out_a = r["stdout"].strip()
-                    else:
-                        out_b = r["stdout"].strip()
-            assert out_a == out_b and "unknown mode" not in out_a, f"runtime output mismatch in {mode}: A={out_a} vs B={out_b}"
-            rt_runs[mode] = {
-                "parity": f"bit-exact ({out_a})",
-                "wall_ms": {"A": summarize(ms_a), "B": summarize(ms_b), "delta_pct": pct_delta(statistics.median(ms_b), statistics.median(ms_a))},
-                "rss_mib": {"A": summarize(rss_a), "B": summarize(rss_b)},
-            }
+            rt_runs[mode] = run_verified_ab_benchmark(
+                mode_name=mode,
+                run_fn_a=lambda m=mode: run_time_l([str(s4_bins["A"]["sb_bin"]), m]),
+                run_fn_b=lambda m=mode: run_time_l([str(s4_bins["B"]["sb_bin"]), m]),
+                warmup_reps=1,
+                timed_reps=7,
+            )
             print(
                 f"  runtime {mode:10s}: A={rt_runs[mode]['wall_ms']['A']['p50']:6.2f}ms | "
-                f"B={rt_runs[mode]['wall_ms']['B']['p50']:6.2f}ms ({rt_runs[mode]['wall_ms']['delta_pct']:+.2f}%) | {rt_runs[mode]['parity']}",
+                f"B={rt_runs[mode]['wall_ms']['B']['p50']:6.2f}ms ({rt_runs[mode]['wall_ms']['delta_pct']:+.2f}%) | "
+                f"verified={rt_runs[mode]['total_runs_verified']} runs sha256={rt_runs[mode]['reference_stdout_sha256'][:16]}",
                 flush=True,
             )
 
         suite4 = {
-            "aq_pilot_bin_kib": {"A": s4_bins["A"]["aq_size_kib"], "B": s4_bins["B"]["aq_size_kib"], "delta_pct": pct_delta(s4_bins["B"]["aq_size_kib"], s4_bins["A"]["aq_size_kib"])},
-            "aq_pilot_text_kib": {"A": s4_bins["A"]["aq_text_kib"], "B": s4_bins["B"]["aq_text_kib"], "delta_pct": pct_delta(s4_bins["B"]["aq_text_kib"], s4_bins["A"]["aq_text_kib"])},
-            "stage4_bench_bin_kib": {"A": s4_bins["A"]["sb_size_kib"], "B": s4_bins["B"]["sb_size_kib"], "delta_pct": pct_delta(s4_bins["B"]["sb_size_kib"], s4_bins["A"]["sb_size_kib"])},
-            "stage4_bench_text_kib": {"A": s4_bins["A"]["sb_text_kib"], "B": s4_bins["B"]["sb_text_kib"], "delta_pct": pct_delta(s4_bins["B"]["sb_text_kib"], s4_bins["A"]["sb_text_kib"])},
-            "cert_parity": {"count_A": s4_bins["A"]["cert_fn_count"], "count_B": s4_bins["B"]["cert_fn_count"], "exact_match": True},
+            "aq_pilot_bin_kib": aq_bin_parity["bin_kib"],
+            "aq_pilot_text_kib": aq_bin_parity["text_kib"],
+            "aq_pilot_binary_parity": aq_bin_parity,
+            "stage4_bench_bin_kib": sb_bin_parity["bin_kib"],
+            "stage4_bench_text_kib": sb_bin_parity["text_kib"],
+            "stage4_bench_binary_parity": sb_bin_parity,
+            "cert_parity": cert_parity,
             "cold_startup_stage4_bench": {
                 "wall_ms": {"A": summarize(startup_run["A_ms"]), "B": summarize(startup_run["B_ms"]), "delta_pct": pct_delta(statistics.median(startup_run["B_ms"]), statistics.median(startup_run["A_ms"]))},
                 "rss_mib": {"A": summarize(startup_run["A_rss"]), "B": summarize(startup_run["B_rss"])},
@@ -796,11 +1288,27 @@ def main() -> int:
 
         report = {
             "meta": {
-                "rev_A": "5076129",
-                "rev_B": f"5076129+direct-vir (diff-sha256:{diff_hash})",
+                "rev_A": snaps["rev_a_full"],
+                "rev_A_input": snaps["rev_a_input"],
+                "rev_B": snaps["rev_b_full"],
+                "rev_B_input": snaps["rev_b_input"],
+                "rev_B_mode": snaps["rev_b_mode"],
+                "dirty": snaps["dirty"],
+                "dirty_diff_sha256": snaps["dirty_diff_sha256"],
+                "dirty_status_count": snaps["dirty_status_count"],
+                "diff_A_to_B_sha256": snaps["diff_a_to_b_sha256"],
                 "kova_version": kova_ver,
+                "kova_bin_path": kova_bin_path,
+                "kova_bin_sha256": kova_bin_sha256,
+                "kova_proved_bin_path": kova_proved_path,
+                "kova_proved_bin_sha256": kova_proved_sha256,
                 "z3_version": z3_ver,
+                "z3_bin_path": z3_bin_path,
+                "z3_bin_sha256": z3_bin_sha256,
                 "cvc5_version": cvc5_ver,
+                "cvc5_bin_path": cvc5_bin_path,
+                "cvc5_bin_sha256": cvc5_bin_sha256,
+                "input_digests": input_digests,
             },
             "suite0_kprove_toolchain": suite0,
             "suite1_regular_builds_tests": suite1,
@@ -808,16 +1316,11 @@ def main() -> int:
             "suite3_parallel_8_worktrees": suite3,
             "suite4_user_binary_and_runtime": suite4,
         }
-        OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-        OUT_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(f"=== COMPLETE: wrote {OUT_JSON} ===", flush=True)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"=== COMPLETE: wrote {args.out} ===", flush=True)
         return 0
     finally:
-        # Scoped cleanup: remove ONLY our detached repo_A worktree and temp dir (never git worktree prune!)
-        subprocess.run(
-            ["git", "-C", str(LANG), "worktree", "remove", "--force", str(repo_a)],
-            capture_output=True,
-        )
         shutil.rmtree(ab_root, ignore_errors=True)
 
 

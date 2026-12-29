@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-KPROVE="/Users/alex/Documents/lang/kprove/kova-out/release/kprove"
+KPROVE="${KPROVE_BIN:-/Users/alex/Documents/lang/kprove/kova-out/release/kprove}"
 
 echo "=== 1. Generate & build C++20 bridge (normal + sanitize) ==="
 python3 "$ROOT/kbind.py" \

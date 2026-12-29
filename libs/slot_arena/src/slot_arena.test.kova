@@ -11,12 +11,16 @@ test "slot_arena constants, generation wraparound, and SlotMeta helpers" {
     testing::expect(next_slot_gen(u32.MAX - 1) == u32.MAX)
     testing::expect(next_slot_gen(u32.MAX) == 1)
 
-    // SlotMeta.matches_handle
-    let m_live = SlotMeta{ gen: 3, occupied: true, next_free: SLOT_NONE }
-    let m_free = SlotMeta{ gen: 3, occupied: false, next_free: 1 }
-    testing::expect(m_live.matches_handle(SlotHandle{ index: 0, gen: 3 }))
-    testing::expect(!m_live.matches_handle(SlotHandle{ index: 0, gen: 2 }))
-    testing::expect(!m_free.matches_handle(SlotHandle{ index: 0, gen: 3 }))
+    // SlotMeta.matches_handle enforces owner_id, non-zero epoch, occupied, and gen
+    let m_live = SlotMeta{ owner_id: 7, epoch: 2, gen: 3, occupied: true, next_free: SLOT_NONE }
+    let m_free = SlotMeta{ owner_id: 7, epoch: 2, gen: 3, occupied: false, next_free: 1 }
+    let m_uninit = SlotMeta{ owner_id: 7, epoch: 0, gen: 3, occupied: true, next_free: SLOT_NONE }
+    testing::expect(m_live.matches_handle(SlotHandle{ owner_id: 7, epoch: 2, index: 0, gen: 3 }))
+    testing::expect(!m_live.matches_handle(SlotHandle{ owner_id: 7, epoch: 2, index: 0, gen: 2 }))
+    testing::expect(!m_live.matches_handle(SlotHandle{ owner_id: 7, epoch: 1, index: 0, gen: 3 }))
+    testing::expect(!m_live.matches_handle(SlotHandle{ owner_id: 8, epoch: 2, index: 0, gen: 3 }))
+    testing::expect(!m_free.matches_handle(SlotHandle{ owner_id: 7, epoch: 2, index: 0, gen: 3 }))
+    testing::expect(!m_uninit.matches_handle(SlotHandle{ owner_id: 7, epoch: 0, index: 0, gen: 3 }))
 }
 
 test "slot_arena full alloc, lookup, ABA-safe free, reuse, and wraparound lifecycle" {
@@ -24,95 +28,175 @@ test "slot_arena full alloc, lookup, ABA-safe free, reuse, and wraparound lifecy
     var occ: [4]bool = [4]bool.filled(true)
     var nxt: [4]u32 = [4]u32.filled(0)
 
-    var free_head: u32 = init_slot_table(mut gens[0..], mut occ[0..], mut nxt[0..])
-    var live: usize = 0
-    testing::expect(free_head == 0)
+    var st: SlotTableState = SlotTableState.new(42)
+    testing::expect(
+        st.owner_id == 42 && st.epoch == 0 && st.free_head == SLOT_NONE && st.live_count == 0,
+    )
+
+    // Uninitialized table (epoch == 0) rejects alloc cleanly.
+    testing::expect(st->slot_alloc(gens[0..], mut occ[0..], nxt[0..]) == null)
+
+    let init_head: u32 = st->init_slot_table(mut gens[0..], mut occ[0..], mut nxt[0..])
+    testing::expect(init_head == 0 && st.free_head == 0 && st.epoch == 1 && st.live_count == 0)
     testing::expect(gens[0] == 1 && gens[1] == 1 && gens[2] == 1 && gens[3] == 1)
     testing::expect(!occ[0] && !occ[1] && !occ[2] && !occ[3])
     testing::expect(nxt[0] == 1 && nxt[1] == 2 && nxt[2] == 3 && nxt[3] == SLOT_NONE)
 
     // Snapshot inspection via slot_meta_at
     testing::expect(
-        slot_meta_at(gens[0..], occ[0..], nxt[0..], 0)
-        == SlotMeta{ gen: 1, occupied: false, next_free: 1 },
+        st.slot_meta_at(gens[0..], occ[0..], nxt[0..], 0)
+        == SlotMeta{ owner_id: 42, epoch: 1, gen: 1, occupied: false, next_free: 1 },
     )
     testing::expect(
-        slot_meta_at(gens[0..], occ[0..], nxt[0..], 3)
-        == SlotMeta{ gen: 1, occupied: false, next_free: SLOT_NONE },
+        st.slot_meta_at(gens[0..], occ[0..], nxt[0..], 3)
+        == SlotMeta{ owner_id: 42, epoch: 1, gen: 1, occupied: false, next_free: SLOT_NONE },
     )
-    testing::expect(slot_meta_at(gens[0..], occ[0..], nxt[0..], 4) == null)
+    testing::expect(st.slot_meta_at(gens[0..], occ[0..], nxt[0..], 4) == null)
 
     // Allocate all 4 slots
-    let h0_opt: ?SlotHandle = slot_alloc(gens[0..], mut occ[0..], nxt[0..], mut free_head, mut live)
-    let h1_opt: ?SlotHandle = slot_alloc(gens[0..], mut occ[0..], nxt[0..], mut free_head, mut live)
-    let h2_opt: ?SlotHandle = slot_alloc(gens[0..], mut occ[0..], nxt[0..], mut free_head, mut live)
-    let h3_opt: ?SlotHandle = slot_alloc(gens[0..], mut occ[0..], nxt[0..], mut free_head, mut live)
-    testing::expect(h0_opt == SlotHandle{ index: 0, gen: 1 })
-    testing::expect(h1_opt == SlotHandle{ index: 1, gen: 1 })
-    testing::expect(h2_opt == SlotHandle{ index: 2, gen: 1 })
-    testing::expect(h3_opt == SlotHandle{ index: 3, gen: 1 })
-    testing::expect(live == 4)
-    testing::expect(free_head == SLOT_NONE)
+    let h0_opt: ?SlotHandle = st->slot_alloc(gens[0..], mut occ[0..], nxt[0..])
+    let h1_opt: ?SlotHandle = st->slot_alloc(gens[0..], mut occ[0..], nxt[0..])
+    let h2_opt: ?SlotHandle = st->slot_alloc(gens[0..], mut occ[0..], nxt[0..])
+    let h3_opt: ?SlotHandle = st->slot_alloc(gens[0..], mut occ[0..], nxt[0..])
+    testing::expect(h0_opt == SlotHandle{ owner_id: 42, epoch: 1, index: 0, gen: 1 })
+    testing::expect(h1_opt == SlotHandle{ owner_id: 42, epoch: 1, index: 1, gen: 1 })
+    testing::expect(h2_opt == SlotHandle{ owner_id: 42, epoch: 1, index: 2, gen: 1 })
+    testing::expect(h3_opt == SlotHandle{ owner_id: 42, epoch: 1, index: 3, gen: 1 })
+    testing::expect(st.live_count == 4 && st.free_head == SLOT_NONE)
 
     // Table full -> alloc returns null leaving state untouched
-    testing::expect(slot_alloc(gens[0..], mut occ[0..], nxt[0..], mut free_head, mut live) == null)
-    testing::expect(live == 4 && free_head == SLOT_NONE)
+    testing::expect(st->slot_alloc(gens[0..], mut occ[0..], nxt[0..]) == null)
+    testing::expect(st.live_count == 4 && st.free_head == SLOT_NONE)
 
     // Lookup and validity checks
-    let h1 = SlotHandle{ index: 1, gen: 1 }
-    let h2 = SlotHandle{ index: 2, gen: 1 }
-    testing::expect(h1.is_valid_in(gens[0..], occ[0..]))
-    testing::expect(slot_lookup_index(gens[0..], occ[0..], h1) == 1)
-    testing::expect(slot_lookup_index(gens[0..], occ[0..], SlotHandle{ index: 1, gen: 9 }) == null)
-    testing::expect(slot_lookup_index(gens[0..], occ[0..], SlotHandle{ index: 4, gen: 1 }) == null)
-
-    // Free slot 1 -> generation bumps 1 -> 2, free_head = 1, live = 3
+    let h1 = SlotHandle{ owner_id: 42, epoch: 1, index: 1, gen: 1 }
+    let h2 = SlotHandle{ owner_id: 42, epoch: 1, index: 2, gen: 1 }
+    testing::expect(h1.is_valid_in(st, gens[0..], occ[0..]))
+    testing::expect(h1.is_alive(st, gens[0..], occ[0..]))
+    testing::expect(st.slot_lookup_index(gens[0..], occ[0..], h1) == 1)
     testing::expect(
-        slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], mut free_head, mut live, h1),
+        st.slot_lookup_index(
+            gens[0..],
+            occ[0..],
+            SlotHandle{ owner_id: 42, epoch: 1, index: 1, gen: 9 },
+        )
+        == null,
     )
-    testing::expect(live == 3)
-    testing::expect(free_head == 1)
+    testing::expect(
+        st.slot_lookup_index(
+            gens[0..],
+            occ[0..],
+            SlotHandle{ owner_id: 42, epoch: 1, index: 4, gen: 1 },
+        )
+        == null,
+    )
+
+    // Free slot 1 -> generation bumps 1 -> 2, free_head = 1, live_count = 3
+    testing::expect(st->slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], h1))
+    testing::expect(st.live_count == 3 && st.free_head == 1)
     testing::expect(!occ[1] && gens[1] == 2 && nxt[1] == SLOT_NONE)
-    testing::expect(!h1.is_valid_in(gens[0..], occ[0..]))
-    testing::expect(slot_lookup_index(gens[0..], occ[0..], h1) == null)
+    testing::expect(!h1.is_valid_in(st, gens[0..], occ[0..]))
+    testing::expect(st.slot_lookup_index(gens[0..], occ[0..], h1) == null)
 
     // Double-free of h1 is rejected without changing anything
-    testing::expect(
-        !slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], mut free_head, mut live, h1),
-    )
-    testing::expect(live == 3 && free_head == 1 && gens[1] == 2)
+    testing::expect(!st->slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], h1))
+    testing::expect(st.live_count == 3 && st.free_head == 1 && gens[1] == 2)
 
     // Re-allocate pops slot 1 with generation 2 (ABA protection!)
-    let h1_new_opt: ?SlotHandle = slot_alloc(
-        gens[0..],
-        mut occ[0..],
-        nxt[0..],
-        mut free_head,
-        mut live,
-    )
-    testing::expect(h1_new_opt == SlotHandle{ index: 1, gen: 2 })
-    testing::expect(live == 4 && free_head == SLOT_NONE)
+    let h1_new_opt: ?SlotHandle = st->slot_alloc(gens[0..], mut occ[0..], nxt[0..])
+    testing::expect(h1_new_opt == SlotHandle{ owner_id: 42, epoch: 1, index: 1, gen: 2 })
+    testing::expect(st.live_count == 4 && st.free_head == SLOT_NONE)
 
     // Stale handle h1 (gen=1) CANNOT look up or free the new occupant (gen=2)!
-    testing::expect(!h1.is_valid_in(gens[0..], occ[0..]))
-    testing::expect(slot_lookup_index(gens[0..], occ[0..], h1) == null)
-    testing::expect(
-        !slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], mut free_head, mut live, h1),
-    )
-    testing::expect(occ[1] && gens[1] == 2 && live == 4)
+    testing::expect(!h1.is_valid_in(st, gens[0..], occ[0..]))
+    testing::expect(st.slot_lookup_index(gens[0..], occ[0..], h1) == null)
+    testing::expect(!st->slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], h1))
+    testing::expect(occ[1] && gens[1] == 2 && st.live_count == 4)
 
     // New handle succeeds and wraps u32.MAX -> 1 on free
-    let h1_new = SlotHandle{ index: 1, gen: 2 }
-    testing::expect(h1_new.is_valid_in(gens[0..], occ[0..]))
-    testing::expect(slot_lookup_index(gens[0..], occ[0..], h1_new) == 1)
+    let h1_new = SlotHandle{ owner_id: 42, epoch: 1, index: 1, gen: 2 }
+    testing::expect(h1_new.is_valid_in(st, gens[0..], occ[0..]))
+    testing::expect(st.slot_lookup_index(gens[0..], occ[0..], h1_new) == 1)
     gens[2] = u32.MAX
-    let h2_max = SlotHandle{ index: 2, gen: u32.MAX }
+    let h2_max = SlotHandle{ owner_id: 42, epoch: 1, index: 2, gen: u32.MAX }
+    testing::expect(st->slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], h2_max))
+    testing::expect(gens[2] == 1 && !occ[2] && st.free_head == 2 && st.live_count == 3)
+    testing::expect(!h2.is_valid_in(st, gens[0..], occ[0..]))
+    testing::expect(!h2_max.is_valid_in(st, gens[0..], occ[0..]))
+}
+
+test "slot_arena reset/reinit bumps epoch and permanently invalidates prior-epoch and cross-table handles" {
+    var gens_a: [4]u32 = [4]u32.filled(0)
+    var occ_a: [4]bool = [4]bool.filled(false)
+    var nxt_a: [4]u32 = [4]u32.filled(0)
+    var st_a: SlotTableState = SlotTableState.new(100)
+
+    testing::expect(st_a->init_slot_table(mut gens_a[0..], mut occ_a[0..], mut nxt_a[0..]) == 0)
+    testing::expect(st_a.epoch == 1)
+
+    // Allocate slot 0 in epoch 1 -> (owner=100, epoch=1, index=0, gen=1)
+    let old_h_opt: ?SlotHandle = st_a->slot_alloc(gens_a[0..], mut occ_a[0..], nxt_a[0..])
+    testing::expect(old_h_opt == SlotHandle{ owner_id: 100, epoch: 1, index: 0, gen: 1 })
+    let old_h = SlotHandle{ owner_id: 100, epoch: 1, index: 0, gen: 1 }
+    testing::expect(old_h.is_alive(st_a, gens_a[0..], occ_a[0..]))
+
+    // Reset/reinit table -> bumps epoch 1 -> 2 and resets gens[0] back to 1!
+    testing::expect(st_a->reset_slot_table(mut gens_a[0..], mut occ_a[0..], mut nxt_a[0..]) == 0)
+    testing::expect(st_a.epoch == 2 && st_a.live_count == 0 && st_a.free_head == 0)
+
+    // Reallocate slot 0 in epoch 2 -> same (index=0, gen=1) but epoch=2!
+    let new_h_opt: ?SlotHandle = st_a->slot_alloc(gens_a[0..], mut occ_a[0..], nxt_a[0..])
+    testing::expect(new_h_opt == SlotHandle{ owner_id: 100, epoch: 2, index: 0, gen: 1 })
+    let new_h = SlotHandle{ owner_id: 100, epoch: 2, index: 0, gen: 1 }
+
+    // Prior-epoch handle old_h MUST be rejected by is_valid_in, is_alive, lookup, meta, and free!
+    testing::expect(!old_h.is_valid_in(st_a, gens_a[0..], occ_a[0..]))
+    testing::expect(!old_h.is_alive(st_a, gens_a[0..], occ_a[0..]))
+    testing::expect(st_a.slot_lookup_index(gens_a[0..], occ_a[0..], old_h) == null)
+    let m0_opt: ?SlotMeta = st_a.slot_meta_at(gens_a[0..], occ_a[0..], nxt_a[0..], 0)
+    testing::expect(m0_opt != null && !m0_opt.matches_handle(old_h) && m0_opt.matches_handle(new_h))
+    testing::expect(!st_a->slot_free(mut gens_a[0..], mut occ_a[0..], mut nxt_a[0..], old_h))
+    // New occupant in epoch 2 remains untouched and valid!
+    testing::expect(occ_a[0] && gens_a[0] == 1 && st_a.live_count == 1)
+    testing::expect(new_h.is_alive(st_a, gens_a[0..], occ_a[0..]))
+
+    // Exercise machine-checked reset invalidation helper across epoch 2 -> 3.
     testing::expect(
-        slot_free(mut gens[0..], mut occ[0..], mut nxt[0..], mut free_head, mut live, h2_max),
+        st_a->verify_prior_epoch_rejected_after_reset(
+            mut gens_a[0..],
+            mut occ_a[0..],
+            mut nxt_a[0..],
+            new_h,
+        ),
     )
-    testing::expect(gens[2] == 1 && !occ[2] && free_head == 2 && live == 3)
-    testing::expect(!h2.is_valid_in(gens[0..], occ[0..]))
-    testing::expect(!h2_max.is_valid_in(gens[0..], occ[0..]))
+    testing::expect(st_a.epoch == 3 && occ_a[0] && st_a.live_count == 1)
+
+    // Cross-table isolation: Table B (owner=200) handle cannot access or free Table A (owner=100).
+    var gens_b: [4]u32 = [4]u32.filled(0)
+    var occ_b: [4]bool = [4]bool.filled(false)
+    var nxt_b: [4]u32 = [4]u32.filled(0)
+    var st_b = SlotTableState{ owner_id: 200, epoch: 2, free_head: SLOT_NONE, live_count: 0 }
+    testing::expect(st_b->init_slot_table(mut gens_b[0..], mut occ_b[0..], mut nxt_b[0..]) == 0)
+    testing::expect(st_b.epoch == 3)
+    let hb_opt: ?SlotHandle = st_b->slot_alloc(gens_b[0..], mut occ_b[0..], nxt_b[0..])
+    testing::expect(hb_opt == SlotHandle{ owner_id: 200, epoch: 3, index: 0, gen: 1 })
+    let hb = SlotHandle{ owner_id: 200, epoch: 3, index: 0, gen: 1 }
+    testing::expect(!hb.is_valid_in(st_a, gens_a[0..], occ_a[0..]))
+    testing::expect(st_a.slot_lookup_index(gens_a[0..], occ_a[0..], hb) == null)
+    testing::expect(!st_a->slot_free(mut gens_a[0..], mut occ_a[0..], mut nxt_a[0..], hb))
+    testing::expect(occ_a[0] && st_a.live_count == 1)
+
+    // Epoch exhaustion guard at u64.MAX refuses reset rather than wrapping epoch.
+    var st_max = SlotTableState{
+        owner_id: 300,
+        epoch: u64.MAX,
+        free_head: SLOT_NONE,
+        live_count: 0,
+    }
+    testing::expect(
+        st_max->reset_slot_table(mut gens_b[0..], mut occ_b[0..], mut nxt_b[0..]) == SLOT_NONE,
+    )
+    testing::expect(st_max.epoch == u64.MAX)
 }
 
 test "slot_arena defensive bounds, empty/mismatched slices, and corrupted freelist" {
@@ -122,57 +206,57 @@ test "slot_arena defensive bounds, empty/mismatched slices, and corrupted freeli
     var g2: [2]u32 = [2]u32.filled(0)
     var o2: [2]bool = [2]bool.filled(false)
     var n2: [2]u32 = [2]u32.filled(0)
+    var st: SlotTableState = SlotTableState.new(9)
 
-    // Empty slices -> SLOT_NONE
-    testing::expect(init_slot_table(mut g1[0..<0], mut o1[0..<0], mut n1[0..<0]) == SLOT_NONE)
+    // Empty slices -> SLOT_NONE (epoch unchanged at 0)
+    testing::expect(st->init_slot_table(mut g1[0..<0], mut o1[0..<0], mut n1[0..<0]) == SLOT_NONE)
+    testing::expect(st.epoch == 0)
     // Mismatched lengths -> SLOT_NONE
-    testing::expect(init_slot_table(mut g1[0..], mut o2[0..], mut n1[0..]) == SLOT_NONE)
-    testing::expect(init_slot_table(mut g1[0..], mut o1[0..], mut n2[0..]) == SLOT_NONE)
+    testing::expect(st->init_slot_table(mut g1[0..], mut o2[0..], mut n1[0..]) == SLOT_NONE)
+    testing::expect(st->init_slot_table(mut g1[0..], mut o1[0..], mut n2[0..]) == SLOT_NONE)
     // Single-slot table initializes cleanly
-    testing::expect(init_slot_table(mut g1[0..], mut o1[0..], mut n1[0..]) == 0)
-    testing::expect(g1[0] == 1 && !o1[0] && n1[0] == SLOT_NONE)
+    testing::expect(st->init_slot_table(mut g1[0..], mut o1[0..], mut n1[0..]) == 0)
+    testing::expect(st.epoch == 1 && g1[0] == 1 && !o1[0] && n1[0] == SLOT_NONE)
 
     // Corrupted free_head pointing out-of-bounds or to an already occupied slot
-    var fh: u32 = 5
-    var live: usize = usize.MAX
-    testing::expect(slot_alloc(g1[0..], mut o1[0..], n1[0..], mut fh, mut live) == null)
-    testing::expect(fh == 5 && live == usize.MAX)
+    st.free_head = 5
+    st.live_count = usize.MAX
+    testing::expect(st->slot_alloc(g1[0..], mut o1[0..], n1[0..]) == null)
+    testing::expect(st.free_head == 5 && st.live_count == usize.MAX)
 
-    fh = 0
-    let h_sat: ?SlotHandle = slot_alloc(g1[0..], mut o1[0..], n1[0..], mut fh, mut live)
-    testing::expect(h_sat == SlotHandle{ index: 0, gen: 1 })
-    testing::expect(live == usize.MAX)
+    st.free_head = 0
+    let h_sat: ?SlotHandle = st->slot_alloc(g1[0..], mut o1[0..], n1[0..])
+    testing::expect(h_sat == SlotHandle{ owner_id: 9, epoch: 1, index: 0, gen: 1 })
+    testing::expect(st.live_count == usize.MAX)
     // Corrupted freelist pointing back to occupied slot 0 is rejected cleanly
-    fh = 0
-    testing::expect(slot_alloc(g1[0..], mut o1[0..], n1[0..], mut fh, mut live) == null)
-    testing::expect(fh == 0)
+    st.free_head = 0
+    testing::expect(st->slot_alloc(g1[0..], mut o1[0..], n1[0..]) == null)
+    testing::expect(st.free_head == 0)
 
     // live_count == 0 saturates safely on free
-    var live_zero: usize = 0
+    st.live_count = 0
     testing::expect(
-        slot_free(
+        st->slot_free(
             mut g1[0..],
             mut o1[0..],
             mut n1[0..],
-            mut fh,
-            mut live_zero,
-            SlotHandle{ index: 0, gen: 1 },
+            SlotHandle{ owner_id: 9, epoch: 1, index: 0, gen: 1 },
         ),
     )
-    testing::expect(live_zero == 0 && !o1[0] && g1[0] == 2)
+    testing::expect(st.live_count == 0 && !o1[0] && g1[0] == 2)
 
     // Mismatched slice lengths rejected safely on alloc, free, lookup, and meta_at
-    testing::expect(slot_alloc(g2[0..], mut o1[0..], n2[0..], mut fh, mut live_zero) == null)
+    testing::expect(st->slot_alloc(g2[0..], mut o1[0..], n2[0..]) == null)
     testing::expect(
-        !slot_free(
+        !st->slot_free(
             mut g2[0..],
             mut o1[0..],
             mut n2[0..],
-            mut fh,
-            mut live_zero,
-            SlotHandle{ index: 0, gen: 1 },
+            SlotHandle{ owner_id: 9, epoch: 1, index: 0, gen: 1 },
         ),
     )
-    testing::expect(slot_meta_at(g2[0..], o1[0..], n2[0..], 1) == null)
-    testing::expect(!(SlotHandle{ index: 1, gen: 1 }).is_valid_in(g2[0..], o1[0..]))
+    testing::expect(st.slot_meta_at(g2[0..], o1[0..], n2[0..], 1) == null)
+    testing::expect(
+        !(SlotHandle{ owner_id: 9, epoch: 1, index: 1, gen: 1 }).is_valid_in(st, g2[0..], o1[0..]),
+    )
 }

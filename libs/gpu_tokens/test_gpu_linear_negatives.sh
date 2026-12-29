@@ -2,8 +2,11 @@
 set -euo pipefail
 
 PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
-KPROVE="${KPROVE:-/Users/alex/Documents/lang/kprove/kova-out/release/kprove}"
+KPROVE="${KPROVE:-/tmp/aq_r1r2_bin/kprove}"
 
+if [ ! -x "$KPROVE" ]; then
+    KPROVE="/Users/alex/Documents/lang/kprove/kova-out/release/kprove"
+fi
 if [ ! -x "$KPROVE" ]; then
     echo "FAIL: kprove binary not found or not executable at $KPROVE" >&2
     exit 1
@@ -58,6 +61,35 @@ run_negative_case() {
     echo "PASS [$case_name]: kprove rejected with [must-consume] ($expected_substr)"
 }
 
+run_type_negative_case() {
+    local case_name="$1"
+    local expected_substr="$2"
+    local snippet_code="$3"
+
+    local case_dir="$TMP_ROOT/$case_name"
+    mkdir -p "$case_dir/src"
+    cp "$PKG_DIR/kova.toml" "$case_dir/kova.toml"
+    cp "$PKG_DIR/src/frame_ring.kova" "$case_dir/src/frame_ring.kova"
+    cp "$PKG_DIR/src/gpu_tokens.kova" "$case_dir/src/gpu_tokens.kova"
+    printf '%s\n' "$snippet_code" > "$case_dir/src/neg_type_case.kova"
+
+    local out=""
+    local rc=0
+    out="$(cd "$case_dir" && kova check --release 2>&1)" || rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL [$case_name]: expected kova check --release to REJECT ill-typed transition, but it exited 0!" >&2
+        echo "$out" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -Fq "$expected_substr"; then
+        echo "FAIL [$case_name]: missing expected type error substring: $expected_substr" >&2
+        echo "$out" >&2
+        exit 1
+    fi
+    echo "PASS [$case_name]: kova type checker rejected invalid typestate call ($expected_substr)"
+}
+
 # 1. Leaking RenderPassToken (forgetting end_render_pass before return)
 run_negative_case \
     "01_leak_render_pass" \
@@ -65,23 +97,23 @@ run_negative_case \
 'pub fn (ring: mut FrameRingState)->neg_leak_render_pass() u64!GpuError {
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
     var pass: RenderPassToken = cmd.begin_render_pass()
-    pass->record_draw(3)
-    return cmd.commit_command_buffer()
+    pass = pass.draw(3)
+    return pass.cmd_id
 }'
 
-# 2. Leaking CommandBufferToken on early `if err { return ... }` branch (forgetting abort_command_buffer)
+# 2. Leaking CommandBufferToken on early `if err { return ... }` branch (forgetting abort_frame)
 run_negative_case \
     "02_leak_cmd_early_return" \
-    "drops unconsumed \`//@ must_consume\` resource \`cmd\` of type \`CommandBufferToken\`" \
-'pub fn (ring: mut FrameRingState)->neg_leak_cmd_early_return(err: bool) u64!GpuError {
+    "drops unconsumed \`//@ must_consume\` resource \`cmd2\` of type \`CommandBufferToken\`" \
+'pub fn (ring: mut FrameRingState)->neg_leak_cmd_early_return(err: bool) FrameCompletionReceipt!GpuError {
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
     var pass: RenderPassToken = cmd.begin_render_pass()
-    pass->record_draw(3)
-    pass.end_render_pass()
+    pass = pass.draw(3)
+    let cmd2: CommandBufferToken = pass.end_render_pass()
     if err {
         return GpuError.EncodingFailed
     }
-    return cmd.commit_command_buffer()
+    return cmd2.commit_command_buffer()
 }'
 
 # 3. Double-consuming CommandBufferToken (`commit_command_buffer` called twice)
@@ -90,12 +122,12 @@ run_negative_case \
     "\`cmd: CommandBufferToken\` cannot be consumed twice" \
 'pub fn (ring: mut FrameRingState)->neg_double_consume_cmd() u64!GpuError {
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
-    let id1: u64 = cmd.commit_command_buffer()
-    let id2: u64 = cmd.commit_command_buffer()
-    if id1 == id2 {
-        return id1
+    let r1: FrameCompletionReceipt = cmd.commit_command_buffer()
+    let r2: FrameCompletionReceipt = cmd.commit_command_buffer()
+    if r1.frame_seq == r2.frame_seq {
+        return r1.frame_seq
     }
-    return id2
+    return r2.frame_seq
 }'
 
 # 4. Discarding the return value of `begin_render_pass`
@@ -105,14 +137,14 @@ run_negative_case \
 'pub fn (ring: mut FrameRingState)->neg_discard_begin_render_pass() u64!GpuError {
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
     cmd.begin_render_pass()
-    return cmd.commit_command_buffer()
+    return 0
 }'
 
 # 5. Leaking CommandBufferToken across a `try` error exit
 run_negative_case \
     "05_leak_cmd_on_try_exit" \
     "\`try\` error exit drops unconsumed \`//@ must_consume\` resource \`cmd\` of type \`CommandBufferToken\`" \
-'pub fn (ring: mut FrameRingState)->neg_leak_cmd_on_try_exit(req_bytes: usize) u64!GpuError {
+'pub fn (ring: mut FrameRingState)->neg_leak_cmd_on_try_exit(req_bytes: usize) FrameCompletionReceipt!GpuError {
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
     let buf: GpuBufferHandle = try GpuBufferHandle.new(cmd.id, req_bytes)
     if buf.is_active() {
@@ -121,4 +153,83 @@ run_negative_case \
     return cmd.commit_command_buffer()
 }'
 
-echo "ALL 5 GPU LINEAR NEGATIVE CHECKS PASSED"
+# 6. R1-26: Committing CommandBufferToken while RenderPassToken is still active
+run_negative_case \
+    "06_commit_while_pass_active" \
+    "\`cmd: CommandBufferToken\` cannot be consumed twice" \
+'pub fn (ring: mut FrameRingState)->neg_commit_while_pass_active() FrameCompletionReceipt!GpuError {
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    var pass: RenderPassToken = cmd.begin_render_pass()
+    pass = pass.draw(3)
+    let rec: FrameCompletionReceipt = cmd.commit_command_buffer()
+    let cmd2: CommandBufferToken = pass.end_render_pass()
+    try cmd2.abort_frame(mut ring)
+    return rec
+}'
+
+# 7. R1-26: Drawing on RenderPassToken after end_render_pass + commit_command_buffer
+run_negative_case \
+    "07_draw_after_commit" \
+    "\`pass: RenderPassToken\` cannot be consumed twice" \
+'pub fn (ring: mut FrameRingState)->neg_draw_after_commit() FrameCompletionReceipt!GpuError {
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    var pass: RenderPassToken = cmd.begin_render_pass()
+    pass = pass.draw(3)
+    let cmd2: CommandBufferToken = pass.end_render_pass()
+    let rec: FrameCompletionReceipt = cmd2.commit_command_buffer()
+    let pass_bad: RenderPassToken = pass.draw(6)
+    let cmd3: CommandBufferToken = pass_bad.end_render_pass()
+    try cmd3.abort_frame(mut ring)
+    return rec
+}'
+
+# 8. R1-26: Opening a new render pass on a CommandBufferToken after commit_command_buffer
+run_negative_case \
+    "08_begin_pass_after_commit" \
+    "\`cmd2: CommandBufferToken\` cannot be consumed twice" \
+'pub fn (ring: mut FrameRingState)->neg_begin_pass_after_commit() FrameCompletionReceipt!GpuError {
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    var pass: RenderPassToken = cmd.begin_render_pass()
+    pass = pass.draw(3)
+    let cmd2: CommandBufferToken = pass.end_render_pass()
+    let rec: FrameCompletionReceipt = cmd2.commit_command_buffer()
+    let pass2: RenderPassToken = cmd2.begin_render_pass()
+    let cmd3: CommandBufferToken = pass2.end_render_pass()
+    try cmd3.abort_frame(mut ring)
+    return rec
+}'
+
+# 9. R1-26: Aborting CommandBufferToken while RenderPassToken is still active
+run_negative_case \
+    "09_abort_while_pass_active" \
+    "\`cmd: CommandBufferToken\` cannot be consumed twice" \
+'pub fn (ring: mut FrameRingState)->neg_abort_while_pass_active() !GpuError {
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    var pass: RenderPassToken = cmd.begin_render_pass()
+    pass = pass.draw(3)
+    try cmd.abort_frame(mut ring)
+    let cmd2: CommandBufferToken = pass.end_render_pass()
+    try cmd2.abort_frame(mut ring)
+}'
+
+# 10. R1-26 Type-system check: cannot call `draw` directly on CommandBufferToken
+run_type_negative_case \
+    "10_type_draw_on_cmd" \
+    "\`CommandBufferToken\` has no function \`draw\`" \
+'pub fn (ring: mut FrameRingState)->neg_type_draw_on_cmd() FrameCompletionReceipt!GpuError {
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    let _bad = cmd.draw(3)
+    return cmd.commit_command_buffer()
+}'
+
+# 11. R1-26 Type-system check: cannot call `commit_command_buffer` directly on RenderPassToken
+run_type_negative_case \
+    "11_type_commit_on_pass" \
+    "\`RenderPassToken\` has no function \`commit_command_buffer\`" \
+'pub fn (ring: mut FrameRingState)->neg_type_commit_on_pass() FrameCompletionReceipt!GpuError {
+    let cmd: CommandBufferToken = try ring->begin_command_buffer()
+    let pass: RenderPassToken = cmd.begin_render_pass()
+    return pass.commit_command_buffer()
+}'
+
+echo "ALL 11 GPU LINEAR & TYPESTATE NEGATIVE CHECKS PASSED"

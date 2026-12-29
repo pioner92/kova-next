@@ -378,6 +378,7 @@ mod ffi {
 
         pub fn aq_bridge_utf8_incomplete_tail_len(bs: *const u8, bs_len: usize) -> usize;
         pub fn aq_bridge_is_combining_accent_cp(cp: u32) -> bool;
+        pub fn aq_bridge_is_unicode_alnum_cp(cp: u32) -> bool;
         pub fn aq_bridge_fold_ascii_lower_into(
             src: *const u8,
             src_len: usize,
@@ -2770,15 +2771,19 @@ fn decode_valid_json_key(raw: &[u8], start: usize, end_excl: usize) -> String {
     let mut i = start + 1;
     let body_end = end_excl - 1;
     while i < body_end {
-        let b = raw[i];
-        if b != b'\\' {
-            let s = std::str::from_utf8(&raw[i..body_end]).unwrap_or("");
-            if let Some(ch) = s.chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
+        if raw[i] != b'\\' {
+            // Consume the entire contiguous unescaped UTF-8 slice in one O(len) pass.
+            let seg_len = raw[i..body_end]
+                .iter()
+                .position(|&c| c == b'\\')
+                .unwrap_or(body_end - i);
+            let seg = &raw[i..i + seg_len];
+            if let Ok(s) = std::str::from_utf8(seg) {
+                out.push_str(s);
             } else {
-                i += 1;
+                out.push_str(&String::from_utf8_lossy(seg));
             }
+            i += seg_len;
             continue;
         }
         let esc = raw[i + 1];
@@ -2835,6 +2840,22 @@ fn decode_valid_json_key(raw: &[u8], start: usize, end_excl: usize) -> String {
         }
     }
     out
+}
+
+/// Scans an RFC 8259 JSON string at `raw[start]` with strict RFC 3629 UTF-8 validation.
+/// Returns `Some(next_index_after_closing_quote)` on valid string, or `None` on invalid JSON/UTF-8.
+pub fn json_scan_string_end(raw: &[u8], start: usize) -> Option<usize> {
+    let mut next_buf = [0usize; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_json_scan_string_end(
+            raw.as_ptr(),
+            raw.len(),
+            start,
+            next_buf.as_mut_ptr(),
+            1,
+        )
+    };
+    ok.then_some(next_buf[0])
 }
 
 /// Strict RFC 8259 duplicate-JSON-key rejection driven by Z3+cvc5-proved Kova `json_guard`
@@ -3051,14 +3072,16 @@ pub enum SseLineKind {
     Unknown = 6,
 }
 
+/// Canonical `ScopeKind` wire tags matching `aq_core/canonical_tags.kova` and
+/// `crates/core/src/scopes.rs::ScopeKind`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingScopeKind {
     Global = 0,
     Folder = 1,
     Project = 2,
-    Agent = 3,
-    Role = 4,
+    Role = 3,
+    Agent = 4,
     Task = 5,
 }
 
@@ -3497,6 +3520,11 @@ pub fn utf8_incomplete_tail_len(bs: &[u8]) -> usize {
 /// Combining-diacritical accent code point check (`text_scan::is_combining_accent_cp`).
 pub fn is_combining_accent_cp(cp: u32) -> bool {
     unsafe { ffi::aq_bridge_is_combining_accent_cp(cp) }
+}
+
+/// Exact Unicode 17.0 `char::is_alphanumeric()` check (`text_scan::is_unicode_alnum_cp`).
+pub fn is_unicode_alnum_cp(cp: u32) -> bool {
+    unsafe { ffi::aq_bridge_is_unicode_alnum_cp(cp) }
 }
 
 /// Zero-allocation ASCII lowercase fold into `out` (`text_scan::fold_ascii_lower_into`).
@@ -4559,10 +4587,11 @@ pub enum NoteScopeKindTag {
     Assistant = 4,
 }
 
-/// Projects `NoteScopeKind` to `ScopeKind` tag (`Some(0..=3)` or `None` for `Assistant`).
+/// Projects `NoteScopeKind` to canonical `ScopeKind` tag
+/// (`Some(0=Global | 1=Folder | 2=Project | 4=Agent)` or `None` for `Assistant`).
 pub fn note_scope_kind_to_scope_tag(kind: NoteScopeKindTag) -> Option<u8> {
     let tag = unsafe { ffi::aq_bridge_note_scope_kind_to_scope_tag(kind as u8) };
-    (tag <= 3).then_some(tag)
+    (tag <= 5).then_some(tag)
 }
 
 /// LB-68 / AG-238 `NoteScopeKind::assistant_note_move_needs_user_words`.

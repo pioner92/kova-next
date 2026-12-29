@@ -347,7 +347,11 @@ pub fn (srv: mut NetServer)->proc_kill_all_and_reap(grace_ms: u32) {
 
 //@ effects c
 #c(never_blocks)
-pub fn (srv: mut NetServer)->sse_register(client_fd: i32, initial_payload: String) bool {
+pub fn (srv: mut NetServer)->sse_register(
+    client_fd: i32,
+    initial_payload: String,
+    initial_seq: u64,
+) bool {
     if srv.raw == null {
         if client_fd >= 0 {
             c::aq_net_close_fd(client_fd)
@@ -355,7 +359,7 @@ pub fn (srv: mut NetServer)->sse_register(client_fd: i32, initial_payload: Strin
         return false
     }
     let bs: []u8 = initial_payload.bytes()
-    return c::aq_net_sse_register(srv.raw, client_fd, bs, bs.len()) == 0
+    return c::aq_net_sse_register(srv.raw, client_fd, bs, bs.len(), initial_seq) == 0
 }
 
 //@ effects c
@@ -414,6 +418,39 @@ pub fn net_pid() u32 {
 #c(never_blocks)
 pub fn net_now_ms() u64 {
     return c::aq_net_now_ms()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_monotonic_ms() u64 {
+    return c::aq_net_monotonic_ms()
+}
+
+//@ effects c
+#c(never_blocks)
+pub fn net_utf8_stream_step(
+    pending_buf4: mut List<u8>,
+    pending_len: mut u8,
+    chunk: []u8,
+    is_eof: bool,
+) String {
+    let cap: usize = chunk.len() + 4
+    var out: List<u8> = List<u8>.filled(cap, 0)
+    let n: usize = c::aq_net_utf8_stream_step(
+        mut pending_buf4,
+        mut pending_len,
+        chunk,
+        chunk.len(),
+        is_eof,
+        mut out,
+        cap,
+    )
+    if n > cap {
+        out->keep_first(cap)
+    } else {
+        out->keep_first(n)
+    }
+    return String.from(own out)
 }
 
 //@ effects c

@@ -267,10 +267,10 @@ fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
             return ScalarVal.Int{ smt: sym.clone(), kind: ty.kind }
         }
         Ktype.Float => {
-            let fin_sym: String = "${sym}__fin"
+            let cls_sym: String = "${sym}__cls"
             ctx.decls->push("(declare-const ${sym} Real)")
-            ctx.decls->push("(declare-const ${fin_sym} Bool)")
-            let rng: String = "(=> ${fin_sym} ${ty.kind.smt_in_range(sym)})"
+            ctx.decls->push("(declare-const ${cls_sym} Int)")
+            let rng: String = "(and (kova_fcls_valid ${cls_sym}) (=> (= ${cls_sym} 0) ${ty.kind.smt_in_range(sym)}))"
             if guard_cond != null && guard_cond != "true" {
                 ctx.facts->push("(=> ${guard_cond} ${rng})")
             } else {
@@ -281,7 +281,7 @@ fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
                     ModelVar{ display: display_name.clone(), smt_expr: sym.clone() },
                 )
             }
-            return ScalarVal.Float{ smt: sym.clone(), finite: own fin_sym, kind: ty.kind }
+            return ScalarVal.Float{ smt: sym.clone(), cls: own cls_sym, kind: ty.kind }
         }
         Ktype.TypeParam => {
             ctx.decls->push("(declare-const ${sym} KovaOpaque)")
@@ -330,8 +330,21 @@ fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
         Ktype.Array => {
             let elem_sort: String = ty.elem.elem_type_smt_sort()
             ctx.decls->push("(declare-const ${sym} (Array Int ${elem_sort}))")
-            ctx->constrain_fresh_array_elems(sym, ty.len, ty.elem, guard_cond)
-            return ScalarVal.Array{ arr: sym.clone(), len: ty.len, elem: ty.elem }
+            var cls_arr: String = ""
+            match ty.elem {
+                ElemType.Float => {
+                    cls_arr = "${sym}__cls"
+                    ctx.decls->push("(declare-const ${cls_arr} (Array Int Int))")
+                }
+                _ => {}
+            }
+            ctx->constrain_fresh_array_elems(sym, cls_arr, ty.len, ty.elem, guard_cond)
+            return ScalarVal.Array{
+                arr: sym.clone(),
+                cls_arr: own cls_arr,
+                len: ty.len,
+                elem: ty.elem,
+            }
         }
         Ktype.Optional => {
             let some_sym: String = "${sym}__some"
@@ -362,16 +375,16 @@ fn (ctx: mut VerifierCtx)->make_fresh_scalar_field(
                     }
                 }
                 OptInner.Float => {
-                    let fin_sym: String = "${sym}__fin"
+                    let cls_sym: String = "${sym}__cls"
                     ctx.decls->push("(declare-const ${val_sym} Real)")
-                    ctx.decls->push("(declare-const ${fin_sym} Bool)")
+                    ctx.decls->push("(declare-const ${cls_sym} Int)")
                     ctx.facts->push(
-                        "(=> (and ${vguard} ${fin_sym}) ${ty.inner.kind.smt_in_range(val_sym)})",
+                        "(=> ${vguard} (and (kova_fcls_valid ${cls_sym}) (=> (= ${cls_sym} 0) ${ty.inner.kind.smt_in_range(val_sym)})))",
                     )
                     return ScalarVal.OptFloat{
                         is_some: own some_sym,
                         smt: own val_sym,
-                        finite: own fin_sym,
+                        cls: own cls_sym,
                         kind: ty.inner.kind,
                     }
                 }
@@ -436,10 +449,10 @@ fn (ctx: mut VerifierCtx)->make_dummy_scalar_field(ty: Ktype, prefix: String) ?S
             return ScalarVal.Int{ smt: own sym, kind: ty.kind }
         }
         Ktype.Float => {
-            let fin_sym: String = "${sym}__fin"
+            let cls_sym: String = "${sym}__cls"
             ctx.decls->push("(declare-const ${sym} Real)")
-            ctx.decls->push("(declare-const ${fin_sym} Bool)")
-            return ScalarVal.Float{ smt: own sym, finite: own fin_sym, kind: ty.kind }
+            ctx.decls->push("(declare-const ${cls_sym} Int)")
+            return ScalarVal.Float{ smt: own sym, cls: own cls_sym, kind: ty.kind }
         }
         Ktype.TypeParam => {
             ctx.decls->push("(declare-const ${sym} KovaOpaque)")
@@ -467,7 +480,15 @@ fn (ctx: mut VerifierCtx)->make_dummy_scalar_field(ty: Ktype, prefix: String) ?S
         Ktype.Array => {
             let elem_sort: String = ty.elem.elem_type_smt_sort()
             ctx.decls->push("(declare-const ${sym} (Array Int ${elem_sort}))")
-            return ScalarVal.Array{ arr: own sym, len: ty.len, elem: ty.elem }
+            var cls_arr: String = ""
+            match ty.elem {
+                ElemType.Float => {
+                    cls_arr = "${sym}__cls"
+                    ctx.decls->push("(declare-const ${cls_arr} (Array Int Int))")
+                }
+                _ => {}
+            }
+            return ScalarVal.Array{ arr: own sym, cls_arr: own cls_arr, len: ty.len, elem: ty.elem }
         }
         Ktype.Optional => {
             let some_sym: String = "${sym}__some"
@@ -483,13 +504,13 @@ fn (ctx: mut VerifierCtx)->make_dummy_scalar_field(ty: Ktype, prefix: String) ?S
                     }
                 }
                 OptInner.Float => {
-                    let fin_sym: String = "${sym}__fin"
+                    let cls_sym: String = "${sym}__cls"
                     ctx.decls->push("(declare-const ${val_sym} Real)")
-                    ctx.decls->push("(declare-const ${fin_sym} Bool)")
+                    ctx.decls->push("(declare-const ${cls_sym} Int)")
                     return ScalarVal.OptFloat{
                         is_some: own some_sym,
                         smt: own val_sym,
-                        finite: own fin_sym,
+                        cls: own cls_sym,
                         kind: ty.inner.kind,
                     }
                 }
@@ -762,6 +783,40 @@ fn enum_eq_smt(
             continue
         }
         let feq: ?String = af.val.to_sval().sval_eq_smt(bf.val.to_sval())
+        if feq == null {
+            return null
+        }
+        acc = smt_and(acc, "(=> (= ${a_tag} ${af.variant_idx}) ${feq})")
+    }
+    return acc
+}
+
+fn enum_frame_eq_smt(
+    a_type: String,
+    a_tag: String,
+    a_payloads: []EnumFieldVal,
+    b_type: String,
+    b_tag: String,
+    b_payloads: []EnumFieldVal,
+) ?String {
+    if a_type != b_type {
+        return null
+    }
+    let tag_eq: String = "(= ${a_tag} ${b_tag})"
+    if a_payloads.len() == 0 || b_payloads.len() == 0 {
+        return tag_eq
+    }
+    if a_payloads.len() != b_payloads.len() {
+        return tag_eq
+    }
+    var acc: String = own tag_eq
+    for i in 0..<a_payloads.len() {
+        let af: EnumFieldVal = a_payloads[i]
+        let bf: EnumFieldVal = b_payloads[i]
+        if af.variant_idx != bf.variant_idx || af.field_idx != bf.field_idx {
+            continue
+        }
+        let feq: ?String = af.val.to_sval().sval_frame_eq_smt(bf.val.to_sval())
         if feq == null {
             return null
         }

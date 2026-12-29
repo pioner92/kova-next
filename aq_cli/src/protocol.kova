@@ -48,6 +48,16 @@ struct ScanPos {
     next: usize,
 }
 
+struct DecodedEscape {
+    ok: bool,
+    next: usize,
+    len: u8,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+}
+
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -749,7 +759,164 @@ fn scan_jval_end(raw: []u8, start: usize) ScanPos {
     return bad
 }
 
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15 || result == 255
+fn hex_nibble(b: u8) u8 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return 255
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires pos <= raw.len()
+//@ ensures result == null || result <= 65535
+fn parse_u16_hex4(raw: []u8, pos: usize) ?u32 {
+    if raw.len() - pos < 4 {
+        return null
+    }
+    let h0: u8 = hex_nibble(raw[pos])
+    let h1: u8 = hex_nibble(raw[pos + 1])
+    let h2: u8 = hex_nibble(raw[pos + 2])
+    let h3: u8 = hex_nibble(raw[pos + 3])
+    if h0 > 15 || h1 > 15 || h2 > 15 || h3 > 15 {
+        return null
+    }
+    return u32(h0) * 4096 + u32(h1) * 256 + u32(h2) * 16 + u32(h3)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires pos < k_hi && k_hi <= raw.len()
+//@ ensures result.ok ==> (result.next > pos && result.next <= k_hi && result.len >= 1 && result.len <= 4)
+//@ ensures !result.ok ==> result.next == pos
+fn decode_json_escape(raw: []u8, pos: usize, k_hi: usize) DecodedEscape {
+    let bad = DecodedEscape{ ok: false, next: pos, len: 0, b0: 0, b1: 0, b2: 0, b3: 0 }
+    if raw[pos] != 92 || k_hi - pos < 2 {
+        return bad
+    }
+    let esc: u8 = raw[pos + 1]
+    if esc == 34 || esc == 92 || esc == 47 {
+        return DecodedEscape{ ok: true, next: pos + 2, len: 1, b0: esc, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 98 {
+        return DecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 8, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 102 {
+        return DecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 12, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 110 {
+        return DecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 10, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 114 {
+        return DecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 13, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 116 {
+        return DecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 9, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc != 117 || k_hi - pos < 6 {
+        return bad
+    }
+    let cp_opt: ?u32 = parse_u16_hex4(raw, pos + 2)
+    if cp_opt == null {
+        return bad
+    }
+    let cp: u32 = cp_opt
+    if cp <= 127 {
+        return DecodedEscape{ ok: true, next: pos + 6, len: 1, b0: u8(cp), b1: 0, b2: 0, b3: 0 }
+    }
+    if cp <= 2047 {
+        let b0: u8 = u8(192 + (cp / 64))
+        let b1: u8 = u8(128 + (cp % 64))
+        return DecodedEscape{ ok: true, next: pos + 6, len: 2, b0: b0, b1: b1, b2: 0, b3: 0 }
+    }
+    if cp >= 55296 && cp <= 56319 {
+        // High surrogate: must be followed by \uXXXX low surrogate in 0xDC00..=0xDFFF.
+        if k_hi - pos < 12 || raw[pos + 6] != 92 || raw[pos + 7] != 117 {
+            return bad
+        }
+        let lo_opt: ?u32 = parse_u16_hex4(raw, pos + 8)
+        if lo_opt == null || lo_opt < 56320 || lo_opt > 57343 {
+            return bad
+        }
+        let full: u32 = 65536 + (cp - 55296) * 1024 + (lo_opt - 56320)
+        let b0: u8 = u8(240 + (full / 262144))
+        let b1: u8 = u8(128 + ((full / 4096) % 64))
+        let b2: u8 = u8(128 + ((full / 64) % 64))
+        let b3: u8 = u8(128 + (full % 64))
+        return DecodedEscape{ ok: true, next: pos + 12, len: 4, b0: b0, b1: b1, b2: b2, b3: b3 }
+    }
+    if cp >= 56320 && cp <= 57343 {
+        return bad
+    }
+    let b0: u8 = u8(224 + (cp / 4096))
+    let b1: u8 = u8(128 + ((cp / 64) % 64))
+    let b2: u8 = u8(128 + (cp % 64))
+    return DecodedEscape{ ok: true, next: pos + 6, len: 3, b0: b0, b1: b1, b2: b2, b3: 0 }
+}
+
+/// Decodes JSON escape sequences inside `raw[k_lo..<k_hi]` and compares against `key`
+/// with zero allocations (supports `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`,
+/// and UTF-16 surrogate pairs).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires k_lo <= k_hi && k_hi <= raw.len()
+fn json_escaped_key_equals(raw: []u8, k_lo: usize, k_hi: usize, key: []u8) bool {
+    let kn: usize = key.len()
+    var p: usize = k_lo
+    var ti: usize = 0
+    //@ invariant p >= k_lo && p <= k_hi
+    //@ invariant ti <= kn
+    //@ decreases k_hi - p
+    for p < k_hi {
+        if raw[p] == 92 {
+            let dec: DecodedEscape = decode_json_escape(raw, p, k_hi)
+            if !dec.ok {
+                return false
+            }
+            let dlen: usize = usize(dec.len)
+            if kn - ti < dlen {
+                return false
+            }
+            if key[ti] != dec.b0 {
+                return false
+            }
+            if dec.len >= 2 && key[ti + 1] != dec.b1 {
+                return false
+            }
+            if dec.len >= 3 && key[ti + 2] != dec.b2 {
+                return false
+            }
+            if dec.len == 4 && key[ti + 3] != dec.b3 {
+                return false
+            }
+            p = dec.next
+            ti += dlen
+        } else {
+            if ti >= kn || raw[p] != key[ti] {
+                return false
+            }
+            p += 1
+            ti += 1
+        }
+    }
+    return ti == kn
+}
+
 /// Finds the byte span `[start, end)` of top-level member `key` in a JSON object `raw`.
+/// Properly decodes JSON string escapes (`\uXXXX`, surrogate pairs, etc.) in object keys.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -778,7 +945,7 @@ pub fn find_json_field_span(raw: []u8, key: []u8) JsonSpan {
         }
         let k_lo: usize = i + 1
         let k_hi: usize = ks.next - 1
-        let matched: bool = eq_exact_range(raw, k_lo, k_hi, key)
+        let matched: bool = json_escaped_key_equals(raw, k_lo, k_hi, key)
         let colon_pos: usize = skip_jws(raw, ks.next)
         if colon_pos >= n || raw[colon_pos] != 58 {
             return none
@@ -908,4 +1075,24 @@ pub fn is_valid_json_value_bytes(raw: []u8) bool {
     }
     let end_ws: usize = skip_jws(raw, vs.next)
     return end_ws == n
+}
+
+/// Checks that `bs` contains zero LF (`\n`) or CR (`\r`) bytes (required for LF-delimited IPC).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (forall i in 0..<bs.len(): bs[i] != 10 && bs[i] != 13)
+pub fn has_no_line_breaks(bs: []u8) bool {
+    let n: usize = bs.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant forall j in 0..<i: bs[j] != 10 && bs[j] != 13
+    //@ decreases n - i
+    for i < n {
+        if bs[i] == 10 || bs[i] == 13 {
+            return false
+        }
+        i += 1
+    }
+    return true
 }

@@ -37,7 +37,7 @@ enum Sval {
     },
     Float {
         smt: String,
-        finite: String,
+        cls: String,
         kind: FloatKind,
     },
     Bool {
@@ -59,11 +59,13 @@ enum Sval {
     },
     Slice {
         arr: String,
+        cls_arr: String,
         len: String,
         elem: ElemType,
     },
     Array {
         arr: String,
+        cls_arr: String,
         len: u64,
         elem: ElemType,
     },
@@ -90,9 +92,7 @@ enum Sval {
 fn (v: Sval).clone_val() Sval {
     match v {
         Sval.Int => return Sval.Int{ smt: v.smt.clone(), kind: v.kind }
-        Sval.Float => {
-            return Sval.Float{ smt: v.smt.clone(), finite: v.finite.clone(), kind: v.kind }
-        }
+        Sval.Float => return Sval.Float{ smt: v.smt.clone(), cls: v.cls.clone(), kind: v.kind }
         Sval.Bool => return Sval.Bool{ smt: v.smt.clone() }
         Sval.Str => return Sval.Str{ smt: v.smt.clone() }
         Sval.Opaque => return Sval.Opaque{ smt: v.smt.clone(), type_raw: v.type_raw }
@@ -105,8 +105,22 @@ fn (v: Sval).clone_val() Sval {
                 payloads: clone_enum_fields(v.payloads),
             }
         }
-        Sval.Slice => return Sval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
-        Sval.Array => return Sval.Array{ arr: v.arr.clone(), len: v.len, elem: v.elem }
+        Sval.Slice => {
+            return Sval.Slice{
+                arr: v.arr.clone(),
+                cls_arr: v.cls_arr.clone(),
+                len: v.len.clone(),
+                elem: v.elem,
+            }
+        }
+        Sval.Array => {
+            return Sval.Array{
+                arr: v.arr.clone(),
+                cls_arr: v.cls_arr.clone(),
+                len: v.len,
+                elem: v.elem,
+            }
+        }
         Sval.Struct => {
             return Sval.Struct{
                 type_name: v.type_name.clone(),
@@ -132,7 +146,7 @@ fn (v: Sval).clone_val() Sval {
 fn (v: Sval).to_cval() Cval {
     match v {
         Sval.Int => return Cval.Int{ smt: v.smt.clone() }
-        Sval.Float => return Cval.Float{ smt: v.smt.clone(), finite: v.finite.clone() }
+        Sval.Float => return Cval.Float{ smt: v.smt.clone(), cls: v.cls.clone() }
         Sval.Bool => return Cval.Bool{ smt: v.smt.clone() }
         Sval.Str => return Cval.Str{ smt: v.smt.clone() }
         Sval.Opaque => return Cval.Opaque{ smt: v.smt.clone(), type_raw: v.type_raw }
@@ -143,8 +157,22 @@ fn (v: Sval).to_cval() Cval {
                 payloads: clone_enum_fields(v.payloads),
             }
         }
-        Sval.Slice => return Cval.Slice{ arr: v.arr.clone(), len: v.len.clone(), elem: v.elem }
-        Sval.Array => return Cval.Array{ arr: v.arr.clone(), len: v.len, elem: v.elem }
+        Sval.Slice => {
+            return Cval.Slice{
+                arr: v.arr.clone(),
+                cls_arr: v.cls_arr.clone(),
+                len: v.len.clone(),
+                elem: v.elem,
+            }
+        }
+        Sval.Array => {
+            return Cval.Array{
+                arr: v.arr.clone(),
+                cls_arr: v.cls_arr.clone(),
+                len: v.len,
+                elem: v.elem,
+            }
+        }
         Sval.Struct => {
             return Cval.Struct{
                 type_name: v.type_name.clone(),
@@ -428,7 +456,7 @@ enum Cval {
     },
     Float {
         smt: String,
-        finite: String,
+        cls: String,
     },
     Bool {
         smt: String,
@@ -447,11 +475,13 @@ enum Cval {
     },
     Slice {
         arr: String,
+        cls_arr: String,
         len: String,
         elem: ElemType,
     },
     Array {
         arr: String,
+        cls_arr: String,
         len: u64,
         elem: ElemType,
     },
@@ -484,7 +514,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
     let node: Cexpr = contracts.arena.nodes[expr_id]
     match node {
         Cexpr.IntLit => return Cval.Int{ smt: node.text.clone() }
-        Cexpr.FloatLit => return Cval.Float{ smt: node.text.clone(), finite: "true" }
+        Cexpr.FloatLit => return Cval.Float{ smt: node.text.clone(), cls: "0" }
         Cexpr.BoolLit => {
             if node.value {
                 return Cval.Bool{ smt: "true" }
@@ -827,7 +857,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         Cval.Float => {
                             return Cval.Float{
                                 smt: "(- ${inner.smt})",
-                                finite: inner.finite.clone(),
+                                cls: "(kova_fneg_cls ${inner.cls})",
                             }
                         }
                         _ => {
@@ -877,6 +907,20 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             match tnode {
                 Cexpr.Ident => {
                     if !scope.contains(tnode.name) {
+                        if tnode.name == "f64" || tnode.name == "f32" {
+                            if node.field == "INF" {
+                                return Cval.Float{ smt: "0.0", cls: "1" }
+                            }
+                            if node.field == "NAN" {
+                                return Cval.Float{ smt: "0.0", cls: "3" }
+                            }
+                            if node.field == "MAX" {
+                                if tnode.name == "f32" {
+                                    return Cval.Float{ smt: "kova_f32_max", cls: "0" }
+                                }
+                                return Cval.Float{ smt: "kova_f64_max", cls: "0" }
+                            }
+                        }
                         let ekey: String = "${tnode.name}.${node.field}"
                         let econst: ?EnumConstInfo = contracts.enum_consts.get(ekey)
                         if econst != null {
@@ -993,6 +1037,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                     if ctx.quant_depth > 0 {
                                         ctx->ensure_slice_range_axiom(
                                             target.arr,
+                                            target.cls_arr,
                                             target.len,
                                             target.elem,
                                         )
@@ -1005,9 +1050,26 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                 }
                                 ElemType.Bool => return Cval.Bool{ smt: own sel }
                                 ElemType.Float => {
-                                    let fin: String = ctx->fresh("c_elem_fin")
-                                    ctx.decls->push("(declare-const ${fin} Bool)")
-                                    return Cval.Float{ smt: own sel, finite: own fin }
+                                    if target.cls_arr.len() > 0 {
+                                        let csel: String = "(select ${target.cls_arr} ${idx.smt})"
+                                        if ctx.quant_depth > 0 {
+                                            ctx->ensure_slice_range_axiom(
+                                                target.arr,
+                                                target.cls_arr,
+                                                target.len,
+                                                target.elem,
+                                            )
+                                        } else {
+                                            ctx.facts->push(
+                                                "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${target.elem.kind.smt_in_range(sel)})))",
+                                            )
+                                        }
+                                        return Cval.Float{ smt: own sel, cls: own csel }
+                                    }
+                                    let cls: String = ctx->fresh("c_elem_cls")
+                                    ctx.decls->push("(declare-const ${cls} Int)")
+                                    ctx.facts->push("(kova_fcls_valid ${cls})")
+                                    return Cval.Float{ smt: own sel, cls: own cls }
                                 }
                                 ElemType.Opaque => {
                                     return Cval.Opaque{
@@ -1043,6 +1105,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                     if ctx.quant_depth > 0 {
                                         ctx->ensure_slice_range_axiom(
                                             target.arr,
+                                            target.cls_arr,
                                             "${target.len}",
                                             target.elem,
                                         )
@@ -1055,9 +1118,26 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                 }
                                 ElemType.Bool => return Cval.Bool{ smt: own sel }
                                 ElemType.Float => {
-                                    let fin: String = ctx->fresh("c_elem_fin")
-                                    ctx.decls->push("(declare-const ${fin} Bool)")
-                                    return Cval.Float{ smt: own sel, finite: own fin }
+                                    if target.cls_arr.len() > 0 {
+                                        let csel: String = "(select ${target.cls_arr} ${idx.smt})"
+                                        if ctx.quant_depth > 0 {
+                                            ctx->ensure_slice_range_axiom(
+                                                target.arr,
+                                                target.cls_arr,
+                                                "${target.len}",
+                                                target.elem,
+                                            )
+                                        } else {
+                                            ctx.facts->push(
+                                                "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${target.elem.kind.smt_in_range(sel)})))",
+                                            )
+                                        }
+                                        return Cval.Float{ smt: own sel, cls: own csel }
+                                    }
+                                    let cls: String = ctx->fresh("c_elem_cls")
+                                    ctx.decls->push("(declare-const ${cls} Int)")
+                                    ctx.facts->push("(kova_fcls_valid ${cls})")
+                                    return Cval.Float{ smt: own sel, cls: own cls }
                                 }
                                 ElemType.Opaque => {
                                     return Cval.Opaque{
@@ -1125,7 +1205,21 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             if node.method == "is_finite" && node.arg_count == 0 {
                 let ru: Cval = ctx->unwrap_contract_val(recv_v, line, col)
                 match ru {
-                    Cval.Float => return Cval.Bool{ smt: ru.finite.clone() }
+                    Cval.Float => return Cval.Bool{ smt: "(= ${ru.cls} 0)" }
+                    _ => {}
+                }
+            }
+            if node.method == "is_nan" && node.arg_count == 0 {
+                let ru: Cval = ctx->unwrap_contract_val(recv_v, line, col)
+                match ru {
+                    Cval.Float => return Cval.Bool{ smt: "(= ${ru.cls} 3)" }
+                    _ => {}
+                }
+            }
+            if node.method == "is_infinite" && node.arg_count == 0 {
+                let ru: Cval = ctx->unwrap_contract_val(recv_v, line, col)
+                match ru {
+                    Cval.Float => return Cval.Bool{ smt: "(or (= ${ru.cls} 1) (= ${ru.cls} 2))" }
                     _ => {}
                 }
             }
@@ -1328,6 +1422,15 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                         _ => {}
                                     }
                                 }
+                                Cval.Float => {
+                                    let p: Cval = lv.payload.to_cval()
+                                    match p {
+                                        Cval.Float => {
+                                            same = "(and ${lv.is_some} (kova_feq ${p.smt} ${p.cls} ${rv.smt} ${rv.cls}))"
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 Cval.Bool => {
                                     let p: Cval = lv.payload.to_cval()
                                     match p {
@@ -1402,13 +1505,13 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         Cval.Float => {
                             match rv {
                                 Cval.Float => {
-                                    same = "(and ${lv.finite} ${rv.finite} (= ${lv.smt} ${rv.smt}))"
+                                    same = "(kova_feq ${lv.smt} ${lv.cls} ${rv.smt} ${rv.cls})"
                                 }
                                 Cval.Opt => {
                                     let p: Cval = rv.payload.to_cval()
                                     match p {
                                         Cval.Float => {
-                                            same = "(and ${rv.is_some} ${lv.finite} ${p.finite} (= ${lv.smt} ${p.smt}))"
+                                            same = "(and ${rv.is_some} (kova_feq ${lv.smt} ${lv.cls} ${p.smt} ${p.cls}))"
                                         }
                                         _ => {}
                                     }
@@ -1511,6 +1614,14 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                         _ => {}
                                     }
                                 }
+                                Cval.Float => {
+                                    match ru {
+                                        Cval.Float => {
+                                            same = "(kova_feq ${lu.smt} ${lu.cls} ${ru.smt} ${ru.cls})"
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 Cval.Bool => {
                                     match ru {
                                         Cval.Bool => same = "(= ${lu.smt} ${ru.smt})"
@@ -1580,16 +1691,38 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                 _ => {}
                             }
                         }
+                        Cval.Slice => {
+                            match rv {
+                                Cval.Slice => {
+                                    same = Sval.Slice{
+                                        arr: lv.arr.clone(),
+                                        cls_arr: lv.cls_arr.clone(),
+                                        len: lv.len.clone(),
+                                        elem: lv.elem,
+                                    }.sval_eq_smt(
+                                        Sval.Slice{
+                                            arr: rv.arr.clone(),
+                                            cls_arr: rv.cls_arr.clone(),
+                                            len: rv.len.clone(),
+                                            elem: rv.elem,
+                                        },
+                                    )
+                                }
+                                _ => {}
+                            }
+                        }
                         Cval.Array => {
                             match rv {
                                 Cval.Array => {
                                     same = Sval.Array{
                                         arr: lv.arr.clone(),
+                                        cls_arr: lv.cls_arr.clone(),
                                         len: lv.len,
                                         elem: lv.elem,
                                     }.sval_eq_smt(
                                         Sval.Array{
                                             arr: rv.arr.clone(),
+                                            cls_arr: rv.cls_arr.clone(),
                                             len: rv.len,
                                             elem: rv.elem,
                                         },
@@ -1644,15 +1777,15 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         Cval.Float => {
                             match ru {
                                 Cval.Float => {
-                                    let sym: String
+                                    let fn_sym: String
                                     match node.op {
-                                        CbinOp.Lt => sym = "<"
-                                        CbinOp.Le => sym = "<="
-                                        CbinOp.Gt => sym = ">"
-                                        _ => sym = ">="
+                                        CbinOp.Lt => fn_sym = "kova_flt"
+                                        CbinOp.Le => fn_sym = "kova_fle"
+                                        CbinOp.Gt => fn_sym = "kova_fgt"
+                                        _ => fn_sym = "kova_fge"
                                     }
                                     return Cval.Bool{
-                                        smt: "(and ${lu.finite} ${ru.finite} (${sym} ${lu.smt} ${ru.smt}))",
+                                        smt: "(${fn_sym} ${lu.smt} ${lu.cls} ${ru.smt} ${ru.cls})",
                                     }
                                 }
                                 _ => {
@@ -1733,24 +1866,23 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         Cval.Float => {
                             match ru {
                                 Cval.Float => {
-                                    let both_fin: String = smt_and(lu.finite, ru.finite)
                                     match node.op {
                                         CbinOp.Add => {
                                             return Cval.Float{
                                                 smt: "(+ ${lu.smt} ${ru.smt})",
-                                                finite: own both_fin,
+                                                cls: "(kova_fadd_cls_nf ${lu.cls} ${ru.cls})",
                                             }
                                         }
                                         CbinOp.Sub => {
                                             return Cval.Float{
                                                 smt: "(- ${lu.smt} ${ru.smt})",
-                                                finite: own both_fin,
+                                                cls: "(kova_fadd_cls_nf ${lu.cls} (kova_fneg_cls ${ru.cls}))",
                                             }
                                         }
                                         CbinOp.Mul => {
                                             return Cval.Float{
                                                 smt: "(* ${lu.smt} ${ru.smt})",
-                                                finite: own both_fin,
+                                                cls: "(kova_fmul_cls_nf ${lu.smt} ${lu.cls} ${ru.smt} ${ru.cls})",
                                             }
                                         }
                                         CbinOp.Div => {
@@ -1758,11 +1890,13 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                                 line,
                                                 col,
                                                 "float divisor in contract must be finite and non-zero",
-                                                "(and ${ru.finite} (not (= ${ru.smt} 0.0)))",
+                                                "(and (= ${ru.cls} 0) (not (= ${ru.smt} 0.0)))",
                                             )
+                                            let is_fin_div_inf: String = "(and (= ${lu.cls} 0) (or (= ${ru.cls} 1) (= ${ru.cls} 2)))"
+                                            let is_fin_div_nz: String = "(and (= ${lu.cls} 0) (= ${ru.cls} 0) (not (= ${ru.smt} 0.0)))"
                                             return Cval.Float{
-                                                smt: "(/ ${lu.smt} (ite (not (= ${ru.smt} 0.0)) ${ru.smt} 1.0))",
-                                                finite: "(and ${both_fin} (not (= ${ru.smt} 0.0)))",
+                                                smt: "(ite ${is_fin_div_inf} 0.0 (/ ${lu.smt} (ite (not (= ${ru.smt} 0.0)) ${ru.smt} 1.0)))",
+                                                cls: "(ite (or ${is_fin_div_nz} ${is_fin_div_inf}) 0 3)",
                                             }
                                         }
                                         _ => {
@@ -2251,6 +2385,9 @@ fn (ctx: mut VerifierCtx)->exec_lemma_use_clause(
     ctx.cur_contract_module = own saved_cmod
 }
 
+/// Exhaustive transitive call reachability over canonical `collect_body_deps` (R1-02):
+/// covers every statement, assignment LHS place projection (`Item`, `Field`, `VariantField`),
+/// block value, and expression kind with zero wildcards.
 fn (unit: LoadedUnit).check_call_reaches(
     start_row: usize,
     target_row: usize,
@@ -2266,220 +2403,16 @@ fn (unit: LoadedUnit).check_call_reaches(
     }
     let f: checked::Function = all_fns[start_row]
     let body: checked::Body = unit.module.bodies.body(f.body)
-    return unit.stmts_reach_fn(body.stmts, target_row, mut visited)
-}
-
-fn (unit: LoadedUnit).stmts_reach_fn(
-    stmts: checked::Run<checked::Stmt>,
-    target_row: usize,
-    visited: mut Set<usize>,
-) bool {
-    for s in unit.module.bodies.stmt_run(stmts) {
-        match s {
-            checked::Stmt.Local => {
-                if s.value != null && unit.expr_reaches_fn(s.value, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Assign => {
-                if unit.expr_reaches_fn(s.assign.value, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Call => {
-                if unit.call_reaches_fn(s.call, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Eval => {
-                if unit.expr_reaches_fn(s.value, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Ret => {
-                if s.value != null && unit.expr_reaches_fn(s.value, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.If => {
-                for c in unit.module.bodies.item_run(s.conds) {
-                    if unit.expr_reaches_fn(c, target_row, mut visited) {
-                        return true
-                    }
-                }
-                for b in unit.module.bodies.block_run(s.blocks) {
-                    if unit.stmts_reach_fn(b.stmts, target_row, mut visited) {
-                        return true
-                    }
-                }
-            }
-            checked::Stmt.Block => {
-                if unit.stmts_reach_fn(s.stmts, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Loop => {
-                if s.cond != null && unit.expr_reaches_fn(s.cond, target_row, mut visited) {
-                    return true
-                }
-                if unit.stmts_reach_fn(s.body, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Range => {
-                if unit.expr_reaches_fn(s.range.start, target_row, mut visited) {
-                    return true
-                }
-                if unit.expr_reaches_fn(s.range.end, target_row, mut visited) {
-                    return true
-                }
-                if unit.stmts_reach_fn(s.range.body, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Each => {
-                if unit.expr_reaches_fn(s.each.list, target_row, mut visited) {
-                    return true
-                }
-                if unit.stmts_reach_fn(s.each.body, target_row, mut visited) {
-                    return true
-                }
-            }
-            checked::Stmt.Match => {
-                if unit.expr_reaches_fn(s.match_.subject, target_row, mut visited) {
-                    return true
-                }
-                if s.match_.null_block != null {
-                    let nb: checked::Block = unit.module.bodies.block(s.match_.null_block)
-                    if unit.stmts_reach_fn(nb.stmts, target_row, mut visited) {
-                        return true
-                    }
-                }
-                for b in unit.module.bodies.block_run(s.match_.blocks) {
-                    if unit.stmts_reach_fn(b.stmts, target_row, mut visited) {
-                        return true
-                    }
-                }
-            }
-            _ => {}
+    let deps: BodyDeps = unit.collect_body_deps(body)
+    for site in deps.calls {
+        if site.target_row == target_row {
+            return true
         }
-    }
-    return false
-}
-
-fn (unit: LoadedUnit).call_reaches_fn(
-    call: checked::Call,
-    target_row: usize,
-    visited: mut Set<usize>,
-) bool {
-    for a in unit.module.bodies.item_run(call.args) {
-        if unit.expr_reaches_fn(a, target_row, mut visited) {
+        if unit.check_call_reaches(site.target_row, target_row, mut visited) {
             return true
         }
     }
-    let callee: CalleeKind = unit.resolve_call(call.func)
-    match callee {
-        CalleeKind.UserFn => {
-            if callee.row_index == target_row {
-                return true
-            }
-            return unit.check_call_reaches(callee.row_index, target_row, mut visited)
-        }
-        _ => return false
-    }
-}
-
-fn (unit: LoadedUnit).expr_reaches_fn(
-    eid: checked::ExprId,
-    target_row: usize,
-    visited: mut Set<usize>,
-) bool {
-    let e: checked::Expr = unit.module.bodies.expr(eid)
-    let k: checked::ExprKind = e.kind
-    match k {
-        checked::ExprKind.Call => return unit.call_reaches_fn(k.call, target_row, mut visited)
-        checked::ExprKind.Binary => {
-            if unit.expr_reaches_fn(k.lhs, target_row, mut visited) {
-                return true
-            }
-            return unit.expr_reaches_fn(k.rhs, target_row, mut visited)
-        }
-        checked::ExprKind.Neg => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        checked::ExprKind.Not => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        checked::ExprKind.Convert => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        checked::ExprKind.WrapConvert => {
-            return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        }
-        checked::ExprKind.ListSlice => {
-            if unit.expr_reaches_fn(k.slice.object, target_row, mut visited) {
-                return true
-            }
-            if (
-                k.slice.start != null
-                && unit.expr_reaches_fn(k.slice.start, target_row, mut visited)
-            ) {
-                return true
-            }
-            if k.slice.end != null && unit.expr_reaches_fn(k.slice.end, target_row, mut visited) {
-                return true
-            }
-            return false
-        }
-        checked::ExprKind.ListIndex => {
-            if unit.expr_reaches_fn(k.object, target_row, mut visited) {
-                return true
-            }
-            return unit.expr_reaches_fn(k.at.index, target_row, mut visited)
-        }
-        checked::ExprKind.Field => return unit.expr_reaches_fn(k.object, target_row, mut visited)
-        checked::ExprKind.StructLit => {
-            for f in unit.module.bodies.item_run(k.fields) {
-                if unit.expr_reaches_fn(f, target_row, mut visited) {
-                    return true
-                }
-            }
-            return false
-        }
-        checked::ExprKind.Variant => {
-            for f in unit.module.bodies.item_run(k.fields) {
-                if unit.expr_reaches_fn(f, target_row, mut visited) {
-                    return true
-                }
-            }
-            return false
-        }
-        checked::ExprKind.ArrayLit => {
-            for item in unit.module.bodies.item_run(k.items) {
-                if unit.expr_reaches_fn(item, target_row, mut visited) {
-                    return true
-                }
-            }
-            return false
-        }
-        checked::ExprKind.ArrayFilled => {
-            return unit.expr_reaches_fn(k.value, target_row, mut visited)
-        }
-        checked::ExprKind.ArraySlice => {
-            return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        }
-        checked::ExprKind.AsSlice => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        checked::ExprKind.Wrap => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        checked::ExprKind.Payload => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        checked::ExprKind.BitNot => return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-        checked::ExprKind.Ok => {
-            if k.operand != null {
-                return unit.expr_reaches_fn(k.operand, target_row, mut visited)
-            }
-            return false
-        }
-        checked::ExprKind.Default => {
-            if unit.expr_reaches_fn(k.optional, target_row, mut visited) {
-                return true
-            }
-            return unit.expr_reaches_fn(k.alt, target_row, mut visited)
-        }
-        _ => return false
-    }
+    return false
 }
 
 fn (ctx: mut VerifierCtx)->eval_binop(
@@ -2496,13 +2429,13 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                 Ktype.Float => {
                     let fk: FloatKind = res_ty.kind
                     let l_smt: String
-                    let l_fin: String
+                    let l_cls: String
                     let r_smt: String
-                    let r_fin: String
+                    let r_cls: String
                     match lhs {
                         Sval.Float => {
                             l_smt = lhs.smt.clone()
-                            l_fin = lhs.finite.clone()
+                            l_cls = lhs.cls.clone()
                         }
                         _ => {
                             ctx->abort(VerdictKind.Unsupported, loc.line, loc.col, "non-float lhs")
@@ -2512,7 +2445,7 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                     match rhs {
                         Sval.Float => {
                             r_smt = rhs.smt.clone()
-                            r_fin = rhs.finite.clone()
+                            r_cls = rhs.cls.clone()
                         }
                         _ => {
                             ctx->abort(VerdictKind.Unsupported, loc.line, loc.col, "non-float rhs")
@@ -2520,16 +2453,26 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                         }
                     }
                     let smt_op: String
+                    let nf_cls: String
                     match op {
-                        ast::BinOp.Add => smt_op = "+"
-                        ast::BinOp.Sub => smt_op = "-"
-                        _ => smt_op = "*"
+                        ast::BinOp.Add => {
+                            smt_op = "+"
+                            nf_cls = "(kova_fadd_cls_nf ${l_cls} ${r_cls})"
+                        }
+                        ast::BinOp.Sub => {
+                            smt_op = "-"
+                            nf_cls = "(kova_fadd_cls_nf ${l_cls} (kova_fneg_cls ${r_cls}))"
+                        }
+                        _ => {
+                            smt_op = "*"
+                            nf_cls = "(kova_fmul_cls_nf ${l_smt} ${l_cls} ${r_smt} ${r_cls})"
+                        }
                     }
                     let raw: String = "(${smt_op} ${l_smt} ${r_smt})"
                     let v: String = ctx->bind_real("farith", raw)
-                    let fin_expr: String = "(and ${l_fin} ${r_fin} ${fk.smt_in_range(v)})"
-                    let fv: String = ctx->bind_bool("ffin", fin_expr)
-                    return Sval.Float{ smt: own v, finite: own fv, kind: fk }
+                    let cls_expr: String = "(ite (and (= ${l_cls} 0) (= ${r_cls} 0)) (ite ${fk.smt_in_range(v)} 0 (ite (> ${v} 0.0) 1 2)) ${nf_cls})"
+                    let cv: String = ctx->bind_int("fcls", cls_expr)
+                    return Sval.Float{ smt: own v, cls: own cv, kind: fk }
                 }
                 _ => {}
             }
@@ -2642,29 +2585,39 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                     Ktype.Float => {
                         let fk: FloatKind = res_ty.kind
                         let l_smt: String
-                        let l_fin: String
+                        let l_cls: String
                         let r_smt: String
-                        let r_fin: String
+                        let r_cls: String
                         match lhs {
                             Sval.Float => {
                                 l_smt = lhs.smt.clone()
-                                l_fin = lhs.finite.clone()
+                                l_cls = lhs.cls.clone()
                             }
                             _ => return Sval.Void
                         }
                         match rhs {
                             Sval.Float => {
                                 r_smt = rhs.smt.clone()
-                                r_fin = rhs.finite.clone()
+                                r_cls = rhs.cls.clone()
                             }
                             _ => return Sval.Void
                         }
-                        let nz: String = "(and ${r_fin} (not (= ${r_smt} 0.0)))"
-                        let safe_r: String = "(ite ${nz} ${r_smt} 1.0)"
-                        let v: String = ctx->bind_real("fdiv", "(/ ${l_smt} ${safe_r})")
-                        let fin_expr: String = "(and ${l_fin} ${nz} ${fk.smt_in_range(v)})"
-                        let fv: String = ctx->bind_bool("fdiv_fin", fin_expr)
-                        return Sval.Float{ smt: own v, finite: own fv, kind: fk }
+                        // Fresh sign choice in {1=+Inf, 2=-Inf} for division by ±0.0 (sound over
+                        // signed zeros since Real does not distinguish +0.0 from -0.0).
+                        let div0_inf: String = ctx->fresh("fdiv0_inf")
+                        ctx.decls->push("(declare-const ${div0_inf} Int)")
+                        ctx.facts->push("(or (= ${div0_inf} 1) (= ${div0_inf} 2))")
+                        let r_nz: String = "(and (= ${r_cls} 0) (not (= ${r_smt} 0.0)))"
+                        let l_inf: String = "(or (= ${l_cls} 1) (= ${l_cls} 2))"
+                        let r_inf: String = "(or (= ${r_cls} 1) (= ${r_cls} 2))"
+                        let safe_r: String = "(ite ${r_nz} ${r_smt} 1.0)"
+                        let raw_v: String = "(ite (and (= ${l_cls} 0) ${r_inf}) 0.0 (/ ${l_smt} ${safe_r}))"
+                        let v: String = ctx->bind_real("fdiv", raw_v)
+                        let fin_fin_cls: String = "(ite (= ${r_smt} 0.0) (ite (= ${l_smt} 0.0) 3 ${div0_inf}) (ite ${fk.smt_in_range(v)} 0 (ite (> ${v} 0.0) 1 2)))"
+                        let inf_fin_cls: String = "(ite (= ${r_smt} 0.0) ${div0_inf} (ite (> ${r_smt} 0.0) ${l_cls} (kova_fneg_cls ${l_cls})))"
+                        let cls_expr: String = "(ite (or (= ${l_cls} 3) (= ${r_cls} 3)) 3 (ite (and ${l_inf} ${r_inf}) 3 (ite (and (= ${l_cls} 0) ${r_inf}) 0 (ite (and ${l_inf} (= ${r_cls} 0)) ${inf_fin_cls} ${fin_fin_cls}))))"
+                        let cv: String = ctx->bind_int("fdiv_cls", cls_expr)
+                        return Sval.Float{ smt: own v, cls: own cv, kind: fk }
                     }
                     _ => {}
                 }
@@ -2794,18 +2747,14 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                 Sval.Float => {
                     match rhs {
                         Sval.Float => {
-                            let sym: String
+                            let fn_sym: String
                             match op {
-                                ast::BinOp.Lt => sym = "<"
-                                ast::BinOp.Le => sym = "<="
-                                ast::BinOp.Gt => sym = ">"
-                                _ => sym = ">="
+                                ast::BinOp.Lt => fn_sym = "kova_flt"
+                                ast::BinOp.Le => fn_sym = "kova_fle"
+                                ast::BinOp.Gt => fn_sym = "kova_fgt"
+                                _ => fn_sym = "kova_fge"
                             }
-                            // Sound under IEEE-754 NaN/Inf: exact Real order when both operands
-                            // are finite, unconstrained fresh Bool otherwise.
-                            let nonfin_cmp: String = ctx->fresh("fcmp_nf")
-                            ctx.decls->push("(declare-const ${nonfin_cmp} Bool)")
-                            let cmp_expr: String = "(ite (and ${lhs.finite} ${rhs.finite}) (${sym} ${lhs.smt} ${rhs.smt}) ${nonfin_cmp})"
+                            let cmp_expr: String = "(${fn_sym} ${lhs.smt} ${lhs.cls} ${rhs.smt} ${rhs.cls})"
                             let cv: String = ctx->bind_bool("fcmp", cmp_expr)
                             return Sval.Bool{ smt: own cv }
                         }
@@ -3383,11 +3332,13 @@ fn (ctx: mut VerifierCtx)->eval_call(
                 }
                 Ktype.Float => {
                     let rname: String = ctx->fresh("call_${callee.name}")
-                    let rfin: String = ctx->fresh("call_${callee.name}_fin")
+                    let rcls: String = ctx->fresh("call_${callee.name}_cls")
                     ctx.decls->push("(declare-const ${rname} Real)")
-                    ctx.decls->push("(declare-const ${rfin} Bool)")
-                    ctx.facts->push("(=> ${rfin} ${ret_ktype.kind.smt_in_range(rname)})")
-                    ret_val = Sval.Float{ smt: own rname, finite: own rfin, kind: ret_ktype.kind }
+                    ctx.decls->push("(declare-const ${rcls} Int)")
+                    ctx.facts->push(
+                        "(and (kova_fcls_valid ${rcls}) (=> (= ${rcls} 0) ${ret_ktype.kind.smt_in_range(rname)}))",
+                    )
+                    ret_val = Sval.Float{ smt: own rname, cls: own rcls, kind: ret_ktype.kind }
                 }
                 Ktype.TypeParam => {
                     let rname: String = ctx->fresh("call_${callee.name}")
@@ -3578,13 +3529,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             match ty {
                 Ktype.Float => {
                     let fl: FloatLitSmt = ieee754_f64_bits_to_smt(k.bits)
-                    let fin_s: String
-                    if fl.is_finite {
-                        fin_s = "true"
-                    } else {
-                        fin_s = "false"
-                    }
-                    return Sval.Float{ smt: own fl.real_smt, finite: own fin_s, kind: ty.kind }
+                    return Sval.Float{ smt: own fl.real_smt, cls: "${fl.cls}", kind: ty.kind }
                 }
                 _ => {
                     ctx->abort(VerdictKind.Unsupported, line, col, "non-float Float literal")
@@ -3596,13 +3541,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             match ty {
                 Ktype.Float => {
                     let fl: FloatLitSmt = ieee754_f64_bits_to_smt(k.f64_bits)
-                    let fin_s: String
-                    if fl.is_finite {
-                        fin_s = "true"
-                    } else {
-                        fin_s = "false"
-                    }
-                    return Sval.Float{ smt: own fl.real_smt, finite: own fin_s, kind: ty.kind }
+                    return Sval.Float{ smt: own fl.real_smt, cls: "${fl.cls}", kind: ty.kind }
                 }
                 _ => {
                     ctx->abort(VerdictKind.Unsupported, line, col, "non-float ParamFloat literal")
@@ -3622,8 +3561,31 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     ctx->abort(VerdictKind.Unsupported, line, col, "unsupported type constant")
                     return Sval.Void
                 }
+                Ktype.Float => {
+                    if k.which == checked::TypeConst.Inf {
+                        return Sval.Float{ smt: "0.0", cls: "1", kind: ty.kind }
+                    }
+                    if k.which == checked::TypeConst.Nan {
+                        return Sval.Float{ smt: "0.0", cls: "3", kind: ty.kind }
+                    }
+                    if k.which == checked::TypeConst.Max {
+                        let max_smt: String
+                        match ty.kind {
+                            FloatKind.F32 => max_smt = "kova_f32_max"
+                            FloatKind.F64 => max_smt = "kova_f64_max"
+                        }
+                        return Sval.Float{ smt: own max_smt, cls: "0", kind: ty.kind }
+                    }
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        line,
+                        col,
+                        "unsupported float type constant",
+                    )
+                    return Sval.Void
+                }
                 _ => {
-                    ctx->abort(VerdictKind.Unsupported, line, col, "non-integer type constant")
+                    ctx->abort(VerdictKind.Unsupported, line, col, "non-numeric type constant")
                     return Sval.Void
                 }
             }
@@ -3699,11 +3661,11 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     match inner {
                         Sval.Float => {
                             let v: String = ctx->bind_real("fneg", "(- ${inner.smt})")
-                            return Sval.Float{
-                                smt: own v,
-                                finite: inner.finite.clone(),
-                                kind: ty.kind,
-                            }
+                            let c: String = ctx->bind_int(
+                                "fneg_cls",
+                                "(kova_fneg_cls ${inner.cls})",
+                            )
+                            return Sval.Float{ smt: own v, cls: own c, kind: ty.kind }
                         }
                         _ => {
                             ctx->abort(
@@ -3849,7 +3811,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                 k.loc.col,
                                 "float-to-`${ty.kind.name()}` conversion requires finite value within target integer bounds",
                                 env.path_cond,
-                                "(and ${inner.finite} (<= ${lo_r} ${inner.smt}) (<= ${inner.smt} ${hi_r}))",
+                                "(and (= ${inner.cls} 0) (<= ${lo_r} ${inner.smt}) (<= ${inner.smt} ${hi_r}))",
                             )
                             let iv: String = ctx->bind_int("f2i", "(kova_real_trunc ${inner.smt})")
                             return Sval.Int{ smt: own iv, kind: ty.kind }
@@ -3869,23 +3831,23 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     match inner {
                         Sval.Int => {
                             let rv: String = ctx->bind_real("i2f", "(to_real ${inner.smt})")
-                            return Sval.Float{ smt: own rv, finite: "true", kind: ty.kind }
+                            return Sval.Float{ smt: own rv, cls: "0", kind: ty.kind }
                         }
                         Sval.Float => {
                             if ty.kind == FloatKind.F32 && inner.kind == FloatKind.F64 {
-                                let fv: String = ctx->bind_bool(
-                                    "f64_to_f32_fin",
-                                    "(and ${inner.finite} (kova_f32_in_range ${inner.smt}))",
+                                let cv: String = ctx->bind_int(
+                                    "f64_to_f32_cls",
+                                    "(ite (= ${inner.cls} 0) (ite (kova_f32_in_range ${inner.smt}) 0 (ite (> ${inner.smt} 0.0) 1 2)) ${inner.cls})",
                                 )
                                 return Sval.Float{
                                     smt: inner.smt.clone(),
-                                    finite: own fv,
+                                    cls: own cv,
                                     kind: FloatKind.F32,
                                 }
                             }
                             return Sval.Float{
                                 smt: inner.smt.clone(),
-                                finite: inner.finite.clone(),
+                                cls: inner.cls.clone(),
                                 kind: ty.kind,
                             }
                         }
@@ -3928,7 +3890,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                 col,
                                 "float-to-`${ty.kind.name()}` conversion requires finite value within target integer bounds",
                                 env.path_cond,
-                                "(and ${inner.finite} (<= ${lo_r} ${inner.smt}) (<= ${inner.smt} ${hi_r}))",
+                                "(and (= ${inner.cls} 0) (<= ${lo_r} ${inner.smt}) (<= ${inner.smt} ${hi_r}))",
                             )
                             let iv: String = ctx->bind_int("f2i", "(kova_real_trunc ${inner.smt})")
                             return Sval.Int{ smt: own iv, kind: ty.kind }
@@ -4070,18 +4032,30 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     )
                     let sub_len: String = ctx->bind_int("sub_len", "(- ${end_smt} ${start_smt})")
                     if start_smt == "0" {
-                        return Sval.Slice{ arr: obj.arr.clone(), len: own sub_len, elem: obj.elem }
+                        return Sval.Slice{
+                            arr: obj.arr.clone(),
+                            cls_arr: obj.cls_arr.clone(),
+                            len: own sub_len,
+                            elem: obj.elem,
+                        }
                     }
                     let sub_arr: String = ctx->fresh("sub_arr")
-                    let elem_sort: String
-                    match obj.elem {
-                        ElemType.Int => elem_sort = "Int"
-                        ElemType.Float => elem_sort = "Real"
-                        ElemType.Bool => elem_sort = "Bool"
-                        ElemType.Opaque => elem_sort = "KovaOpaque"
-                    }
+                    let elem_sort: String = obj.elem.elem_type_smt_sort()
                     ctx.decls->push("(declare-const ${sub_arr} (Array Int ${elem_sort}))")
-                    return Sval.Slice{ arr: own sub_arr, len: own sub_len, elem: obj.elem }
+                    var sub_cls: String = ""
+                    if obj.cls_arr.len() > 0 {
+                        sub_cls = ctx->fresh("sub_cls")
+                        ctx.decls->push("(declare-const ${sub_cls} (Array Int Int))")
+                        ctx.facts->push(
+                            "(forall ((_si Int)) (=> (and (<= 0 _si) (< _si ${sub_len})) (= (select ${sub_cls} _si) (select ${obj.cls_arr} (+ ${start_smt} _si)))))",
+                        )
+                    }
+                    return Sval.Slice{
+                        arr: own sub_arr,
+                        cls_arr: own sub_cls,
+                        len: own sub_len,
+                        elem: obj.elem,
+                    }
                 }
                 Sval.Array => {
                     var start_smt: String = "0"
@@ -4146,7 +4120,12 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     )
                     let sub_len: String = ctx->bind_int("sub_len", "(- ${end_smt} ${start_smt})")
                     if start_smt == "0" {
-                        return Sval.Slice{ arr: obj.arr.clone(), len: own sub_len, elem: obj.elem }
+                        return Sval.Slice{
+                            arr: obj.arr.clone(),
+                            cls_arr: obj.cls_arr.clone(),
+                            len: own sub_len,
+                            elem: obj.elem,
+                        }
                     }
                     let sub_arr: String = ctx->fresh("sub_arr")
                     let elem_sort: String = obj.elem.elem_type_smt_sort()
@@ -4154,7 +4133,20 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     ctx.facts->push(
                         "(forall ((_si Int)) (=> (and (<= 0 _si) (< _si ${sub_len})) (= (select ${sub_arr} _si) (select ${obj.arr} (+ ${start_smt} _si)))))",
                     )
-                    return Sval.Slice{ arr: own sub_arr, len: own sub_len, elem: obj.elem }
+                    var sub_cls: String = ""
+                    if obj.cls_arr.len() > 0 {
+                        sub_cls = ctx->fresh("sub_cls")
+                        ctx.decls->push("(declare-const ${sub_cls} (Array Int Int))")
+                        ctx.facts->push(
+                            "(forall ((_si Int)) (=> (and (<= 0 _si) (< _si ${sub_len})) (= (select ${sub_cls} _si) (select ${obj.cls_arr} (+ ${start_smt} _si)))))",
+                        )
+                    }
+                    return Sval.Slice{
+                        arr: own sub_arr,
+                        cls_arr: own sub_cls,
+                        len: own sub_len,
+                        elem: obj.elem,
+                    }
                 }
                 _ => {
                     ctx->abort(
@@ -4174,7 +4166,12 @@ fn (ctx: mut VerifierCtx)->eval_expr(
             }
             match obj {
                 Sval.Array => {
-                    return Sval.Slice{ arr: obj.arr.clone(), len: "${obj.len}", elem: obj.elem }
+                    return Sval.Slice{
+                        arr: obj.arr.clone(),
+                        cls_arr: obj.cls_arr.clone(),
+                        len: "${obj.len}",
+                        elem: obj.elem,
+                    }
                 }
                 Sval.Slice => return obj
                 _ => {
@@ -4204,12 +4201,21 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     let elem_sort: String = ty.elem.elem_type_smt_sort()
                     let cur_arr: String = ctx->fresh("arr_lit")
                     ctx.decls->push("(declare-const ${cur_arr} (Array Int ${elem_sort}))")
+                    var cur_cls: String = ""
+                    match ty.elem {
+                        ElemType.Float => {
+                            cur_cls = ctx->fresh("arr_lit_cls")
+                            ctx.decls->push("(declare-const ${cur_cls} (Array Int Int))")
+                        }
+                        _ => {}
+                    }
                     for ii, item_eid in items {
                         let iv: Sval = ctx->eval_expr(unit, contracts, item_eid, mut env)
                         if ctx.fail_kind != null {
                             return Sval.Void
                         }
                         let val_smt: String
+                        var cls_smt: String = ""
                         match ty.elem {
                             ElemType.Int => {
                                 match iv {
@@ -4241,7 +4247,10 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                             }
                             ElemType.Float => {
                                 match iv {
-                                    Sval.Float => val_smt = iv.smt.clone()
+                                    Sval.Float => {
+                                        val_smt = iv.smt.clone()
+                                        cls_smt = iv.cls.clone()
+                                    }
                                     _ => {
                                         ctx->abort(
                                             VerdictKind.Unsupported,
@@ -4269,9 +4278,17 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                             }
                         }
                         ctx.facts->push("(= (select ${cur_arr} ${ii}) ${val_smt})")
+                        if cur_cls.len() > 0 {
+                            ctx.facts->push("(= (select ${cur_cls} ${ii}) ${cls_smt})")
+                        }
                     }
                     ctx.slice_range_axioms->add(cur_arr.clone())
-                    return Sval.Array{ arr: own cur_arr, len: ty.len, elem: ty.elem }
+                    return Sval.Array{
+                        arr: own cur_arr,
+                        cls_arr: own cur_cls,
+                        len: ty.len,
+                        elem: ty.elem,
+                    }
                 }
                 _ => {
                     ctx->abort(VerdictKind.Unsupported, line, col, "unsupported array literal type")
@@ -4287,6 +4304,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         return Sval.Void
                     }
                     let fill_smt: String
+                    var fill_cls: String = ""
                     match ty.elem {
                         ElemType.Int => {
                             match fv {
@@ -4318,7 +4336,10 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         }
                         ElemType.Float => {
                             match fv {
-                                Sval.Float => fill_smt = fv.smt.clone()
+                                Sval.Float => {
+                                    fill_smt = fv.smt.clone()
+                                    fill_cls = fv.cls.clone()
+                                }
                                 _ => {
                                     ctx->abort(
                                         VerdictKind.Unsupported,
@@ -4345,7 +4366,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                             }
                         }
                     }
-                    return ctx->make_filled_array(ty.elem, ty.len, fill_smt, "arr_fill")
+                    return ctx->make_filled_array(ty.elem, ty.len, fill_smt, fill_cls, "arr_fill")
                 }
                 _ => {
                     ctx->abort(
@@ -4391,12 +4412,23 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                 }
                                 ElemType.Float => {
                                     let v: String = ctx->bind_real("elem", sel)
-                                    let fv: String = ctx->fresh("elem_fin")
-                                    ctx.decls->push("(declare-const ${fv} Bool)")
-                                    ctx.facts->push("(=> ${fv} ${obj.elem.kind.smt_in_range(v)})")
+                                    let cv: String
+                                    if obj.cls_arr.len() > 0 {
+                                        let csel: String = "(select ${obj.cls_arr} ${idx.smt})"
+                                        ctx.facts->push(
+                                            "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${obj.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${obj.elem.kind.smt_in_range(sel)})))",
+                                        )
+                                        cv = ctx->bind_int("elem_cls", csel)
+                                    } else {
+                                        cv = ctx->fresh("elem_cls")
+                                        ctx.decls->push("(declare-const ${cv} Int)")
+                                        ctx.facts->push(
+                                            "(and (kova_fcls_valid ${cv}) (=> (= ${cv} 0) ${obj.elem.kind.smt_in_range(v)}))",
+                                        )
+                                    }
                                     return Sval.Float{
                                         smt: own v,
-                                        finite: own fv,
+                                        cls: own cv,
                                         kind: obj.elem.kind,
                                     }
                                 }
@@ -4443,12 +4475,23 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                 }
                                 ElemType.Float => {
                                     let v: String = ctx->bind_real("elem", sel)
-                                    let fv: String = ctx->fresh("elem_fin")
-                                    ctx.decls->push("(declare-const ${fv} Bool)")
-                                    ctx.facts->push("(=> ${fv} ${obj.elem.kind.smt_in_range(v)})")
+                                    let cv: String
+                                    if obj.cls_arr.len() > 0 {
+                                        let csel: String = "(select ${obj.cls_arr} ${idx.smt})"
+                                        ctx.facts->push(
+                                            "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${obj.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${obj.elem.kind.smt_in_range(sel)})))",
+                                        )
+                                        cv = ctx->bind_int("elem_cls", csel)
+                                    } else {
+                                        cv = ctx->fresh("elem_cls")
+                                        ctx.decls->push("(declare-const ${cv} Int)")
+                                        ctx.facts->push(
+                                            "(and (kova_fcls_valid ${cv}) (=> (= ${cv} 0) ${obj.elem.kind.smt_in_range(v)}))",
+                                        )
+                                    }
                                     return Sval.Float{
                                         smt: own v,
-                                        finite: own fv,
+                                        cls: own cv,
                                         kind: obj.elem.kind,
                                     }
                                 }
@@ -4583,9 +4626,9 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         // redundant `(forall ...)` range axiom so cvc5 decides QF_ALIA SAT cleanly.
                         ctx.slice_range_axioms->add(arr.clone())
                     } else {
-                        ctx->ensure_slice_range_axiom(arr, len_s, elem)
+                        ctx->ensure_slice_range_axiom(arr, "", len_s, elem)
                     }
-                    return Sval.Slice{ arr: own arr, len: own len_s, elem: elem }
+                    return Sval.Slice{ arr: own arr, cls_arr: "", len: own len_s, elem: elem }
                 }
                 _ => {
                     let op_v: Sval = ctx->eval_expr(unit, contracts, k.operand, mut env)
@@ -4598,8 +4641,13 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                             ctx.decls->push("(declare-const ${arr} (Array Int Int))")
                             let len_s: String = "(str.len ${op_v.smt})"
                             let elem = ElemType.Int{ kind: IntKind.U8 }
-                            ctx->ensure_slice_range_axiom(arr, len_s, elem)
-                            return Sval.Slice{ arr: own arr, len: own len_s, elem: elem }
+                            ctx->ensure_slice_range_axiom(arr, "", len_s, elem)
+                            return Sval.Slice{
+                                arr: own arr,
+                                cls_arr: "",
+                                len: own len_s,
+                                elem: elem,
+                            }
                         }
                         _ => {
                             ctx->abort(
@@ -5025,6 +5073,18 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                     },
                                 )
                             }
+                            Ktype.Float => {
+                                fvals->push(
+                                    StructFieldVal{
+                                        name: fi.name.clone(),
+                                        val: ScalarVal.Float{
+                                            smt: "0.0",
+                                            cls: "0",
+                                            kind: fi.ty.kind,
+                                        },
+                                    },
+                                )
+                            }
                             Ktype.Bool => {
                                 fvals->push(
                                     StructFieldVal{
@@ -5062,6 +5122,7 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                     fi.ty.elem,
                                     fi.ty.len,
                                     z_fill,
+                                    "0",
                                     "zero_${fi.name}",
                                 )
                                 let zsc: ?ScalarVal = zarr.to_scalar()
@@ -5401,14 +5462,17 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                 var new_val: Sval = own rhs
                                 if a.op != null {
                                     let lhs_arr: String
+                                    let lhs_cls_arr: String
                                     let lhs_len: String
                                     match pre_rhs_obj {
                                         Sval.Slice => {
                                             lhs_arr = pre_rhs_obj.arr.clone()
+                                            lhs_cls_arr = pre_rhs_obj.cls_arr.clone()
                                             lhs_len = pre_rhs_obj.len.clone()
                                         }
                                         _ => {
                                             lhs_arr = latest_obj.arr.clone()
+                                            lhs_cls_arr = latest_obj.cls_arr.clone()
                                             lhs_len = latest_obj.len.clone()
                                         }
                                     }
@@ -5431,14 +5495,23 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                         }
                                         ElemType.Float => {
                                             let ov: String = ctx->bind_real("elem", sel)
-                                            let ofv: String = ctx->fresh("elem_fin")
-                                            ctx.decls->push("(declare-const ${ofv} Bool)")
-                                            ctx.facts->push(
-                                                "(=> ${ofv} ${latest_obj.elem.kind.smt_in_range(ov)})",
-                                            )
+                                            let ocv: String
+                                            if lhs_cls_arr.len() > 0 {
+                                                let csel: String = "(select ${lhs_cls_arr} ${idx_v.smt})"
+                                                ctx.facts->push(
+                                                    "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${lhs_len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${latest_obj.elem.kind.smt_in_range(sel)})))",
+                                                )
+                                                ocv = ctx->bind_int("elem_cls", csel)
+                                            } else {
+                                                ocv = ctx->fresh("elem_cls")
+                                                ctx.decls->push("(declare-const ${ocv} Int)")
+                                                ctx.facts->push(
+                                                    "(and (kova_fcls_valid ${ocv}) (=> (= ${ocv} 0) ${latest_obj.elem.kind.smt_in_range(ov)}))",
+                                                )
+                                            }
                                             old_el = Sval.Float{
                                                 smt: own ov,
-                                                finite: own ofv,
+                                                cls: own ocv,
                                                 kind: latest_obj.elem.kind,
                                             }
                                         }
@@ -5465,6 +5538,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                 }
                                 let elem_sort: String
                                 let val_smt: String
+                                var val_cls: String = ""
                                 match latest_obj.elem {
                                     ElemType.Int => {
                                         elem_sort = "Int"
@@ -5499,7 +5573,10 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                     ElemType.Float => {
                                         elem_sort = "Real"
                                         match new_val {
-                                            Sval.Float => val_smt = new_val.smt.clone()
+                                            Sval.Float => {
+                                                val_smt = new_val.smt.clone()
+                                                val_cls = new_val.cls.clone()
+                                            }
                                             _ => {
                                                 ctx->abort(
                                                     VerdictKind.Unsupported,
@@ -5532,10 +5609,19 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                     elem_sort,
                                     "(store ${latest_obj.arr} ${idx_v.smt} ${val_smt})",
                                 )
+                                var new_cls_arr: String = latest_obj.cls_arr.clone()
+                                if latest_obj.cls_arr.len() > 0 {
+                                    new_cls_arr = ctx->bind_array(
+                                        "arr_cls",
+                                        "Int",
+                                        "(store ${latest_obj.cls_arr} ${idx_v.smt} ${val_cls})",
+                                    )
+                                }
                                 env.locals->put(
                                     a.local,
                                     Sval.Slice{
                                         arr: own new_arr,
+                                        cls_arr: own new_cls_arr,
                                         len: latest_obj.len.clone(),
                                         elem: latest_obj.elem,
                                     },
@@ -5567,9 +5653,16 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                 var new_val: Sval = own rhs
                                 if a.op != null {
                                     let lhs_arr: String
+                                    let lhs_cls_arr: String
                                     match pre_rhs_obj {
-                                        Sval.Array => lhs_arr = pre_rhs_obj.arr.clone()
-                                        _ => lhs_arr = latest_obj.arr.clone()
+                                        Sval.Array => {
+                                            lhs_arr = pre_rhs_obj.arr.clone()
+                                            lhs_cls_arr = pre_rhs_obj.cls_arr.clone()
+                                        }
+                                        _ => {
+                                            lhs_arr = latest_obj.arr.clone()
+                                            lhs_cls_arr = latest_obj.cls_arr.clone()
+                                        }
                                     }
                                     let sel: String = "(select ${lhs_arr} ${idx_v.smt})"
                                     let old_el: Sval
@@ -5590,14 +5683,23 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                         }
                                         ElemType.Float => {
                                             let ov: String = ctx->bind_real("elem", sel)
-                                            let ofv: String = ctx->fresh("elem_fin")
-                                            ctx.decls->push("(declare-const ${ofv} Bool)")
-                                            ctx.facts->push(
-                                                "(=> ${ofv} ${latest_obj.elem.kind.smt_in_range(ov)})",
-                                            )
+                                            let ocv: String
+                                            if lhs_cls_arr.len() > 0 {
+                                                let csel: String = "(select ${lhs_cls_arr} ${idx_v.smt})"
+                                                ctx.facts->push(
+                                                    "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${latest_obj.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${latest_obj.elem.kind.smt_in_range(sel)})))",
+                                                )
+                                                ocv = ctx->bind_int("elem_cls", csel)
+                                            } else {
+                                                ocv = ctx->fresh("elem_cls")
+                                                ctx.decls->push("(declare-const ${ocv} Int)")
+                                                ctx.facts->push(
+                                                    "(and (kova_fcls_valid ${ocv}) (=> (= ${ocv} 0) ${latest_obj.elem.kind.smt_in_range(ov)}))",
+                                                )
+                                            }
                                             old_el = Sval.Float{
                                                 smt: own ov,
-                                                finite: own ofv,
+                                                cls: own ocv,
                                                 kind: latest_obj.elem.kind,
                                             }
                                         }
@@ -5624,6 +5726,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                 }
                                 let elem_sort: String = latest_obj.elem.elem_type_smt_sort()
                                 let val_smt: String
+                                var val_cls: String = ""
                                 match latest_obj.elem {
                                     ElemType.Int => {
                                         match new_val {
@@ -5655,7 +5758,10 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                     }
                                     ElemType.Float => {
                                         match new_val {
-                                            Sval.Float => val_smt = new_val.smt.clone()
+                                            Sval.Float => {
+                                                val_smt = new_val.smt.clone()
+                                                val_cls = new_val.cls.clone()
+                                            }
                                             _ => {
                                                 ctx->abort(
                                                     VerdictKind.Unsupported,
@@ -5687,10 +5793,19 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                     elem_sort,
                                     "(store ${latest_obj.arr} ${idx_v.smt} ${val_smt})",
                                 )
+                                var new_cls_arr: String = latest_obj.cls_arr.clone()
+                                if latest_obj.cls_arr.len() > 0 {
+                                    new_cls_arr = ctx->bind_array(
+                                        "arr_cls",
+                                        "Int",
+                                        "(store ${latest_obj.cls_arr} ${idx_v.smt} ${val_cls})",
+                                    )
+                                }
                                 env.locals->put(
                                     a.local,
                                     Sval.Array{
                                         arr: own new_arr,
+                                        cls_arr: own new_cls_arr,
                                         len: latest_obj.len,
                                         elem: latest_obj.elem,
                                     },
@@ -5918,6 +6033,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                 var new_val: Sval = own rhs
                                                 if a.op != null {
                                                     var lhs_arr: String = fval.arr.clone()
+                                                    var lhs_cls_arr: String = fval.cls_arr.clone()
                                                     match pre_rhs_obj {
                                                         Sval.Struct => {
                                                             if fidx < pre_rhs_obj.fields.len() {
@@ -5925,6 +6041,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                                 match pf {
                                                                     ScalarVal.Array => {
                                                                         lhs_arr = pf.arr.clone()
+                                                                        lhs_cls_arr = pf.cls_arr.clone()
                                                                     }
                                                                     _ => {}
                                                                 }
@@ -5960,16 +6077,28 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                                 "elem",
                                                                 sel,
                                                             )
-                                                            let ofv: String = ctx->fresh("elem_fin")
-                                                            ctx.decls->push(
-                                                                "(declare-const ${ofv} Bool)",
-                                                            )
-                                                            ctx.facts->push(
-                                                                "(=> ${ofv} ${fval.elem.kind.smt_in_range(ov)})",
-                                                            )
+                                                            let ocv: String
+                                                            if lhs_cls_arr.len() > 0 {
+                                                                let csel: String = "(select ${lhs_cls_arr} ${idx_v.smt})"
+                                                                ctx.facts->push(
+                                                                    "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${fval.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${fval.elem.kind.smt_in_range(sel)})))",
+                                                                )
+                                                                ocv = ctx->bind_int(
+                                                                    "elem_cls",
+                                                                    csel,
+                                                                )
+                                                            } else {
+                                                                ocv = ctx->fresh("elem_cls")
+                                                                ctx.decls->push(
+                                                                    "(declare-const ${ocv} Int)",
+                                                                )
+                                                                ctx.facts->push(
+                                                                    "(and (kova_fcls_valid ${ocv}) (=> (= ${ocv} 0) ${fval.elem.kind.smt_in_range(ov)}))",
+                                                                )
+                                                            }
                                                             old_el = Sval.Float{
                                                                 smt: own ov,
-                                                                finite: own ofv,
+                                                                cls: own ocv,
                                                                 kind: fval.elem.kind,
                                                             }
                                                         }
@@ -5999,6 +6128,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                 }
                                                 let elem_sort: String = fval.elem.elem_type_smt_sort()
                                                 let val_smt: String
+                                                var val_cls: String = ""
                                                 match fval.elem {
                                                     ElemType.Int => {
                                                         match new_val {
@@ -6036,6 +6166,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                         match new_val {
                                                             Sval.Float => {
                                                                 val_smt = new_val.smt.clone()
+                                                                val_cls = new_val.cls.clone()
                                                             }
                                                             _ => {
                                                                 ctx->abort(
@@ -6070,6 +6201,14 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                     elem_sort,
                                                     "(store ${fval.arr} ${idx_v.smt} ${val_smt})",
                                                 )
+                                                var new_cls_arr: String = fval.cls_arr.clone()
+                                                if fval.cls_arr.len() > 0 {
+                                                    new_cls_arr = ctx->bind_array(
+                                                        "sarr_cls",
+                                                        "Int",
+                                                        "(store ${fval.cls_arr} ${idx_v.smt} ${val_cls})",
+                                                    )
+                                                }
                                                 var updated_fields: List<StructFieldVal> = clone_struct_fields(
                                                     latest_obj.fields,
                                                 )
@@ -6077,6 +6216,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                     name: updated_fields[fidx].name.clone(),
                                                     val: ScalarVal.Array{
                                                         arr: own new_arr,
+                                                        cls_arr: own new_cls_arr,
                                                         len: fval.len,
                                                         elem: fval.elem,
                                                     },
@@ -6361,6 +6501,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                         var new_val: Sval = own rhs
                                                         if a.op != null {
                                                             var lhs_arr: String = pv.val.arr.clone()
+                                                            var lhs_cls_arr: String = pv.val.cls_arr.clone()
                                                             match pre_rhs_obj {
                                                                 Sval.Enum => {
                                                                     if (
@@ -6373,6 +6514,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                                                 match ppv.val {
                                                                                     ScalarVal.Array => {
                                                                                         lhs_arr = ppv.val.arr.clone()
+                                                                                        lhs_cls_arr = ppv.val.cls_arr.clone()
                                                                                     }
                                                                                     _ => {}
                                                                                 }
@@ -6413,18 +6555,28 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                                         "elem",
                                                                         sel,
                                                                     )
-                                                                    let ofv: String = ctx->fresh(
-                                                                        "elem_fin",
-                                                                    )
-                                                                    ctx.decls->push(
-                                                                        "(declare-const ${ofv} Bool)",
-                                                                    )
-                                                                    ctx.facts->push(
-                                                                        "(=> ${ofv} ${pv.val.elem.kind.smt_in_range(ov)})",
-                                                                    )
+                                                                    let ocv: String
+                                                                    if lhs_cls_arr.len() > 0 {
+                                                                        let csel: String = "(select ${lhs_cls_arr} ${idx_v.smt})"
+                                                                        ctx.facts->push(
+                                                                            "(=> (and (<= 0 ${idx_v.smt}) (< ${idx_v.smt} ${pv.val.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${pv.val.elem.kind.smt_in_range(sel)})))",
+                                                                        )
+                                                                        ocv = ctx->bind_int(
+                                                                            "elem_cls",
+                                                                            csel,
+                                                                        )
+                                                                    } else {
+                                                                        ocv = ctx->fresh("elem_cls")
+                                                                        ctx.decls->push(
+                                                                            "(declare-const ${ocv} Int)",
+                                                                        )
+                                                                        ctx.facts->push(
+                                                                            "(and (kova_fcls_valid ${ocv}) (=> (= ${ocv} 0) ${pv.val.elem.kind.smt_in_range(ov)}))",
+                                                                        )
+                                                                    }
                                                                     old_el = Sval.Float{
                                                                         smt: own ov,
-                                                                        finite: own ofv,
+                                                                        cls: own ocv,
                                                                         kind: pv.val.elem.kind,
                                                                     }
                                                                 }
@@ -6456,6 +6608,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                         }
                                                         let elem_sort: String = pv.val.elem.elem_type_smt_sort()
                                                         let val_smt: String
+                                                        var val_cls: String = ""
                                                         match pv.val.elem {
                                                             ElemType.Int => {
                                                                 match new_val {
@@ -6493,6 +6646,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                                 match new_val {
                                                                     Sval.Float => {
                                                                         val_smt = new_val.smt.clone()
+                                                                        val_cls = new_val.cls.clone()
                                                                     }
                                                                     _ => {
                                                                         ctx->abort(
@@ -6527,6 +6681,14 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                             elem_sort,
                                                             "(store ${pv.val.arr} ${idx_v.smt} ${val_smt})",
                                                         )
+                                                        var new_cls_arr: String = pv.val.cls_arr.clone()
+                                                        if pv.val.cls_arr.len() > 0 {
+                                                            new_cls_arr = ctx->bind_array(
+                                                                "earr_cls",
+                                                                "Int",
+                                                                "(store ${pv.val.cls_arr} ${idx_v.smt} ${val_cls})",
+                                                            )
+                                                        }
                                                         var updated_payloads: List<EnumFieldVal> = clone_enum_fields(
                                                             latest_obj.payloads,
                                                         )
@@ -6537,6 +6699,7 @@ fn (ctx: mut VerifierCtx)->exec_vir_assign(
                                                             val: EnumPayloadVal.Scalar{
                                                                 val: ScalarVal.Array{
                                                                     arr: own new_arr,
+                                                                    cls_arr: own new_cls_arr,
                                                                     len: pv.val.len,
                                                                     elem: pv.val.elem,
                                                                 },
@@ -7324,15 +7487,17 @@ pub fn (unit: LoadedUnit).verify_function(
             }
             Ktype.Float => {
                 let sym: String = "p_${pi}_${pname}"
-                let fin: String = "p_${pi}_${pname}__fin"
+                let cls: String = "p_${pi}_${pname}__cls"
                 ctx.decls->push("(declare-const ${sym} Real)")
-                ctx.decls->push("(declare-const ${fin} Bool)")
-                ctx.facts->push("(=> ${fin} ${pty.kind.smt_in_range(sym)})")
+                ctx.decls->push("(declare-const ${cls} Int)")
+                ctx.facts->push(
+                    "(and (kova_fcls_valid ${cls}) (=> (= ${cls} 0) ${pty.kind.smt_in_range(sym)}))",
+                )
                 ctx.model_vars->push(ModelVar{ display: pname.clone(), smt_expr: sym.clone() })
                 ctx.model_vars->push(
-                    ModelVar{ display: "${pname}.is_finite()", smt_expr: fin.clone() },
+                    ModelVar{ display: "${pname}.is_finite()", smt_expr: "(= ${cls} 0)" },
                 )
-                let sv = Sval.Float{ smt: own sym, finite: own fin, kind: pty.kind }
+                let sv = Sval.Float{ smt: own sym, cls: own cls, kind: pty.kind }
                 env.locals->put(pi, sv.clone_val())
                 entry_param_list->push(sv.clone_val())
                 entry_params->put(own pname, own sv)
@@ -7437,18 +7602,25 @@ pub fn (unit: LoadedUnit).verify_function(
             Ktype.Slice => {
                 let arr: String = "p_${pi}_${pname}__arr"
                 let len: String = "p_${pi}_${pname}__len"
-                let elem_sort: String
-                match pty.elem {
-                    ElemType.Int => elem_sort = "Int"
-                    ElemType.Float => elem_sort = "Real"
-                    ElemType.Bool => elem_sort = "Bool"
-                    ElemType.Opaque => elem_sort = "KovaOpaque"
-                }
+                let elem_sort: String = pty.elem.elem_type_smt_sort()
                 ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
+                var cls_arr: String = ""
+                match pty.elem {
+                    ElemType.Float => {
+                        cls_arr = "p_${pi}_${pname}__cls"
+                        ctx.decls->push("(declare-const ${cls_arr} (Array Int Int))")
+                    }
+                    _ => {}
+                }
                 ctx.decls->push("(declare-const ${len} Int)")
                 ctx.facts->push(IntKind.Usize.smt_in_range(len))
                 ctx.model_vars->push(ModelVar{ display: "${pname}.len()", smt_expr: len.clone() })
-                let sv = Sval.Slice{ arr: own arr, len: own len, elem: pty.elem }
+                let sv = Sval.Slice{
+                    arr: own arr,
+                    cls_arr: own cls_arr,
+                    len: own len,
+                    elem: pty.elem,
+                }
                 env.locals->put(pi, sv.clone_val())
                 entry_param_list->push(sv.clone_val())
                 entry_params->put(own pname, own sv)

@@ -3,7 +3,18 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 KPROVE="${KPROVE:-$ROOT/kova-out/release/kprove}"
-KOVA_PROVED="${KOVA_PROVED:-$ROOT/../kova_fork/src_work/kova-out/release/kova_proved}"
+KOVA_PROVED="${KOVA_PROVED_BIN:-${KOVA_PROVED:-$ROOT/../kova_fork/src_work/kova-out/release/kova_proved}}"
+ALLOW_MISSING_FORK=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --allow-missing-fork) ALLOW_MISSING_FORK=1 ;;
+    *)
+      echo "ERROR: unknown argument '$arg' (supported: --allow-missing-fork)" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if [[ ! -x "$KPROVE" ]]; then
   echo "ERROR: kprove binary not found at $KPROVE" >&2
@@ -15,6 +26,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 pass=0
 fail=0
+skipped=0
 
 run_expect() {
   local label="$1"
@@ -478,6 +490,12 @@ if [[ -x "$KOVA_PROVED" ]]; then
     echo "PASS [cert-kova-proved-verify] (verified cert and output r=42)"
     pass=$((pass + 1))
   fi
+elif [[ "$ALLOW_MISSING_FORK" -eq 1 ]]; then
+  echo "SKIP [cert-kova-proved-verify] (PARTIAL / SKIPPED: kova_proved missing at $KOVA_PROVED; --allow-missing-fork enabled)"
+  skipped=$((skipped + 1))
+else
+  echo "FAIL [cert-kova-proved-verify]: kova_proved binary missing or not executable at $KOVA_PROVED (set KOVA_PROVED_BIN/KOVA_PROVED or pass --allow-missing-fork)" >&2
+  fail=$((fail + 1))
 fi
 
 # ==============================================================================
@@ -858,7 +876,11 @@ EOF
 fi
 
 echo ""
-echo "=== PAYLOAD ENUM SUMMARY: ${pass} passed, ${fail} failed ==="
+if [[ "$skipped" -gt 0 ]]; then
+  echo "=== PAYLOAD ENUM SUMMARY: ${pass} passed, ${fail} failed, ${skipped} skipped (PARTIAL / SKIPPED) ==="
+else
+  echo "=== PAYLOAD ENUM SUMMARY: ${pass} passed, ${fail} failed ==="
+fi
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

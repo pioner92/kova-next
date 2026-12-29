@@ -46,18 +46,35 @@ test "batch15 delegations and epics run/ticket/words" {
     testing::expect(epic_run_how_long_minutes(60001, 0) == 2)
     testing::expect(epic_run_how_long_minutes(u64.MAX, 0) == 307445734561826)
 
-    testing::expect(epic_ticket_activity_is_live(0))
-    testing::expect(epic_ticket_activity_is_live(3))
-    testing::expect(!epic_ticket_activity_is_live(4))
+    // Canonical TicketActivity tags compose directly from `ticket_activity` (batch13) into `epic_ticket_*` (batch15)
+    let act_working: u8 = ticket_activity(true, true, false, false, false, false, true, 0)
+    let act_queued: u8 = ticket_activity(true, false, true, false, false, false, true, 0)
+    let act_team: u8 = ticket_activity(true, false, false, true, false, false, true, 0)
+    let act_waits_others: u8 = ticket_activity(true, false, false, false, false, true, true, 0)
+    let act_waits_answer: u8 = ticket_activity(true, false, false, false, true, false, true, 0)
+    let act_idle: u8 = ticket_activity(false, false, false, false, false, false, false, 0)
+    let act_nobody: u8 = ticket_activity(true, false, false, false, false, false, false, 0)
+    let act_stopped: u8 = ticket_activity(true, false, false, false, false, false, true, 1)
+    let act_interrupted: u8 = ticket_activity(true, false, false, false, false, false, true, 2)
+    testing::expect(epic_ticket_activity_is_live(act_working))
+    testing::expect(epic_ticket_activity_is_live(act_queued))
+    testing::expect(epic_ticket_activity_is_live(act_team))
+    testing::expect(epic_ticket_activity_is_live(act_waits_others))
+    testing::expect(!epic_ticket_activity_is_live(act_idle))
+    testing::expect(!epic_ticket_activity_is_live(act_waits_answer))
+    testing::expect(!epic_ticket_activity_is_live(act_stopped))
+    testing::expect(!epic_ticket_activity_is_live(act_interrupted))
+    testing::expect(!epic_ticket_activity_is_live(act_nobody))
     testing::expect(epic_ticket_is_held(false, true, false))
     testing::expect(!epic_ticket_is_held(false, false, false))
-    testing::expect(epic_ticket_is_going(1, 0, false, false))
-    testing::expect(!epic_ticket_is_going(1, 0, true, false))
-    testing::expect(epic_ticket_is_going(4, 6, true, false))
-    testing::expect(!epic_ticket_is_going(4, 0, false, true))
-    testing::expect(epic_ticket_is_to_begin(0, 6))
-    testing::expect(epic_ticket_is_to_begin(1, 4))
-    testing::expect(!epic_ticket_is_to_begin(1, 0))
+    testing::expect(epic_ticket_is_going(1, act_working, false, false))
+    testing::expect(!epic_ticket_is_going(1, act_working, true, false))
+    testing::expect(epic_ticket_is_going(4, act_idle, true, false))
+    testing::expect(!epic_ticket_is_going(4, act_working, false, true))
+    testing::expect(epic_ticket_is_to_begin(0, act_idle))
+    testing::expect(epic_ticket_is_to_begin(1, act_queued))
+    testing::expect(epic_ticket_is_to_begin(1, act_nobody))
+    testing::expect(!epic_ticket_is_to_begin(1, act_working))
     testing::expect(epic_ticket_takes_place(1, false, false))
     testing::expect(!epic_ticket_takes_place(1, true, false))
     testing::expect(epic_ticket_is_free(0, false, true, true, false, false))
@@ -65,10 +82,19 @@ test "batch15 delegations and epics run/ticket/words" {
     testing::expect(epic_ticket_clock_holds(true, false, true, false))
     testing::expect(!epic_ticket_clock_holds(true, true, true, false))
     testing::expect(epic_ticket_could_start(false, false, false, true, false))
-    testing::expect(epic_ticket_trouble_stage1(true, true, true, 2, true, false, true) == 255)
-    testing::expect(epic_ticket_trouble_stage1(false, false, false, 2, true, false, false) == 2)
-    testing::expect(epic_ticket_trouble_stage2(1, false, false, false, false, false, false) == 8)
-    testing::expect(epic_ticket_trouble_queued(0, false, false, true, false, false, false) == 14)
+    // Canonical TroubleKind tags compose directly into `decode_trouble_kind` -> `TroubleKind::{is_asked,is_news,is_urgent}`
+    testing::expect(
+        epic_ticket_trouble_stage1(true, true, true, 2, true, false, true) == TROUBLE_NONE,
+    )
+    let t_not_rev: u8 = epic_ticket_trouble_stage1(false, false, false, 2, true, false, false)
+    testing::expect(t_not_rev == TROUBLE_KIND_NOT_REVIEWED)
+    testing::expect(decode_trouble_kind(t_not_rev) == TroubleKind.NotReviewed)
+    let t_stopped: u8 = epic_ticket_trouble_stage2(1, false, false, false, false, false, false)
+    testing::expect(t_stopped == TROUBLE_KIND_STOPPED)
+    testing::expect(decode_trouble_kind(t_stopped) == TroubleKind.Stopped)
+    let t_too_often: u8 = epic_ticket_trouble_queued(0, false, false, true, false, false, false)
+    testing::expect(t_too_often == TROUBLE_KIND_TOO_OFTEN)
+    testing::expect(decode_trouble_kind(t_too_often) == TroubleKind.TooOften)
 
     testing::expect(epic_word_is_epic_token("epic".bytes()))
     testing::expect(epic_word_is_epic_token("epics".bytes()))
@@ -229,6 +255,22 @@ test "batch15 notices, backlog, triggers, knowledge" {
     testing::expect(!mcp_is_http_header_valid("X-Key".bytes(), "a\nb".bytes()))
     testing::expect(mcp_is_http_url_valid("https://example.com/mcp".bytes()))
     testing::expect(!mcp_is_http_url_valid("https://".bytes()))
+    // R1-24: Unicode White_Space & C1 control rejection in MCP URLs
+    // U+00A0 (C2 A0), U+2003 (E2 80 83), U+3000 (E3 80 80), U+2028 (E2 80 A8), U+0085 (C2 85)
+    let u_nbsp: [11]u8 = [104, 116, 116, 112, 58, 47, 47, 97, 0xC2, 0xA0, 98]
+    let u_em: [12]u8 = [104, 116, 116, 112, 58, 47, 47, 97, 0xE2, 0x80, 0x83, 98]
+    let u_ideo: [12]u8 = [104, 116, 116, 112, 58, 47, 47, 97, 0xE3, 0x80, 0x80, 98]
+    let u_lsep: [12]u8 = [104, 116, 116, 112, 58, 47, 47, 97, 0xE2, 0x80, 0xA8, 98]
+    let u_nel: [11]u8 = [104, 116, 116, 112, 58, 47, 47, 97, 0xC2, 0x85, 98]
+    let u_cafe: [11]u8 = [104, 116, 116, 112, 58, 47, 47, 97, 0xC3, 0xA9, 98]
+    let u_bad: [10]u8 = [104, 116, 116, 112, 58, 47, 47, 97, 0xFF, 98]
+    testing::expect(!mcp_is_http_url_valid(u_nbsp[0..]))
+    testing::expect(!mcp_is_http_url_valid(u_em[0..]))
+    testing::expect(!mcp_is_http_url_valid(u_ideo[0..]))
+    testing::expect(!mcp_is_http_url_valid(u_lsep[0..]))
+    testing::expect(!mcp_is_http_url_valid(u_nel[0..]))
+    testing::expect(mcp_is_http_url_valid(u_cafe[0..]))
+    testing::expect(!mcp_is_http_url_valid(u_bad[0..]))
     testing::expect(mcp_transport_kind(true, "streamable-http".bytes()) == 0)
     testing::expect(mcp_transport_kind(true, "sse".bytes()) == 1)
     testing::expect(knowledge_is_windows_drive_path("C:\\work".bytes()))
@@ -278,12 +320,39 @@ test "batch15 ops, wake_batches, projects, kept_out" {
     testing::expect(ops_telling_has_login("postgres://user:pass@db.local/app".bytes()))
     testing::expect(!ops_telling_has_login("https://db.local:5432/path@x".bytes()))
 
-    testing::expect(wake_batch_is_agent_mail(11, true))
+    // Canonical WakeSource tags shared across batch14 and batch15
+    testing::expect(wake_batch_is_agent_mail(WAKE_SOURCE_MAIL, true))
+    testing::expect(!wake_batch_is_agent_mail(WAKE_SOURCE_TEAM_NEWS, true))
     testing::expect(wake_batch_report_deadline(true, 1000, 2999, 19, false) == 3000)
     testing::expect(wake_batch_report_deadline(true, 1000, 2999, 20, false) == 0)
     testing::expect(wake_batch_report_deadline(true, 1000, 3000, 1, false) == 0)
     testing::expect(wake_batch_origin_is_root(false, false, true))
-    testing::expect(wake_batch_past_stop_goes_along(false, 5, true, true, false, false))
+    testing::expect(
+        wake_batch_past_stop_goes_along(
+            false,
+            WAKE_SOURCE_DECISION_ANSWER,
+            true,
+            true,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        wake_batch_past_stop_goes_along(false, WAKE_SOURCE_TEAM_MESSAGE, false, false, false, true),
+    )
+    testing::expect(
+        !wake_batch_past_stop_goes_along(
+            false,
+            WAKE_SOURCE_DELEGATION_RETURNED,
+            true,
+            true,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        !wake_batch_past_stop_goes_along(false, WAKE_SOURCE_RECOVERY, false, false, false, true),
+    )
     testing::expect(project_folder_claim_strength(true, false, true) == 4)
     testing::expect(project_folder_claim_strength(false, true, false) == 2)
     testing::expect(project_returns_paused(false, 0, 1, 0))

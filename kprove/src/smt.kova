@@ -97,7 +97,8 @@ pub fn (kind: FloatKind).smt_in_range(expr: String) String {
 
 pub struct FloatLitSmt {
     pub real_smt: String,
-    pub is_finite: bool,
+    /// IEEE-754 float class: 0 = finite, 1 = +Inf, 2 = -Inf, 3 = NaN.
+    pub cls: u8,
 }
 
 fn pow2_factor_smt(exp: u32) String {
@@ -129,16 +130,22 @@ fn pow2_factor_smt(exp: u32) String {
     return out
 }
 
-/// Decodes exact IEEE-754 binary64 bits into an SMT-LIB2 `Real` rational plus finite flag.
+/// Decodes exact IEEE-754 binary64 bits into an SMT-LIB2 `Real` rational plus 4-state class.
 pub fn ieee754_f64_bits_to_smt(bits: u64) FloatLitSmt {
     let neg: bool = (bits >> 63) != 0
     let exp_raw: u64 = (bits >> 52) & 2047
     let frac: u64 = bits & 4503599627370495
     if exp_raw == 2047 {
-        return FloatLitSmt{ real_smt: "0.0", is_finite: false }
+        if frac != 0 {
+            return FloatLitSmt{ real_smt: "0.0", cls: 3 }
+        }
+        if neg {
+            return FloatLitSmt{ real_smt: "0.0", cls: 2 }
+        }
+        return FloatLitSmt{ real_smt: "0.0", cls: 1 }
     }
     if exp_raw == 0 && frac == 0 {
-        return FloatLitSmt{ real_smt: "0.0", is_finite: true }
+        return FloatLitSmt{ real_smt: "0.0", cls: 0 }
     }
     var mant: u64 = 0
     var exp2: i32 = 0
@@ -164,9 +171,9 @@ pub fn ieee754_f64_bits_to_smt(bits: u64) FloatLitSmt {
         abs_smt = "(/ ${mant}.0 ${f})"
     }
     if neg {
-        return FloatLitSmt{ real_smt: "(- ${abs_smt})", is_finite: true }
+        return FloatLitSmt{ real_smt: "(- ${abs_smt})", cls: 0 }
     }
-    return FloatLitSmt{ real_smt: own abs_smt, is_finite: true }
+    return FloatLitSmt{ real_smt: own abs_smt, cls: 0 }
 }
 
 pub fn smt_preamble() String {
@@ -175,9 +182,10 @@ pub fn smt_preamble() String {
     s->append("(set-logic ALL)\n")
     // Opaque uninterpreted sort for parametric generic type parameters (`fn foo<T>(...)`)
     s->append("(declare-sort KovaOpaque 0)\n")
-    // Finite bounds for pragmatic f32/f64 Real + finite verification
+    // Finite bounds and 4-state IEEE-754 float semantics (0 = finite, 1 = +Inf, 2 = -Inf, 3 = NaN)
+    s->append("(define-fun kova_f32_max () Real 340282346638528859811704183484516925440.0)\n")
     s->append(
-        "(define-fun kova_f32_in_range ((x Real)) Bool (and (<= (- 340282346638528859811704183484516925440.0) x) (<= x 340282346638528859811704183484516925440.0)))\n",
+        "(define-fun kova_f32_in_range ((x Real)) Bool (and (<= (- kova_f32_max) x) (<= x kova_f32_max)))\n",
     )
     s->append("(define-fun kova_p10_20 () Real 100000000000000000000.0)\n")
     s->append("(define-fun kova_p10_60 () Real (* kova_p10_20 kova_p10_20 kova_p10_20))\n")
@@ -187,6 +195,29 @@ pub fn smt_preamble() String {
     )
     s->append(
         "(define-fun kova_f64_in_range ((x Real)) Bool (and (<= (- kova_f64_max) x) (<= x kova_f64_max)))\n",
+    )
+    s->append("(define-fun kova_fcls_valid ((k Int)) Bool (and (<= 0 k) (<= k 3)))\n")
+    s->append("(define-fun kova_fneg_cls ((k Int)) Int (ite (= k 1) 2 (ite (= k 2) 1 k)))\n")
+    s->append(
+        "(define-fun kova_feq ((a Real) (ka Int) (b Real) (kb Int)) Bool (and (not (= ka 3)) (= ka kb) (=> (= ka 0) (= a b))))\n",
+    )
+    s->append(
+        "(define-fun kova_flt ((a Real) (ka Int) (b Real) (kb Int)) Bool (and (not (= ka 3)) (not (= kb 3)) (or (and (= ka 0) (= kb 0) (< a b)) (and (= ka 2) (not (= kb 2))) (and (not (= ka 1)) (= kb 1)))))\n",
+    )
+    s->append(
+        "(define-fun kova_fle ((a Real) (ka Int) (b Real) (kb Int)) Bool (or (kova_flt a ka b kb) (kova_feq a ka b kb)))\n",
+    )
+    s->append(
+        "(define-fun kova_fgt ((a Real) (ka Int) (b Real) (kb Int)) Bool (kova_flt b kb a ka))\n",
+    )
+    s->append(
+        "(define-fun kova_fge ((a Real) (ka Int) (b Real) (kb Int)) Bool (kova_fle b kb a ka))\n",
+    )
+    s->append(
+        "(define-fun kova_fadd_cls_nf ((ka Int) (kb Int)) Int (ite (or (= ka 3) (= kb 3)) 3 (ite (and (= ka 0) (= kb 0)) 0 (ite (or (and (= ka 1) (= kb 2)) (and (= ka 2) (= kb 1))) 3 (ite (or (= ka 1) (= kb 1)) 1 2)))))\n",
+    )
+    s->append(
+        "(define-fun kova_fmul_cls_nf ((a Real) (ka Int) (b Real) (kb Int)) Int (ite (or (= ka 3) (= kb 3)) 3 (ite (and (= ka 0) (= kb 0)) 0 (ite (or (and (= ka 0) (= a 0.0)) (and (= kb 0) (= b 0.0))) 3 (ite (= (or (= ka 1) (and (= ka 0) (> a 0.0))) (or (= kb 1) (and (= kb 0) (> b 0.0)))) 1 2)))))\n",
     )
     s->append(
         "(define-fun kova_real_trunc ((x Real)) Int (ite (>= x 0.0) (to_int x) (- (to_int (- x)))))\n",

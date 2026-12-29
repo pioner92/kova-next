@@ -17,6 +17,8 @@ pub const MIN_EXEC_GRACE_MS: u64 = 50
 pub const MAX_EXEC_GRACE_MS: u64 = 5000
 pub const MAX_OUTPUT_PREVIEW_BYTES: usize = 16384
 pub const MAX_CONCURRENT_EXECS: usize = 16
+pub const SSE_REPLAY_PAGE_SIZE: u64 = 100
+pub const SSE_REPLAY_MAX_PAGES: u64 = 1000
 
 pub enum HttpMethod implements std::Equality {
     Get,
@@ -51,6 +53,7 @@ pub enum HttpRoute implements std::Equality {
 
 pub enum ExecState implements std::Equality {
     Queued,
+    Starting,
     Running,
     Completed,
     Failed,
@@ -169,6 +172,16 @@ pub struct JsonArrayElemSpan implements std::Equality {
 struct JsonScanPos {
     ok: bool,
     next: usize,
+}
+
+struct JsonDecodedEscape {
+    ok: bool,
+    next: usize,
+    len: u8,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
 }
 
 //@ no_alloc
@@ -1475,29 +1488,31 @@ pub fn classify_control_op(op: []u8) ControlOp {
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (state != ExecState.Queued && state != ExecState.Running)
+//@ ensures result <==> (state != ExecState.Queued && state != ExecState.Starting && state != ExecState.Running)
 pub fn (state: ExecState).is_exec_terminal() bool {
     match state {
-        ExecState.Queued, ExecState.Running => return false
+        ExecState.Queued, ExecState.Starting, ExecState.Running => return false
         _ => return true
     }
 }
 
 /// Startup crash-reconciliation transition (AGENTS.md crash-safety invariant):
+/// - `Starting -> UnknownOutcome` (spawn intent persisted before fork/exec; child may have run!).
 /// - `Running -> UnknownOutcome` (NEVER silently retried as `Queued` and NEVER marked `Completed`).
-/// - `Queued -> Cancelled` (never started before crash).
+/// - `Queued -> Cancelled` (never entered spawn intent before crash).
 /// - Every terminal state stays unchanged.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
+//@ ensures prev_state == ExecState.Starting ==> result == ExecState.UnknownOutcome
 //@ ensures prev_state == ExecState.Running ==> result == ExecState.UnknownOutcome
-//@ ensures prev_state == ExecState.Running ==> (result != ExecState.Completed && result != ExecState.Queued && result != ExecState.Running)
+//@ ensures (prev_state == ExecState.Starting || prev_state == ExecState.Running) ==> (result != ExecState.Completed && result != ExecState.Cancelled && result != ExecState.Queued && result != ExecState.Starting && result != ExecState.Running)
 //@ ensures prev_state == ExecState.Queued ==> result == ExecState.Cancelled
 //@ ensures prev_state.is_exec_terminal() ==> result == prev_state
 //@ ensures result.is_exec_terminal()
 pub fn (prev_state: ExecState).reconcile_exec_on_startup() ExecState {
     match prev_state {
-        ExecState.Running => return ExecState.UnknownOutcome
+        ExecState.Starting, ExecState.Running => return ExecState.UnknownOutcome
         ExecState.Queued => return ExecState.Cancelled
         _ => return prev_state
     }
@@ -1594,6 +1609,7 @@ pub fn clamp_exec_grace_ms(grace_ms: u64) u64 {
 pub fn (state: ExecState).exec_state_name() String {
     match state {
         ExecState.Queued => return "queued"
+        ExecState.Starting => return "starting"
         ExecState.Running => return "running"
         ExecState.Completed => return "completed"
         ExecState.Failed => return "failed"
@@ -1611,6 +1627,7 @@ pub fn (state: ExecState).exec_state_name() String {
 pub fn (state: ExecState).exec_state_event_type() String {
     match state {
         ExecState.Queued => return "execution.queued"
+        ExecState.Starting => return "execution.starting"
         ExecState.Running => return "execution.started"
         ExecState.Completed => return "execution.completed"
         ExecState.Failed => return "execution.failed"
@@ -1632,6 +1649,9 @@ pub fn parse_exec_state(bs: []u8) ?ExecState {
     }
     if eq_exact_range(bs, 0, n, "queued".bytes()) {
         return ExecState.Queued
+    }
+    if eq_exact_range(bs, 0, n, "starting".bytes()) {
+        return ExecState.Starting
     }
     if eq_exact_range(bs, 0, n, "running".bytes()) {
         return ExecState.Running
@@ -2020,6 +2040,28 @@ pub fn validate_sse_wire_line(line: []u8) bool {
     return kind != http_wire::SseLineKind.Unknown
 }
 
+/// Returns the SSE `id:` to advertise on a synthetic `status` snapshot frame (R1-21):
+/// strictly equals the actual `last_durable_seq` (e.g. `0` on empty DB, NEVER `last_durable_seq + 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == last_durable_seq
+//@ ensures last_durable_seq == 0 ==> result == 0
+pub fn sse_snapshot_event_id(last_durable_seq: u64) u64 {
+    return last_durable_seq
+}
+
+/// Returns `true` iff a live SSE event with sequence `event_seq` should be delivered to a
+/// subscriber whose replay/live cursor is `cursor_seq` (strictly monotonic, zero duplicates).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (event_seq > cursor_seq)
+//@ ensures event_seq <= cursor_seq ==> !result
+pub fn should_deliver_live_sse_seq(event_seq: u64, cursor_seq: u64) bool {
+    return event_seq > cursor_seq
+}
+
 // --- Zero-allocation verified JSON scanning & zero-secrets status guard ---
 
 //@ no_alloc
@@ -2290,7 +2332,160 @@ pub fn next_json_array_str_elem_span(arr: []u8, pos: usize, is_first: bool) Json
     return bad
 }
 
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15 || result == 255
+fn json_hex_nibble(b: u8) u8 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return 255
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires pos <= raw.len()
+//@ ensures result == null || result <= 65535
+fn json_parse_u16_hex4(raw: []u8, pos: usize) ?u32 {
+    if raw.len() - pos < 4 {
+        return null
+    }
+    let h0: u8 = json_hex_nibble(raw[pos])
+    let h1: u8 = json_hex_nibble(raw[pos + 1])
+    let h2: u8 = json_hex_nibble(raw[pos + 2])
+    let h3: u8 = json_hex_nibble(raw[pos + 3])
+    if h0 > 15 || h1 > 15 || h2 > 15 || h3 > 15 {
+        return null
+    }
+    return u32(h0) * 4096 + u32(h1) * 256 + u32(h2) * 16 + u32(h3)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires pos < k_hi && k_hi <= raw.len()
+//@ ensures result.ok ==> (result.next > pos && result.next <= k_hi && result.len >= 1 && result.len <= 4)
+//@ ensures !result.ok ==> result.next == pos
+fn json_decode_escape(raw: []u8, pos: usize, k_hi: usize) JsonDecodedEscape {
+    let bad = JsonDecodedEscape{ ok: false, next: pos, len: 0, b0: 0, b1: 0, b2: 0, b3: 0 }
+    if raw[pos] != 92 || k_hi - pos < 2 {
+        return bad
+    }
+    let esc: u8 = raw[pos + 1]
+    if esc == 34 || esc == 92 || esc == 47 {
+        return JsonDecodedEscape{ ok: true, next: pos + 2, len: 1, b0: esc, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 98 {
+        return JsonDecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 8, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 102 {
+        return JsonDecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 12, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 110 {
+        return JsonDecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 10, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 114 {
+        return JsonDecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 13, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc == 116 {
+        return JsonDecodedEscape{ ok: true, next: pos + 2, len: 1, b0: 9, b1: 0, b2: 0, b3: 0 }
+    }
+    if esc != 117 || k_hi - pos < 6 {
+        return bad
+    }
+    let cp_opt: ?u32 = json_parse_u16_hex4(raw, pos + 2)
+    if cp_opt == null {
+        return bad
+    }
+    let cp: u32 = cp_opt
+    if cp <= 127 {
+        return JsonDecodedEscape{ ok: true, next: pos + 6, len: 1, b0: u8(cp), b1: 0, b2: 0, b3: 0 }
+    }
+    if cp <= 2047 {
+        let b0: u8 = u8(192 + (cp / 64))
+        let b1: u8 = u8(128 + (cp % 64))
+        return JsonDecodedEscape{ ok: true, next: pos + 6, len: 2, b0: b0, b1: b1, b2: 0, b3: 0 }
+    }
+    if cp >= 55296 && cp <= 56319 {
+        if k_hi - pos < 12 || raw[pos + 6] != 92 || raw[pos + 7] != 117 {
+            return bad
+        }
+        let lo_opt: ?u32 = json_parse_u16_hex4(raw, pos + 8)
+        if lo_opt == null || lo_opt < 56320 || lo_opt > 57343 {
+            return bad
+        }
+        let full: u32 = 65536 + (cp - 55296) * 1024 + (lo_opt - 56320)
+        let b0: u8 = u8(240 + (full / 262144))
+        let b1: u8 = u8(128 + ((full / 4096) % 64))
+        let b2: u8 = u8(128 + ((full / 64) % 64))
+        let b3: u8 = u8(128 + (full % 64))
+        return JsonDecodedEscape{ ok: true, next: pos + 12, len: 4, b0: b0, b1: b1, b2: b2, b3: b3 }
+    }
+    if cp >= 56320 && cp <= 57343 {
+        return bad
+    }
+    let b0: u8 = u8(224 + (cp / 4096))
+    let b1: u8 = u8(128 + ((cp / 64) % 64))
+    let b2: u8 = u8(128 + (cp % 64))
+    return JsonDecodedEscape{ ok: true, next: pos + 6, len: 3, b0: b0, b1: b1, b2: b2, b3: 0 }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ requires k_lo <= k_hi && k_hi <= raw.len()
+fn json_escaped_key_equals(raw: []u8, k_lo: usize, k_hi: usize, key: []u8) bool {
+    let kn: usize = key.len()
+    var p: usize = k_lo
+    var ti: usize = 0
+    //@ invariant p >= k_lo && p <= k_hi
+    //@ invariant ti <= kn
+    //@ decreases k_hi - p
+    for p < k_hi {
+        if raw[p] == 92 {
+            let dec: JsonDecodedEscape = json_decode_escape(raw, p, k_hi)
+            if !dec.ok {
+                return false
+            }
+            let dlen: usize = usize(dec.len)
+            if kn - ti < dlen {
+                return false
+            }
+            if key[ti] != dec.b0 {
+                return false
+            }
+            if dec.len >= 2 && key[ti + 1] != dec.b1 {
+                return false
+            }
+            if dec.len >= 3 && key[ti + 2] != dec.b2 {
+                return false
+            }
+            if dec.len == 4 && key[ti + 3] != dec.b3 {
+                return false
+            }
+            p = dec.next
+            ti += dlen
+        } else {
+            if ti >= kn || raw[p] != key[ti] {
+                return false
+            }
+            p += 1
+            ti += 1
+        }
+    }
+    return ti == kn
+}
+
 /// Finds the byte span `[lo, hi)` of top-level member `key` in a JSON object `raw`.
+/// Properly decodes JSON string escapes (`\uXXXX`, surrogate pairs, etc.) in object keys.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -2319,7 +2514,7 @@ pub fn find_json_field_span(raw: []u8, key: []u8) Span {
         }
         let k_lo: usize = i + 1
         let k_hi: usize = ks.next - 1
-        let matched: bool = eq_exact_range(raw, k_lo, k_hi, key)
+        let matched: bool = json_escaped_key_equals(raw, k_lo, k_hi, key)
         let colon_pos: usize = skip_jws(raw, ks.next)
         if colon_pos >= n || raw[colon_pos] != 58 {
             return none

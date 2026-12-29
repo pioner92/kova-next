@@ -762,11 +762,11 @@ export c fn aq_bridge_quota_poll_next_ms(
 }
 
 /// Zero-allocation exact JSON decimal lexeme canonicalizer writing into caller buffer `out` (`>= 280 B`).
-/// Returns written length (`1..=265`) on success or negative error code (`-10..=-1`) on invalid token.
+/// Returns written length (`1..=256`) on success or negative error code (`-10..=-1`) on invalid token.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result >= -10 && result <= 280
+//@ ensures result >= -10 && result <= 256
 //@ ensures result > 0 ==> result <= out.len()
 export c fn aq_bridge_canonicalize_decimal_lexeme(raw: []u8, out: mut []u8) i32 {
     return json_guard::canonicalize_decimal_lexeme_bytes(raw, mut out)
@@ -1261,22 +1261,6 @@ export c fn aq_bridge_http_classify_sse_line(line: []u8) u8 {
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures tag > 5 ==> result == null
-fn decode_setting_scope_kind(tag: u8) ?aq_core::SettingScopeKind {
-    match tag {
-        0 => return aq_core::SettingScopeKind.Global
-        1 => return aq_core::SettingScopeKind.Folder
-        2 => return aq_core::SettingScopeKind.Project
-        3 => return aq_core::SettingScopeKind.Agent
-        4 => return aq_core::SettingScopeKind.Role
-        5 => return aq_core::SettingScopeKind.Task
-        _ => return null
-    }
-}
-
-//@ no_alloc
-//@ no_panic
-//@ effects pure
 //@ ensures tag > 4 ==> result == null
 fn decode_changed_by_tag(tag: u8) ?aq_core::ChangedByTag {
     match tag {
@@ -1289,7 +1273,7 @@ fn decode_changed_by_tag(tag: u8) ?aq_core::ChangedByTag {
     }
 }
 
-/// S-32..S-36 `Hold::at(kind, level)` authorization matrix.
+/// S-32..S-36 `Hold::at(kind, level)` authorization matrix using canonical `aq_core::ScopeKind` tags.
 /// Returns: `0=NoneRoleOrTask`, `1=NoneOnlyAssistantOrCoord`, `2=NoneNotOwn`, `3=Leads`, `4=LedByIt`, `255=Invalid`.
 //@ no_alloc
 //@ no_panic
@@ -1297,7 +1281,7 @@ fn decode_changed_by_tag(tag: u8) ?aq_core::ChangedByTag {
 //@ ensures (kind_tag > 3 || scope_tag > 5) ==> result == AQ_BRIDGE_INVALID_TAG
 export c fn aq_bridge_setting_hold_at(kind_tag: u8, scope_tag: u8) u8 {
     let kind: ?aq_core::AgentKind = decode_agent_kind(kind_tag)
-    let scope: ?aq_core::SettingScopeKind = decode_setting_scope_kind(scope_tag)
+    let scope: ?aq_core::SettingScopeKind = aq_core::decode_setting_scope_kind(scope_tag)
     if kind == null || scope == null {
         return AQ_BRIDGE_INVALID_TAG
     }
@@ -1608,6 +1592,14 @@ export c fn aq_bridge_is_combining_accent_cp(cp: u32) bool {
     return text_scan::is_combining_accent_cp(cp)
 }
 
+/// Exact Unicode 17.0 `char::is_alphanumeric()` check (`text_scan::is_unicode_alnum_cp`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+export c fn aq_bridge_is_unicode_alnum_cp(cp: u32) bool {
+    return text_scan::is_unicode_alnum_cp(cp)
+}
+
 /// Zero-allocation ASCII lowercase fold into `out` (`text_scan::fold_ascii_lower_into`).
 //@ no_alloc
 //@ no_panic
@@ -1618,35 +1610,7 @@ export c fn aq_bridge_fold_ascii_lower_into(src: []u8, out: mut []u8) usize {
     return text_scan::fold_ascii_lower_into(src, mut out)
 }
 
-//@ no_alloc
-//@ no_panic
-//@ effects pure
-//@ ensures tag > 16 ==> result == null
-//@ ensures tag <= 16 ==> result != null
-fn decode_trouble_kind(tag: u8) ?aq_core::TroubleKind {
-    match tag {
-        0 => return aq_core::TroubleKind.Stopped
-        1 => return aq_core::TroubleKind.NotStarted
-        2 => return aq_core::TroubleKind.TooOften
-        3 => return aq_core::TroubleKind.NotMerged
-        4 => return aq_core::TroubleKind.NotReviewed
-        5 => return aq_core::TroubleKind.Locked
-        6 => return aq_core::TroubleKind.Aside
-        7 => return aq_core::TroubleKind.Waits
-        8 => return aq_core::TroubleKind.Review
-        9 => return aq_core::TroubleKind.Answer
-        10 => return aq_core::TroubleKind.TurnHeld
-        11 => return aq_core::TroubleKind.TakenBack
-        12 => return aq_core::TroubleKind.NeedsWord
-        13 => return aq_core::TroubleKind.Consent
-        14 => return aq_core::TroubleKind.Circle
-        15 => return aq_core::TroubleKind.Limit
-        16 => return aq_core::TroubleKind.SetTime
-        _ => return null
-    }
-}
-
-/// EP-7 / EP-8 / EP-11 `TroubleKind` flags bitmask:
+/// EP-7 / EP-8 / EP-11 `TroubleKind` flags bitmask using canonical `aq_core::decode_trouble_kind`:
 /// bit 0 (`1`) = `is_asked`, bit 1 (`2`) = `is_news`, bit 2 (`4`) = `is_urgent`, `255` = invalid tag.
 //@ no_alloc
 //@ no_panic
@@ -1654,7 +1618,7 @@ fn decode_trouble_kind(tag: u8) ?aq_core::TroubleKind {
 //@ ensures tag > 16 ==> result == AQ_BRIDGE_INVALID_TAG
 //@ ensures tag <= 16 ==> result <= 6
 export c fn aq_bridge_trouble_kind_flags(tag: u8) u8 {
-    let k: ?aq_core::TroubleKind = decode_trouble_kind(tag)
+    let k: ?aq_core::TroubleKind = aq_core::decode_trouble_kind(tag)
     if k == null {
         return AQ_BRIDGE_INVALID_TAG
     }
@@ -2765,11 +2729,12 @@ fn decode_note_scope_kind(tag: u8) ?aq_core::NoteScopeKind {
     }
 }
 
-/// `NoteScopeKind::scope_kind` (`0..=3`, or `255` for `Assistant` / invalid tag).
+/// `NoteScopeKind::scope_kind` returning canonical `ScopeKind` tag
+/// (`0=Global, 1=Folder, 2=Project, 4=Agent`, or `255` for `Assistant` / invalid tag).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <= 3 || result == AQ_BRIDGE_INVALID_TAG
+//@ ensures result == 0 || result == 1 || result == 2 || result == 4 || result == AQ_BRIDGE_INVALID_TAG
 export c fn aq_bridge_note_scope_kind_to_scope_tag(note_scope_tag: u8) u8 {
     let k: ?aq_core::NoteScopeKind = decode_note_scope_kind(note_scope_tag)
     if k == null {

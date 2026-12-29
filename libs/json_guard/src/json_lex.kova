@@ -68,9 +68,95 @@ pub fn skip_json_ws(raw: []u8, pos: usize) usize {
     return i
 }
 
+/// Strict RFC 3629 UTF-8 byte-sequence validator at `raw[pos]`.
+/// Returns the valid UTF-8 sequence length (`1..=4`), or `0` on any invalid byte sequence
+/// (lone continuation `0x80..=0xBF`, overlong encodings `0xC0..=0xC1` / `E0 80..9F` / `F0 80..8F`,
+/// UTF-16 surrogates `ED A0 80..ED BF BF`, code points `> U+10FFFF`, or truncated sequences).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures pos >= raw.len() ==> result == 0
+//@ ensures pos < raw.len() ==> pos + result <= raw.len()
+pub fn utf8_valid_seq_len(raw: []u8, pos: usize) usize {
+    if pos >= raw.len() {
+        return 0
+    }
+    let rem: usize = raw.len() - pos
+    let b0: u8 = raw[pos]
+    if b0 < 128 {
+        return 1
+    }
+    if b0 >= 194 && b0 <= 223 {
+        if rem < 2 {
+            return 0
+        }
+        let b1: u8 = raw[pos + 1]
+        if b1 >= 128 && b1 <= 191 {
+            return 2
+        }
+        return 0
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if rem < 3 {
+            return 0
+        }
+        let b1: u8 = raw[pos + 1]
+        let b2: u8 = raw[pos + 2]
+        if b2 < 128 || b2 > 191 {
+            return 0
+        }
+        if b0 == 224 {
+            if b1 >= 160 && b1 <= 191 {
+                return 3
+            }
+            return 0
+        }
+        if b0 == 237 {
+            if b1 >= 128 && b1 <= 159 {
+                return 3
+            }
+            return 0
+        }
+        if b1 >= 128 && b1 <= 191 {
+            return 3
+        }
+        return 0
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if rem < 4 {
+            return 0
+        }
+        let b1: u8 = raw[pos + 1]
+        let b2: u8 = raw[pos + 2]
+        let b3: u8 = raw[pos + 3]
+        if b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+            return 0
+        }
+        if b0 == 240 {
+            if b1 >= 144 && b1 <= 191 {
+                return 4
+            }
+            return 0
+        }
+        if b0 == 244 {
+            if b1 >= 128 && b1 <= 143 {
+                return 4
+            }
+            return 0
+        }
+        if b1 >= 128 && b1 <= 191 {
+            return 4
+        }
+        return 0
+    }
+    return 0
+}
+
 /// Validates and scans an RFC 8259 JSON string starting at `raw[start] == '"'`.
-/// Rejects unescaped control chars `< 0x20`, unknown escapes, truncated escapes, and lone
-/// UTF-16 surrogates (`\uD800..\uDBFF` must pair with `\uDC00..\uDFFF`).
+/// Rejects unescaped control chars `< 0x20`, non-UTF-8 byte sequences (RFC 3629: lone
+/// continuation bytes, overlong encodings, UTF-16 surrogates, `> U+10FFFF`, truncated trails),
+/// unknown escapes, truncated escapes, and lone `\uD800..\uDFFF` escapes.
 /// On success returns `ScanEnd{ ok: true, next: index_after_closing_quote }`.
 //@ no_alloc
 //@ no_panic
@@ -139,8 +225,14 @@ pub fn scan_json_string_end(raw: []u8, start: usize) ScanEnd {
             } else {
                 return bad
             }
-        } else {
+        } else if b < 128 {
             i += 1
+        } else {
+            let step: usize = utf8_valid_seq_len(raw, i)
+            if step == 0 {
+                return bad
+            }
+            i += step
         }
     }
     return bad

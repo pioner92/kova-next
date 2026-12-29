@@ -10,7 +10,7 @@ enum ResVal {
     },
     Float {
         smt: String,
-        finite: String,
+        cls: String,
         kind: FloatKind,
     },
     Bool {
@@ -42,7 +42,7 @@ fn (rv: ResVal).clone_res_val() ResVal {
         ResVal.Void => return ResVal.Void
         ResVal.Int => return ResVal.Int{ smt: rv.smt.clone(), kind: rv.kind }
         ResVal.Float => {
-            return ResVal.Float{ smt: rv.smt.clone(), finite: rv.finite.clone(), kind: rv.kind }
+            return ResVal.Float{ smt: rv.smt.clone(), cls: rv.cls.clone(), kind: rv.kind }
         }
         ResVal.Bool => return ResVal.Bool{ smt: rv.smt.clone() }
         ResVal.Str => return ResVal.Str{ smt: rv.smt.clone() }
@@ -70,9 +70,7 @@ fn (rv: ResVal).to_sval() Sval {
     match rv {
         ResVal.Void => return Sval.Void
         ResVal.Int => return Sval.Int{ smt: rv.smt.clone(), kind: rv.kind }
-        ResVal.Float => {
-            return Sval.Float{ smt: rv.smt.clone(), finite: rv.finite.clone(), kind: rv.kind }
-        }
+        ResVal.Float => return Sval.Float{ smt: rv.smt.clone(), cls: rv.cls.clone(), kind: rv.kind }
         ResVal.Bool => return Sval.Bool{ smt: rv.smt.clone() }
         ResVal.Str => return Sval.Str{ smt: rv.smt.clone() }
         ResVal.Opaque => return Sval.Opaque{ smt: rv.smt.clone(), type_raw: rv.type_raw }
@@ -99,7 +97,7 @@ fn (rv: ResVal).to_cval() Cval {
     match rv {
         ResVal.Void => return Cval.Err
         ResVal.Int => return Cval.Int{ smt: rv.smt.clone() }
-        ResVal.Float => return Cval.Float{ smt: rv.smt.clone(), finite: rv.finite.clone() }
+        ResVal.Float => return Cval.Float{ smt: rv.smt.clone(), cls: rv.cls.clone() }
         ResVal.Bool => return Cval.Bool{ smt: rv.smt.clone() }
         ResVal.Str => return Cval.Str{ smt: rv.smt.clone() }
         ResVal.Opaque => return Cval.Opaque{ smt: rv.smt.clone(), type_raw: rv.type_raw }
@@ -123,11 +121,7 @@ fn (rv: ResVal).to_opt_payload() ?OptPayloadVal {
     match rv {
         ResVal.Int => return OptPayloadVal.Int{ smt: rv.smt.clone(), kind: rv.kind }
         ResVal.Float => {
-            return OptPayloadVal.Float{
-                smt: rv.smt.clone(),
-                finite: rv.finite.clone(),
-                kind: rv.kind,
-            }
+            return OptPayloadVal.Float{ smt: rv.smt.clone(), cls: rv.cls.clone(), kind: rv.kind }
         }
         ResVal.Bool => return OptPayloadVal.Bool{ smt: rv.smt.clone() }
         ResVal.Str => return OptPayloadVal.Str{ smt: rv.smt.clone() }
@@ -156,9 +150,7 @@ fn (v: Sval).to_res_val() ?ResVal {
     match v {
         Sval.Void => return ResVal.Void
         Sval.Int => return ResVal.Int{ smt: v.smt.clone(), kind: v.kind }
-        Sval.Float => {
-            return ResVal.Float{ smt: v.smt.clone(), finite: v.finite.clone(), kind: v.kind }
-        }
+        Sval.Float => return ResVal.Float{ smt: v.smt.clone(), cls: v.cls.clone(), kind: v.kind }
         Sval.Bool => return ResVal.Bool{ smt: v.smt.clone() }
         Sval.Str => return ResVal.Str{ smt: v.smt.clone() }
         Sval.Opaque => return ResVal.Opaque{ smt: v.smt.clone(), type_raw: v.type_raw }
@@ -249,18 +241,18 @@ fn (ctx: mut VerifierCtx)->make_fresh_res_part(
         }
         ResPart.Float => {
             let sym: String = "${prefix}_v"
-            let fin: String = "${prefix}_fin"
+            let cls: String = "${prefix}_cls"
             ctx.decls->push("(declare-const ${sym} Real)")
-            ctx.decls->push("(declare-const ${fin} Bool)")
+            ctx.decls->push("(declare-const ${cls} Int)")
             if constrained {
-                let rng: String = "(=> ${fin} ${part.kind.smt_in_range(sym)})"
+                let rng: String = "(and (kova_fcls_valid ${cls}) (=> (= ${cls} 0) ${part.kind.smt_in_range(sym)}))"
                 if guard_cond != null && guard_cond != "true" {
                     ctx.facts->push("(=> ${guard_cond} ${rng})")
                 } else {
                     ctx.facts->push(own rng)
                 }
             }
-            return ResVal.Float{ smt: own sym, finite: own fin, kind: part.kind }
+            return ResVal.Float{ smt: own sym, cls: own cls, kind: part.kind }
         }
         ResPart.Opaque => {
             let sym: String = "${prefix}_v"

@@ -65,6 +65,7 @@ class MockEngineServer:
         self.require_force_stop = True
         self.last_requests: list[dict] = []
         self.master_epoch = 3
+        self.escape_status_keys = False
 
     def start(self) -> None:
         # Hold exclusive flock on engine.lock
@@ -299,7 +300,10 @@ class MockEngineServer:
                     line = buf.split(b"\n", 1)[0].decode("utf-8")
                     req = json.loads(line)
                     resp, should_shutdown = self._handle_request(req)
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    wire = json.dumps(resp)
+                    if self.escape_status_keys and req.get("op") == "status":
+                        wire = wire.replace('"status":', '"\\u0073tatus":', 1)
+                    conn.sendall((wire + "\n").encode("utf-8"))
             except Exception as exc:
                 err_resp = {
                     "ok": False,
@@ -572,6 +576,42 @@ def main() -> int:
                 and r8_kill.stdout.strip() == "killed_all sessions=2 master_epoch=4",
                 f"rc={r8_kill.returncode} out={r8_kill.stdout!r}",
             )
+
+            # 8g. R1-23: ext with valid pretty-printed multiline JSON payload succeeds over LF-delimited Unix socket
+            pretty_payload = '{\n  "request_id": "req-multiline",\n  "sas": "042819",\n  "scope": "observer_readonly",\n  "label": "Multi\\nLine Label"\n}\n'
+            r8_pretty = run_cli(
+                bin_path,
+                [
+                    "ext",
+                    "remote",
+                    "pair.approve",
+                    "--json",
+                    pretty_payload,
+                    "--profile-dir",
+                    str(p_live),
+                ],
+            )
+            j8_pretty = json.loads(r8_pretty.stdout) if r8_pretty.stdout.strip() else {}
+            check(
+                "8g. R1-23 ext with pretty-printed multiline JSON -> single LF-free line & exit 0",
+                r8_pretty.returncode == 0
+                and j8_pretty.get("ok") is True
+                and j8_pretty.get("data", {}).get("request_id") == "req-multiline"
+                and j8_pretty.get("data", {}).get("label") == "Multi\nLine Label",
+                f"rc={r8_pretty.returncode} out={r8_pretty.stdout!r} err={r8_pretty.stderr!r}",
+            )
+
+            # 8h. R2-06: status response with escaped JSON key "\\u0073tatus" decodes cleanly
+            srv.escape_status_keys = True
+            try:
+                r8_esc = run_cli(bin_path, ["status", "--profile-dir", str(p_live)])
+                check(
+                    "8h. R2-06 status with \\u0073tatus escaped JSON key -> exit 0 & parity",
+                    r8_esc.returncode == 0 and r8_esc.stdout.strip() == expected_human,
+                    f"rc={r8_esc.returncode} out={r8_esc.stdout!r} err={r8_esc.stderr!r}",
+                )
+            finally:
+                srv.escape_status_keys = False
 
             # 9. Micro-benchmark while live server is running (50 runs each)
             v_min, v_med, v_p95 = measure_latency_ms(bin_path, ["--version"], runs=50)

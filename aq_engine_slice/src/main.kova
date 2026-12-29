@@ -159,6 +159,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
 
     let pid: u32 = net_pid()
     let started_ms: u64 = net_now_ms()
+    let mono_started_ms: u64 = net_monotonic_ms()
     let instance_id: String
     if instance_id_opt != null && instance_id_opt.len() > 0 {
         instance_id = own instance_id_opt
@@ -194,8 +195,11 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         connected_clients: 0,
         master_epoch: 1,
         require_auth: require_auth,
-        lifecycle: init_background_lifecycle(started_ms),
+        lifecycle: init_background_lifecycle(mono_started_ms),
         active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        clock_wall_override_ms: null,
+        clock_mono_override_ms: null,
         store: own store_res,
     }
 
@@ -221,16 +225,20 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     }
 
     // 4. Single-process poll() multiplex loop serving control.sock + loopback HTTP/1.1 + live SSE
-    //    + non-blocking supervised subprocess pipes/reaping.
+    //    + non-blocking supervised subprocess pipes/reaping + pending persistence & queue retries.
     for {
         let poll_ms: i32
-        if rt.active_procs.len() > 0 {
+        if (
+            rt.active_procs.len() > 0
+            || rt.queue_retry_deadlines.len() > 0
+            || rt.has_pending_finalizations()
+        ) {
             poll_ms = 20
         } else {
-            poll_ms = 100
+            poll_ms = 50
         }
         let ev: PollEvent = srv->poll_next(poll_ms)
-        rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
+        rt->sync_lifecycle_clients(srv.sse_client_count(), rt.mono_now_ms())
         match ev.kind {
             PollEventKind.Timeout => {}
             PollEventKind.SignalStop => break
@@ -247,15 +255,19 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             PollEventKind.HttpReq => {
                 let out: HttpDispatchOutcome = rt->dispatch_http_with_server(ev.payload, mut srv)
                 if out.is_sse_stream {
-                    // `sse_register` takes ownership of `ev.client_fd` (closes on failure).
-                    let registered: bool = srv->sse_register(ev.client_fd, out.response)
+                    // `sse_register` takes ownership of `ev.client_fd` and records replay cursor (R1-10).
+                    let registered: bool = srv->sse_register(
+                        ev.client_fd,
+                        out.response,
+                        out.sse_cursor_seq,
+                    )
                     if registered {}
-                    rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
+                    rt->sync_lifecycle_clients(srv.sse_client_count(), rt.mono_now_ms())
                 } else {
                     if out.broadcast_sse_frame != null {
                         // Push non-blockingly into active SSE subscribers before replying to mutator.
                         srv->sse_broadcast(out.broadcast_sse_frame)
-                        rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
+                        rt->sync_lifecycle_clients(srv.sse_client_count(), rt.mono_now_ms())
                     }
                     net_send_and_close(ev.client_fd, out.response)
                 }
@@ -292,7 +304,9 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 break
             }
         }
+        rt->tick_pending_finalizations(mut srv)
         rt->tick_execution_timeouts(mut srv)
+        rt->tick_agent_queues(mut srv)
     }
 
     // 5. Graceful cleanup: terminate running children, close SQLite WAL, unlink lock/socket/instance.

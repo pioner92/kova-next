@@ -326,4 +326,178 @@ if ! otool -L "${TMPD}/out_lib/libmetal_lib.dylib" | grep -Fq "Metal.framework";
 fi
 echo "PASS: libmetal_lib.a + libmetal_lib.dylib built and linked Apple frameworks"
 
+echo "=== 8. R2-02: ObjC categories in separate .m TU inside static .a retained while dead code stripped ==="
+CAT_DIR="${TMPD}/objc_cat_static"
+CAT_LIB_DIR="${CAT_DIR}/lib"
+mkdir -p "${CAT_DIR}/src" "${CAT_LIB_DIR}"
+
+cat > "${CAT_DIR}/cat_impl.m" <<'EOF'
+#import <Foundation/Foundation.h>
+@interface NSString (KovaR202Cat)
+- (NSString *)kova_r202_decorated;
+@end
+@implementation NSString (KovaR202Cat)
+- (NSString *)kova_r202_decorated {
+    return [NSString stringWithFormat:@"R202_CAT[%@]", self];
+}
+@end
+int kova_r202_dead_in_cat_tu(void) { return 777111; }
+EOF
+
+cat > "${CAT_DIR}/dead_only.c" <<'EOF'
+int kova_r202_dead_separate_tu(void) { return 888222; }
+EOF
+
+cat > "${CAT_DIR}/cat_caller.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+@interface NSString (KovaR202Cat)
+- (NSString *)kova_r202_decorated;
+@end
+int32_t kova_r202_invoke_category(const char *input, uint8_t *buf, size_t cap) {
+    @autoreleasepool {
+        NSString *s = [NSString stringWithUTF8String:input ? input : ""];
+        NSString *res = [s kova_r202_decorated];
+        const char *utf8 = [res UTF8String];
+        if (!utf8) return -1;
+        size_t n = strlen(utf8);
+        if (n >= cap) n = cap - 1;
+        memcpy(buf, utf8, n);
+        buf[n] = '\0';
+        return (int32_t)n;
+    }
+}
+EOF
+
+clang -O2 -fobjc-arc -c "${CAT_DIR}/cat_impl.m" -o "${CAT_DIR}/cat_impl.o"
+clang -O2 -c "${CAT_DIR}/dead_only.c" -o "${CAT_DIR}/dead_only.o"
+clang -O2 -fobjc-arc -c "${CAT_DIR}/cat_caller.m" -o "${CAT_DIR}/cat_caller.o"
+libtool -static -D -o "${CAT_LIB_DIR}/libkova_r202_cat.a" \
+  "${CAT_DIR}/cat_impl.o" "${CAT_DIR}/dead_only.o" "${CAT_DIR}/cat_caller.o"
+
+# Also build a completely unrelated non-ObjC archive to verify dead code is stripped there too
+cat > "${CAT_DIR}/plain_c.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r202_plain_used(void) { return 42; }
+int32_t kova_r202_plain_dead(void) { return 99999; }
+EOF
+clang -O2 -c "${CAT_DIR}/plain_c.c" -o "${CAT_DIR}/plain_c.o"
+libtool -static -D -o "${CAT_LIB_DIR}/libkova_r202_plain.a" "${CAT_DIR}/plain_c.o"
+
+cat > "${CAT_DIR}/c.h" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+int32_t kova_r202_invoke_category(const char *input, uint8_t *buf, size_t cap);
+int32_t kova_r202_plain_used(void);
+EOF
+
+cat > "${CAT_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn invoke_cat() String {
+    var buf = [128]u8.filled(0)
+    let n: i32 = c::kova_r202_invoke_category("M3Max", mut buf[0..], buf.len())
+    if n < 0 {
+        return "ERR"
+    }
+    return String.over(buf[0..<usize(n)]).clone()
+}
+
+#c(never_blocks)
+fn invoke_plain() i32 {
+    return c::kova_r202_plain_used()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let s: String = invoke_cat()
+    let p: i32 = invoke_plain()
+    try stdout::print("${s}:${p}\n", io)
+}
+EOF
+
+# 8a. Explicit [c] objc_libs = ["kova_r202_cat"] in BOTH debug and release builds
+cat > "${CAT_DIR}/kova.toml" <<'EOF'
+name = "objc_cat_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r202_cat", "kova_r202_plain"]
+objc_libs = ["kova_r202_cat"]
+frameworks = ["Foundation"]
+EOF
+
+for mode in debug release; do
+  OUT_CAT="${TMPD}/out_cat_explicit_${mode}"
+  if [[ "$mode" == "release" ]]; then
+    (cd "${CAT_DIR}" && LIBRARY_PATH="${CAT_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+      "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_CAT}")
+  else
+    (cd "${CAT_DIR}" && LIBRARY_PATH="${CAT_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+      "$KOVA_PROVED" build --no-cache --out-dir="${OUT_CAT}")
+  fi
+  CAT_RUN="$("${OUT_CAT}/objc_cat_app")"
+  if [[ "$CAT_RUN" != "R202_CAT[M3Max]:42" ]]; then
+    echo "FAIL [8a-${mode}]: expected 'R202_CAT[M3Max]:42', got '${CAT_RUN}'" >&2
+    exit 1
+  fi
+  CAT_NM_FILE="${TMPD}/cat_nm_${mode}.txt"
+  if ! nm "${OUT_CAT}/objc_cat_app" > "$CAT_NM_FILE"; then
+    echo "FAIL [8a-${mode}]: nm failed on ${OUT_CAT}/objc_cat_app" >&2
+    exit 1
+  fi
+  for dead_sym in kova_r202_dead_in_cat_tu kova_r202_dead_separate_tu kova_r202_plain_dead; do
+    if grep -Fq "$dead_sym" "$CAT_NM_FILE"; then
+      echo "FAIL [8a-${mode}]: dead symbol ${dead_sym} was NOT dead-stripped!" >&2
+      exit 1
+    fi
+  done
+done
+
+# 8b. Auto-detection even WITHOUT explicit objc_libs (plain libs = ["kova_r202_cat", ...])
+cat > "${CAT_DIR}/kova.toml" <<'EOF'
+name = "objc_cat_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r202_cat", "kova_r202_plain"]
+frameworks = ["Foundation"]
+EOF
+OUT_CAT_AUTO="${TMPD}/out_cat_auto_release"
+(cd "${CAT_DIR}" && LIBRARY_PATH="${CAT_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_CAT_AUTO}")
+CAT_AUTO_RUN="$("${OUT_CAT_AUTO}/objc_cat_app")"
+if [[ "$CAT_AUTO_RUN" != "R202_CAT[M3Max]:42" ]]; then
+  echo "FAIL [8b]: auto-detected ObjC category archive failed: '${CAT_AUTO_RUN}'" >&2
+  exit 1
+fi
+
+# 8c. Non-Apple target cleanly rejects [c] objc_libs
+cat > "${CAT_DIR}/kova.toml" <<'EOF'
+name = "objc_cat_app"
+version = "0.1.0"
+
+[c]
+objc_libs = ["kova_r202_cat"]
+EOF
+CROSS_OL_LOG="${TMPD}/cross_objc_libs.log"
+set +e
+(cd "${CAT_DIR}" && XDG_CACHE_HOME="${CACHE_DIR}" "$KOVA_PROVED" build --target=linux-arm64 --out-dir="${TMPD}/out_cross_ol" >"${CROSS_OL_LOG}" 2>&1)
+rc_cross_ol=$?
+set -e
+if [[ "$rc_cross_ol" -eq 0 ]]; then
+  echo "FAIL [8c]: linux-arm64 unexpectedly accepted [c] objc_libs!" >&2
+  exit 1
+fi
+if ! grep -Fq "error[not-supported]" "${CROSS_OL_LOG}"; then
+  echo "FAIL [8c]: expected error[not-supported] for linux-arm64 objc_libs, got:" >&2
+  cat "${CROSS_OL_LOG}" >&2
+  exit 1
+fi
+echo "PASS: R2-02 static .a ObjC categories retained in debug & release while dead code is stripped"
+
 echo "=== ALL OBJECTIVE-C & APPLE FRAMEWORKS TESTS PASSED ==="

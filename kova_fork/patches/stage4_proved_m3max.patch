@@ -1,6 +1,6 @@
 diff -ruN a/src/build_command.kova b/src/build_command.kova
 --- a/src/build_command.kova	2026-12-28 01:21:47
-+++ b/src/build_command.kova	2026-12-29 00:04:00
++++ b/src/build_command.kova	2026-12-29 00:05:33
 @@ -248,6 +248,9 @@
      checks: bool,
      use_packs: bool,
@@ -223,7 +223,7 @@ diff -ruN a/src/build_command.kova b/src/build_command.kova
              "error: use `--internal-wasm-compact` only for a pure Kova `--release --target=browser-wasm` build\n",
 diff -ruN a/src/build_javascript.kova b/src/build_javascript.kova
 --- a/src/build_javascript.kova	2026-12-28 01:21:47
-+++ b/src/build_javascript.kova	2026-12-28 22:05:58
++++ b/src/build_javascript.kova	2026-12-29 00:05:33
 @@ -78,6 +78,7 @@
                      checks: input.checks,
                      use_packs: made.use_packs,
@@ -234,11 +234,15 @@ diff -ruN a/src/build_javascript.kova b/src/build_javascript.kova
              for d in made.snapshot.diags {
 diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
 --- a/src/build_package_c.kova	2026-12-28 01:21:47
-+++ b/src/build_package_c.kova	2026-12-28 22:05:58
-@@ -344,6 +344,10 @@
++++ b/src/build_package_c.kova	2026-12-29 00:40:35
+@@ -344,6 +344,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
      }
++    var objc_libs = List<String>.new()
++    for ol in origins.c.objc_libs {
++        objc_libs->push(ol.name.clone())
++    }
 +    var frameworks = List<String>.new()
 +    for fw in origins.c.frameworks {
 +        frameworks->push(fw.name.clone())
@@ -246,15 +250,16 @@ diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
      let program = c_build::SystemProgram{
          output: path.clone(),
          kova_object: "${dir}/kova-code.o",
-@@ -353,6 +357,7 @@
+@@ -353,6 +361,8 @@
              std_objects: own support,
          },
          libraries: own libs,
++        objc_libs: own objc_libs,
 +        frameworks: own frameworks,
      }
      mem::swap(mut batch.evidence, mut evidence)
      let ran: host::RunResult = try program.link_package(
-@@ -488,6 +493,7 @@
+@@ -488,6 +498,7 @@
      bin: String,
      io: std::Io,
  ) PackageCompiler!c_build::SystemLinkError {
@@ -262,9 +267,291 @@ diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
      match t.os {
          target::Os.Linux => {}
          target::Os.Macos => {
+diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
+--- a/src/c_build/apple_link.kova	2026-12-28 01:21:47
++++ b/src/c_build/apple_link.kova	2026-12-29 00:44:19
+@@ -2,6 +2,8 @@
+ //! -why_load trace tells us which members actually joined the program.
+ 
+ import std
++import std::fs
++import kova_compiler::host
+ import kova_compiler::link
+ import kova_compiler::package
+ 
+@@ -136,4 +138,269 @@
+             member.symbols->push(String.over(symbol.name(body)).clone())
+         }
+     }
++}
++
++fn cstr16(bytes: []u8) String {
++    var n: usize = 0
++    for n < bytes.len() && bytes[n] != 0 {
++        n += 1
++    }
++    return String.over(bytes[0..<n]).clone()
++}
++
++fn macho_bytes_has_objc_metadata(body: []u8) bool {
++    if body.len() < 32 {
++        return false
++    }
++    // MH_MAGIC_64 (little-endian)
++    if u32.from_little_endian(body[0..<4]) != 0xfeedfacf {
++        return false
++    }
++    let ncmds = usize(u32.from_little_endian(body[16..<20]))
++    let sizeofcmds = usize(u32.from_little_endian(body[20..<24]))
++    if sizeofcmds > body.len() - 32 {
++        return false
++    }
++    let end_cmds: usize = 32 + sizeofcmds
++    var pos: usize = 32
++    for _ in 0..<ncmds {
++        if pos + 8 > end_cmds {
++            break
++        }
++        let cmd: u32 = u32.from_little_endian(body[pos..<(pos + 4)])
++        let cmdsize = usize(u32.from_little_endian(body[(pos + 4)..<(pos + 8)]))
++        if cmdsize < 8 || cmdsize > end_cmds - pos {
++            break
++        }
++        // LC_SEGMENT_64 (0x19)
++        if cmd == 0x19 && cmdsize >= 72 {
++            let nsects = usize(u32.from_little_endian(body[(pos + 64)..<(pos + 68)]))
++            var sec: usize = pos + 72
++            for _ in 0..<nsects {
++                if sec + 80 > pos + cmdsize {
++                    break
++                }
++                let sect: String = cstr16(body[sec..<(sec + 16)])
++                let seg: String = cstr16(body[(sec + 16)..<(sec + 32)])
++                if (
++                    (seg == "__DATA" || seg == "__DATA_CONST" || seg == "__OBJC")
++                    && (
++                        sect == "__objc_catlist"
++                        || sect == "__objc_catlist2"
++                        || sect == "__objc_nlcatlist"
++                        || sect == "__objc_nlclslist"
++                        || sect == "__objc_classlist"
++                    )
++                ) {
++                    return true
++                }
++                sec += 80
++            }
++        }
++        pos += cmdsize
++    }
++    return false
++}
++
++fn archive_bytes_has_objc_metadata(file: []u8) bool {
++    if file.len() >= 8 && file[0..<8] == "!<arch>\n".bytes() {
++        var offset: usize = 8
++        for offset < file.len() {
++            let row: link::ArMember!link::LinkError = link::member_at(file, offset)
++            if row.error != null {
++                break
++            }
++            let name = String.over(file[row.name_start..<(row.name_start + row.name_len)])
++            if name != "/" && !name.starts_with("__.SYMDEF") {
++                if row.body <= file.len() && row.size <= file.len() - row.body {
++                    if macho_bytes_has_objc_metadata(file[row.body..<(row.body + row.size)]) {
++                        return true
++                    }
++                }
++            }
++            if row.body > file.len() || row.size > file.len() - row.body {
++                break
++            }
++            offset = row.body + row.size
++            offset += offset % 2
++        }
++        return false
++    }
++    // Universal (fat) Mach-O archive (FAT_MAGIC 0xcafebabe big-endian): inspect arm64 slice.
++    if file.len() >= 8 && u32.from_big_endian(file[0..<4]) == 0xcafebabe {
++        let nfat = usize(u32.from_big_endian(file[4..<8]))
++        if nfat > 32 {
++            return false
++        }
++        for i in 0..<nfat {
++            let at: usize = 8 + i * 20
++            if at + 20 > file.len() {
++                break
++            }
++            let cputype: u32 = u32.from_big_endian(file[at..<(at + 4)])
++            let slice_off = usize(u32.from_big_endian(file[(at + 8)..<(at + 12)]))
++            let slice_sz = usize(u32.from_big_endian(file[(at + 12)..<(at + 16)]))
++            if (
++                cputype == 0x0100000c
++                && slice_off <= file.len()
++                && slice_sz <= file.len() - slice_off
++            ) {
++                let slice: []u8 = file[slice_off..<(slice_off + slice_sz)]
++                if slice.len() >= 8 && slice[0..<8] == "!<arch>\n".bytes() {
++                    if archive_bytes_has_objc_metadata(slice) {
++                        return true
++                    }
++                }
++            }
++        }
++    }
++    return false
++}
++
++pub fn archive_has_objc_metadata(path: String, io: std::Io) bool {
++    let st: ?fs::Stat!std::IoError = fs::stat(path, io)
++    if st.error != null || st == null || st.kind != fs::Kind.File || st.size > 128 * 1024 * 1024 {
++        return false
++    }
++    let opened: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
++    if opened.error != null {
++        return false
++    }
++    var reader: fs::FileReader = own opened
++    let bytes: String!std::IoError = reader->read_all(128 * 1024 * 1024, io)
++    if bytes.error != null {
++        return false
++    }
++    return archive_bytes_has_objc_metadata(bytes.bytes())
++}
++
++enum MacosLibKind {
++    Dynamic,
++    Archive {
++        path: String,
++    },
++    NotFound,
++}
++
++fn collect_l_dirs(words: []String, out: mut List<String>) {
++    var i: usize = 0
++    for i < words.len() {
++        let w: String = words[i]
++        if w == "-L" && i + 1 < words.len() {
++            out->push(words[i + 1].clone())
++            i += 2
++            continue
++        }
++        if w.starts_with("-L") && w.len() > 2 {
++            out->push(w[2..].clone())
++        }
++        i += 1
++    }
++}
++
++fn (flags: Flags).macos_library_search_dirs(env: []String) List<String> {
++    var dirs = List<String>.new()
++    collect_l_dirs(flags.cc, mut dirs)
++    collect_l_dirs(flags.machine, mut dirs)
++    let lp: ?String = host::env_value(env, "LIBRARY_PATH")
++    if lp != null && lp.len() != 0 {
++        for seg in lp.split(":") {
++            if seg.len() == 0 {
++                dirs->push(".")
++            } else {
++                dirs->push(seg.clone())
++            }
++        }
++    }
++    return dirs
++}
++
++fn resolve_macos_library(library: String, search_dirs: []String, io: std::Io) MacosLibKind {
++    for dir in search_dirs {
++        for ext in [".dylib", ".tbd"] {
++            let cand: String = package::join(dir, "lib${library}${ext}")
++            let st: ?fs::Stat!std::IoError = fs::stat(cand, io)
++            if st.error == null && st != null && st.kind == fs::Kind.File {
++                return MacosLibKind.Dynamic
++            }
++        }
++        let acand: String = package::join(dir, "lib${library}.a")
++        let ast: ?fs::Stat!std::IoError = fs::stat(acand, io)
++        if ast.error == null && ast != null && ast.kind == fs::Kind.File {
++            let rp: ?String!std::IoError = fs::realpath(acand, io)
++            if rp.error == null && rp != null {
++                return MacosLibKind.Archive{ path: own rp }
++            }
++            return MacosLibKind.Archive{ path: own acand }
++        }
++    }
++    return MacosLibKind.NotFound
++}
++
++// Appends macOS library link flags with scoped Objective-C category retention:
++// static `.a` archives declared in `objc_libs` or containing Mach-O Objective-C
++// category/class metadata are linked via `-Xlinker -force_load -Xlinker <path>`
++// so Apple ld64 never drops categories while keeping ordinary `-dead_strip` for
++// all non-ObjC archives (and dead functions inside force-loaded archives).
++pub fn append_macos_libraries(
++    argv: mut List<String>,
++    libraries: []String,
++    objc_libs: []String,
++    flags: Flags,
++    env: []String,
++    io: std::Io,
++) {
++    let search_dirs: List<String> = flags.macos_library_search_dirs(env)
++    var ordered = List<String>.new()
++    var seen = Set<String>.new()
++    for lib in libraries {
++        if !seen.contains(lib) {
++            seen->add(lib.clone())
++            ordered->push(lib.clone())
++        }
++    }
++    for ol in objc_libs {
++        if !seen.contains(ol) {
++            seen->add(ol.clone())
++            ordered->push(ol.clone())
++        }
++    }
++    var emitted_objc_flag = false
++    for lib in ordered {
++        let explicit_objc: bool = objc_libs.contains(lib)
++        let resolved: MacosLibKind = resolve_macos_library(lib, search_dirs, io)
++        match resolved {
++            MacosLibKind.Archive => {
++                if explicit_objc || archive_has_objc_metadata(resolved.path, io) {
++                    argv->append(["-Xlinker", "-force_load", "-Xlinker", resolved.path.clone()])
++                } else {
++                    argv->push("-l${lib}")
++                }
++            }
++            MacosLibKind.Dynamic => argv->push("-l${lib}")
++            MacosLibKind.NotFound => {
++                if explicit_objc && !emitted_objc_flag {
++                    argv->push("-Wl,-ObjC")
++                    emitted_objc_flag = true
++                }
++                argv->push("-l${lib}")
++            }
++        }
++    }
++}
++
++fn combined_c_libs(libs: []package::Clib, objc_libs: []package::Clib) List<package::Clib> {
++    var out = List<package::Clib>.new()
++    var seen = Set<String>.new()
++    for lib in libs {
++        seen->add(lib.name.clone())
++        out->push(lib.clone())
++    }
++    for ol in objc_libs {
++        if !seen.contains(ol.name) {
++            seen->add(ol.name.clone())
++            out->push(ol.clone())
++        }
++    }
++    return out
+ }
 diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
 --- a/src/c_build/compile.kova	2026-12-28 01:21:47
-+++ b/src/c_build/compile.kova	2026-12-28 22:05:58
++++ b/src/c_build/compile.kova	2026-12-29 00:05:33
 @@ -109,6 +109,9 @@
      var words = List<String>.new()
      target::append_c_flags(mut words, prefix)
@@ -299,12 +586,13 @@ diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
      key->add(u64.to_little_endian(u64(env.len())))
 diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
 --- a/src/c_build/cross.kova	2026-12-28 01:21:47
-+++ b/src/c_build/cross.kova	2026-12-28 22:05:58
-@@ -71,6 +71,25 @@
++++ b/src/c_build/cross.kova	2026-12-29 00:39:37
+@@ -71,6 +71,31 @@
      }
  }
  
-+// Objective-C `.m` sources and Apple frameworks are supported only on macOS targets.
++// Objective-C `.m` sources, Apple Objective-C libraries, and Apple frameworks
++// are supported only on macOS targets.
 +pub fn reject_apple_only_c(t: target::Target, c: package::Cbuild) !SystemLinkError {
 +    if t.os == target::Os.Macos {
 +        return
@@ -314,6 +602,11 @@ diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
 +            return SystemLinkError.Diagnostic{
 +                text: "error[not-supported]: this program compiles the Objective-C source `${source.path}`, which is supported only on macOS targets (not ${t.name()})\n",
 +            }
++        }
++    }
++    if c.objc_libs.len() != 0 {
++        return SystemLinkError.Diagnostic{
++            text: "error[not-supported]: this program links the Objective-C static library `${c.objc_libs[0].name}` via `[c] objc_libs`, which is supported only on macOS targets (not ${t.name()})\n",
 +        }
 +    }
 +    if c.frameworks.len() != 0 {
@@ -326,7 +619,7 @@ diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
  pub fn Cross.of(
      entries: []String,
      t: target::Target,
-@@ -83,6 +102,7 @@
+@@ -83,6 +108,7 @@
      if t.os != target::Os.Linux {
          panic("cross C inputs require a Linux target")
      }
@@ -334,9 +627,32 @@ diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
      if c.libs.len() != 0 {
          return SystemLinkError.Diagnostic{
              text: "error[not-supported]: this program links the system library `${c.libs[0].name}`, and kova has no copy of it for ${t.name()}: a program for ${t.name()} links only the C library\n",
+diff -ruN a/src/c_build/link_diagnostics.kova b/src/c_build/link_diagnostics.kova
+--- a/src/c_build/link_diagnostics.kova	2026-12-28 01:21:47
++++ b/src/c_build/link_diagnostics.kova	2026-12-29 00:40:52
+@@ -398,7 +398,8 @@
+         if member == null {
+             return
+         }
+-        let lib: package::Clib = o.c.libs[members[member - first_member].lib]
++        let all_libs: List<package::Clib> = combined_c_libs(o.c.libs, o.c.objc_libs)
++        let lib: package::Clib = all_libs[members[member - first_member].lib]
+         var asked: package::Asked = lib.asked[0]
+         for a in lib.asked {
+             if !o.owner(a.owner).dep {
+@@ -655,7 +656,8 @@
+             return "the program's Kova code"
+         }
+         let member: LinkMember = members[index]
+-        let lib: package::Clib = o.c.libs[member.lib]
++        let all_libs: List<package::Clib> = combined_c_libs(o.c.libs, o.c.objc_libs)
++        let lib: package::Clib = all_libs[member.lib]
+         return "`lib${lib.name}.a(${member.name})`, which the link takes from the library `${lib.name}`"
+     }
+     let module: String = program.std_objects[slot - program.package_objects.len()].module
 diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
 --- a/src/c_build/link_failure.kova	2026-12-28 01:21:47
-+++ b/src/c_build/link_failure.kova	2026-12-28 22:05:58
++++ b/src/c_build/link_failure.kova	2026-12-29 00:40:35
 @@ -92,6 +92,9 @@
              if phrase == "library '" && line != "ld: library '${name}' not found" {
                  return null
@@ -347,7 +663,17 @@ diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
              return start
          }
          from = start + 1
-@@ -453,6 +456,7 @@
+@@ -436,7 +439,8 @@
+     let raw = String.over(ran.stderr)
+     var lines: List<LinkLine> = link_lines(raw)
+     var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+-    let members: List<LinkMember> = reported_members(lines, raw, o.c.libs)
++    let all_libs: List<package::Clib> = combined_c_libs(o.c.libs, o.c.objc_libs)
++    let members: List<LinkMember> = reported_members(lines, raw, all_libs)
+     let headers: Map<String, HeaderDefinition> = header_definitions(m, tables)
+     let reported: Set<String> = program.member_duplicates(
+         mut diags,
+@@ -453,6 +457,7 @@
          find_link_note(mut lines, raw, phrases, name)
      }
      o.missing_libraries(mut diags, mut lines, raw, env, machine)
@@ -355,7 +681,17 @@ diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
      undefined_functions(mut diags, mut lines, raw, m, tables)
      for entry in headers.entries() {
          if reported.contains(entry.key) {
-@@ -562,6 +566,41 @@
+@@ -529,7 +534,8 @@
+     } else {
+         search = "its own directories and `LIBRARY_PATH`'s, `${paths}`"
+     }
+-    for lib in o.c.libs {
++    let all_libs: List<package::Clib> = combined_c_libs(o.c.libs, o.c.objc_libs)
++    for lib in all_libs {
+         let note: ?String = find_link_note(
+             mut lines,
+             raw,
+@@ -562,6 +568,41 @@
                  asked.at,
                  "c-lib",
                  "the linker finds no C library `${lib.name}` in ${search}",
@@ -399,27 +735,34 @@ diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
              )
 diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 --- a/src/c_build/system_link.kova	2026-12-28 01:21:47
-+++ b/src/c_build/system_link.kova	2026-12-28 22:05:58
-@@ -18,6 +18,7 @@
++++ b/src/c_build/system_link.kova	2026-12-29 00:44:19
+@@ -18,6 +18,8 @@
      pub kova_object: String,
      pub inputs: LinkObjects,
      pub libraries: List<String>,
++    pub objc_libs: List<String> = List<String>.new(),
 +    pub frameworks: List<String> = List<String>.new(),
  }
  
  // The objects inspected by both program and library link preflight.
-@@ -88,6 +89,7 @@
+@@ -88,6 +90,8 @@
          manifest.requires.len() != 0
          || manifest.c.sources.len() != program.inputs.package_objects.len()
          || manifest.c.libs.len() != program.libraries.len()
++        || manifest.c.objc_libs.len() != program.objc_libs.len()
 +        || manifest.c.frameworks.len() != program.frameworks.len()
      ) {
          return SystemLinkError.Unsupported
      }
-@@ -96,6 +98,11 @@
+@@ -96,6 +100,16 @@
              return SystemLinkError.Unsupported
          }
      }
++    for i, ol in manifest.c.objc_libs {
++        if ol.value != program.objc_libs[i] {
++            return SystemLinkError.Unsupported
++        }
++    }
 +    for i, fw in manifest.c.frameworks {
 +        if fw.value != program.frameworks[i] {
 +            return SystemLinkError.Unsupported
@@ -428,7 +771,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
      let header: ?fs::Stat!std::IoError = fs::lstat(package::join(manifest.dir, "c.h"), io)
      if header.error != null {
          return SystemLinkError.File{ why: header.error }
-@@ -154,7 +161,11 @@
+@@ -154,7 +168,12 @@
      io: std::Io,
  ) host::RunResult!SystemLinkError {
      try check_native_c_route(machine, flags, false)
@@ -436,15 +779,21 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +    try reject_apple_only_c(machine, origins.c)
 +    if (
 +        origins.c.libs.len() != program.libraries.len()
++        || origins.c.objc_libs.len() != program.objc_libs.len()
 +        || origins.c.frameworks.len() != program.frameworks.len()
 +    ) {
          return SystemLinkError.Unsupported
      }
      for i, lib in origins.c.libs {
-@@ -162,6 +173,11 @@
+@@ -162,6 +181,16 @@
              return SystemLinkError.Unsupported
          }
      }
++    for i, ol in origins.c.objc_libs {
++        if ol.name != program.objc_libs[i] {
++            return SystemLinkError.Unsupported
++        }
++    }
 +    for i, fw in origins.c.frameworks {
 +        if fw.name != program.frameworks[i] {
 +            return SystemLinkError.Unsupported
@@ -453,7 +802,24 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
      var definitions = Map<String, Definitions>.new()
      let object: List<u8> = try program.inputs.preflight_object(
          origins,
-@@ -318,7 +334,7 @@
+@@ -185,9 +214,13 @@
+         io,
+     )
+     var members = List<LinkMember>.new()
+-    if machine == target::MACOS_ARM64 && program.libraries.len() != 0 {
+-        ran.stdout = load_report(mut members, origins.c.libs, ran.stdout)
+-        ran.stderr = load_report(mut members, origins.c.libs, ran.stderr)
++    if (
++        machine == target::MACOS_ARM64
++        && (program.libraries.len() != 0 || program.objc_libs.len() != 0)
++    ) {
++        let all_libs: List<package::Clib> = combined_c_libs(origins.c.libs, origins.c.objc_libs)
++        ran.stdout = load_report(mut members, all_libs, ran.stdout)
++        ran.stderr = load_report(mut members, all_libs, ran.stderr)
+     }
+     if ran.term != host::Term.Exited{ code: 0 } {
+         return program.inputs.link_failure(
+@@ -318,7 +351,7 @@
      if machine.is_browser() {
          object = try inputs.page_object(fragments, names, io)
      } else {
@@ -462,7 +828,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
      }
      try inputs.check_duplicates(origins, module, tables, fragments, object, mut definitions, io)
      return object
-@@ -356,10 +372,21 @@
+@@ -356,10 +389,21 @@
      fragments: image::Packet<image::Image>,
      names: link::ObjectNames,
  ) List<u8>!SystemLinkError {
@@ -485,22 +851,142 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
          target::ObjectFormat.Coff => {
              object = link::write_coff_object(fragments, machine.arch, names)
          }
-@@ -482,6 +509,12 @@
+@@ -390,7 +434,14 @@
+     if wrote.error != null {
+         return SystemLinkError.File{ why: wrote.error }
      }
-     for library in program.libraries {
-         argv->push("-l${library}")
-+    }
+-    var argv: List<String> = program.system_words(machine, flags, fragments, names)
++    var argv: List<String> = program.system_words_with_env(
++        machine,
++        flags,
++        fragments,
++        names,
++        env,
++        io,
++    )
+     let scratch: String = path::dirname(program.output)
+     let bound: bool = machine.is_browser() && flags.release
+     if bound {
+@@ -423,7 +474,7 @@
+     return run
+ }
+ 
+-fn (program: SystemProgram).system_words(
++fn (program: SystemProgram).system_words_prefix(
+     machine: target::Target,
+     flags: Flags,
+     fragments: image::Packet<image::Image>,
+@@ -451,7 +502,7 @@
+             argv->push("-Wl,-dead_strip")
+             append_repeatable(mut argv, path::dirname(program.output))
+             // Dead stripping can hide duplicate definitions even in members ld took.
+-            if program.libraries.len() != 0 {
++            if program.libraries.len() != 0 || program.objc_libs.len() != 0 {
+                 argv->push("-Wl,-why_load")
+             }
+         }
+@@ -476,13 +527,20 @@
+     argv->append([program.kova_object.clone(), program.inputs.runtime.clone()])
+     target::append_c_flags(mut argv, program.inputs.package_objects)
+     argv->append(std_link_paths(program.inputs.std_objects))
+-    if other != null && !other.page {
+-        target::append_c_flags(mut argv, other.archives)
+-        return argv
++    return argv
++}
++
++fn (program: SystemProgram).system_words_suffix(
++    argv: mut List<String>,
++    machine: target::Target,
++    flags: Flags,
++) {
 +    if machine.os == target::Os.Macos {
 +        for framework in program.frameworks {
 +            argv->push("-framework")
 +            argv->push(framework.clone())
 +        }
      }
+-    for library in program.libraries {
+-        argv->push("-l${library}")
+-    }
      if flags.windows != null {
          append_windows_libraries(mut argv, flags.windows)
+     }
+@@ -490,6 +548,71 @@
+     if machine.os == target::Os.Linux {
+         argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+     }
++}
++
++fn (program: SystemProgram).system_words(
++    machine: target::Target,
++    flags: Flags,
++    fragments: image::Packet<image::Image>,
++    names: link::ObjectNames,
++) List<String> {
++    var argv: List<String> = program.system_words_prefix(machine, flags, fragments, names)
++    let other: ?Cross = flags.cross
++    if other != null && !other.page {
++        target::append_c_flags(mut argv, other.archives)
++        return argv
++    }
++    if machine.os == target::Os.Macos {
++        var emitted_objc = false
++        var seen = Set<String>.new()
++        for library in program.libraries {
++            seen->add(library.clone())
++            if program.objc_libs.contains(library) && !emitted_objc {
++                argv->push("-Wl,-ObjC")
++                emitted_objc = true
++            }
++            argv->push("-l${library}")
++        }
++        for ol in program.objc_libs {
++            if !seen.contains(ol) {
++                if !emitted_objc {
++                    argv->push("-Wl,-ObjC")
++                    emitted_objc = true
++                }
++                argv->push("-l${ol}")
++            }
++        }
++    } else {
++        for library in program.libraries {
++            argv->push("-l${library}")
++        }
++    }
++    program.system_words_suffix(mut argv, machine, flags)
++    return argv
++}
++
++fn (program: SystemProgram).system_words_with_env(
++    machine: target::Target,
++    flags: Flags,
++    fragments: image::Packet<image::Image>,
++    names: link::ObjectNames,
++    env: []String,
++    io: std::Io,
++) List<String> {
++    var argv: List<String> = program.system_words_prefix(machine, flags, fragments, names)
++    let other: ?Cross = flags.cross
++    if other != null && !other.page {
++        target::append_c_flags(mut argv, other.archives)
++        return argv
++    }
++    if machine.os == target::Os.Macos {
++        append_macos_libraries(mut argv, program.libraries, program.objc_libs, flags, env, io)
++    } else {
++        for library in program.libraries {
++            argv->push("-l${library}")
++        }
++    }
++    program.system_words_suffix(mut argv, machine, flags)
+     return argv
+ }
+ 
 diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kova
 --- a/src/c_build/system_link.test.kova	2026-12-28 01:21:47
-+++ b/src/c_build/system_link.test.kova	2026-12-28 22:05:58
++++ b/src/c_build/system_link.test.kova	2026-12-29 00:44:19
 @@ -5,6 +5,7 @@
  import kova_compiler::host
  import kova_compiler::image
@@ -517,7 +1003,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
      }
      let fragments = image::Packet<image::Image>.new(image::Image.new())
      let names = link::ObjectNames.new()
-@@ -225,4 +227,43 @@
+@@ -225,4 +227,53 @@
          }
      }
      try fs::remove_tree(dir, io)
@@ -536,6 +1022,7 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +        },
 +        libraries: List<String>.from(["c++"]),
 +        frameworks: List<String>.from(["Foundation", "Metal"]),
++        ..
 +    }
 +    let fragments = image::Packet<image::Image>.new(image::Image.new())
 +    let names = link::ObjectNames.new()
@@ -560,10 +1047,19 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    testing::expect(reject_apple_only_c(target::MACOS_ARM64, fw_c).error == null)
 +    testing::expect(reject_apple_only_c(target::LINUX_X86_64, fw_c).error != null)
 +    testing::expect(reject_apple_only_c(target::WINDOWS_X86_64, fw_c).error != null)
++    let ol_c = package::Cbuild{
++        objc_libs: List<package::Clib>.from([
++            package::Clib{ name: "my_objc_bridge", asked: List<package::Asked>.new() },
++        ]),
++        ..
++    }
++    testing::expect(reject_apple_only_c(target::MACOS_ARM64, ol_c).error == null)
++    testing::expect(reject_apple_only_c(target::LINUX_ARM64, ol_c).error != null)
++    testing::expect(reject_apple_only_c(target::WINDOWS_ARM64, ol_c).error != null)
  }
 diff -ruN a/src/c_build/text_objects.kova b/src/c_build/text_objects.kova
 --- a/src/c_build/text_objects.kova	2026-12-28 01:21:47
-+++ b/src/c_build/text_objects.kova	2026-12-28 22:05:58
++++ b/src/c_build/text_objects.kova	2026-12-29 00:05:33
 @@ -37,6 +37,7 @@
      env: List<String>,
      cwd: String,
@@ -611,7 +1107,7 @@ diff -ruN a/src/c_build/text_objects.kova b/src/c_build/text_objects.kova
  
 diff -ruN a/src/c_build/text_objects.test.kova b/src/c_build/text_objects.test.kova
 --- a/src/c_build/text_objects.test.kova	2026-12-28 01:21:47
-+++ b/src/c_build/text_objects.test.kova	2026-12-28 22:05:58
++++ b/src/c_build/text_objects.test.kova	2026-12-29 00:05:33
 @@ -352,6 +352,7 @@
          env: List<String>.from(["PATH=/usr/bin:/bin"]),
          cwd: "${f.root}/one",
@@ -665,7 +1161,7 @@ diff -ruN a/src/c_build/text_objects.test.kova b/src/c_build/text_objects.test.k
  }
 diff -ruN a/src/c_objects.kova b/src/c_objects.kova
 --- a/src/c_objects.kova	2026-12-28 01:21:47
-+++ b/src/c_objects.kova	2026-12-28 22:05:58
++++ b/src/c_objects.kova	2026-12-29 00:05:33
 @@ -141,6 +141,7 @@
      sides: mut c_build::Sides,
      io: std::Io,
@@ -676,11 +1172,16 @@ diff -ruN a/src/c_objects.kova b/src/c_objects.kova
          origins.c,
 diff -ruN a/src/check_command.kova b/src/check_command.kova
 --- a/src/check_command.kova	2026-12-28 01:21:47
-+++ b/src/check_command.kova	2026-12-28 22:05:58
-@@ -1530,6 +1530,11 @@
++++ b/src/check_command.kova	2026-12-29 00:39:37
+@@ -1530,6 +1530,16 @@
              asked.owner = usize(rows[asked.owner])
          }
      }
++    for ol in mut c.objc_libs {
++        for asked in mut ol.asked {
++            asked.owner = usize(rows[asked.owner])
++        }
++    }
 +    for fw in mut c.frameworks {
 +        for asked in mut fw.asked {
 +            asked.owner = usize(rows[asked.owner])
@@ -689,13 +1190,14 @@ diff -ruN a/src/check_command.kova b/src/check_command.kova
      let census: ?String = env::get("KOVA_INTERNAL_FACTS_CENSUS", io)
      var request: tables::Request = input.request(own read.packages, io)
      request.packages.all_modules = own all_modules
-@@ -1649,7 +1654,11 @@
+@@ -1649,7 +1659,12 @@
      let c_headers: List<?tables::ForeignHeader> = headers->checker_headers(mut request)
      var templates = PrefixTemplates{ .. }
      let foreign: bool = (
 -        c.sources.len() != 0 || c.libs.len() != 0 || has_c || request.c_tables.contains(true)
 +        c.sources.len() != 0
 +        || c.libs.len() != 0
++        || c.objc_libs.len() != 0
 +        || c.frameworks.len() != 0
 +        || has_c
 +        || request.c_tables.contains(true)
@@ -704,7 +1206,7 @@ diff -ruN a/src/check_command.kova b/src/check_command.kova
      if known != null {
 diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
 --- a/src/code_reuse.kova	2026-12-28 01:21:47
-+++ b/src/code_reuse.kova	2026-12-28 22:05:58
++++ b/src/code_reuse.kova	2026-12-29 00:39:37
 @@ -15,6 +15,7 @@
  import kova_compiler::image
  import kova_compiler::index
@@ -713,7 +1215,7 @@ diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
  import kova_compiler::reuse
  import kova_compiler::seam
  
-@@ -101,6 +102,22 @@
+@@ -101,6 +102,28 @@
      return (kind & 1) != 0
  }
  
@@ -724,10 +1226,16 @@ diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
 +        for fw in root.c.frameworks {
 +            tag->append(" fw:${fw.value}")
 +        }
++        for ol in root.c.objc_libs {
++            tag->append(" ol:${ol.value}")
++        }
 +    }
 +    for dep in local.found {
 +        for fw in dep.manifest.c.frameworks {
 +            tag->append(" dep-fw:${dep.manifest.name}:${fw.value}")
++        }
++        for ol in dep.manifest.c.objc_libs {
++            tag->append(" dep-ol:${dep.manifest.name}:${ol.value}")
 +        }
 +    }
 +    return tag
@@ -736,7 +1244,7 @@ diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
  // Finds the place of a build's file, and has the check be one of a slice if there is one, or else make an
  // index for it.
  fn (input: CheckInput).code_reuse(
-@@ -130,7 +147,15 @@
+@@ -130,7 +153,15 @@
      } else if resolved.layout_scope != null {
          command->append(" ${resolved.layout_scope.dir}")
      }
@@ -755,31 +1263,39 @@ diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
      }
 diff -ruN a/src/command_target.kova b/src/command_target.kova
 --- a/src/command_target.kova	2026-12-28 01:21:47
-+++ b/src/command_target.kova	2026-12-28 22:05:58
-@@ -53,7 +53,7 @@
++++ b/src/command_target.kova	2026-12-29 00:43:54
+@@ -53,7 +53,10 @@
      }
      return ManifestFlags{
          dependencies: m.requires.len() != 0,
 -        package_c: m.c.sources.len() != 0 || m.c.libs.len() != 0,
-+        package_c: m.c.sources.len() != 0 || m.c.libs.len() != 0 || m.c.frameworks.len() != 0,
++        package_c: m.c.sources.len() != 0
++        || m.c.libs.len() != 0
++        || m.c.objc_libs.len() != 0
++        || m.c.frameworks.len() != 0,
          checks: m.checks,
      }
  }
 diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
 --- a/src/library_outputs.kova	2026-12-28 01:21:47
-+++ b/src/library_outputs.kova	2026-12-28 22:05:58
-@@ -21,6 +21,7 @@
++++ b/src/library_outputs.kova	2026-12-29 00:40:35
+@@ -21,6 +21,8 @@
      pub kova_object: String,
      pub objects: c_build::LinkObjects,
      pub libraries: List<String>,
++    pub objc_libs: List<String> = List<String>.new(),
 +    pub frameworks: List<String> = List<String>.new(),
      pub private_heap: bool,
  }
  
-@@ -358,10 +359,15 @@
+@@ -358,10 +360,20 @@
      for lib in origins.c.libs {
          libraries->push(lib.name.clone())
      }
++    var objc_libs = List<String>.new()
++    for ol in origins.c.objc_libs {
++        objc_libs->push(ol.name.clone())
++    }
 +    var frameworks = List<String>.new()
 +    for fw in origins.c.frameworks {
 +        frameworks->push(fw.name.clone())
@@ -788,11 +1304,12 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
          kova_object: own own_path,
          objects: own build,
          libraries: own libraries,
++        objc_libs: own objc_libs,
 +        frameworks: own frameworks,
          private_heap: shipped,
      }
      let assembly: LibraryAssembly = try outputs.stage_native_library(
-@@ -484,7 +490,13 @@
+@@ -484,7 +496,13 @@
              return failed
          }
          if darwin {
@@ -807,22 +1324,35 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
              c_build::append_repeatable(mut argv, scratch)
          } else {
              argv->append([
-@@ -510,6 +522,12 @@
+@@ -508,8 +526,23 @@
+             core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
+         }
          argv->append(["-o", made.clone(), own object])
-         for lib in inputs.libraries {
-             argv->push("-l${lib}")
-+        }
+-        for lib in inputs.libraries {
+-            argv->push("-l${lib}")
 +        if darwin {
++            c_build::append_macos_libraries(
++                mut argv,
++                inputs.libraries,
++                inputs.objc_libs,
++                flags,
++                env,
++                io,
++            )
 +            for fw in inputs.frameworks {
 +                argv->push("-framework")
 +                argv->push(fw.clone())
++            }
++        } else {
++            for lib in inputs.libraries {
++                argv->push("-l${lib}")
 +            }
          }
          if machine.os == target::Os.Linux {
              argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
 diff -ruN a/src/link/macho_relocatable.kova b/src/link/macho_relocatable.kova
 --- a/src/link/macho_relocatable.kova	2026-12-28 01:21:47
-+++ b/src/link/macho_relocatable.kova	2026-12-28 22:05:58
++++ b/src/link/macho_relocatable.kova	2026-12-29 00:05:33
 @@ -186,6 +186,17 @@
  // An arm64 `MH_OBJECT` of `p`'s fragments, its external names spelled by
  // `names` behind Mach-O's `_`. Nothing is returned on refusal.
@@ -858,7 +1388,7 @@ diff -ruN a/src/link/macho_relocatable.kova b/src/link/macho_relocatable.kova
              starts[at] = id
 diff -ruN a/src/mir/allocate.kova b/src/mir/allocate.kova
 --- a/src/mir/allocate.kova	2026-12-28 01:21:47
-+++ b/src/mir/allocate.kova	2026-12-28 22:05:58
++++ b/src/mir/allocate.kova	2026-12-29 00:05:33
 @@ -544,7 +544,7 @@
      }
      // The register of a two-address definition's first input, which ends there.
@@ -881,7 +1411,7 @@ diff -ruN a/src/mir/allocate.kova b/src/mir/allocate.kova
              if def == NO_PREG {
 diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
 --- a/src/mir/assign.kova	2026-12-28 01:21:47
-+++ b/src/mir/assign.kova	2026-12-28 22:05:58
++++ b/src/mir/assign.kova	2026-12-29 00:05:33
 @@ -302,7 +302,13 @@
              continue
          }
@@ -899,7 +1429,7 @@ diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
              a->pair(l.gid[usize(u)], i.dst, 0)
 diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
 --- a/src/mir/emit_arm64.kova	2026-12-28 01:21:47
-+++ b/src/mir/emit_arm64.kova	2026-12-28 22:05:58
++++ b/src/mir/emit_arm64.kova	2026-12-29 00:05:33
 @@ -3268,7 +3268,21 @@
              w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
              after = false
@@ -925,7 +1455,7 @@ diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
          // the top two of the 32-bit swap.
 diff -ruN a/src/mir/select.kova b/src/mir/select.kova
 --- a/src/mir/select.kova	2026-12-28 01:21:47
-+++ b/src/mir/select.kova	2026-12-28 22:05:58
++++ b/src/mir/select.kova	2026-12-29 00:05:33
 @@ -158,6 +158,10 @@
      defs: List<u32> = List<u32>.new(),
      core_values: usize = 0,
@@ -1002,7 +1532,7 @@ diff -ruN a/src/mir/select.kova b/src/mir/select.kova
                      _ => s->select_inst(mut m, g, p, inputs, inst, mut frame)
 diff -ruN a/src/mir/select_memory.kova b/src/mir/select_memory.kova
 --- a/src/mir/select_memory.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_memory.kova	2026-12-28 22:05:58
++++ b/src/mir/select_memory.kova	2026-12-29 00:05:33
 @@ -1059,6 +1059,81 @@
          s.access(mut m, g, store, ptr, lane_bytes(ty), null)
      }
@@ -1292,7 +1822,7 @@ diff -ruN a/src/mir/select_memory.kova b/src/mir/select_memory.kova
  // `kind` of `operands` in a shifted-register form: reading a fold deferred
 diff -ruN a/src/mir/select_term.kova b/src/mir/select_term.kova
 --- a/src/mir/select_term.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_term.kova	2026-12-28 22:05:58
++++ b/src/mir/select_term.kova	2026-12-29 00:05:33
 @@ -1575,16 +1575,25 @@
              }
              // A fold reads what `write_def` will make it from.
@@ -1347,7 +1877,7 @@ diff -ruN a/src/mir/select_term.kova b/src/mir/select_term.kova
  }
 diff -ruN a/src/mir/select_vector.kova b/src/mir/select_vector.kova
 --- a/src/mir/select_vector.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_vector.kova	2026-12-28 22:05:58
++++ b/src/mir/select_vector.kova	2026-12-29 00:05:33
 @@ -330,6 +330,150 @@
      }
  }
@@ -1511,7 +2041,7 @@ diff -ruN a/src/mir/select_vector.kova b/src/mir/select_vector.kova
          core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
 diff -ruN a/src/native_pipeline.kova b/src/native_pipeline.kova
 --- a/src/native_pipeline.kova	2026-12-28 01:21:47
-+++ b/src/native_pipeline.kova	2026-12-28 22:05:58
++++ b/src/native_pipeline.kova	2026-12-29 00:05:33
 @@ -51,6 +51,8 @@
      pub note_facts: bool = false,
      // Keep whose each definition of a development image is.
@@ -1538,7 +2068,7 @@ diff -ruN a/src/native_pipeline.kova b/src/native_pipeline.kova
      plan.result_home = target.result_home
 diff -ruN a/src/native_release.kova b/src/native_release.kova
 --- a/src/native_release.kova	2026-12-28 01:21:47
-+++ b/src/native_release.kova	2026-12-28 22:05:58
++++ b/src/native_release.kova	2026-12-29 00:05:33
 @@ -50,6 +50,7 @@
      }
      config = config.image(true, false)
@@ -1557,13 +2087,13 @@ diff -ruN a/src/native_release.kova b/src/native_release.kova
  }
 diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 --- a/src/noop_release_cache.kova	1970-01-01 01:00:00
-+++ b/src/noop_release_cache.kova	2026-12-29 00:05:24
-@@ -0,0 +1,2048 @@
-+//! Fail-closed, content-addressed no-op release build fast-path (v2).
++++ b/src/noop_release_cache.kova	2026-12-29 00:44:29
+@@ -0,0 +1,2691 @@
++//! Fail-closed, content-addressed no-op release build fast-path (v3).
 +//!
 +//! Before loading `std-prefix.image` / `std-release.pack` or running the
 +//! compiler pipeline, validates a per-output stamp under
-+//! `$XDG_CACHE_HOME/kova/noop-rel-v2/<key>.stamp` (or `~/.cache/kova/...`).
++//! `$XDG_CACHE_HOME/kova/noop-rel-v3/<key>.stamp` (or `~/.cache/kova/...`).
 +//! A hit requires exact equality of:
 +//!   - compiler binary identity, pinned version/commit, and sealed `kova-runtime`
 +//!   - target, `[release] checks`, `KOVA_PROVED_CERT` live bytes & `@dep` hashes
@@ -1573,16 +2103,24 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +//!   - for packages using `[c]` or `c.h` (root or transitive `[deps]`):
 +//!     - host C/ObjC compiler driver & underlying toolchain `clang`/`ld` identity,
 +//!       host Apple SDK path + `SDKSettings` digest, and relevant toolchain env vars
-+//!       (`CC`, `CPATH`, `C_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `LIBRARY_PATH`,
-+//!       `SDKROOT`, `DEVELOPER_DIR`, `MACOSX_DEPLOYMENT_TARGET`, `PATH`, etc.)
-+//!     - `[c]` `libs`, `frameworks`, `sources`, `c.h`, resolved custom `-L`/`LIBRARY_PATH`
-+//!       libraries, and live SHA-256 of EVERY source and transitively `#include`/`#import`d
-+//!       local header (with cycle protection, depth cap, and fail-closed rejection of
-+//!       unresolved local headers, `#include_next`, or reachable computed `#include MACRO`)
++//!       (`CC`, `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`,
++//!       `OBJCPLUS_INCLUDE_PATH`, `LIBRARY_PATH`, `SDKROOT`, `DEVELOPER_DIR`,
++//!       `TOOLCHAINS`, `MACOSX_DEPLOYMENT_TARGET`, `SOURCE_DATE_EPOCH`, `TZ`, `TZDIR`,
++//!       `PATH`, etc.)
++//!     - `[c]` `libs`, `objc_libs`, `frameworks`, `sources`, `c.h`, resolved custom
++//!       `-L`/`LIBRARY_PATH` libraries, and per-language (`.c` vs `.m`) exact header
++//!       resolution trace (including negative lookup sealing of EVERY higher-priority
++//!       search directory probed before a matched header or system header)
++//!     - live SHA-256 + exact `mtime` of every scanned C/ObjC source and transitively
++//!       `#include`/`#import`d header after Phase-2 line splicing, with fail-closed
++//!       rejection of `__DATE__`, `__TIME__`, `__TIMESTAMP__`, direct `__has_include`,
++//!       `__has_include_next`, `__has_embed`, `#include_next`, `#embed`, digraphs `%:` /
++//!       trigraphs `??=`, `.incbin`, unresolved quoted headers, and reachable computed
++//!       includes
 +//!   - live disk SHA-256 and size of the published executable under publication lock
-+//! Any mismatch, error, unresolved header, computed include, `--no-cache`,
-+//! `KOVA_PROVED_LOG=1`, cross-target, sanitizer, library, or mid-build source
-+//! change fails closed to the full release build.
++//! Any mismatch, error, unsupported directive, `--no-cache`, `KOVA_PROVED_LOG=1`,
++//! cross-target, sanitizer, library, or mid-build source change fails closed to the
++//! full release build.
 +
 +import std
 +import std::ascii
@@ -1603,8 +2141,8 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +import kova_compiler::store
 +import kova_compiler::target
 +
-+const NOOP_REL_SCHEMA: String = "kova-noop-rel-v2"
-+const NOOP_REL_CACHE_DIR: String = "noop-rel-v2"
++const NOOP_REL_SCHEMA: String = "kova-noop-rel-v3"
++const NOOP_REL_CACHE_DIR: String = "noop-rel-v3"
 +const NOOP_STREAM_CHUNK: usize = 65536
 +const NOOP_MAX_STAMP_BYTES: usize = 4096
 +const NOOP_MAX_CERT_BYTES: usize = 8 * 1024 * 1024
@@ -1632,18 +2170,37 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    value: ?String = null,
 +}
 +
++enum NoopClang implements std::Equality {
++    C,
++    ObjC,
++}
++
++struct NoopCenvDirs {
++    cpath_dirs: List<String> = List<String>.new(),
++    c_inc_dirs: List<String> = List<String>.new(),
++    objc_inc_dirs: List<String> = List<String>.new(),
++    usr_local_inc: ?String = null,
++}
++
 +struct NoopHashedCfile {
 +    path: String,
 +    digest: store::Key,
++    mtime_low: u64,
++    mtime_high: i32,
 +}
 +
 +struct NoopCscanCtx {
 +    pkg_dir_rp: String,
-+    env_inc_dirs: List<String>,
++    env_dirs: NoopCenvDirs,
 +    visited: Set<String> = Set<String>.new(),
++    hashed_paths: Set<String> = Set<String>.new(),
 +    hashed_files: List<NoopHashedCfile> = List<NoopHashedCfile>.new(),
++    resolution_trace: List<String> = List<String>.new(),
 +    defined_macros: Set<String> = Set<String>.new(),
++    define_rhs_idents: Set<String> = Set<String>.new(),
++    has_include_wrappers: Set<String> = Set<String>.new(),
 +    guarded_dead_macros: List<String> = List<String>.new(),
++    resolved_outside_pkg: bool = false,
 +}
 +
 +fn noop_proved_log_active(io: std::Io) bool {
@@ -1708,7 +2265,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +
 +fn noop_stamp_key_hex(output_abs: String) String {
 +    var h = crypto::Sha256.new()
-+    h->update("kova-noop-rel-v2-key\x00")
++    h->update("kova-noop-rel-v3-key\x00")
 +    h->update(output_abs.bytes())
 +    let digest: [32]u8 = h.digest()
 +    return hex::encode(digest[0..])
@@ -1752,7 +2309,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +
 +fn noop_stamp_checksum(body: String) store::Key {
 +    var h = crypto::Sha256.new()
-+    h->update("kova-noop-rel-v2-stamp\n")
++    h->update("kova-noop-rel-v3-stamp\n")
 +    h->update(body.bytes())
 +    return h.digest()
 +}
@@ -1915,7 +2472,12 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +}
 +
 +fn noop_has_c_table(c: package::Ctable) bool {
-+    return c.sources.len() != 0 || c.libs.len() != 0 || c.frameworks.len() != 0
++    return (
++        c.sources.len() != 0
++        || c.libs.len() != 0
++        || c.objc_libs.len() != 0
++        || c.frameworks.len() != 0
++    )
 +}
 +
 +fn noop_add_c_stamp(key: mut store::KeyBuilder, s: c_build::Stamp) {
@@ -2183,7 +2745,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    key: mut store::KeyBuilder,
 +    buf: mut []u8,
 +    io: std::Io,
-+) ?List<String> {
++) ?NoopCenvDirs {
 +    let entries: List<String> = host::environment()
 +    if !noop_cacheable_c_env(entries) {
 +        return null
@@ -2221,7 +2783,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        return null
 +    }
 +
-+    key->add("c-toolchain:v2")
++    key->add("c-toolchain:v3")
 +    key->add(u64.to_little_endian(u64(cc_words.len())))
 +    for w in cc_words {
 +        key->add(w)
@@ -2240,8 +2802,11 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        "LIBRARY_PATH",
 +        "SDKROOT",
 +        "DEVELOPER_DIR",
++        "TOOLCHAINS",
 +        "MACOSX_DEPLOYMENT_TARGET",
 +        "SOURCE_DATE_EPOCH",
++        "TZ",
++        "TZDIR",
 +        "PATH",
 +    ] {
 +        let v: ?String = host::env_value(entries, ename)
@@ -2255,11 +2820,11 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        }
 +    }
 +
-+    var env_inc_dirs = List<String>.new()
++    var env_dirs = NoopCenvDirs{ .. }
 +    if (
 +        !noop_parse_colon_dirs(
 +            host::env_value(entries, "CPATH"),
-+            mut env_inc_dirs,
++            mut env_dirs.cpath_dirs,
 +            mut key,
 +            "CPATH",
 +            io,
@@ -2270,7 +2835,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    if (
 +        !noop_parse_colon_dirs(
 +            host::env_value(entries, "C_INCLUDE_PATH"),
-+            mut env_inc_dirs,
++            mut env_dirs.c_inc_dirs,
 +            mut key,
 +            "C_INCLUDE_PATH",
 +            io,
@@ -2281,13 +2846,27 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    if (
 +        !noop_parse_colon_dirs(
 +            host::env_value(entries, "OBJC_INCLUDE_PATH"),
-+            mut env_inc_dirs,
++            mut env_dirs.objc_inc_dirs,
 +            mut key,
 +            "OBJC_INCLUDE_PATH",
 +            io,
 +        )
 +    ) {
 +        return null
++    }
++
++    let uli_st: c_build::Stamp!c_build::StatError = c_build::stat_path("/usr/local/include")
++    if uli_st.error == null && uli_st.kind == c_build::KIND_DIRECTORY {
++        let uli_rp: ?String!std::IoError = fs::realpath("/usr/local/include", io)
++        if uli_rp.error != null || uli_rp == null {
++            return null
++        }
++        key->add("usr-local-inc:present")
++        key->add(uli_rp)
++        key->add(u64.to_little_endian(uli_st.inode))
++        env_dirs.usr_local_inc = own uli_rp
++    } else {
++        key->add("usr-local-inc:absent")
 +    }
 +
 +    var env_lib_dirs = List<String>.new()
@@ -2358,7 +2937,47 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            return null
 +        }
 +    }
-+    return env_inc_dirs
++    return env_dirs
++}
++
++fn noop_c_hspace(b: u8) bool {
++    return b == ' ' || b == '\t' || b == '\r' || b == 0x0b || b == 0x0c
++}
++
++fn noop_c_trim(s: String) String {
++    let bs: []u8 = s.bytes()
++    var lo: usize = 0
++    var hi: usize = bs.len()
++    for lo < hi && (noop_c_hspace(bs[lo]) || bs[lo] == '\n') {
++        lo += 1
++    }
++    for hi > lo && (noop_c_hspace(bs[hi - 1]) || bs[hi - 1] == '\n') {
++        hi -= 1
++    }
++    return s[lo..<hi].clone()
++}
++
++fn noop_splice_c_lines(raw: String) String {
++    if !raw.contains("\\\n") && !raw.contains("\\\r\n") {
++        return raw.clone()
++    }
++    let bs: []u8 = raw.bytes()
++    let n: usize = bs.len()
++    var out = ""
++    var i: usize = 0
++    for i < n {
++        if bs[i] == '\\' && i + 1 < n && bs[i + 1] == '\n' {
++            i += 2
++            continue
++        }
++        if bs[i] == '\\' && i + 2 < n && bs[i + 1] == '\r' && bs[i + 2] == '\n' {
++            i += 3
++            continue
++        }
++        out->push(bs[i])
++        i += 1
++    }
++    return out
 +}
 +
 +fn noop_c_ident_start(b: u8) bool {
@@ -2379,6 +2998,23 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        }
 +    }
 +    return true
++}
++
++fn noop_is_forbidden_pp_token(tok: String) bool {
++    return (
++        tok == "__DATE__"
++        || tok == "__TIME__"
++        || tok == "__TIMESTAMP__"
++        || tok == "__has_include_next"
++        || tok == "__has_embed"
++    )
++}
++
++fn (lang: NoopClang).noop_lang_tag() String {
++    match lang {
++        NoopClang.C => return "C"
++        NoopClang.ObjC => return "M"
++    }
 +}
 +
 +fn noop_strip_c_comments(raw: String) String {
@@ -2436,13 +3072,13 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        out->push(ch)
 +        i += 1
 +    }
-+    return out.trim().clone()
++    return noop_c_trim(out)
 +}
 +
 +// Matches exact `defined(IDENT)` or `defined IDENT` (used to prove `#include IDENT`
 +// cannot execute unless `IDENT` is defined).
 +fn noop_extract_single_defined(expr: String) String {
-+    let t: String = expr.trim().clone()
++    let t: String = noop_c_trim(expr)
 +    if !t.starts_with("defined") {
 +        return ""
 +    }
@@ -2451,12 +3087,12 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        return ""
 +    }
 +    let b0: u8 = after[0]
-+    if b0 != '(' && b0 != ' ' && b0 != '\t' {
++    if b0 != '(' && !noop_c_hspace(b0) {
 +        return ""
 +    }
-+    let rest: String = after.trim().clone()
++    let rest: String = noop_c_trim(after)
 +    if rest.starts_with("(") && rest.ends_with(")") && rest.len() >= 3 {
-+        let inner: String = rest[1..<(rest.len() - 1)].trim().clone()
++        let inner: String = noop_c_trim(rest[1..<(rest.len() - 1)])
 +        if noop_is_c_ident(inner) {
 +            return inner
 +        }
@@ -2468,74 +3104,523 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    return ""
 +}
 +
-+fn noop_resolve_local_header(
-+    inc: String,
-+    cur_dir: String,
-+    pkg_dir_rp: String,
-+    env_inc_dirs: []String,
-+    io: std::Io,
-+) ?String {
-+    if inc.len() == 0 || inc.contains("\x00") {
-+        return null
-+    }
-+    if path::is_absolute(inc) {
-+        let st: ?fs::Stat!std::IoError = fs::stat(inc, io)
-+        if st.error == null && st != null && st.kind == fs::Kind.File {
-+            let rp: ?String!std::IoError = fs::realpath(inc, io)
-+            if rp.error == null && rp != null {
-+                return rp
-+            }
-+        }
-+        return null
-+    }
-+    for base in [cur_dir, pkg_dir_rp] {
-+        let cand: String = package::join(base, inc)
-+        let st: ?fs::Stat!std::IoError = fs::stat(cand, io)
-+        if st.error == null && st != null && st.kind == fs::Kind.File {
-+            let rp: ?String!std::IoError = fs::realpath(cand, io)
-+            if rp.error == null && rp != null {
-+                return rp
-+            }
-+        }
-+    }
-+    for idir in env_inc_dirs {
-+        let cand: String = package::join(idir, inc)
-+        let st: ?fs::Stat!std::IoError = fs::stat(cand, io)
-+        if st.error == null && st != null && st.kind == fs::Kind.File {
-+            let rp: ?String!std::IoError = fs::realpath(cand, io)
-+            if rp.error == null && rp != null {
-+                return rp
-+            }
-+        }
-+    }
-+    return null
++fn noop_path_within_dir(canon_path: String, dir_rp: String) bool {
++    return canon_path == dir_rp || canon_path.starts_with("${dir_rp}/")
 +}
 +
-+fn noop_resolve_angle_in_env(inc: String, env_inc_dirs: []String, io: std::Io) ?String {
-+    if inc.len() == 0 || inc.contains("\x00") {
-+        return null
-+    }
-+    if path::is_absolute(inc) {
-+        let st: ?fs::Stat!std::IoError = fs::stat(inc, io)
-+        if st.error == null && st != null && st.kind == fs::Kind.File {
-+            let rp: ?String!std::IoError = fs::realpath(inc, io)
-+            if rp.error == null && rp != null {
-+                return rp
-+            }
++fn noop_build_search_dirs(
++    is_quote: bool,
++    cur_dir: String,
++    pkg_dir_rp: String,
++    lang: NoopClang,
++    env_dirs: NoopCenvDirs,
++) List<String> {
++    var dirs = List<String>.new()
++    if is_quote {
++        dirs->push(cur_dir.clone())
++        if pkg_dir_rp != cur_dir {
++            dirs->push(pkg_dir_rp.clone())
 +        }
++    } else {
++        dirs->push(pkg_dir_rp.clone())
++    }
++    for d in env_dirs.cpath_dirs {
++        dirs->push(d.clone())
++    }
++    if env_dirs.usr_local_inc != null {
++        dirs->push(env_dirs.usr_local_inc.clone())
++    }
++    if lang == NoopClang.ObjC {
++        for d in env_dirs.objc_inc_dirs {
++            dirs->push(d.clone())
++        }
++    } else {
++        for d in env_dirs.c_inc_dirs {
++            dirs->push(d.clone())
++        }
++    }
++    return dirs
++}
++
++// Matches exact 1-param forwarder `WRAP(PARAM) __has_include(PARAM)` (e.g. yyjson_has_include).
++fn noop_match_has_include_wrapper_define(arg: String) ?String {
++    let bs: []u8 = arg.bytes()
++    let n: usize = bs.len()
++    var k: usize = 0
++    if n == 0 || !noop_c_ident_start(bs[0]) {
 +        return null
 +    }
-+    for idir in env_inc_dirs {
-+        let cand: String = package::join(idir, inc)
++    for k < n && noop_c_ident_cont(bs[k]) {
++        k += 1
++    }
++    let name: String = arg[..<k]
++    if name.starts_with("_") || k >= n || bs[k] != '(' {
++        return null
++    }
++    k += 1
++    for k < n && noop_c_hspace(bs[k]) {
++        k += 1
++    }
++    let p_start: usize = k
++    if k >= n || !noop_c_ident_start(bs[k]) {
++        return null
++    }
++    for k < n && noop_c_ident_cont(bs[k]) {
++        k += 1
++    }
++    let param: String = arg[p_start..<k]
++    for k < n && noop_c_hspace(bs[k]) {
++        k += 1
++    }
++    if k >= n || bs[k] != ')' {
++        return null
++    }
++    k += 1
++    let body: String = noop_c_trim(arg[k..])
++    if !body.starts_with("__has_include") {
++        return null
++    }
++    let rest: String = noop_c_trim(body[13..])
++    if !rest.starts_with("(") || !rest.ends_with(")") || rest.len() < 3 {
++        return null
++    }
++    let inner: String = noop_c_trim(rest[1..<(rest.len() - 1)])
++    if inner != param {
++        return null
++    }
++    return name.clone()
++}
++
++// Matches fallback `#define WRAP(PARAM) 0` for an already-registered `__has_include` wrapper.
++fn noop_match_zero_wrapper_define(arg: String, wrappers: Set<String>) bool {
++    let bs: []u8 = arg.bytes()
++    let n: usize = bs.len()
++    var k: usize = 0
++    if n == 0 || !noop_c_ident_start(bs[0]) {
++        return false
++    }
++    for k < n && noop_c_ident_cont(bs[k]) {
++        k += 1
++    }
++    let name: String = arg[..<k]
++    if !wrappers.contains(name) || k >= n || bs[k] != '(' {
++        return false
++    }
++    k += 1
++    for k < n && noop_c_hspace(bs[k]) {
++        k += 1
++    }
++    if k >= n || !noop_c_ident_start(bs[k]) {
++        return false
++    }
++    for k < n && noop_c_ident_cont(bs[k]) {
++        k += 1
++    }
++    for k < n && noop_c_hspace(bs[k]) {
++        k += 1
++    }
++    if k >= n || bs[k] != ')' {
++        return false
++    }
++    k += 1
++    return noop_c_trim(arg[k..]) == "0"
++}
++
++fn noop_check_define_rhs(rhs: String, wrappers: Set<String>, rhs_idents: mut Set<String>) bool {
++    let bs: []u8 = rhs.bytes()
++    let n: usize = bs.len()
++    var i: usize = 0
++    var in_str = false
++    var in_chr = false
++    for i < n {
++        let ch: u8 = bs[i]
++        if in_str {
++            if ch == '\\' && i + 1 < n {
++                i += 2
++                continue
++            }
++            if ch == '"' {
++                in_str = false
++            }
++            i += 1
++            continue
++        }
++        if in_chr {
++            if ch == '\\' && i + 1 < n {
++                i += 2
++                continue
++            }
++            if ch == '\'' {
++                in_chr = false
++            }
++            i += 1
++            continue
++        }
++        if ch == '"' {
++            in_str = true
++            i += 1
++            continue
++        }
++        if ch == '\'' {
++            in_chr = true
++            i += 1
++            continue
++        }
++        if noop_c_ident_start(ch) {
++            let tok_start: usize = i
++            for i < n && noop_c_ident_cont(bs[i]) {
++                i += 1
++            }
++            let tok: String = rhs[tok_start..<i]
++            if noop_is_forbidden_pp_token(tok) || tok == "__has_include" || wrappers.contains(tok) {
++                return false
++            }
++            rhs_idents->add(tok.clone())
++            continue
++        }
++        i += 1
++    }
++    return true
++}
++
++fn noop_check_tokens_safe(text: String, wrappers: Set<String>) bool {
++    let bs: []u8 = text.bytes()
++    let n: usize = bs.len()
++    var i: usize = 0
++    var in_str = false
++    var in_chr = false
++    for i < n {
++        let ch: u8 = bs[i]
++        if in_str {
++            if ch == '\\' && i + 1 < n {
++                i += 2
++                continue
++            }
++            if ch == '"' {
++                in_str = false
++            }
++            i += 1
++            continue
++        }
++        if in_chr {
++            if ch == '\\' && i + 1 < n {
++                i += 2
++                continue
++            }
++            if ch == '\'' {
++                in_chr = false
++            }
++            i += 1
++            continue
++        }
++        if ch == '"' {
++            in_str = true
++            i += 1
++            continue
++        }
++        if ch == '\'' {
++            in_chr = true
++            i += 1
++            continue
++        }
++        if noop_c_ident_start(ch) {
++            let tok_start: usize = i
++            for i < n && noop_c_ident_cont(bs[i]) {
++                i += 1
++            }
++            let tok: String = text[tok_start..<i]
++            if noop_is_forbidden_pp_token(tok) || tok == "__has_include" || wrappers.contains(tok) {
++                return false
++            }
++            continue
++        }
++        i += 1
++    }
++    return true
++}
++
++fn (ctx: mut NoopCscanCtx)->probe_has_include(
++    target_hdr: String,
++    is_quote: bool,
++    cur_dir: String,
++    lang: NoopClang,
++    io: std::Io,
++) bool {
++    if target_hdr.len() == 0 || target_hdr.contains("\x00") {
++        return false
++    }
++    let ltag: String = lang.noop_lang_tag()
++    let form: String
++    if is_quote {
++        form = "q"
++    } else {
++        form = "a"
++    }
++    if path::is_absolute(target_hdr) {
++        let lst: ?fs::Stat!std::IoError = fs::lstat(target_hdr, io)
++        if lst.error != null {
++            return false
++        }
++        if lst == null {
++            ctx.resolution_trace->push("has_inc:${ltag}:${form}:abs:${target_hdr}:absent")
++            return true
++        }
++        let st: ?fs::Stat!std::IoError = fs::stat(target_hdr, io)
++        if st.error != null || st == null || st.kind != fs::Kind.File {
++            return false
++        }
++        let rp: ?String!std::IoError = fs::realpath(target_hdr, io)
++        if rp.error != null || rp == null {
++            return false
++        }
++        ctx.resolution_trace->push("has_inc:${ltag}:${form}:abs:${target_hdr}:present:${rp}")
++        return true
++    }
++    let search_dirs: List<String> = noop_build_search_dirs(
++        is_quote,
++        cur_dir,
++        ctx.pkg_dir_rp,
++        lang,
++        ctx.env_dirs,
++    )
++    for d in search_dirs {
++        let cand: String = package::join(d, target_hdr)
++        let lst: ?fs::Stat!std::IoError = fs::lstat(cand, io)
++        if lst.error != null {
++            return false
++        }
++        if lst == null {
++            ctx.resolution_trace->push("has_inc:${ltag}:${form}:${cand}:absent")
++            continue
++        }
 +        let st: ?fs::Stat!std::IoError = fs::stat(cand, io)
-+        if st.error == null && st != null && st.kind == fs::Kind.File {
-+            let rp: ?String!std::IoError = fs::realpath(cand, io)
-+            if rp.error == null && rp != null {
-+                return rp
-+            }
++        if st.error != null || st == null || st.kind != fs::Kind.File {
++            return false
 +        }
++        let rp: ?String!std::IoError = fs::realpath(cand, io)
++        if rp.error != null || rp == null {
++            return false
++        }
++        ctx.resolution_trace->push("has_inc:${ltag}:${form}:${cand}:present:${rp}")
 +    }
-+    return null
++    return true
++}
++
++fn (ctx: mut NoopCscanCtx)->scan_if_expr(
++    expr: String,
++    cur_dir: String,
++    lang: NoopClang,
++    io: std::Io,
++) bool {
++    let bs: []u8 = expr.bytes()
++    let n: usize = bs.len()
++    var i: usize = 0
++    var in_str = false
++    var in_chr = false
++    var after_defined = false
++    for i < n {
++        let ch: u8 = bs[i]
++        if in_str {
++            if ch == '\\' && i + 1 < n {
++                i += 2
++                continue
++            }
++            if ch == '"' {
++                in_str = false
++            }
++            i += 1
++            continue
++        }
++        if in_chr {
++            if ch == '\\' && i + 1 < n {
++                i += 2
++                continue
++            }
++            if ch == '\'' {
++                in_chr = false
++            }
++            i += 1
++            continue
++        }
++        if ch == '"' {
++            in_str = true
++            after_defined = false
++            i += 1
++            continue
++        }
++        if ch == '\'' {
++            in_chr = true
++            after_defined = false
++            i += 1
++            continue
++        }
++        if noop_c_hspace(ch) {
++            i += 1
++            continue
++        }
++        if ch == '(' && after_defined {
++            i += 1
++            continue
++        }
++        if noop_c_ident_start(ch) {
++            let tok_start: usize = i
++            for i < n && noop_c_ident_cont(bs[i]) {
++                i += 1
++            }
++            let tok: String = expr[tok_start..<i]
++            if noop_is_forbidden_pp_token(tok) {
++                return false
++            }
++            if tok == "defined" {
++                after_defined = true
++                continue
++            }
++            if tok == "__has_include" {
++                if !after_defined {
++                    return false
++                }
++                after_defined = false
++                continue
++            }
++            if ctx.has_include_wrappers.contains(tok) {
++                if after_defined {
++                    after_defined = false
++                    continue
++                }
++                for i < n && noop_c_hspace(bs[i]) {
++                    i += 1
++                }
++                if i >= n || bs[i] != '(' {
++                    return false
++                }
++                i += 1
++                for i < n && noop_c_hspace(bs[i]) {
++                    i += 1
++                }
++                if i >= n || (bs[i] != '"' && bs[i] != '<') {
++                    return false
++                }
++                let is_quote: bool = bs[i] == '"'
++                let end_delim: u8
++                if is_quote {
++                    end_delim = '"'
++                } else {
++                    end_delim = '>'
++                }
++                i += 1
++                let h_start: usize = i
++                for i < n && bs[i] != end_delim {
++                    i += 1
++                }
++                if i >= n || i == h_start {
++                    return false
++                }
++                let target_hdr: String = expr[h_start..<i].clone()
++                i += 1
++                for i < n && noop_c_hspace(bs[i]) {
++                    i += 1
++                }
++                if i >= n || bs[i] != ')' {
++                    return false
++                }
++                i += 1
++                if !ctx->probe_has_include(target_hdr, is_quote, cur_dir, lang, io) {
++                    return false
++                }
++                after_defined = false
++                continue
++            }
++            after_defined = false
++            continue
++        }
++        after_defined = false
++        i += 1
++    }
++    return true
++}
++
++fn (ctx: mut NoopCscanCtx)->resolve_and_scan_header(
++    target_hdr: String,
++    is_quote: bool,
++    cur_dir: String,
++    lang: NoopClang,
++    depth: usize,
++    io: std::Io,
++) bool {
++    if target_hdr.len() == 0 || target_hdr.contains("\x00") {
++        return false
++    }
++    let ltag: String = lang.noop_lang_tag()
++    let form: String
++    if is_quote {
++        form = "q"
++    } else {
++        form = "a"
++    }
++    if path::is_absolute(target_hdr) {
++        let lst: ?fs::Stat!std::IoError = fs::lstat(target_hdr, io)
++        if lst.error != null || lst == null {
++            return false
++        }
++        let st: ?fs::Stat!std::IoError = fs::stat(target_hdr, io)
++        if st.error != null || st == null || st.kind != fs::Kind.File {
++            return false
++        }
++        let rp: ?String!std::IoError = fs::realpath(target_hdr, io)
++        if rp.error != null || rp == null {
++            return false
++        }
++        let dir_rp: ?String!std::IoError = fs::realpath(path::dirname(target_hdr), io)
++        if dir_rp.error != null || dir_rp == null || dir_rp != path::dirname(rp) {
++            return false
++        }
++        ctx.resolution_trace->push("hit:${ltag}:${form}:abs:${target_hdr}->${rp}")
++        if !noop_path_within_dir(rp, ctx.pkg_dir_rp) {
++            ctx.resolved_outside_pkg = true
++        }
++        return ctx->scan_file(rp, lang, depth + 1, io)
++    }
++
++    let search_dirs: List<String> = noop_build_search_dirs(
++        is_quote,
++        cur_dir,
++        ctx.pkg_dir_rp,
++        lang,
++        ctx.env_dirs,
++    )
++    for d in search_dirs {
++        let cand: String = package::join(d, target_hdr)
++        let lst: ?fs::Stat!std::IoError = fs::lstat(cand, io)
++        if lst.error != null {
++            return false
++        }
++        if lst == null {
++            ctx.resolution_trace->push("miss:${ltag}:${form}:${cand}")
++            continue
++        }
++        let st: ?fs::Stat!std::IoError = fs::stat(cand, io)
++        if st.error != null || st == null || st.kind != fs::Kind.File {
++            return false
++        }
++        let rp: ?String!std::IoError = fs::realpath(cand, io)
++        if rp.error != null || rp == null {
++            return false
++        }
++        let dir_rp: ?String!std::IoError = fs::realpath(path::dirname(cand), io)
++        if dir_rp.error != null || dir_rp == null || dir_rp != path::dirname(rp) {
++            return false
++        }
++        ctx.resolution_trace->push("hit:${ltag}:${form}:${cand}->${rp}")
++        if !noop_path_within_dir(rp, ctx.pkg_dir_rp) {
++            ctx.resolved_outside_pkg = true
++        }
++        return ctx->scan_file(rp, lang, depth + 1, io)
++    }
++    if is_quote {
++        return false
++    }
++    ctx.resolution_trace->push("sys:${ltag}:a:${target_hdr}")
++    return true
 +}
 +
 +fn (a: NoopHashedCfile).noop_hashed_c_order(b: NoopHashedCfile) bool {
@@ -2545,6 +3630,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +fn (ctx: mut NoopCscanCtx)->scan_directive(
 +    raw_dir: String,
 +    cur_dir: String,
++    lang: NoopClang,
 +    depth: usize,
 +    cond_stack: mut List<String>,
 +    io: std::Io,
@@ -2562,7 +3648,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        return true
 +    }
 +    let kw: String = cleaned[..<k]
-+    let arg: String = cleaned[k..].trim().clone()
++    let arg: String = noop_c_trim(cleaned[k..])
 +
 +    if kw == "define" {
 +        var m_end: usize = 0
@@ -2571,17 +3657,49 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            m_end += 1
 +        }
 +        if m_end > 0 {
-+            ctx.defined_macros->add(arg[..<m_end].clone())
++            let mname: String = arg[..<m_end]
++            ctx.defined_macros->add(mname.clone())
++            let wrap: ?String = noop_match_has_include_wrapper_define(arg)
++            if wrap != null {
++                if ctx.define_rhs_idents.contains(wrap) {
++                    return false
++                }
++                ctx.has_include_wrappers->add(own wrap)
++                return true
++            }
++            if noop_match_zero_wrapper_define(arg, ctx.has_include_wrappers) {
++                return true
++            }
++            if ctx.has_include_wrappers.contains(mname) {
++                return false
++            }
++            if (
++                !noop_check_define_rhs(
++                    arg[m_end..],
++                    ctx.has_include_wrappers,
++                    mut ctx.define_rhs_idents,
++                )
++            ) {
++                return false
++            }
++        }
++        return true
++    }
++    if kw == "undef" {
++        if ctx.has_include_wrappers.contains(arg) {
++            return false
 +        }
 +        return true
 +    }
 +    if kw == "ifdef" {
-+        var m_end: usize = 0
-+        let abs: []u8 = arg.bytes()
-+        for m_end < abs.len() && noop_c_ident_cont(abs[m_end]) {
-+            m_end += 1
++        if arg == "__has_include" {
++            cond_stack->push("")
++            return true
 +        }
-+        if m_end > 0 && m_end == abs.len() && noop_is_c_ident(arg) {
++        if noop_is_forbidden_pp_token(arg) {
++            return false
++        }
++        if noop_is_c_ident(arg) {
 +            cond_stack->push(arg.clone())
 +        } else {
 +            cond_stack->push("")
@@ -2589,14 +3707,23 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        return true
 +    }
 +    if kw == "ifndef" {
++        if noop_is_forbidden_pp_token(arg) {
++            return false
++        }
 +        cond_stack->push("")
 +        return true
 +    }
 +    if kw == "if" {
++        if !ctx->scan_if_expr(arg, cur_dir, lang, io) {
++            return false
++        }
 +        cond_stack->push(noop_extract_single_defined(arg))
 +        return true
 +    }
 +    if kw == "elif" {
++        if !ctx->scan_if_expr(arg, cur_dir, lang, io) {
++            return false
++        }
 +        if cond_stack.len() > 0 {
 +            cond_stack[cond_stack.len() - 1] = noop_extract_single_defined(arg)
 +        }
@@ -2614,44 +3741,30 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        }
 +        return true
 +    }
-+    if kw == "include_next" {
++    if kw == "include_next" || kw == "embed" {
 +        return false
 +    }
 +    if kw != "include" && kw != "import" {
-+        return true
++        return noop_check_tokens_safe(arg, ctx.has_include_wrappers)
 +    }
 +    if arg.len() == 0 {
 +        return false
 +    }
 +    if arg[0] == '"' {
 +        let close: ?usize = arg[1..].index_of("\"")
-+        if close == null || close == 0 {
++        if close == null || close == 0 || 1 + close + 1 != arg.len() {
 +            return false
 +        }
 +        let target_hdr: String = arg[1..<(1 + close)].clone()
-+        let resolved: ?String = noop_resolve_local_header(
-+            target_hdr,
-+            cur_dir,
-+            ctx.pkg_dir_rp,
-+            ctx.env_inc_dirs,
-+            io,
-+        )
-+        if resolved == null {
-+            return false
-+        }
-+        return ctx->scan_file(resolved, depth + 1, io)
++        return ctx->resolve_and_scan_header(target_hdr, true, cur_dir, lang, depth, io)
 +    }
 +    if arg[0] == '<' {
 +        let close: ?usize = arg[1..].index_of(">")
-+        if close == null || close == 0 {
++        if close == null || close == 0 || 1 + close + 1 != arg.len() {
 +            return false
 +        }
 +        let target_hdr: String = arg[1..<(1 + close)].clone()
-+        let resolved: ?String = noop_resolve_angle_in_env(target_hdr, ctx.env_inc_dirs, io)
-+        if resolved != null {
-+            return ctx->scan_file(resolved, depth + 1, io)
-+        }
-+        return true
++        return ctx->resolve_and_scan_header(target_hdr, false, cur_dir, lang, depth, io)
 +    }
 +    // Computed include (`#include MACRO`): fail closed UNLESS it is directly guarded
 +    // by `#ifdef MACRO` / `#if defined(MACRO)` / `#elif defined(MACRO)`, not a reserved
@@ -2660,7 +3773,9 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    if (
 +        noop_is_c_ident(arg)
 +        && !arg.starts_with("_")
-+        && ctx.env_inc_dirs.len() == 0
++        && ctx.env_dirs.cpath_dirs.len() == 0
++        && ctx.env_dirs.c_inc_dirs.len() == 0
++        && ctx.env_dirs.objc_inc_dirs.len() == 0
 +        && cond_stack.len() > 0
 +        && cond_stack[cond_stack.len() - 1] == arg
 +    ) {
@@ -2670,15 +3785,21 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    return false
 +}
 +
-+fn (ctx: mut NoopCscanCtx)->scan_file(canon_path: String, depth: usize, io: std::Io) bool {
-+    if ctx.visited.contains(canon_path) {
++fn (ctx: mut NoopCscanCtx)->scan_file(
++    canon_path: String,
++    lang: NoopClang,
++    depth: usize,
++    io: std::Io,
++) bool {
++    let visit_key = "${lang.noop_lang_tag()}:${canon_path}"
++    if ctx.visited.contains(visit_key) {
 +        return true
 +    }
 +    if depth > NOOP_MAX_HEADER_DEPTH || ctx.visited.len() >= NOOP_MAX_HEADER_COUNT {
 +        return false
 +    }
-+    let st: ?fs::Stat!std::IoError = fs::stat(canon_path, io)
-+    if st.error != null || st == null || st.kind != fs::Kind.File {
++    let st: c_build::Stamp!c_build::StatError = c_build::stat_path(canon_path)
++    if st.error != null || st.kind != c_build::KIND_FILE {
 +        return false
 +    }
 +    if st.size > u64(NOOP_MAX_C_FILE_BYTES) {
@@ -2693,11 +3814,25 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    if text_res.error != null || text_res.len() > NOOP_MAX_C_FILE_BYTES {
 +        return false
 +    }
-+    let text: String = own text_res
-+    let digest: store::Key = crypto::sha256(text.bytes())
-+    ctx.visited->add(canon_path.clone())
-+    ctx.hashed_files->push(NoopHashedCfile{ path: canon_path.clone(), digest: digest })
++    let raw_text: String = own text_res
++    if raw_text.contains(".incbin") {
++        return false
++    }
++    let digest: store::Key = crypto::sha256(raw_text.bytes())
++    ctx.visited->add(own visit_key)
++    if !ctx.hashed_paths.contains(canon_path) {
++        ctx.hashed_paths->add(canon_path.clone())
++        ctx.hashed_files->push(
++            NoopHashedCfile{
++                path: canon_path.clone(),
++                digest: digest,
++                mtime_low: st.mtime.low,
++                mtime_high: st.mtime.high,
++            },
++        )
++    }
 +
++    let text: String = noop_splice_c_lines(raw_text)
 +    let cur_dir: String = path::dirname(canon_path)
 +    var cond_stack = List<String>.new()
 +    let bs: []u8 = text.bytes()
@@ -2724,14 +3859,6 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            continue
 +        }
 +        if in_line {
-+            if ch == '\\' && i + 1 < n && bs[i + 1] == '\n' {
-+                i += 2
-+                continue
-+            }
-+            if ch == '\\' && i + 2 < n && bs[i + 1] == '\r' && bs[i + 2] == '\n' {
-+                i += 3
-+                continue
-+            }
 +            if ch == '\n' {
 +                in_line = false
 +                at_line_start = true
@@ -2767,7 +3894,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            i += 1
 +            continue
 +        }
-+        if ch == ' ' || ch == '\t' || ch == '\r' {
++        if noop_c_hspace(ch) {
 +            i += 1
 +            continue
 +        }
@@ -2798,6 +3925,13 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            i += 1
 +            continue
 +        }
++        // Fail closed on C trigraph `??=` or digraph `%:` at line start.
++        if ch == '?' && i + 2 < n && bs[i + 1] == '?' && bs[i + 2] == '=' {
++            return false
++        }
++        if ch == '%' && at_line_start && i + 1 < n && bs[i + 1] == ':' {
++            return false
++        }
 +        if ch == '#' && at_line_start {
 +            i += 1
 +            var dir_buf = ""
@@ -2818,14 +3952,6 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +                    continue
 +                }
 +                if d_line {
-+                    if dch == '\\' && i + 1 < n && bs[i + 1] == '\n' {
-+                        i += 2
-+                        continue
-+                    }
-+                    if dch == '\\' && i + 2 < n && bs[i + 1] == '\r' && bs[i + 2] == '\n' {
-+                        i += 3
-+                        continue
-+                    }
 +                    if dch == '\n' {
 +                        i += 1
 +                        break
@@ -2834,14 +3960,6 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +                    continue
 +                }
 +                if !d_str && !d_chr {
-+                    if dch == '\\' && i + 1 < n && bs[i + 1] == '\n' {
-+                        i += 2
-+                        continue
-+                    }
-+                    if dch == '\\' && i + 2 < n && bs[i + 1] == '\r' && bs[i + 2] == '\n' {
-+                        i += 3
-+                        continue
-+                    }
 +                    if dch == '/' && i + 1 < n && bs[i + 1] == '*' {
 +                        d_block = true
 +                        i += 2
@@ -2881,9 +3999,25 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +                i += 1
 +            }
 +            at_line_start = true
-+            if !ctx->scan_directive(dir_buf, cur_dir, depth, mut cond_stack, io) {
++            if !ctx->scan_directive(dir_buf, cur_dir, lang, depth, mut cond_stack, io) {
 +                return false
 +            }
++            continue
++        }
++        if noop_c_ident_start(ch) {
++            let tok_start: usize = i
++            for i < n && noop_c_ident_cont(bs[i]) {
++                i += 1
++            }
++            let tok: String = text[tok_start..<i]
++            if (
++                noop_is_forbidden_pp_token(tok)
++                || tok == "__has_include"
++                || ctx.has_include_wrappers.contains(tok)
++            ) {
++                return false
++            }
++            at_line_start = false
 +            continue
 +        }
 +        at_line_start = false
@@ -2905,7 +4039,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +fn noop_add_pkg_c_inputs(
 +    pkg_dir_rp: String,
 +    c: package::Ctable,
-+    env_inc_dirs: []String,
++    env_dirs: NoopCenvDirs,
 +    key: mut store::KeyBuilder,
 +    io: std::Io,
 +) bool {
@@ -2913,6 +4047,11 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    key->add(u64.to_little_endian(u64(c.libs.len())))
 +    for lib in c.libs {
 +        key->add(lib.value)
++    }
++    key->add("c.objc_libs")
++    key->add(u64.to_little_endian(u64(c.objc_libs.len())))
++    for ol in c.objc_libs {
++        key->add(ol.value)
 +    }
 +    key->add("c.frameworks")
 +    key->add(u64.to_little_endian(u64(c.frameworks.len())))
@@ -2932,11 +4071,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        return true
 +    }
 +
-+    var scan = NoopCscanCtx{
-+        pkg_dir_rp: pkg_dir_rp.clone(),
-+        env_inc_dirs: env_inc_dirs.clone(),
-+        ..
-+    }
++    var scan = NoopCscanCtx{ pkg_dir_rp: pkg_dir_rp.clone(), env_dirs: env_dirs.clone(), .. }
 +    if has_ch {
 +        let ch_path: String = package::join(pkg_dir_rp, "c.h")
 +        let st: ?fs::Stat!std::IoError = fs::stat(ch_path, io)
@@ -2947,9 +4082,13 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        if ch_rp.error != null || ch_rp == null {
 +            return false
 +        }
++        let ch_dir_rp: ?String!std::IoError = fs::realpath(path::dirname(ch_path), io)
++        if ch_dir_rp.error != null || ch_dir_rp == null || ch_dir_rp != path::dirname(ch_rp) {
++            return false
++        }
 +        key->add("c.h:present")
 +        key->add(ch_rp)
-+        if !scan->scan_file(ch_rp, 0, io) {
++        if !scan->scan_file(ch_rp, NoopClang.C, 0, io) {
 +            return false
 +        }
 +    } else {
@@ -2973,15 +4112,29 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        if src_rp.error != null || src_rp == null {
 +            return false
 +        }
++        let src_dir_rp: ?String!std::IoError = fs::realpath(path::dirname(src_path), io)
++        if src_dir_rp.error != null || src_dir_rp == null || src_dir_rp != path::dirname(src_rp) {
++            return false
++        }
++        let src_lang: NoopClang
++        if src.value.ends_with(".m") {
++            src_lang = NoopClang.ObjC
++        } else {
++            src_lang = NoopClang.C
++        }
 +        key->add("c.src")
 +        key->add(src.value)
 +        key->add(src_rp)
-+        if !scan->scan_file(src_rp, 0, io) {
++        if !scan->scan_file(src_rp, src_lang, 0, io) {
 +            return false
 +        }
 +    }
 +
-+    // Fail closed if any guarded computed include macro was defined anywhere in the closure!
++    // Fail closed if any guarded computed include macro was defined anywhere in the closure
++    // or if any header resolved outside the package directory.
++    if scan.guarded_dead_macros.len() > 0 && scan.resolved_outside_pkg {
++        return false
++    }
 +    for dm in scan.guarded_dead_macros {
 +        if scan.defined_macros.contains(dm) {
 +            return false
@@ -2994,6 +4147,14 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    for hf in scan.hashed_files {
 +        key->add(hf.path)
 +        key->add(hf.digest)
++        key->add(u64.to_little_endian(hf.mtime_low))
++        key->add(i32.to_little_endian(hf.mtime_high))
++    }
++
++    key->add("c.trace")
++    key->add(u64.to_little_endian(u64(scan.resolution_trace.len())))
++    for tr in scan.resolution_trace {
++        key->add(tr)
 +    }
 +
 +    scan.guarded_dead_macros->sort()
@@ -3088,7 +4249,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +}
 +
 +fn noop_finalize_fingerprint(base: store::Key, output_abs: String) store::Key {
-+    var key = store::KeyBuilder.new(base, "kova-noop-rel-v2-out", "1")
++    var key = store::KeyBuilder.new(base, "kova-noop-rel-v3-out", "1")
 +    key->add(output_abs)
 +    return key.finish()
 +}
@@ -3123,6 +4284,12 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            all_libs->push(lib.value.clone())
 +        }
 +    }
++    for ol in manifest.c.objc_libs {
++        if !seen_libs.contains(ol.value) {
++            seen_libs->add(ol.value.clone())
++            all_libs->push(ol.value.clone())
++        }
++    }
 +    for dep in local.found {
 +        if dep.note.len() != 0 {
 +            return null
@@ -3134,6 +4301,12 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +            if !seen_libs.contains(lib.value) {
 +                seen_libs->add(lib.value.clone())
 +                all_libs->push(lib.value.clone())
++            }
++        }
++        for ol in dep.manifest.c.objc_libs {
++            if !seen_libs.contains(ol.value) {
++                seen_libs->add(ol.value.clone())
++                all_libs->push(ol.value.clone())
 +            }
 +        }
 +    }
@@ -3210,13 +4383,13 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    key->add([u8(manifest.checks)])
 +    key->add([u8(has_any_c)])
 +
-+    var env_inc_dirs = List<String>.new()
++    var env_dirs = NoopCenvDirs{ .. }
 +    if has_any_c {
-+        let tc_inc: ?List<String> = opts.noop_add_c_toolchain_state(all_libs, mut key, mut buf, io)
++        let tc_inc: ?NoopCenvDirs = opts.noop_add_c_toolchain_state(all_libs, mut key, mut buf, io)
 +        if tc_inc == null {
 +            return null
 +        }
-+        env_inc_dirs = own tc_inc
++        env_dirs = own tc_inc
 +    }
 +
 +    let cert_state: ?OptionCertHex = noop_add_cert_state(mut key, mut buf, io)
@@ -3231,7 +4404,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    key->add(manifest.version)
 +    key->add([u8(manifest.checks)])
 +    key->add(crypto::sha256(manifest.src.text))
-+    if !noop_add_pkg_c_inputs(root_rp, manifest.c, env_inc_dirs, mut key, io) {
++    if !noop_add_pkg_c_inputs(root_rp, manifest.c, env_dirs, mut key, io) {
 +        return null
 +    }
 +
@@ -3252,7 +4425,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +        key->add(dep.manifest.version)
 +        key->add([u8(dep.manifest.checks)])
 +        key->add(crypto::sha256(dep.manifest.src.text))
-+        if !noop_add_pkg_c_inputs(drp, dep.manifest.c, env_inc_dirs, mut key, io) {
++        if !noop_add_pkg_c_inputs(drp, dep.manifest.c, env_dirs, mut key, io) {
 +            return null
 +        }
 +    }
@@ -3609,7 +4782,7 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +}
 diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
 --- a/src/package/manifest.kova	2026-12-28 01:21:47
-+++ b/src/package/manifest.kova	2026-12-28 22:05:58
++++ b/src/package/manifest.kova	2026-12-29 00:39:37
 @@ -2,9 +2,9 @@
  //! and tables. `name`, `version`, `public = ["api", …]`, the modules below the
  //! root that other packages may import; `targets = ["linux-x86_64", …]`, the
@@ -3623,22 +4796,24 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
  
  import std
  import std::fs
-@@ -36,10 +36,12 @@
+@@ -36,10 +36,14 @@
  }
  
  // What a manifest's `[c]` lists: the C libraries to link, by the name `-l`
 -// takes, and the C files to compile, by their paths from the manifest's
 -// directory.
-+// takes, the Apple frameworks to link, by the name `-framework` takes, and
++// takes, the Apple Objective-C static libraries needing scoped category
++// retention, the Apple frameworks to link, by the name `-framework` takes, and
 +// the C/Objective-C/assembly files to compile, by their paths from the
 +// manifest's directory.
  pub struct Ctable {
      pub libs: List<Citem> = List<Citem>.new(),
++    pub objc_libs: List<Citem> = List<Citem>.new(),
 +    pub frameworks: List<Citem> = List<Citem>.new(),
      pub sources: List<Citem> = List<Citem>.new(),
  }
  
-@@ -506,8 +508,8 @@
+@@ -506,8 +510,8 @@
                      src,
                      at,
                      "manifest-syntax",
@@ -3649,60 +4824,79 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
                  )
              } else if table == Table.Release {
                  diags->add(
-@@ -740,7 +742,7 @@
+@@ -740,7 +744,12 @@
          requires: own requires,
          deps_ok: deps_ok,
          deps_end: deps_end,
 -        c: Ctable{ libs: own c.libs, sources: own c.sources },
-+        c: Ctable{ libs: own c.libs, frameworks: own c.frameworks, sources: own c.sources },
++        c: Ctable{
++            libs: own c.libs,
++            objc_libs: own c.objc_libs,
++            frameworks: own c.frameworks,
++            sources: own c.sources,
++        },
          checks: checks ?? true,
      }
  }
-@@ -967,9 +969,11 @@
+@@ -967,9 +976,13 @@
  // The lines of `[c]` read so far.
  struct Clines {
      libs: List<Citem> = List<Citem>.new(),
++    objc_libs: List<Citem> = List<Citem>.new(),
 +    frameworks: List<Citem> = List<Citem>.new(),
      sources: List<Citem> = List<Citem>.new(),
 -    // Whether `libs` and `sources` were given, each.
-+    // Whether `libs`, `frameworks` and `sources` were given, each.
++    // Whether `libs`, `objc_libs`, `frameworks` and `sources` were given, each.
      given_libs: bool = false,
++    given_objc_libs: bool = false,
 +    given_frameworks: bool = false,
      given_sources: bool = false,
  }
  
-@@ -986,11 +990,16 @@
+@@ -986,11 +999,18 @@
      io: std::Io,
  ) {
      let is_libs: bool = key == "libs"
 -    if !is_libs && key != "sources" {
++    let is_objc_libs: bool = key == "objc_libs"
 +    let is_frameworks: bool = key == "frameworks"
-+    if !is_libs && !is_frameworks && key != "sources" {
++    if !is_libs && !is_objc_libs && !is_frameworks && key != "sources" {
          unknown_c(src, at, key, mut diags)
          return
      }
 -    if (is_libs && c.given_libs) || (!is_libs && c.given_sources) {
 +    if (
 +        (is_libs && c.given_libs)
++        || (is_objc_libs && c.given_objc_libs)
 +        || (is_frameworks && c.given_frameworks)
-+        || (!is_libs && !is_frameworks && c.given_sources)
++        || (!is_libs && !is_objc_libs && !is_frameworks && c.given_sources)
 +    ) {
          diags->add(
              src,
              at,
-@@ -1002,6 +1011,8 @@
+@@ -1002,6 +1022,10 @@
      }
      if is_libs {
          c.given_libs = true
++    } else if is_objc_libs {
++        c.given_objc_libs = true
 +    } else if is_frameworks {
 +        c.given_frameworks = true
      } else {
          c.given_sources = true
      }
-@@ -1015,12 +1026,20 @@
+@@ -1015,12 +1039,28 @@
                  "`libs` lists the C libraries the build links, each by the name the linker's `-l` takes, in double quotes: `libs = [\"z\"]` links `libz`",
                  "write `libs = [\"z\"]`, with the libraries of your own",
              )
++        } else if is_objc_libs {
++            diags->add(
++                src,
++                value_at,
++                "manifest-value",
++                "`objc_libs` lists Apple Objective-C static libraries that need scoped category retention, each by its bare library name in double quotes: `objc_libs = [\"my_bridge\"]`",
++                "write `objc_libs = [\"my_bridge\"]`, with the Objective-C libraries of your own",
++            )
 +        } else if is_frameworks {
 +            diags->add(
 +                src,
@@ -3721,10 +4915,14 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
                  "write `sources = [\"vendor/crc.c\"]`, with the files of your own",
              )
          }
-@@ -1033,6 +1052,10 @@
+@@ -1033,6 +1073,14 @@
              for y in c.libs {
                  repeated = repeated || y.value == x.value
              }
++        } else if is_objc_libs {
++            for y in c.objc_libs {
++                repeated = repeated || y.value == x.value
++            }
 +        } else if is_frameworks {
 +            for y in c.frameworks {
 +                repeated = repeated || y.value == x.value
@@ -3732,10 +4930,14 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
          } else {
              for y in c.sources {
                  repeated = repeated || y.value == x.value
-@@ -1052,6 +1075,10 @@
+@@ -1052,6 +1100,14 @@
              if lib_ok(mut diags, src, x_at, x.value) {
                  c.libs->push(Citem{ value: x.value.clone(), at: x_at })
              }
++        } else if is_objc_libs {
++            if lib_ok(mut diags, src, x_at, x.value) {
++                c.objc_libs->push(Citem{ value: x.value.clone(), at: x_at })
++            }
 +        } else if is_frameworks {
 +            if framework_ok(mut diags, src, x_at, x.value) {
 +                c.frameworks->push(Citem{ value: x.value.clone(), at: x_at })
@@ -3743,7 +4945,7 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
          } else if source_ok(dir, mut diags, src, x_at, x.value, io) {
              c.sources->push(Citem{ value: x.value.clone(), at: x_at })
          }
-@@ -1068,7 +1095,7 @@
+@@ -1068,7 +1124,7 @@
  // include paths are the package's C to say, in a wrapper file.
  fn unknown_c(src: diag::Source, at: u32, key: String, diags: mut diag::DiagnosticList) {
      let wrapper = "a `#define` goes in a wrapper, as `vendor/crc_build.c`, of `#define NDEBUG` and the rest, then `#include \"crc.c\"`, listed in `sources` in place of `vendor/crc.c`; the optimisation and the sanitizer are the build's, `--release` and `--sanitize`"
@@ -3752,7 +4954,7 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
          Known{
              keys: List<String>.from(["flags", "cflags", "defines", "define", "ldflags"]),
              message: "no flag reaches the C compiler or the linker from the manifest, so a package's C says what it needs in C",
-@@ -1085,6 +1112,11 @@
+@@ -1085,6 +1141,11 @@
              fix: "write `libs = [\"…\"]`",
          },
          Known{
@@ -3764,16 +4966,16 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
              keys: List<String>.from(["source", "srcs", "files"]),
              message: "the C files to compile are `sources`",
              fix: "write `sources = [\"…\"]`",
-@@ -1108,7 +1140,7 @@
+@@ -1108,7 +1169,7 @@
          src,
          at,
          "manifest-key",
 -        "`[c]` has no key `${key}`: it lists `libs`, the C libraries to link, and `sources`, the C files to compile",
-+        "`[c]` has no key `${key}`: it lists `libs`, the C libraries to link, `frameworks`, the Apple frameworks to link, and `sources`, the C/Objective-C/assembly files to compile",
++        "`[c]` has no key `${key}`: it lists `libs`, the C libraries to link, `objc_libs`, Apple Objective-C libraries needing scoped category retention, `frameworks`, the Apple frameworks to link, and `sources`, the C/Objective-C/assembly files to compile",
          "remove the line",
      )
  }
-@@ -1198,6 +1230,29 @@
+@@ -1198,6 +1259,29 @@
      return false
  }
  
@@ -3803,7 +5005,7 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
  // Whether `file`, given by the manifest of the package in `dir`, is a C or
  // assembly file of the package; if not, it is reported at `at`.
  fn source_ok(
-@@ -1306,17 +1361,17 @@
+@@ -1306,17 +1390,17 @@
          )
          return false
      }
@@ -3827,30 +5029,49 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
      }
 diff -ruN a/src/package/package.kova b/src/package/package.kova
 --- a/src/package/package.kova	2026-12-28 01:21:47
-+++ b/src/package/package.kova	2026-12-28 22:05:58
++++ b/src/package/package.kova	2026-12-29 00:39:37
 @@ -126,7 +126,7 @@
          deps->push(r.name.clone())
      }
      let c_src: ?diag::Source
 -    if m.c.libs.len() + m.c.sources.len() > 0 {
-+    if m.c.libs.len() + m.c.frameworks.len() + m.c.sources.len() > 0 {
++    if m.c.libs.len() + m.c.objc_libs.len() + m.c.frameworks.len() + m.c.sources.len() > 0 {
          c_src = m.src.clone()
      } else {
          c_src = null
-@@ -307,6 +307,9 @@
+@@ -307,6 +307,12 @@
      // lists it, so after the libraries of the packages that depend on its
      // package.
      pub libs: List<Clib> = List<Clib>.new(),
++    // Apple Objective-C static libraries requiring scoped category retention,
++    // deduplicated across the dependency graph in the same order as `libs`.
++    pub objc_libs: List<Clib> = List<Clib>.new(),
 +    // Apple frameworks to link, deduplicated across the dependency graph in
 +    // the same order as `libs`.
 +    pub frameworks: List<Clib> = List<Clib>.new(),
      // The directory of the package being built, absolute where it can be had.
      pub dir: String = "",
  }
-@@ -375,6 +378,22 @@
+@@ -375,6 +381,38 @@
              }
              asked->push(Asked{ at: l.at, owner: owner })
              out.libs->push(Clib{ name: l.value.clone(), asked: own asked })
++        }
++        for ol in p.c.objc_libs {
++            var listed: ?usize = null
++            for i, x in out.objc_libs {
++                if x.name == ol.value {
++                    listed = i
++                    break
++                }
++            }
++            var asked = List<Asked>.new()
++            if listed != null {
++                let earlier: Clib = out.objc_libs->remove_at(listed)
++                asked = own earlier.asked
++            }
++            asked->push(Asked{ at: ol.at, owner: owner })
++            out.objc_libs->push(Clib{ name: ol.value.clone(), asked: own asked })
 +        }
 +        for fw in p.c.frameworks {
 +            var listed: ?usize = null
@@ -3872,8 +5093,8 @@ diff -ruN a/src/package/package.kova b/src/package/package.kova
      return out
 diff -ruN a/src/package/package.test.kova b/src/package/package.test.kova
 --- a/src/package/package.test.kova	2026-12-28 01:21:47
-+++ b/src/package/package.test.kova	2026-12-28 22:05:58
-@@ -390,3 +390,58 @@
++++ b/src/package/package.test.kova	2026-12-29 00:43:44
+@@ -390,3 +390,92 @@
      testing::expect(got[0] == "z" && got[1] == "" && got[2] == "p::x" && got[3] == "a")
      testing::expect(local.untested.len() == 6)
  }
@@ -3931,10 +5152,44 @@ diff -ruN a/src/package/package.test.kova b/src/package/package.test.kova
 +    testing::expect(built.frameworks[1].name == "CoreFoundation")
 +    testing::expect(built.frameworks[2].name == "Foundation")
 +    testing::expect(built.frameworks[2].asked.len() == 2)
++    let app_ol = Package{
++        name: "app",
++        dep: false,
++        deps: List<String>.from(["dep_a"]),
++        c: Ctable{
++            objc_libs: List<Citem>.from([
++                Citem{ value: "shared_objc", at: 1 },
++                Citem{ value: "app_objc", at: 2 },
++            ]),
++            ..
++        },
++        c_src: diag::Source.init("kova.toml", ""),
++        ..
++    }
++    let dep_ol = Package{
++        name: "dep_a",
++        dep: true,
++        dir: "/cache",
++        c: Ctable{
++            objc_libs: List<Citem>.from([
++                Citem{ value: "dep_objc", at: 3 },
++                Citem{ value: "shared_objc", at: 4 },
++            ]),
++            ..
++        },
++        c_src: diag::Source.init("kova.toml", ""),
++        ..
++    }
++    let built_ol: Cbuild = c_build([app_ol, dep_ol], ".", io)
++    testing::expect(built_ol.objc_libs.len() == 3)
++    testing::expect(built_ol.objc_libs[0].name == "app_objc")
++    testing::expect(built_ol.objc_libs[1].name == "dep_objc")
++    testing::expect(built_ol.objc_libs[2].name == "shared_objc")
++    testing::expect(built_ol.objc_libs[2].asked.len() == 2)
 +}
 diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 --- a/src/proved_cert.kova	1970-01-01 01:00:00
-+++ b/src/proved_cert.kova	2026-12-28 22:05:58
++++ b/src/proved_cert.kova	2026-12-29 00:05:33
 @@ -0,0 +1,836 @@
 +//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 + membership verifier.
 +//!
@@ -4774,11 +6029,15 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +}
 diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
 --- a/src/sanitized_image.kova	2026-12-28 01:21:47
-+++ b/src/sanitized_image.kova	2026-12-28 22:05:58
-@@ -239,6 +239,10 @@
++++ b/src/sanitized_image.kova	2026-12-29 00:40:35
+@@ -239,6 +239,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
      }
++    var objc_libs = List<String>.new()
++    for ol in origins.c.objc_libs {
++        objc_libs->push(ol.name.clone())
++    }
 +    var frameworks = List<String>.new()
 +    for fw in origins.c.frameworks {
 +        frameworks->push(fw.name.clone())
@@ -4786,17 +6045,18 @@ diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
      let source: String = try runtime_source(root, request.sanitizer, io)
      let name = "native-runtime.c"
      try c_build::write_link_input("${dir}/${name}", source, io)
-@@ -291,6 +295,7 @@
+@@ -291,6 +299,8 @@
              std_objects: own support,
          },
          libraries: own libs,
++        objc_libs: own objc_libs,
 +        frameworks: own frameworks,
      }
      var evidence = c_build::Evidence{ .. }
      let linked: host::RunResult!c_build::SystemLinkError = program.link_package(
 diff -ruN a/src/start.kova b/src/start.kova
 --- a/src/start.kova	2026-12-28 01:21:47
-+++ b/src/start.kova	2026-12-28 22:05:58
++++ b/src/start.kova	2026-12-29 00:05:33
 @@ -237,18 +237,16 @@
          }
      }
@@ -4834,7 +6094,7 @@ diff -ruN a/src/start.kova b/src/start.kova
      let file: ?String = std_assets::installed_path("commit", io)
 diff -ruN a/src/std_assets/snapshot.kova b/src/std_assets/snapshot.kova
 --- a/src/std_assets/snapshot.kova	2026-12-28 01:21:47
-+++ b/src/std_assets/snapshot.kova	2026-12-28 22:05:58
++++ b/src/std_assets/snapshot.kova	2026-12-29 00:05:33
 @@ -73,8 +73,11 @@
          return false
      }
@@ -4860,18 +6120,19 @@ diff -ruN a/src/std_assets/snapshot.kova b/src/std_assets/snapshot.kova
          var count: usize = 0
 diff -ruN a/src/tables/answers_values.kova b/src/tables/answers_values.kova
 --- a/src/tables/answers_values.kova	2026-12-28 01:21:47
-+++ b/src/tables/answers_values.kova	2026-12-28 22:05:58
-@@ -234,6 +234,7 @@
++++ b/src/tables/answers_values.kova	2026-12-29 00:39:37
+@@ -234,6 +234,8 @@
          dir: "",
          c: package::Ctable{
              libs: d->each(p.c.libs, citem_answer),
++            objc_libs: d->each(p.c.objc_libs, citem_answer),
 +            frameworks: d->each(p.c.frameworks, citem_answer),
              sources: d->each(p.c.sources, citem_answer),
          },
          c_src: null,
 diff -ruN a/src/test_command.kova b/src/test_command.kova
 --- a/src/test_command.kova	2026-12-28 01:21:47
-+++ b/src/test_command.kova	2026-12-28 22:05:58
++++ b/src/test_command.kova	2026-12-29 00:05:33
 @@ -505,6 +505,11 @@
      if settings.error != null {
          return invalid_optimiser(io)

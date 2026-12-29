@@ -30,8 +30,8 @@ static NSString *const kUiQuadShaderSource =
     @"    uint quad_count;\n"
     @"    uint frame_seq;\n"
     @"    uint clear_rgba;\n"
-    @"    uint _pad0;\n"
-    @"    uint _pad1;\n"
+    @"    uint viewport_w_subpx;\n"
+    @"    uint viewport_h_subpx;\n"
     @"};\n"
     @"\n"
     @"struct UiQuadInstance {\n"
@@ -66,15 +66,15 @@ static NSString *const kUiQuadShaderSource =
     @"    };\n"
     @"    UiQuadInstance q = quads[instance_id];\n"
     @"    float scale = float(max(u.subpx_scale, 1u));\n"
-    @"    float vw = float(max(u.viewport_w, 1u));\n"
-    @"    float vh = float(max(u.viewport_h, 1u));\n"
+    @"    float vw_subpx = (u.viewport_w_subpx > 0u) ? float(u.viewport_w_subpx) : (float(max(u.viewport_w, 1u)) * scale);\n"
+    @"    float vh_subpx = (u.viewport_h_subpx > 0u) ? float(u.viewport_h_subpx) : (float(max(u.viewport_h, 1u)) * scale);\n"
     @"\n"
-    @"    float2 origin_px = float2(float(q.x_subpx) / scale, float(q.y_subpx) / scale);\n"
-    @"    float2 size_px = float2(float(q.w_subpx) / scale, float(q.h_subpx) / scale);\n"
-    @"    float2 pos_px = origin_px + corners[vertex_id % 6u] * size_px;\n"
+    @"    float2 origin_subpx = float2(float(q.x_subpx), float(q.y_subpx));\n"
+    @"    float2 size_subpx = float2(float(q.w_subpx), float(q.h_subpx));\n"
+    @"    float2 pos_subpx = origin_subpx + corners[vertex_id % 6u] * size_subpx;\n"
     @"\n"
-    @"    float ndc_x = (pos_px.x / vw) * 2.0 - 1.0;\n"
-    @"    float ndc_y = 1.0 - (pos_px.y / vh) * 2.0;\n"
+    @"    float ndc_x = (pos_subpx.x / vw_subpx) * 2.0 - 1.0;\n"
+    @"    float ndc_y = 1.0 - (pos_subpx.y / vh_subpx) * 2.0;\n"
     @"\n"
     @"    float r = float(q.rgba8 & 0xFFu) / 255.0;\n"
     @"    float g = float((q.rgba8 >> 8u) & 0xFFu) / 255.0;\n"
@@ -134,7 +134,7 @@ static int32_t wait_slot_impl(AQMetalHostImpl *impl, uint32_t slot_index) {
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)entry;
         [cb waitUntilCompleted];
         impl.slotInflight[slot_index] = [NSNull null];
-        if ([cb status] != MTLCommandBufferStatusCompleted) {
+        if ([cb status] == MTLCommandBufferStatusError || [cb status] != MTLCommandBufferStatusCompleted) {
             return 0;
         }
     }
@@ -347,6 +347,18 @@ static int32_t validate_staged_frame(
     if (quad_offset > used_bytes || quad_bytes > used_bytes - quad_offset) {
         return 0;
     }
+    uint32_t vw = read_u32_le_bytes(arena_bytes + uniform_offset + 0);
+    uint32_t vh = read_u32_le_bytes(arena_bytes + uniform_offset + 4);
+    uint32_t subpx_scale = read_u32_le_bytes(arena_bytes + uniform_offset + 8);
+    uint32_t vw_subpx = read_u32_le_bytes(arena_bytes + uniform_offset + 24);
+    uint32_t vh_subpx = read_u32_le_bytes(arena_bytes + uniform_offset + 28);
+    if (vw == 0 || vh == 0 || subpx_scale == 0) {
+        return 0;
+    }
+    if ((uint64_t)vw * (uint64_t)subpx_scale != (uint64_t)vw_subpx
+        || (uint64_t)vh * (uint64_t)subpx_scale != (uint64_t)vh_subpx) {
+        return 0;
+    }
     return 1;
 }
 
@@ -427,7 +439,11 @@ int32_t metal_host_render_frame(
         if (wait_for_completion != 0) {
             [cb waitUntilCompleted];
             impl.slotInflight[slot_index] = [NSNull null];
-            return ([cb status] == MTLCommandBufferStatusCompleted) ? 1 : 0;
+            MTLCommandBufferStatus st = [cb status];
+            if (st == MTLCommandBufferStatusError || st != MTLCommandBufferStatusCompleted) {
+                return 0;
+            }
+            return 1;
         }
 
         impl.slotInflight[slot_index] = cb;
@@ -532,7 +548,7 @@ int32_t metal_host_run_window_demo(
     int32_t frames
 ) {
     if (host == NULL || frames <= 0) {
-        return 0;
+        return -1;
     }
     if (frames > 600) {
         frames = 600;
@@ -547,10 +563,10 @@ int32_t metal_host_run_window_demo(
                 uniform_offset,
                 quad_offset,
                 quad_count)) {
-            return 0;
+            return -1;
         }
         if (!wait_all_impl(impl)) {
-            return 0;
+            return -1;
         }
 
         [NSApplication sharedApplication];
@@ -564,12 +580,19 @@ int32_t metal_host_run_window_demo(
                                                        styleMask:style
                                                          backing:NSBackingStoreBuffered
                                                            defer:NO];
+        if (window == nil) {
+            return -1;
+        }
         [window setTitle:@"Kova Next Metal UI Slice"];
         [window setReleasedWhenClosed:NO];
 
         NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, (CGFloat)impl.width, (CGFloat)impl.height)];
-        [view setWantsLayer:YES];
         CAMetalLayer *layer = [CAMetalLayer layer];
+        if (view == nil || layer == nil) {
+            [window close];
+            return -1;
+        }
+        [view setWantsLayer:YES];
         layer.device = impl.device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         layer.framebufferOnly = YES;
@@ -580,10 +603,17 @@ int32_t metal_host_run_window_demo(
         [NSApp activateIgnoringOtherApps:YES];
 
         id<MTLBuffer> gpuBuf = impl.ringBuffers[0];
-        memcpy([gpuBuf contents], arena_bytes, used_bytes);
+        void *dst = (gpuBuf != nil) ? [gpuBuf contents] : NULL;
+        if (dst == NULL) {
+            [window orderOut:nil];
+            [window close];
+            return -1;
+        }
+        memcpy(dst, arena_bytes, used_bytes);
         MTLClearColor clear = decode_clear_color(arena_bytes, uniform_offset);
 
         int32_t presented = 0;
+        int32_t failed = 0;
         for (int32_t i = 0; i < frames; i++) {
             @autoreleasepool {
                 NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
@@ -597,11 +627,13 @@ int32_t metal_host_run_window_demo(
                     break;
                 }
                 id<CAMetalDrawable> drawable = [layer nextDrawable];
-                if (drawable == nil) {
-                    continue;
+                if (drawable == nil || drawable.texture == nil) {
+                    failed = 1;
+                    break;
                 }
                 id<MTLCommandBuffer> cb = [impl.queue commandBuffer];
                 if (cb == nil) {
+                    failed = 1;
                     break;
                 }
                 MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -612,27 +644,38 @@ int32_t metal_host_run_window_demo(
                 colorAtt.clearColor = clear;
 
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-                if (enc != nil) {
-                    [enc setRenderPipelineState:impl.pipeline];
-                    [enc setVertexBuffer:gpuBuf offset:uniform_offset atIndex:0];
-                    if (quad_count > 0) {
-                        [enc setVertexBuffer:gpuBuf offset:quad_offset atIndex:1];
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                                vertexStart:0
-                                vertexCount:6
-                              instanceCount:quad_count];
-                    }
-                    [enc endEncoding];
+                if (enc == nil) {
+                    failed = 1;
+                    break;
                 }
+                [enc setRenderPipelineState:impl.pipeline];
+                [enc setVertexBuffer:gpuBuf offset:uniform_offset atIndex:0];
+                if (quad_count > 0) {
+                    [enc setVertexBuffer:gpuBuf offset:quad_offset atIndex:1];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                            vertexStart:0
+                            vertexCount:6
+                          instanceCount:quad_count];
+                }
+                [enc endEncoding];
                 [cb presentDrawable:drawable];
                 [cb commit];
                 [cb waitUntilCompleted];
+
+                MTLCommandBufferStatus st = [cb status];
+                if (st == MTLCommandBufferStatusError || st != MTLCommandBufferStatusCompleted) {
+                    failed = 1;
+                    break;
+                }
                 presented += 1;
             }
         }
 
         [window orderOut:nil];
         [window close];
+        if (failed != 0 || presented <= 0) {
+            return -1;
+        }
         return presented;
     }
 }

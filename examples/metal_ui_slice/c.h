@@ -59,7 +59,8 @@ int32_t metal_host_read_pixel_rgba(
 uint64_t metal_host_sample_checksum(MetalHost *host);
 
 /* Optional interactive AppKit NSWindow + CAMetalLayer presentation demo.
- * NEVER called during default headless runs or automated tests; invoked only on --window. */
+ * NEVER called during default headless runs or automated tests; invoked only on --window.
+ * Returns presented frame count (> 0) on success, or -1 on encoding/drawable/GPU failure. */
 int32_t metal_host_run_window_demo(
     MetalHost *host,
     const uint8_t *arena_bytes,

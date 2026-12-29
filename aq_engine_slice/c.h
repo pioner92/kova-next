@@ -60,6 +60,18 @@ uint32_t aq_net_pid(void);
 
 uint64_t aq_net_now_ms(void);
 
+uint64_t aq_net_monotonic_ms(void);
+
+size_t aq_net_utf8_stream_step(
+    uint8_t *pending_buf4,
+    uint8_t *pending_len_io,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    bool is_eof,
+    uint8_t *out_buf,
+    size_t out_cap
+);
+
 int32_t aq_net_write_file_atomic(
     const uint8_t *path,
     size_t path_len,
@@ -139,7 +151,8 @@ int32_t aq_net_sse_register(
     AqNetServer *srv,
     int32_t client_fd,
     const uint8_t *initial_data,
-    size_t initial_len
+    size_t initial_len,
+    uint64_t initial_seq
 );
 
 uint64_t aq_net_sse_broadcast(

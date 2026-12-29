@@ -169,49 +169,77 @@ fn prev_utf8_start(bs: []u8, end: usize) usize {
     return pos
 }
 
-/// True iff the UTF-8 scalar at `bs[i]` is a word character (`char::is_alphanumeric || '_'`).
+/// True iff the UTF-8 scalar at `bs[i]` is a word character (`char::is_alphanumeric() || '_'`),
+/// matching Rust 1.97.1 (Unicode 17.0) across ALL BMP and non-BMP scalars (`U+0000..=U+10FFFF`).
+/// Strictly validates RFC 3629 UTF-8 and returns `false` on malformed byte sequences.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ requires i < bs.len()
-fn is_word_char_at(bs: []u8, i: usize) bool {
+//@ ensures i >= bs.len() ==> !result
+pub fn is_word_char_at(bs: []u8, i: usize) bool {
+    if i >= bs.len() {
+        return false
+    }
     let rem: usize = bs.len() - i
     let b0: u8 = bs[i]
     if b0 < 128 {
         return is_ascii_alnum(b0) || b0 == 95
     }
-    if b0 >= 192 && b0 < 224 && rem >= 2 {
-        let b1: u8 = bs[i + 1]
-        if b1 >= 128 && b1 < 192 {
-            let cp: u32 = u32(b0 - 192) * 64 + u32(b1 - 128)
-            if cp < 192 || cp == 215 || cp == 247 {
-                return false
-            }
-            return true
+    if b0 >= 194 && b0 <= 223 {
+        if rem < 2 {
+            return false
         }
-        return false
+        let b1: u8 = bs[i + 1]
+        if b1 < 128 || b1 > 191 {
+            return false
+        }
+        let cp: u32 = u32(b0 - 192) * 64 + u32(b1 - 128)
+        return is_unicode_alnum_cp(cp)
     }
-    if b0 >= 224 && b0 < 240 && rem >= 3 {
+    if b0 >= 224 && b0 <= 239 {
+        if rem < 3 {
+            return false
+        }
         let b1: u8 = bs[i + 1]
         let b2: u8 = bs[i + 2]
-        if b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 {
-            let cp: u32 = u32(b0 - 224) * 4096 + u32(b1 - 128) * 64 + u32(b2 - 128)
-            if cp >= 8192 && cp <= 10239 {
-                return false
-            }
-            if cp >= 12288 && cp <= 12351 {
-                return false
-            }
-            if cp >= 65024 {
-                return (
-                    (cp >= 65296 && cp <= 65305)
-                    || (cp >= 65313 && cp <= 65338)
-                    || (cp >= 65345 && cp <= 65370)
-                )
-            }
-            return true
+        if b2 < 128 || b2 > 191 {
+            return false
         }
-        return false
+        if b0 == 224 && b1 < 160 {
+            return false
+        }
+        if b0 == 237 && b1 > 159 {
+            return false
+        }
+        if b1 < 128 || b1 > 191 {
+            return false
+        }
+        let cp: u32 = u32(b0 - 224) * 4096 + u32(b1 - 128) * 64 + u32(b2 - 128)
+        return is_unicode_alnum_cp(cp)
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if rem < 4 {
+            return false
+        }
+        let b1: u8 = bs[i + 1]
+        let b2: u8 = bs[i + 2]
+        let b3: u8 = bs[i + 3]
+        if b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+            return false
+        }
+        if b0 == 240 && b1 < 144 {
+            return false
+        }
+        if b0 == 244 && b1 > 143 {
+            return false
+        }
+        if b1 < 128 || b1 > 191 {
+            return false
+        }
+        let cp: u32 = (
+            u32(b0 - 240) * 262144 + u32(b1 - 128) * 4096 + u32(b2 - 128) * 64 + u32(b3 - 128)
+        )
+        return is_unicode_alnum_cp(cp)
     }
     return false
 }

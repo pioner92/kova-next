@@ -227,6 +227,31 @@ fn (unit: LoadedUnit).scan_no_alloc_fn(fn_row: usize, visited: mut Set<usize>) ?
     return unit.scan_no_alloc_stmts(body.stmts, line, mut visited)
 }
 
+fn (unit: LoadedUnit).scan_no_alloc_path(
+    steps: checked::Run<checked::PathStep>,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    for st in unit.module.bodies.step_run(steps) {
+        match st {
+            checked::PathStep.Field => {}
+            checked::PathStep.VariantField => {}
+            checked::PathStep.Payload => {}
+            checked::PathStep.ErrorOf => {}
+            checked::PathStep.Item => {
+                let iss: ?StaticIssue = unit.scan_no_alloc_expr(
+                    st.at.index,
+                    st.at.loc.line,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+        }
+    }
+    return null
+}
+
 fn (unit: LoadedUnit).scan_no_alloc_stmts(
     stmts: checked::Run<checked::Stmt>,
     fallback_line: u32,
@@ -247,6 +272,10 @@ fn (unit: LoadedUnit).scan_no_alloc_stmts(
                 }
             }
             checked::Stmt.Assign => {
+                let piss: ?StaticIssue = unit.scan_no_alloc_path(s.assign.path, mut visited)
+                if piss != null {
+                    return piss
+                }
                 let iss: ?StaticIssue = unit.scan_no_alloc_expr(
                     s.assign.value,
                     s.assign.loc.line,
@@ -254,6 +283,16 @@ fn (unit: LoadedUnit).scan_no_alloc_stmts(
                 )
                 if iss != null {
                     return iss
+                }
+                if s.assign.bind != null {
+                    let biss: ?StaticIssue = unit.scan_no_alloc_expr(
+                        s.assign.bind,
+                        s.assign.loc.line,
+                        mut visited,
+                    )
+                    if biss != null {
+                        return biss
+                    }
                 }
             }
             checked::Stmt.Call => {
@@ -295,6 +334,16 @@ fn (unit: LoadedUnit).scan_no_alloc_stmts(
                     )
                     if iss != null {
                         return iss
+                    }
+                    if b.value != null {
+                        let iv: ?StaticIssue = unit.scan_no_alloc_expr(
+                            b.value,
+                            fallback_line,
+                            mut visited,
+                        )
+                        if iv != null {
+                            return iv
+                        }
                     }
                 }
             }
@@ -387,6 +436,16 @@ fn (unit: LoadedUnit).scan_no_alloc_stmts(
                     if niss != null {
                         return niss
                     }
+                    if nb.value != null {
+                        let niv: ?StaticIssue = unit.scan_no_alloc_expr(
+                            nb.value,
+                            fallback_line,
+                            mut visited,
+                        )
+                        if niv != null {
+                            return niv
+                        }
+                    }
                 }
                 for b in unit.module.bodies.block_run(s.match_.blocks) {
                     let iss: ?StaticIssue = unit.scan_no_alloc_stmts(
@@ -397,6 +456,50 @@ fn (unit: LoadedUnit).scan_no_alloc_stmts(
                     if iss != null {
                         return iss
                     }
+                    if b.value != null {
+                        let iv: ?StaticIssue = unit.scan_no_alloc_expr(
+                            b.value,
+                            fallback_line,
+                            mut visited,
+                        )
+                        if iv != null {
+                            return iv
+                        }
+                    }
+                }
+            }
+            checked::Stmt.CopyRun => {
+                let piss: ?StaticIssue = unit.scan_no_alloc_path(s.copy.path, mut visited)
+                if piss != null {
+                    return piss
+                }
+                if s.copy.start != null {
+                    let si: ?StaticIssue = unit.scan_no_alloc_expr(
+                        s.copy.start,
+                        s.copy.loc.line,
+                        mut visited,
+                    )
+                    if si != null {
+                        return si
+                    }
+                }
+                if s.copy.end != null {
+                    let ei: ?StaticIssue = unit.scan_no_alloc_expr(
+                        s.copy.end,
+                        s.copy.loc.line,
+                        mut visited,
+                    )
+                    if ei != null {
+                        return ei
+                    }
+                }
+                let src_iss: ?StaticIssue = unit.scan_no_alloc_expr(
+                    s.copy.src,
+                    s.copy.loc.line,
+                    mut visited,
+                )
+                if src_iss != null {
+                    return src_iss
                 }
             }
             _ => {}
@@ -664,6 +767,33 @@ fn (unit: LoadedUnit).scan_effects_fn(
     return unit.scan_effects_stmts(body.stmts, line, allowed, mut visited)
 }
 
+fn (unit: LoadedUnit).scan_effects_path(
+    steps: checked::Run<checked::PathStep>,
+    allowed: []String,
+    visited: mut Set<usize>,
+) ?StaticIssue {
+    for st in unit.module.bodies.step_run(steps) {
+        match st {
+            checked::PathStep.Field => {}
+            checked::PathStep.VariantField => {}
+            checked::PathStep.Payload => {}
+            checked::PathStep.ErrorOf => {}
+            checked::PathStep.Item => {
+                let iss: ?StaticIssue = unit.scan_effects_expr(
+                    st.at.index,
+                    st.at.loc.line,
+                    allowed,
+                    mut visited,
+                )
+                if iss != null {
+                    return iss
+                }
+            }
+        }
+    }
+    return null
+}
+
 fn (unit: LoadedUnit).scan_effects_stmts(
     stmts: checked::Run<checked::Stmt>,
     fallback_line: u32,
@@ -686,6 +816,10 @@ fn (unit: LoadedUnit).scan_effects_stmts(
                 }
             }
             checked::Stmt.Assign => {
+                let piss: ?StaticIssue = unit.scan_effects_path(s.assign.path, allowed, mut visited)
+                if piss != null {
+                    return piss
+                }
                 let iss: ?StaticIssue = unit.scan_effects_expr(
                     s.assign.value,
                     s.assign.loc.line,
@@ -694,6 +828,17 @@ fn (unit: LoadedUnit).scan_effects_stmts(
                 )
                 if iss != null {
                     return iss
+                }
+                if s.assign.bind != null {
+                    let biss: ?StaticIssue = unit.scan_effects_expr(
+                        s.assign.bind,
+                        s.assign.loc.line,
+                        allowed,
+                        mut visited,
+                    )
+                    if biss != null {
+                        return biss
+                    }
                 }
             }
             checked::Stmt.Call => {
@@ -752,6 +897,17 @@ fn (unit: LoadedUnit).scan_effects_stmts(
                     )
                     if iss != null {
                         return iss
+                    }
+                    if b.value != null {
+                        let iv: ?StaticIssue = unit.scan_effects_expr(
+                            b.value,
+                            fallback_line,
+                            allowed,
+                            mut visited,
+                        )
+                        if iv != null {
+                            return iv
+                        }
                     }
                 }
             }
@@ -858,6 +1014,17 @@ fn (unit: LoadedUnit).scan_effects_stmts(
                     if niss != null {
                         return niss
                     }
+                    if nb.value != null {
+                        let niv: ?StaticIssue = unit.scan_effects_expr(
+                            nb.value,
+                            fallback_line,
+                            allowed,
+                            mut visited,
+                        )
+                        if niv != null {
+                            return niv
+                        }
+                    }
                 }
                 for b in unit.module.bodies.block_run(s.match_.blocks) {
                     let iss: ?StaticIssue = unit.scan_effects_stmts(
@@ -869,6 +1036,54 @@ fn (unit: LoadedUnit).scan_effects_stmts(
                     if iss != null {
                         return iss
                     }
+                    if b.value != null {
+                        let iv: ?StaticIssue = unit.scan_effects_expr(
+                            b.value,
+                            fallback_line,
+                            allowed,
+                            mut visited,
+                        )
+                        if iv != null {
+                            return iv
+                        }
+                    }
+                }
+            }
+            checked::Stmt.CopyRun => {
+                let piss: ?StaticIssue = unit.scan_effects_path(s.copy.path, allowed, mut visited)
+                if piss != null {
+                    return piss
+                }
+                if s.copy.start != null {
+                    let si: ?StaticIssue = unit.scan_effects_expr(
+                        s.copy.start,
+                        s.copy.loc.line,
+                        allowed,
+                        mut visited,
+                    )
+                    if si != null {
+                        return si
+                    }
+                }
+                if s.copy.end != null {
+                    let ei: ?StaticIssue = unit.scan_effects_expr(
+                        s.copy.end,
+                        s.copy.loc.line,
+                        allowed,
+                        mut visited,
+                    )
+                    if ei != null {
+                        return ei
+                    }
+                }
+                let src_iss: ?StaticIssue = unit.scan_effects_expr(
+                    s.copy.src,
+                    s.copy.loc.line,
+                    allowed,
+                    mut visited,
+                )
+                if src_iss != null {
+                    return src_iss
                 }
             }
             _ => {}

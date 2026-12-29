@@ -14,8 +14,10 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -92,6 +94,18 @@ KBIND_KOVA_HEADER_SUFFIX = "` via `kbind`."
 
 INCLUDE_DIRECTIVE_RE = re.compile(r'^\s*#\s*(?:include|import)\s*([<"])([^>"]+)[>"]')
 FRAMEWORK_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+OBJC_CATEGORY_IMPL_RE = re.compile(r"@implementation\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
+OBJC_LOAD_METHOD_RE = re.compile(r"\+\s*\(\s*void\s*\)\s*load\b")
+OBJC_METADATA_SECTIONS = frozenset(
+    {
+        "__objc_catlist",
+        "__objc_catlist2",
+        "__objc_nlcatlist",
+        "__objc_nlclslist",
+        "__objc_classlist",
+    }
+)
+OBJC_METADATA_SEGMENTS = frozenset({"__DATA", "__DATA_CONST", "__OBJC"})
 SYSTEM_INCLUDE_PREFIXES = (
     "/Applications/",
     "/Library/Developer/",
@@ -994,9 +1008,27 @@ def _is_system_header(path: Path) -> bool:
     return any(s.startswith(pref) for pref in SYSTEM_INCLUDE_PREFIXES)
 
 
-def compute_include_resolution_snapshot(deps: list[Path], include_dirs: list[Path]) -> list[str]:
-    """Snapshots ordered `-I` directories and header include resolution to catch earlier `-I` shadowing."""
-    ordered_incs = [d.resolve() for d in include_dirs]
+def _parse_env_include_dirs(var_names: tuple[str, ...]) -> list[Path]:
+    dirs: list[Path] = []
+    for name in var_names:
+        raw = os.environ.get(name, "")
+        if not raw:
+            continue
+        for seg in raw.split(os.pathsep):
+            p = Path(seg or ".").resolve()
+            if p.is_dir():
+                dirs.append(p)
+    return dirs
+
+
+def compute_include_resolution_snapshot(
+    deps: list[Path],
+    include_dirs: list[Path],
+    *,
+    env_include_vars: tuple[str, ...] = ("CPATH", "CPLUS_INCLUDE_PATH"),
+) -> list[str]:
+    """Snapshots ordered `-I` and env include dirs + header resolution to catch earlier shadowing."""
+    ordered_incs = [d.resolve() for d in include_dirs] + _parse_env_include_dirs(env_include_vars)
     records: list[str] = [f"I[{i}]={inc}" for i, inc in enumerate(ordered_incs)]
     resolved_deps = sorted({p.resolve() for p in deps})
 
@@ -1048,14 +1080,286 @@ def compute_include_resolution_snapshot(deps: list[Path], include_dirs: list[Pat
 
 def get_compiler_identity(compiler: str = "clang++") -> tuple[str, str]:
     ver_proc = subprocess.run([compiler, "--version"], capture_output=True, text=True)
-    ver = (
-        ver_proc.stdout.splitlines()[0].strip()
-        if ver_proc.returncode == 0 and ver_proc.stdout
-        else "unknown"
-    )
+    if ver_proc.returncode == 0 and ver_proc.stdout:
+        ver_lines = [ln.strip() for ln in ver_proc.stdout.splitlines() if ln.strip()]
+        ver = " | ".join(ver_lines)
+    else:
+        ver = "unknown"
+    resolved_bin = ""
+    if sys.platform == "darwin":
+        find_proc = subprocess.run(["xcrun", "--find", compiler], capture_output=True, text=True)
+        if find_proc.returncode == 0 and find_proc.stdout.strip():
+            resolved_bin = os.path.realpath(find_proc.stdout.strip())
+    if not resolved_bin:
+        which_bin = shutil.which(compiler)
+        resolved_bin = os.path.realpath(which_bin) if which_bin else "unknown"
+    ver_full = f"{ver} | realpath={resolved_bin}"
     tgt_proc = subprocess.run([compiler, "-dumpmachine"], capture_output=True, text=True)
     tgt = tgt_proc.stdout.strip() if tgt_proc.returncode == 0 else "unknown"
-    return ver, tgt
+    return ver_full, tgt
+
+
+def _extract_deployment_target_flag(flags: list[str]) -> str:
+    min_ver = ""
+    target_triple = ""
+    i = 0
+    while i < len(flags):
+        w = flags[i]
+        if w.startswith("-mmacosx-version-min="):
+            min_ver = w.split("=", 1)[1]
+        elif w.startswith("-mmacos-version-min="):
+            min_ver = w.split("=", 1)[1]
+        elif w.startswith("--target="):
+            target_triple = w.split("=", 1)[1]
+        elif w == "-target" and i + 1 < len(flags):
+            target_triple = flags[i + 1]
+            i += 2
+            continue
+        i += 1
+    return f"flag_min={min_ver};flag_target={target_triple}"
+
+
+def get_macos_target_sdk_meta(flags: list[str], *, lang: str = "cpp") -> list[str]:
+    """Captures effective macOS deployment target, SDK version/settings, and toolchain env (R1-05)."""
+    if sys.platform != "darwin":
+        return [f"platform={sys.platform}"]
+
+    flag_dep = _extract_deployment_target_flag(flags)
+    env_dep_raw = os.environ.get("MACOSX_DEPLOYMENT_TARGET")
+    effective_dep = (
+        flag_dep
+        if ("flag_min=;" not in flag_dep and flag_dep != "flag_min=;flag_target=")
+        else (f"env_min={env_dep_raw}" if env_dep_raw is not None else "default")
+    )
+
+    meta: list[str] = [
+        f"macos_effective_deployment_target={effective_dep}",
+        f"macos_flag_deployment={flag_dep}",
+        f"macos_host_ver={platform.mac_ver()[0]}",
+    ]
+    env_vars = [
+        "MACOSX_DEPLOYMENT_TARGET",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "TOOLCHAINS",
+        "CPATH",
+        "OBJC_INCLUDE_PATH" if lang == "objc" else "CPLUS_INCLUDE_PATH",
+    ]
+    for ename in env_vars:
+        val = os.environ.get(ename)
+        meta.append(f"env:{ename}={'set:' + val if val is not None else 'unset'}")
+
+    sdk_path_proc = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
+    sdk_path = sdk_path_proc.stdout.strip() if sdk_path_proc.returncode == 0 else ""
+    sdk_ver_proc = subprocess.run(["xcrun", "--show-sdk-version"], capture_output=True, text=True)
+    sdk_ver = sdk_ver_proc.stdout.strip() if sdk_ver_proc.returncode == 0 else ""
+    sdk_build_proc = subprocess.run(
+        ["xcrun", "--show-sdk-build-version"], capture_output=True, text=True
+    )
+    sdk_build = sdk_build_proc.stdout.strip() if sdk_build_proc.returncode == 0 else ""
+    sdk_real = os.path.realpath(sdk_path) if sdk_path and os.path.exists(sdk_path) else ""
+    meta.append(f"sdk_path={sdk_path}")
+    meta.append(f"sdk_real={sdk_real}")
+    meta.append(f"sdk_version={sdk_ver}")
+    meta.append(f"sdk_build={sdk_build}")
+    if sdk_real:
+        sdk_dir = Path(sdk_real)
+        for sname in ("SDKSettings.plist", "SDKSettings.json"):
+            sp = sdk_dir / sname
+            if sp.is_file():
+                meta.append(f"sdk_settings:{sname}={sha256_file_hex(sp)}")
+            else:
+                meta.append(f"sdk_settings:{sname}=absent")
+    return meta
+
+
+def _strip_c_objc_comments_and_strings(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_block = False
+    in_line = False
+    in_str = False
+    in_chr = False
+    while i < n:
+        ch = text[i]
+        if in_block:
+            if ch == "*" and i + 1 < n and text[i + 1] == "/":
+                in_block = False
+                out.append(" ")
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_line:
+            if ch == "\n":
+                in_line = False
+                out.append("\n")
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_chr:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_chr = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            in_block = True
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            in_line = True
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(" ")
+            i += 1
+            continue
+        if ch == "'":
+            in_chr = True
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def objc_source_has_category_or_load(path: Path) -> bool:
+    """Detects Objective-C category `@implementation Class (Cat)` or `+load` in a `.m` source."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    stripped = _strip_c_objc_comments_and_strings(raw)
+    if OBJC_CATEGORY_IMPL_RE.search(stripped):
+        return True
+    if "@implementation" in stripped and OBJC_LOAD_METHOD_RE.search(stripped):
+        return True
+    return False
+
+
+def macho_bytes_has_objc_metadata(data: bytes) -> bool:
+    """Inspects Mach-O 64-bit LC_SEGMENT_64 sections for Objective-C category/class metadata."""
+    if len(data) < 32:
+        return False
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != 0xFEEDFACF:
+        return False
+    ncmds, sizeofcmds = struct.unpack_from("<II", data, 16)
+    end_cmds = min(len(data), 32 + sizeofcmds)
+    pos = 32
+    for _ in range(ncmds):
+        if pos + 8 > end_cmds:
+            break
+        cmd, cmdsize = struct.unpack_from("<II", data, pos)
+        if cmdsize < 8 or pos + cmdsize > end_cmds:
+            break
+        if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+            nsects = struct.unpack_from("<I", data, pos + 64)[0]
+            sec = pos + 72
+            for _ in range(nsects):
+                if sec + 80 > pos + cmdsize:
+                    break
+                sectname = data[sec : sec + 16].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+                segname = data[sec + 16 : sec + 32].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+                if segname in OBJC_METADATA_SEGMENTS and sectname in OBJC_METADATA_SECTIONS:
+                    return True
+                sec += 80
+        pos += cmdsize
+    return False
+
+
+def archive_bytes_has_objc_metadata(data: bytes) -> bool:
+    """Inspects thin BSD/GNU `.a` or fat Mach-O static archives for Objective-C metadata."""
+    if data.startswith(b"!<arch>\n"):
+        off = 8
+        n = len(data)
+        while off + 60 <= n:
+            hdr = data[off : off + 60]
+            if hdr[58:60] != b"`\n":
+                break
+            raw_name = hdr[0:16].decode("ascii", errors="ignore").rstrip(" ")
+            try:
+                size = int(hdr[48:58].decode("ascii", errors="ignore").strip())
+            except ValueError:
+                break
+            body = off + 60
+            end = body + size
+            if end > n:
+                break
+            name = raw_name
+            member_start = body
+            if raw_name.startswith("#1/"):
+                try:
+                    ext_len = int(raw_name[3:])
+                    if ext_len <= size:
+                        name = data[body : body + ext_len].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+                        member_start = body + ext_len
+                except ValueError:
+                    pass
+            if name != "/" and not name.startswith("__.SYMDEF"):
+                if macho_bytes_has_objc_metadata(data[member_start:end]):
+                    return True
+            off = end + (end % 2)
+        return False
+    if len(data) >= 8 and struct.unpack_from(">I", data, 0)[0] == 0xCAFEBABE:
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        if nfat <= 32:
+            for i in range(nfat):
+                at = 8 + i * 20
+                if at + 20 > len(data):
+                    break
+                cputype, _sub, slice_off, slice_sz, _align = struct.unpack_from(">IIIII", data, at)
+                if cputype == 0x0100000C and slice_off + slice_sz <= len(data):
+                    if archive_bytes_has_objc_metadata(data[slice_off : slice_off + slice_sz]):
+                        return True
+    return False
+
+
+def archive_has_objc_metadata(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size > 128 * 1024 * 1024:
+            return False
+        return archive_bytes_has_objc_metadata(path.read_bytes())
+    except OSError:
+        return False
+
+
+def format_kova_toml(
+    pkg_name: str,
+    link_libs: list[str],
+    objc_libs: list[str],
+    frameworks: list[str],
+) -> str:
+    libs_toml = ", ".join(f'"{l}"' for l in link_libs)
+    toml_lines = [
+        f'name = "{pkg_name}"',
+        'version = "0.1.0"',
+        "",
+        "[c]",
+        f"libs = [{libs_toml}]",
+    ]
+    if objc_libs:
+        ol_toml = ", ".join(f'"{l}"' for l in objc_libs)
+        toml_lines.append(f"objc_libs = [{ol_toml}]")
+    if frameworks:
+        fws_toml = ", ".join(f'"{fw}"' for fw in frameworks)
+        toml_lines.append(f"frameworks = [{fws_toml}]")
+    return "\n".join(toml_lines) + "\n"
 
 
 def parse_cpp_header(
@@ -2872,6 +3176,9 @@ def build_static_lib(
     for inc in resolved_incs:
         inc_flags.extend(["-I", str(inc)])
 
+    cpp_sdk_meta = get_macos_target_sdk_meta(cpp_base_flags, lang="cpp")
+    objc_sdk_meta = get_macos_target_sdk_meta(objc_base_flags, lang="objc")
+
     cpp_fp_flag_meta = [
         compiler_ver,
         compiler_tgt,
@@ -2879,6 +3186,7 @@ def build_static_lib(
         "san" if sanitize else "norm",
         *[f for f in cpp_base_flags if not f.startswith("-ffile-prefix-map=")],
         *inc_flags,
+        *cpp_sdk_meta,
     ]
     objc_fp_flag_meta = [
         objc_compiler_ver or compiler_ver,
@@ -2887,9 +3195,11 @@ def build_static_lib(
         "san" if sanitize else "norm",
         *[f for f in objc_base_flags if not f.startswith("-ffile-prefix-map=")],
         *inc_flags,
+        *objc_sdk_meta,
     ]
 
     objs: list[Path] = []
+    objc_objs: list[Path] = []
     all_deps: set[Path] = set()
     obj_entries: list[str] = []
     any_recompiled = False
@@ -2917,14 +3227,17 @@ def build_static_lib(
             compile_cwd = src.parent
             compile_src_arg = src.name
 
-        fp_tag = "kbind-objc-obj-v1" if is_objc else "kbind-obj-v3"
+        fp_tag = "kbind-objc-obj-v2" if is_objc else "kbind-obj-v4"
+        env_inc_vars = ("CPATH", "OBJC_INCLUDE_PATH") if is_objc else ("CPATH", "CPLUS_INCLUDE_PATH")
         obj_meta = (objc_fp_flag_meta if is_objc else cpp_fp_flag_meta) + [lang, rel_key]
         cache_hit = False
         cached_deps: list[Path] = []
         if not force and obj.exists() and dep_path.exists() and obj_fp_path.exists():
             cached_deps = parse_depfile(dep_path, base_dir=compile_cwd)
             if cached_deps and all(d.is_file() for d in cached_deps):
-                res_snapshot = compute_include_resolution_snapshot(cached_deps, resolved_incs)
+                res_snapshot = compute_include_resolution_snapshot(
+                    cached_deps, resolved_incs, env_include_vars=env_inc_vars
+                )
                 expected_fp = compute_fingerprint(fp_tag, obj_meta + res_snapshot, cached_deps)
                 if obj_fp_path.read_text(encoding="utf-8").strip() == expected_fp:
                     cache_hit = True
@@ -2946,7 +3259,9 @@ def build_static_lib(
             new_deps = parse_depfile(dep_path, base_dir=compile_cwd) if dep_path.exists() else [src]
             if src not in new_deps:
                 new_deps.append(src)
-            res_snapshot = compute_include_resolution_snapshot(new_deps, resolved_incs)
+            res_snapshot = compute_include_resolution_snapshot(
+                new_deps, resolved_incs, env_include_vars=env_inc_vars
+            )
             obj_fp = compute_fingerprint(fp_tag, obj_meta + res_snapshot, new_deps)
             obj_fp_path.write_text(obj_fp + "\n", encoding="utf-8")
             all_deps.update(new_deps)
@@ -2954,12 +3269,14 @@ def build_static_lib(
             any_recompiled = True
 
         objs.append(obj)
+        if is_objc:
+            objc_objs.append(obj)
 
     lib_meta = list(cpp_fp_flag_meta)
     if has_objc:
         lib_meta.extend(["objc-enabled"] + objc_fp_flag_meta)
     lib_fp = compute_fingerprint(
-        "kbind-lib-v3",
+        "kbind-lib-v4",
         lib_meta + [out_lib.name] + sorted(obj_entries),
         sorted(all_deps),
     )
@@ -3060,6 +3377,11 @@ def main(argv: list[str]) -> int:
         help="Objective-C .m source files to compile with clang -fobjc-arc into bridge static lib",
     )
     parser.add_argument(
+        "--objc-categories",
+        action="store_true",
+        help="Emit scoped [c] objc_libs retention in kova.toml for Objective-C static archives",
+    )
+    parser.add_argument(
         "--framework",
         action="append",
         default=[],
@@ -3148,6 +3470,14 @@ def main(argv: list[str]) -> int:
     if "c++" not in link_libs:
         link_libs.append("c++")
 
+    objc_libs: list[str] = []
+    if args.objc_categories or any(objc_source_has_category_or_load(s) for s in user_objc_sources):
+        objc_libs.append(bridge_lib_name)
+    for prebuilt_p, lname in zip(prebuilt_paths, prebuilt_link_names):
+        if prebuilt_p.suffix == ".a" and archive_has_objc_metadata(prebuilt_p):
+            if lname not in objc_libs:
+                objc_libs.append(lname)
+
     gen_dir = out_dir / "cpp_gen"
     src_dir = out_dir / "src"
     h_path = gen_dir / f"{prefix}_bridge.h"
@@ -3169,7 +3499,15 @@ def main(argv: list[str]) -> int:
     gen_dir.mkdir(parents=True, exist_ok=True)
     src_dir.mkdir(parents=True, exist_ok=True)
 
+    # Preserve detected ObjC category retention if a previously built bridge archive has Mach-O
+    # ObjC metadata (e.g. from macro/header-defined categories) and --objc-src is still active.
+    if user_objc_sources and bridge_lib_name not in objc_libs:
+        existing_lib = out_dir / ("lib_san" if args.sanitize else "lib") / f"lib{bridge_lib_name}.a"
+        if existing_lib.is_file() and archive_has_objc_metadata(existing_lib):
+            objc_libs.append(bridge_lib_name)
+
     compiler_ver, compiler_tgt = get_compiler_identity("clang++")
+    gen_sdk_meta = get_macos_target_sdk_meta([f"-std={args.std}"], lang="cpp")
     gen_meta = [
         compiler_ver,
         compiler_tgt,
@@ -3180,9 +3518,12 @@ def main(argv: list[str]) -> int:
         f"root_header_real={header_real}",
         f"root_header_sha256={header_sha256}",
         f"allow_borrowed_ctor_args={args.allow_borrowed_ctor_args}",
+        f"objc_categories={args.objc_categories}",
         *[f"inc={d}" for d in include_dirs],
         *link_libs,
+        *[f"objc_lib={ol}" for ol in objc_libs],
         *[f"framework={fw}" for fw in frameworks],
+        *gen_sdk_meta,
     ]
 
     gen_cached = False
@@ -3202,7 +3543,7 @@ def main(argv: list[str]) -> int:
         if cached_hdr_deps and header in cached_hdr_deps and all(d.is_file() for d in cached_hdr_deps):
             res_snapshot = compute_include_resolution_snapshot(cached_hdr_deps, include_dirs)
             expected_gen_fp = compute_fingerprint(
-                "kbind-gen-v3",
+                "kbind-gen-v4",
                 gen_meta + res_snapshot,
                 cached_hdr_deps + [Path(__file__).resolve()],
             )
@@ -3232,18 +3573,7 @@ def main(argv: list[str]) -> int:
         write_if_changed(kova_path, kova_text)
         write_if_changed(ch_path, h_text)
 
-        libs_toml = ", ".join(f'"{l}"' for l in link_libs)
-        toml_lines = [
-            f'name = "{pkg_name}"',
-            'version = "0.1.0"',
-            "",
-            "[c]",
-            f"libs = [{libs_toml}]",
-        ]
-        if frameworks:
-            fws_toml = ", ".join(f'"{fw}"' for fw in frameworks)
-            toml_lines.append(f"frameworks = [{fws_toml}]")
-        toml_text = "\n".join(toml_lines) + "\n"
+        toml_text = format_kova_toml(pkg_name, link_libs, objc_libs, frameworks)
         write_if_changed(toml_path, toml_text)
 
         sync_owned_kova_sources(gen_dir, src_dir, kova_path)
@@ -3256,7 +3586,7 @@ def main(argv: list[str]) -> int:
             hdr_deps.append(header)
         res_snapshot = compute_include_resolution_snapshot(hdr_deps, include_dirs)
         gen_fp = compute_fingerprint(
-            "kbind-gen-v3",
+            "kbind-gen-v4",
             gen_meta + res_snapshot,
             hdr_deps + [Path(__file__).resolve()],
         )
@@ -3321,6 +3651,38 @@ def main(argv: list[str]) -> int:
             objc_compiler_ver=objc_compiler_ver,
             objc_compiler_tgt=objc_compiler_tgt,
         )
+        # Post-build Mach-O inspection catches ObjC categories/classes defined via headers/macros
+        # and drops auto-added `objc_libs` if categories were removed (unless `--objc-categories`).
+        if user_objc_sources:
+            has_macho_objc = archive_has_objc_metadata(out_lib)
+            toml_changed = False
+            if has_macho_objc and bridge_lib_name not in objc_libs:
+                objc_libs.append(bridge_lib_name)
+                toml_changed = True
+            elif (
+                not has_macho_objc
+                and not args.objc_categories
+                and bridge_lib_name in objc_libs
+                and not any(objc_source_has_category_or_load(s) for s in user_objc_sources)
+            ):
+                objc_libs.remove(bridge_lib_name)
+                toml_changed = True
+            if toml_changed:
+                toml_text = format_kova_toml(pkg_name, link_libs, objc_libs, frameworks)
+                write_if_changed(toml_path, toml_text)
+                hdr_deps = parse_depfile(gen_dep_path) if gen_dep_path.exists() else [header]
+                if header not in hdr_deps:
+                    hdr_deps.append(header)
+                res_snapshot = compute_include_resolution_snapshot(hdr_deps, include_dirs)
+                updated_gen_meta = [
+                    m for m in gen_meta if not m.startswith("objc_lib=")
+                ] + [f"objc_lib={ol}" for ol in objc_libs]
+                updated_gen_fp = compute_fingerprint(
+                    "kbind-gen-v4",
+                    updated_gen_meta + res_snapshot,
+                    hdr_deps + [Path(__file__).resolve()],
+                )
+                gen_fp_path.write_text(updated_gen_fp + "\n", encoding="utf-8")
         if rebuilt:
             print(f"  built {out_lib}")
         else:

@@ -9,8 +9,9 @@ Modes:
   --mode elseif   Counterbalanced ABBA benchmark on 1 / 12 / 24 / 64 `else if` branch
                   classifiers (wall_ms, verify_ms, RSS, SMT script bytes, declare-const
                   count, and Z3+cvc5 parity). Writes `bench/results/stage6-vir-elseif-ab.json`.
-  --mode all      Runs `--mode elseif` plus checks presence of the saved full 4-criteria
-                  Stage 6 A/B report (`bench/results/stage6-vir-ab-full.json`).
+  --mode all      Runs `--mode elseif` AND strictly verifies presence & schema integrity of the
+                  complete 4-criteria Stage 6 A/B report (`bench/results/stage6-vir-ab-full.json`,
+                  overrideable via `--full-report`), exiting non-zero if missing or incomplete.
 """
 
 from __future__ import annotations
@@ -34,6 +35,16 @@ LANG_ROOT = Path(__file__).resolve().parent.parent
 CREAD = LANG_ROOT / "vendor/cread/macos-arm64"
 DEFAULT_BASE_REV = "5076129"
 DEFAULT_ELSEIF_OUT = LANG_ROOT / "bench/results/stage6-vir-elseif-ab.json"
+DEFAULT_FULL_REPORT = LANG_ROOT / "bench/results/stage6-vir-ab-full.json"
+
+REQUIRED_FULL_REPORT_SECTIONS = (
+    "meta",
+    "suite0_kprove_toolchain",
+    "suite1_regular_builds_tests",
+    "suite2_incremental_verify",
+    "suite3_parallel_8_worktrees",
+    "suite4_user_binary_and_runtime",
+)
 
 
 def sha256_file(p: Path) -> str:
@@ -42,6 +53,36 @@ def sha256_file(p: Path) -> str:
         while chunk := f.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def verify_full_report(report_path: Path) -> dict[str, Any]:
+    """Validate that the full 4-criteria Stage 6 A/B report exists and has all required sections."""
+    if not report_path.is_file():
+        raise FileNotFoundError(
+            f"missing required full Stage 6 A/B report at {report_path}; "
+            "run bench/stage6_vir_full_gate.py first"
+        )
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in full report {report_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"full report {report_path} must be a JSON object")
+    missing = [
+        key
+        for key in REQUIRED_FULL_REPORT_SECTIONS
+        if key not in data or not isinstance(data[key], dict) or not data[key]
+    ]
+    if missing:
+        raise ValueError(
+            f"incomplete full report {report_path}; missing or empty required sections: {', '.join(missing)}"
+        )
+    return {
+        "path": str(report_path),
+        "sha256": sha256_file(report_path),
+        "sections": list(REQUIRED_FULL_REPORT_SECTIONS),
+        "meta": data["meta"],
+    }
 
 
 def percentile(vals: list[float], p: float) -> float:
@@ -182,7 +223,6 @@ def run_elseif_ab(base_rev: str, reps: int, out_path: Path) -> dict[str, Any]:
             "branches": {},
         }
 
-        # ABBA sequence of length `reps` per side -> 2*reps total runs
         pair_pattern = ["A", "B", "B", "A"]
         schedule: list[str] = []
         a_count = b_count = 0
@@ -201,8 +241,6 @@ def run_elseif_ab(base_rev: str, reps: int, out_path: Path) -> dict[str, Any]:
             src_path = tmp / f"classify_{n}.kova"
             src_path.write_text(gen_elseif_source(n), encoding="utf-8")
 
-            # Measure SMT bytes and declare-const count once per side via an identically-structured
-            # refuting probe (`ensures result < n` triggers `--dump-smt` output on both A and B).
             probe_path = tmp / f"classify_{n}_probe.kova"
             probe_path.write_text(
                 gen_elseif_source(n).replace(f"ensures result <= {n}", f"ensures result < {n}", 1),
@@ -224,7 +262,6 @@ def run_elseif_ab(base_rev: str, reps: int, out_path: Path) -> dict[str, Any]:
                     "assert_count": len(re.findall(r"^\(assert ", txt, re.M)),
                 }
 
-            # Verify Z3+cvc5 parity on B
             subprocess.run(
                 [str(kprove_b), "--solver=both", "--no-cache", str(src_path)],
                 check=True,
@@ -232,7 +269,6 @@ def run_elseif_ab(base_rev: str, reps: int, out_path: Path) -> dict[str, Any]:
                 stderr=subprocess.PIPE,
             )
 
-            # Warmup 1 run per side
             for kp in (kprove_a, kprove_b):
                 subprocess.run(
                     [str(kp), "--no-cache", "--json", "--stats", str(src_path)],
@@ -288,13 +324,27 @@ def run_elseif_ab(base_rev: str, reps: int, out_path: Path) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Stage 6 Direct VIR A/B benchmark harness")
     ap.add_argument("--mode", choices=["elseif", "all"], default="elseif")
     ap.add_argument("--base-rev", default=DEFAULT_BASE_REV)
     ap.add_argument("--reps", type=int, default=8)
     ap.add_argument("--out", type=Path, default=DEFAULT_ELSEIF_OUT)
-    args = ap.parse_args()
+    ap.add_argument(
+        "--full-report",
+        type=Path,
+        default=DEFAULT_FULL_REPORT,
+        help="Path to the complete 4-criteria Stage 6 A/B report required by --mode all",
+    )
+    args = ap.parse_args(argv)
+
+    full_info: dict[str, Any] | None = None
+    if args.mode == "all":
+        try:
+            full_info = verify_full_report(args.full_report)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     res = run_elseif_ab(args.base_rev, args.reps, args.out)
     print(f"Wrote {args.out}")
@@ -315,6 +365,18 @@ def main() -> None:
             f"{wa:>6.2f} -> {wb:<6.2f} ({wd:+.2f}%) | {va:>6.1f} -> {vb:<6.1f}"
         )
 
+    if args.mode == "all":
+        try:
+            full_info = verify_full_report(args.full_report)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Verified full Stage 6 A/B report: {full_info['path']} "
+            f"(sha256={full_info['sha256'][:16]}, sections={len(full_info['sections'])})"
+        )
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

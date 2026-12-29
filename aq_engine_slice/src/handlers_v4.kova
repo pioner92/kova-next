@@ -28,6 +28,14 @@ struct StartedTurnOutcome {
     event: ?JournalEventRow,
 }
 
+struct QueueStartAttemptResult {
+    started: bool,
+    failed_permanently: bool,
+    turn: ?TurnRow,
+    updated_item: ?QueueItemRow,
+    event: ?JournalEventRow,
+}
+
 //@ effects c
 fn truncate_utf8_prefix(s: String, max_bytes: usize) String {
     let bs: []u8 = s.bytes()
@@ -295,7 +303,11 @@ pub fn (rt: EngineRuntime).agent_has_active_turn(agent_id: String) bool {
 pub fn (rt: EngineRuntime).active_exec_id_for_agent(agent_id: String) ?String {
     var i: usize = 0
     for i < rt.active_procs.len() {
-        if rt.active_procs[i].is_turn && rt.active_procs[i].agent_id == agent_id {
+        if (
+            rt.active_procs[i].is_turn
+            && !rt.active_procs[i].exited_pending_persist
+            && rt.active_procs[i].agent_id == agent_id
+        ) {
             return rt.active_procs[i].exec_id.clone()
         }
         i += 1
@@ -383,8 +395,8 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     }
     let token_sha256: String = own sha_opt
 
-    let now_ms: u64 = net_now_ms()
-    let token_expires_at_ms: u64 = now_ms + timeout_ms + grace_ms + 60000
+    let now_wall: u64 = rt.wall_now_ms()
+    let token_expires_at_ms: u64 = now_wall + timeout_ms + grace_ms + 60000
 
     let prep_res: TurnStartPrepared!StoreError = rt.store->prepare_turn_with_execution(
         agent.project_id,
@@ -398,7 +410,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
         timeout_ms,
         token_sha256,
         token_expires_at_ms,
-        now_ms,
+        now_wall,
     )
     if prep_res.error != null {
         if prep_res.error == StoreError.Constraint {
@@ -499,14 +511,31 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     }
     let spawned: ProcSpawnResult = spawn_res
 
-    let start_ms: u64 = net_now_ms()
+    let start_wall: u64 = rt.wall_now_ms()
+    let start_mono: u64 = rt.mono_now_ms()
     let started_res: TurnEventBundle!StoreError = rt.store->mark_turn_running(
         prepared.turn,
         spawned.pid,
-        start_ms,
+        start_wall,
     )
     if started_res.error != null {
+        // Child was already spawned (pid > 0): kill process group and mark unknown_outcome
+        // (NEVER delete or mark cancelled!). If DB is still unavailable, the durable 'starting'
+        // row reconciles strictly to unknown_outcome on restart (R1-09).
         srv->proc_signal_group(spawned.handle_id, true)
+        let uo: TurnEventBundle!StoreError = rt.store->finish_turn_and_execution(
+            prepared.turn.id,
+            prepared.execution.id,
+            agent.id,
+            queue_item_id,
+            TurnState.UnknownOutcome,
+            null,
+            null,
+            "",
+            "",
+            rt.wall_now_ms(),
+        )
+        if uo.error != null {}
         return StartedTurnOutcome{
             ok: false,
             http_status: 500,
@@ -523,13 +552,13 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             handle_id: spawned.handle_id,
             exec_id: started.turn.execution_id.clone(),
             pid: spawned.pid,
-            started_at_ms: start_ms,
+            started_mono_ms: start_mono,
             timeout_ms: timeout_ms,
             grace_ms: grace_ms,
             cancel_requested: false,
             timed_out: false,
             term_sent: false,
-            term_sent_at_ms: 0,
+            term_sent_mono_ms: 0,
             kill_sent: false,
             output_preview: "",
             is_turn: true,
@@ -547,6 +576,13 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             assistant_text: "",
             ndjson_buf: "",
             ndjson_overflow: false,
+            exited_pending_persist: false,
+            pending_exit_code: -1,
+            pending_signal_num: 0,
+            pending_finished_at_ms: 0,
+            pending_final_exec_state: ExecState.Failed,
+            pending_final_turn_state: TurnState.UnknownOutcome,
+            pending_persist_attempts: 0,
         },
     )
     rt.active_executions = u64(rt.active_procs.len())
@@ -569,7 +605,7 @@ fn (rt: mut EngineRuntime)->broadcast_event_if_valid(ev: JournalEventRow, srv: m
     let frame_opt: ?String = ev.format_sse_event_frame()
     if frame_opt != null {
         srv->sse_broadcast(frame_opt)
-        rt->sync_lifecycle_clients(srv.sse_client_count(), net_now_ms())
+        rt->sync_lifecycle_clients(srv.sse_client_count(), rt.mono_now_ms())
     }
 }
 
@@ -678,7 +714,7 @@ fn (rt: mut EngineRuntime)->process_turn_ndjson_line(
                 if !rt.active_procs[idx].term_sent {
                     srv->proc_signal_group(rt.active_procs[idx].handle_id, false)
                     rt.active_procs[idx].term_sent = true
-                    rt.active_procs[idx].term_sent_at_ms = now_ms
+                    rt.active_procs[idx].term_sent_mono_ms = rt.mono_now_ms()
                 }
             }
         }
@@ -851,24 +887,30 @@ pub fn (rt: mut EngineRuntime)->handle_turn_stderr_chunk(
     }
 }
 
-/// Automatically claims and starts the next `queued` item in `agent_queue` after a clean
-/// `completed` turn (respecting steer priority, FIFO order, and `aq_core::RunSpend` budget gate).
+/// Attempts to start a single confirmed not-started `queued` item for an idle agent (R1-07).
+/// On pre-exec transient spawn failure (`429`/`503`/`500`), persists bounded backoff retry
+/// metadata in `agent_queue` + monotonic deadline; transitions to explicit `failed` on retry
+/// exhaustion or permanent `400` config error. NEVER retries `unknown_outcome`.
 //@ effects c
-fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mut NetServer) {
-    if rt.agent_has_active_turn(agent_id) {
-        return
+fn (rt: mut EngineRuntime)->attempt_start_queued_item(
+    agent: AgentRow,
+    item: QueueItemRow,
+    srv: mut NetServer,
+) QueueStartAttemptResult {
+    let none = QueueStartAttemptResult{
+        started: false,
+        failed_permanently: false,
+        turn: null,
+        updated_item: null,
+        event: null,
     }
-    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
-    if ag_res.error != null || ag_res == null {
-        return
+    if rt.agent_has_active_turn(agent.id) {
+        return none
     }
-    let agent: AgentRow = own ag_res
-
-    let next_res: ?QueueItemRow!StoreError = rt.store->peek_next_queued_item(agent_id)
-    if next_res.error != null || next_res == null {
-        return
+    let st_opt: ?QueueItemStatus = parse_queue_status(item.status.bytes())
+    if st_opt == null || !st_opt.can_retry_not_started_spawn() {
+        return none
     }
-    let item: QueueItemRow = own next_res
 
     let eff_cmd: String
     if item.cmd_override.len() > 0 {
@@ -877,7 +919,7 @@ fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mu
         eff_cmd = agent.provider_cmd.clone()
     }
     if eff_cmd.len() == 0 {
-        return
+        return none
     }
     let eff_cwd: String
     if item.cwd_override.len() > 0 {
@@ -908,7 +950,7 @@ fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mu
         eff_budget,
     )
     if act != QueueDeliveryAction.StartImmediate {
-        return
+        return none
     }
 
     let empty_args: List<u8> = List<u8>.new()
@@ -927,18 +969,172 @@ fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mu
         item.id.clone(),
         mut srv,
     )
-    if started.ok && started.event != null {
-        rt->broadcast_event_if_valid(started.event, mut srv)
+    if started.ok && started.turn != null {
+        rt->clear_queue_retry_mono_deadline(item.id)
+        return QueueStartAttemptResult{
+            started: true,
+            failed_permanently: false,
+            turn: own started.turn,
+            updated_item: null,
+            event: own started.event,
+        }
+    }
+    if started.http_status == 409 && started.err_code == "agent_busy" {
+        return none
+    }
+
+    let retryable: bool = is_retryable_spawn_failure(started.http_status)
+    let dec: QueueRetryDecision = decide_queue_spawn_failure(
+        retryable,
+        item.retry_count,
+        MAX_QUEUE_SPAWN_RETRIES,
+        QUEUE_RETRY_BASE_MS,
+        QUEUE_RETRY_MAX_MS,
+    )
+    match dec.action {
+        QueueSpawnFailAction.RetryWithBackoff => {
+            let now_wall: u64 = rt.wall_now_ms()
+            let now_mono: u64 = rt.mono_now_ms()
+            let retry_wall: u64 = now_wall + dec.backoff_ms
+            let retry_mono: u64 = now_mono + dec.backoff_ms
+            let rec: !StoreError = rt.store->record_queue_spawn_retry(
+                item.id,
+                dec.next_retry_count,
+                retry_wall,
+                started.err_message,
+            )
+            if rec.error == null {
+                rt->set_queue_retry_mono_deadline(item.id, retry_mono)
+                let retried = QueueItemRow{
+                    id: item.id.clone(),
+                    seq: item.seq,
+                    agent_id: item.agent_id.clone(),
+                    source_id: item.source_id.clone(),
+                    text: item.text.clone(),
+                    delivery: item.delivery.clone(),
+                    priority: item.priority,
+                    status: "queued",
+                    turn_id: null,
+                    cmd_override: item.cmd_override.clone(),
+                    cwd_override: item.cwd_override.clone(),
+                    budget_override: item.budget_override,
+                    timeout_override: item.timeout_override,
+                    created_at_ms: item.created_at_ms,
+                    started_at_ms: null,
+                    finished_at_ms: null,
+                    retry_count: dec.next_retry_count,
+                    retry_after_ms: retry_wall,
+                    last_error: started.err_message.clone(),
+                }
+                return QueueStartAttemptResult{
+                    started: false,
+                    failed_permanently: false,
+                    turn: null,
+                    updated_item: own retried,
+                    event: null,
+                }
+            }
+            return none
+        }
+        QueueSpawnFailAction.FailExhausted, QueueSpawnFailAction.FailPermanent => {
+            rt->clear_queue_retry_mono_deadline(item.id)
+            let fres: QueueFailResult!StoreError = rt.store->fail_queued_item_not_started(
+                item.id,
+                dec.next_retry_count,
+                started.err_message,
+                rt.wall_now_ms(),
+            )
+            var fev: ?JournalEventRow = null
+            var fitem: ?QueueItemRow = null
+            if fres.error == null {
+                fev = own fres.event
+                fitem = own fres.item
+            }
+            rt->sync_lifecycle_work_counts()
+            return QueueStartAttemptResult{
+                started: false,
+                failed_permanently: true,
+                turn: null,
+                updated_item: own fitem,
+                event: own fev,
+            }
+        }
     }
 }
 
-/// Finalizes an exited streaming turn process:
+/// Automatically claims and starts the next due `queued` item in `agent_queue` for an idle agent
+/// (respecting steer priority, FIFO order, bounded retry backoff, and `aq_core::RunSpend` gate).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mut NetServer) {
+    if rt.agent_has_active_turn(agent_id) {
+        return
+    }
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null || ag_res == null {
+        return
+    }
+    let agent: AgentRow = own ag_res
+
+    let next_res: ?QueueItemRow!StoreError = rt.store->peek_next_queued_item(agent_id)
+    if next_res.error != null || next_res == null {
+        return
+    }
+    let item: QueueItemRow = own next_res
+
+    let mono_dl: ?u64 = rt.get_queue_retry_mono_deadline(item.id)
+    let ready: bool
+    if mono_dl != null {
+        ready = is_queue_item_ready_to_retry(mono_dl, rt.mono_now_ms())
+    } else {
+        ready = is_queue_item_ready_to_retry(item.retry_after_ms, rt.wall_now_ms())
+    }
+    if !ready {
+        return
+    }
+
+    let att: QueueStartAttemptResult = rt->attempt_start_queued_item(agent, item, mut srv)
+    if att.event != null {
+        rt->broadcast_event_if_valid(att.event, mut srv)
+    }
+}
+
+/// Periodic `poll()`-loop tick that automatically retries ONLY due confirmed not-started queued
+/// items explicitly scheduled for pre-exec retry (`retry_count > 0 && retry_after_ms > 0`, R1-07).
+/// Items paused behind a crashed/failed turn (`retry_count == 0`) stay safely paused, and
+/// `unknown_outcome` is NEVER retried.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->tick_agent_queues(srv: mut NetServer) {
+    let ids_res: List<String>!StoreError = rt.store->list_agent_ids_with_retry_queued_items()
+    if ids_res.error != null || ids_res.len() == 0 {
+        return
+    }
+    var i: usize = 0
+    for i < ids_res.len() {
+        let aid: String = ids_res[i]
+        if !rt.agent_has_active_turn(aid) {
+            let next_res: ?QueueItemRow!StoreError = rt.store->peek_next_queued_item(aid)
+            if next_res.error == null && next_res != null {
+                let head: QueueItemRow = own next_res
+                let st_opt: ?QueueItemStatus = parse_queue_status(head.status.bytes())
+                if (
+                    st_opt != null
+                    && st_opt.is_scheduled_for_spawn_retry(head.retry_count, head.retry_after_ms)
+                ) {
+                    rt->try_drain_next_queued_turn(aid, mut srv)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Finalizes an exited streaming turn process (R1-08):
 /// 1. Flushes any trailing unterminated NDJSON line in `ndjson_buf`.
 /// 2. Classifies terminal state via Z3+cvc5-proved `classify_turn_exit_state` (abrupt death
 ///    without valid terminal `result` -> `unknown_outcome`, NEVER `completed`!).
-/// 3. Atomically updates SQLite WAL (`turns`, `executions`, `agent_queue`, `agents`), revokes
-///    `AQ_EXEC_TOKEN`, broadcasts `turn_finished` SSE.
-/// 4. On clean `completed` exit ONLY, auto-drains the next `queued` item from `agent_queue`.
+/// 3. Persists terminal outcome to SQLite BEFORE retiring in-memory ownership; if SQLite fails
+///    transiently, keeps the entry in `active_procs` with `exited_pending_persist = true` so
+///    queue advancement stays blocked and `tick_pending_finalizations` retries until committed!
 //@ effects c
 pub fn (rt: mut EngineRuntime)->handle_turn_proc_exited(
     found_idx: usize,
@@ -946,10 +1142,10 @@ pub fn (rt: mut EngineRuntime)->handle_turn_proc_exited(
     signal_num: i32,
     srv: mut NetServer,
 ) {
-    if found_idx >= rt.active_procs.len() {
+    if found_idx >= rt.active_procs.len() || rt.active_procs[found_idx].exited_pending_persist {
         return
     }
-    // Flush any remaining trailing line before reaping.
+    // Flush any remaining trailing line before finalizing.
     if rt.active_procs[found_idx].ndjson_overflow {
         let turn_id_f: String = rt.active_procs[found_idx].turn_id.clone()
         let exec_id_f: String = rt.active_procs[found_idx].exec_id.clone()
@@ -960,7 +1156,7 @@ pub fn (rt: mut EngineRuntime)->handle_turn_proc_exited(
             agent_id_f,
             "line_exceeded_limit",
             "(truncated oversized line at EOF)",
-            net_now_ms(),
+            rt.wall_now_ms(),
         )
         if ev_f.error == null {
             rt->broadcast_event_if_valid(ev_f, mut srv)
@@ -974,19 +1170,11 @@ pub fn (rt: mut EngineRuntime)->handle_turn_proc_exited(
         rt->process_turn_ndjson_line(found_idx, clean_tail, mut srv)
     }
 
-    let exec_id: String = rt.active_procs[found_idx].exec_id.clone()
-    let turn_id: String = rt.active_procs[found_idx].turn_id.clone()
-    let agent_id: String = rt.active_procs[found_idx].agent_id.clone()
-    let queue_item_id: ?String = rt.active_procs[found_idx].queue_item_id.clone()
     let budget_exceeded: bool = rt.active_procs[found_idx].budget_exceeded
     let cancel_req: bool = rt.active_procs[found_idx].cancel_requested
     let timed_out: bool = rt.active_procs[found_idx].timed_out
     let has_result: bool = rt.active_procs[found_idx].has_result_frame
     let result_outcome: ResultOutcome = rt.active_procs[found_idx].result_outcome
-    let preview: String = rt.active_procs[found_idx].output_preview.clone()
-    let summary: String = rt.active_procs[found_idx].summary.clone()
-
-    rt->remove_active_proc_at(found_idx)
 
     let final_state: TurnState = classify_turn_exit_state(
         budget_exceeded,
@@ -997,36 +1185,15 @@ pub fn (rt: mut EngineRuntime)->handle_turn_proc_exited(
         exit_code,
         signal_num,
     )
-    var exit_opt: ?i64 = null
-    if signal_num == 0 && exit_code >= 0 {
-        exit_opt = i64(exit_code)
-    }
-    var sig_opt: ?i64 = null
-    if signal_num > 0 {
-        sig_opt = i64(signal_num)
-    }
+    rt.active_procs[found_idx].exited_pending_persist = true
+    rt.active_procs[found_idx].pending_exit_code = exit_code
+    rt.active_procs[found_idx].pending_signal_num = signal_num
+    rt.active_procs[found_idx].pending_finished_at_ms = rt.wall_now_ms()
+    rt.active_procs[found_idx].pending_final_turn_state = final_state
+    rt.active_procs[found_idx].pending_persist_attempts = 0
 
-    let fin_res: TurnEventBundle!StoreError = rt.store->finish_turn_and_execution(
-        turn_id,
-        exec_id,
-        agent_id,
-        queue_item_id,
-        final_state,
-        exit_opt,
-        sig_opt,
-        preview,
-        summary,
-        net_now_ms(),
-    )
-    if fin_res.error == null {
-        rt->broadcast_event_if_valid(fin_res.event, mut srv)
-    }
-    rt->sync_lifecycle_work_counts()
-
-    // Auto-drain next queued item ONLY on clean `completed` exit!
-    if final_state.should_auto_drain_queue_after_turn() {
-        rt->try_drain_next_queued_turn(agent_id, mut srv)
-    }
+    let committed: bool = rt->try_persist_pending_finalization_at(found_idx, mut srv)
+    if committed {}
 }
 
 // --- v4 HTTP Route Handlers ---
@@ -1110,7 +1277,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
     }
     let text_str: String = own text_opt
 
-    let has_src_field: bool = extract_json_field(body, "source_id") != null
+    let has_src_field: bool = doc.has_key("source_id")
     let src_opt: ?String = doc.get_str("source_id")
     let source_id: String
     if src_opt != null {
@@ -1137,7 +1304,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
         }
     }
 
-    let has_deliv: bool = extract_json_field(body, "delivery") != null
+    let has_deliv: bool = doc.has_key("delivery")
     let deliv_opt: ?String = doc.get_str("delivery")
     let delivery_mode: QueueDeliveryMode
     if deliv_opt != null {
@@ -1170,26 +1337,19 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
     if cwd_opt != null && cwd_opt.len() > 0 {
         cwd_ov = own cwd_opt
     }
-    var bud_ov: u32 = 0
-    let bud_opt: ?u64 = doc.get_u64("budget_cents")
-    if bud_opt != null {
-        if bud_opt > 4294967295 {
-            return http_outcome(
-                build_http_error_json(400, "invalid_input", "budget_cents exceeds u32 max"),
-            )
-        }
-        bud_ov = u32(bud_opt)
+
+    let parsed_bud: ParsedOptionalU64 = parse_optional_budget_cents(doc, 0)
+    if !parsed_bud.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_bud.error_message))
     }
-    var to_ov: u64 = 0
-    let to_opt: ?u64 = doc.get_u64("timeout_ms")
-    if to_opt != null {
-        if to_opt == 0 || to_opt > MAX_EXEC_TIMEOUT_MS {
-            return http_outcome(
-                build_http_error_json(400, "invalid_input", "timeout_ms must be 1..=600000"),
-            )
-        }
-        to_ov = to_opt
+    let bud_ov: u32 = u32(parsed_bud.value)
+
+    // Unified R2-05 timeout_ms validation: missing -> 0 (agent default), invalid type/range -> 400!
+    let parsed_to: ParsedOptionalU64 = parse_optional_timeout_ms(doc, 0)
+    if !parsed_to.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_to.error_message))
     }
+    let to_ov: u64 = parsed_to.value
     if cmd_ov.len() > 0 {
         let chk_cwd: String
         if cwd_ov.len() > 0 {
@@ -1222,7 +1382,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
         cwd_ov,
         bud_ov,
         to_ov,
-        net_now_ms(),
+        rt.wall_now_ms(),
     )
     if enq_res.error != null {
         return http_outcome(
@@ -1240,21 +1400,56 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
             ),
         )
     }
+    if enq.verdict == QueueEnqueueVerdict.DeduplicateExisting {
+        // Unified R2-03 deduplication across BOTH agent_queue and turns!
+        if enq.item != null {
+            let ex_item: QueueItemRow = own enq.item
+            let ij: String = ex_item.format_queue_item_json()
+            let tid_json: String
+            if ex_item.turn_id != null {
+                tid_json = json_quote(ex_item.turn_id)
+            } else {
+                tid_json = "null"
+            }
+            if enq.existing_turn != null {
+                let tj: String = enq.existing_turn.format_turn_json()
+                return http_outcome(
+                    build_http_json_response(
+                        200,
+                        "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"turn_id\":${tid_json},\"turn\":${tj},\"item\":${ij}}",
+                        null,
+                    ),
+                )
+            }
+            return http_outcome(
+                build_http_json_response(
+                    200,
+                    "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"turn_id\":${tid_json},\"item\":${ij}}",
+                    null,
+                ),
+            )
+        }
+        if enq.existing_turn != null {
+            let ex_turn: TurnRow = own enq.existing_turn
+            let tj: String = ex_turn.format_turn_json()
+            let tid_q: String = json_quote(ex_turn.id)
+            let eid_q: String = json_quote(ex_turn.execution_id)
+            return http_outcome(
+                build_http_json_response(
+                    200,
+                    "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj},\"item\":null}",
+                    null,
+                ),
+            )
+        }
+        return http_outcome(
+            build_http_error_json(409, "duplicate_source_id", "source_id already exists"),
+        )
+    }
     if enq.verdict == QueueEnqueueVerdict.RejectInvalidInput || enq.item == null {
         return http_outcome(build_http_error_json(400, "invalid_input", "invalid queue item"))
     }
     let item: QueueItemRow = own enq.item
-
-    if enq.verdict == QueueEnqueueVerdict.DeduplicateExisting {
-        let ij: String = item.format_queue_item_json()
-        return http_outcome(
-            build_http_json_response(
-                200,
-                "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"item\":${ij}}",
-                null,
-            ),
-        )
-    }
 
     var sse_frames: ?String = null
     var seq_out: u64 = 0
@@ -1270,19 +1465,9 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
     } else {
         eff_cmd = agent.provider_cmd.clone()
     }
-    let eff_cwd: String
-    if item.cwd_override.len() > 0 {
-        eff_cwd = item.cwd_override.clone()
-    } else {
-        eff_cwd = agent.provider_cwd_rel.clone()
-    }
     var eff_budget: u32 = agent.budget_cents
     if item.budget_override > 0 {
         eff_budget = item.budget_override
-    }
-    var eff_timeout: u64 = agent.timeout_ms
-    if item.timeout_override > 0 {
-        eff_timeout = item.timeout_override
     }
 
     let agent_busy: bool = rt.agent_has_active_turn(agent.id)
@@ -1293,49 +1478,35 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
         eff_budget,
     )
 
+    var out_item: QueueItemRow = own item
     if deliv_act == QueueDeliveryAction.StartImmediate {
-        let empty_args: List<u8> = List<u8>.new()
-        let started: StartedTurnOutcome = rt->spawn_streaming_turn(
-            agent,
-            item.text,
-            eff_cmd,
-            empty_args,
-            0,
-            eff_cmd,
-            eff_cwd,
-            eff_budget,
-            eff_timeout,
-            DEFAULT_EXEC_GRACE_MS,
-            item.source_id.clone(),
-            item.id.clone(),
-            mut srv,
-        )
-        if started.ok && started.turn != null {
-            let st_turn: TurnRow = own started.turn
-            if started.event != null {
-                seq_out = started.event.seq
-                sse_frames = concat_opt_sse_frames(
-                    sse_frames,
-                    started.event.format_sse_event_frame(),
-                )
-            }
+        let att: QueueStartAttemptResult = rt->attempt_start_queued_item(agent, out_item, mut srv)
+        if att.event != null {
+            seq_out = att.event.seq
+            sse_frames = concat_opt_sse_frames(sse_frames, att.event.format_sse_event_frame())
+        }
+        if att.started && att.turn != null {
+            let st_turn: TurnRow = own att.turn
             let running_item = QueueItemRow{
-                id: item.id.clone(),
-                seq: item.seq,
-                agent_id: item.agent_id.clone(),
-                source_id: item.source_id.clone(),
-                text: item.text.clone(),
-                delivery: item.delivery.clone(),
-                priority: item.priority,
+                id: out_item.id.clone(),
+                seq: out_item.seq,
+                agent_id: out_item.agent_id.clone(),
+                source_id: out_item.source_id.clone(),
+                text: out_item.text.clone(),
+                delivery: out_item.delivery.clone(),
+                priority: out_item.priority,
                 status: "running",
                 turn_id: st_turn.id.clone(),
-                cmd_override: item.cmd_override.clone(),
-                cwd_override: item.cwd_override.clone(),
-                budget_override: item.budget_override,
-                timeout_override: item.timeout_override,
-                created_at_ms: item.created_at_ms,
+                cmd_override: out_item.cmd_override.clone(),
+                cwd_override: out_item.cwd_override.clone(),
+                budget_override: out_item.budget_override,
+                timeout_override: out_item.timeout_override,
+                created_at_ms: out_item.created_at_ms,
                 started_at_ms: st_turn.started_at_ms,
                 finished_at_ms: null,
+                retry_count: out_item.retry_count,
+                retry_after_ms: 0,
+                last_error: "",
             }
             let ij: String = running_item.format_queue_item_json()
             let tid_q: String = json_quote(st_turn.id)
@@ -1349,12 +1520,16 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
                 response: own resp,
                 is_sse_stream: false,
                 broadcast_sse_frame: own sse_frames,
+                sse_cursor_seq: 0,
             }
+        }
+        if att.updated_item != null {
+            out_item = own att.updated_item
         }
     }
 
     rt->sync_lifecycle_work_counts()
-    let ij: String = item.format_queue_item_json()
+    let ij: String = out_item.format_queue_item_json()
     let resp: String = build_http_json_response(
         200,
         "{\"ok\":true,\"deduplicated\":false,\"started\":false,\"turn_id\":null,\"execution_id\":null,\"item\":${ij},\"seq\":${seq_out}}",
@@ -1364,6 +1539,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
         response: own resp,
         is_sse_stream: false,
         broadcast_sse_frame: own sse_frames,
+        sse_cursor_seq: 0,
     }
 }
 
@@ -1460,6 +1636,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
         response: own resp,
         is_sse_stream: false,
         broadcast_sse_frame: own frame,
+        sse_cursor_seq: 0,
     }
 }
 
@@ -1542,8 +1719,8 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
     }
     let prompt: String = own prompt_opt
 
-    // Optional idempotent `source_id` check.
-    let has_src: bool = extract_json_field(body, "source_id") != null
+    // Optional idempotent `source_id` check across BOTH `turns` AND `agent_queue` (R2-03).
+    let has_src: bool = doc.has_key("source_id")
     var source_id: ?String = null
     let src_opt: ?String = doc.get_str("source_id")
     if src_opt != null {
@@ -1564,9 +1741,17 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
     }
 
     if source_id != null {
-        let dup_res: ?TurnRow!StoreError = rt.store->lookup_turn_by_source_id(agent.id, source_id)
-        if dup_res.error == null && dup_res != null {
-            let ex: TurnRow = own dup_res
+        let ures: SourceIdLookupResult!StoreError = rt.store->lookup_source_id_unified(
+            agent.id,
+            source_id,
+        )
+        if ures.error != null {
+            return http_outcome(
+                build_http_error_json(500, "store_error", "failed to check source_id uniqueness"),
+            )
+        }
+        if ures.turn != null {
+            let ex: TurnRow = own ures.turn
             let tj: String = ex.format_turn_json()
             let tid_q: String = json_quote(ex.id)
             let eid_q: String = json_quote(ex.execution_id)
@@ -1575,6 +1760,15 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
                     200,
                     "{\"ok\":true,\"deduplicated\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj}}",
                     null,
+                ),
+            )
+        }
+        if ures.queue_item != null {
+            return http_outcome(
+                build_http_error_json(
+                    409,
+                    "source_id_conflict",
+                    "source_id already exists in agent_queue",
                 ),
             )
         }
@@ -1612,36 +1806,18 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
         cwd_rel = agent.provider_cwd_rel.clone()
     }
 
-    var budget_cents: u32 = agent.budget_cents
-    let has_bud: bool = extract_json_field(body, "budget_cents") != null
-    let bud_opt: ?u64 = doc.get_u64("budget_cents")
-    if bud_opt != null {
-        if bud_opt > 4294967295 {
-            return http_outcome(
-                build_http_error_json(400, "invalid_input", "budget_cents exceeds u32 max"),
-            )
-        }
-        budget_cents = u32(bud_opt)
-    } else if has_bud {
-        return http_outcome(
-            build_http_error_json(
-                400,
-                "invalid_input",
-                "budget_cents must be a non-negative integer",
-            ),
-        )
+    let parsed_bud: ParsedOptionalU64 = parse_optional_budget_cents(doc, agent.budget_cents)
+    if !parsed_bud.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_bud.error_message))
     }
+    let budget_cents: u32 = u32(parsed_bud.value)
 
-    var timeout_ms: u64 = agent.timeout_ms
-    let has_to: bool = extract_json_field(body, "timeout_ms") != null
-    let to_opt: ?u64 = doc.get_u64("timeout_ms")
-    if to_opt != null {
-        timeout_ms = to_opt
-    } else if has_to {
-        return http_outcome(
-            build_http_error_json(400, "invalid_input", "timeout_ms must be an integer"),
-        )
+    // Unified R2-05 timeout_ms validation: missing -> agent default, invalid type/range -> 400!
+    let parsed_to: ParsedOptionalU64 = parse_optional_timeout_ms(doc, agent.timeout_ms)
+    if !parsed_to.ok {
+        return http_outcome(build_http_error_json(400, "invalid_input", parsed_to.error_message))
     }
+    let timeout_ms: u64 = parsed_to.value
 
     var grace_ms: u64 = DEFAULT_EXEC_GRACE_MS
     let gr_opt: ?u64 = doc.get_u64("grace_ms")
@@ -1693,6 +1869,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
         response: own resp,
         is_sse_stream: false,
         broadcast_sse_frame: own frame,
+        sse_cursor_seq: 0,
     }
 }
 

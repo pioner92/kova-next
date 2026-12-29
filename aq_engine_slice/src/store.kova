@@ -386,12 +386,67 @@ fn read_opt_u64(st: mut sqlite::Stmt, col: i32) ?u64 {
 }
 
 //@ effects c
+pub fn (s: mut EngineStore)->set_busy_timeout_ms(ms: i32) !StoreError {
+    let clamped: i32 = sqlite::clamp_busy_timeout_ms(ms)
+    try s->exec_sql("PRAGMA busy_timeout = ${clamped};")
+}
+
+//@ effects c
+fn (s: mut EngineStore)->read_table_columns_in_tx(pragma_sql: String) Set<String>!StoreError {
+    var cols: Set<String> = Set<String>.new()
+    var st: sqlite::Stmt = try s->prep(pragma_sql)
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let col_name: String = st->col_text(1)
+        cols->add(own col_name)
+    }
+    return cols
+}
+
+//@ effects c
+fn (s: mut EngineStore)->read_schema_version_in_tx() u64!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return 0
+    }
+    let val_str: String = st->col_text(0)
+    let parsed: ?u64 = parse_u64_strict(val_str.bytes())
+    if parsed == null {
+        return StoreError.InvalidInput
+    }
+    return parsed
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->schema_version() String!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return "0"
+    }
+    return st->col_text(0)
+}
+
+//@ effects c
 fn (s: mut EngineStore)->migrate_tx() !StoreError {
+    // 1. Ensure schema_meta exists and inspect current persisted schema_version inside tx.
     try s->exec_sql("""
         CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        """)
+    let cur_ver: u64 = try s->read_schema_version_in_tx()
+    if cur_ver > 4 {
+        return StoreError.InvalidInput
+    }
+
+    // 2. Ensure base v3 tables exist (fresh DBs get full v4 columns on agents immediately).
+    try s->exec_sql("""
         CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -466,6 +521,26 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
             payload_json TEXT NOT NULL,
             created_at_ms INTEGER NOT NULL
         );
+        """)
+
+    // 3. Explicit v3 -> v4 upgrade: inspect PRAGMA table_info(agents) inside this transaction
+    //    and ALTER TABLE agents ADD COLUMN for every missing v4 column before bumping schema_version!
+    let agent_cols: Set<String> = try s->read_table_columns_in_tx("PRAGMA table_info(agents);")
+    if !agent_cols.contains("provider_cmd") {
+        try s->exec_sql("ALTER TABLE agents ADD COLUMN provider_cmd TEXT NOT NULL DEFAULT '';")
+    }
+    if !agent_cols.contains("provider_cwd_rel") {
+        try s->exec_sql("ALTER TABLE agents ADD COLUMN provider_cwd_rel TEXT NOT NULL DEFAULT '.';")
+    }
+    if !agent_cols.contains("budget_cents") {
+        try s->exec_sql("ALTER TABLE agents ADD COLUMN budget_cents INTEGER NOT NULL DEFAULT 0;")
+    }
+    if !agent_cols.contains("timeout_ms") {
+        try s->exec_sql("ALTER TABLE agents ADD COLUMN timeout_ms INTEGER NOT NULL DEFAULT 30000;")
+    }
+
+    // 4. Create v4 streaming turns, turn_events, and durable agent_queue tables & indexes.
+    try s->exec_sql("""
         CREATE TABLE IF NOT EXISTS turns (
             id TEXT PRIMARY KEY,
             agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE RESTRICT,
@@ -517,11 +592,34 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
             created_at_ms INTEGER NOT NULL,
             started_at_ms INTEGER,
             finished_at_ms INTEGER,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            retry_after_ms INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
             UNIQUE(agent_id, source_id)
         );
         CREATE INDEX IF NOT EXISTS idx_agent_queue_agent_order ON agent_queue(agent_id, status, priority DESC, seq ASC);
-        INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '4');
         """)
+
+    // 5. Upgrade any pre-retry v4 agent_queue table in place via PRAGMA table_info(agent_queue).
+    let queue_cols: Set<String> = try s->read_table_columns_in_tx("PRAGMA table_info(agent_queue);")
+    if !queue_cols.contains("retry_count") {
+        try s->exec_sql(
+            "ALTER TABLE agent_queue ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;",
+        )
+    }
+    if !queue_cols.contains("retry_after_ms") {
+        try s->exec_sql(
+            "ALTER TABLE agent_queue ADD COLUMN retry_after_ms INTEGER NOT NULL DEFAULT 0;",
+        )
+    }
+    if !queue_cols.contains("last_error") {
+        try s->exec_sql("ALTER TABLE agent_queue ADD COLUMN last_error TEXT NOT NULL DEFAULT '';")
+    }
+
+    // 6. Bump schema_version to '4' ONLY after every table and column migration succeeded!
+    try s->exec_sql(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '4');",
+    )
 }
 
 //@ effects c
@@ -1402,6 +1500,52 @@ pub fn (s: mut EngineStore)->list_journal_events_after(
 }
 
 //@ effects c
+pub fn (s: mut EngineStore)->list_journal_events_range(
+    after_seq: u64,
+    up_to_seq: u64,
+    limit: u64,
+) List<JournalEventRow>!StoreError {
+    var lim: u64 = limit
+    if lim == 0 || lim > 1000 {
+        lim = 1000
+    }
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT seq, event_type, payload_json, created_at_ms FROM journal_events WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT ?3",
+    )
+    try bind_i64(mut st, 1, i64(after_seq))
+    try bind_i64(mut st, 2, i64(up_to_seq))
+    try bind_i64(mut st, 3, i64(lim))
+    var out: List<JournalEventRow> = List<JournalEventRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        let seq_i: i64 = st->col_i64(0)
+        var seq_u: u64 = 0
+        if seq_i > 0 {
+            seq_u = u64(seq_i)
+        }
+        let ev_type: String = st->col_text(1)
+        let payload: String = st->col_text(2)
+        let ts_i: i64 = st->col_i64(3)
+        var ts_u: u64 = 0
+        if ts_i > 0 {
+            ts_u = u64(ts_i)
+        }
+        out->push(
+            JournalEventRow{
+                seq: seq_u,
+                event_type: own ev_type,
+                payload_json: own payload,
+                created_at_ms: ts_u,
+            },
+        )
+    }
+    return out
+}
+
+//@ effects c
 pub fn (s: mut EngineStore)->latest_journal_seq() u64!StoreError {
     var st: sqlite::Stmt = try s->prep("SELECT COALESCE(MAX(seq), 0) FROM journal_events")
     let status: sqlite::StepStatus = try step_stmt(mut st)
@@ -1494,7 +1638,7 @@ fn (s: mut EngineStore)->prepare_execution_tx(
     now_ms: u64,
 ) !StoreError {
     var st: sqlite::Stmt = try s->prep(
-        "INSERT INTO executions(id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, 'queued', NULL, NULL, '', ?6, NULL, ?7)",
+        "INSERT INTO executions(id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, 'starting', NULL, NULL, '', ?6, NULL, ?7)",
     )
     try bind_text(mut st, 1, exec_id)
     try bind_text(mut st, 2, project_id)
@@ -1508,8 +1652,9 @@ fn (s: mut EngineStore)->prepare_execution_tx(
     try s->insert_token_tx(token_sha256, exec_id, agent_id, project_id, token_expires_at_ms, now_ms)
 }
 
-/// Atomically persists a `queued` execution row AND its SHA-256 execution-scoped MCP token hash
-/// BEFORE `fork()` so a fast child can never race ahead of token insertion.
+/// Atomically persists a durable `starting` intent row AND its SHA-256 execution-scoped MCP token
+/// hash in SQLite WAL BEFORE `fork/exec` so a crash between spawn and `running` always reconciles
+/// strictly to `unknown_outcome` (NEVER `cancelled` or `completed`).
 //@ effects c
 pub fn (s: mut EngineStore)->prepare_execution_with_token(
     project_id: String,
@@ -1563,7 +1708,7 @@ pub fn (s: mut EngineStore)->prepare_execution_with_token(
         command_redacted: command_redacted.clone(),
         cwd_rel: cwd_rel.clone(),
         pid: 0,
-        state: "queued",
+        state: "starting",
         exit_code: null,
         signal_num: null,
         output_preview: "",
@@ -1748,6 +1893,26 @@ fn (s: mut EngineStore)->finish_execution_tx(
     output_preview: String,
     finished_at_ms: u64,
 ) ExecutionEventResult!StoreError {
+    let existing_opt: ?ExecutionRow = try s->get_execution_in_tx(exec_id)
+    if existing_opt == null {
+        return StoreError.NotFound
+    }
+    let existing: ExecutionRow = own existing_opt
+    let prev_st: ?ExecState = parse_exec_state(existing.state.bytes())
+    if prev_st != null && prev_st.is_exec_terminal() {
+        try s->revoke_token_tx(exec_id)
+        let payload_prev: String = existing.format_execution_json()
+        return ExecutionEventResult{
+            execution: own existing,
+            event: JournalEventRow{
+                seq: 0,
+                event_type: prev_st.exec_state_event_type(),
+                payload_json: own payload_prev,
+                created_at_ms: finished_at_ms,
+            },
+        }
+    }
+
     let state_str: String = final_state.exec_state_name()
     let ev_type: String = final_state.exec_state_event_type()
 
@@ -1818,7 +1983,7 @@ pub fn (s: mut EngineStore)->finish_execution_and_revoke_token(
 //@ effects c
 fn (s: mut EngineStore)->reconcile_interrupted_tx(now_ms: u64) u64!StoreError {
     var sel: sqlite::Stmt = try s->prep(
-        "SELECT id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms FROM executions WHERE state IN ('running', 'queued') ORDER BY started_at_ms ASC, id ASC",
+        "SELECT id, project_id, agent_id, command_redacted, cwd_rel, pid, state, exit_code, signal_num, output_preview, started_at_ms, finished_at_ms, timeout_ms FROM executions WHERE state IN ('starting', 'running', 'queued') ORDER BY started_at_ms ASC, id ASC",
     )
     var interrupted: List<ExecutionRow> = List<ExecutionRow>.new()
     for {

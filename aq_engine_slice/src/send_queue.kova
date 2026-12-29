@@ -10,6 +10,21 @@ import std
 pub const MAX_AGENT_QUEUE_DEPTH: u32 = 64
 pub const MAX_QUEUE_TEXT_BYTES: usize = 16384
 pub const MAX_SOURCE_ID_BYTES: usize = 128
+pub const MAX_QUEUE_SPAWN_RETRIES: u32 = 5
+pub const QUEUE_RETRY_BASE_MS: u64 = 100
+pub const QUEUE_RETRY_MAX_MS: u64 = 5000
+
+pub enum QueueSpawnFailAction implements std::Equality {
+    RetryWithBackoff,
+    FailExhausted,
+    FailPermanent,
+}
+
+pub struct QueueRetryDecision implements std::Equality {
+    pub action: QueueSpawnFailAction,
+    pub next_retry_count: u32,
+    pub backoff_ms: u64,
+}
 
 pub enum QueueDeliveryMode implements std::Equality {
     Queue,
@@ -688,6 +703,153 @@ pub fn (snap: EngineLifecycleSnapshot).lifecycle_update_work_counts(
         running_commands: lc.running_commands,
         waiting_reason: lc.waiting_reason,
     }
+}
+
+/// Only confirmed not-started `Queued` items are eligible for pre-exec spawn retry (R1-07).
+/// `UnknownOutcome` and all other terminal/running states are NEVER retried.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> status == QueueItemStatus.Queued
+//@ ensures status == QueueItemStatus.UnknownOutcome ==> !result
+//@ ensures status.is_queue_terminal() ==> !result
+pub fn (status: QueueItemStatus).can_retry_not_started_spawn() bool {
+    return status == QueueItemStatus.Queued
+}
+
+/// Returns `true` iff a queue item is explicitly scheduled for periodic pre-exec spawn retry
+/// (`status == Queued && retry_count > 0 && retry_after_ms > 0`). Items paused behind a crashed
+/// or failed turn have `retry_count == 0` and MUST NOT be auto-started by the retry ticker.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (status == QueueItemStatus.Queued && retry_count > 0 && retry_after_ms > 0)
+//@ ensures status == QueueItemStatus.UnknownOutcome ==> !result
+//@ ensures retry_count == 0 ==> !result
+pub fn (status: QueueItemStatus).is_scheduled_for_spawn_retry(
+    retry_count: u32,
+    retry_after_ms: u64,
+) bool {
+    return status == QueueItemStatus.Queued && retry_count > 0 && retry_after_ms > 0
+}
+
+/// Classifies whether a pre-exec spawn HTTP status represents a transient unavailable/capacity
+/// condition (confirmed not started) eligible for bounded retry vs a permanent validation error.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (http_status == 429 || http_status == 503 || http_status == 500) ==> result
+//@ ensures http_status == 400 ==> !result
+pub fn is_retryable_spawn_failure(http_status: u16) bool {
+    return http_status == 429 || http_status == 503 || http_status == 500
+}
+
+/// Overflow-free bounded exponential backoff: `min(max_ms, base_ms * 2^min(retry_count, 10))`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures base_ms == 0 || max_ms == 0 ==> result == 0
+//@ ensures max_ms > 0 ==> result <= max_ms
+pub fn compute_queue_retry_backoff_ms(retry_count: u32, base_ms: u64, max_ms: u64) u64 {
+    if base_ms == 0 || max_ms == 0 {
+        return 0
+    }
+    if base_ms >= max_ms {
+        return max_ms
+    }
+    var steps: u32 = retry_count
+    if steps > 10 {
+        steps = 10
+    }
+    var delay: u64 = base_ms
+    var i: u32 = 0
+    //@ invariant i <= steps
+    //@ invariant delay <= max_ms
+    //@ decreases steps - i
+    for i < steps {
+        if delay >= max_ms - delay {
+            return max_ms
+        }
+        delay = delay + delay
+        i += 1
+    }
+    return delay
+}
+
+/// Decides bounded retry vs explicit terminal `failed` transition on confirmed pre-exec spawn failure.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !retryable ==> (result.action == QueueSpawnFailAction.FailPermanent && result.backoff_ms == 0)
+//@ ensures (retryable && current_retries >= max_retries) ==> (result.action == QueueSpawnFailAction.FailExhausted && result.backoff_ms == 0)
+//@ ensures (retryable && current_retries < max_retries) ==> (result.action == QueueSpawnFailAction.RetryWithBackoff && result.next_retry_count == current_retries + 1)
+pub fn decide_queue_spawn_failure(
+    retryable: bool,
+    current_retries: u32,
+    max_retries: u32,
+    base_ms: u64,
+    max_ms: u64,
+) QueueRetryDecision {
+    if !retryable {
+        return QueueRetryDecision{
+            action: QueueSpawnFailAction.FailPermanent,
+            next_retry_count: current_retries,
+            backoff_ms: 0,
+        }
+    }
+    if current_retries >= max_retries {
+        return QueueRetryDecision{
+            action: QueueSpawnFailAction.FailExhausted,
+            next_retry_count: current_retries,
+            backoff_ms: 0,
+        }
+    }
+    let backoff: u64 = compute_queue_retry_backoff_ms(current_retries, base_ms, max_ms)
+    return QueueRetryDecision{
+        action: QueueSpawnFailAction.RetryWithBackoff,
+        next_retry_count: current_retries + 1,
+        backoff_ms: backoff,
+    }
+}
+
+/// Returns `true` iff a queued item's retry backoff deadline has elapsed (`retry_after_ms == 0`
+/// means immediately eligible).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures retry_after_ms == 0 ==> result
+//@ ensures (retry_after_ms > 0 && now_ms < retry_after_ms) ==> !result
+//@ ensures (retry_after_ms > 0 && now_ms >= retry_after_ms) ==> result
+pub fn is_queue_item_ready_to_retry(retry_after_ms: u64, now_ms: u64) bool {
+    return retry_after_ms == 0 || now_ms >= retry_after_ms
+}
+
+/// Canonical wire string for `aq_core::WaitingReason` (`null` for `None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures reason == WaitingReason.None ==> result == null
+//@ ensures reason != WaitingReason.None ==> result != null
+pub fn lifecycle_waiting_reason_name(reason: aq_core::WaitingReason) ?String {
+    match reason {
+        aq_core::WaitingReason.None => return null
+        aq_core::WaitingReason.ActiveExecutions => return "active_executions"
+        aq_core::WaitingReason.QueuedTasks => return "queued_tasks"
+        aq_core::WaitingReason.RunningCommands => return "running_commands"
+    }
+}
+
+/// Derives `awake` status wire string from actual `EngineLifecycleSnapshot` work counts (R2-07).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (snap.active_executions > 0 || snap.queued_tasks > 0 || snap.running_commands > 0) ==> result == "holding"
+//@ ensures (snap.active_executions == 0 && snap.queued_tasks == 0 && snap.running_commands == 0) ==> result == "idle"
+pub fn (snap: EngineLifecycleSnapshot).lifecycle_awake_state() String {
+    if snap.active_executions > 0 || snap.queued_tasks > 0 || snap.running_commands > 0 {
+        return "holding"
+    }
+    return "idle"
 }
 
 /// Evaluates stop confirmation via `aq_core::LifecycleState.request_stop`.

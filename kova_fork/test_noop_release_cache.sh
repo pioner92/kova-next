@@ -117,9 +117,9 @@ BIN1="${APP1}/kova-out/release/app1"
 SHA_COLD="$(sha256_file "$BIN1")"
 INO_COLD="$(file_inode "$BIN1")"
 
-STAMP_COUNT="$(find "${CACHE1}/kova/noop-rel-v2" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+STAMP_COUNT="$(find "${CACHE1}/kova/noop-rel-v3" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
 if [[ "$STAMP_COUNT" -ne 1 ]]; then
-  echo "FAIL [1]: expected 1 stamp in ${CACHE1}/kova/noop-rel-v2, found ${STAMP_COUNT}" >&2
+  echo "FAIL [1]: expected 1 stamp in ${CACHE1}/kova/noop-rel-v3, found ${STAMP_COUNT}" >&2
   exit 1
 fi
 if [[ "$COLD_OUT" != "kova-out/release/app1" ]]; then
@@ -481,7 +481,7 @@ fi
 
 # 6d. Corrupt stamp file in cache
 INO_BEFORE_CORRUPT="$(file_inode "$BIN1")"
-for sf in "${CACHE1}/kova/noop-rel-v2/"*.stamp; do
+for sf in "${CACHE1}/kova/noop-rel-v3/"*.stamp; do
   printf 'corrupted-stamp-garbage\n' > "$sf"
 done
 XDG_CACHE_HOME="$CACHE1" measure_cmd "$APP1" "$KOVA_PROVED" build --release
@@ -708,9 +708,9 @@ if [[ "$("$C_BIN")" != "c_magic=111" ]]; then
   echo "FAIL [9a]: expected c_magic=111, got '$("$C_BIN")'" >&2
   exit 1
 fi
-C_STAMPS="$(find "${CACHE_C}/kova/noop-rel-v2" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+C_STAMPS="$(find "${CACHE_C}/kova/noop-rel-v3" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
 if [[ "$C_STAMPS" -ne 1 ]]; then
-  echo "FAIL [9b]: expected 1 noop-rel-v2 stamp for C package, found ${C_STAMPS}" >&2
+  echo "FAIL [9b]: expected 1 noop-rel-v3 stamp for C package, found ${C_STAMPS}" >&2
   exit 1
 fi
 
@@ -887,9 +887,9 @@ if [[ "$("$OBJC_BIN")" != "objc_magic=222" ]]; then
   echo "FAIL [10a]: expected objc_magic=222, got '$("$OBJC_BIN")'" >&2
   exit 1
 fi
-OBJC_STAMPS="$(find "${CACHE_OBJC}/kova/noop-rel-v2" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+OBJC_STAMPS="$(find "${CACHE_OBJC}/kova/noop-rel-v3" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
 if [[ "$OBJC_STAMPS" -ne 1 ]]; then
-  echo "FAIL [10b]: expected 1 noop-rel-v2 stamp for ObjC package, found ${OBJC_STAMPS}" >&2
+  echo "FAIL [10b]: expected 1 noop-rel-v3 stamp for ObjC package, found ${OBJC_STAMPS}" >&2
   exit 1
 fi
 # Warm no-op hit on ObjC package
@@ -1086,4 +1086,543 @@ if [[ "$("$CMAC_BIN")" != "mac=502" ]]; then
 fi
 echo "PASS [12]: computed #include MACRO failed closed (0 stamps, 501->502 rebuilt cleanly)"
 
-echo "=== ALL 12 ADVERSARIAL NO-OP RELEASE CACHE (v2) REGRESSION TESTS PASSED ==="
+# ==============================================================================
+# 13. R1-04: Optional header appearing/disappearing in higher-priority dir
+# ==============================================================================
+echo "=== 13. R1-04: Negative header presence / search-path shadowing ==="
+SHAD_APP="${TMPD}/shad_app"
+CACHE_SHAD="${TMPD}/cache_shad"
+INC_HI="${TMPD}/inc_hi"
+INC_LO="${TMPD}/inc_lo"
+OUT_SHAD_CLEAN="${TMPD}/out_shad_clean"
+mkdir -p "${SHAD_APP}/src" "${SHAD_APP}/csrc" "${CACHE_SHAD}" "${INC_HI}" "${INC_LO}" "${OUT_SHAD_CLEAN}"
+
+cat > "${SHAD_APP}/kova.toml" <<'EOF'
+name = "shad_app"
+version = "0.1.0"
+
+[c]
+sources = ["csrc/use.c"]
+EOF
+cat > "${SHAD_APP}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t shad_values(void);
+EOF
+cat > "${INC_LO}/qopt.h" <<'EOF'
+#define QOPT_VAL 10
+EOF
+cat > "${INC_LO}/aopt.h" <<'EOF'
+#define AOPT_VAL 100
+EOF
+cat > "${SHAD_APP}/csrc/use.c" <<'EOF'
+#include "qopt.h"
+#include <aopt.h>
+#include <stdint.h>
+int32_t shad_values(void) { return QOPT_VAL + AOPT_VAL; }
+EOF
+cat > "${SHAD_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn read_shad() i32 {
+    return c::shad_values()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = read_shad()
+    try stdout::print("shad=${v}\n", io)
+}
+EOF
+
+SHAD_BIN="${SHAD_APP}/kova-out/release/shad_app"
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release
+SHAD_INO1="$(file_inode "$SHAD_BIN")"
+if [[ "$("$SHAD_BIN")" != "shad=110" ]]; then
+  echo "FAIL [13a]: expected shad=110, got '$("$SHAD_BIN")'" >&2
+  exit 1
+fi
+# Warm no-op hit before shadowing
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release
+if [[ "$(file_inode "$SHAD_BIN")" != "$SHAD_INO1" || "$LAST_RSS_BYTES" -gt $((14 * 1024 * 1024)) ]]; then
+  echo "FAIL [13b]: warm build did not hit noop-rel-v3 fast-path (rss=${LAST_RSS_BYTES})" >&2
+  exit 1
+fi
+# Create shadowing angled header in higher-priority CPATH dir (INC_HI)
+cat > "${INC_HI}/aopt.h" <<'EOF'
+#define AOPT_VAL 200
+EOF
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_SHAD_CLEAN"
+if [[ "$("$SHAD_BIN")" != "shad=210" || "$("$SHAD_BIN")" != "$("${OUT_SHAD_CLEAN}/shad_app")" ]]; then
+  echo "FAIL [13c]: higher-priority CPATH shadowing header returned stale binary ('$("$SHAD_BIN")' vs '$("${OUT_SHAD_CLEAN}/shad_app")')!" >&2
+  exit 1
+fi
+# Also create shadowing quoted header in cur_dir (csrc/qopt.h shadowing pkg_dir/qopt.h)
+cat > "${SHAD_APP}/csrc/qopt.h" <<'EOF'
+#define QOPT_VAL 30
+EOF
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_SHAD_CLEAN"
+if [[ "$("$SHAD_BIN")" != "shad=230" || "$("$SHAD_BIN")" != "$("${OUT_SHAD_CLEAN}/shad_app")" ]]; then
+  echo "FAIL [13d]: cur_dir quoted shadowing header returned stale binary ('$("$SHAD_BIN")')!" >&2
+  exit 1
+fi
+# Delete BOTH shadowing headers -> MUST invalidate back to 110!
+rm -f "${INC_HI}/aopt.h" "${SHAD_APP}/csrc/qopt.h"
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_SHAD" CPATH="${INC_HI}:${INC_LO}" measure_cmd "$SHAD_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_SHAD_CLEAN"
+if [[ "$("$SHAD_BIN")" != "shad=110" || "$("$SHAD_BIN")" != "$("${OUT_SHAD_CLEAN}/shad_app")" ]]; then
+  echo "FAIL [13e]: deleting shadowing headers returned stale binary ('$("$SHAD_BIN")')!" >&2
+  exit 1
+fi
+echo "PASS [13]: R1-04 negative lookup sealing (appear & disappear in CPATH and cur_dir) matches clean build"
+
+# ==============================================================================
+# 14. R2-01: Per-language C_INCLUDE_PATH vs OBJC_INCLUDE_PATH isolation
+# ==============================================================================
+echo "=== 14. R2-01: Per-language C_INCLUDE_PATH vs OBJC_INCLUDE_PATH ==="
+LANG_APP="${TMPD}/lang_inc_app"
+CACHE_LANG="${TMPD}/cache_lang"
+C_ONLY_INC="${TMPD}/c_only_inc"
+OBJC_ONLY_INC="${TMPD}/objc_only_inc"
+OUT_LANG_CLEAN="${TMPD}/out_lang_clean"
+mkdir -p "${LANG_APP}/src" "${LANG_APP}/native" "${CACHE_LANG}" "${C_ONLY_INC}" "${OBJC_ONLY_INC}" "${OUT_LANG_CLEAN}"
+
+cat > "${C_ONLY_INC}/lang_shared.h" <<'EOF'
+#define LANG_SHARED_VAL 100
+EOF
+cat > "${OBJC_ONLY_INC}/lang_shared.h" <<'EOF'
+#define LANG_SHARED_VAL 200
+EOF
+cat > "${LANG_APP}/kova.toml" <<'EOF'
+name = "lang_inc_app"
+version = "0.1.0"
+
+[c]
+sources = ["native/c_side.c", "native/m_side.m"]
+frameworks = ["Foundation"]
+EOF
+cat > "${LANG_APP}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t read_c_side(void);
+int32_t read_m_side(void);
+EOF
+cat > "${LANG_APP}/native/c_side.c" <<'EOF'
+#include <lang_shared.h>
+#include <stdint.h>
+int32_t read_c_side(void) { return LANG_SHARED_VAL; }
+EOF
+cat > "${LANG_APP}/native/m_side.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#import <lang_shared.h>
+#include <stdint.h>
+int32_t read_m_side(void) {
+    @autoreleasepool {
+        return [@(LANG_SHARED_VAL) intValue];
+    }
+}
+EOF
+cat > "${LANG_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn call_both(c_out: mut i32, m_out: mut i32) {
+    c_out.* = c::read_c_side()
+    m_out.* = c::read_m_side()
+}
+
+fn main(io: std::Io) !std::IoError {
+    var cv: i32 = 0
+    var mv: i32 = 0
+    call_both(mut cv, mut mv)
+    try stdout::print("c=${cv} m=${mv}\n", io)
+}
+EOF
+
+LANG_BIN="${LANG_APP}/kova-out/release/lang_inc_app"
+XDG_CACHE_HOME="$CACHE_LANG" C_INCLUDE_PATH="$C_ONLY_INC" OBJC_INCLUDE_PATH="$OBJC_ONLY_INC" \
+  measure_cmd "$LANG_APP" "$KOVA_PROVED" build --release
+LANG_INO1="$(file_inode "$LANG_BIN")"
+if [[ "$("$LANG_BIN")" != "c=100 m=200" ]]; then
+  echo "FAIL [14a]: expected 'c=100 m=200', got '$("$LANG_BIN")'" >&2
+  exit 1
+fi
+# Warm hit
+XDG_CACHE_HOME="$CACHE_LANG" C_INCLUDE_PATH="$C_ONLY_INC" OBJC_INCLUDE_PATH="$OBJC_ONLY_INC" \
+  measure_cmd "$LANG_APP" "$KOVA_PROVED" build --release
+if [[ "$(file_inode "$LANG_BIN")" != "$LANG_INO1" || "$LAST_RSS_BYTES" -gt $((14 * 1024 * 1024)) ]]; then
+  echo "FAIL [14b]: warm mixed C/ObjC build did not hit fast-path (rss=${LAST_RSS_BYTES})" >&2
+  exit 1
+fi
+# Edit ONLY OBJC_INCLUDE_PATH/lang_shared.h (200 -> 777) while C_INCLUDE_PATH/lang_shared.h stays 100!
+cat > "${OBJC_ONLY_INC}/lang_shared.h" <<'EOF'
+#define LANG_SHARED_VAL 777
+EOF
+XDG_CACHE_HOME="$CACHE_LANG" C_INCLUDE_PATH="$C_ONLY_INC" OBJC_INCLUDE_PATH="$OBJC_ONLY_INC" \
+  measure_cmd "$LANG_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_LANG" C_INCLUDE_PATH="$C_ONLY_INC" OBJC_INCLUDE_PATH="$OBJC_ONLY_INC" \
+  measure_cmd "$LANG_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_LANG_CLEAN"
+if [[ "$("$LANG_BIN")" != "c=100 m=777" || "$("$LANG_BIN")" != "$("${OUT_LANG_CLEAN}/lang_inc_app")" ]]; then
+  echo "FAIL [14c]: editing OBJC_INCLUDE_PATH header returned stale output ('$("$LANG_BIN")' vs '$("${OUT_LANG_CLEAN}/lang_inc_app")')!" >&2
+  exit 1
+fi
+# Edit ONLY C_INCLUDE_PATH/lang_shared.h (100 -> 555)
+cat > "${C_ONLY_INC}/lang_shared.h" <<'EOF'
+#define LANG_SHARED_VAL 555
+EOF
+XDG_CACHE_HOME="$CACHE_LANG" C_INCLUDE_PATH="$C_ONLY_INC" OBJC_INCLUDE_PATH="$OBJC_ONLY_INC" \
+  measure_cmd "$LANG_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_LANG" C_INCLUDE_PATH="$C_ONLY_INC" OBJC_INCLUDE_PATH="$OBJC_ONLY_INC" \
+  measure_cmd "$LANG_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_LANG_CLEAN"
+if [[ "$("$LANG_BIN")" != "c=555 m=777" || "$("$LANG_BIN")" != "$("${OUT_LANG_CLEAN}/lang_inc_app")" ]]; then
+  echo "FAIL [14d]: editing C_INCLUDE_PATH header returned stale output ('$("$LANG_BIN")')!" >&2
+  exit 1
+fi
+echo "PASS [14]: R2-01 per-language C_INCLUDE_PATH vs OBJC_INCLUDE_PATH isolation verified"
+
+# ==============================================================================
+# 15. R2 Supplemental: Alternative directive spellings + __has_include + digraph
+# ==============================================================================
+echo "=== 15. R2 Supplemental: #  import / line-spliced directives / __has_include ==="
+ALT_APP="${TMPD}/alt_dir_app"
+CACHE_ALT="${TMPD}/cache_alt"
+mkdir -p "${ALT_APP}/src" "${ALT_APP}/objc" "${CACHE_ALT}"
+cat > "${ALT_APP}/kova.toml" <<'EOF'
+name = "alt_dir_app"
+version = "0.1.0"
+
+[c]
+sources = ["objc/alt.m"]
+frameworks = ["Foundation"]
+EOF
+cat > "${ALT_APP}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t alt_sum(void);
+EOF
+cat > "${ALT_APP}/objc/a1.h" <<'EOF'
+#define A1_V 1
+EOF
+cat > "${ALT_APP}/objc/a2.h" <<'EOF'
+#define A2_V 2
+EOF
+cat > "${ALT_APP}/objc/a3.h" <<'EOF'
+#define A3_V 4
+EOF
+printf '#   import   "a1.h"\n#\t/* comment */ include "a2.h"\n#imp\\\nort "a3.h"\n#import <Foundation/Foundation.h>\n#include <stdint.h>\nint32_t alt_sum(void) { return A1_V + A2_V + A3_V; }\n' > "${ALT_APP}/objc/alt.m"
+cat > "${ALT_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn read_alt() i32 {
+    return c::alt_sum()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = read_alt()
+    try stdout::print("alt=${v}\n", io)
+}
+EOF
+ALT_BIN="${ALT_APP}/kova-out/release/alt_dir_app"
+XDG_CACHE_HOME="$CACHE_ALT" measure_cmd "$ALT_APP" "$KOVA_PROVED" build --release
+ALT_INO1="$(file_inode "$ALT_BIN")"
+if [[ "$("$ALT_BIN")" != "alt=7" ]]; then
+  echo "FAIL [15a]: expected alt=7, got '$("$ALT_BIN")'" >&2
+  exit 1
+fi
+XDG_CACHE_HOME="$CACHE_ALT" measure_cmd "$ALT_APP" "$KOVA_PROVED" build --release
+if [[ "$(file_inode "$ALT_BIN")" != "$ALT_INO1" ]]; then
+  echo "FAIL [15b]: warm build with #  import / line-spliced #import did not hit fast-path!" >&2
+  exit 1
+fi
+cat > "${ALT_APP}/objc/a1.h" <<'EOF'
+#define A1_V 10
+EOF
+XDG_CACHE_HOME="$CACHE_ALT" measure_cmd "$ALT_APP" "$KOVA_PROVED" build --release
+if [[ "$("$ALT_BIN")" != "alt=16" ]]; then
+  echo "FAIL [15c]: editing a1.h (via #   import) returned stale binary ('$("$ALT_BIN")')!" >&2
+  exit 1
+fi
+cat > "${ALT_APP}/objc/a3.h" <<'EOF'
+#define A3_V 40
+EOF
+XDG_CACHE_HOME="$CACHE_ALT" measure_cmd "$ALT_APP" "$KOVA_PROVED" build --release
+if [[ "$("$ALT_BIN")" != "alt=52" ]]; then
+  echo "FAIL [15d]: editing a3.h (via line-spliced #imp\\nort) returned stale binary ('$("$ALT_BIN")')!" >&2
+  exit 1
+fi
+
+# 15e. Direct __has_include MUST fail closed (0 stamps) and react immediately to file appear/disappear
+HI_APP="${TMPD}/has_inc_app"
+CACHE_HI="${TMPD}/cache_hi"
+OUT_HI_CLEAN="${TMPD}/out_hi_clean"
+mkdir -p "${HI_APP}/src" "${HI_APP}/csrc" "${CACHE_HI}" "${OUT_HI_CLEAN}"
+cat > "${HI_APP}/kova.toml" <<'EOF'
+name = "has_inc_app"
+version = "0.1.0"
+
+[c]
+sources = ["csrc/hi.c"]
+EOF
+cat > "${HI_APP}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t hi_val(void);
+EOF
+cat > "${HI_APP}/csrc/hi.c" <<'EOF'
+#include <stdint.h>
+#if __has_include("maybe_opt.h")
+#include "maybe_opt.h"
+#else
+#define MAYBE_VAL 11
+#endif
+int32_t hi_val(void) { return MAYBE_VAL; }
+EOF
+cat > "${HI_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn read_hi() i32 {
+    return c::hi_val()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = read_hi()
+    try stdout::print("hi=${v}\n", io)
+}
+EOF
+HI_BIN="${HI_APP}/kova-out/release/has_inc_app"
+XDG_CACHE_HOME="$CACHE_HI" measure_cmd "$HI_APP" "$KOVA_PROVED" build --release
+if [[ "$("$HI_BIN")" != "hi=11" ]]; then
+  echo "FAIL [15e]: expected hi=11, got '$("$HI_BIN")'" >&2
+  exit 1
+fi
+HI_STAMPS="$(find "${CACHE_HI}" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$HI_STAMPS" -ne 0 ]]; then
+  echo "FAIL [15f]: direct __has_include unexpectedly wrote ${HI_STAMPS} stamp(s)!" >&2
+  exit 1
+fi
+cat > "${HI_APP}/csrc/maybe_opt.h" <<'EOF'
+#define MAYBE_VAL 22
+EOF
+XDG_CACHE_HOME="$CACHE_HI" measure_cmd "$HI_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_HI" measure_cmd "$HI_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_HI_CLEAN"
+if [[ "$("$HI_BIN")" != "hi=22" || "$("$HI_BIN")" != "$("${OUT_HI_CLEAN}/has_inc_app")" ]]; then
+  echo "FAIL [15g]: __has_include appearing header returned stale output ('$("$HI_BIN")')!" >&2
+  exit 1
+fi
+rm -f "${HI_APP}/csrc/maybe_opt.h"
+XDG_CACHE_HOME="$CACHE_HI" measure_cmd "$HI_APP" "$KOVA_PROVED" build --release
+if [[ "$("$HI_BIN")" != "hi=11" ]]; then
+  echo "FAIL [15h]: __has_include disappearing header returned stale output ('$("$HI_BIN")')!" >&2
+  exit 1
+fi
+
+# 15i. Digraph %:include MUST fail closed (0 stamps) and never serve stale
+DG_APP="${TMPD}/digraph_app"
+CACHE_DG="${TMPD}/cache_dg"
+mkdir -p "${DG_APP}/src" "${DG_APP}/csrc" "${CACHE_DG}"
+cat > "${DG_APP}/kova.toml" <<'EOF'
+name = "digraph_app"
+version = "0.1.0"
+
+[c]
+sources = ["csrc/dg.c"]
+EOF
+cat > "${DG_APP}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t dg_val(void);
+EOF
+cat > "${DG_APP}/csrc/dg_hdr.h" <<'EOF'
+#define DG_NUM 61
+EOF
+cat > "${DG_APP}/csrc/dg.c" <<'EOF'
+#include <stdint.h>
+%:include "dg_hdr.h"
+int32_t dg_val(void) { return DG_NUM; }
+EOF
+cat > "${DG_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn read_dg() i32 {
+    return c::dg_val()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = read_dg()
+    try stdout::print("dg=${v}\n", io)
+}
+EOF
+DG_BIN="${DG_APP}/kova-out/release/digraph_app"
+XDG_CACHE_HOME="$CACHE_DG" measure_cmd "$DG_APP" "$KOVA_PROVED" build --release
+if [[ "$("$DG_BIN")" != "dg=61" ]]; then
+  echo "FAIL [15i]: expected dg=61, got '$("$DG_BIN")'" >&2
+  exit 1
+fi
+DG_STAMPS="$(find "${CACHE_DG}" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$DG_STAMPS" -ne 0 ]]; then
+  echo "FAIL [15j]: digraph %:include unexpectedly wrote ${DG_STAMPS} stamp(s)!" >&2
+  exit 1
+fi
+cat > "${DG_APP}/csrc/dg_hdr.h" <<'EOF'
+#define DG_NUM 62
+EOF
+XDG_CACHE_HOME="$CACHE_DG" measure_cmd "$DG_APP" "$KOVA_PROVED" build --release
+if [[ "$("$DG_BIN")" != "dg=62" ]]; then
+  echo "FAIL [15k]: digraph %:include returned stale output ('$("$DG_BIN")')!" >&2
+  exit 1
+fi
+echo "PASS [15]: #  import, line-spliced #import, direct __has_include, and digraph %:include verified"
+
+# ==============================================================================
+# 16. R2 Supplemental: __TIMESTAMP__ mtime changes & __DATE__/__TIME__ fail-closed
+# ==============================================================================
+echo "=== 16. R2 Supplemental: __TIMESTAMP__ mtime invalidation & __DATE__/__TIME__ ==="
+TS_APP="${TMPD}/ts_app"
+CACHE_TS="${TMPD}/cache_ts"
+OUT_TS_CLEAN="${TMPD}/out_ts_clean"
+mkdir -p "${TS_APP}/src" "${TS_APP}/csrc" "${CACHE_TS}" "${OUT_TS_CLEAN}"
+cat > "${TS_APP}/kova.toml" <<'EOF'
+name = "ts_app"
+version = "0.1.0"
+
+[c]
+sources = ["csrc/ts.c"]
+EOF
+cat > "${TS_APP}/c.h" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+int32_t read_ts(uint8_t *buf, size_t cap);
+EOF
+cat > "${TS_APP}/csrc/ts.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+int32_t read_ts(uint8_t *buf, size_t cap) {
+    const char *s = __TIMESTAMP__;
+    size_t n = strlen(s);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return (int32_t)n;
+}
+EOF
+cat > "${TS_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn get_ts() String {
+    var buf = [128]u8.filled(0)
+    let n: i32 = c::read_ts(mut buf[0..], buf.len())
+    return String.over(buf[0..<usize(n)]).clone()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let s: String = get_ts()
+    try stdout::print("ts=${s}\n", io)
+}
+EOF
+TS_BIN="${TS_APP}/kova-out/release/ts_app"
+touch -t 202401020304.05 "${TS_APP}/csrc/ts.c"
+XDG_CACHE_HOME="$CACHE_TS" measure_cmd "$TS_APP" "$KOVA_PROVED" build --release
+TS_OUT1="$("$TS_BIN")"
+TS_STAMPS="$(find "${CACHE_TS}" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$TS_STAMPS" -ne 0 ]]; then
+  echo "FAIL [16a]: __TIMESTAMP__ unexpectedly wrote ${TS_STAMPS} stamp(s)!" >&2
+  exit 1
+fi
+# Change ONLY mtime (bytes identical) -> MUST match clean build with new timestamp!
+touch -t 202506070809.10 "${TS_APP}/csrc/ts.c"
+XDG_CACHE_HOME="$CACHE_TS" measure_cmd "$TS_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_TS" measure_cmd "$TS_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_TS_CLEAN"
+TS_OUT2="$("$TS_BIN")"
+TS_CLEAN2="$("${OUT_TS_CLEAN}/ts_app")"
+if [[ "$TS_OUT2" == "$TS_OUT1" || "$TS_OUT2" != "$TS_CLEAN2" ]]; then
+  echo "FAIL [16b]: __TIMESTAMP__ mtime change mismatch (out1='${TS_OUT1}', out2='${TS_OUT2}', clean='${TS_CLEAN2}')" >&2
+  exit 1
+fi
+
+# 16c. Even token-pasted CAT(__TIME, STAMP__) invalidates on mtime touch via mtime-in-fingerprint!
+cat > "${TS_APP}/csrc/ts.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#define PASTE2(a, b) a##b
+#define PASTE(a, b) PASTE2(a, b)
+int32_t read_ts(uint8_t *buf, size_t cap) {
+    const char *s = PASTE(__TIME, STAMP__);
+    size_t n = strlen(s);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return (int32_t)n;
+}
+EOF
+touch -t 202402030405.06 "${TS_APP}/csrc/ts.c"
+XDG_CACHE_HOME="$CACHE_TS" measure_cmd "$TS_APP" "$KOVA_PROVED" build --release
+TS_PASTE1="$("$TS_BIN")"
+touch -t 202511121314.15 "${TS_APP}/csrc/ts.c"
+XDG_CACHE_HOME="$CACHE_TS" measure_cmd "$TS_APP" "$KOVA_PROVED" build --release
+XDG_CACHE_HOME="$CACHE_TS" measure_cmd "$TS_APP" "$KOVA_PROVED" build --release --no-cache --out-dir="$OUT_TS_CLEAN"
+TS_PASTE2="$("$TS_BIN")"
+TS_PASTE_CLEAN2="$("${OUT_TS_CLEAN}/ts_app")"
+if [[ "$TS_PASTE2" == "$TS_PASTE1" || "$TS_PASTE2" != "$TS_PASTE_CLEAN2" ]]; then
+  echo "FAIL [16c]: token-pasted __TIMESTAMP__ mtime change mismatch (p1='${TS_PASTE1}', p2='${TS_PASTE2}', clean='${TS_PASTE_CLEAN2}')" >&2
+  exit 1
+fi
+
+# 16d. __DATE__ and __TIME__ MUST fail closed (0 stamps)
+DT_APP="${TMPD}/dt_app"
+CACHE_DT="${TMPD}/cache_dt"
+mkdir -p "${DT_APP}/src" "${DT_APP}/csrc" "${CACHE_DT}"
+cat > "${DT_APP}/kova.toml" <<'EOF'
+name = "dt_app"
+version = "0.1.0"
+
+[c]
+sources = ["csrc/dt.c"]
+EOF
+cat > "${DT_APP}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t dt_len(void);
+EOF
+cat > "${DT_APP}/csrc/dt.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+int32_t dt_len(void) { return (int32_t)(strlen(__DATE__) + strlen(__TIME__)); }
+EOF
+cat > "${DT_APP}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn read_dt() i32 {
+    return c::dt_len()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = read_dt()
+    try stdout::print("dt=${v}\n", io)
+}
+EOF
+XDG_CACHE_HOME="$CACHE_DT" measure_cmd "$DT_APP" "$KOVA_PROVED" build --release
+DT_STAMPS="$(find "${CACHE_DT}" -type f -name '*.stamp' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$DT_STAMPS" -ne 0 ]]; then
+  echo "FAIL [16d]: __DATE__/__TIME__ unexpectedly wrote ${DT_STAMPS} stamp(s)!" >&2
+  exit 1
+fi
+echo "PASS [16]: __TIMESTAMP__ (direct & token-pasted) mtime invalidation and __DATE__/__TIME__ fail-closed verified"
+
+echo "=== ALL 16 ADVERSARIAL NO-OP RELEASE CACHE (v3) REGRESSION TESTS PASSED ==="

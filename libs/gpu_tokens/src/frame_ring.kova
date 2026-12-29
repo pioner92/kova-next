@@ -1,8 +1,15 @@
 //! Formally verified Apple Silicon triple-buffering frame-ring state machine
 //! and Metal constant-buffer alignment/bounds arithmetic.
 //!
+//! Each `FrameRingState` is bound to a unique `ring_id` and tracks per-slot strictly
+//! monotonic `slot_gens: [3]u64` incremented on every acquire. Slot release requires
+//! matching `(ring_id, slot, gen)` so neither cross-ring tokens nor stale-generation
+//! tokens can ever release another frame's live slot.
+//!
 //! All public functions are total (zero `//@ requires`, `audit=0`), zero-allocation,
 //! panic-free, and dual-solver proved by Z3 + cvc5 via `kprove`.
+
+import std
 
 /// Apple Silicon triple-buffering concurrency limit (120 Hz ProMotion).
 pub const MAX_IN_FLIGHT: usize = 3
@@ -10,21 +17,38 @@ pub const MAX_IN_FLIGHT: usize = 3
 /// Metal constant-buffer offset/stride alignment in bytes on Apple Silicon.
 pub const METAL_BUFFER_ALIGN: usize = 256
 
-/// Pure triple-buffered frame-ring occupancy state backed by a fixed-size `[3]bool` array.
+/// Pure triple-buffered frame-ring occupancy state backed by fixed-size `[3]bool` and `[3]u64`.
 pub struct FrameRingState {
+    pub ring_id: u64,
     pub busy: [3]bool,
+    pub slot_gens: [3]u64,
     pub next_slot: usize,
     pub frame_seq: u64,
 }
 
-/// Constructs an idle triple-buffered frame ring with all three slots free.
+/// Slot acquisition ticket binding `(ring_id, slot, gen, frame_seq)` to one in-flight frame.
+pub struct AcquiredSlot implements std::Equality {
+    pub ring_id: u64,
+    pub slot: usize,
+    pub gen: u64,
+    pub frame_seq: u64,
+}
+
+/// Constructs an idle triple-buffered frame ring bound to `ring_id` with all three slots free.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures forall i in 0..<MAX_IN_FLIGHT: !result.busy[i]
+//@ ensures result.ring_id == ring_id
+//@ ensures forall i in 0..<MAX_IN_FLIGHT: !result.busy[i] && result.slot_gens[i] == 0
 //@ ensures result.next_slot == 0 && result.frame_seq == 0
-pub fn FrameRingState.new() FrameRingState {
-    return FrameRingState{ busy: [3]bool.filled(false), next_slot: 0, frame_seq: 0 }
+pub fn FrameRingState.new(ring_id: u64) FrameRingState {
+    return FrameRingState{
+        ring_id: ring_id,
+        busy: [3]bool.filled(false),
+        slot_gens: [3]u64.filled(0),
+        next_slot: 0,
+        frame_seq: 0,
+    }
 }
 
 /// Returns `true` iff `slot` is in range `0..<3` and currently occupied by an in-flight frame.
@@ -38,6 +62,19 @@ pub fn (r: FrameRingState).is_slot_busy(slot: usize) bool {
         return false
     }
     return r.busy[slot]
+}
+
+/// Returns the current generation counter for `slot`, or `0` if `slot >= MAX_IN_FLIGHT`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures slot >= MAX_IN_FLIGHT ==> result == 0
+//@ ensures slot < MAX_IN_FLIGHT ==> result == r.slot_gens[slot]
+pub fn (r: FrameRingState).slot_generation(slot: usize) u64 {
+    if slot >= MAX_IN_FLIGHT {
+        return 0
+    }
+    return r.slot_gens[slot]
 }
 
 /// Returns the number of currently in-flight frame slots (always in `0..=3`).
@@ -75,47 +112,55 @@ pub fn (r: FrameRingState).can_write_slot(slot: usize) bool {
     return !r.busy[slot]
 }
 
-/// Acquires the next triple-buffer slot iff it is currently free.
+/// Acquires the next triple-buffer slot iff it is currently free and its generation has not
+/// reached `u64.MAX`.
 ///
-/// Marks the slot busy, advances `next_slot = (slot + 1) % 3`, saturating increments
-/// `frame_seq`, and returns the acquired slot index (`< 3`). Returns `null` without
-/// mutating state if the next slot is still busy in flight.
+/// Marks the slot busy, strictly increments `slot_gens[slot]`, advances
+/// `next_slot = (slot + 1) % 3`, saturating-increments `frame_seq`, and returns an
+/// `AcquiredSlot` carrying `(ring_id, slot, gen, frame_seq)`. Returns `null` without mutating
+/// state if the head slot is busy or its generation counter is exhausted.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result != null ==> result < MAX_IN_FLIGHT
-//@ ensures result != null ==> r.next_slot < MAX_IN_FLIGHT
-//@ ensures result != null ==> r.frame_seq >= old(r.frame_seq)
-//@ ensures result != null ==> (!old(r.busy)[result] && r.busy[result] && (forall i in 0..<MAX_IN_FLIGHT: (i != result ==> r.busy[i] == old(r.busy[i]))))
-//@ ensures result == null ==> ((forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i])) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq))
-pub fn (r: mut FrameRingState)->acquire_frame_slot() ?usize {
+//@ ensures r.ring_id == old(r.ring_id)
+//@ ensures result != null ==> (result.ring_id == r.ring_id && result.slot < MAX_IN_FLIGHT && result.gen == r.slot_gens[result.slot] && result.gen == old(r.slot_gens)[result.slot] + 1 && result.gen > 0 && result.frame_seq == r.frame_seq && r.next_slot < MAX_IN_FLIGHT && r.frame_seq >= old(r.frame_seq))
+//@ ensures result != null ==> (!old(r.busy)[result.slot] && r.busy[result.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != result.slot ==> (r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i])))))
+//@ ensures result == null ==> ((forall i in 0..<MAX_IN_FLIGHT: (r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i]))) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq))
+pub fn (r: mut FrameRingState)->acquire_frame_slot() ?AcquiredSlot {
     let slot: usize = r.next_slot % MAX_IN_FLIGHT
-    if r.busy[slot] {
+    if r.busy[slot] || r.slot_gens[slot] == u64.MAX {
         return null
     }
+    let next_gen: u64 = r.slot_gens[slot] + 1
     r.busy[slot] = true
+    r.slot_gens[slot] = next_gen
     r.next_slot = (slot + 1) % MAX_IN_FLIGHT
     if r.frame_seq < u64.MAX {
         r.frame_seq += 1
     }
-    return slot
+    return AcquiredSlot{ ring_id: r.ring_id, slot: slot, gen: next_gen, frame_seq: r.frame_seq }
 }
 
-/// Releases an in-flight frame slot iff `slot < 3` and that slot is currently busy.
+/// Releases an in-flight frame slot iff `ring_id == r.ring_id`, `slot < 3`, the slot is
+/// currently busy, and `gen > 0 && gen == r.slot_gens[slot]`.
 ///
-/// Returns `false` on out-of-range indices or double-complete attempts.
+/// Rejects cross-ring releases (`ring_id != r.ring_id`), stale/zero generations
+/// (`gen != r.slot_gens[slot]`), out-of-range indices, and double-complete attempts
+/// cleanly (`false`) while leaving `r.busy` and all other ring state completely unchanged.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result ==> slot < MAX_IN_FLIGHT
-//@ ensures slot >= MAX_IN_FLIGHT ==> (!result && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i])))
-//@ ensures slot < MAX_IN_FLIGHT ==> ((result <==> old(r.busy[slot])) && !r.busy[slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != slot ==> r.busy[i] == old(r.busy[i]))))
-//@ ensures r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq)
-pub fn (r: mut FrameRingState)->complete_frame_slot(slot: usize) bool {
-    if slot >= MAX_IN_FLIGHT {
+//@ ensures result <==> (ring_id == old(r.ring_id) && slot < MAX_IN_FLIGHT && old(r.busy[slot]) && gen > 0 && old(r.slot_gens[slot]) == gen)
+//@ ensures !result ==> (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i]))
+//@ ensures (ring_id != old(r.ring_id) || slot >= MAX_IN_FLIGHT || gen == 0 || (slot < MAX_IN_FLIGHT && gen != old(r.slot_gens[slot]))) ==> (!result && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i])))
+//@ ensures result ==> (slot < MAX_IN_FLIGHT && !r.busy[slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != slot ==> r.busy[i] == old(r.busy[i]))))
+//@ ensures forall i in 0..<MAX_IN_FLIGHT: r.slot_gens[i] == old(r.slot_gens[i])
+//@ ensures r.ring_id == old(r.ring_id) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq)
+pub fn (r: mut FrameRingState)->complete_frame_slot(ring_id: u64, slot: usize, gen: u64) bool {
+    if ring_id != r.ring_id || slot >= MAX_IN_FLIGHT {
         return false
     }
-    if !r.busy[slot] {
+    if !r.busy[slot] || gen == 0 || r.slot_gens[slot] != gen {
         return false
     }
     r.busy[slot] = false

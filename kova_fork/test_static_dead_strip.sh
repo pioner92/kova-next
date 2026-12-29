@@ -10,7 +10,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 LANG_ROOT="$(cd "$ROOT/.." && pwd)"
-KPROVE="${LANG_ROOT}/kprove/kova-out/release/kprove"
+KPROVE="${KPROVE_BIN:-${LANG_ROOT}/kprove/kova-out/release/kprove}"
 KOVA_PROVED="${ROOT}/src_work/kova-out/release/kova_proved"
 
 TMPD="$(mktemp -d)"
@@ -54,9 +54,18 @@ LIB_A="${OUT_LIB}/libaq_bridge.a"
 LIB_DYLIB="${OUT_LIB}/libaq_bridge.dylib"
 
 echo "=== 3. Verify static archive (.a) omits N_NO_DEAD_STRIP on C exports ==="
-if nm -m "$LIB_A" | grep -Fq '[no dead strip] _aq_bridge_'; then
+LIB_A_NM_FILE="${TMPD}/lib_a_nm.txt"
+if ! nm -m "$LIB_A" > "$LIB_A_NM_FILE"; then
+  echo "FAIL: nm -m failed on ${LIB_A}" >&2
+  exit 1
+fi
+if [[ ! -s "$LIB_A_NM_FILE" ]]; then
+  echo "FAIL: nm -m produced empty output on ${LIB_A}" >&2
+  exit 1
+fi
+if grep -Fq '[no dead strip] _aq_bridge_' "$LIB_A_NM_FILE"; then
   echo "FAIL: libaq_bridge.a still marks _aq_bridge_* with [no dead strip]!" >&2
-  nm -m "$LIB_A" | grep '[no dead strip]' | head -n 10 >&2
+  grep -F '[no dead strip]' "$LIB_A_NM_FILE" | head -n 10 >&2
   exit 1
 fi
 echo "PASS: libaq_bridge.a exports omit N_NO_DEAD_STRIP"
@@ -88,7 +97,12 @@ echo "PASS: dead-stripped C binary calling only aq_bridge_abi_version(): file=${
 
 echo "=== 5. Verify shared library (.dylib) retains ALL C exports for dlopen/dlsym ==="
 EXPECTED_EXPORTS="$(grep -c '^export c fn ' "${LANG_ROOT}/rust_bridge/kova_ffi/src/bridge.kova")"
-DYLIB_EXPORTS="$(nm -gU "$LIB_DYLIB" | grep -c ' T _aq_bridge_' || true)"
+DYLIB_NM_FILE="${TMPD}/dylib_nm.txt"
+if ! nm -gU "$LIB_DYLIB" > "$DYLIB_NM_FILE"; then
+  echo "FAIL: nm -gU failed on ${LIB_DYLIB}" >&2
+  exit 1
+fi
+DYLIB_EXPORTS="$(grep -c ' T _aq_bridge_' "$DYLIB_NM_FILE" || true)"
 echo "libaq_bridge.dylib exported _aq_bridge_* symbols: ${DYLIB_EXPORTS} (expected ${EXPECTED_EXPORTS})"
 if [[ "$DYLIB_EXPORTS" != "$EXPECTED_EXPORTS" ]]; then
   echo "FAIL: libaq_bridge.dylib export count mismatch (got ${DYLIB_EXPORTS}, expected ${EXPECTED_EXPORTS})" >&2

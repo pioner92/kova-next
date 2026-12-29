@@ -336,12 +336,14 @@ fn (ctx: mut VerifierCtx)->make_diff_param_sval(
         }
         Ktype.Float => {
             let sym: String = sym_prefix.clone()
-            let fin: String = "${sym_prefix}__fin"
+            let cls: String = "${sym_prefix}__cls"
             ctx.decls->push("(declare-const ${sym} Real)")
-            ctx.decls->push("(declare-const ${fin} Bool)")
-            ctx.facts->push("(=> ${fin} ${pty.kind.smt_in_range(sym)})")
+            ctx.decls->push("(declare-const ${cls} Int)")
+            ctx.facts->push(
+                "(and (kova_fcls_valid ${cls}) (=> (= ${cls} 0) ${pty.kind.smt_in_range(sym)}))",
+            )
             ctx.model_vars->push(ModelVar{ display: disp_name.clone(), smt_expr: sym.clone() })
-            return Sval.Float{ smt: own sym, finite: own fin, kind: pty.kind }
+            return Sval.Float{ smt: own sym, cls: own cls, kind: pty.kind }
         }
         Ktype.TypeParam => {
             let sym: String = sym_prefix.clone()
@@ -351,18 +353,20 @@ fn (ctx: mut VerifierCtx)->make_diff_param_sval(
         Ktype.Slice => {
             let arr: String = "${sym_prefix}__arr"
             let len: String = "${sym_prefix}__len"
-            let elem_sort: String
-            match pty.elem {
-                ElemType.Int => elem_sort = "Int"
-                ElemType.Float => elem_sort = "Real"
-                ElemType.Bool => elem_sort = "Bool"
-                ElemType.Opaque => elem_sort = "KovaOpaque"
-            }
+            let elem_sort: String = pty.elem.elem_type_smt_sort()
             ctx.decls->push("(declare-const ${arr} (Array Int ${elem_sort}))")
+            var cls_arr: String = ""
+            match pty.elem {
+                ElemType.Float => {
+                    cls_arr = "${sym_prefix}__cls"
+                    ctx.decls->push("(declare-const ${cls_arr} (Array Int Int))")
+                }
+                _ => {}
+            }
             ctx.decls->push("(declare-const ${len} Int)")
             ctx.facts->push(IntKind.Usize.smt_in_range(len))
             ctx.model_vars->push(ModelVar{ display: "${disp_name}.len()", smt_expr: len.clone() })
-            return Sval.Slice{ arr: own arr, len: own len, elem: pty.elem }
+            return Sval.Slice{ arr: own arr, cls_arr: own cls_arr, len: own len, elem: pty.elem }
         }
         Ktype.Array => return ctx->make_fresh_array(pty.elem, pty.len, sym_prefix, null)
         Ktype.Struct => {
@@ -435,7 +439,7 @@ fn diff_modifies_frame_smt(
                                 let eq: ?String = (
                                     p_post.fields[fi].val
                                     .to_sval()
-                                    .sval_eq_smt(ef.val.to_sval())
+                                    .sval_frame_eq_smt(ef.val.to_sval())
                                 )
                                 if eq != null {
                                     frame = smt_and(frame, eq)
