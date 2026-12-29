@@ -88,6 +88,7 @@ REQUIRED_INPUT_DIGEST_KEYS = (
     "aq_pilot_B_sha256",
     "libs_A_sha256",
     "libs_B_sha256",
+    "stage4_bench_B_sha256",
 )
 
 _HEX_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
@@ -199,7 +200,7 @@ def _require_sha256(obj: dict[str, Any], key: str, ctx: str) -> str:
     return str(val).lower()
 
 
-def _validate_summary(obj: Any, ctx: str) -> dict[str, Any]:
+def _validate_summary(obj: Any, ctx: str, *, positive_runs: bool = False) -> dict[str, Any]:
     d = _require_dict(obj, ctx)
     n = _require_real_int(d, "n", ctx, min_val=1)
     p50 = _require_real_number(d, "p50", ctx, min_val=0.0)
@@ -218,7 +219,7 @@ def _validate_summary(obj: Any, ctx: str) -> dict[str, Any]:
         raise ValueError(f"runs array length mismatch at {ctx}.runs (expected {n})")
     runs_f: list[float] = []
     for i, item in enumerate(runs_raw):
-        if not _is_real_number(item) or float(item) < 0.0:
+        if not _is_real_number(item) or float(item) < 0.0 or (positive_runs and float(item) == 0.0):
             raise ValueError(f"invalid numeric run sample at {ctx}.runs[{i}]")
         runs_f.append(float(item))
     if samples_raw is not None and runs_raw is not samples_raw:
@@ -278,10 +279,11 @@ def _validate_ab_summary(
     require_delta: bool = True,
     expected_n: int | None = None,
     min_n: int = 1,
+    positive_runs: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     d = _require_dict(obj, ctx)
-    sa = _validate_summary(d.get("A"), f"{ctx}.A")
-    sb = _validate_summary(d.get("B"), f"{ctx}.B")
+    sa = _validate_summary(d.get("A"), f"{ctx}.A", positive_runs=positive_runs)
+    sb = _validate_summary(d.get("B"), f"{ctx}.B", positive_runs=positive_runs)
     if sa["n"] < min_n or sb["n"] < min_n:
         raise ValueError(
             f"insufficient sample count at {ctx}: A.n={sa['n']} B.n={sb['n']} (expected >= {min_n})"
@@ -544,10 +546,12 @@ def _validate_provenance_meta(
                 raise ValueError(
                     f"snapshot provenance mismatch in {report_path}: invalid clean rev_B_mode={sp['rev_B_mode']!r}"
                 )
-        if "snapshot_A_tree_sha256" in sp:
-            _require_sha256(sp, "snapshot_A_tree_sha256", "meta.snapshot_provenance")
-        if "snapshot_B_tree_sha256" in sp:
-            _require_sha256(sp, "snapshot_B_tree_sha256", "meta.snapshot_provenance")
+        _require_sha256(sp, "snapshot_A_tree_sha256", "meta.snapshot_provenance")
+        _require_sha256(sp, "snapshot_B_tree_sha256", "meta.snapshot_provenance")
+        if sp.get("rev_B_mode") != rev_b_mode or rev_b_mode not in ("immutable_git_archive", "dirty_worktree_snapshot"):
+            raise ValueError(f"snapshot provenance mismatch in {report_path}: rev_B_mode missing or inconsistent")
+        if dirty and sp.get("rev_B_archive_sha256") is not None:
+            raise ValueError(f"snapshot provenance mismatch in {report_path}: dirty snapshot cannot have an immutable B archive")
 
     if expected_tool_digests is not None:
         for raw_key, exp_digest in expected_tool_digests.items():
@@ -599,24 +603,27 @@ def _validate_provenance_meta(
                     f"actual snapshot provenance mismatch in {report_path} for diff_A_to_B_sha256: "
                     f"runner={exp_diff!r} report={recorded_shas['diff_A_to_B_sha256']!r}"
                 )
-        for tk in ("kova_bin_sha256", "kova_proved_bin_sha256", "z3_bin_sha256", "cvc5_bin_sha256"):
-            if tk in expected_provenance and tk in meta:
-                exp_tv = expected_provenance[tk]
-                act_tv = meta[tk]
-                if not _is_sha256_hex(exp_tv) or not _is_sha256_hex(act_tv) or str(exp_tv).lower() != str(act_tv).lower():
-                    raise ValueError(
-                        f"tool binary provenance mismatch in {report_path} for {tk}: "
-                        f"runner={exp_tv!r} report={act_tv!r}"
-                    )
-        exp_sp = expected_provenance.get("snapshot_provenance")
-        if isinstance(exp_sp, dict) and isinstance(sp_raw, dict):
-            for spk in ("rev_A", "rev_B", "rev_A_archive_sha256", "rev_B_archive_sha256"):
-                if spk in exp_sp and sp_raw.get(spk) is not None and exp_sp.get(spk) is not None:
-                    if str(sp_raw[spk]).lower() != str(exp_sp[spk]).lower():
-                        raise ValueError(
-                            f"actual snapshot provenance mismatch in {report_path} for snapshot_provenance.{spk}: "
-                            f"runner={exp_sp[spk]!r} report={sp_raw[spk]!r}"
-                        )
+        common_tools = ["kova_bin_sha256", "z3_bin_sha256", "cvc5_bin_sha256"]
+        if "kova_proved_bin_sha256" in expected_provenance:
+            common_tools.append("kova_proved_bin_sha256")
+        for tk in common_tools:
+            exp_tv = _require_sha256(expected_provenance, tk, "runner")
+            act_tv = _require_sha256(meta, tk, "meta")
+            if exp_tv != act_tv:
+                raise ValueError(
+                    f"tool binary provenance mismatch in {report_path} for {tk}: "
+                    f"runner={exp_tv!r} report={act_tv!r}"
+                )
+        exp_sp = _require_dict(expected_provenance.get("snapshot_provenance"), "runner.snapshot_provenance")
+        sp = _require_dict(sp_raw, "meta.snapshot_provenance")
+        for spk in ("rev_A", "rev_B", "rev_A_archive_sha256", "rev_B_archive_sha256",
+                    "snapshot_A_tree_sha256", "snapshot_B_tree_sha256", "rev_B_mode", "dirty",
+                    "dirty_diff_sha256", "diff_A_to_B_sha256"):
+            if spk not in exp_sp or spk not in sp or sp[spk] != exp_sp[spk]:
+                raise ValueError(
+                    f"actual snapshot provenance mismatch in {report_path} for snapshot_provenance.{spk}: "
+                    f"runner={exp_sp.get(spk)!r} report={sp.get(spk)!r}"
+                )
 
     return meta
 
@@ -632,7 +639,7 @@ def verify_full_report(
     expected_tool_digests: dict[str, str] | None = None,
     expected_reps: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Validate that the full 4-criteria Stage 6 A/B report exists and has valid substantive schema & provenance."""
+    """Validate full-report structure; compare actual provenance when supplied by the fresh runner."""
     if not report_path.is_file():
         raise FileNotFoundError(
             f"missing required full Stage 6 A/B report at {report_path}; "
@@ -664,7 +671,7 @@ def verify_full_report(
         repo=repo,
         allow_dirty=allow_dirty,
         require_kova_proved=True,
-        require_snapshot_provenance=False,
+        require_snapshot_provenance=True,
         expected_provenance=expected_provenance,
         expected_tool_digests=expected_tool_digests,
     )
@@ -672,22 +679,23 @@ def verify_full_report(
     for dk in REQUIRED_INPUT_DIGEST_KEYS:
         _require_sha256(input_digests, dk, "meta.input_digests")
 
-    rep_expectations: dict[str, int] = {}
-    if "expected_reps" in meta and meta["expected_reps"] is not None:
-        meta_reps = _require_dict(meta["expected_reps"], "meta.expected_reps")
-        for rk, rv in meta_reps.items():
-            if not _is_real_int(rv) or int(rv) < 1:
-                raise ValueError(f"invalid meta.expected_reps.{rk}: expected integer >= 1, got {rv!r}")
-            rep_expectations[str(rk)] = int(rv)
+    if expected_provenance is not None:
+        runner_inputs = _require_dict(expected_provenance.get("input_digests"), "runner.input_digests")
+        for dk in REQUIRED_INPUT_DIGEST_KEYS:
+            if _require_sha256(input_digests, dk, "meta.input_digests") != _require_sha256(runner_inputs, dk, "runner.input_digests"):
+                raise ValueError(f"actual snapshot input digest mismatch for {dk}")
+
+    # The canonical runner has a fixed coverage schedule. An older report or
+    # a report declaring fewer repetitions must not satisfy the full gate.
+    rep_expectations = dict(full_gate.FULL_EXPECTED_REPS)
+    meta_reps = _require_dict(meta.get("expected_reps"), "meta.expected_reps")
+    for key, n in rep_expectations.items():
+        if _require_real_int(meta_reps, key, "meta.expected_reps", min_val=1) != n:
+            raise ValueError(f"expected_reps mismatch for {key}: canonical runner requires {n}")
     if expected_reps is not None:
-        for rk, rv in expected_reps.items():
-            if not _is_real_int(rv) or int(rv) < 1:
-                raise ValueError(f"invalid expected_reps.{rk}: expected integer >= 1, got {rv!r}")
-            if rk in rep_expectations and rep_expectations[rk] != int(rv):
-                raise ValueError(
-                    f"expected_reps mismatch for {rk}: report declares {rep_expectations[rk]} != expected {rv}"
-                )
-            rep_expectations[str(rk)] = int(rv)
+        for key, n in expected_reps.items():
+            if not _is_real_int(n) or rep_expectations.get(key) != n:
+                raise ValueError(f"expected_reps mismatch for {key}: canonical runner requires {rep_expectations.get(key)}")
 
     def _exp_reps(key: str, entry: dict[str, Any] | None = None) -> int | None:
         exp_val = rep_expectations.get(key)
@@ -702,6 +710,11 @@ def verify_full_report(
     s0 = _require_dict(data["suite0_kprove_toolchain"], "suite0_kprove_toolchain")
     kp_a_sha = _require_sha256(s0, "kprove_a_sha256", "suite0_kprove_toolchain")
     kp_b_sha = _require_sha256(s0, "kprove_b_sha256", "suite0_kprove_toolchain")
+    if expected_provenance is not None:
+        for side, actual in (("A", kp_a_sha), ("B", kp_b_sha)):
+            key = f"kprove_{side}_sha256"
+            if actual != _require_sha256(expected_provenance, key, "runner"):
+                raise ValueError(f"kprove binary provenance mismatch for {key}")
     kp_bin_parity = _validate_binary_parity(
         s0.get("kprove_binary_parity"), "suite0_kprove_toolchain.kprove_binary_parity"
     )
@@ -729,12 +742,12 @@ def verify_full_report(
     s0_rss_a, _ = _validate_ab_summary(
         s0.get("kprove_cold_build_rss_mib"),
         "suite0_kprove_toolchain.kprove_cold_build_rss_mib",
-        expected_n=s0_ms_a["n"],
+        expected_n=s0_ms_a["n"], positive_runs=True,
     )
     s0_foot_a, _ = _validate_ab_summary(
         s0.get("kprove_cold_build_footprint_mib"),
         "suite0_kprove_toolchain.kprove_cold_build_footprint_mib",
-        expected_n=s0_ms_a["n"],
+        expected_n=s0_ms_a["n"], positive_runs=True,
     )
     if s0_rss_a["n"] != s0_ms_a["n"] or s0_foot_a["n"] != s0_ms_a["n"]:
         raise ValueError("suite0_kprove_toolchain cold build metric sample counts disagree")
@@ -748,7 +761,7 @@ def verify_full_report(
             entry.get("wall_ms"), f"suite1_regular_builds_tests.{wl}.wall_ms", expected_n=wl_exp_n
         )
         _validate_ab_summary(
-            entry.get("rss_mib"), f"suite1_regular_builds_tests.{wl}.rss_mib", expected_n=w_a["n"]
+            entry.get("rss_mib"), f"suite1_regular_builds_tests.{wl}.rss_mib", expected_n=w_a["n"], positive_runs=True
         )
 
     # 4. suite2_incremental_verify (incremental verification metrics)
@@ -767,6 +780,7 @@ def verify_full_report(
         _validate_ab_summary(
             entry.get("rss_mib"),
             f"suite2_incremental_verify.{sc}.rss_mib",
+            positive_runs=True,
             require_delta=False,
             expected_n=p_a["n"],
         )
@@ -844,7 +858,7 @@ def verify_full_report(
                 "peak_concurrent_rss_mib",
                 "peak_concurrent_cpu_pct",
             ):
-                metric_summaries[metric] = _validate_summary(ws.get(metric), f"{wctx}.{metric}")
+                metric_summaries[metric] = _validate_summary(ws.get(metric), f"{wctx}.{metric}", positive_runs=metric == "peak_concurrent_rss_mib")
             wave_n = metric_summaries["total_wall_ms"]["n"]
             if wave_exp_n is not None and wave_n != wave_exp_n:
                 raise ValueError(
@@ -1050,6 +1064,7 @@ def verify_full_report(
         _validate_ab_summary(
             app.get("rss_mib"),
             f"suite4_user_binary_and_runtime.{app_key}.rss_mib",
+            positive_runs=True,
             require_delta=False,
             expected_n=app_w_a["n"],
         )
@@ -1078,7 +1093,7 @@ def verify_full_report(
         total_verified = _require_real_int(m, "total_runs_verified", mctx, min_val=2)
         wall_a, wall_b = _validate_ab_summary(m.get("wall_ms"), f"{mctx}.wall_ms", expected_n=rt_exp_n)
         rss_a, rss_b = _validate_ab_summary(
-            m.get("rss_mib"), f"{mctx}.rss_mib", require_delta=False, expected_n=wall_a["n"]
+            m.get("rss_mib"), f"{mctx}.rss_mib", require_delta=False, expected_n=wall_a["n"], positive_runs=True
         )
         if timed_a != wall_a["n"] or timed_b != wall_b["n"]:
             raise ValueError(
@@ -1115,6 +1130,7 @@ def verify_full_report(
         "path": str(report_path),
         "sha256": sha256_file(report_path),
         "sections": list(REQUIRED_FULL_REPORT_SECTIONS),
+        "runtime_provenance_compared": expected_provenance is not None,
         "meta": meta,
     }
 
@@ -1151,6 +1167,9 @@ def verify_elseif_report(
         require_snapshot_provenance=True,
         expected_tool_digests=expected_tool_digests,
     )
+    input_digests = _require_dict(meta.get("input_digests"), "meta.input_digests")
+    for key in REQUIRED_INPUT_DIGEST_KEYS:
+        _require_sha256(input_digests, key, "meta.input_digests")
     _require_sha256(meta, "kprove_A_sha256", "meta")
     _require_sha256(meta, "kprove_B_sha256", "meta")
     reps = _require_real_int(meta, "reps_per_side", "meta", min_val=1)
@@ -1167,7 +1186,7 @@ def verify_elseif_report(
             raise ValueError(f"{bctx}.z3_cvc5_both_proved must be true")
         _validate_ab_summary(b.get("wall_ms"), f"{bctx}.wall_ms", expected_n=reps)
         _validate_ab_summary(b.get("verify_ms"), f"{bctx}.verify_ms", expected_n=reps)
-        _validate_ab_summary(b.get("rss_mib"), f"{bctx}.rss_mib", expected_n=reps)
+        _validate_ab_summary(b.get("rss_mib"), f"{bctx}.rss_mib", expected_n=reps, positive_runs=True)
 
     return {
         "path": str(report_path),
@@ -1225,10 +1244,10 @@ def run_time_l(
         raise RuntimeError(
             f"command failed rc={p.returncode}: {cmd}\nSTDOUT:\n{p.stdout[-1500:]}\nSTDERR:\n{p.stderr[-1500:]}"
         )
-    rss = 0
     m = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
-    if m:
-        rss = int(m.group(1))
+    if not m or int(m.group(1)) <= 0:
+        raise RuntimeError(f"missing or zero maximum resident set size: {cmd}")
+    rss = int(m.group(1))
     return {
         "wall_ms": wall_ms,
         "rss_mib": rss / (1024 * 1024),
@@ -1284,15 +1303,15 @@ def prepare_elseif_snapshots(
     )
 
 
-def build_kprove_in(repo_dir: Path, cread_fallback: Path = CREAD) -> Path:
+def build_kprove_in(repo_dir: Path, cread_fallback: Path = CREAD, *, kova_bin: str, tool_env: dict[str, str]) -> Path:
     cread_dir = repo_dir / "vendor/cread/macos-arm64"
     if not cread_dir.is_dir():
         cread_dir = cread_fallback
-    env = os.environ.copy()
+    env = tool_env.copy()
     env["LIBRARY_PATH"] = str(cread_dir)
     env["CPATH"] = str(cread_dir)
     subprocess.run(
-        ["kova", "build", "--release"],
+        [kova_bin, "build", "--release"],
         cwd=str(repo_dir / "kprove"),
         env=env,
         check=True,
@@ -1331,16 +1350,19 @@ def run_elseif_ab(
             rev_a_input=rev_a_input if rev_a_input is not None else base_rev,
             rev_b_input=rev_b_input if rev_b_input is not None else rev_b,
         )
-        kova_ver = subprocess.check_output(["kova", "--version"], text=True).strip()
-        z3_ver = subprocess.check_output(["z3", "--version"], text=True).strip()
-        cvc5_ver = subprocess.check_output(["cvc5", "--version"], text=True).splitlines()[0].strip()
-        _kova_path, kova_sha256 = full_gate.resolve_tool_sha256("kova")
-        _z3_path, z3_sha256 = full_gate.resolve_tool_sha256("z3")
-        _cvc5_path, cvc5_sha256 = full_gate.resolve_tool_sha256("cvc5")
+        tool_env = full_gate.runner_tool_environment()
+        tool_ids = {name: full_gate.resolve_tool_sha256(name, env=tool_env) for name in ("kova", "z3", "cvc5")}
+        kova_path, kova_sha256 = tool_ids["kova"]
+        z3_path, z3_sha256 = tool_ids["z3"]
+        cvc5_path, cvc5_sha256 = tool_ids["cvc5"]
+        kova_ver = subprocess.check_output([kova_path, "--version"], env=tool_env, text=True).strip()
+        z3_ver = subprocess.check_output([z3_path, "--version"], env=tool_env, text=True).strip()
+        cvc5_ver = subprocess.check_output([cvc5_path, "--version"], env=tool_env, text=True).splitlines()[0].strip()
 
+        input_digests = full_gate.capture_snapshot_input_digests(snaps["repo_a"], snaps["repo_b"])
         cread_fallback = repo_root / "vendor/cread/macos-arm64"
-        kprove_a = build_kprove_in(snaps["repo_a"], cread_fallback=cread_fallback)
-        kprove_b = build_kprove_in(snaps["repo_b"], cread_fallback=cread_fallback)
+        kprove_a = build_kprove_in(snaps["repo_a"], cread_fallback=cread_fallback, kova_bin=kova_path, tool_env=tool_env)
+        kprove_b = build_kprove_in(snaps["repo_b"], cread_fallback=cread_fallback, kova_bin=kova_path, tool_env=tool_env)
 
         results: dict[str, Any] = {
             "meta": {
@@ -1354,13 +1376,17 @@ def run_elseif_ab(
                 "dirty_status_count": snaps["dirty_status_count"],
                 "diff_A_to_B_sha256": snaps["diff_a_to_b_sha256"],
                 "snapshot_provenance": snaps["snapshot_provenance"],
+                "input_digests": input_digests,
                 "kprove_A_sha256": sha256_file(kprove_a),
                 "kprove_B_sha256": sha256_file(kprove_b),
                 "kova_version": kova_ver,
+                "kova_bin_path": kova_path,
                 "kova_bin_sha256": kova_sha256,
                 "z3_version": z3_ver,
+                "z3_bin_path": z3_path,
                 "z3_bin_sha256": z3_sha256,
                 "cvc5_version": cvc5_ver,
+                "cvc5_bin_path": cvc5_path,
                 "cvc5_bin_sha256": cvc5_sha256,
                 "reps_per_side": reps,
                 "order": "ABBA counterbalanced",
@@ -1396,6 +1422,7 @@ def run_elseif_ab(
                 p_smt = subprocess.run(
                     [str(kp), "--dump-smt", "--no-cache", str(probe_path)],
                     capture_output=True,
+                    env=tool_env,
                     text=True,
                 )
                 assert p_smt.returncode == 1, f"{side} probe rc={p_smt.returncode}"
@@ -1410,6 +1437,7 @@ def run_elseif_ab(
             subprocess.run(
                 [str(kprove_b), "--solver=both", "--no-cache", str(src_path)],
                 check=True,
+                env=tool_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -1418,6 +1446,7 @@ def run_elseif_ab(
                 subprocess.run(
                     [str(kp), "--no-cache", "--json", "--stats", str(src_path)],
                     check=True,
+                    env=tool_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
@@ -1428,7 +1457,7 @@ def run_elseif_ab(
 
             for side in schedule:
                 kp = kprove_a if side == "A" else kprove_b
-                r = run_time_l([str(kp), "--no-cache", "--json", "--stats", str(src_path)])
+                r = run_time_l([str(kp), "--no-cache", "--json", "--stats", str(src_path)], env=tool_env)
                 data = json.loads(r["stdout"])
                 assert data["exit_code"] == 0, f"{side} failed on n={n}: {data}"
                 wall[side].append(r["wall_ms"])
@@ -1456,6 +1485,7 @@ def run_elseif_ab(
                 "z3_cvc5_both_proved": True,
             }
 
+        full_gate.require_stable_toolchain(tool_ids, tool_env)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         verify_elseif_report(
@@ -1473,6 +1503,14 @@ def run_elseif_ab(
         return results
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def resolve_proved_identity(path: Path) -> tuple[str, str]:
+    """Use the explicitly selected compiler, never a fallback or report path."""
+    resolved = path.resolve(strict=True)
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise ValueError(f"selected kova_proved is not an executable file: {resolved}")
+    return full_gate.resolve_tool_sha256(resolved)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1494,6 +1532,8 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_FULL_REPORT,
         help="Path to the complete 4-criteria Stage 6 A/B report required by --mode all",
     )
+    ap.add_argument("--kova-proved", type=Path, default=full_gate.KOVA_PROVED,
+                    help="Path to the kova_proved binary used by the full benchmark (--mode all)")
     args = ap.parse_args(argv)
     if args.reps < 1:
         print(f"ERROR: --reps must be >= 1, got {args.reps}", file=sys.stderr)
@@ -1506,6 +1546,7 @@ def main(argv: list[str] | None = None) -> int:
     resolved_rev_b = _resolve_expected_rev(rev_b_input, repo_root)
 
     full_info: dict[str, Any] | None = None
+    proved_identity: tuple[str, str] | None = None
     if args.mode == "all":
         try:
             full_info = verify_full_report(
@@ -1515,7 +1556,12 @@ def main(argv: list[str] | None = None) -> int:
                 repo=repo_root,
                 allow_dirty=args.allow_dirty,
             )
-        except (FileNotFoundError, ValueError) as exc:
+            # This tool is used only by the full runner, not by elseif.
+            # Bind it explicitly before spending time running the benchmark.
+            proved_identity = resolve_proved_identity(args.kova_proved)
+            if proved_identity[1].lower() != full_info["meta"]["kova_proved_bin_sha256"].lower():
+                raise ValueError("tool binary provenance mismatch for kova_proved_bin_sha256")
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
@@ -1543,7 +1589,7 @@ def main(argv: list[str] | None = None) -> int:
             rev_a_input=rev_a_input,
             rev_b_input=rev_b_input,
         )
-    except (RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -1583,6 +1629,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "all":
         try:
+            if proved_identity is None or resolve_proved_identity(args.kova_proved) != proved_identity:
+                raise ValueError("selected kova_proved identity changed during benchmark")
             full_info = verify_full_report(
                 args.full_report,
                 expected_rev_a=actual_rev_a,
@@ -1590,8 +1638,9 @@ def main(argv: list[str] | None = None) -> int:
                 repo=repo_root,
                 allow_dirty=args.allow_dirty,
                 expected_provenance=actual_meta,
+                expected_tool_digests={"kova_proved": proved_identity[1]},
             )
-        except (FileNotFoundError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         print(

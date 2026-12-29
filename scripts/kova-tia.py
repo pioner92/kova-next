@@ -2112,7 +2112,9 @@ def build_selective_commands(
 ) -> list[list[str]]:
     selected: list[dict[str, str]] = report["selected_tests"]
     skipped: list[dict[str, str]] = report["skipped_tests"]
-    if not selected:
+    # A fallback is a demand for a real full-package native run, even if
+    # the analyzer failed to discover any test declarations.
+    if not selected and report["fallback_reason"] is None:
         return []
 
     flags: list[str] = []
@@ -2147,6 +2149,18 @@ def build_selective_commands(
     return cmds
 
 
+def test_inventory_error(planned: list[dict[str, str]], executed: list[dict[str, str]]) -> str | None:
+    from collections import Counter
+
+    expected = Counter((t["file"], t["name"]) for t in planned)
+    actual = Counter((t["file"], t["name"]) for t in executed)
+    if expected == actual:
+        return None
+    missing = list((expected - actual).elements())
+    unexpected = list((actual - expected).elements())
+    return f"selected test inventory mismatch: missing={missing}, unexpected={unexpected}"
+
+
 def run_selected_tests(
     kova_bin: str,
     pkg_dir: Path,
@@ -2155,7 +2169,7 @@ def run_selected_tests(
     release: bool,
     no_cache: bool,
 ) -> dict[str, Any]:
-    if report["selected_count"] == 0:
+    if report["selected_count"] == 0 and report["fallback_reason"] is None:
         return {
             "executed_tests": 0,
             "passed": 0,
@@ -2168,11 +2182,15 @@ def run_selected_tests(
         }
     cmds = build_selective_commands(kova_bin, pkg_dir, report, sanitize, release, no_cache)
     res = _invoke_kova_commands(kova_bin, pkg_dir, cmds)
-    if res["returncode"] == 0 and res["executed_tests"] == 0:
-        res["returncode"] = 1
-        res["verification_error"] = (
-            f"selected_count={report['selected_count']} > 0 but 0 tests executed"
-        )
+    if res["returncode"] == 0:
+        # An exit code and nonzero count alone do not prove the planned
+        # inventory ran. Compare exact identities (including multiplicity).
+        inventory_error = test_inventory_error(report["selected_tests"], res["executed_list"])
+        if (report["fallback_reason"] or "").startswith("parse_error:") and not res["executed_list"]:
+            inventory_error = "cannot verify test inventory after TIA parse error: native runner reported no test verdicts"
+        if inventory_error:
+            res["returncode"] = 1
+            res["verification_error"] = inventory_error
     return res
 
 
@@ -2228,6 +2246,8 @@ def format_human_report(report: dict[str, Any]) -> str:
             f"full_passed={orc['full_passed']} full_failed={orc['full_failed']} "
             f"missed={len(orc['missed_failing_tests'])} full_run_ms={orc['full_run_ms']:.3f}"
         )
+        if orc.get("full_inventory_error"):
+            lines.append(f"  ERROR: full oracle: {orc['full_inventory_error']}")
         for mt in orc["missed_failing_tests"]:
             lines.append(f"  MISSED_FAILURE  {mt['file']}: {mt['name']}")
     return "\n".join(lines)
@@ -2402,7 +2422,10 @@ def execute_cli(
             missed = sorted(full_fail_set - selected_set)
 
             missed_compile_error = full_res["returncode"] != 0 and run_res["returncode"] == 0
-            sound = (len(missed) == 0) and (not missed_compile_error)
+            full_inventory_error = test_inventory_error(
+                report["selected_tests"] + report["skipped_tests"], full_res["executed_list"]
+            )
+            sound = (len(missed) == 0) and (not missed_compile_error) and not full_inventory_error
 
             report["oracle"] = {
                 "sound": sound,
@@ -2412,6 +2435,7 @@ def execute_cli(
                 "full_failing_tests": full_res["failing_tests"],
                 "missed_failing_tests": [{"file": f, "name": n} for f, n in missed],
                 "missed_compile_error": missed_compile_error,
+                "full_inventory_error": full_inventory_error,
                 "full_run_ms": full_res["test_run_ms"],
                 "full_returncode": full_res["returncode"],
             }

@@ -532,6 +532,7 @@ CERT_FILE="${TMPD}/cert_proj.kproof"
 cat > "$CERT_FILE" <<EOF
 kprove-cert-v4
 @meta	kova_version	0.3.1
+@meta	prover_semantics	direct-vir-v10
 @meta	target	macos-arm64
 @meta	dep_count	2
 @dep	${C_TOML_REAL}	${C_TOML_SHA}
@@ -806,6 +807,7 @@ CAPP_CERT="${TMPD}/c_app.kproof"
 cat > "$CAPP_CERT" <<EOF
 kprove-cert-v4
 @meta	kova_version	0.3.1
+@meta	prover_semantics	direct-vir-v10
 @meta	target	macos-arm64
 @meta	dep_count	3
 @dep	${CAPP_CH_REAL}	$(sha256_file "$CAPP_CH_REAL")

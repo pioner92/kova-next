@@ -2526,6 +2526,178 @@ test "R4-04 R8-05 causal legacy queue migration ignores backward wall-clock jump
     try st2->close()
 }
 
+test "R9-02 R9-03 mixed legacy migration uses terminal evidence, keeps later submissions and resumes, and ignores unrelated malformed journal" {
+    let rhex: ?String = net_random_hex(6)
+    let suffix: String
+    if rhex != null {
+        suffix = rhex
+    } else {
+        suffix = "r9-r10"
+    }
+    let path: String = "/tmp/aq_r9_r10_causal_${suffix}.db"
+    // Use real migrated schema, then simulate a transferred legacy/mixed profile lacking the
+    // committed migration marker. No process/provider/network activity in this fixture.
+    var seed: EngineStore = try EngineStore.open(path)
+    try seed.db->exec("""
+        DELETE FROM schema_meta WHERE key = 'queue_paused_v1_migrated';
+        INSERT INTO projects(id,name,workspace_rel_path,created_at_ms) VALUES ('p','p','.',1000);
+        INSERT INTO agents(id,project_id,name,kind,created_at_ms) VALUES
+            ('a-direct','p','direct','worker',1000), ('a-steer','p','steer','worker',1000),
+            ('a-marker','p','marker','worker',1000), ('a-resume','p','resume','worker',1000),
+            ('a-known','p','known','worker',1000), ('a-proven','p','proven','worker',1000),
+            ('a-multi','p','multi','worker',1000);
+        INSERT INTO turns(id,agent_id,project_id,execution_id,queue_item_id,source_id,prompt,command_redacted,cwd_rel,state,started_at_ms,finished_at_ms) VALUES
+            ('t-direct-ok','a-direct','p','e-direct',NULL,NULL,'clean','','.','completed',1100,1200),
+            ('t-steer-ok','a-steer','p','e-steer','q-steer-ok','s-steer-ok','clean','','.','completed',1100,1200),
+            ('t-resume-uo','a-resume','p','e-resume',NULL,NULL,'uncertain','','.','unknown_outcome',1100,1200),
+            ('t-known-uo','a-known','p','e-known-uo',NULL,NULL,'uncertain','','.','unknown_outcome',1100,1200),
+            ('t-known-ok','a-known','p','e-known-ok',NULL,NULL,'clean','','.','completed',1300,1400),
+            ('t-proven-ok','a-proven','p','e-proven-ok',NULL,NULL,'clean','','.','completed',1300,1400),
+            ('t-multi-ok','a-multi','p','e-multi-ok',NULL,NULL,'clean','','.','completed',2000,2100);
+        INSERT INTO agent_queue(id,seq,agent_id,source_id,text,delivery,priority,status,turn_id,created_at_ms,started_at_ms,finished_at_ms) VALUES
+            ('q-direct-orphan',1,'a-direct','s-direct-orphan','orphan','queue',0,'unknown_outcome',NULL,1000,1300,1400),
+            ('q-direct-held',2,'a-direct','s-direct-held','held','queue',0,'queued',NULL,1350,NULL,NULL),
+            ('q-steer-orphan',3,'a-steer','s-steer-orphan','orphan','queue',0,'unknown_outcome',NULL,1000,1300,1400),
+            ('q-steer-ok',4,'a-steer','s-steer-ok','steer','steer',1,'completed','t-steer-ok',1050,1100,1200),
+            ('q-steer-held',5,'a-steer','s-steer-held','held','queue',0,'queued',NULL,1350,NULL,NULL),
+            ('q-marker',6,'a-marker','s-marker','unrelated pause','queue',0,'paused',NULL,1500,NULL,NULL),
+            ('q-resumed',7,'a-resume','s-resumed','explicitly resumed','queue',0,'queued',NULL,1100,NULL,NULL),
+            ('q-resume-held',8,'a-resume','s-resume-held','held','queue',0,'queued',NULL,1100,NULL,NULL),
+            ('q-resume-new',9,'a-resume','s-resume-new','later submission','queue',0,'queued',NULL,800,NULL,NULL),
+            ('q-known-new',10,'a-known','s-known-new','after known clean','queue',0,'queued',NULL,1500,NULL,NULL),
+            ('q-proven-orphan',11,'a-proven','s-proven-orphan','superseded','queue',0,'unknown_outcome',NULL,1100,1150,1200),
+            ('q-proven-new',12,'a-proven','s-proven-new','after known clean','queue',0,'queued',NULL,1500,NULL,NULL),
+            ('q-multi-late',13,'a-multi','s-multi-late','ran later','queue',0,'unknown_outcome',NULL,1000,2200,1600),
+            ('q-multi-early',14,'a-multi','s-multi-early','ran earlier','steer',1,'unknown_outcome',NULL,1050,1100,1200),
+            ('q-multi-held',15,'a-multi','s-multi-held','held during latest orphan','queue',0,'queued',NULL,2250,NULL,NULL),
+            ('q-multi-new',16,'a-multi','s-multi-new','submitted after latest orphan','queue',0,'queued',NULL,1700,NULL,NULL);
+        INSERT INTO journal_events(seq,event_type,payload_json,created_at_ms) VALUES
+            (1,'queue_enqueued','{"id":"q-direct-orphan","agent_id":"a-direct"}',1000),
+            (2,'turn_finished','{"id":"t-direct-ok","state":"completed"}',1200),
+            (3,'queue_enqueued','{"id":"q-direct-held"}',1350),
+            (4,'queue_enqueued','{"id":"q-steer-orphan"}',1000),
+            (5,'queue_enqueued','{"id":"q-steer-ok"}',1050),
+            (6,'turn_finished','{"id":"t-steer-ok","queue_item_id":"q-steer-ok","state":"completed"}',1200),
+            (7,'queue_enqueued','{"id":"q-steer-held"}',1350),
+            (8,'queue_paused','{"id":"q-marker","agent_id":"a-marker"}',1500),
+            (9,'queue_enqueued','{"id":"q-resumed"}',1100),
+            (10,'queue_enqueued','{"id":"q-resume-held"}',1100),
+            (11,'turn_finished','{"id":"t-resume-uo","state":"unknown_outcome"}',1200),
+            (12,'queue_resumed','{"id":"q-resumed"}',1300),
+            (13,'queue_enqueued','{"id":"q-resume-new"}',800),
+            (14,'turn_finished','{"id":"t-known-uo","state":"unknown_outcome"}',1200),
+            (15,'turn_finished','{"id":"t-known-ok","state":"completed"}',1400),
+            (16,'queue_enqueued','not JSON',1450),
+            (17,'queue_enqueued','{"id":"q-known-new"}',1500),
+            (18,'turn_finished','{"id":"t-proven-orphan","queue_item_id":"q-proven-orphan","state":"unknown_outcome"}',1200),
+            (19,'turn_finished','{"id":"t-proven-ok","state":"completed"}',1400),
+            (20,'queue_enqueued','{"id":"q-proven-new"}',1500),
+            (21,'turn_finished','{"id":"t-multi-early","queue_item_id":"q-multi-early","state":"unknown_outcome"}',1200),
+            (22,'turn_finished','{"id":"t-multi-ok","state":"completed"}',2100),
+            (23,'queue_enqueued','{"id":"q-multi-held"}',2250),
+            (24,'turn_finished','{"id":"t-multi-late","queue_item_id":"q-multi-late","state":"unknown_outcome"}',1600),
+            (25,'queue_enqueued','{"id":"q-multi-new"}',1700);
+        INSERT INTO turn_events(turn_id,seq,event_type,payload_json,created_at_ms) VALUES
+            ('t-known-uo',14,'turn_finished','{"id":"t-known-uo","state":"unknown_outcome"}',1200),
+            ('t-known-ok',15,'turn_finished','{"id":"t-known-ok","state":"completed"}',1400);
+        """)
+    try seed->close()
+
+    var st: EngineStore = try EngineStore.open(path)
+    let held_ids: [4]String = ["q-direct-held", "q-steer-held", "q-resume-held", "q-multi-held"]
+    let runnable_ids: [5]String = [
+        "q-resumed",
+        "q-resume-new",
+        "q-known-new",
+        "q-proven-new",
+        "q-multi-new",
+    ]
+    var i: usize = 0
+    for i < held_ids.len() {
+        let item: ?QueueItemRow = try st->get_queue_item_by_id(held_ids[i])
+        testing::expect(item != null && item.status == "paused")
+        i += 1
+    }
+    i = 0
+    for i < runnable_ids.len() {
+        let item: ?QueueItemRow = try st->get_queue_item_by_id(runnable_ids[i])
+        testing::expect(item != null && item.status == "queued")
+        i += 1
+    }
+    let marker: ?QueueItemRow = try st->get_queue_item_by_id("q-marker")
+    testing::expect(marker != null && marker.status == "paused")
+    let events: List<JournalEventRow> = try st->list_journal_events_after(25, 100)
+    testing::expect(events.len() == held_ids.len())
+    i = 0
+    for i < held_ids.len() {
+        var matches: u32 = 0
+        var j: usize = 0
+        for j < events.len() {
+            if (
+                events[j].event_type == "queue_paused"
+                && events[j].payload_json.contains(held_ids[i])
+            ) {
+                matches += 1
+            }
+            j += 1
+        }
+        testing::expect(matches == 1)
+        i += 1
+    }
+    try st->close()
+    var reopened: EngineStore = try EngineStore.open(path)
+    let replay: List<JournalEventRow> = try reopened->list_journal_events_after(25, 100)
+    testing::expect(replay.len() == events.len())
+    try reopened->close()
+}
+
+test "R10 malformed unrelated journal does not erase intact causal proof, but start-only evidence stays conservative" {
+    var st: EngineStore = try EngineStore.open_memory()
+    // Deliberately omit ALL paused/resumed markers, isolating the corruption issue from R9-03.
+    try st.db->exec("""
+        DELETE FROM schema_meta WHERE key = 'queue_paused_v1_migrated';
+        INSERT INTO projects(id,name,workspace_rel_path,created_at_ms) VALUES ('p','p','.',1000);
+        INSERT INTO agents(id,project_id,name,kind,created_at_ms) VALUES
+            ('intact','p','intact','worker',1000), ('other','p','other','worker',1000),
+            ('start-only','p','start-only','worker',1000);
+        INSERT INTO turns(id,agent_id,project_id,execution_id,prompt,command_redacted,cwd_rel,state,started_at_ms,finished_at_ms) VALUES
+            ('t-intact-uo','intact','p','e1','uncertain','','.','unknown_outcome',1000,1100),
+            ('t-intact-ok','intact','p','e2','clean','','.','completed',1150,1200),
+            ('t-start-uo','start-only','p','e3','uncertain','','.','unknown_outcome',1300,1400),
+            ('t-start-ok','start-only','p','e4','clean','','.','completed',1450,1500);
+        INSERT INTO agent_queue(id,seq,agent_id,source_id,text,delivery,status,created_at_ms) VALUES
+            ('q-intact',1,'intact','s1','later submission','queue','queued',1250),
+            ('q-other',2,'other','s2','unrelated','queue','queued',1230),
+            ('q-start',3,'start-only','s3','ambiguous order','queue','queued',1490);
+        INSERT INTO journal_events(seq,event_type,payload_json,created_at_ms) VALUES
+            (1,'turn_finished','{"id":"t-intact-uo","state":"unknown_outcome"}',1100),
+            (2,'turn_finished','{"id":"t-intact-ok","state":"completed"}',1200),
+            (3,'queue_enqueued','{"id":"q-other","agent_id":"other"',1230),
+            (4,'queue_enqueued','{"id":"q-intact","agent_id":"intact"}',1250),
+            (5,'turn_started','{"id":"t-start-uo"}',1300),
+            (6,'turn_started','{"id":"t-start-ok"}',1450),
+            (7,'queue_enqueued','{"id":"q-start"}',1490);
+        INSERT INTO turn_events(turn_id,seq,event_type,payload_json,created_at_ms) VALUES
+            ('t-intact-uo',1,'turn_finished','{"id":"t-intact-uo","state":"unknown_outcome"}',1100),
+            ('t-intact-ok',2,'turn_finished','{"id":"t-intact-ok","state":"completed"}',1200);
+        """)
+    try st->reconcile_interrupted_executions(2000)
+    let intact: ?QueueItemRow = try st->get_queue_item_by_id("q-intact")
+    let other: ?QueueItemRow = try st->get_queue_item_by_id("q-other")
+    let unresolved: ?QueueItemRow = try st->get_queue_item_by_id("q-start")
+    testing::expect(intact != null && intact.status == "queued")
+    testing::expect(other != null && other.status == "queued")
+    testing::expect(unresolved != null && unresolved.status == "paused")
+    let events: List<JournalEventRow> = try st->list_journal_events_after(7, 100)
+    testing::expect(events.len() == 1)
+    if events.len() == 1 {
+        testing::expect(
+            events[0].event_type == "queue_paused" && events[0].payload_json.contains("q-start"),
+        )
+    }
+    try st->close()
+}
+
 test "R1-07 R4-06 duplicate source_id during pending compensation returns 503, authoritative running status on enqueue and resume, and single poll-cycle compensate tick" {
     var store: EngineStore = try EngineStore.open_memory()
     let proj: ProjectCreateResult = try store->create_project("R7R8 Proj", ".", 1000)
@@ -2690,6 +2862,70 @@ test "R1-07 R4-06 duplicate source_id during pending compensation returns 503, a
         testing::expect(res_resp.response.contains("\"compensation_pending\":true"))
         testing::expect(res_resp.response.contains("\"status\":\"running\""))
         testing::expect(!res_resp.response.contains("\"status\":\"queued\""))
+    }
+
+    // R10: a duplicate request must not retry unrelated agents' pending compensation and its
+    // immediate failed attempt must not be repeated in the same main-loop poll. Controlled
+    // trigger failures make the attempt counts deterministic (no wall-time assertions).
+    rt->tick_poll_cycle(mut inert)
+    let p2_before: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+        ag2.agent.id,
+        "r406-enq-1",
+    )
+    let p3_before: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+        ag3.agent.id,
+        "r406-res-1",
+    )
+    testing::expect(p2_before != null && p3_before != null)
+    if p2_before != null && p3_before != null {
+        let repeat_queue: HttpDispatchOutcome = rt->dispatch_http_with_server(
+            "POST /v1/agents/${ag2.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${q2_body.bytes().len()}\r\n\r\n${q2_body}",
+            mut inert,
+        )
+        testing::expect(repeat_queue.response.contains("\"error\":\"compensation_pending\""))
+        let p2_http: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+            ag2.agent.id,
+            "r406-enq-1",
+        )
+        let p3_http: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+            ag3.agent.id,
+            "r406-res-1",
+        )
+        testing::expect(
+            p2_http != null && p2_http.persist_attempts == p2_before.persist_attempts + 1,
+        )
+        testing::expect(p3_http != null && p3_http.persist_attempts == p3_before.persist_attempts)
+        rt->tick_poll_cycle(mut inert)
+        let p2_poll: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+            ag2.agent.id,
+            "r406-enq-1",
+        )
+        let p3_poll: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+            ag3.agent.id,
+            "r406-res-1",
+        )
+        testing::expect(
+            p2_poll != null && p2_poll.persist_attempts == p2_before.persist_attempts + 1,
+        )
+        testing::expect(
+            p3_poll != null && p3_poll.persist_attempts == p3_before.persist_attempts + 1,
+        )
+        // Next poll retries the matching record normally; the skip is exactly one cycle.
+        rt->tick_poll_cycle(mut inert)
+        let p2_next: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+            ag2.agent.id,
+            "r406-enq-1",
+        )
+        let p3_next: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+            ag3.agent.id,
+            "r406-res-1",
+        )
+        testing::expect(
+            p2_next != null && p2_next.persist_attempts == p2_before.persist_attempts + 2,
+        )
+        testing::expect(
+            p3_next != null && p3_next.persist_attempts == p3_before.persist_attempts + 2,
+        )
     }
 
     // Drop trigger -> poll cycle cleanly settles BOTH ag2 and ag3 pending compensations!

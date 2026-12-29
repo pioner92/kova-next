@@ -252,6 +252,11 @@ struct VerifierCtx {
     check_contract_definedness: bool = false,
     contract_guard: String = "true",
     quant_def_conds: List<String> = List<String>.new(),
+    track_decimal_rounding: bool = false,
+    decimal_exactness: List<String> = List<String>.new(),
+    folded_decimal_arithmetic: bool = false,
+    float_rounding_checks: List<VcItem> = List<VcItem>.new(),
+    float_rounding_inline: bool = false,
     fn_decreases_clause: ?ContractClause = null,
     fn_decreases_entry_smt: String = "",
     fail_kind: ?VerdictKind = null,
@@ -459,6 +464,11 @@ enum Cval {
         cls: String,
         kind: ?FloatKind,
     },
+    // Decimal-only subexpressions acquire their width from the typed peer or formal.
+    // Storing an arena id avoids treating the source decimal as an exact SMT Real.
+    DeferredFloat {
+        expr_id: usize,
+    },
     Bool {
         smt: String,
     },
@@ -503,6 +513,238 @@ enum Cval {
     Err,
 }
 
+fn (cv: Cval).is_deferred_float() bool {
+    match cv {
+        Cval.DeferredFloat => return true
+        _ => return false
+    }
+}
+
+// Discover the peer's width without unwrapping its payload or emitting a
+// definedness obligation: optional equality does not require non-nullness.
+fn (cv: Cval).contract_float_kind() ?FloatKind {
+    match cv {
+        Cval.Float => return cv.kind
+        Cval.Opt => {
+            let payload: OptPayloadVal = cv.payload
+            match payload {
+                OptPayloadVal.Float => return payload.kind
+                _ => return null
+            }
+        }
+        Cval.Result => {
+            let ok: ResVal = cv.ok_val
+            match ok {
+                ResVal.Float => return ok.kind
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+// Match the compiler's own literal parser (checker/walk_types.kova). Parse
+// f32 decimals directly, never by narrowing a previously rounded f64. Then
+// decode the exact rounded bits using the same encoder as executable code.
+// A decimal outside the selected finite type is rejected, not projected onto
+// an approximate real or silently converted to infinity.
+fn (ctx: mut VerifierCtx)->materialize_contract_float(
+    arena: Carena,
+    cv: Cval,
+    fk: FloatKind,
+    line: u32,
+    col: u32,
+) Cval {
+    match cv {
+        Cval.DeferredFloat => {
+            let bits: ?u64 = ctx->eval_decimal_float_bits(arena, cv.expr_id, fk, line, col)
+            if bits == null {
+                return Cval.Err
+            }
+            let fl: FloatLitSmt = ieee754_f64_bits_to_smt(widen_decimal_float_bits(bits, fk))
+            return Cval.Float{ smt: own fl.real_smt, cls: "${fl.cls}", kind: fk }
+        }
+        _ => return Cval.Err
+    }
+}
+
+fn widen_decimal_float_bits(bits: u64, fk: FloatKind) u64 {
+    if fk == FloatKind.F32 {
+        return f64.to_bits(f64(f32.from_bits(u32.wrap(bits))))
+    }
+    return bits
+}
+
+// Cheap exactness test for common decimal spellings. Only return true if the
+// exact normalized decimal coefficient equals the decoded binary coefficient.
+// A too-large coefficient is not assumed inexact; the ground SMT equality
+// handles such spellings when a dynamic-rounding guard is needed.
+fn decimal_small_exact(text: String, bits: u64) bool {
+    let bs: []u8 = text.bytes()
+    var dot: usize = bs.len()
+    for i, b in bs {
+        if b == '.' {
+            dot = i
+            break
+        }
+    }
+    var end: usize = bs.len()
+    for end > dot + 1 && bs[end - 1] == '0' {
+        end -= 1
+    }
+    var frac_digits: usize = 0
+    if end > dot {
+        frac_digits = end - dot - 1
+    }
+    let exp_raw: u64 = (bits >> 52) & 2047
+    let frac: u64 = bits & 4503599627370495
+    var mant: u64 = frac
+    var exp2: i32 = -1074
+    if exp_raw != 0 {
+        mant = 4503599627370496 | frac
+        exp2 = i32(exp_raw) - 1075
+    }
+    if exp_raw == 2047 {
+        return false
+    }
+    if mant != 0 {
+        for (mant & 1) == 0 {
+            mant = mant >> 1
+            exp2 += 1
+        }
+        if exp2 < 0 {
+            if frac_digits != usize(-exp2) {
+                return false
+            }
+        } else if frac_digits != 0 {
+            return false
+        }
+    }
+    var coefficient: u64 = 0
+    for b in bs[0..<end] {
+        if b != '.' {
+            let d: u64 = u64(b - '0')
+            if coefficient > (u64.MAX - d) / 10 {
+                return false
+            }
+            coefficient = coefficient * 10 + d
+        }
+    }
+    if mant == 0 {
+        return coefficient == 0
+    }
+    var factor: u64 = 2
+    var count: usize = 0
+    if exp2 < 0 {
+        factor = 5
+        count = usize(-exp2)
+    } else {
+        count = usize(exp2)
+    }
+    for _ in 0..<count {
+        if mant > u64.MAX / factor {
+            return false
+        }
+        mant *= factor
+    }
+    return mant == coefficient
+}
+
+// A decimal-only tree is a native-width constant expression. Carry raw bits
+// between operations, preserving signed zero and rounding every intermediate
+// in its selected width. Do not feed rounded leaves into Real arithmetic.
+fn (ctx: mut VerifierCtx)->eval_decimal_float_bits(
+    arena: Carena,
+    expr_id: usize,
+    fk: FloatKind,
+    line: u32,
+    col: u32,
+) ?u64 {
+    let node: Cexpr = arena.nodes[expr_id]
+    match node {
+        Cexpr.FloatLit => {
+            var bits: ?u64 = null
+            if fk == FloatKind.F32 {
+                let narrow: ?f32 = f32.parse(node.text)
+                if narrow != null {
+                    bits = u64(f32.to_bits(narrow))
+                }
+            } else {
+                let wide: ?f64 = f64.parse(node.text)
+                if wide != null {
+                    bits = f64.to_bits(wide)
+                }
+            }
+            if bits == null {
+                ctx->abort(
+                    VerdictKind.Error,
+                    line,
+                    col,
+                    "decimal literal `${node.text}` does not fit its float type",
+                )
+                return null
+            }
+            let wide_bits: u64 = widen_decimal_float_bits(bits, fk)
+            if !decimal_small_exact(node.text, wide_bits) {
+                let fl: FloatLitSmt = ieee754_f64_bits_to_smt(wide_bits)
+                ctx.decimal_exactness->push("(= ${node.text} ${fl.real_smt})")
+            }
+            return bits
+        }
+        Cexpr.Old => {
+            // No state is read in a deferred subtree; old() legality was checked
+            // when eval_contract_expr first visited this node.
+            return ctx->eval_decimal_float_bits(arena, node.inner, fk, line, col)
+        }
+        Cexpr.Unary => {
+            if node.op == CunOp.Neg {
+                let inner: ?u64 = ctx->eval_decimal_float_bits(arena, node.operand, fk, line, col)
+                if inner == null {
+                    return null
+                }
+                if fk == FloatKind.F32 {
+                    return inner ^ 0x80000000
+                }
+                return inner ^ 0x8000000000000000
+            }
+        }
+        Cexpr.Binary => {
+            let l: ?u64 = ctx->eval_decimal_float_bits(arena, node.lhs, fk, line, col)
+            let r: ?u64 = ctx->eval_decimal_float_bits(arena, node.rhs, fk, line, col)
+            if l == null || r == null {
+                return null
+            }
+            // Folding may change a former exact-Real intermediate even if its
+            // leaves are exactly representable. Treat this as a semantic change.
+            ctx.folded_decimal_arithmetic = true
+            if fk == FloatKind.F32 {
+                let a: f32 = f32.from_bits(u32.wrap(l))
+                let b: f32 = f32.from_bits(u32.wrap(r))
+                match node.op {
+                    CbinOp.Add => return u64(f32.to_bits(a + b))
+                    CbinOp.Sub => return u64(f32.to_bits(a - b))
+                    CbinOp.Mul => return u64(f32.to_bits(a * b))
+                    CbinOp.Div => return u64(f32.to_bits(a / b))
+                    _ => {}
+                }
+            } else {
+                let a: f64 = f64.from_bits(l)
+                let b: f64 = f64.from_bits(r)
+                match node.op {
+                    CbinOp.Add => return f64.to_bits(a + b)
+                    CbinOp.Sub => return f64.to_bits(a - b)
+                    CbinOp.Mul => return f64.to_bits(a * b)
+                    CbinOp.Div => return f64.to_bits(a / b)
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    ctx->abort(VerdictKind.Error, line, col, "invalid deferred decimal float expression")
+    return null
+}
+
 fn (ctx: mut VerifierCtx)->eval_contract_expr(
     unit: LoadedUnit,
     contracts: BoundContracts,
@@ -515,7 +757,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
     let node: Cexpr = contracts.arena.nodes[expr_id]
     match node {
         Cexpr.IntLit => return Cval.Int{ smt: node.text.clone() }
-        Cexpr.FloatLit => return Cval.Float{ smt: node.text.clone(), cls: "0", kind: null }
+        Cexpr.FloatLit => return Cval.DeferredFloat{ expr_id: expr_id }
         Cexpr.BoolLit => {
             if node.value {
                 return Cval.Bool{ smt: "true" }
@@ -833,6 +1075,9 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 line,
                 col,
             )
+            if node.op == CunOp.Neg && inner_raw.is_deferred_float() {
+                return Cval.DeferredFloat{ expr_id: expr_id }
+            }
             let inner: Cval = ctx->unwrap_contract_val(inner_raw, line, col)
             if ctx.fail_kind != null {
                 return Cval.Err
@@ -1222,6 +1467,15 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
             if ctx.fail_kind != null {
                 return Cval.Err
             }
+            if recv_v.is_deferred_float() {
+                ctx->abort(
+                    VerdictKind.Error,
+                    line,
+                    col,
+                    "decimal float predicate receiver needs an explicit f32/f64 type",
+                )
+                return Cval.Err
+            }
             if node.method == "is_finite" && node.arg_count == 0 {
                 let ru: Cval = ctx->unwrap_contract_val(recv_v, line, col)
                 match ru {
@@ -1343,7 +1597,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                     }
                 }
             }
-            let lv: Cval = ctx->eval_contract_expr(
+            var lv: Cval = ctx->eval_contract_expr(
                 unit,
                 contracts,
                 node.lhs,
@@ -1352,7 +1606,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 line,
                 col,
             )
-            let rv: Cval = ctx->eval_contract_expr(
+            var rv: Cval = ctx->eval_contract_expr(
                 unit,
                 contracts,
                 node.rhs,
@@ -1361,6 +1615,52 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 line,
                 col,
             )
+            if ctx.fail_kind != null {
+                return Cval.Err
+            }
+            let l_deferred: bool = lv.is_deferred_float()
+            let r_deferred: bool = rv.is_deferred_float()
+            if (
+                l_deferred
+                && r_deferred
+                && (
+                    node.op == CbinOp.Add
+                    || node.op == CbinOp.Sub
+                    || node.op == CbinOp.Mul
+                    || node.op == CbinOp.Div
+                )
+            ) {
+                return Cval.DeferredFloat{ expr_id: expr_id }
+            }
+            // A typed peer supplies the literal width, even if it is an optional
+            // or error-union payload. Do not silently guess a width when no
+            // peer is typed, since f32 and f64 can compare differently.
+            if l_deferred {
+                let fk: ?FloatKind = rv.contract_float_kind()
+                if fk == null {
+                    ctx->abort(
+                        VerdictKind.Error,
+                        line,
+                        col,
+                        "decimal float expression has no typed f32/f64 peer",
+                    )
+                    return Cval.Err
+                }
+                lv = ctx->materialize_contract_float(contracts.arena, lv, fk, line, col)
+            }
+            if r_deferred {
+                let fk: ?FloatKind = lv.contract_float_kind()
+                if fk == null {
+                    ctx->abort(
+                        VerdictKind.Error,
+                        line,
+                        col,
+                        "decimal float expression has no typed f32/f64 peer",
+                    )
+                    return Cval.Err
+                }
+                rv = ctx->materialize_contract_float(contracts.arena, rv, fk, line, col)
+            }
             if ctx.fail_kind != null {
                 return Cval.Err
             }
@@ -1914,6 +2214,9 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                         ru.cls,
                                         fk,
                                         ctx.quant_depth == 0,
+                                        ctx.contract_guard.clone(),
+                                        line,
+                                        col,
                                     )
                                     return fv.to_cval()
                                 }
@@ -2438,6 +2741,84 @@ fn resolve_contract_float_kind(lk: ?FloatKind, rk: ?FloatKind) FloatKind {
     return FloatKind.F64
 }
 
+// The legacy Real/class model deliberately does not round every finite
+// intermediate. When decimal semantics changed, do not certify its result
+// unless the old approximation agrees with native rounding on this path.
+// This is an exactness guard, not a replacement of the general verifier model.
+fn (ctx: mut VerifierCtx)->record_float_rounding_check(
+    raw: String,
+    val: String,
+    cls: String,
+    active: String,
+    fk: FloatKind,
+    path_cond: String,
+    line: u32,
+    col: u32,
+) {
+    let fp: String
+    if fk == FloatKind.F32 {
+        fp = "((_ to_fp 8 24) RNE ${raw})"
+    } else {
+        fp = "((_ to_fp 11 53) RNE ${raw})"
+    }
+    let expected_cls: String = "(ite (fp.isNaN _kova_rounded) 3 (ite (fp.isInfinite _kova_rounded) (ite (fp.isNegative _kova_rounded) 2 1) 0))"
+    let cond: String = "(=> ${active} (let ((_kova_rounded ${fp})) (and (= ${cls} ${expected_cls}) (=> (= ${cls} 0) (= ${val} (fp.to_real _kova_rounded))))))"
+    ctx.float_rounding_checks->push(
+        VcItem{
+            vc_kind: "float-rounding-model",
+            line: line,
+            col: col,
+            desc: "dynamic float intermediate must agree with native rounding when decimal semantics change",
+            path_cond: path_cond.clone(),
+            vc_cond: own cond,
+            fact_count: ctx.facts.len(),
+        },
+    )
+}
+
+// A ground equality confirms any large/uncertain literal that the cheap exact
+// check could not establish. Exact old literals need no change to legacy VCs.
+fn (ctx: mut VerifierCtx)->activate_decimal_rounding_guards() {
+    if ctx.decimal_exactness.len() == 0 && !ctx.folded_decimal_arithmetic {
+        return
+    }
+    var unchanged: String = "true"
+    if ctx.folded_decimal_arithmetic {
+        unchanged = "false"
+    } else {
+        for term in ctx.decimal_exactness {
+            unchanged = smt_and(unchanged, term)
+        }
+    }
+    for check in ctx.float_rounding_checks {
+        ctx.vcs->push(
+            VcItem{
+                vc_kind: check.vc_kind.clone(),
+                line: check.line,
+                col: check.col,
+                desc: check.desc.clone(),
+                path_cond: check.path_cond.clone(),
+                vc_cond: smt_or(unchanged, check.vc_cond),
+                fact_count: check.fact_count,
+            },
+        )
+    }
+    if ctx.float_rounding_inline {
+        // Bound quantifier symbols cannot safely escape into a separate VC.
+        ctx.vcs->push(
+            VcItem{
+                vc_kind: "float-rounding-model",
+                line: ctx.cur_fn_line,
+                col: 1,
+                desc: "dynamic float rounding inside a quantified contract is unsupported with changed decimals",
+                path_cond: "true",
+                vc_cond: own unchanged,
+                fact_count: 0,
+            },
+        )
+    }
+}
+
 /// Shared IEEE-754 float binary operation lowering (`0=Add`, `1=Sub`, `2=Mul`, `3=Div`)
 /// used identically by BOTH executable code (`eval_binop`) and contracts (`eval_contract_expr`).
 fn (ctx: mut VerifierCtx)->eval_float_binop_smt(
@@ -2448,7 +2829,13 @@ fn (ctx: mut VerifierCtx)->eval_float_binop_smt(
     r_cls: String,
     fk: FloatKind,
     bind_fresh: bool,
+    path_cond: String,
+    line: u32,
+    col: u32,
 ) Sval {
+    if ctx.track_decimal_rounding && !bind_fresh {
+        ctx.float_rounding_inline = true
+    }
     if op_code == 3 {
         // Fresh sign choice in {1=+Inf, 2=-Inf} for division by +/-0.0 (sound over signed zeros
         // since Real does not distinguish +0.0 from -0.0).
@@ -2463,6 +2850,18 @@ fn (ctx: mut VerifierCtx)->eval_float_binop_smt(
                 "fdiv_cls",
                 "(kova_fdiv_cls ${l_smt} ${l_cls} ${r_smt} ${r_cls} ${div0_inf} ${fk.smt_round_cls(rv)})",
             )
+            if ctx.track_decimal_rounding {
+                ctx->record_float_rounding_check(
+                    rv,
+                    v,
+                    cv,
+                    "(and (= ${l_cls} 0) (= ${r_cls} 0) (not (= ${r_smt} 0.0)))",
+                    fk,
+                    path_cond,
+                    line,
+                    col,
+                )
+            }
             return Sval.Float{ smt: own v, cls: own cv, kind: fk }
         }
         let v_inline: String = "(let ((_fraw ${raw_expr})) ${fk.smt_round_val("_fraw")})"
@@ -2491,6 +2890,18 @@ fn (ctx: mut VerifierCtx)->eval_float_binop_smt(
             cls_expr = "(kova_fmul_cls ${l_smt} ${l_cls} ${r_smt} ${r_cls} ${fk.smt_round_cls(rv)})"
         }
         let cv: String = ctx->bind_int("fcls", cls_expr)
+        if ctx.track_decimal_rounding {
+            ctx->record_float_rounding_check(
+                rv,
+                v,
+                cv,
+                "(and (= ${l_cls} 0) (= ${r_cls} 0))",
+                fk,
+                path_cond,
+                line,
+                col,
+            )
+        }
         return Sval.Float{ smt: own v, cls: own cv, kind: fk }
     }
     let v_inline: String = "(ite (and (= ${l_cls} 0) (= ${r_cls} 0)) (let ((_fraw ${raw_expr})) ${fk.smt_round_val("_fraw")}) 0.0)"
@@ -2548,7 +2959,18 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                         ast::BinOp.Sub => op_code = 1
                         _ => op_code = 2
                     }
-                    return ctx->eval_float_binop_smt(op_code, l_smt, l_cls, r_smt, r_cls, fk, true)
+                    return ctx->eval_float_binop_smt(
+                        op_code,
+                        l_smt,
+                        l_cls,
+                        r_smt,
+                        r_cls,
+                        fk,
+                        true,
+                        path_cond,
+                        loc.line,
+                        loc.col,
+                    )
                 }
                 _ => {}
             }
@@ -2678,7 +3100,18 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                             }
                             _ => return Sval.Void
                         }
-                        return ctx->eval_float_binop_smt(3, l_smt, l_cls, r_smt, r_cls, fk, true)
+                        return ctx->eval_float_binop_smt(
+                            3,
+                            l_smt,
+                            l_cls,
+                            r_smt,
+                            r_cls,
+                            fk,
+                            true,
+                            path_cond,
+                            loc.line,
+                            loc.col,
+                        )
                     }
                     _ => {}
                 }
@@ -3910,6 +4343,18 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     match inner {
                         Sval.Int => {
                             let rv: String = ctx->bind_real("i2f", "(to_real ${inner.smt})")
+                            if ctx.track_decimal_rounding {
+                                ctx->record_float_rounding_check(
+                                    rv,
+                                    rv,
+                                    "0",
+                                    "true",
+                                    ty.kind,
+                                    env.path_cond,
+                                    k.loc.line,
+                                    k.loc.col,
+                                )
+                            }
                             return Sval.Float{ smt: own rv, cls: "0", kind: ty.kind }
                         }
                         Sval.Float => {
@@ -3930,6 +4375,18 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                                     "f64_to_f32_cls",
                                     "(kova_f32_cast_cls ${inner.smt} ${inner.cls})",
                                 )
+                                if ctx.track_decimal_rounding {
+                                    ctx->record_float_rounding_check(
+                                        inner.smt,
+                                        rv,
+                                        cv,
+                                        "(= ${inner.cls} 0)",
+                                        FloatKind.F32,
+                                        env.path_cond,
+                                        k.loc.line,
+                                        k.loc.col,
+                                    )
+                                }
                                 return Sval.Float{ smt: own rv, cls: own cv, kind: FloatKind.F32 }
                             }
                             return Sval.Float{
@@ -7457,6 +7914,7 @@ pub fn (unit: LoadedUnit).verify_function(
         cur_fn_line: fn_line,
         cur_contract_file: own cur_fn_file,
         cur_contract_module: own cur_fn_mod,
+        track_decimal_rounding: contracts.arena.has_decimal_float,
         ..
     }
     var entry_params = Map<String, Sval>.new()
@@ -8087,10 +8545,12 @@ pub fn (unit: LoadedUnit).verify_function(
         }
     }
 
+    let ordinary_vc_count: usize = ctx.vcs.len()
+    ctx->activate_decimal_rounding_guards()
     let batch: BatchPrecheck = precheck_vcs_batched(
         ctx.decls,
         ctx.facts,
-        ctx.vcs,
+        ctx.vcs[0..<ordinary_vc_count],
         ctx.model_vars,
         cfg,
         io,
@@ -8100,9 +8560,30 @@ pub fn (unit: LoadedUnit).verify_function(
     solver_runs += batch.solver_runs
 
     var checked_count: usize = 0
+    var guard_batch: ?BatchPrecheck = null
     for vc_idx, vc in ctx.vcs {
+        // Keep ordinary VCs in their original chronological batch. Only run
+        // the additional guards after all ordinary proof obligations pass.
+        if vc_idx == ordinary_vc_count {
+            let pending: BatchPrecheck = precheck_vcs_batched(
+                ctx.decls,
+                ctx.facts,
+                ctx.vcs[ordinary_vc_count..],
+                ctx.model_vars,
+                cfg,
+                io,
+            )
+            cache_hits += pending.cache_hits
+            inflight_hits += pending.inflight_hits
+            solver_runs += pending.solver_runs
+            guard_batch = own pending
+        }
         checked_count += 1
-        if batch.proved.contains(vc_idx) {
+        if vc_idx < ordinary_vc_count {
+            if batch.proved.contains(vc_idx) {
+                continue
+            }
+        } else if guard_batch != null && guard_batch.proved.contains(vc_idx - ordinary_vc_count) {
             continue
         }
         let prefix_end: usize
@@ -8127,6 +8608,25 @@ pub fn (unit: LoadedUnit).verify_function(
             }
         } else {
             solver_runs += 1
+        }
+        if vc.vc_kind == "float-rounding-model" && res.status != SmtStatus.Proved {
+            return FnVerdict{
+                fn_name: own fn_name,
+                file: unit.path.clone(),
+                line: vc.line,
+                col: vc.col,
+                kind: VerdictKind.Unsupported,
+                vc_kind: "float-rounding-model",
+                condition: vc.desc.clone(),
+                detail: "native intermediate rounding is not established by the current Real model",
+                vcs_checked: checked_count,
+                cache_hits: cache_hits,
+                inflight_hits: inflight_hits,
+                solver_runs: solver_runs,
+                model: own res.model,
+                smt_script: own res.script,
+                ..
+            }
         }
         if res.status == SmtStatus.Refuted {
             return FnVerdict{

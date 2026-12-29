@@ -3,6 +3,10 @@
 import std
 import std::fs
 import kova_compiler::checked
+import kova_compiler::diag
+import kova_compiler::lexer
+import kova_compiler::package
+import kova_compiler::target
 
 fn (unit: LoadedUnit).enum_variant_names(type_raw: u64) List<String> {
     var out = List<String>.new()
@@ -236,33 +240,214 @@ fn (d: mut FloatHelperDemand)->merge(other: FloatHelperDemand) {
     }
 }
 
-fn record_if_gen_collision(name: String, used: mut Set<String>) {
-    let bs: []u8 = name.bytes()
-    var start: usize = 0
-    for i in 0..<bs.len() {
-        if bs[i] == 0 {
-            start = i + 1
+fn reserve_synthetic_prefix(name: String, prefixes: mut Set<String>) {
+    match name {
+        "a",
+        "b",
+        "state",
+        "x",
+        "r",
+        "hints",
+        "bucket",
+        "m",
+        "s",
+        "mix",
+        "f",
+        "g",
+        "ob",
+        "o64",
+        "o32",
+        "of64",
+        "of32",
+        "h0",
+        "__usize_hints_arr",
+        "__usize_hints",
+        "__rng",
+        "__executed",
+        "__ev",
+        "__shrink_steps",
+        "__shrunk_round",
+        "__ci",
+        "__cand",
+        "__saved_el" => prefixes->add("")
+        _ => {
+            if (
+                name.starts_with("__v_")
+                || name.starts_with("__buf_")
+                || name.starts_with("__orig_")
+                || name.starts_with("__cands_")
+                || name.starts_with("__step_")
+                || name.starts_with("__opt_enum_")
+                || name.starts_with("__enum_vals_")
+            ) {
+                prefixes->add("")
+            }
         }
     }
-    let tail_len: usize = bs.len() - start
-    if tail_len >= 13 && name[start..<(start + 13)] == "__kprove_gen_" {
-        used->add(name[start..<bs.len()].clone())
+    if name.starts_with("__kprove_local_") {
+        for i in "__kprove_local_".len()..<name.len() {
+            if name[i] == '_' {
+                prefixes->add(name[..<(i + 1)].clone())
+                break
+            }
+        }
     }
 }
 
-fn alloc_hygienic_name(base: String, used: mut Set<String>) String {
+fn choose_synthetic_prefix(prefixes: Set<String>) String {
+    if !prefixes.contains("") {
+        return ""
+    }
+    var i: usize = 1
+    for {
+        let prefix: String = "__kprove_local_${i}_"
+        if !prefixes.contains(prefix) {
+            return prefix
+        }
+        i += 1
+    }
+}
+
+fn record_if_gen_collision(
+    name: String,
+    used: mut Set<String>,
+    prefixes: mut Set<String>,
+    top_level: bool,
+) {
+    let bs: []u8 = name.bytes()
+    var start: usize = 0
+    for i in 0..<bs.len() {
+        if bs[i] == 0 || bs[i] == ':' {
+            start = i + 1
+        }
+    }
+    let short: String = name[start..]
+    if (
+        short.starts_with("__kprove_gen_")
+        || short.starts_with("kprove_")
+        || short.starts_with("KPROVE_SEED")
+        || short.starts_with("__res")
+        || (top_level && (short == "T" || short.starts_with("KproveFloat")))
+    ) {
+        used->add(short.clone())
+    }
+    if top_level {
+        reserve_synthetic_prefix(short, mut prefixes)
+    }
+}
+
+// load_unit intentionally excludes sibling .test.kova files. Inventory those labels
+// and top-level symbols with the package's canonical file selection and lexer;
+// don't typecheck user tests or scan arbitrary substrings of generated/source text.
+fn (unit: LoadedUnit).reserve_authored_tests(
+    out_path: String,
+    used: mut Set<String>,
+    prefixes: mut Set<String>,
+    tests: mut Set<String>,
+    io: std::Io,
+) !std::IoError {
+    let pkg_dir: ?String = find_package_root(unit.path, io)
+    if pkg_dir == null {
+        for row in unit.module.test_rows() {
+            let name: String = String.over(unit.module.text(row.name))
+            if name.starts_with("kprove_diff_") {
+                tests->add(name.clone())
+            }
+        }
+        return
+    }
+    var selection = diag::DiagnosticList.capturing_lines()
+    var layout = package::Layout.new()
+    let local: package::Local = try package::local_files(
+        pkg_dir,
+        package::Programs.None,
+        true,
+        mut layout,
+        mut selection,
+        io,
+    )
+    let output: String = canonical_path(out_path, io)
+    let root_meta: ?LoadedFileSource = unit.root_file_for(unit.target_file)
+    for pf in local.files {
+        if !target::is_test(pf.path) || pf.package != 0 {
+            continue
+        }
+        if root_meta != null && pf.module != root_meta.module_name {
+            continue
+        }
+        let disk_path: String = resolve_pkg_disk_path(pkg_dir, pf.read)
+        if canonical_path(disk_path, io) == output {
+            continue
+        }
+        let source: String = try pf.load(pkg_dir, io)
+        let lexed: lexer::Lexed = lexer::tokenize(source)
+        var depth: usize = 0
+        for i, tok in lexed.tokens {
+            if tok.tag == lexer::Tag.Lbrace {
+                depth += 1
+            } else if tok.tag == lexer::Tag.Rbrace && depth > 0 {
+                depth -= 1
+            } else if depth == 0 {
+                if tok.tag == lexer::Tag.Ident {
+                    record_if_gen_collision(
+                        source[usize(tok.start)..<usize(tok.end)],
+                        mut used,
+                        mut prefixes,
+                        true,
+                    )
+                } else if tok.tag == lexer::Tag.KwTest && i + 1 < lexed.tokens.len() {
+                    let label: lexer::Token = lexed.tokens[i + 1]
+                    if label.tag == lexer::Tag.String {
+                        let written: String = source[usize(label.start)..<usize(label.end)].clone()
+                        let label_layout: lexer::LayoutOrError = lexer::string_layout(written)
+                        match label_layout {
+                            lexer::LayoutOrError.Layout => {
+                                let name: String = lexer::string_label(written, label_layout.layout)
+                                if name.starts_with("kprove_diff_") {
+                                    tests->add(own name)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn available_hygienic_name(base: String, used: Set<String>) String {
     if !used.contains(base) {
-        used->add(base.clone())
         return base.clone()
     }
     var suffix: usize = 1
     for {
         let cand: String = "${base}_${suffix}"
         if !used.contains(cand) {
-            used->add(cand.clone())
             return cand
         }
         suffix += 1
+    }
+}
+
+fn alloc_hygienic_name(base: String, used: mut Set<String>) String {
+    let name: String = available_hygienic_name(base, used)
+    used->add(name.clone())
+    return name
+}
+
+// Generic type-parameter names also cannot shadow a visible type, and must be capitalized.
+fn choose_float_type_param(used: Set<String>) String {
+    if !used.contains("T") {
+        return "T"
+    }
+    var i: usize = 1
+    for {
+        let name: String = "KproveFloat${i}"
+        if !used.contains(name) {
+            return name
+        }
+        i += 1
     }
 }
 
@@ -284,6 +469,53 @@ fn build_float_helper_names(used: mut Set<String>) FloatHelperNames {
         opt_is_finite: alloc_hygienic_name("__kprove_gen_opt_is_finite", mut used),
         opt_is_nan: alloc_hygienic_name("__kprove_gen_opt_is_nan", mut used),
         opt_is_inf: alloc_hygienic_name("__kprove_gen_opt_is_inf", mut used),
+    }
+}
+
+// R8-06: Sample, seed and RNG helpers share the same collision inventory.
+struct SampleHelperNames {
+    seed: String,
+    rng: String,
+    sample_usize_hint: String,
+    sample_u32: String,
+    sample_u64: String,
+    sample_i32: String,
+    sample_i64: String,
+    sample_f64: String,
+    sample_f32: String,
+    sample_str: String,
+    sample_opt_str: String,
+    sample_opt_usize: String,
+    sample_opt_bool: String,
+    sample_opt_u64: String,
+    sample_opt_u32: String,
+    sample_opt_f64: String,
+    sample_opt_f32: String,
+    sample_u8_list: String,
+    sample_u32_list: String,
+}
+
+fn build_sample_helper_names(used: mut Set<String>) SampleHelperNames {
+    return SampleHelperNames{
+        seed: alloc_hygienic_name("KPROVE_SEED", mut used),
+        rng: alloc_hygienic_name("kprove_rng", mut used),
+        sample_usize_hint: alloc_hygienic_name("kprove_sample_usize_hint", mut used),
+        sample_u32: alloc_hygienic_name("kprove_sample_u32", mut used),
+        sample_u64: alloc_hygienic_name("kprove_sample_u64", mut used),
+        sample_i32: alloc_hygienic_name("kprove_sample_i32", mut used),
+        sample_i64: alloc_hygienic_name("kprove_sample_i64", mut used),
+        sample_f64: alloc_hygienic_name("kprove_sample_f64", mut used),
+        sample_f32: alloc_hygienic_name("kprove_sample_f32", mut used),
+        sample_str: alloc_hygienic_name("kprove_sample_str", mut used),
+        sample_opt_str: alloc_hygienic_name("kprove_sample_opt_str", mut used),
+        sample_opt_usize: alloc_hygienic_name("kprove_sample_opt_usize", mut used),
+        sample_opt_bool: alloc_hygienic_name("kprove_sample_opt_bool", mut used),
+        sample_opt_u64: alloc_hygienic_name("kprove_sample_opt_u64", mut used),
+        sample_opt_u32: alloc_hygienic_name("kprove_sample_opt_u32", mut used),
+        sample_opt_f64: alloc_hygienic_name("kprove_sample_opt_f64", mut used),
+        sample_opt_f32: alloc_hygienic_name("kprove_sample_opt_f32", mut used),
+        sample_u8_list: alloc_hygienic_name("kprove_sample_u8_list", mut used),
+        sample_u32_list: alloc_hygienic_name("kprove_sample_u32_list", mut used),
     }
 }
 
@@ -1596,29 +1828,34 @@ fn (k: Ktype).matches_owner_name(ow: String) bool {
     }
 }
 
-fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String {
+fn (unit: LoadedUnit).sample_expr_for_param(
+    pty: Ktype,
+    idx_var: String,
+    sample_names: SampleHelperNames,
+    local_prefix: String,
+) ?String {
     match pty {
         Ktype.Bool => return "((${idx_var} % 2) == 1)"
-        Ktype.Str => return "kprove_sample_str(${idx_var})"
+        Ktype.Str => return "${sample_names.sample_str}(${idx_var})"
         Ktype.Optional => {
             match pty.inner {
-                OptInner.Str => return "kprove_sample_opt_str(${idx_var})"
-                OptInner.Bool => return "kprove_sample_opt_bool(${idx_var})"
+                OptInner.Str => return "${sample_names.sample_opt_str}(${idx_var})"
+                OptInner.Bool => return "${sample_names.sample_opt_bool}(${idx_var})"
                 OptInner.Float => {
                     if pty.inner.kind == FloatKind.F64 {
-                        return "kprove_sample_opt_f64(${idx_var})"
+                        return "${sample_names.sample_opt_f64}(${idx_var})"
                     }
-                    return "kprove_sample_opt_f32(${idx_var})"
+                    return "${sample_names.sample_opt_f32}(${idx_var})"
                 }
                 OptInner.Int => {
                     if pty.inner.kind == IntKind.Usize {
-                        return "kprove_sample_opt_usize(${idx_var})"
+                        return "${sample_names.sample_opt_usize}(${idx_var})"
                     }
                     if pty.inner.kind == IntKind.U64 {
-                        return "kprove_sample_opt_u64(${idx_var})"
+                        return "${sample_names.sample_opt_u64}(${idx_var})"
                     }
                     if pty.inner.kind == IntKind.U32 {
-                        return "kprove_sample_opt_u32(${idx_var})"
+                        return "${sample_names.sample_opt_u32}(${idx_var})"
                     }
                     return null
                 }
@@ -1630,7 +1867,7 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
                     if names.len() == 0 {
                         return null
                     }
-                    return "__opt_enum_${pty.inner.type_raw}[usize(${idx_var}) % ${names.len() + 1}]"
+                    return "${local_prefix}__opt_enum_${pty.inner.type_raw}[usize(${idx_var}) % ${names.len() + 1}]"
                 }
                 _ => return null
             }
@@ -1639,20 +1876,22 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
             match pty.kind {
                 IntKind.U8 => return "u8(${idx_var} % 256)"
                 IntKind.U16 => return "u16(${idx_var} % 65536)"
-                IntKind.U32 => return "kprove_sample_u32(${idx_var})"
-                IntKind.U64 => return "kprove_sample_u64(${idx_var})"
-                IntKind.Usize => return "kprove_sample_usize_hint(${idx_var}, __usize_hints)"
+                IntKind.U32 => return "${sample_names.sample_u32}(${idx_var})"
+                IntKind.U64 => return "${sample_names.sample_u64}(${idx_var})"
+                IntKind.Usize => {
+                    return "${sample_names.sample_usize_hint}(${idx_var}, ${local_prefix}__usize_hints)"
+                }
                 IntKind.I8 => return "i8(i64(${idx_var} % 256) - 128)"
                 IntKind.I16 => return "i16(i64(${idx_var} % 2001) - 1000)"
-                IntKind.I32 => return "kprove_sample_i32(${idx_var})"
-                IntKind.I64 => return "kprove_sample_i64(${idx_var})"
+                IntKind.I32 => return "${sample_names.sample_i32}(${idx_var})"
+                IntKind.I64 => return "${sample_names.sample_i64}(${idx_var})"
                 IntKind.Isize => return "isize(i64(${idx_var} % 201) - 100)"
             }
         }
         Ktype.Float => {
             match pty.kind {
-                FloatKind.F64 => return "kprove_sample_f64(${idx_var})"
-                FloatKind.F32 => return "kprove_sample_f32(${idx_var})"
+                FloatKind.F64 => return "${sample_names.sample_f64}(${idx_var})"
+                FloatKind.F32 => return "${sample_names.sample_f32}(${idx_var})"
             }
         }
         Ktype.Enum => {
@@ -1663,7 +1902,7 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
             if names.len() == 0 {
                 return null
             }
-            return "__enum_vals_${pty.type_raw}[usize(${idx_var}) % ${names.len()}]"
+            return "${local_prefix}__enum_vals_${pty.type_raw}[usize(${idx_var}) % ${names.len()}]"
         }
         Ktype.Struct => {
             let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
@@ -1672,7 +1911,12 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
             }
             var lit = "${pty.name}{ "
             for fi, fld in finfos {
-                let fsmp: ?String = unit.sample_expr_for_param(fld.ty, idx_var)
+                let fsmp: ?String = unit.sample_expr_for_param(
+                    fld.ty,
+                    idx_var,
+                    sample_names,
+                    local_prefix,
+                )
                 if fsmp == null {
                     return null
                 }
@@ -1688,10 +1932,10 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
             match pty.elem {
                 ElemType.Int => {
                     if pty.elem.kind == IntKind.U8 {
-                        return "kprove_sample_u8_list(${idx_var})"
+                        return "${sample_names.sample_u8_list}(${idx_var})"
                     }
                     if pty.elem.kind == IntKind.U32 {
-                        return "kprove_sample_u32_list(${idx_var})"
+                        return "${sample_names.sample_u32_list}(${idx_var})"
                     }
                     return null
                 }
@@ -1786,210 +2030,35 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     seed: u64,
     io: std::Io,
 ) EmitTestsReport!std::IoError {
-    var helpers = ""
-    helpers->append("const KPROVE_SEED: u64 = ${seed}\n\n")
-    helpers->append("fn kprove_rng(state: mut u64) u64 {\n")
-    helpers->append("    var x: u64 = state\n")
-    helpers->append("    x ^= x << 13\n")
-    helpers->append("    x ^= x >> 7\n")
-    helpers->append("    x ^= x << 17\n")
-    helpers->append("    state.* = x\n")
-    helpers->append("    return x\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_usize_hint(r: u64, hints: []usize) usize {\n")
-    helpers->append("    if hints.len() > 0 && (r % 2) == 0 {\n")
-    helpers->append("        return hints[usize(r / 2) % hints.len()]\n")
-    helpers->append("    }\n")
-    helpers->append("    let bucket: u64 = (r / 2) % 4\n")
-    helpers->append("    if bucket == 0 { return usize(r % 16) }\n")
-    helpers->append("    if bucket == 1 { return usize(r % 256) }\n")
-    helpers->append("    if bucket == 2 { return usize(r % 65536) }\n")
-    helpers->append("    return usize(r % 1000000)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_u32(r: u64) u32 {\n")
-    helpers->append("    let m: u64 = r % 8\n")
-    helpers->append("    if m == 0 { return 0 }\n")
-    helpers->append("    if m == 1 { return 1 }\n")
-    helpers->append("    if m == 2 { return 7 }\n")
-    helpers->append("    if m == 3 { return 100 }\n")
-    helpers->append("    if m == 4 { return 1000 }\n")
-    helpers->append("    if m == 5 { return 477218588 }\n")
-    helpers->append("    if m == 6 { return u32.MAX - 1 }\n")
-    helpers->append("    return u32.wrap(r)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_u64(r: u64) u64 {\n")
-    helpers->append("    let m: u64 = r % 6\n")
-    helpers->append("    if m == 0 { return 0 }\n")
-    helpers->append("    if m == 1 { return 1 }\n")
-    helpers->append("    if m == 2 { return 42 }\n")
-    helpers->append("    if m == 3 { return 10000 }\n")
-    helpers->append("    if m == 4 { return u64.MAX - 1 }\n")
-    helpers->append("    return r\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_i32(r: u64) i32 {\n")
-    helpers->append("    let m: u64 = r % 8\n")
-    helpers->append("    if m == 0 { return 0 }\n")
-    helpers->append("    if m == 1 { return 1 }\n")
-    helpers->append("    if m == 2 { return -1 }\n")
-    helpers->append("    if m == 3 { return 42 }\n")
-    helpers->append("    if m == 4 { return -42 }\n")
-    helpers->append("    if m == 5 { return i32.MAX }\n")
-    helpers->append("    if m == 6 { return i32.MIN + 1 }\n")
-    helpers->append("    return i32.wrap(r)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_i64(r: u64) i64 {\n")
-    helpers->append("    let m: u64 = r % 6\n")
-    helpers->append("    if m == 0 { return 0 }\n")
-    helpers->append("    if m == 1 { return 1 }\n")
-    helpers->append("    if m == 2 { return -1 }\n")
-    helpers->append("    if m == 3 { return 1000 }\n")
-    helpers->append("    if m == 4 { return -1000 }\n")
-    helpers->append("    return i64.wrap(r)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_f64(r: u64) f64 {\n")
-    helpers->append("    let m: u64 = r % 16\n")
-    helpers->append("    if m == 0 { return 0.0 }\n")
-    helpers->append("    if m == 1 { return 1.0 }\n")
-    helpers->append("    if m == 2 { return -1.0 }\n")
-    helpers->append("    if m == 3 { return 0.5 }\n")
-    helpers->append("    if m == 4 { return 42.0 }\n")
-    helpers->append("    if m == 5 { return -42.0 }\n")
-    helpers->append("    if m == 6 { return f64.MAX }\n")
-    helpers->append("    if m == 7 { return -f64.MAX }\n")
-    helpers->append("    if m == 8 { return f64.from_bits(0x0010000000000000) }\n")
-    helpers->append("    if m == 9 { return f64.EPSILON }\n")
-    helpers->append("    if m == 10 { return f64.INF }\n")
-    helpers->append("    if m == 11 { return -f64.INF }\n")
-    helpers->append("    if m == 12 { return f64.NAN }\n")
-    helpers->append("    if m == 13 { return f64.from_bits(0x8000000000000000) }\n")
-    helpers->append("    if m == 14 { return 1000.5 }\n")
-    helpers->append("    return -1000.5\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_f32(r: u64) f32 {\n")
-    helpers->append("    let m: u64 = r % 16\n")
-    helpers->append("    if m == 0 { return 0.0 }\n")
-    helpers->append("    if m == 1 { return 1.0 }\n")
-    helpers->append("    if m == 2 { return -1.0 }\n")
-    helpers->append("    if m == 3 { return 0.5 }\n")
-    helpers->append("    if m == 4 { return 42.0 }\n")
-    helpers->append("    if m == 5 { return -42.0 }\n")
-    helpers->append("    if m == 6 { return f32.MAX }\n")
-    helpers->append("    if m == 7 { return -f32.MAX }\n")
-    helpers->append("    if m == 8 { return f32.from_bits(0x00800000) }\n")
-    helpers->append("    if m == 9 { return f32.EPSILON }\n")
-    helpers->append("    if m == 10 { return f32.INF }\n")
-    helpers->append("    if m == 11 { return -f32.INF }\n")
-    helpers->append("    if m == 12 { return f32.NAN }\n")
-    helpers->append("    if m == 13 { return f32.from_bits(0x80000000) }\n")
-    helpers->append("    if m == 14 { return 1000.5 }\n")
-    helpers->append("    return -1000.5\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_str(r: u64) String {\n")
-    helpers->append("    let m: u64 = r % 4\n")
-    helpers->append("    if m == 0 { return \"\" }\n")
-    helpers->append("    if m == 1 { return \"agent-a\" }\n")
-    helpers->append("    if m == 2 { return \"agent-b\" }\n")
-    helpers->append("    return \"agent-c\"\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_opt_str(r: u64) ?String {\n")
-    helpers->append("    let m: u64 = r % 5\n")
-    helpers->append("    if m == 0 { return null }\n")
-    helpers->append("    if m == 1 { return \"\" }\n")
-    helpers->append("    if m == 2 { return \"agent-a\" }\n")
-    helpers->append("    if m == 3 { return \"agent-b\" }\n")
-    helpers->append("    return \"agent-c\"\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_opt_usize(r: u64) ?usize {\n")
-    helpers->append("    if (r % 3) == 0 { return null }\n")
-    helpers->append("    return usize(r % 16)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_opt_bool(r: u64) ?bool {\n")
-    helpers->append("    let m: u64 = r % 3\n")
-    helpers->append("    if m == 0 { return null }\n")
-    helpers->append("    return m == 1\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_opt_u64(r: u64) ?u64 {\n")
-    helpers->append("    if (r % 3) == 0 { return null }\n")
-    helpers->append("    return kprove_sample_u64(r / 3)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_opt_u32(r: u64) ?u32 {\n")
-    helpers->append("    if (r % 3) == 0 { return null }\n")
-    helpers->append("    return kprove_sample_u32(r / 3)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_opt_f64(r: u64) ?f64 {\n")
-    helpers->append("    let m: u64 = r % 17\n")
-    helpers->append("    if m == 16 { return null }\n")
-    helpers->append("    return kprove_sample_f64(m)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_opt_f32(r: u64) ?f32 {\n")
-    helpers->append("    let m: u64 = r % 17\n")
-    helpers->append("    if m == 16 { return null }\n")
-    helpers->append("    return kprove_sample_f32(m)\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_u8_list(r: u64) List<u8> {\n")
-    helpers->append("    let m: u64 = r % 5\n")
-    helpers->append("    if m == 0 { return List<u8>.new() }\n")
-    helpers->append("    if m == 1 { return List<u8>.from([48, 49, 50]) }\n")
-    helpers->append(
-        "    if m == 2 { return List<u8>.from([57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57]) }\n",
-    )
-    helpers->append("    if m == 3 { return List<u8>.from([34, 97, 98, 34, 58, 49, 50, 51]) }\n")
-    helpers->append("    return List<u8>.from([0, 1, 2, 3, 255])\n")
-    helpers->append("}\n\n")
-    helpers->append("fn kprove_sample_u32_list(r: u64) List<u32> {\n")
-    helpers->append("    let m: u64 = r % 4\n")
-    helpers->append("    if m == 0 { return List<u32>.new() }\n")
-    helpers->append("    if m == 1 { return List<u32>.from([1, 2, 3, 4]) }\n")
-    helpers->append("    if m == 2 { return List<u32>.from([0, 10, 20, 30, 40]) }\n")
-    helpers->append("    return List<u32>.from([u32.MAX, 1, 2, 3])\n")
-    helpers->append("}\n\n")
-    helpers->append("test \"kprove_diff_generators_sanity\" {\n")
-    helpers->append("    var s: u64 = 1\n")
-    helpers->append("    let r: u64 = kprove_rng(mut s)\n")
-    helpers->append("    var mix: u64 = u64(kprove_sample_u32(r)) +% kprove_sample_u64(r)\n")
-    helpers->append(
-        "    mix +%= u64.wrap(kprove_sample_i32(r)) +% u64.wrap(kprove_sample_i64(r))\n",
-    )
-    helpers->append(
-        "    mix +%= f64.to_bits(kprove_sample_f64(r)) +% u64(f32.to_bits(kprove_sample_f32(r)))\n",
-    )
-    helpers->append("    mix +%= u64(kprove_sample_str(r).len())\n")
-    helpers->append("    let f: ?String = kprove_sample_opt_str(r)\n")
-    helpers->append("    if f != null {\n        mix +%= u64(f.len())\n    }\n")
-    helpers->append("    let g: ?usize = kprove_sample_opt_usize(r)\n")
-    helpers->append("    if g != null {\n        mix +%= u64(g)\n    }\n")
-    helpers->append("    let ob: ?bool = kprove_sample_opt_bool(r)\n")
-    helpers->append("    if ob != null && ob {\n        mix +%= 1\n    }\n")
-    helpers->append("    let o64: ?u64 = kprove_sample_opt_u64(r)\n")
-    helpers->append("    if o64 != null {\n        mix +%= o64\n    }\n")
-    helpers->append("    let o32: ?u32 = kprove_sample_opt_u32(r)\n")
-    helpers->append("    if o32 != null {\n        mix +%= u64(o32)\n    }\n")
-    helpers->append("    let of64: ?f64 = kprove_sample_opt_f64(r)\n")
-    helpers->append("    if of64 != null {\n        mix +%= f64.to_bits(of64)\n    }\n")
-    helpers->append("    let of32: ?f32 = kprove_sample_opt_f32(r)\n")
-    helpers->append("    if of32 != null {\n        mix +%= u64(f32.to_bits(of32))\n    }\n")
-    helpers->append(
-        "    mix +%= u64(kprove_sample_u8_list(r).len()) +% u64(kprove_sample_u32_list(r).len())\n",
-    )
-    helpers->append("    var h0 = List<usize>.new()\n")
-    helpers->append("    h0->push(usize(1))\n")
-    helpers->append("    mix +%= u64(kprove_sample_usize_hint(r, h0[0..]))\n")
-    helpers->append("    testing::expect(s != 0 || mix == 0)\n")
-    helpers->append("}\n\n")
-
-    var rep = EmitTestsReport{ .. }
-    var out = ""
     let all_fns: []checked::Function = unit.module.function_rows()
     // R8-07: Build `unit_float_fns` ONCE per unit and borrow it across all functions (O(N), zero clones).
-    // R8-06: Collect colliding `__kprove_gen_*` user symbols across functions, types, and constants.
+    // R8-06: Reserve generated names against all user symbols and emitted parameter names.
     var unit_float_fns = Map<String, FloatExprKind>.new()
     var used_gen_names = Set<String>.new()
+    var local_prefixes = Set<String>.new()
+    var used_test_names = Set<String>.new()
     for uf in all_fns {
         if uf.in_std {
             continue
         }
         let raw_view: String = String.over(unit.module.text(uf.name))
-        record_if_gen_collision(raw_view, mut used_gen_names)
+        record_if_gen_collision(raw_view, mut used_gen_names, mut local_prefixes, true)
+        if (
+            !uf.generic
+            && uf.loc != null
+            && String.over(unit.module.text(uf.file)) == unit.target_file
+        ) {
+            let ubody: checked::Body = unit.module.bodies.body(uf.body)
+            for pi in 0..<uf.params {
+                let ploc: checked::Local = unit.module.bodies.local(ubody, pi)
+                record_if_gen_collision(
+                    String.over(unit.module.text(ploc.name)),
+                    mut used_gen_names,
+                    mut local_prefixes,
+                    false,
+                )
+            }
+        }
         if uf.generic || uf.ret == null {
             continue
         }
@@ -2004,35 +2073,293 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
         }
     }
+    for decl in unit.module.type_rows() {
+        record_if_gen_collision(
+            String.over(unit.module.text(decl.name)),
+            mut used_gen_names,
+            mut local_prefixes,
+            true,
+        )
+    }
     for sl in unit.structs {
-        record_if_gen_collision(sl.name, mut used_gen_names)
+        record_if_gen_collision(sl.name, mut used_gen_names, mut local_prefixes, true)
     }
     for rf in unit.root_files {
         for sl in rf.structs {
-            record_if_gen_collision(sl.name, mut used_gen_names)
+            record_if_gen_collision(sl.name, mut used_gen_names, mut local_prefixes, true)
         }
         for el in rf.enums {
-            record_if_gen_collision(el.name, mut used_gen_names)
+            record_if_gen_collision(el.name, mut used_gen_names, mut local_prefixes, true)
         }
     }
     for ef in unit.extra_files {
         for sl in ef.structs {
-            record_if_gen_collision(sl.name, mut used_gen_names)
+            record_if_gen_collision(sl.name, mut used_gen_names, mut local_prefixes, true)
         }
         for el in ef.enums {
-            record_if_gen_collision(el.name, mut used_gen_names)
+            record_if_gen_collision(el.name, mut used_gen_names, mut local_prefixes, true)
         }
     }
     for ce in bound.const_vals.entries() {
-        record_if_gen_collision(ce.key, mut used_gen_names)
+        record_if_gen_collision(ce.key, mut used_gen_names, mut local_prefixes, true)
     }
     for ce in bound.file_const_vals.entries() {
-        record_if_gen_collision(ce.key, mut used_gen_names)
+        record_if_gen_collision(ce.key, mut used_gen_names, mut local_prefixes, true)
     }
     for ce in bound.module_const_vals.entries() {
-        record_if_gen_collision(ce.key, mut used_gen_names)
+        record_if_gen_collision(ce.key, mut used_gen_names, mut local_prefixes, true)
     }
+    try unit.reserve_authored_tests(
+        out_path,
+        mut used_gen_names,
+        mut local_prefixes,
+        mut used_test_names,
+        io,
+    )
+    let local_prefix: String = choose_synthetic_prefix(local_prefixes)
+    let float_type_param: String = choose_float_type_param(used_gen_names)
+    let sanity_name: String = alloc_hygienic_name(
+        "kprove_diff_generators_sanity",
+        mut used_test_names,
+    )
     let helper_names: FloatHelperNames = build_float_helper_names(mut used_gen_names)
+    let sample_names: SampleHelperNames = build_sample_helper_names(mut used_gen_names)
+    let result_ident: String = alloc_hygienic_name("__res", mut used_gen_names)
+    var helpers = ""
+    helpers->append("const ${sample_names.seed}: u64 = ${seed}\n\n")
+    helpers->append("fn ${sample_names.rng}(${local_prefix}state: mut u64) u64 {\n")
+    helpers->append("    var ${local_prefix}x: u64 = ${local_prefix}state\n")
+    helpers->append("    ${local_prefix}x ^= ${local_prefix}x << 13\n")
+    helpers->append("    ${local_prefix}x ^= ${local_prefix}x >> 7\n")
+    helpers->append("    ${local_prefix}x ^= ${local_prefix}x << 17\n")
+    helpers->append("    ${local_prefix}state.* = ${local_prefix}x\n")
+    helpers->append("    return ${local_prefix}x\n")
+    helpers->append("}\n\n")
+    helpers->append(
+        "fn ${sample_names.sample_usize_hint}(${local_prefix}r: u64, ${local_prefix}hints: []usize) usize {\n",
+    )
+    helpers->append("    if ${local_prefix}hints.len() > 0 && (${local_prefix}r % 2) == 0 {\n")
+    helpers->append(
+        "        return ${local_prefix}hints[usize(${local_prefix}r / 2) % ${local_prefix}hints.len()]\n",
+    )
+    helpers->append("    }\n")
+    helpers->append("    let ${local_prefix}bucket: u64 = (${local_prefix}r / 2) % 4\n")
+    helpers->append("    if ${local_prefix}bucket == 0 { return usize(${local_prefix}r % 16) }\n")
+    helpers->append("    if ${local_prefix}bucket == 1 { return usize(${local_prefix}r % 256) }\n")
+    helpers->append(
+        "    if ${local_prefix}bucket == 2 { return usize(${local_prefix}r % 65536) }\n",
+    )
+    helpers->append("    return usize(${local_prefix}r % 1000000)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_u32}(${local_prefix}r: u64) u32 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 8\n")
+    helpers->append("    if ${local_prefix}m == 0 { return 0 }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return 1 }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return 7 }\n")
+    helpers->append("    if ${local_prefix}m == 3 { return 100 }\n")
+    helpers->append("    if ${local_prefix}m == 4 { return 1000 }\n")
+    helpers->append("    if ${local_prefix}m == 5 { return 477218588 }\n")
+    helpers->append("    if ${local_prefix}m == 6 { return u32.MAX - 1 }\n")
+    helpers->append("    return u32.wrap(${local_prefix}r)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_u64}(${local_prefix}r: u64) u64 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 6\n")
+    helpers->append("    if ${local_prefix}m == 0 { return 0 }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return 1 }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return 42 }\n")
+    helpers->append("    if ${local_prefix}m == 3 { return 10000 }\n")
+    helpers->append("    if ${local_prefix}m == 4 { return u64.MAX - 1 }\n")
+    helpers->append("    return ${local_prefix}r\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_i32}(${local_prefix}r: u64) i32 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 8\n")
+    helpers->append("    if ${local_prefix}m == 0 { return 0 }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return 1 }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return -1 }\n")
+    helpers->append("    if ${local_prefix}m == 3 { return 42 }\n")
+    helpers->append("    if ${local_prefix}m == 4 { return -42 }\n")
+    helpers->append("    if ${local_prefix}m == 5 { return i32.MAX }\n")
+    helpers->append("    if ${local_prefix}m == 6 { return i32.MIN + 1 }\n")
+    helpers->append("    return i32.wrap(${local_prefix}r)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_i64}(${local_prefix}r: u64) i64 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 6\n")
+    helpers->append("    if ${local_prefix}m == 0 { return 0 }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return 1 }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return -1 }\n")
+    helpers->append("    if ${local_prefix}m == 3 { return 1000 }\n")
+    helpers->append("    if ${local_prefix}m == 4 { return -1000 }\n")
+    helpers->append("    return i64.wrap(${local_prefix}r)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_f64}(${local_prefix}r: u64) f64 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 16\n")
+    helpers->append("    if ${local_prefix}m == 0 { return 0.0 }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return 1.0 }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return -1.0 }\n")
+    helpers->append("    if ${local_prefix}m == 3 { return 0.5 }\n")
+    helpers->append("    if ${local_prefix}m == 4 { return 42.0 }\n")
+    helpers->append("    if ${local_prefix}m == 5 { return -42.0 }\n")
+    helpers->append("    if ${local_prefix}m == 6 { return f64.MAX }\n")
+    helpers->append("    if ${local_prefix}m == 7 { return -f64.MAX }\n")
+    helpers->append("    if ${local_prefix}m == 8 { return f64.from_bits(0x0010000000000000) }\n")
+    helpers->append("    if ${local_prefix}m == 9 { return f64.EPSILON }\n")
+    helpers->append("    if ${local_prefix}m == 10 { return f64.INF }\n")
+    helpers->append("    if ${local_prefix}m == 11 { return -f64.INF }\n")
+    helpers->append("    if ${local_prefix}m == 12 { return f64.NAN }\n")
+    helpers->append("    if ${local_prefix}m == 13 { return f64.from_bits(0x8000000000000000) }\n")
+    helpers->append("    if ${local_prefix}m == 14 { return 1000.5 }\n")
+    helpers->append("    return -1000.5\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_f32}(${local_prefix}r: u64) f32 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 16\n")
+    helpers->append("    if ${local_prefix}m == 0 { return 0.0 }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return 1.0 }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return -1.0 }\n")
+    helpers->append("    if ${local_prefix}m == 3 { return 0.5 }\n")
+    helpers->append("    if ${local_prefix}m == 4 { return 42.0 }\n")
+    helpers->append("    if ${local_prefix}m == 5 { return -42.0 }\n")
+    helpers->append("    if ${local_prefix}m == 6 { return f32.MAX }\n")
+    helpers->append("    if ${local_prefix}m == 7 { return -f32.MAX }\n")
+    helpers->append("    if ${local_prefix}m == 8 { return f32.from_bits(0x00800000) }\n")
+    helpers->append("    if ${local_prefix}m == 9 { return f32.EPSILON }\n")
+    helpers->append("    if ${local_prefix}m == 10 { return f32.INF }\n")
+    helpers->append("    if ${local_prefix}m == 11 { return -f32.INF }\n")
+    helpers->append("    if ${local_prefix}m == 12 { return f32.NAN }\n")
+    helpers->append("    if ${local_prefix}m == 13 { return f32.from_bits(0x80000000) }\n")
+    helpers->append("    if ${local_prefix}m == 14 { return 1000.5 }\n")
+    helpers->append("    return -1000.5\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_str}(${local_prefix}r: u64) String {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 4\n")
+    helpers->append("    if ${local_prefix}m == 0 { return \"\" }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return \"agent-a\" }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return \"agent-b\" }\n")
+    helpers->append("    return \"agent-c\"\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_opt_str}(${local_prefix}r: u64) ?String {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 5\n")
+    helpers->append("    if ${local_prefix}m == 0 { return null }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return \"\" }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return \"agent-a\" }\n")
+    helpers->append("    if ${local_prefix}m == 3 { return \"agent-b\" }\n")
+    helpers->append("    return \"agent-c\"\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_opt_usize}(${local_prefix}r: u64) ?usize {\n")
+    helpers->append("    if (${local_prefix}r % 3) == 0 { return null }\n")
+    helpers->append("    return usize(${local_prefix}r % 16)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_opt_bool}(${local_prefix}r: u64) ?bool {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 3\n")
+    helpers->append("    if ${local_prefix}m == 0 { return null }\n")
+    helpers->append("    return ${local_prefix}m == 1\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_opt_u64}(${local_prefix}r: u64) ?u64 {\n")
+    helpers->append("    if (${local_prefix}r % 3) == 0 { return null }\n")
+    helpers->append("    return ${sample_names.sample_u64}(${local_prefix}r / 3)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_opt_u32}(${local_prefix}r: u64) ?u32 {\n")
+    helpers->append("    if (${local_prefix}r % 3) == 0 { return null }\n")
+    helpers->append("    return ${sample_names.sample_u32}(${local_prefix}r / 3)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_opt_f64}(${local_prefix}r: u64) ?f64 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 17\n")
+    helpers->append("    if ${local_prefix}m == 16 { return null }\n")
+    helpers->append("    return ${sample_names.sample_f64}(${local_prefix}m)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_opt_f32}(${local_prefix}r: u64) ?f32 {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 17\n")
+    helpers->append("    if ${local_prefix}m == 16 { return null }\n")
+    helpers->append("    return ${sample_names.sample_f32}(${local_prefix}m)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_u8_list}(${local_prefix}r: u64) List<u8> {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 5\n")
+    helpers->append("    if ${local_prefix}m == 0 { return List<u8>.new() }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return List<u8>.from([48, 49, 50]) }\n")
+    helpers->append(
+        "    if ${local_prefix}m == 2 { return List<u8>.from([57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57]) }\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}m == 3 { return List<u8>.from([34, 97, 98, 34, 58, 49, 50, 51]) }\n",
+    )
+    helpers->append("    return List<u8>.from([0, 1, 2, 3, 255])\n")
+    helpers->append("}\n\n")
+    helpers->append("fn ${sample_names.sample_u32_list}(${local_prefix}r: u64) List<u32> {\n")
+    helpers->append("    let ${local_prefix}m: u64 = ${local_prefix}r % 4\n")
+    helpers->append("    if ${local_prefix}m == 0 { return List<u32>.new() }\n")
+    helpers->append("    if ${local_prefix}m == 1 { return List<u32>.from([1, 2, 3, 4]) }\n")
+    helpers->append("    if ${local_prefix}m == 2 { return List<u32>.from([0, 10, 20, 30, 40]) }\n")
+    helpers->append("    return List<u32>.from([u32.MAX, 1, 2, 3])\n")
+    helpers->append("}\n\n")
+    helpers->append("test \"${sanity_name}\" {\n")
+    helpers->append("    var ${local_prefix}s: u64 = 1\n")
+    helpers->append("    let ${local_prefix}r: u64 = ${sample_names.rng}(mut ${local_prefix}s)\n")
+    helpers->append(
+        "    var ${local_prefix}mix: u64 = u64(${sample_names.sample_u32}(${local_prefix}r)) +% ${sample_names.sample_u64}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    ${local_prefix}mix +%= u64.wrap(${sample_names.sample_i32}(${local_prefix}r)) +% u64.wrap(${sample_names.sample_i64}(${local_prefix}r))\n",
+    )
+    helpers->append(
+        "    ${local_prefix}mix +%= f64.to_bits(${sample_names.sample_f64}(${local_prefix}r)) +% u64(f32.to_bits(${sample_names.sample_f32}(${local_prefix}r)))\n",
+    )
+    helpers->append(
+        "    ${local_prefix}mix +%= u64(${sample_names.sample_str}(${local_prefix}r).len())\n",
+    )
+    helpers->append(
+        "    let ${local_prefix}f: ?String = ${sample_names.sample_opt_str}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}f != null {\n        ${local_prefix}mix +%= u64(${local_prefix}f.len())\n    }\n",
+    )
+    helpers->append(
+        "    let ${local_prefix}g: ?usize = ${sample_names.sample_opt_usize}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}g != null {\n        ${local_prefix}mix +%= u64(${local_prefix}g)\n    }\n",
+    )
+    helpers->append(
+        "    let ${local_prefix}ob: ?bool = ${sample_names.sample_opt_bool}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}ob != null && ${local_prefix}ob {\n        ${local_prefix}mix +%= 1\n    }\n",
+    )
+    helpers->append(
+        "    let ${local_prefix}o64: ?u64 = ${sample_names.sample_opt_u64}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}o64 != null {\n        ${local_prefix}mix +%= ${local_prefix}o64\n    }\n",
+    )
+    helpers->append(
+        "    let ${local_prefix}o32: ?u32 = ${sample_names.sample_opt_u32}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}o32 != null {\n        ${local_prefix}mix +%= u64(${local_prefix}o32)\n    }\n",
+    )
+    helpers->append(
+        "    let ${local_prefix}of64: ?f64 = ${sample_names.sample_opt_f64}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}of64 != null {\n        ${local_prefix}mix +%= f64.to_bits(${local_prefix}of64)\n    }\n",
+    )
+    helpers->append(
+        "    let ${local_prefix}of32: ?f32 = ${sample_names.sample_opt_f32}(${local_prefix}r)\n",
+    )
+    helpers->append(
+        "    if ${local_prefix}of32 != null {\n        ${local_prefix}mix +%= u64(f32.to_bits(${local_prefix}of32))\n    }\n",
+    )
+    helpers->append(
+        "    ${local_prefix}mix +%= u64(${sample_names.sample_u8_list}(${local_prefix}r).len()) +% u64(${sample_names.sample_u32_list}(${local_prefix}r).len())\n",
+    )
+    helpers->append("    var ${local_prefix}h0 = List<usize>.new()\n")
+    helpers->append("    ${local_prefix}h0->push(usize(1))\n")
+    helpers->append(
+        "    ${local_prefix}mix +%= u64(${sample_names.sample_usize_hint}(${local_prefix}r, ${local_prefix}h0[0..]))\n",
+    )
+    helpers->append("    testing::expect(${local_prefix}s != 0 || ${local_prefix}mix == 0)\n")
+    helpers->append("}\n\n")
+
+    var rep = EmitTestsReport{ .. }
+    var out = ""
     var unit_demand = FloatHelperDemand{ .. }
     for row_idx, f in all_fns {
         if f.in_std || f.loc == null || f.generic {
@@ -2084,12 +2411,12 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         var struct_types = Map<String, String>.new()
         let ret_fk: FloatExprKind = ret_ty.float_expr_kind()
         if ret_fk != FloatExprKind.NotFloat {
-            local_floats->put("__res", ret_fk)
+            local_floats->put(result_ident.clone(), ret_fk)
         }
         match ret_ty {
-            Ktype.Int => int_types->put("__res", ret_ty.kind)
+            Ktype.Int => int_types->put(result_ident.clone(), ret_ty.kind)
             Ktype.Struct => {
-                struct_types->put("__res", ret_ty.name.clone())
+                struct_types->put(result_ident.clone(), ret_ty.name.clone())
                 let rfinfos: ?List<StructFieldInfo> = unit.struct_fields(ret_ty.type_raw)
                 if rfinfos != null {
                     for rfi in rfinfos {
@@ -2115,7 +2442,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
             let pname: String = String.over(unit.module.text(loc.name)).clone()
             let pty: Ktype = unit.classify_type(loc.type)
-            let sample: ?String = unit.sample_expr_for_param(pty, "0")
+            let sample: ?String = unit.sample_expr_for_param(pty, "0", sample_names, local_prefix)
             let tspell: ?String = pty.kova_type_spelling()
             if sample == null || tspell == null {
                 ok_params = false
@@ -2204,7 +2531,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                             }
                         }
                         let inv_ctx = KovaEmitCtx{
-                            use_result_ident: "__res",
+                            use_result_ident: result_ident.clone(),
                             struct_fields: own fset,
                             struct_prefix: param_names[pi].clone(),
                             int_types: int_types.clone(),
@@ -2244,7 +2571,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
         }
         let fn_ctx = KovaEmitCtx{
-            use_result_ident: "__res",
+            use_result_ident: result_ident.clone(),
             struct_fields: Set<String>.new(),
             struct_prefix: null,
             int_types: own int_types,
@@ -2330,12 +2657,17 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
 
         rep.generated += 1
         let test_idx: usize = rep.generated
+        // Each decimal index has a disjoint namespace; no need to accumulate every helper name.
+        let eval_name: String = available_hygienic_name(
+            "kprove_prop_eval_${test_idx}",
+            used_gen_names,
+        )
         rep.translated_assertions += ens_exprs.len()
         if fcs != null && fcs.equivalent != null {
             rep.translated_assertions += 1
         }
 
-        // Stage 5B: Emit per-property checker helper `kprove_prop_check_<idx>` so failing
+        // Stage 5B: Emit per-property checker helper `kprove_prop_eval_<idx>` so failing
         // counterexamples can be deterministically shrunk toward minimal inputs!
         var call_str = ""
         let has_receiver: bool = (
@@ -2390,11 +2722,9 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         // Returns 0 = requires false (skipped), 1 = property holds, 2 = property FAILED!
         if eval_as_method {
             let tsp0: String = param_types[0].kova_type_spelling() ?? "u64"
-            out->append(
-                "fn (${param_names[0]}: ${tsp0}).kprove_prop_eval_${test_idx}(${fn_sig}) u8 {\n",
-            )
+            out->append("fn (${param_names[0]}: ${tsp0}).${eval_name}(${fn_sig}) u8 {\n")
         } else {
-            out->append("fn kprove_prop_eval_${test_idx}(${fn_sig}) u8 {\n")
+            out->append("fn ${eval_name}(${fn_sig}) u8 {\n")
         }
         for rq in req_exprs {
             out->append("    if !(${rq}) {\n        return 0\n    }\n")
@@ -2402,7 +2732,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         if !needs_res {
             out->append("    ${call_str}\n")
         } else {
-            out->append("    let __res = ${call_str}\n")
+            out->append("    let ${result_ident} = ${call_str}\n")
         }
         for en in ens_exprs {
             out->append("    if !(${en}) {\n        return 2\n    }\n")
@@ -2417,28 +2747,34 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 ref_call->append(param_names[pi])
             }
             ref_call->append(")")
-            out->append("    if !(__res == ${ref_call}) {\n        return 2\n    }\n")
+            out->append("    if !(${result_ident} == ${ref_call}) {\n        return 2\n    }\n")
         }
         out->append("    return 1\n")
         out->append("}\n\n")
 
-        out->append("test \"kprove_diff_${display_name}\" {\n")
+        let test_name: String = alloc_hygienic_name(
+            "kprove_diff_${display_name}",
+            mut used_test_names,
+        )
+        out->append("test \"${test_name}\" {\n")
         if uses_usize_param {
             out->append(
-                "    let __usize_hints_arr: [_]usize = [0, 1, 2, 3, 4, 7, 8, 11, 12, 16, 32, 64, 128, 255, 256, 1024",
+                "    let ${local_prefix}__usize_hints_arr: [_]usize = [0, 1, 2, 3, 4, 7, 8, 11, 12, 16, 32, 64, 128, 255, 256, 1024",
             )
             for hv in req_hints {
                 out->append(", ${hv}")
             }
             out->append("]\n")
-            out->append("    let __usize_hints: []usize = __usize_hints_arr[0..]\n")
+            out->append(
+                "    let ${local_prefix}__usize_hints: []usize = ${local_prefix}__usize_hints_arr[0..]\n",
+            )
         }
         for ev in enum_decls.entries() {
             let ename: String = enum_names.at(ev.key).clone()
             let used_as_opt: bool = opt_enum_used.contains(ev.key)
             if used_as_opt {
                 out->append(
-                    "    let __opt_enum_${ev.key}: [${ev.value.len() + 1}]?${ename} = [null",
+                    "    let ${local_prefix}__opt_enum_${ev.key}: [${ev.value.len() + 1}]?${ename} = [null",
                 )
                 for vn in ev.value {
                     out->append(", ${vn}")
@@ -2472,7 +2808,9 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 }
             }
             if used_as_plain {
-                out->append("    let __enum_vals_${ev.key}: [${ev.value.len()}]${ename} = [")
+                out->append(
+                    "    let ${local_prefix}__enum_vals_${ev.key}: [${ev.value.len()}]${ename} = [",
+                )
                 for vi, vn in ev.value {
                     if vi > 0 {
                         out->append(", ")
@@ -2483,22 +2821,35 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
         }
         if param_names.len() > 0 {
-            out->append("    var __rng: u64 = KPROVE_SEED\n")
+            out->append("    var ${local_prefix}__rng: u64 = ${sample_names.seed}\n")
         }
-        out->append("    var __executed: usize = 0\n")
+        out->append("    var ${local_prefix}__executed: usize = 0\n")
         out->append("    for _ in 0..<256 {\n")
         for pi in 0..<param_names.len() {
             let pty: Ktype = param_types[pi]
             let tsp: ?String = pty.kova_type_spelling()
-            let smp: ?String = unit.sample_expr_for_param(pty, "kprove_rng(mut __rng)")
+            let smp: ?String = unit.sample_expr_for_param(
+                pty,
+                "${sample_names.rng}(mut ${local_prefix}__rng)",
+                sample_names,
+                local_prefix,
+            )
             if tsp != null && smp != null {
                 match pty {
-                    Ktype.Slice => out->append("        var __buf_${param_names[pi]} = ${smp}\n")
+                    Ktype.Slice => {
+                        out->append(
+                            "        var ${local_prefix}__buf_${param_names[pi]} = ${smp}\n",
+                        )
+                    }
                     _ => {
                         if pty.is_shrinkable() {
-                            out->append("        var __v_${param_names[pi]}: ${tsp} = ${smp}\n")
+                            out->append(
+                                "        var ${local_prefix}__v_${param_names[pi]}: ${tsp} = ${smp}\n",
+                            )
                         } else {
-                            out->append("        let __v_${param_names[pi]}: ${tsp} = ${smp}\n")
+                            out->append(
+                                "        let ${local_prefix}__v_${param_names[pi]}: ${tsp} = ${smp}\n",
+                            )
                         }
                     }
                 }
@@ -2510,19 +2861,19 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 call_args->append(", ")
             }
             match param_types[pi] {
-                Ktype.Slice => call_args->append("__buf_${param_names[pi]}[0..]")
-                _ => call_args->append("__v_${param_names[pi]}")
+                Ktype.Slice => call_args->append("${local_prefix}__buf_${param_names[pi]}[0..]")
+                _ => call_args->append("${local_prefix}__v_${param_names[pi]}")
             }
         }
         let eval_call: String
         if eval_as_method {
-            eval_call = "__v_${param_names[0]}.kprove_prop_eval_${test_idx}(${call_args})"
+            eval_call = "${local_prefix}__v_${param_names[0]}.${eval_name}(${call_args})"
         } else {
-            eval_call = "kprove_prop_eval_${test_idx}(${call_args})"
+            eval_call = "${eval_name}(${call_args})"
         }
-        out->append("        let __ev: u8 = ${eval_call}\n")
-        out->append("        if __ev == 0 {\n            continue\n        }\n")
-        out->append("        if __ev == 2 {\n")
+        out->append("        let ${local_prefix}__ev: u8 = ${eval_call}\n")
+        out->append("        if ${local_prefix}__ev == 0 {\n            continue\n        }\n")
+        out->append("        if ${local_prefix}__ev == 2 {\n")
         // Deterministic native shrinking loop (Stage 5B): shrink every integer, string,
         // optional, and slice parameter toward minimal counterexample!
         var has_shrinkable: bool = false
@@ -2532,84 +2883,120 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
         }
         if has_shrinkable {
-            out->append("            var __shrink_steps: usize = 0\n")
+            out->append("            var ${local_prefix}__shrink_steps: usize = 0\n")
             out->append("            for _ in 0..<64 {\n")
-            out->append("                var __shrunk_round: bool = false\n")
+            out->append("                var ${local_prefix}__shrunk_round: bool = false\n")
             for pi in 0..<param_names.len() {
                 let pty: Ktype = param_types[pi]
                 let pn: String = param_names[pi]
                 let tsp: String = pty.kova_type_spelling() ?? "u64"
                 if pty.is_unsigned_int() {
-                    out->append("                if __v_${pn} > 0 {\n")
-                    out->append("                    let __orig_${pn}: ${tsp} = __v_${pn}\n")
+                    out->append("                if ${local_prefix}__v_${pn} > 0 {\n")
                     out->append(
-                        "                    let __cands_${pn}: [3]${tsp} = [0, __orig_${pn} / 2, __orig_${pn} - 1]\n",
+                        "                    let ${local_prefix}__orig_${pn}: ${tsp} = ${local_prefix}__v_${pn}\n",
                     )
-                    out->append("                    for __ci in 0..<3 {\n")
                     out->append(
-                        "                        let __cand: ${tsp} = __cands_${pn}[__ci]\n",
+                        "                    let ${local_prefix}__cands_${pn}: [3]${tsp} = [0, ${local_prefix}__orig_${pn} / 2, ${local_prefix}__orig_${pn} - 1]\n",
                     )
-                    out->append("                        if __cand < __v_${pn} {\n")
-                    out->append("                            __v_${pn} = __cand\n")
+                    out->append("                    for ${local_prefix}__ci in 0..<3 {\n")
+                    out->append(
+                        "                        let ${local_prefix}__cand: ${tsp} = ${local_prefix}__cands_${pn}[${local_prefix}__ci]\n",
+                    )
+                    out->append(
+                        "                        if ${local_prefix}__cand < ${local_prefix}__v_${pn} {\n",
+                    )
+                    out->append(
+                        "                            ${local_prefix}__v_${pn} = ${local_prefix}__cand\n",
+                    )
                     out->append("                            if ${eval_call} == 2 {\n")
-                    out->append("                                __shrink_steps += 1\n")
-                    out->append("                                __shrunk_round = true\n")
+                    out->append(
+                        "                                ${local_prefix}__shrink_steps += 1\n",
+                    )
+                    out->append(
+                        "                                ${local_prefix}__shrunk_round = true\n",
+                    )
                     out->append("                                break\n")
                     out->append("                            }\n")
-                    out->append("                            __v_${pn} = __orig_${pn}\n")
+                    out->append(
+                        "                            ${local_prefix}__v_${pn} = ${local_prefix}__orig_${pn}\n",
+                    )
                     out->append("                        }\n")
                     out->append("                    }\n")
                     out->append("                }\n")
                 } else if pty.is_signed_int() {
-                    out->append("                if __v_${pn} != 0 {\n")
-                    out->append("                    let __orig_${pn}: ${tsp} = __v_${pn}\n")
-                    out->append("                    var __step_${pn}: ${tsp} = 0\n")
-                    out->append("                    if __orig_${pn} > 0 {\n")
-                    out->append("                        __step_${pn} = __orig_${pn} - 1\n")
+                    out->append("                if ${local_prefix}__v_${pn} != 0 {\n")
+                    out->append(
+                        "                    let ${local_prefix}__orig_${pn}: ${tsp} = ${local_prefix}__v_${pn}\n",
+                    )
+                    out->append("                    var ${local_prefix}__step_${pn}: ${tsp} = 0\n")
+                    out->append("                    if ${local_prefix}__orig_${pn} > 0 {\n")
+                    out->append(
+                        "                        ${local_prefix}__step_${pn} = ${local_prefix}__orig_${pn} - 1\n",
+                    )
                     out->append("                    } else {\n")
-                    out->append("                        __step_${pn} = __orig_${pn} + 1\n")
+                    out->append(
+                        "                        ${local_prefix}__step_${pn} = ${local_prefix}__orig_${pn} + 1\n",
+                    )
                     out->append("                    }\n")
                     out->append(
-                        "                    let __cands_${pn}: [3]${tsp} = [0, __orig_${pn} / 2, __step_${pn}]\n",
+                        "                    let ${local_prefix}__cands_${pn}: [3]${tsp} = [0, ${local_prefix}__orig_${pn} / 2, ${local_prefix}__step_${pn}]\n",
                     )
-                    out->append("                    for __ci in 0..<3 {\n")
+                    out->append("                    for ${local_prefix}__ci in 0..<3 {\n")
                     out->append(
-                        "                        let __cand: ${tsp} = __cands_${pn}[__ci]\n",
+                        "                        let ${local_prefix}__cand: ${tsp} = ${local_prefix}__cands_${pn}[${local_prefix}__ci]\n",
                     )
-                    out->append("                        if __cand != __v_${pn} {\n")
-                    out->append("                            __v_${pn} = __cand\n")
+                    out->append(
+                        "                        if ${local_prefix}__cand != ${local_prefix}__v_${pn} {\n",
+                    )
+                    out->append(
+                        "                            ${local_prefix}__v_${pn} = ${local_prefix}__cand\n",
+                    )
                     out->append("                            if ${eval_call} == 2 {\n")
-                    out->append("                                __shrink_steps += 1\n")
-                    out->append("                                __shrunk_round = true\n")
+                    out->append(
+                        "                                ${local_prefix}__shrink_steps += 1\n",
+                    )
+                    out->append(
+                        "                                ${local_prefix}__shrunk_round = true\n",
+                    )
                     out->append("                                break\n")
                     out->append("                            }\n")
-                    out->append("                            __v_${pn} = __orig_${pn}\n")
+                    out->append(
+                        "                            ${local_prefix}__v_${pn} = ${local_prefix}__orig_${pn}\n",
+                    )
                     out->append("                        }\n")
                     out->append("                    }\n")
                     out->append("                }\n")
                 } else {
                     match pty {
                         Ktype.Str => {
-                            out->append("                if __v_${pn}.len() > 0 {\n")
+                            out->append("                if ${local_prefix}__v_${pn}.len() > 0 {\n")
                             out->append(
-                                "                    let __orig_${pn}: String = __v_${pn}.clone()\n",
+                                "                    let ${local_prefix}__orig_${pn}: String = ${local_prefix}__v_${pn}.clone()\n",
                             )
-                            out->append("                    __v_${pn} = \"\"\n")
+                            out->append("                    ${local_prefix}__v_${pn} = \"\"\n")
                             out->append("                    if ${eval_call} == 2 {\n")
-                            out->append("                        __shrink_steps += 1\n")
-                            out->append("                        __shrunk_round = true\n")
+                            out->append(
+                                "                        ${local_prefix}__shrink_steps += 1\n",
+                            )
+                            out->append(
+                                "                        ${local_prefix}__shrunk_round = true\n",
+                            )
                             out->append("                    } else {\n")
                             out->append(
-                                "                        __v_${pn} = __orig_${pn}[0..<(__orig_${pn}.len() / 2)].clone()\n",
+                                "                        ${local_prefix}__v_${pn} = ${local_prefix}__orig_${pn}[0..<(${local_prefix}__orig_${pn}.len() / 2)].clone()\n",
                             )
                             out->append(
-                                "                        if __v_${pn}.len() < __orig_${pn}.len() && ${eval_call} == 2 {\n",
+                                "                        if ${local_prefix}__v_${pn}.len() < ${local_prefix}__orig_${pn}.len() && ${eval_call} == 2 {\n",
                             )
-                            out->append("                            __shrink_steps += 1\n")
-                            out->append("                            __shrunk_round = true\n")
+                            out->append(
+                                "                            ${local_prefix}__shrink_steps += 1\n",
+                            )
+                            out->append(
+                                "                            ${local_prefix}__shrunk_round = true\n",
+                            )
                             out->append("                        } else {\n")
                             out->append(
-                                "                            __v_${pn} = __orig_${pn}.clone()\n",
+                                "                            ${local_prefix}__v_${pn} = ${local_prefix}__orig_${pn}.clone()\n",
                             )
                             out->append("                        }\n")
                             out->append("                    }\n")
@@ -2621,39 +3008,57 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                                 OptInner.Str => opt_needs_clone = true
                                 _ => opt_needs_clone = false
                             }
-                            out->append("                if __v_${pn} != null {\n")
+                            out->append("                if ${local_prefix}__v_${pn} != null {\n")
                             if opt_needs_clone {
                                 out->append(
-                                    "                    let __orig_${pn}: ${tsp} = __v_${pn}.clone()\n",
+                                    "                    let ${local_prefix}__orig_${pn}: ${tsp} = ${local_prefix}__v_${pn}.clone()\n",
                                 )
                             } else {
                                 out->append(
-                                    "                    let __orig_${pn}: ${tsp} = __v_${pn}\n",
+                                    "                    let ${local_prefix}__orig_${pn}: ${tsp} = ${local_prefix}__v_${pn}\n",
                                 )
                             }
-                            out->append("                    __v_${pn} = null\n")
+                            out->append("                    ${local_prefix}__v_${pn} = null\n")
                             out->append("                    if ${eval_call} == 2 {\n")
-                            out->append("                        __shrink_steps += 1\n")
-                            out->append("                        __shrunk_round = true\n")
+                            out->append(
+                                "                        ${local_prefix}__shrink_steps += 1\n",
+                            )
+                            out->append(
+                                "                        ${local_prefix}__shrunk_round = true\n",
+                            )
                             out->append("                    } else {\n")
                             if opt_needs_clone {
                                 out->append(
-                                    "                        __v_${pn} = own __orig_${pn}\n",
+                                    "                        ${local_prefix}__v_${pn} = own ${local_prefix}__orig_${pn}\n",
                                 )
                             } else {
-                                out->append("                        __v_${pn} = __orig_${pn}\n")
+                                out->append(
+                                    "                        ${local_prefix}__v_${pn} = ${local_prefix}__orig_${pn}\n",
+                                )
                             }
                             out->append("                    }\n")
                             out->append("                }\n")
                         }
                         Ktype.Slice => {
-                            out->append("                if __buf_${pn}.len() > 0 {\n")
-                            out->append("                    let __saved_el = __buf_${pn}->pop()\n")
+                            out->append(
+                                "                if ${local_prefix}__buf_${pn}.len() > 0 {\n",
+                            )
+                            out->append(
+                                "                    let ${local_prefix}__saved_el = ${local_prefix}__buf_${pn}->pop()\n",
+                            )
                             out->append("                    if ${eval_call} == 2 {\n")
-                            out->append("                        __shrink_steps += 1\n")
-                            out->append("                        __shrunk_round = true\n")
-                            out->append("                    } else if __saved_el != null {\n")
-                            out->append("                        __buf_${pn}->push(__saved_el)\n")
+                            out->append(
+                                "                        ${local_prefix}__shrink_steps += 1\n",
+                            )
+                            out->append(
+                                "                        ${local_prefix}__shrunk_round = true\n",
+                            )
+                            out->append(
+                                "                    } else if ${local_prefix}__saved_el != null {\n",
+                            )
+                            out->append(
+                                "                        ${local_prefix}__buf_${pn}->push(${local_prefix}__saved_el)\n",
+                            )
                             out->append("                    }\n")
                             out->append("                }\n")
                         }
@@ -2662,11 +3067,11 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 }
             }
             out->append(
-                "                if !__shrunk_round {\n                    break\n                }\n",
+                "                if !${local_prefix}__shrunk_round {\n                    break\n                }\n",
             )
             out->append("            }\n")
         } else {
-            out->append("            let __shrink_steps: usize = 0\n")
+            out->append("            let ${local_prefix}__shrink_steps: usize = 0\n")
         }
         var cex_fmt = ""
         for pi in 0..<param_names.len() {
@@ -2675,22 +3080,22 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             }
             let pn: String = param_names[pi]
             if param_types[pi].can_format_cex() {
-                cex_fmt->append("${pn}=\${__v_${pn}}")
+                cex_fmt->append("${pn}=\${${local_prefix}__v_${pn}}")
             } else {
                 match param_types[pi] {
-                    Ktype.Slice => cex_fmt->append("${pn}.len=\${__buf_${pn}.len()}")
+                    Ktype.Slice => cex_fmt->append("${pn}.len=\${${local_prefix}__buf_${pn}.len()}")
                     _ => cex_fmt->append("${pn}=<val>")
                 }
             }
         }
         out->append(
-            "            panic(\"PROPERTY FAILED in ${display_name} (seed=\${KPROVE_SEED}, shrunk in \${__shrink_steps} step(s)): (${cex_fmt}) | replay: --replay=\${KPROVE_SEED}\")\n",
+            "            panic(\"PROPERTY FAILED in ${display_name} (seed=\${${sample_names.seed}}, shrunk in \${${local_prefix}__shrink_steps} step(s)): (${cex_fmt}) | replay: --replay=\${${sample_names.seed}}\")\n",
         )
         out->append("        }\n")
-        out->append("        __executed += 1\n")
+        out->append("        ${local_prefix}__executed += 1\n")
         out->append("    }\n")
         out->append(
-            "    if __executed == 0 { panic(\"NO_SAMPLES: 0 admissible inputs satisfied requires for ${display_name}\") }\n",
+            "    if ${local_prefix}__executed == 0 { panic(\"NO_SAMPLES: 0 admissible inputs satisfied requires for ${display_name}\") }\n",
         )
         out->append("}\n\n")
     }
@@ -2708,112 +3113,139 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     final_out->append("import std::testing\n\n")
     if unit_demand.uses_feq {
         final_out->append(
-            "fn ${helper_names.feq}<T: std::Float>(a: T, b: T) bool { return a == b }\n",
+            "fn ${helper_names.feq}<${float_type_param}: std::Float>(${local_prefix}a: ${float_type_param}, ${local_prefix}b: ${float_type_param}) bool { return ${local_prefix}a == ${local_prefix}b }\n",
         )
     }
     if unit_demand.uses_fne {
         final_out->append(
-            "fn ${helper_names.fne}<T: std::Float>(a: T, b: T) bool { return a != b }\n",
+            "fn ${helper_names.fne}<${float_type_param}: std::Float>(${local_prefix}a: ${float_type_param}, ${local_prefix}b: ${float_type_param}) bool { return ${local_prefix}a != ${local_prefix}b }\n",
         )
     }
     if unit_demand.uses_flt {
         final_out->append(
-            "fn ${helper_names.flt}<T: std::Float>(a: T, b: T) bool { return a < b }\n",
+            "fn ${helper_names.flt}<${float_type_param}: std::Float>(${local_prefix}a: ${float_type_param}, ${local_prefix}b: ${float_type_param}) bool { return ${local_prefix}a < ${local_prefix}b }\n",
         )
     }
     if unit_demand.uses_fle {
         final_out->append(
-            "fn ${helper_names.fle}<T: std::Float>(a: T, b: T) bool { return a <= b }\n",
+            "fn ${helper_names.fle}<${float_type_param}: std::Float>(${local_prefix}a: ${float_type_param}, ${local_prefix}b: ${float_type_param}) bool { return ${local_prefix}a <= ${local_prefix}b }\n",
         )
     }
     if unit_demand.uses_fgt {
         final_out->append(
-            "fn ${helper_names.fgt}<T: std::Float>(a: T, b: T) bool { return a > b }\n",
+            "fn ${helper_names.fgt}<${float_type_param}: std::Float>(${local_prefix}a: ${float_type_param}, ${local_prefix}b: ${float_type_param}) bool { return ${local_prefix}a > ${local_prefix}b }\n",
         )
     }
     if unit_demand.uses_fge {
         final_out->append(
-            "fn ${helper_names.fge}<T: std::Float>(a: T, b: T) bool { return a >= b }\n",
+            "fn ${helper_names.fge}<${float_type_param}: std::Float>(${local_prefix}a: ${float_type_param}, ${local_prefix}b: ${float_type_param}) bool { return ${local_prefix}a >= ${local_prefix}b }\n",
         )
     }
     if unit_demand.uses_opt_feq {
-        final_out->append("fn ${helper_names.opt_feq}<T: std::Float>(a: ?T, b: ?T) bool {\n")
-        final_out->append("    if a == null || b == null {\n")
-        final_out->append("        return a == null && b == null\n")
+        final_out->append(
+            "fn ${helper_names.opt_feq}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}, ${local_prefix}b: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null || ${local_prefix}b == null {\n")
+        final_out->append("        return ${local_prefix}a == null && ${local_prefix}b == null\n")
         final_out->append("    }\n")
-        final_out->append("    return a == b\n")
+        final_out->append("    return ${local_prefix}a == ${local_prefix}b\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_fne {
-        final_out->append("fn ${helper_names.opt_fne}<T: std::Float>(a: ?T, b: ?T) bool {\n")
-        final_out->append("    if a == null || b == null {\n")
-        final_out->append("        return (a == null) != (b == null)\n")
+        final_out->append(
+            "fn ${helper_names.opt_fne}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}, ${local_prefix}b: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null || ${local_prefix}b == null {\n")
+        final_out->append(
+            "        return (${local_prefix}a == null) != (${local_prefix}b == null)\n",
+        )
         final_out->append("    }\n")
-        final_out->append("    return a != b\n")
+        final_out->append("    return ${local_prefix}a != ${local_prefix}b\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_flt {
-        final_out->append("fn ${helper_names.opt_flt}<T: std::Float>(a: ?T, b: ?T) bool {\n")
-        final_out->append("    if a == null || b == null {\n")
+        final_out->append(
+            "fn ${helper_names.opt_flt}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}, ${local_prefix}b: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null || ${local_prefix}b == null {\n")
         final_out->append("        return false\n")
         final_out->append("    }\n")
-        final_out->append("    return a < b\n")
+        final_out->append("    return ${local_prefix}a < ${local_prefix}b\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_fle {
-        final_out->append("fn ${helper_names.opt_fle}<T: std::Float>(a: ?T, b: ?T) bool {\n")
-        final_out->append("    if a == null || b == null {\n")
+        final_out->append(
+            "fn ${helper_names.opt_fle}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}, ${local_prefix}b: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null || ${local_prefix}b == null {\n")
         final_out->append("        return false\n")
         final_out->append("    }\n")
-        final_out->append("    return a <= b\n")
+        final_out->append("    return ${local_prefix}a <= ${local_prefix}b\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_fgt {
-        final_out->append("fn ${helper_names.opt_fgt}<T: std::Float>(a: ?T, b: ?T) bool {\n")
-        final_out->append("    if a == null || b == null {\n")
+        final_out->append(
+            "fn ${helper_names.opt_fgt}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}, ${local_prefix}b: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null || ${local_prefix}b == null {\n")
         final_out->append("        return false\n")
         final_out->append("    }\n")
-        final_out->append("    return a > b\n")
+        final_out->append("    return ${local_prefix}a > ${local_prefix}b\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_fge {
-        final_out->append("fn ${helper_names.opt_fge}<T: std::Float>(a: ?T, b: ?T) bool {\n")
-        final_out->append("    if a == null || b == null {\n")
+        final_out->append(
+            "fn ${helper_names.opt_fge}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}, ${local_prefix}b: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null || ${local_prefix}b == null {\n")
         final_out->append("        return false\n")
         final_out->append("    }\n")
-        final_out->append("    return a >= b\n")
+        final_out->append("    return ${local_prefix}a >= ${local_prefix}b\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_f32_to_f64 {
-        final_out->append("fn ${helper_names.opt_f32_to_f64}(a: ?f32) ?f64 {\n")
-        final_out->append("    if a == null {\n")
+        final_out->append("fn ${helper_names.opt_f32_to_f64}(${local_prefix}a: ?f32) ?f64 {\n")
+        final_out->append("    if ${local_prefix}a == null {\n")
         final_out->append("        return null\n")
         final_out->append("    }\n")
-        final_out->append("    return f64(a)\n")
+        final_out->append("    return f64(${local_prefix}a)\n")
         final_out->append("}\n")
     }
+    // R9-05: Only actually evaluated predicates trap on null; short-circuit guards still work.
     if unit_demand.uses_opt_is_finite {
-        final_out->append("fn ${helper_names.opt_is_finite}<T: std::Float>(a: ?T) bool {\n")
-        final_out->append("    if a == null {\n")
-        final_out->append("        return false\n")
+        final_out->append(
+            "fn ${helper_names.opt_is_finite}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null {\n")
+        final_out->append(
+            "        panic(\"UNDEFINED CONTRACT: nullable float predicate evaluated on null\")\n",
+        )
         final_out->append("    }\n")
-        final_out->append("    return math::is_finite(a)\n")
+        final_out->append("    return math::is_finite(${local_prefix}a)\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_is_nan {
-        final_out->append("fn ${helper_names.opt_is_nan}<T: std::Float>(a: ?T) bool {\n")
-        final_out->append("    if a == null {\n")
-        final_out->append("        return false\n")
+        final_out->append(
+            "fn ${helper_names.opt_is_nan}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null {\n")
+        final_out->append(
+            "        panic(\"UNDEFINED CONTRACT: nullable float predicate evaluated on null\")\n",
+        )
         final_out->append("    }\n")
-        final_out->append("    return math::is_nan(a)\n")
+        final_out->append("    return math::is_nan(${local_prefix}a)\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_opt_is_inf {
-        final_out->append("fn ${helper_names.opt_is_inf}<T: std::Float>(a: ?T) bool {\n")
-        final_out->append("    if a == null {\n")
-        final_out->append("        return false\n")
+        final_out->append(
+            "fn ${helper_names.opt_is_inf}<${float_type_param}: std::Float>(${local_prefix}a: ?${float_type_param}) bool {\n",
+        )
+        final_out->append("    if ${local_prefix}a == null {\n")
+        final_out->append(
+            "        panic(\"UNDEFINED CONTRACT: nullable float predicate evaluated on null\")\n",
+        )
         final_out->append("    }\n")
-        final_out->append("    return math::is_inf(a)\n")
+        final_out->append("    return math::is_inf(${local_prefix}a)\n")
         final_out->append("}\n")
     }
     if unit_demand.uses_any_helper() {

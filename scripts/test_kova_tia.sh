@@ -337,6 +337,33 @@ assert doc["executed_tests"] == 0 and doc["passed"] == 0 and doc["failed"] == 0
 PY
 pass "empty --changed reports reason=no_changes and runs 0 tests cleanly"
 
+# Unreliable parser inventory must not turn a malformed test into a no-op.
+ZERO_PKG="$TMPD/zero_fallback"
+mkdir -p "$ZERO_PKG/src"
+printf 'name = "zero_fallback"\nversion = "0.1.0"\n' > "$ZERO_PKG/kova.toml"
+printf 'test "syntax error" {\n' > "$ZERO_PKG/src/bad.test.kova"
+if XDG_CACHE_HOME="$TMPD/zero_cache" "$TIA" --package "$ZERO_PKG" --changed src/bad.test.kova --run --no-cache --json > "$TMPD/zero_bad.json"; then
+  fail "malformed test with zero discovered inventory incorrectly passed"
+fi
+python3 - "$TMPD/zero_bad.json" <<'PYTEST'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["selected_count"] == 0
+assert doc["fallback_reason"].startswith("parse_error:")
+assert doc["returncode"] != 0
+PYTEST
+rm "$ZERO_PKG/src/bad.test.kova"
+printf 'fn add_one(x: i64) i64 { return x + 1 }\n' > "$ZERO_PKG/src/ok.kova"
+XDG_CACHE_HOME="$TMPD/zero_cache" "$TIA" --package "$ZERO_PKG" --changed kova.toml --run --no-cache --json > "$TMPD/zero_ok.json"
+python3 - "$TMPD/zero_ok.json" <<'PYTEST'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["selected_count"] == 0 and doc["executed_tests"] == 0
+assert doc["fallback_reason"].startswith("non_kova_build_input:")
+assert doc["returncode"] == 0
+PYTEST
+pass "zero-test fallback checks malformed packages without rejecting genuinely empty ones"
+
 # --changed-from-git in an isolated temp git repo
 GIT_REPO="$TMPD/git_repo"
 mkdir -p "$GIT_REPO/aq_pilot" "$GIT_REPO/libs"

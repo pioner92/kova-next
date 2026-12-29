@@ -2681,6 +2681,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
         valid_cert = (
             "kprove-cert-v4\n"
             "@meta\tkova_version\t0.3.1\n"
+            "@meta\tprover_semantics\tdirect-vir-v10\n"
             "@meta\ttarget\tmacos-arm64\n"
             "@meta\tdep_count\t2\n"
             f"@dep\t{toml_real}\t{toml_sha}\n"

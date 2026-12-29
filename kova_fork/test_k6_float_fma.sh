@@ -200,6 +200,7 @@ write_cert() {
   cat > "$out_path" <<EOF
 ${header}
 @meta	kova_version	0.3.1
+@meta	prover_semantics	direct-vir-v10
 @meta	target	macos-arm64
 @meta	dep_count	2
 @dep	${TOML_REAL}	${TOML_SHA}

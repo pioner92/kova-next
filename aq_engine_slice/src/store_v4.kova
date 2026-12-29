@@ -103,10 +103,10 @@ pub struct TurnStartPrepared {
 
 struct CausalJournalIndex {
     queue_enq_seq: Map<String, u64>,
+    queue_resume_seq: Map<String, u64>,
     turn_start_seq: Map<String, u64>,
     turn_term_seq: Map<String, u64>,
     queue_term_seq: Map<String, u64>,
-    corrupt_journal_seen: bool,
 }
 
 struct AgentCausalFailure {
@@ -1111,37 +1111,20 @@ fn map_put_max_seq(m: mut Map<String, u64>, key: String, seq: u64) {
     }
 }
 
-/// Returns `true` iff the database already carries post-`paused` markers (`'paused'` queue rows
-/// or `queue_paused`/`queue_resumed` journal events, e.g. `1007c95`+ profiles, R8-05).
-//@ effects c
-fn (s: mut EngineStore)->db_already_has_paused_support_in_tx() bool!StoreError {
-    var pq: sqlite::Stmt = try s->prep("SELECT 1 FROM agent_queue WHERE status = 'paused' LIMIT 1")
-    if try step_stmt(mut pq) == sqlite::StepStatus.Row {
-        return true
-    }
-    var pj: sqlite::Stmt = try s->prep(
-        "SELECT 1 FROM journal_events WHERE event_type IN ('queue_paused', 'queue_resumed') LIMIT 1",
-    )
-    if try step_stmt(mut pj) == sqlite::StepStatus.Row {
-        return true
-    }
-    return false
-}
-
 /// Indexes durable causal sequence numbers (`journal_events.seq` and `turn_events.seq`) once
 /// inside the migration transaction so causal turn/queue ordering NEVER uses wall-clock time (R4-04).
 //@ effects c
 fn (s: mut EngineStore)->load_causal_journal_index_in_tx() CausalJournalIndex!StoreError {
     var idx = CausalJournalIndex{
         queue_enq_seq: Map<String, u64>.new(),
+        queue_resume_seq: Map<String, u64>.new(),
         turn_start_seq: Map<String, u64>.new(),
         turn_term_seq: Map<String, u64>.new(),
         queue_term_seq: Map<String, u64>.new(),
-        corrupt_journal_seen: false,
     }
 
     var jst: sqlite::Stmt = try s->prep(
-        "SELECT seq, event_type, payload_json FROM journal_events WHERE event_type IN ('queue_enqueued', 'turn_started', 'turn_finished', 'turn_completed', 'turn_failed', 'turn_unknown_outcome') ORDER BY seq ASC",
+        "SELECT seq, event_type, payload_json FROM journal_events WHERE event_type IN ('queue_enqueued', 'queue_resumed', 'turn_started', 'turn_finished', 'turn_completed', 'turn_failed', 'turn_unknown_outcome') ORDER BY seq ASC",
     )
     for {
         let st: sqlite::StepStatus = try step_stmt(mut jst)
@@ -1157,17 +1140,22 @@ fn (s: mut EngineStore)->load_causal_journal_index_in_tx() CausalJournalIndex!St
         let payload: String = jst->col_text(2)
         let doc_res: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(payload)
         if doc_res.error != null {
-            idx.corrupt_journal_seen = true
+            // Missing evidence is handled per item/agent below. An unparseable payload
+            // must not erase unrelated intact terminal or enqueue evidence.
             continue
         }
         let doc: yyjson::JsonDoc = own doc_res
-        if ev_type == "queue_enqueued" {
+        if ev_type == "queue_enqueued" || ev_type == "queue_resumed" {
             var qid_opt: ?String = doc.get_str("id")
             if qid_opt == null {
                 qid_opt = doc.get_str("queue_id")
             }
             if qid_opt != null {
-                map_put_max_seq(mut idx.queue_enq_seq, qid_opt, seq_u)
+                if ev_type == "queue_enqueued" {
+                    map_put_max_seq(mut idx.queue_enq_seq, qid_opt, seq_u)
+                } else {
+                    map_put_max_seq(mut idx.queue_resume_seq, qid_opt, seq_u)
+                }
             }
         } else if ev_type == "turn_started" {
             var tid_opt: ?String = doc.get_str("id")
@@ -1220,7 +1208,7 @@ fn (s: mut EngineStore)->load_causal_journal_index_in_tx() CausalJournalIndex!St
 /// Evaluates whether `agent_id` has an unrecovered causal non-clean terminal turn (e.g.
 /// `unknown_outcome`, `failed`, `budget_exceeded`, `timed_out`, `cancelled`) or an orphaned
 /// `unknown_outcome` queue row using ONLY durable causal order (`journal_events.seq`, falling
-/// back to SQLite `turns.rowid` / `agent_queue.seq`), NEVER wall-clock timestamps (R4-04 + R8-05).
+/// back to SQLite `turns.rowid` for ordinary turns), NEVER wall-clock timestamps (R4-04 + R8-05).
 /// If an `unknown_outcome` turn's causal position relative to subsequent completions cannot be
 /// established unambiguously (e.g. missing/corrupted journal rows), defaults conservatively so
 /// items submitted prior to or during the uncertain turn are paused.
@@ -1247,7 +1235,6 @@ fn (s: mut EngineStore)->evaluate_agent_causal_failure_in_tx(
     var max_uo_eff_seq: u64 = 0
     var any_uo_missing_seq: bool = false
 
-    var has_any_clean: bool = false
     var max_clean_rowid: i64 = 0
     var max_clean_eff_seq: u64 = 0
     var max_clean_term_seq: u64 = 0
@@ -1282,7 +1269,8 @@ fn (s: mut EngineStore)->evaluate_agent_causal_failure_in_tx(
 
         if eff_seq > 0 {
             any_has_seq = true
-        } else {
+        }
+        if term_seq == 0 {
             any_missing_seq = true
         }
 
@@ -1294,12 +1282,11 @@ fn (s: mut EngineStore)->evaluate_agent_causal_failure_in_tx(
             if eff_seq > max_uo_eff_seq {
                 max_uo_eff_seq = eff_seq
             }
-            if eff_seq == 0 {
+            if term_seq == 0 {
                 any_uo_missing_seq = true
             }
         }
         if is_clean {
-            has_any_clean = true
             if rid > max_clean_rowid {
                 max_clean_rowid = rid
             }
@@ -1309,7 +1296,7 @@ fn (s: mut EngineStore)->evaluate_agent_causal_failure_in_tx(
             if term_seq > max_clean_term_seq {
                 max_clean_term_seq = term_seq
             }
-            if eff_seq == 0 {
+            if term_seq == 0 {
                 any_clean_missing_seq = true
             }
         }
@@ -1323,17 +1310,16 @@ fn (s: mut EngineStore)->evaluate_agent_causal_failure_in_tx(
         }
     }
 
+    var has_failure: bool = false
+    var cutoff_seq: u64 = 0
     if has_best {
         if !best_is_clean {
-            return AgentCausalFailure{ has_unrecovered_failure: true, cutoff_seq: best_term_seq }
-        }
-        if has_any_uo {
-            let partial_journal: bool = (any_has_seq && any_missing_seq) || idx.corrupt_journal_seen
+            has_failure = true
+            cutoff_seq = best_term_seq
+        } else if has_any_uo {
+            let partial_journal: bool = any_has_seq && any_missing_seq
             let uo_ambiguous: bool = (
-                (
-                    partial_journal
-                    && (any_uo_missing_seq || any_clean_missing_seq || idx.corrupt_journal_seen)
-                )
+                (partial_journal && (any_uo_missing_seq || any_clean_missing_seq))
                 || (
                     max_uo_eff_seq > 0
                     && max_clean_eff_seq > 0
@@ -1342,93 +1328,70 @@ fn (s: mut EngineStore)->evaluate_agent_causal_failure_in_tx(
                 || (max_uo_rowid > max_clean_rowid && (any_uo_missing_seq || any_clean_missing_seq))
             )
             if uo_ambiguous {
-                var amb_cutoff: u64 = 0
-                if (
-                    max_clean_rowid > max_uo_rowid
-                    && max_clean_term_seq > 0
-                    && !idx.corrupt_journal_seen
-                ) {
-                    amb_cutoff = max_clean_term_seq
+                has_failure = true
+                if max_clean_rowid > max_uo_rowid && max_clean_term_seq > 0 {
+                    cutoff_seq = max_clean_term_seq
                 }
-                return AgentCausalFailure{ has_unrecovered_failure: true, cutoff_seq: amb_cutoff }
             }
         }
     }
 
-    // Check orphaned `agent_queue` `unknown_outcome` rows (those without a matching row in `turns`)
-    // strictly by causal order (`journal_events.seq` / `agent_queue.seq`), NEVER wall clock.
+    // Enqueue order is not execution order: an older queued item can execute after a direct
+    // or higher-priority steer turn. Only a later clean TERMINAL journal sequence proves an
+    // orphaned unknown_outcome was superseded. Evaluate every orphan, not just greatest q.seq.
     var uost: sqlite::Stmt = try s->prep(
-        "SELECT q.id, q.seq FROM agent_queue q WHERE q.agent_id = ?1 AND q.status = 'unknown_outcome' AND (q.turn_id IS NULL OR NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = q.turn_id)) ORDER BY q.seq DESC LIMIT 1",
+        "SELECT q.id FROM agent_queue q WHERE q.agent_id = ?1 AND q.status = 'unknown_outcome' AND (q.turn_id IS NULL OR NOT EXISTS (SELECT 1 FROM turns t WHERE t.id = q.turn_id))",
     )
     try bind_text(mut uost, 1, agent_id)
-    if try step_stmt(mut uost) == sqlite::StepStatus.Row {
-        let uo_qid: String = uost->col_text(0)
-        let uo_qseq_i: i64 = uost->col_i64(1)
-        var uo_qseq: u64 = 0
-        if uo_qseq_i > 0 {
-            uo_qseq = u64(uo_qseq_i)
-        }
-        var uo_jseq: u64 = 0
-        let uj_opt: ?u64 = idx.queue_term_seq.get(uo_qid)
-        if uj_opt != null {
-            uo_jseq = uj_opt
-        }
-
-        var ok_qseq: u64 = 0
-        var ok_jseq: u64 = 0
+    var uo_status: sqlite::StepStatus = try step_stmt(mut uost)
+    if uo_status == sqlite::StepStatus.Row {
+        // Scan completed queue rows only for agents with actual orphan outcomes.
+        var ok_jseq: u64 = max_clean_term_seq
         var qok: sqlite::Stmt = try s->prep(
-            "SELECT id, seq FROM agent_queue WHERE agent_id = ?1 AND status = 'completed' ORDER BY seq DESC LIMIT 1",
+            "SELECT id FROM agent_queue WHERE agent_id = ?1 AND status = 'completed'",
         )
         try bind_text(mut qok, 1, agent_id)
-        if try step_stmt(mut qok) == sqlite::StepStatus.Row {
-            let ok_qid: String = qok->col_text(0)
-            let ok_qseq_i: i64 = qok->col_i64(1)
-            if ok_qseq_i > 0 {
-                ok_qseq = u64(ok_qseq_i)
+        for {
+            if try step_stmt(mut qok) != sqlite::StepStatus.Row {
+                break
             }
+            let ok_qid: String = qok->col_text(0)
             let oj_opt: ?u64 = idx.queue_term_seq.get(ok_qid)
-            if oj_opt != null {
+            if oj_opt != null && oj_opt > ok_jseq {
                 ok_jseq = oj_opt
             }
         }
-        if max_clean_eff_seq > ok_jseq {
-            ok_jseq = max_clean_eff_seq
-        }
-
-        var superseded: bool = false
-        if uo_jseq > 0 && ok_jseq > 0 {
-            superseded = ok_jseq > uo_jseq
-        } else if ok_qseq > uo_qseq {
-            superseded = true
-        } else if has_any_clean && !has_any_uo && ok_jseq > 0 && uo_jseq == 0 {
-            let uo_enq_opt: ?u64 = idx.queue_enq_seq.get(uo_qid)
-            if uo_enq_opt != null && ok_jseq > uo_enq_opt {
-                superseded = true
+        for uo_status == sqlite::StepStatus.Row {
+            let uo_qid: String = uost->col_text(0)
+            var uo_jseq: u64 = 0
+            let uj_opt: ?u64 = idx.queue_term_seq.get(uo_qid)
+            if uj_opt != null {
+                uo_jseq = uj_opt
             }
-        }
-        if !superseded {
-            return AgentCausalFailure{ has_unrecovered_failure: true, cutoff_seq: uo_jseq }
+            if uo_jseq == 0 || ok_jseq <= uo_jseq {
+                if !has_failure {
+                    cutoff_seq = uo_jseq
+                } else if cutoff_seq == 0 || uo_jseq == 0 {
+                    // An unresolved orphan without terminal evidence makes the cutoff unknown.
+                    cutoff_seq = 0
+                } else if uo_jseq > cutoff_seq {
+                    cutoff_seq = uo_jseq
+                }
+                has_failure = true
+            }
+            uo_status = try step_stmt(mut uost)
         }
     }
 
-    return AgentCausalFailure{ has_unrecovered_failure: false, cutoff_seq: 0 }
+    return AgentCausalFailure{ has_unrecovered_failure: has_failure, cutoff_seq: cutoff_seq }
 }
 
-/// One-time causal migration for genuine pre-`paused` SQLite profiles (R4-04 + R6-06 + R8-05):
-/// - Skips completely if the database already carries post-`paused` markers (`'paused'` rows or
-///   `queue_paused`/`queue_resumed` events, e.g. `1007c95`+ profiles), emitting ZERO events.
-/// - On genuine pre-`paused` DBs, transitions ONLY `'queued'` (`retry_count == 0`) items causally
-///   preceding or overlapping an unrecovered failure/unknown_outcome turn to `'paused'` with
-///   atomic `queue_paused` journal events; items explicitly submitted after the causal failure
-///   remain `'queued'`.
+/// One-time causal migration for profiles without a committed migration marker (R4-04 + R8-05).
+/// Existing paused rows are never changed. For each queued item, consider only its own agent's
+/// failure history; a paused/resumed record elsewhere says nothing about this agent's legacy
+/// holds. Explicit enqueue or resume after a known failure cutoff stays runnable.
 //@ effects c
-fn (s: mut EngineStore)->migrate_legacy_held_queue_items_in_tx(
-    now_ms: u64,
-    db_had_paused_markers: bool,
-) u64!StoreError {
-    if db_had_paused_markers {
-        return 0
-    }
+fn (s: mut EngineStore)->migrate_legacy_held_queue_items_in_tx(now_ms: u64) u64!StoreError {
     var asel: sqlite::Stmt = try s->prep(
         "SELECT DISTINCT agent_id FROM agent_queue WHERE status = 'queued' AND retry_count = 0 ORDER BY agent_id ASC",
     )
@@ -1471,6 +1434,10 @@ fn (s: mut EngineStore)->migrate_legacy_held_queue_items_in_tx(
                 let es_opt: ?u64 = jidx.queue_enq_seq.get(qrow.id)
                 if es_opt != null {
                     enq_seq = es_opt
+                }
+                let resume_seq: ?u64 = jidx.queue_resume_seq.get(qrow.id)
+                if resume_seq != null && resume_seq > enq_seq {
+                    enq_seq = resume_seq
                 }
                 if should_migrate_legacy_item_causal(
                     false,
@@ -2561,7 +2528,6 @@ pub fn (s: mut EngineStore)->finish_turn_and_execution(
 /// `reconcile_interrupted_tx`). Never retries or marks `completed`.
 //@ effects c
 fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64) u64!StoreError {
-    let had_paused_before_reconcile: bool = try s->db_already_has_paused_support_in_tx()
     var sel: sqlite::Stmt = try s->prep(
         "SELECT id, agent_id, project_id, execution_id, queue_item_id, source_id, prompt, command_redacted, cwd_rel, state, assistant_text, summary, input_tokens, output_tokens, cost_cents, spend_units, spend_partial, budget_cents, started_at_ms, finished_at_ms FROM turns WHERE state IN ('starting', 'running', 'queued') ORDER BY started_at_ms ASC, id ASC",
     )
@@ -2686,10 +2652,7 @@ fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64
     // (covers transferred pre-`paused` profiles or tests invoking startup reconciliation directly, R4-04 + R8-05).
     let has_paused_mig: bool = try s->has_schema_meta_flag_in_tx("queue_paused_v1_migrated")
     if !has_paused_mig {
-        let mig_p: u64 = try s->migrate_legacy_held_queue_items_in_tx(
-            now_ms,
-            had_paused_before_reconcile,
-        )
+        let mig_p: u64 = try s->migrate_legacy_held_queue_items_in_tx(now_ms)
         if mig_p > 0 {}
         try s->exec_sql(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('queue_paused_v1_migrated', '1');",
