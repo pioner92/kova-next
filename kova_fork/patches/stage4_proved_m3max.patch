@@ -5561,9 +5561,27 @@ diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
              a->pair(gd, u, 0)
              a->pair(l.gid[usize(u)], i.dst, 0)
 diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
---- a/src/mir/emit_arm64.kova	2026-12-28 01:21:47
-+++ b/src/mir/emit_arm64.kova	2026-12-29 09:43:54
-@@ -3268,7 +3268,21 @@
+--- a/src/mir/emit_arm64.kova
++++ b/src/mir/emit_arm64.kova
+@@ -2706,6 +2706,17 @@
+             w.e->multiply_add(lane, false, dst, general(src[0]), general(src[1]), abi::ARM_ZR)
+             extended = w32
+         }
++        Op.MulAdd => {
++            w.e->multiply_add(
++                lane,
++                op.subtract,
++                dst,
++                general(src[0]),
++                general(src[1]),
++                general(src[2]),
++            )
++            extended = w32
++        }
+         Op.MulHigh => {
+             w.e->mul_high(false, dst, general(src[0]), general(src[1]))
+             extended = true
+@@ -3268,7 +3279,21 @@
              w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
              after = false
          }
@@ -5587,8 +5605,8 @@ diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
          // A 32-bit `rev` clears the upper half; a u16's swapped bytes are
          // the top two of the 32-bit swap.
 diff -ruN a/src/mir/select.kova b/src/mir/select.kova
---- a/src/mir/select.kova	2026-12-28 01:21:47
-+++ b/src/mir/select.kova	2026-12-29 09:43:54
+--- a/src/mir/select.kova
++++ b/src/mir/select.kova
 @@ -158,6 +158,10 @@
      defs: List<u32> = List<u32>.new(),
      core_values: usize = 0,
@@ -5624,20 +5642,39 @@ diff -ruN a/src/mir/select.kova b/src/mir/select.kova
      s.copies->clear()
      s.sinks->clear()
      s.index_only->clear()
-@@ -904,6 +918,12 @@
+@@ -895,13 +909,30 @@
+                         )
+                     }
+                     core::Op.Arithmetic => {
+-                        if o.schedule_float && end - k >= 3 && schedulable(g, inst) {
++                        if (
++                            o.matcher
++                            && s.rules.isa == Isa.Arm64
++                            && inst.op.kind == core::Arithmetic.Mul
++                            && inst.op.checked_at == null
++                            && inst.op.overflow_at == null
++                            && g.access_rows().len() == 0
++                            && k + 1 < end
++                            && s.select_integer_madd(mut m, g, inst, g.inst_rows()[k + 1], k + 1)
++                        ) {
++                            scheduled_until = k + 2
++                        } else if o.schedule_float && end - k >= 3 && schedulable(g, inst) {
+                             scheduled_until = k + s->select_float_run(mut m, g, k, end)
+                         } else if (
+                             o.shifted_operands
+                             && s.rules.shifted_operands
+                             && s.operand_fold(g, m, inst.result) != null
                              && s->defer_fold(g, p, inst.result)
-                         ) {
-                             s->defer(m, inst.result)
++                        ) {
++                            s->defer(m, inst.result)
 +                        } else if (
 +                            o.matcher
 +                            && s.rules.isa == Isa.Arm64
 +                            && s->defer_vec_addr_arith(g, p, inst.result, k, end)
-+                        ) {
-+                            s->defer(m, inst.result)
+                         ) {
+                             s->defer(m, inst.result)
                          } else {
-                             s->select_arithmetic(mut m, g, inst)
-                             if (
-@@ -914,6 +934,25 @@
+@@ -914,6 +945,25 @@
                              ) {
                                  scheduled_until = k + 2
                              }
@@ -10561,3 +10598,143 @@ diff -ruN a/src/test_command.kova b/src/test_command.kova
      if settings->configure_image(io).error != null {
          return invalid_optimiser(io)
      }
+diff -ruN a/src/mir/emit.kova b/src/mir/emit.kova
+--- a/src/mir/emit.kova
++++ b/src/mir/emit.kova
+@@ -2153,6 +2153,7 @@
+                 // x86-64's rules give only a sign-extended imm32.
+                 w.e->alu_imm(op.kind.x86_alu(), x86_reg(dst), i32(op.value), m.lane_bits(inst))
+             }
++            Op.MulAdd => panic("integer multiply-add is arm64-only")
+             Op.Mul => {
+                 w.e->mov(x86_reg(dst), x86_reg(src[0]))
+                 w.e->mul(x86_reg(dst), x86_reg(src[1]), m.lane_bits(inst))
+diff -ruN a/src/mir/input.kova b/src/mir/input.kova
+--- a/src/mir/input.kova
++++ b/src/mir/input.kova
+@@ -131,7 +131,7 @@
+         Op.ExitSlice => return Role{ kind: EXIT, target: op.failure.index }
+         Op.ExitAlu => return Role{ kind: EXIT_REUSE, target: op.failure.index }
+         Op.ExitOverflow => return Role{ kind: EXIT, target: op.failure.index }
+-        Op.Lea, Op.LeaDisp, Op.Compare, Op.Load, Op.AluShifted, Op.MulImm, Op.Vector => {
++        Op.Lea, Op.LeaDisp, Op.Compare, Op.Load, Op.AluShifted, Op.MulImm, Op.MulAdd, Op.Vector => {
+             return Role{ kind: DEAD, .. }
+         }
+         Op.Mul,
+diff -ruN a/src/mir/mir.kova b/src/mir/mir.kova
+--- a/src/mir/mir.kova
++++ b/src/mir/mir.kova
+@@ -469,6 +469,10 @@
+     // address.
+     Ret {
+         record: ?Run<abi::Part>,
++    },
++    // ARM64 integer product plus/minus an accumulator.
++    MulAdd {
++        subtract: bool,
+     },
+ }
+ 
+@@ -713,6 +717,7 @@
+             Op.AluMem,
+             Op.AluRmw,
+             Op.Mul,
++            Op.MulAdd,
+             Op.MulHigh,
+             Op.MulImm,
+             Op.FloatConst,
+diff -ruN a/src/mir/select_inst.kova b/src/mir/select_inst.kova
+--- a/src/mir/select_inst.kova
++++ b/src/mir/select_inst.kova
+@@ -941,6 +941,91 @@
+     }
+ }
+ 
++// Combine adjacent, single-use integer operations only. The IR must already
++// have no overflow/check dependency on either operation. The low N bits of
++// (a*b)+c and c-(a*b) are unchanged by hardware fusion modulo 2^N.
++// Restrict to full register lane widths and never alter float rounding.
++fn (s: Selector).select_integer_madd(
++    m: mut Func,
++    g: core::Graph,
++    mul: core::Inst,
++    next: core::Inst,
++    next_index: usize,
++) bool {
++    let product: ?ValueId = mul.result
++    let result: ?ValueId = next.result
++    if product == null || result == null {
++        return false
++    }
++    let ty: Lane = g.lane(product)
++    match ty {
++        Lane.Int => {
++            if ty.bits != 32 && ty.bits != 64 {
++                return false
++            }
++        }
++        _ => return false
++    }
++    if g.lane(result) != ty || s.sole(product) != u32(next_index) {
++        return false
++    }
++    let mul_pair: [2]ValueId
++    match mul.op {
++        core::Op.Arithmetic => {
++            if (
++                mul.op.kind != core::Arithmetic.Mul
++                || mul.op.overflow_at != null
++                || mul.op.checked_at != null
++            ) {
++                return false
++            }
++            mul_pair = mul.op.pair
++        }
++        _ => return false
++    }
++    let accumulator: ValueId
++    let subtract: bool
++    match next.op {
++        core::Op.Arithmetic => {
++            if next.op.overflow_at != null || next.op.checked_at != null {
++                return false
++            }
++            if next.op.kind == core::Arithmetic.Add && next.op.pair[0] == product {
++                accumulator = next.op.pair[1]
++                subtract = false
++            } else if (
++                next.op.pair[1] == product
++                && (next.op.kind == core::Arithmetic.Add || next.op.kind == core::Arithmetic.Sub)
++            ) {
++                accumulator = next.op.pair[0]
++                subtract = next.op.kind == core::Arithmetic.Sub
++            } else {
++                return false
++            }
++        }
++        _ => return false
++    }
++    // A shifted add/sub is at least as good for a power-of-two product.
++    // Constant accumulators can be cheaper as ALU immediates.
++    if s.integer_literal(g, accumulator) != null {
++        return false
++    }
++    for operand in mul_pair {
++        let literal: ?u64 = s.integer_literal(g, operand)
++        if literal != null && (literal == 0 || is_pow2(literal)) {
++            return false
++        }
++    }
++    s.add(
++        mut m,
++        Op.MulAdd{ subtract: subtract },
++        [in_reg(mul_pair[0]), in_reg(mul_pair[1]), in_reg(accumulator)],
++        in_reg(result),
++        0,
++    )
++    return true
++}
++
+ fn (s: mut Selector)->select_arithmetic(m: mut Func, g: core::Graph, i: core::Inst) {
+     let result: ValueId = i.result ?? NO_RESULT
+     // Written in place by the store that reads it.
