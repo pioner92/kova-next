@@ -537,7 +537,8 @@ pub fn viewport_local_rect(
     return frame_arena::RectI32{ x: i32(cx0 - vx0), y: i32(cy0 - vy0), w: clipped.w, h: clipped.h }
 }
 
-/// Clips `rect` against `viewport` and converts to viewport-local subpixel coordinates.
+/// Clips `rect` against `viewport` by translating into viewport-local `i64` coordinates
+/// BEFORE any clamping or narrowing to `i32`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -559,43 +560,182 @@ pub fn project_quad_to_viewport(
     if rect.w <= 0 || rect.h <= 0 || viewport.w <= 0 || viewport.h <= 0 {
         return frame_arena::RectI32{ x: 0, y: 0, w: 0, h: 0 }
     }
-    let rx0: i64 = i64(rect.x)
-    let ry0: i64 = i64(rect.y)
-    let rx1: i64 = rx0 + i64(rect.w)
-    let ry1: i64 = ry0 + i64(rect.h)
-    let vx0: i64 = i64(viewport.x)
-    let vy0: i64 = i64(viewport.y)
-    let vx1: i64 = vx0 + i64(viewport.w)
-    let vy1: i64 = vy0 + i64(viewport.h)
-    let x0: i64
-    if rx0 >= vx0 {
-        x0 = rx0
+    let rel_x0: i64 = i64(rect.x) - i64(viewport.x)
+    let rel_y0: i64 = i64(rect.y) - i64(viewport.y)
+    let rel_x1: i64 = rel_x0 + i64(rect.w)
+    let rel_y1: i64 = rel_y0 + i64(rect.h)
+    let vw: i64 = i64(viewport.w)
+    let vh: i64 = i64(viewport.h)
+    let cx0: i64
+    if rel_x0 >= 0 {
+        cx0 = rel_x0
     } else {
-        x0 = vx0
+        cx0 = 0
     }
-    let y0: i64
-    if ry0 >= vy0 {
-        y0 = ry0
+    let cy0: i64
+    if rel_y0 >= 0 {
+        cy0 = rel_y0
     } else {
-        y0 = vy0
+        cy0 = 0
     }
-    let x1: i64
-    if rx1 <= vx1 {
-        x1 = rx1
+    let cx1: i64
+    if rel_x1 <= vw {
+        cx1 = rel_x1
     } else {
-        x1 = vx1
+        cx1 = vw
     }
-    let y1: i64
-    if ry1 <= vy1 {
-        y1 = ry1
+    let cy1: i64
+    if rel_y1 <= vh {
+        cy1 = rel_y1
     } else {
-        y1 = vy1
+        cy1 = vh
     }
-    if x1 <= x0 || y1 <= y0 {
+    if cx1 <= cx0 || cy1 <= cy0 {
         return frame_arena::RectI32{ x: 0, y: 0, w: 0, h: 0 }
     }
-    let clipped = frame_arena::RectI32{ x: i32(x0), y: i32(y0), w: i32(x1 - x0), h: i32(y1 - y0) }
-    return viewport_local_rect(clipped, viewport)
+    return frame_arena::RectI32{ x: i32(cx0), y: i32(cy0), w: i32(cx1 - cx0), h: i32(cy1 - cy0) }
+}
+
+/// Translates a world-space widget quad `(world_x + shift_x, world_y, w, h)` with symmetric inset
+/// `(pad_x, pad_y)` into viewport-local `i64` coordinates BEFORE any clamping or narrowing to `i32`,
+/// then clips against `[0, viewport.w) x [0, viewport.h)`.
+///
+/// Guarantees exact translation invariance across all signed `i32` world origins (including large
+/// origins like `-500_000 * 64` or `+500_000 * 64`) with zero overflow and zero premature clipping.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.w >= 0 && result.h >= 0
+//@ ensures (w <= 0 || h <= 0 || viewport.w <= 0 || viewport.h <= 0 || w <= 2 * pad_x || h <= 2 * pad_y || world_x + shift_x + w - pad_x <= viewport.x || viewport.x + viewport.w <= world_x + shift_x + pad_x || world_y + h - pad_y <= viewport.y || viewport.y + viewport.h <= world_y + pad_y) ==> (result.x == 0 && result.y == 0 && result.w == 0 && result.h == 0)
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y) ==> (result.w > 0 && result.h > 0 && result.x >= 0 && result.y >= 0 && result.x + result.w <= viewport.w && result.y + result.h <= viewport.h)
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_x + shift_x + pad_x >= viewport.x) ==> result.x == world_x + shift_x + pad_x - viewport.x
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_x + shift_x + pad_x < viewport.x) ==> result.x == 0
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_y + pad_y >= viewport.y) ==> result.y == world_y + pad_y - viewport.y
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_y + pad_y < viewport.y) ==> result.y == 0
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_x + shift_x + w - pad_x <= viewport.x + viewport.w) ==> result.x + result.w == world_x + shift_x + w - pad_x - viewport.x
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_x + shift_x + w - pad_x > viewport.x + viewport.w) ==> result.x + result.w == viewport.w
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_y + h - pad_y <= viewport.y + viewport.h) ==> result.y + result.h == world_y + h - pad_y - viewport.y
+//@ ensures (w > 2 * pad_x && h > 2 * pad_y && viewport.w > 0 && viewport.h > 0 && world_x + shift_x + pad_x < viewport.x + viewport.w && viewport.x < world_x + shift_x + w - pad_x && world_y + pad_y < viewport.y + viewport.h && viewport.y < world_y + h - pad_y && world_y + h - pad_y > viewport.y + viewport.h) ==> result.y + result.h == viewport.h
+pub fn project_world_quad_to_viewport(
+    world_x: i32,
+    world_y: i32,
+    w: i32,
+    h: i32,
+    shift_x: i32,
+    pad_x: u32,
+    pad_y: u32,
+    viewport: frame_arena::RectI32,
+) frame_arena::RectI32 {
+    if w <= 0 || h <= 0 || viewport.w <= 0 || viewport.h <= 0 {
+        return frame_arena::RectI32{ x: 0, y: 0, w: 0, h: 0 }
+    }
+    let px: i64 = i64(pad_x)
+    let py: i64 = i64(pad_y)
+    let rw: i64 = i64(w)
+    let rh: i64 = i64(h)
+    if rw <= px + px || rh <= py + py {
+        return frame_arena::RectI32{ x: 0, y: 0, w: 0, h: 0 }
+    }
+    // Wide i64 world-to-viewport translation runs BEFORE any clamping or narrowing to i32.
+    let rel_x0: i64 = i64(world_x) + i64(shift_x) - i64(viewport.x) + px
+    let rel_y0: i64 = i64(world_y) - i64(viewport.y) + py
+    let rel_x1: i64 = i64(world_x) + i64(shift_x) - i64(viewport.x) + rw - px
+    let rel_y1: i64 = i64(world_y) - i64(viewport.y) + rh - py
+    let vw: i64 = i64(viewport.w)
+    let vh: i64 = i64(viewport.h)
+
+    let cx0: i64
+    if rel_x0 >= 0 {
+        cx0 = rel_x0
+    } else {
+        cx0 = 0
+    }
+    let cy0: i64
+    if rel_y0 >= 0 {
+        cy0 = rel_y0
+    } else {
+        cy0 = 0
+    }
+    let cx1: i64
+    if rel_x1 <= vw {
+        cx1 = rel_x1
+    } else {
+        cx1 = vw
+    }
+    let cy1: i64
+    if rel_y1 <= vh {
+        cy1 = rel_y1
+    } else {
+        cy1 = vh
+    }
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return frame_arena::RectI32{ x: 0, y: 0, w: 0, h: 0 }
+    }
+    return frame_arena::RectI32{ x: i32(cx0), y: i32(cy0), w: i32(cx1 - cx0), h: i32(cy1 - cy0) }
+}
+
+/// Machine-checked R1-27 large-origin translation invariance proof for shifted/inset world quads:
+/// translating both `(world_x, world_y)` and `(viewport.x, viewport.y)` by arbitrary `(ox, oy)`
+/// (such as `-500_000 * 64` and `+500_000 * 64`) yields the exact same viewport-local quad.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (world_x + ox >= i32.MIN && world_x + ox <= i32.MAX && world_y + oy >= i32.MIN && world_y + oy <= i32.MAX && viewport.x + ox >= i32.MIN && viewport.x + ox <= i32.MAX && viewport.y + oy >= i32.MIN && viewport.y + oy <= i32.MAX) ==> result
+pub fn verify_world_quad_origin_invariance(
+    world_x: i32,
+    world_y: i32,
+    w: i32,
+    h: i32,
+    shift_x: i32,
+    pad_x: u32,
+    pad_y: u32,
+    viewport: frame_arena::RectI32,
+    ox: i32,
+    oy: i32,
+) bool {
+    let sx: i64 = i64(world_x) + i64(ox)
+    let sy: i64 = i64(world_y) + i64(oy)
+    let vx: i64 = i64(viewport.x) + i64(ox)
+    let vy: i64 = i64(viewport.y) + i64(oy)
+    if (
+        sx < i64(i32.MIN)
+        || sx > i64(i32.MAX)
+        || sy < i64(i32.MIN)
+        || sy > i64(i32.MAX)
+        || vx < i64(i32.MIN)
+        || vx > i64(i32.MAX)
+        || vy < i64(i32.MIN)
+        || vy > i64(i32.MAX)
+    ) {
+        return false
+    }
+    let shifted_vp = frame_arena::RectI32{ x: i32(vx), y: i32(vy), w: viewport.w, h: viewport.h }
+    let base_proj: frame_arena::RectI32 = project_world_quad_to_viewport(
+        world_x,
+        world_y,
+        w,
+        h,
+        shift_x,
+        pad_x,
+        pad_y,
+        viewport,
+    )
+    let shift_proj: frame_arena::RectI32 = project_world_quad_to_viewport(
+        i32(sx),
+        i32(sy),
+        w,
+        h,
+        shift_x,
+        pad_x,
+        pad_y,
+        shifted_vp,
+    )
+    return (
+        base_proj.x == shift_proj.x
+        && base_proj.y == shift_proj.y
+        && base_proj.w == shift_proj.w
+        && base_proj.h == shift_proj.h
+    )
 }
 
 /// Machine-checked translation invariance proof: shifting both `rect` and `viewport` by `(ox, oy)`
@@ -638,19 +778,23 @@ pub fn verify_viewport_origin_invariance(
     )
 }
 
-/// Initializes a deterministic 64-widget SoA UI scene backed by epoch-tracked `slot_arena`.
+/// Initializes a deterministic 64-widget SoA UI scene backed by epoch+owner-tracked `slot_arena`.
 ///
+/// Captures the actual `SlotHandle.owner_id` alongside `(index, gen, epoch)` for every widget so
+/// later churn and staging calls verify true cross-table ownership instead of reconstructing it.
 /// Returns the number of allocated live widgets (`64` when all SoA slices have length `64`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
+//@ ensures handle_owner_id.len() == old(handle_owner_id.len()) && handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len()) && handle_epoch.len() == old(handle_epoch.len())
 //@ ensures result <= MAX_WIDGETS
 pub fn init_ui_scene(
     table_state: mut slot_arena::SlotTableState,
     gens: mut []u32,
     occupied: mut []bool,
     next_free: mut []u32,
+    handle_owner_id: mut []u64,
     handle_idx: mut []u32,
     handle_gen: mut []u32,
     handle_epoch: mut []u64,
@@ -667,6 +811,7 @@ pub fn init_ui_scene(
         || n > MAX_WIDGETS
         || occupied.len() != n
         || next_free.len() != n
+        || handle_owner_id.len() != n
         || handle_idx.len() != n
         || handle_gen.len() != n
         || handle_epoch.len() != n
@@ -688,7 +833,7 @@ pub fn init_ui_scene(
     var i: usize = 0
     //@ invariant i <= n && created <= i && n <= MAX_WIDGETS
     //@ invariant gens.len() == n && occupied.len() == n && next_free.len() == n
-    //@ invariant handle_idx.len() == n && handle_gen.len() == n && handle_epoch.len() == n
+    //@ invariant handle_owner_id.len() == n && handle_idx.len() == n && handle_gen.len() == n && handle_epoch.len() == n
     //@ invariant xs.len() == n && ys.len() == n && ws.len() == n && hs.len() == n
     //@ invariant colors.len() == n && flags.len() == n
     //@ decreases n - i
@@ -702,6 +847,7 @@ pub fn init_ui_scene(
         if slot >= n {
             break
         }
+        handle_owner_id[created] = h.owner_id
         handle_idx[created] = h.index
         handle_gen[created] = h.gen
         handle_epoch[created] = h.epoch
@@ -760,32 +906,38 @@ pub fn init_ui_scene(
     return created
 }
 
-/// Exercises ABA-safe widget churn: frees `handle_pos`, verifies the stale handle is rejected by
-/// `table_state.slot_lookup_index`, reallocates with bumped generation, and updates handle metadata.
+/// Exercises ABA-safe widget churn: frees `handle_pos` using its captured `(owner_id, epoch,
+/// index, gen)` handle (never reconstructing `owner_id` from `table_state`), verifies the stale
+/// handle is rejected by `table_state.slot_lookup_index`, reallocates with bumped generation,
+/// and updates handle metadata. Rejects mismatched-owner handles cleanly without mutating the
+/// destination table.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
-//@ ensures handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len()) && handle_epoch.len() == old(handle_epoch.len())
+//@ ensures handle_owner_id.len() == old(handle_owner_id.len()) && handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len()) && handle_epoch.len() == old(handle_epoch.len())
+//@ ensures (handle_pos < old(handle_owner_id.len()) && old(handle_owner_id[handle_pos]) != old(table_state.owner_id)) ==> (!result && table_state.owner_id == old(table_state.owner_id) && table_state.epoch == old(table_state.epoch) && table_state.free_head == old(table_state.free_head) && table_state.live_count == old(table_state.live_count) && (forall k in 0..<gens.len(): gens[k] == old(gens[k])) && (forall k in 0..<occupied.len(): occupied[k] == old(occupied[k])) && (forall k in 0..<next_free.len(): next_free[k] == old(next_free[k])))
 pub fn churn_widget_slot(
     table_state: mut slot_arena::SlotTableState,
     gens: mut []u32,
     occupied: mut []bool,
     next_free: mut []u32,
+    handle_owner_id: mut []u64,
     handle_idx: mut []u32,
     handle_gen: mut []u32,
     handle_epoch: mut []u64,
     handle_pos: usize,
 ) bool {
     if (
-        handle_pos >= handle_idx.len()
+        handle_pos >= handle_owner_id.len()
+        || handle_pos >= handle_idx.len()
         || handle_pos >= handle_gen.len()
         || handle_pos >= handle_epoch.len()
     ) {
         return false
     }
     let old_h = slot_arena::SlotHandle{
-        owner_id: table_state.owner_id,
+        owner_id: handle_owner_id[handle_pos],
         epoch: handle_epoch[handle_pos],
         index: handle_idx[handle_pos],
         gen: handle_gen[handle_pos],
@@ -806,6 +958,7 @@ pub fn churn_widget_slot(
     if table_state.slot_lookup_index(gens, occupied, old_h) != null {
         return false
     }
+    handle_owner_id[handle_pos] = new_h.owner_id
     handle_idx[handle_pos] = new_h.index
     handle_gen[handle_pos] = new_h.gen
     handle_epoch[handle_pos] = new_h.epoch
@@ -841,21 +994,24 @@ pub struct StagedFrame implements std::Equality {
     pub uniform_end: usize,
 }
 
-/// Runs the full verified per-frame UI layout, `RectI32` clipping + viewport-origin subtraction,
+/// Runs the full verified per-frame UI layout, wide `i64` viewport-local translation + clipping,
 /// integral pixel viewport validation, `FrameArena` checkpoint/rewind + 256B-aligned staging,
-/// and `GpuBufferHandle` scoped uniform upload check.
+/// captured `SlotHandle.owner_id` cross-table enforcement, and `GpuBufferHandle` scoped uniform
+/// upload check.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures staging_buf.len() == old(staging_buf.len())
 //@ ensures (viewport.w <= 0 || viewport.h <= 0 || viewport.w % SUBPX_SCALE != 0 || viewport.h % SUBPX_SCALE != 0) ==> !result.ok
 //@ ensures result.ok ==> (result.uniform_offset % ALIGN_METAL_256 == 0 && result.quad_offset % ALIGN_METAL_256 == 0 && result.bytes_used <= staging_buf.len() && result.quad_count <= MAX_WIDGETS)
+//@ ensures result.ok ==> (forall k in 0..<widget_count: (k < MAX_WIDGETS && k < gens.len() && k < handle_idx.len() && k < handle_owner_id.len()) ==> handle_owner_id[k] == table_state.owner_id)
 pub fn stage_ui_frame(
     arena: mut frame_arena::FrameArena,
     staging_buf: mut []u8,
     table_state: slot_arena::SlotTableState,
     gens: []u32,
     occupied: []bool,
+    handle_owner_id: []u64,
     handle_idx: []u32,
     handle_gen: []u32,
     handle_epoch: []u64,
@@ -888,6 +1044,7 @@ pub fn stage_ui_frame(
         || hs.len() != n
         || colors.len() != n
         || flags.len() != n
+        || handle_owner_id.len() < widget_count
         || handle_idx.len() < widget_count
         || handle_gen.len() < widget_count
         || handle_epoch.len() < widget_count
@@ -945,11 +1102,14 @@ pub fn stage_ui_frame(
         return empty_fail
     }
 
-    // 4. Traverse SoA widget slots, validate epoch+generational handles, clip & translate to viewport origin, pack quads.
+    // 4. Traverse SoA widget slots, enforce captured `(owner_id, epoch, index, gen)` ownership,
+    //    translate to viewport-local `i64` coordinates before clipping, and pack quads.
     let anim_subpx: i32 = i32((frame_seq % 16) * 4)
     var emitted: usize = 0
     var i: usize = 0
     //@ invariant i <= count && emitted <= i && count <= MAX_WIDGETS && count <= n
+    //@ invariant count <= widget_count && count <= handle_owner_id.len() && count <= handle_idx.len()
+    //@ invariant forall k in 0..<i: handle_owner_id[k] == table_state.owner_id
     //@ invariant staging_buf.len() == old(staging_buf.len())
     //@ invariant q_span.start <= staging_buf.len() && q_span.len <= staging_buf.len() - q_span.start
     //@ invariant q_span.len == count * QUAD_STRIDE_BYTES
@@ -957,61 +1117,65 @@ pub fn stage_ui_frame(
     //@ invariant u_span.start % ALIGN_METAL_256 == 0 && q_span.start % ALIGN_METAL_256 == 0
     //@ decreases count - i
     for i < count {
+        let h_own_opt: ?u64 = slice_at(handle_owner_id, i)
         let h_idx_opt: ?u32 = slice_at(handle_idx, i)
         let h_gen_opt: ?u32 = slice_at(handle_gen, i)
         let h_ep_opt: ?u64 = slice_at(handle_epoch, i)
-        if h_idx_opt != null && h_gen_opt != null && h_ep_opt != null {
-            let h = slot_arena::SlotHandle{
-                owner_id: table_state.owner_id,
-                epoch: handle_epoch[i],
-                index: handle_idx[i],
-                gen: handle_gen[i],
-            }
-            let slot_opt: ?usize = table_state.slot_lookup_index(gens, occupied, h)
-            if slot_opt != null {
-                let slot: usize = slot_opt
-                let col_opt: ?u32 = slice_at(colors, slot)
-                let flg_opt: ?u32 = slice_at(flags, slot)
-                if col_opt != null && flg_opt != null {
-                    let tagged = TaggedWidget<u32>{ value: colors[slot], layer: flags[slot] }
-                    let shift_x: i32
-                    if slot >= 3 && slot < 63 {
-                        shift_x = anim_subpx
-                    } else {
-                        shift_x = 0
-                    }
-                    let raw_x: i32 = frame_arena::clamp_i32(xs[slot], -1000000, 1000000) + shift_x
-                    let raw_rect = frame_arena::RectI32{
-                        x: raw_x,
-                        y: ys[slot],
-                        w: ws[slot],
-                        h: hs[slot],
-                    }
-                    let inset_rect: frame_arena::RectI32
-                    if tagged.layer_id() == 4 {
-                        // Subtle 1/2-px (32 subpx) crisp inset on dashboard tiles
-                        inset_rect = raw_rect.inset_clamped(32, 32)
-                    } else {
-                        inset_rect = raw_rect
-                    }
-                    let local_rect: frame_arena::RectI32 = project_quad_to_viewport(
-                        inset_rect,
-                        viewport,
-                    )
-                    if !local_rect.is_empty() {
-                        let dst_off: usize = q_span.start + emitted * QUAD_STRIDE_BYTES
-                        let a_q16: u32 = widget_alpha_q16(slot, frame_seq)
-                        if write_quad_record(
-                            mut staging_buf,
-                            dst_off,
-                            local_rect,
-                            tagged.value,
-                            tagged.layer_id(),
-                            u32(slot),
-                            a_q16,
-                        ) {
-                            emitted += 1
-                        }
+        if h_own_opt == null || h_idx_opt == null || h_gen_opt == null || h_ep_opt == null {
+            return empty_fail
+        }
+        let h = slot_arena::SlotHandle{
+            owner_id: handle_owner_id[i],
+            epoch: handle_epoch[i],
+            index: handle_idx[i],
+            gen: handle_gen[i],
+        }
+        let slot_opt: ?usize = table_state.slot_lookup_index(gens, occupied, h)
+        if h.owner_id != table_state.owner_id {
+            return empty_fail
+        }
+        if slot_opt != null {
+            let slot: usize = slot_opt
+            let col_opt: ?u32 = slice_at(colors, slot)
+            let flg_opt: ?u32 = slice_at(flags, slot)
+            if col_opt != null && flg_opt != null {
+                let tagged = TaggedWidget<u32>{ value: colors[slot], layer: flags[slot] }
+                let shift_x: i32
+                if slot >= 3 && slot < 63 {
+                    shift_x = anim_subpx
+                } else {
+                    shift_x = 0
+                }
+                let pad: u32
+                if tagged.layer_id() == 4 {
+                    // Subtle 1/2-px (32 subpx) crisp inset on dashboard tiles
+                    pad = 32
+                } else {
+                    pad = 0
+                }
+                let local_rect: frame_arena::RectI32 = project_world_quad_to_viewport(
+                    xs[slot],
+                    ys[slot],
+                    ws[slot],
+                    hs[slot],
+                    shift_x,
+                    pad,
+                    pad,
+                    viewport,
+                )
+                if !local_rect.is_empty() {
+                    let dst_off: usize = q_span.start + emitted * QUAD_STRIDE_BYTES
+                    let a_q16: u32 = widget_alpha_q16(slot, frame_seq)
+                    if write_quad_record(
+                        mut staging_buf,
+                        dst_off,
+                        local_rect,
+                        tagged.value,
+                        tagged.layer_id(),
+                        u32(slot),
+                        a_q16,
+                    ) {
+                        emitted += 1
                     }
                 }
             }
@@ -1071,14 +1235,14 @@ pub fn stage_ui_frame(
 /// for UI quad submission.
 ///
 /// Acquires the next triple-buffer ring slot, transitions linearly through render-pass encoding
-/// (`cmd -> pass -> draw -> cmd`), and either commits to return a `(ring_id, slot, gen)`
+/// (`cmd -> pass -> draw -> cmd`), and either commits to return a `(ring_id, epoch, slot, gen)`
 /// `FrameCompletionReceipt` or aborts cleanly (restoring the ring slot) if `abort_before_commit`
 /// or `quad_count == 0`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures ring.ring_id == old(ring.ring_id)
-//@ ensures result.error == null ==> (result.ring_id == ring.ring_id && result.slot < MAX_IN_FLIGHT && result.gen == ring.slot_gens[result.slot] && result.gen > 0 && result.draw_calls == 1 && !abort_before_commit && quad_count > 0)
+//@ ensures ring.ring_id == old(ring.ring_id) && ring.epoch == old(ring.epoch)
+//@ ensures result.error == null ==> (result.ring_id == ring.ring_id && result.epoch == ring.epoch && result.slot < MAX_IN_FLIGHT && result.gen == ring.slot_gens[result.slot] && result.gen > 0 && result.draw_calls == 1 && !abort_before_commit && quad_count > 0)
 //@ ensures (abort_before_commit || quad_count == 0) ==> (result.error != null && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
 pub fn submit_command_buffer(
     ring: mut gpu_tokens::FrameRingState,
@@ -1089,7 +1253,11 @@ pub fn submit_command_buffer(
     var pass: gpu_tokens::RenderPassToken = cmd.begin_render_pass()
     if quad_count == 0 || quad_count > 65536 || abort_before_commit {
         let aborted_cmd: gpu_tokens::CommandBufferToken = pass.end_render_pass()
-        try aborted_cmd.abort_frame(mut ring)
+        let rem_a: ?gpu_tokens::CommandBufferToken = aborted_cmd.abort_frame(mut ring)
+        if rem_a != null {
+            rem_a.commit_command_buffer()
+            return gpu_tokens::GpuError.InvalidToken
+        }
         return gpu_tokens::GpuError.EncodingFailed
     }
     let vertices: u32 = quad_count * 6
@@ -1098,7 +1266,11 @@ pub fn submit_command_buffer(
     let draws: u32 = pass.draw_calls
     let finished_cmd: gpu_tokens::CommandBufferToken = pass.end_render_pass()
     if !ok_draw || draws != 1 {
-        try finished_cmd.abort_frame(mut ring)
+        let rem_f: ?gpu_tokens::CommandBufferToken = finished_cmd.abort_frame(mut ring)
+        if rem_f != null {
+            rem_f.commit_command_buffer()
+            return gpu_tokens::GpuError.InvalidToken
+        }
         return gpu_tokens::GpuError.EncodingFailed
     }
     return finished_cmd.commit_command_buffer()

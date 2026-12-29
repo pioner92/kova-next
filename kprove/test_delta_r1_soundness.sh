@@ -50,15 +50,16 @@ run_expect() {
 }
 
 # ==============================================================================
-# 0. Schema version bump check (direct-vir-v7 + kprove-fn-v8)
+# 0. Schema version bump check (>= direct-vir-v7 + >= kprove-fn-v8)
 # ==============================================================================
 echo "=== 0. Schema version bump check ==="
-if grep -Fq 'pub const KPROVE_PROVER_SEMANTICS: String = "direct-vir-v7"' "$ROOT/src/cert.kova" \
-  && grep -Fq 'pub const FN_CACHE_SCHEMA: String = "kprove-fn-v8"' "$ROOT/src/fn_cache.kova"; then
-  echo "PASS [schema-bump] (direct-vir-v7 + kprove-fn-v8)"
+CUR_SEM="$(sed -n 's/^pub const KPROVE_PROVER_SEMANTICS: String = "direct-vir-v\([0-9]*\)"$/\1/p' "$ROOT/src/cert.kova" | head -n 1)"
+CUR_FN="$(sed -n 's/^pub const FN_CACHE_SCHEMA: String = "kprove-fn-v\([0-9]*\)"$/\1/p' "$ROOT/src/fn_cache.kova" | head -n 1)"
+if [[ -n "$CUR_SEM" && -n "$CUR_FN" && "$CUR_SEM" -ge 7 && "$CUR_FN" -ge 8 ]]; then
+  echo "PASS [schema-bump] (direct-vir-v${CUR_SEM} + kprove-fn-v${CUR_FN})"
   pass=$((pass + 1))
 else
-  echo "FAIL [schema-bump]: expected direct-vir-v7 and kprove-fn-v8"
+  echo "FAIL [schema-bump]: expected direct-vir-v>=7 and kprove-fn-v>=8, got v${CUR_SEM:-?} / v${CUR_FN:-?}"
   fail=$((fail + 1))
 fi
 

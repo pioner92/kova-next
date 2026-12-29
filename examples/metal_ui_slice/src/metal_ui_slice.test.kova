@@ -96,11 +96,14 @@ test "pure UI pipeline: generics, pragmatic f32/f64 helpers, and CLI parsers" {
     testing::expect(count_occupied_widgets(occ_none[0..]) == 0)
 }
 
-test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional viewport rejection, slot_arena epoch, and linear gpu_tokens" {
-    var table_state: slot_arena::SlotTableState = slot_arena::SlotTableState.new(7)
+test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross-table owner enforcement, fractional viewport rejection, and linear gpu_tokens" {
+    var owner_alloc: slot_arena::OwnerIdAllocator = slot_arena::OwnerIdAllocator.new()
+    var table_state: slot_arena::SlotTableState = try owner_alloc->alloc_table_state()
+    testing::expect(table_state.owner_id == 1)
     var gens: [64]u32 = [64]u32.filled(0)
     var occupied: [64]bool = [64]bool.filled(false)
     var next_free: [64]u32 = [64]u32.filled(0)
+    var handle_owner_id: [64]u64 = [64]u64.filled(0)
     var handle_idx: [64]u32 = [64]u32.filled(0)
     var handle_gen: [64]u32 = [64]u32.filled(0)
     var handle_epoch: [64]u64 = [64]u64.filled(0)
@@ -116,6 +119,7 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
         mut gens[0..],
         mut occupied[0..],
         mut next_free[0..],
+        mut handle_owner_id[0..],
         mut handle_idx[0..],
         mut handle_gen[0..],
         mut handle_epoch[0..],
@@ -130,12 +134,14 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
         count == 64
         && table_state.live_count == 64
         && table_state.free_head == SLOT_NONE
-        && table_state.epoch == 1,
+        && table_state.epoch == 1
+        && handle_owner_id[0] == 1
+        && handle_owner_id[63] == 1,
     )
     testing::expect(count_occupied_widgets(occupied[0..]) == 64)
     testing::expect(all_widget_flags_valid(flags[0..]))
 
-    // ABA-safe slot churn bumps generation from 1 -> 2 and preserves live_count == 64.
+    // ABA-safe slot churn bumps generation from 1 -> 2 and preserves live_count == 64 and owner_id == 1.
     let gen_before: u32 = handle_gen[63]
     testing::expect(
         churn_widget_slot(
@@ -143,26 +149,142 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
             mut gens[0..],
             mut occupied[0..],
             mut next_free[0..],
+            mut handle_owner_id[0..],
             mut handle_idx[0..],
             mut handle_gen[0..],
             mut handle_epoch[0..],
             63,
         ),
     )
-    testing::expect(handle_gen[63] != gen_before && table_state.live_count == 64)
+    testing::expect(
+        handle_gen[63] != gen_before && handle_owner_id[63] == 1 && table_state.live_count == 64,
+    )
 
-    // R1-27 pure geometry origin invariance proof check.
-    let sample_rect = frame_arena::RectI32{
-        x: 112 * SUBPX_SCALE,
-        y: 80 * SUBPX_SCALE,
-        w: 288 * SUBPX_SCALE,
-        h: 288 * SUBPX_SCALE,
-    }
+    // Preexisting P1 residual regression test: two distinct SlotTableState instances (owner_id = 1 vs 2).
+    // Staging and churning against Table 2 with Table 1's captured handles MUST reject AND never mutate Table 2!
+    var table2: slot_arena::SlotTableState = try owner_alloc->alloc_table_state()
+    testing::expect(table2.owner_id == 2)
+    var gens2: [64]u32 = [64]u32.filled(0)
+    var occ2: [64]bool = [64]bool.filled(false)
+    var nxt2: [64]u32 = [64]u32.filled(0)
+    var h2_own: [64]u64 = [64]u64.filled(0)
+    var h2_idx: [64]u32 = [64]u32.filled(0)
+    var h2_gen: [64]u32 = [64]u32.filled(0)
+    var h2_ep: [64]u64 = [64]u64.filled(0)
+    var xs2: [64]i32 = [64]i32.filled(0)
+    var ys2: [64]i32 = [64]i32.filled(0)
+    var ws2: [64]i32 = [64]i32.filled(0)
+    var hs2: [64]i32 = [64]i32.filled(0)
+    var colors2: [64]u32 = [64]u32.filled(0)
+    var flags2: [64]u32 = [64]u32.filled(0)
+    let count2: usize = init_ui_scene(
+        mut table2,
+        mut gens2[0..],
+        mut occ2[0..],
+        mut nxt2[0..],
+        mut h2_own[0..],
+        mut h2_idx[0..],
+        mut h2_gen[0..],
+        mut h2_ep[0..],
+        mut xs2[0..],
+        mut ys2[0..],
+        mut ws2[0..],
+        mut hs2[0..],
+        mut colors2[0..],
+        mut flags2[0..],
+    )
+    testing::expect(count2 == 64 && table2.owner_id == 2 && table2.epoch == 1 && h2_own[0] == 2)
+    let t2_gen0_before: u32 = gens2[0]
+    let t2_occ0_before: bool = occ2[0]
+    let t2_nxt0_before: u32 = nxt2[0]
+    let t2_state_before: slot_arena::SlotTableState = table2
+
+    // Passing Table 1's handles into Table 2's churn_widget_slot MUST fail and leave Table 2 untouched!
+    testing::expect(
+        !churn_widget_slot(
+            mut table2,
+            mut gens2[0..],
+            mut occ2[0..],
+            mut nxt2[0..],
+            mut handle_owner_id[0..],
+            mut handle_idx[0..],
+            mut handle_gen[0..],
+            mut handle_epoch[0..],
+            0,
+        ),
+    )
+    testing::expect(
+        table2 == t2_state_before
+        && gens2[0] == t2_gen0_before
+        && occ2[0] == t2_occ0_before
+        && nxt2[0] == t2_nxt0_before,
+    )
+
+    // Passing Table 1's handles into stage_ui_frame against Table 2 MUST fail (`!ok`, `quad_count == 0`)!
     let origin0_vp = frame_arena::RectI32{
         x: 0,
         y: 0,
         w: VIEWPORT_W * SUBPX_SCALE,
         h: VIEWPORT_H * SUBPX_SCALE,
+    }
+    var cross_arena: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
+    var cross_buf: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
+    let cross_staged_all: StagedFrame = stage_ui_frame(
+        mut cross_arena,
+        mut cross_buf,
+        table2,
+        gens2[0..],
+        occ2[0..],
+        handle_owner_id[0..],
+        handle_idx[0..],
+        handle_gen[0..],
+        handle_epoch[0..],
+        xs2[0..],
+        ys2[0..],
+        ws2[0..],
+        hs2[0..],
+        colors2[0..],
+        flags2[0..],
+        count2,
+        origin0_vp,
+        0,
+    )
+    testing::expect(!cross_staged_all.ok && cross_staged_all.quad_count == 0)
+    testing::expect(
+        table2 == t2_state_before && gens2[0] == t2_gen0_before && occ2[0] == t2_occ0_before,
+    )
+
+    // Even a SINGLE mismatched-owner handle (index 7 swapped to owner_id = 1) MUST be rejected!
+    h2_own[7] = 1
+    let cross_staged_one: StagedFrame = stage_ui_frame(
+        mut cross_arena,
+        mut cross_buf,
+        table2,
+        gens2[0..],
+        occ2[0..],
+        h2_own[0..],
+        h2_idx[0..],
+        h2_gen[0..],
+        h2_ep[0..],
+        xs2[0..],
+        ys2[0..],
+        ws2[0..],
+        hs2[0..],
+        colors2[0..],
+        flags2[0..],
+        count2,
+        origin0_vp,
+        0,
+    )
+    testing::expect(!cross_staged_one.ok && cross_staged_one.quad_count == 0)
+    testing::expect(table2 == t2_state_before && gens2[7] == 1 && occ2[7])
+
+    // R1-27 pure geometry origin invariance proof check (including large signed origins -500_000*64, +500_000*64).
+    let sample_rect = frame_arena::RectI32{
+        x: 112 * SUBPX_SCALE,
+        y: 80 * SUBPX_SCALE,
+        w: 288 * SUBPX_SCALE,
+        h: 288 * SUBPX_SCALE,
     }
     testing::expect(
         verify_viewport_origin_invariance(
@@ -180,8 +302,24 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
             -24 * SUBPX_SCALE,
         ),
     )
+    let large_ox: i32 = -500000 * SUBPX_SCALE
+    let large_oy: i32 = 500000 * SUBPX_SCALE
+    testing::expect(
+        verify_world_quad_origin_invariance(
+            112 * SUBPX_SCALE,
+            380 * SUBPX_SCALE,
+            24 * SUBPX_SCALE,
+            16 * SUBPX_SCALE,
+            60,
+            32,
+            32,
+            origin0_vp,
+            large_ox,
+            large_oy,
+        ),
+    )
 
-    // Stage frame at origin (0, 0).
+    // Stage frame at origin (0, 0) for phase 0 and phase 15.
     var arena0: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
     var staging0: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
     let staged0: StagedFrame = stage_ui_frame(
@@ -190,6 +328,7 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
         table_state,
         gens[0..],
         occupied[0..],
+        handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
         handle_epoch[0..],
@@ -208,6 +347,30 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
     testing::expect(staged0.quad_count == 64)
     testing::expect(staged0.bytes_used == ALIGN_METAL_256 + 64 * QUAD_STRIDE_BYTES)
     testing::expect(staged0.uniform_end == UNIFORM_HEADER_BYTES)
+
+    var arena0_p15: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
+    var staging0_p15: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
+    let staged0_p15: StagedFrame = stage_ui_frame(
+        mut arena0_p15,
+        mut staging0_p15,
+        table_state,
+        gens[0..],
+        occupied[0..],
+        handle_owner_id[0..],
+        handle_idx[0..],
+        handle_gen[0..],
+        handle_epoch[0..],
+        xs[0..],
+        ys[0..],
+        ws[0..],
+        hs[0..],
+        colors[0..],
+        flags[0..],
+        count,
+        origin0_vp,
+        15,
+    )
+    testing::expect(staged0_p15.ok && staged0_p15.quad_count == 64)
 
     // R2 Supplemental: fractional subpixel viewport dimensions MUST be rejected cleanly (never silently truncated!).
     let frac_small_vp = frame_arena::RectI32{ x: 0, y: 0, w: 32, h: VIEWPORT_H * SUBPX_SCALE }
@@ -230,6 +393,7 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
             table_state,
             gens[0..],
             occupied[0..],
+            handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
             handle_epoch[0..],
@@ -251,6 +415,7 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
             table_state,
             gens[0..],
             occupied[0..],
+            handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
             handle_epoch[0..],
@@ -272,6 +437,7 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
             table_state,
             gens[0..],
             occupied[0..],
+            handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
             handle_epoch[0..],
@@ -287,51 +453,6 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
         ).ok,
     )
 
-    // R1-27: Shift ALL widgets + viewport by nonzero origin (+128 px, +96 px) -> staged bytes MUST match origin (0, 0) byte-for-byte!
-    var xs_shifted: [64]i32 = [64]i32.filled(0)
-    var ys_shifted: [64]i32 = [64]i32.filled(0)
-    let ox_subpx: i32 = 128 * SUBPX_SCALE
-    let oy_subpx: i32 = 96 * SUBPX_SCALE
-    var wi: usize = 0
-    for wi < 64 {
-        xs_shifted[wi] = xs[wi] + ox_subpx
-        ys_shifted[wi] = ys[wi] + oy_subpx
-        wi += 1
-    }
-    let shifted_vp = frame_arena::RectI32{
-        x: ox_subpx,
-        y: oy_subpx,
-        w: VIEWPORT_W * SUBPX_SCALE,
-        h: VIEWPORT_H * SUBPX_SCALE,
-    }
-    var arena1: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
-    var staging1: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
-    let staged1: StagedFrame = stage_ui_frame(
-        mut arena1,
-        mut staging1,
-        table_state,
-        gens[0..],
-        occupied[0..],
-        handle_idx[0..],
-        handle_gen[0..],
-        handle_epoch[0..],
-        xs_shifted[0..],
-        ys_shifted[0..],
-        ws[0..],
-        hs[0..],
-        colors[0..],
-        flags[0..],
-        count,
-        shifted_vp,
-        0,
-    )
-    testing::expect(staged1 == staged0)
-    var bi: usize = 0
-    for bi < staged0.bytes_used {
-        testing::expect(staging1[bi] == staging0[bi])
-        bi += 1
-    }
-
     // Re-stage origin 0 cleanly so staging0 holds valid origin-0 bytes after fractional tests.
     let staged_ok: StagedFrame = stage_ui_frame(
         mut arena0,
@@ -339,6 +460,7 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
         table_state,
         gens[0..],
         occupied[0..],
+        handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
         handle_epoch[0..],
@@ -352,18 +474,92 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
         origin0_vp,
         0,
     )
-    testing::expect(staged_ok.ok && staged_ok.quad_count == 64)
+    testing::expect(staged_ok == staged0)
+
+    // R1-27: Shift ALL widgets + viewport by large signed origin (-500_000 * 64, +500_000 * 64)
+    // -> all 64/64 quads MUST project & stage byte-for-byte identically to origin (0, 0) on both phase 0 & phase 15!
+    var xs_large: [64]i32 = [64]i32.filled(0)
+    var ys_large: [64]i32 = [64]i32.filled(0)
+    var wi: usize = 0
+    for wi < 64 {
+        xs_large[wi] = xs[wi] + large_ox
+        ys_large[wi] = ys[wi] + large_oy
+        wi += 1
+    }
+    let large_vp = frame_arena::RectI32{
+        x: large_ox,
+        y: large_oy,
+        w: VIEWPORT_W * SUBPX_SCALE,
+        h: VIEWPORT_H * SUBPX_SCALE,
+    }
+    var arena_lg: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
+    var staging_lg: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
+    let staged_lg0: StagedFrame = stage_ui_frame(
+        mut arena_lg,
+        mut staging_lg,
+        table_state,
+        gens[0..],
+        occupied[0..],
+        handle_owner_id[0..],
+        handle_idx[0..],
+        handle_gen[0..],
+        handle_epoch[0..],
+        xs_large[0..],
+        ys_large[0..],
+        ws[0..],
+        hs[0..],
+        colors[0..],
+        flags[0..],
+        count,
+        large_vp,
+        0,
+    )
+    testing::expect(staged_lg0 == staged_ok && staged_lg0.quad_count == 64)
+    var bi: usize = 0
+    for bi < staged_ok.bytes_used {
+        testing::expect(staging_lg[bi] == staging0[bi])
+        bi += 1
+    }
+
+    let staged_lg15: StagedFrame = stage_ui_frame(
+        mut arena_lg,
+        mut staging_lg,
+        table_state,
+        gens[0..],
+        occupied[0..],
+        handle_owner_id[0..],
+        handle_idx[0..],
+        handle_gen[0..],
+        handle_epoch[0..],
+        xs_large[0..],
+        ys_large[0..],
+        ws[0..],
+        hs[0..],
+        colors[0..],
+        flags[0..],
+        count,
+        large_vp,
+        15,
+    )
+    testing::expect(staged_lg15 == staged0_p15 && staged_lg15.quad_count == 64)
+    var bi15: usize = 0
+    for bi15 < staged0_p15.bytes_used {
+        testing::expect(staging_lg[bi15] == staging0_p15[bi15])
+        bi15 += 1
+    }
 
     // Linear gpu_tokens happy path, abort path (slot conservation), and cross-ring rejection.
-    var ring: gpu_tokens::FrameRingState = gpu_tokens::FrameRingState.new(10)
-    var ring_other: gpu_tokens::FrameRingState = gpu_tokens::FrameRingState.new(20)
+    var ring_alloc: gpu_tokens::RingIdAllocator = gpu_tokens::RingIdAllocator.new()
+    var ring: gpu_tokens::FrameRingState = try ring_alloc->alloc_frame_ring()
+    var ring_other: gpu_tokens::FrameRingState = try ring_alloc->alloc_frame_ring()
     let r0: gpu_tokens::FrameCompletionReceipt = try submit_command_buffer(
         mut ring,
         staged_ok.quad_count,
         false,
     )
     testing::expect(
-        r0.ring_id == 10
+        r0.ring_id == ring.ring_id
+        && r0.epoch == 1
         && r0.slot == 0
         && r0.gen == 1
         && r0.draw_calls == 1
@@ -388,7 +584,8 @@ test "pure UI pipeline: R1-27 nonzero viewport origin invariance, fractional vie
     testing::expect(cross_err.error == gpu_tokens::GpuError.InvalidToken)
     testing::expect(ring.is_slot_busy(0))
     try ring->complete_frame(r0)
-    testing::expect(ring.in_flight_count() == 0)
+    try ring_other->complete_frame(r_other)
+    testing::expect(ring.in_flight_count() == 0 && ring_other.in_flight_count() == 0)
 }
 
 test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation phases, R1-27 nonzero viewport origin, and R1-28 failure guards" {
@@ -403,10 +600,12 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
     let gpu_name: String = ctx.device_name(mut max_ws)
     testing::expect(gpu_name.len() > 0 && max_ws > 0)
 
-    var table_state: slot_arena::SlotTableState = slot_arena::SlotTableState.new(33)
+    var owner_alloc: slot_arena::OwnerIdAllocator = slot_arena::OwnerIdAllocator.new()
+    var table_state: slot_arena::SlotTableState = try owner_alloc->alloc_table_state()
     var gens: [64]u32 = [64]u32.filled(0)
     var occupied: [64]bool = [64]bool.filled(false)
     var next_free: [64]u32 = [64]u32.filled(0)
+    var handle_owner_id: [64]u64 = [64]u64.filled(0)
     var handle_idx: [64]u32 = [64]u32.filled(0)
     var handle_gen: [64]u32 = [64]u32.filled(0)
     var handle_epoch: [64]u64 = [64]u64.filled(0)
@@ -422,6 +621,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         mut gens[0..],
         mut occupied[0..],
         mut next_free[0..],
+        mut handle_owner_id[0..],
         mut handle_idx[0..],
         mut handle_gen[0..],
         mut handle_epoch[0..],
@@ -436,9 +636,11 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
 
     var arena: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
     var staging: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
-    var ring: gpu_tokens::FrameRingState = gpu_tokens::FrameRingState.new(99)
+    var ring_alloc: gpu_tokens::RingIdAllocator = gpu_tokens::RingIdAllocator.new()
+    var ring: gpu_tokens::FrameRingState = try ring_alloc->alloc_frame_ring()
     let empty_rec = gpu_tokens::FrameCompletionReceipt{
         ring_id: 0,
+        epoch: 0,
         frame_seq: 0,
         slot: 0,
         gen: 0,
@@ -468,6 +670,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
             table_state,
             gens[0..],
             occupied[0..],
+            handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
             handle_epoch[0..],
@@ -517,6 +720,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
         handle_epoch[0..],
@@ -554,18 +758,21 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         && pixel_rgba_matches(rep0.px_tile0_edge, CLEAR_RGBA, 1),
     )
 
-    // R1-27 Live GPU verification: render scene shifted by nonzero viewport origin (128, 96) -> MUST match origin-0 checksum & pixels!
+    // R1-27 Live GPU verification: render scene shifted by large signed viewport origin
+    // (-500_000 * 64, +500_000 * 64) -> all 64/64 quads MUST project & render identically to origin (0, 0)!
+    let gpu_large_ox: i32 = -500000 * SUBPX_SCALE
+    let gpu_large_oy: i32 = 500000 * SUBPX_SCALE
     var xs_sh: [64]i32 = [64]i32.filled(0)
     var ys_sh: [64]i32 = [64]i32.filled(0)
     var si: usize = 0
     for si < 64 {
-        xs_sh[si] = xs[si] + 128 * SUBPX_SCALE
-        ys_sh[si] = ys[si] + 96 * SUBPX_SCALE
+        xs_sh[si] = xs[si] + gpu_large_ox
+        ys_sh[si] = ys[si] + gpu_large_oy
         si += 1
     }
     let vp_shifted = frame_arena::RectI32{
-        x: 128 * SUBPX_SCALE,
-        y: 96 * SUBPX_SCALE,
+        x: gpu_large_ox,
+        y: gpu_large_oy,
         w: VIEWPORT_W * SUBPX_SCALE,
         h: VIEWPORT_H * SUBPX_SCALE,
     }
@@ -575,6 +782,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
         handle_epoch[0..],
@@ -588,7 +796,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         vp_shifted,
         0,
     )
-    testing::expect(s_sh.ok)
+    testing::expect(s_sh.ok && s_sh.quad_count == 64)
     let r_sh: gpu_tokens::FrameCompletionReceipt = try submit_command_buffer(
         mut ring,
         s_sh.quad_count,
@@ -605,7 +813,12 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
     )
     try ring->complete_frame(r_sh)
     let rep_sh: PhaseVerifyReport = ctx->verify_rendered_phase(0)
-    testing::expect(rep_sh.ok && rep_sh.checksum == rep0.checksum)
+    testing::expect(
+        rep_sh.ok
+        && rep_sh.tiles_verified == 60
+        && rep_sh.gaps_verified == 15
+        && rep_sh.checksum == rep0.checksum,
+    )
     testing::expect(
         rep_sh.px_pill_clear == rep0.px_pill_clear
         && rep_sh.px_pill_overlap == rep0.px_pill_overlap,
@@ -618,6 +831,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
         handle_epoch[0..],
@@ -655,9 +869,54 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
     testing::expect(rep15.px_tile0_edge != rep0.px_tile0_edge)
     testing::expect(pixel_rgba_matches(rep15.px_tile0_edge, expected_tile_color(0), 1))
 
+    // R1-27 Live GPU verification at Phase 15 (animated shift_x active) with large origin -> identical to origin (0, 0) Phase 15!
+    let s_sh15: StagedFrame = stage_ui_frame(
+        mut arena,
+        mut staging,
+        table_state,
+        gens[0..],
+        occupied[0..],
+        handle_owner_id[0..],
+        handle_idx[0..],
+        handle_gen[0..],
+        handle_epoch[0..],
+        xs_sh[0..],
+        ys_sh[0..],
+        ws[0..],
+        hs[0..],
+        colors[0..],
+        flags[0..],
+        count,
+        vp_shifted,
+        15,
+    )
+    testing::expect(s_sh15.ok && s_sh15.quad_count == 64)
+    let r_sh15: gpu_tokens::FrameCompletionReceipt = try submit_command_buffer(
+        mut ring,
+        s_sh15.quad_count,
+        false,
+    )
+    try ctx->render_frame(
+        r_sh15.slot,
+        staging,
+        s_sh15.bytes_used,
+        s_sh15.uniform_offset,
+        s_sh15.quad_offset,
+        s_sh15.quad_count,
+        true,
+    )
+    try ring->complete_frame(r_sh15)
+    let rep_sh15: PhaseVerifyReport = ctx->verify_rendered_phase(15)
+    testing::expect(
+        rep_sh15.ok
+        && rep_sh15.tiles_verified == 60
+        && rep_sh15.gaps_verified == 15
+        && rep_sh15.checksum == rep15.checksum,
+    )
+
     // R2-09 negative sensitivity check: dropping a single dashboard tile (widget 33 = tile 30) MUST fail verification!
     let drop_h = slot_arena::SlotHandle{
-        owner_id: table_state.owner_id,
+        owner_id: handle_owner_id[33],
         epoch: handle_epoch[33],
         index: handle_idx[33],
         gen: handle_gen[33],
@@ -671,6 +930,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
         handle_epoch[0..],

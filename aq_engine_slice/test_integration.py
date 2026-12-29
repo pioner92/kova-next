@@ -35,17 +35,13 @@ AQ_CLI_BIN = LANG_ROOT / "aq_cli" / "kova-out" / "release" / "aq_cli"
 KPROVE_BIN = Path(
     os.environ.get(
         "KPROVE",
-        "/tmp/aq_r1r2_bin/kprove"
-        if Path("/tmp/aq_r1r2_bin/kprove").is_file()
-        else str(LANG_ROOT / "kprove" / "kova-out" / "release" / "kprove"),
+        str(LANG_ROOT / "kprove" / "kova-out" / "release" / "kprove"),
     )
 )
 KOVA_PROVED_BIN = Path(
     os.environ.get(
         "KOVA_PROVED",
-        "/tmp/aq_r1r2_bin/kova_proved"
-        if Path("/tmp/aq_r1r2_bin/kova_proved").is_file()
-        else str(LANG_ROOT / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
+        str(LANG_ROOT / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
     )
 )
 CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", str(PKG_DIR / "aq_engine_slice.kproof")))

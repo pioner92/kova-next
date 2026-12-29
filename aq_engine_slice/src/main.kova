@@ -198,6 +198,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         lifecycle: init_background_lifecycle(mono_started_ms),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store_res,
@@ -213,6 +214,8 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         net_write_stderr("error: failed to reconcile interrupted executions on startup\n")
         return 1
     }
+    // 2c. Hydrate clamped CLOCK_MONOTONIC retry deadlines for any surviving queued retries (R4-08).
+    rt->hydrate_persisted_queue_retry_deadlines()
 
     // 3. Write 0600 instance.json atomically for native aq_cli discovery.
     let inst_json: String = rt.format_instance_json()
@@ -232,6 +235,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             rt.active_procs.len() > 0
             || rt.queue_retry_deadlines.len() > 0
             || rt.has_pending_finalizations()
+            || rt.has_pending_retry_persists()
         ) {
             poll_ms = 20
         } else {

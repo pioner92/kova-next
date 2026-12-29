@@ -64,7 +64,7 @@ EOF
 CACHE_DIR="$TMP/shared_cache"
 mkdir -p "$CACHE_DIR"
 
-if git -C "$LANG_ROOT" cat-file -e 5076129^{commit} 2>/dev/null; then
+if [[ "${KPROVE_VIR6_FORCE_ARCHIVE:-0}" != "1" ]] && git -C "$LANG_ROOT" cat-file -e 5076129^{commit} 2>/dev/null; then
   WT_A="$TMP/wt_5076129"
   git -C "$LANG_ROOT" worktree add --detach "$WT_A" 5076129 >/dev/null 2>&1
   (
@@ -92,20 +92,28 @@ assert b2["stats"]["fn_cache_hits"] == 2, f"expected 2 hits on B2, got {b2['stat
 assert b2["stats"]["fn_cache_misses"] == 0, f"expected 0 misses on B2, got {b2['stats']}"
 PY
 else
-  # Fallback when 5076129 is unavailable (source archive / shallow clone):
-  # dynamically inspect current FN_CACHE_SCHEMA & KPROVE_PROVER_SEMANTICS and test old-schema rejection.
+  # Fallback when 5076129 is unavailable (source archive / shallow clone / KPROVE_VIR6_FORCE_ARCHIVE=1):
+  # Dump the COMPLETE fn_modular_key preimages (fn_cache.kova:363-377), verify unmodified
+  # preimages hit the cache (positive control), and verify fixtures differing ONLY in
+  # FN_CACHE_SCHEMA or KPROVE_PROVER_SEMANTICS are strictly rejected (0 hits / 2 misses).
   CUR_FN_SCHEMA="$(sed -n 's/^pub const FN_CACHE_SCHEMA: String = "\(.*\)"$/\1/p' "$ROOT/src/fn_cache.kova" | head -n 1)"
   CUR_SEMANTICS="$(sed -n 's/^pub const KPROVE_PROVER_SEMANTICS: String = "\(.*\)"$/\1/p' "$ROOT/src/cert.kova" | head -n 1)"
-  mkdir -p "$CACHE_DIR/fn_verdicts"
-  python3 - "$CUR_FN_SCHEMA" "$CUR_SEMANTICS" "$ROOT/src/fn_cache.kova" "$CACHE_DIR/fn_verdicts" <<'PY'
-import hashlib, os, re, sys
-fn_schema, semantics, fn_cache_src, verdicts_dir = sys.argv[1:5]
+  CTRL_CACHE_DIR="$TMP/control_cache"
+  mkdir -p "$CACHE_DIR/fn_verdicts" "$CTRL_CACHE_DIR/fn_verdicts"
+  FN_KEYS_JSON="$(KPROVE_CACHE_DIR="$CACHE_DIR" "$KPROVE" --dump-fn-keys "$TMP/cache_prov.kova")"
+  python3 - "$CUR_FN_SCHEMA" "$CUR_SEMANTICS" "$ROOT/src/fn_cache.kova" "$FN_KEYS_JSON" "$CACHE_DIR/fn_verdicts" "$CTRL_CACHE_DIR/fn_verdicts" <<'PY'
+import hashlib, json, os, re, sys
+fn_schema, semantics, fn_cache_src, keys_json, verdicts_dir, ctrl_dir = sys.argv[1:7]
 m_fn = re.fullmatch(r"kprove-fn-v(\d+)", fn_schema)
 m_sem = re.fullmatch(r"direct-vir-v(\d+)", semantics)
 assert m_fn and int(m_fn.group(1)) > 5, f"unexpected FN_CACHE_SCHEMA={fn_schema!r}"
 assert m_sem and int(m_sem.group(1)) >= 1, f"unexpected KPROVE_PROVER_SEMANTICS={semantics!r}"
 src_text = open(fn_cache_src, "r", encoding="utf-8").read()
 assert "${FN_CACHE_SCHEMA}" in src_text and "${KPROVE_PROVER_SEMANTICS}" in src_text, "fn_cache.kova must hash both schema and prover semantics"
+
+entries = json.loads(keys_json)
+assert sorted(e["fn"] for e in entries) == ["max2", "min2"], entries
+
 cur_fn_ver = int(m_fn.group(1))
 cur_sem_ver = int(m_sem.group(1))
 old_schemas = {
@@ -114,22 +122,56 @@ old_schemas = {
 }
 if cur_sem_ver > 1:
     old_schemas.add((fn_schema, f"direct-vir-v{cur_sem_ver - 1}"))
-for old_fn, old_sem in old_schemas:
-    for tag in ("max2", "min2"):
-        fake_key = hashlib.sha256(f"{old_fn}\nPROVER:{old_sem}\n{tag}\n".encode()).hexdigest()
-        with open(os.path.join(verdicts_dir, f"{fake_key}.v1"), "w", encoding="utf-8") as fh:
+
+required_prefixes = (
+    "KOVA:", "TARGET:", "SOLVER:", "Z3:", "CVC5:", "TO:", "TYPES:", "SELF_SIG:", "SELF_SRC:", "END_SELF"
+)
+
+for e in entries:
+    pre = e["preimage"]
+    key = e["key"]
+    assert hashlib.sha256(pre.encode("utf-8")).hexdigest() == key, f"preimage digest mismatch for {e['fn']}"
+    first_nl = pre.index("\n")
+    second_nl = pre.index("\n", first_nl + 1)
+    assert pre[:first_nl] == fn_schema, f"line 0 mismatch: {pre[:first_nl]!r}"
+    assert pre[first_nl + 1:second_nl] == f"PROVER:{semantics}", f"line 1 mismatch: {pre[first_nl+1:second_nl]!r}"
+    rest = pre[second_nl + 1:]
+    for req in required_prefixes:
+        assert req in rest, f"complete fn_modular_key preimage missing {req!r}"
+
+    # Positive control: exact complete current-version key MUST hit the fn cache.
+    with open(os.path.join(ctrl_dir, f"{key}.v1"), "w", encoding="utf-8") as fh:
+        fh.write("PROVED_OK\n777\n")
+
+    # Negative fixtures: COMPLETE fn_modular_key preimage differing ONLY in version prefix lines.
+    for old_fn, old_sem in old_schemas:
+        old_pre = f"{old_fn}\nPROVER:{old_sem}\n{rest}"
+        old_key = hashlib.sha256(old_pre.encode("utf-8")).hexdigest()
+        assert old_key != key
+        with open(os.path.join(verdicts_dir, f"{old_key}.v1"), "w", encoding="utf-8") as fh:
             fh.write("PROVED_OK\n999\n")
 PY
+  OUT_CTRL="$(KPROVE_CACHE_DIR="$CTRL_CACHE_DIR" "$KPROVE" --json --stats "$TMP/cache_prov.kova")"
   OUT_B1="$(KPROVE_CACHE_DIR="$CACHE_DIR" "$KPROVE" --json --stats "$TMP/cache_prov.kova")"
   OUT_B2="$(KPROVE_CACHE_DIR="$CACHE_DIR" "$KPROVE" --json --stats "$TMP/cache_prov.kova")"
-  python3 - "$OUT_B1" "$OUT_B2" "$CUR_FN_SCHEMA" "$CUR_SEMANTICS" <<'PY' && pass "VIR6-001: archive-mode dynamic schema check ($CUR_FN_SCHEMA + $CUR_SEMANTICS) rejects old-schema cache (0 hits / 2 misses on B1, 2 hits / 0 misses on B2)" || fail "VIR6-001: archive-mode schema check failed ($CUR_FN_SCHEMA + $CUR_SEMANTICS)"
-import json, sys
-b1 = json.loads(sys.argv[1])
-b2 = json.loads(sys.argv[2])
+  python3 - "$OUT_CTRL" "$OUT_B1" "$OUT_B2" "$FN_KEYS_JSON" "$CACHE_DIR/fn_verdicts" <<'PY' && pass "VIR6-001: archive-mode full-preimage schema check ($CUR_FN_SCHEMA + $CUR_SEMANTICS) hits positive control (2/2) and rejects version-only old fixtures (0 hits / 2 misses on B1, 2 hits / 0 misses on B2)" || fail "VIR6-001: archive-mode full-preimage schema check failed ($CUR_FN_SCHEMA + $CUR_SEMANTICS)"
+import json, os, sys
+ctrl = json.loads(sys.argv[1])
+b1 = json.loads(sys.argv[2])
+b2 = json.loads(sys.argv[3])
+entries = json.loads(sys.argv[4])
+verdicts_dir = sys.argv[5]
+assert ctrl["exit_code"] == 0, ctrl
+assert ctrl["stats"]["fn_cache_hits"] == 2, f"positive control expected 2 hits, got {ctrl['stats']}"
+assert ctrl["stats"]["fn_cache_misses"] == 0, f"positive control expected 0 misses, got {ctrl['stats']}"
+assert all(r["vcs_checked"] == 777 for r in ctrl["results"]), ctrl["results"]
 assert b1["exit_code"] == 0, b1
 assert b2["exit_code"] == 0, b2
 assert b1["stats"]["fn_cache_hits"] == 0, f"expected 0 hits on B1, got {b1['stats']}"
 assert b1["stats"]["fn_cache_misses"] == 2, f"expected 2 misses on B1, got {b1['stats']}"
+assert all(r["vcs_checked"] != 999 for r in b1["results"]), b1["results"]
+for e in entries:
+    assert os.path.isfile(os.path.join(verdicts_dir, f"{e['key']}.v1")), f"missing live cache key {e['key']}"
 assert b2["stats"]["fn_cache_hits"] == 2, f"expected 2 hits on B2, got {b2['stats']}"
 assert b2["stats"]["fn_cache_misses"] == 0, f"expected 0 misses on B2, got {b2['stats']}"
 PY

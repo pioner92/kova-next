@@ -39,24 +39,21 @@ from pathlib import Path
 
 
 PKG_DIR = Path(__file__).resolve().parent
+LANG_ROOT = PKG_DIR.parent
 DEFAULT_ENGINE_BIN = PKG_DIR / "kova-out" / "release" / "aq_engine_slice"
 KPROVE_BIN = Path(
     os.environ.get(
         "KPROVE",
-        "/tmp/aq_r1r2_bin/kprove"
-        if Path("/tmp/aq_r1r2_bin/kprove").is_file()
-        else "/tmp/aq_s12_bin/kprove",
+        str(LANG_ROOT / "kprove" / "kova-out" / "release" / "kprove"),
     )
 )
 KOVA_PROVED_BIN = Path(
     os.environ.get(
         "KOVA_PROVED",
-        "/tmp/aq_r1r2_bin/kova_proved"
-        if Path("/tmp/aq_r1r2_bin/kova_proved").is_file()
-        else "/tmp/aq_s12_bin/kova_proved",
+        str(LANG_ROOT / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
     )
 )
-CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", "/tmp/aq_eng_r1r2.kproof"))
+CERT_PATH = Path(os.environ.get("KOVA_PROVED_CERT", str(PKG_DIR / "aq_engine_slice.kproof")))
 
 
 def resolve_engine_bin() -> Path:
@@ -381,8 +378,9 @@ def summarize_ms(samples: list[float]) -> tuple[float, float, float]:
 
 
 def measure_rebuild_benchmarks_ms() -> tuple[float, float]:
-    """Measures warm no-op build vs genuine 1-file post-edit rebuild (`handlers_v4.kova`) inside an
-    isolated temp copy (R1-29: zero touch/mtime tricks; asserts compiled binary bytes change!).
+    """Measures warm no-op build vs freshly-certified genuine 1-file post-edit rebuild
+    (`handlers_v4.kova`) inside an isolated temp copy (R1-29: zero touch/mtime tricks; reseals a
+    fresh `kprove` cert outside the timed build and asserts `rejected_or_stale=0` + distinct binary).
     """
     if not KOVA_PROVED_BIN.is_file() or not KPROVE_BIN.is_file():
         return -1.0, -1.0
@@ -402,50 +400,51 @@ def measure_rebuild_benchmarks_ms() -> tuple[float, float]:
         (pkg_copy / "kova.toml").write_text(toml, encoding="utf-8")
 
         out_tmp = tmp_root / "out"
-        cert_tmp = tmp_root / "bench.kproof"
-        res_k = subprocess.run(
+        cert0 = tmp_root / "bench0.kproof"
+        cert1 = tmp_root / "bench1.kproof"
+        res_k0 = subprocess.run(
             [
                 str(KPROVE_BIN),
                 "--package",
                 "--solver=both",
                 "--audit-callers",
-                f"--emit-proof-cert={cert_tmp}",
+                f"--emit-proof-cert={cert0}",
                 str(pkg_copy),
             ],
             capture_output=True,
             text=True,
             timeout=120,
         )
-        assert res_k.returncode == 0, f"kprove bench cert failed: {res_k.stdout}\n{res_k.stderr}"
+        assert res_k0.returncode == 0, f"kprove bench cert0 failed: {res_k0.stdout}\n{res_k0.stderr}"
 
-        env = os.environ.copy()
-        env["KOVA_PROVED_CERT"] = str(cert_tmp)
+        env0 = os.environ.copy()
+        env0["KOVA_PROVED_CERT"] = str(cert0)
         # Prime cache in out_tmp
         res0 = subprocess.run(
             [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(pkg_copy)],
             capture_output=True,
             text=True,
-            env=env,
+            env=env0,
             timeout=120,
         )
         assert res0.returncode == 0, f"prime build failed: {res0.stderr}"
         out_bin = out_tmp / "aq_engine_slice"
         h_prime = hashlib.sha256(out_bin.read_bytes()).hexdigest()
 
-        # 1. Warm no-op build (0 bytes modified)
+        # 1. Warm no-op build (0 bytes modified, freshly verified cert0)
         t0 = time.perf_counter_ns()
         res_noop = subprocess.run(
             [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(pkg_copy)],
             capture_output=True,
             text=True,
-            env=env,
+            env=env0,
             timeout=120,
         )
         warm_noop_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
         assert res_noop.returncode == 0, f"warm no-op build failed: {res_noop.stderr}"
         assert hashlib.sha256(out_bin.read_bytes()).hexdigest() == h_prime
 
-        # 2. Genuine semantic + byte edit in src/handlers_v4.kova
+        # 2. Genuine semantic + byte edit in src/handlers_v4.kova + reseal fresh cert1 outside timing
         target_src = pkg_copy / "src" / "handlers_v4.kova"
         orig_txt = target_src.read_text(encoding="utf-8")
         assert '"agent not found"' in orig_txt
@@ -453,16 +452,45 @@ def measure_rebuild_benchmarks_ms() -> tuple[float, float]:
             orig_txt.replace('"agent not found"', '"agent is absent"', 1),
             encoding="utf-8",
         )
+        res_k1 = subprocess.run(
+            [
+                str(KPROVE_BIN),
+                "--package",
+                "--solver=both",
+                "--audit-callers",
+                f"--emit-proof-cert={cert1}",
+                str(pkg_copy),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res_k1.returncode == 0, f"kprove bench cert1 failed: {res_k1.stdout}\n{res_k1.stderr}"
+
+        env1 = os.environ.copy()
+        env1["KOVA_PROVED_CERT"] = str(cert1)
+        env1["KOVA_PROVED_LOG"] = "1"
         t1 = time.perf_counter_ns()
         res_edit = subprocess.run(
             [str(KOVA_PROVED_BIN), "build", "--release", f"--out-dir={out_tmp}", str(pkg_copy)],
             capture_output=True,
             text=True,
-            env=env,
+            env=env1,
             timeout=120,
         )
         real_edit_ms = (time.perf_counter_ns() - t1) / 1_000_000.0
         assert res_edit.returncode == 0, f"real-edit rebuild failed: {res_edit.stderr}"
+        verified_cnt = sum(
+            1 for ln in res_edit.stderr.splitlines() if "kova-proved: verified cert for " in ln
+        )
+        stale_cnt = sum(
+            1
+            for ln in res_edit.stderr.splitlines()
+            if ("STALE" in ln or "MEMBERSHIP MISMATCH" in ln or "rejecting cert" in ln)
+        )
+        assert verified_cnt >= 100 and stale_cnt == 0, (
+            f"post-edit cert verification failed: verified={verified_cnt} rejected_or_stale={stale_cnt}\n{res_edit.stderr}"
+        )
         assert hashlib.sha256(out_bin.read_bytes()).hexdigest() != h_prime
         return warm_noop_ms, real_edit_ms
 
@@ -996,21 +1024,22 @@ def main() -> int:
                 headers={"Authorization": f"Bearer {child_tok}"},
                 body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aq_status","arguments":{}}}',
             )
+            time.sleep(0.15)
             sc_q_after, _, b_q_after = raw_http_request(port, "GET", f"/v1/agents/{crash_agent_id}/queue")
             q_after_items = json.loads(b_q_after.decode("utf-8"))["items"]
             q_by_src = {it["source_id"]: it for it in q_after_items}
             check(
-                "5. Abrupt SIGKILL -> turn=unknown_outcome (NEVER completed), MCP token 403, queue item 1=unknown_outcome & item 2 safely paused as queued",
+                "5. Abrupt SIGKILL -> turn=unknown_outcome (NEVER completed), MCP token 403, queue item 1=unknown_outcome & item 2 explicitly paused",
                 fin_c is not None
                 and det_c["turn"]["state"] == "unknown_outcome"
                 and sc_post_mcp == 403
                 and sc_q_after == 200
                 and q_by_src["crash-1"]["status"] == "unknown_outcome"
-                and q_by_src["crash-2"]["status"] == "queued"
+                and q_by_src["crash-2"]["status"] == "paused"
                 and count_zombies(proc.pid) == 0,
                 f"turn={det_c['turn']['state']} mcp={sc_post_mcp} q={q_by_src}",
             )
-            # Clean up queued crash-2 item so pending queue count returns to 0 before stop checks
+            # Clean up paused crash-2 item so pending queue count returns to 0 before stop checks
             sc_del_c2, _, _ = raw_http_request(
                 port,
                 "DELETE",
@@ -1716,10 +1745,25 @@ sys.stdout.flush()
                     retry_done = True
                     break
                 time.sleep(0.05)
+            # Verify R4-06 directly in SQLite: completed retried item cleared retry_after_ms=0 & last_error=''!
+            db_r_conn = sqlite3.connect(str(v3_db))
+            db_r_row = db_r_conn.execute(
+                "SELECT status, retry_count, retry_after_ms, last_error FROM agent_queue WHERE agent_id = ? AND source_id = 'live-retry-1'",
+                (ag_retry_id,),
+            ).fetchone()
+            db_r_conn.close()
             check(
-                "11e. R1-07 temporarily saturated supervisor (429) retries automatically via poll() & completes queued work",
-                retry_done and q_retry_items[0].get("retry_count", 0) >= 1,
-                f"items={q_retry_items}",
+                "11e. R1-07 + R4-06 temporarily saturated supervisor (429) retries via poll(), completes & clears DB retry_after_ms/last_error",
+                retry_done
+                and q_retry_items[0].get("retry_count", 0) >= 1
+                and q_retry_items[0].get("retry_after_ms") == 0
+                and q_retry_items[0].get("last_error") == ""
+                and db_r_row is not None
+                and db_r_row[0] == "completed"
+                and db_r_row[1] >= 1
+                and db_r_row[2] == 0
+                and db_r_row[3] == "",
+                f"items={q_retry_items} db_row={db_r_row}",
             )
 
             # 11f. R1-10: generate >250 durable events and verify live SSE ?live=1&after_seq=0

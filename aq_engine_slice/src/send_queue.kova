@@ -20,6 +20,12 @@ pub enum QueueSpawnFailAction implements std::Equality {
     FailPermanent,
 }
 
+pub enum SpawnAttemptKind implements std::Equality {
+    Started,
+    DefinitePreExecFailure,
+    UncertainPostLaunchOutcome,
+}
+
 pub struct QueueRetryDecision implements std::Equality {
     pub action: QueueSpawnFailAction,
     pub next_retry_count: u32,
@@ -33,6 +39,7 @@ pub enum QueueDeliveryMode implements std::Equality {
 
 pub enum QueueItemStatus implements std::Equality {
     Queued,
+    Paused,
     Running,
     Completed,
     Failed,
@@ -207,7 +214,7 @@ pub fn (m: QueueDeliveryMode).delivery_mode_name() String {
 //@ ensures result <==> (s == QueueItemStatus.Completed || s == QueueItemStatus.Failed || s == QueueItemStatus.UnknownOutcome || s == QueueItemStatus.Cancelled)
 pub fn (s: QueueItemStatus).is_queue_terminal() bool {
     match s {
-        QueueItemStatus.Queued, QueueItemStatus.Running => return false
+        QueueItemStatus.Queued, QueueItemStatus.Paused, QueueItemStatus.Running => return false
         _ => return true
     }
 }
@@ -219,6 +226,7 @@ pub fn (s: QueueItemStatus).is_queue_terminal() bool {
 pub fn (s: QueueItemStatus).queue_status_name() String {
     match s {
         QueueItemStatus.Queued => return "queued"
+        QueueItemStatus.Paused => return "paused"
         QueueItemStatus.Running => return "running"
         QueueItemStatus.Completed => return "completed"
         QueueItemStatus.Failed => return "failed"
@@ -238,6 +246,9 @@ pub fn parse_queue_status(bs: []u8) ?QueueItemStatus {
     }
     if eq_exact_range(bs, 0, n, "queued".bytes()) {
         return QueueItemStatus.Queued
+    }
+    if eq_exact_range(bs, 0, n, "paused".bytes()) {
+        return QueueItemStatus.Paused
     }
     if eq_exact_range(bs, 0, n, "running".bytes()) {
         return QueueItemStatus.Running
@@ -305,22 +316,22 @@ pub fn decide_queue_enqueue(
     return QueueEnqueueVerdict.EnqueueNew
 }
 
-/// Queue item cancellation guard: ONLY `Queued` items may be cancelled.
+/// Queue item cancellation guard: ONLY `Queued` or crash-`Paused` items may be cancelled.
 /// Running or already terminal (`Completed`, `Failed`, `UnknownOutcome`, `Cancelled`) items return 409.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures !found ==> result == QueueCancelVerdict.DenyNotFound
-//@ ensures (found && status == QueueItemStatus.Queued) ==> result == QueueCancelVerdict.AllowCancel
+//@ ensures (found && (status == QueueItemStatus.Queued || status == QueueItemStatus.Paused)) ==> result == QueueCancelVerdict.AllowCancel
 //@ ensures (found && status == QueueItemStatus.Running) ==> result == QueueCancelVerdict.DenyAlreadyRunning
 //@ ensures (found && status.is_queue_terminal()) ==> result == QueueCancelVerdict.DenyAlreadyTerminal
-//@ ensures (result == QueueCancelVerdict.AllowCancel) <==> (found && status == QueueItemStatus.Queued)
+//@ ensures (result == QueueCancelVerdict.AllowCancel) <==> (found && (status == QueueItemStatus.Queued || status == QueueItemStatus.Paused))
 pub fn decide_queue_cancel(found: bool, status: QueueItemStatus) QueueCancelVerdict {
     if !found {
         return QueueCancelVerdict.DenyNotFound
     }
     match status {
-        QueueItemStatus.Queued => return QueueCancelVerdict.AllowCancel
+        QueueItemStatus.Queued, QueueItemStatus.Paused => return QueueCancelVerdict.AllowCancel
         QueueItemStatus.Running => return QueueCancelVerdict.DenyAlreadyRunning
         _ => return QueueCancelVerdict.DenyAlreadyTerminal
     }
@@ -463,11 +474,11 @@ pub fn (m: mut AgentQueueMachine)->on_turn_finished(clean_completed: bool) bool 
     return clean_completed && m.queued_count > 0
 }
 
-/// Cancels a queued item in the agent queue machine if permitted by `decide_queue_cancel`.
+/// Cancels a queued or paused item in the agent queue machine if permitted by `decide_queue_cancel`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (result == QueueCancelVerdict.AllowCancel) <==> (found && status == QueueItemStatus.Queued)
+//@ ensures (result == QueueCancelVerdict.AllowCancel) <==> (found && (status == QueueItemStatus.Queued || status == QueueItemStatus.Paused))
 //@ ensures (result != QueueCancelVerdict.AllowCancel) ==> m.queued_count == old(m.queued_count)
 //@ ensures (old(m.active_count) <= 1) ==> m.active_count <= 1
 //@ ensures (old(m.queued_count) <= old(m.max_cap)) ==> m.queued_count <= m.max_cap
@@ -542,7 +553,7 @@ pub struct EngineLifecycleSnapshot implements std::Equality {
     pub phase: aq_core::EnginePhase,
     pub background_mode: bool,
     pub idle_grace_secs: u64,
-    pub grace_deadline_ms: ?u64,
+    pub grace_deadline_mono_ms: ?u64,
     pub connected_clients: u32,
     pub active_executions: u32,
     pub queued_tasks: u32,
@@ -571,8 +582,8 @@ pub struct LifecycleStopDecision implements std::Equality {
 fn (snap: EngineLifecycleSnapshot).to_valid_lifecycle_state() aq_core::LifecycleState {
     if snap.phase == aq_core::EnginePhase.GraceShutdown {
         let dl: u64
-        if snap.grace_deadline_ms != null {
-            dl = snap.grace_deadline_ms
+        if snap.grace_deadline_mono_ms != null {
+            dl = snap.grace_deadline_mono_ms
         } else {
             dl = 0
         }
@@ -619,7 +630,7 @@ pub fn lifecycle_init_background(idle_grace_secs: u64, now_ms: u64) EngineLifecy
         phase: aq_core::EnginePhase.Running,
         background_mode: lc.background_mode,
         idle_grace_secs: lc.idle_grace_secs,
-        grace_deadline_ms: null,
+        grace_deadline_mono_ms: null,
         connected_clients: lc.connected_clients,
         active_executions: lc.active_executions,
         queued_tasks: lc.queued_tasks,
@@ -644,7 +655,7 @@ pub fn (snap: EngineLifecycleSnapshot).lifecycle_step_client_connect() EngineLif
         phase: lc.phase,
         background_mode: lc.background_mode,
         idle_grace_secs: lc.idle_grace_secs,
-        grace_deadline_ms: lc.grace_deadline_ms,
+        grace_deadline_mono_ms: lc.grace_deadline_ms,
         connected_clients: lc.connected_clients,
         active_executions: lc.active_executions,
         queued_tasks: lc.queued_tasks,
@@ -671,7 +682,7 @@ pub fn (snap: EngineLifecycleSnapshot).lifecycle_step_client_disconnect(
         phase: lc.phase,
         background_mode: lc.background_mode,
         idle_grace_secs: lc.idle_grace_secs,
-        grace_deadline_ms: lc.grace_deadline_ms,
+        grace_deadline_mono_ms: lc.grace_deadline_ms,
         connected_clients: lc.connected_clients,
         active_executions: lc.active_executions,
         queued_tasks: lc.queued_tasks,
@@ -696,7 +707,7 @@ pub fn (snap: EngineLifecycleSnapshot).lifecycle_update_work_counts(
         phase: lc.phase,
         background_mode: lc.background_mode,
         idle_grace_secs: lc.idle_grace_secs,
-        grace_deadline_ms: lc.grace_deadline_ms,
+        grace_deadline_mono_ms: lc.grace_deadline_ms,
         connected_clients: lc.connected_clients,
         active_executions: lc.active_executions,
         queued_tasks: lc.queued_tasks,
@@ -705,16 +716,59 @@ pub fn (snap: EngineLifecycleSnapshot).lifecycle_update_work_counts(
     }
 }
 
-/// Only confirmed not-started `Queued` items are eligible for pre-exec spawn retry (R1-07).
-/// `UnknownOutcome` and all other terminal/running states are NEVER retried.
+/// Only confirmed not-started `Queued` items are eligible for pre-exec spawn retry (R1-07/R4-04).
+/// `Paused`, `UnknownOutcome`, and all terminal/running states are NEVER retried.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures result <==> status == QueueItemStatus.Queued
+//@ ensures status == QueueItemStatus.Paused ==> !result
 //@ ensures status == QueueItemStatus.UnknownOutcome ==> !result
 //@ ensures status.is_queue_terminal() ==> !result
 pub fn (status: QueueItemStatus).can_retry_not_started_spawn() bool {
     return status == QueueItemStatus.Queued
+}
+
+/// Only a confirmed pre-exec failure (`DefinitePreExecFailure`) may enter the retry/fail path.
+/// Post-launch uncertain outcomes (`UncertainPostLaunchOutcome`) and `Started` NEVER retry (R4-07).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> kind == SpawnAttemptKind.DefinitePreExecFailure
+//@ ensures kind == SpawnAttemptKind.UncertainPostLaunchOutcome ==> !result
+//@ ensures kind == SpawnAttemptKind.Started ==> !result
+pub fn (kind: SpawnAttemptKind).may_enter_pre_exec_retry() bool {
+    return kind == SpawnAttemptKind.DefinitePreExecFailure
+}
+
+/// Computes a clamped monotonic recovery deadline ONCE for a persisted `queued` item whose
+/// `retry_after_wall_ms > 0` has no in-memory monotonic deadline yet (after daemon restart, R4-08):
+/// `rem = clamp(saturating_sub(retry_after_wall_ms, now_wall_ms), 0, max_backoff_ms)`,
+/// returning saturating `now_mono_ms + rem`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures retry_after_wall_ms <= now_wall_ms ==> result == now_mono_ms
+//@ ensures (retry_after_wall_ms > now_wall_ms && retry_after_wall_ms - now_wall_ms <= max_backoff_ms && now_mono_ms <= u64.MAX - (retry_after_wall_ms - now_wall_ms)) ==> result == now_mono_ms + (retry_after_wall_ms - now_wall_ms)
+//@ ensures (retry_after_wall_ms > now_wall_ms && retry_after_wall_ms - now_wall_ms > max_backoff_ms && now_mono_ms <= u64.MAX - max_backoff_ms) ==> result == now_mono_ms + max_backoff_ms
+//@ ensures result >= now_mono_ms
+pub fn compute_recovered_retry_mono_deadline(
+    retry_after_wall_ms: u64,
+    now_wall_ms: u64,
+    now_mono_ms: u64,
+    max_backoff_ms: u64,
+) u64 {
+    var rem: u64 = 0
+    if retry_after_wall_ms > now_wall_ms {
+        rem = retry_after_wall_ms - now_wall_ms
+        if rem > max_backoff_ms {
+            rem = max_backoff_ms
+        }
+    }
+    if now_mono_ms > u64.MAX - rem {
+        return u64.MAX
+    }
+    return now_mono_ms + rem
 }
 
 /// Returns `true` iff a queue item is explicitly scheduled for periodic pre-exec spawn retry

@@ -717,6 +717,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var use_cache: bool = true
     var dump_smt: bool = false
     var dump_vir: bool = false
+    var dump_fn_keys: bool = false
     var prop_seed: u64 = 0x9e3779b97f4a7c15
     var json_mode: bool = false
     var diff_mode: bool = false
@@ -767,6 +768,8 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             dump_smt = true
         } else if a == "--dump-vir" {
             dump_vir = true
+        } else if a == "--dump-fn-keys" {
+            dump_fn_keys = true
         } else if a.starts_with("--seed=") {
             let parsed_s: ?u64 = parse_u64_simple(a.trim_prefix("--seed="))
             if parsed_s == null || parsed_s == 0 {
@@ -852,6 +855,84 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         i += 1
     }
     let cfg: SmtConfig = init_smt_config(timeout_sec, use_cache, solver, io)
+    if dump_fn_keys {
+        if files.len() == 0 && !package_mode {
+            return try emit_cli_error(
+                json_mode,
+                false,
+                false,
+                "usage: kprove --dump-fn-keys [--package] <file.kova|dir>...",
+                io,
+            )
+        }
+        if package_mode && files.len() == 0 {
+            files->push(".")
+        }
+        var out = "["
+        var first_entry: bool = true
+        for target in files {
+            let loaded: LoadResult
+            if package_mode {
+                loaded = load_package(target, io)
+            } else {
+                loaded = load_file(target, io)
+            }
+            match loaded {
+                LoadResult.Err => {
+                    return try emit_cli_error(
+                        json_mode,
+                        false,
+                        false,
+                        "${target}: ${loaded.message}",
+                        io,
+                    )
+                }
+                LoadResult.Ok => {
+                    let unit: LoadedUnit = own loaded.unit
+                    let bound: BoundContracts = unit.bind_contracts()
+                    if bound.errors.len() > 0 {
+                        for err in bound.errors {
+                            try stdout::print("ERROR ${err}\n", io)
+                        }
+                        return 4
+                    }
+                    let tfp: UnitTypeFingerprints = unit.build_type_fingerprints(bound)
+                    let all_fns: []checked::Function = unit.module.function_rows()
+                    for row_idx, f in all_fns {
+                        if f.in_std || f.generic || f.loc == null {
+                            continue
+                        }
+                        let ffile: String = String.over(unit.module.text(f.file)).clone()
+                        if !unit.is_root_file(ffile) {
+                            continue
+                        }
+                        let pre: ?String = unit.fn_modular_key_preimage(bound, tfp, row_idx, cfg)
+                        let key: ?String = unit.fn_modular_key(bound, tfp, row_idx, cfg)
+                        if pre == null || key == null {
+                            continue
+                        }
+                        var fname: String = String.over(unit.module.text(f.name)).clone()
+                        if f.owner != null {
+                            let ow: String = short_type_name(
+                                String.over(unit.module.text(f.owner)).clone(),
+                            )
+                            fname = "${ow}.${fname}"
+                        }
+                        if !first_entry {
+                            out->append(",")
+                        }
+                        first_entry = false
+                        out->append(
+                            "{\"fn\":\"${json_escape(fname)}\",\"key\":\"${json_escape(key)}\",\"preimage\":\"${json_escape(pre)}\"}",
+                        )
+                    }
+                }
+            }
+        }
+        out->append("]\n")
+        try stdout::print(out, io)
+        return 0
+    }
     if dump_vir {
         if files.len() == 0 && !package_mode {
             return try emit_cli_error(

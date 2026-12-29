@@ -95,10 +95,62 @@ pub fn (kind: FloatKind).smt_in_range(expr: String) String {
     }
 }
 
+pub fn (kind: FloatKind).smt_round_cls(expr: String) String {
+    match kind {
+        FloatKind.F32 => return "(kova_f32_round_cls ${expr})"
+        FloatKind.F64 => return "(kova_f64_round_cls ${expr})"
+    }
+}
+
+pub fn (kind: FloatKind).smt_round_val(expr: String) String {
+    match kind {
+        FloatKind.F32 => return "(kova_f32_round_val ${expr})"
+        FloatKind.F64 => return "(kova_f64_round_val ${expr})"
+    }
+}
+
 pub struct FloatLitSmt {
     pub real_smt: String,
     /// IEEE-754 float class: 0 = finite, 1 = +Inf, 2 = -Inf, 3 = NaN.
     pub cls: u8,
+}
+
+/// Single authoritative IEEE-754 float constant table shared by BOTH executable code and contracts.
+pub fn (kind: FloatKind).smt_const(name: String) ?FloatLitSmt {
+    if name == "INF" {
+        return FloatLitSmt{ real_smt: "0.0", cls: 1 }
+    }
+    if name == "NEG_INF" {
+        return FloatLitSmt{ real_smt: "0.0", cls: 2 }
+    }
+    if name == "NAN" {
+        return FloatLitSmt{ real_smt: "0.0", cls: 3 }
+    }
+    if name == "MAX" {
+        match kind {
+            FloatKind.F32 => return FloatLitSmt{ real_smt: "kova_f32_max", cls: 0 }
+            FloatKind.F64 => return FloatLitSmt{ real_smt: "kova_f64_max", cls: 0 }
+        }
+    }
+    if name == "MIN" {
+        match kind {
+            FloatKind.F32 => return FloatLitSmt{ real_smt: "(- kova_f32_max)", cls: 0 }
+            FloatKind.F64 => return FloatLitSmt{ real_smt: "(- kova_f64_max)", cls: 0 }
+        }
+    }
+    if name == "MIN_POSITIVE" {
+        match kind {
+            FloatKind.F32 => return FloatLitSmt{ real_smt: "kova_f32_min_positive", cls: 0 }
+            FloatKind.F64 => return FloatLitSmt{ real_smt: "kova_f64_min_positive", cls: 0 }
+        }
+    }
+    if name == "EPSILON" {
+        match kind {
+            FloatKind.F32 => return FloatLitSmt{ real_smt: "kova_f32_epsilon", cls: 0 }
+            FloatKind.F64 => return FloatLitSmt{ real_smt: "kova_f64_epsilon", cls: 0 }
+        }
+    }
+    return null
 }
 
 fn pow2_factor_smt(exp: u32) String {
@@ -132,6 +184,37 @@ fn pow2_factor_smt(exp: u32) String {
 
 /// Decodes exact IEEE-754 binary64 bits into an SMT-LIB2 `Real` rational plus 4-state class.
 pub fn ieee754_f64_bits_to_smt(bits: u64) FloatLitSmt {
+    // Canonicalize exact IEEE-754 named constants to the shared SMT preamble symbols.
+    if bits == 0x7FEFFFFFFFFFFFFF {
+        return FloatLitSmt{ real_smt: "kova_f64_max", cls: 0 }
+    }
+    if bits == 0xFFEFFFFFFFFFFFFF {
+        return FloatLitSmt{ real_smt: "(- kova_f64_max)", cls: 0 }
+    }
+    if bits == 0x47EFFFFFE0000000 {
+        return FloatLitSmt{ real_smt: "kova_f32_max", cls: 0 }
+    }
+    if bits == 0xC7EFFFFFE0000000 {
+        return FloatLitSmt{ real_smt: "(- kova_f32_max)", cls: 0 }
+    }
+    if bits == 0x47EFFFFFF0000000 {
+        return FloatLitSmt{ real_smt: "kova_f32_overflow_thresh", cls: 0 }
+    }
+    if bits == 0xC7EFFFFFF0000000 {
+        return FloatLitSmt{ real_smt: "(- kova_f32_overflow_thresh)", cls: 0 }
+    }
+    if bits == 0x0010000000000000 {
+        return FloatLitSmt{ real_smt: "kova_f64_min_positive", cls: 0 }
+    }
+    if bits == 0x3810000000000000 {
+        return FloatLitSmt{ real_smt: "kova_f32_min_positive", cls: 0 }
+    }
+    if bits == 0x3CB0000000000000 {
+        return FloatLitSmt{ real_smt: "kova_f64_epsilon", cls: 0 }
+    }
+    if bits == 0x3E80000000000000 {
+        return FloatLitSmt{ real_smt: "kova_f32_epsilon", cls: 0 }
+    }
     let neg: bool = (bits >> 63) != 0
     let exp_raw: u64 = (bits >> 52) & 2047
     let frac: u64 = bits & 4503599627370495
@@ -182,19 +265,53 @@ pub fn smt_preamble() String {
     s->append("(set-logic ALL)\n")
     // Opaque uninterpreted sort for parametric generic type parameters (`fn foo<T>(...)`)
     s->append("(declare-sort KovaOpaque 0)\n")
-    // Finite bounds and 4-state IEEE-754 float semantics (0 = finite, 1 = +Inf, 2 = -Inf, 3 = NaN)
+    // Exact binary powers and 4-state IEEE-754 float semantics (0 = finite, 1 = +Inf, 2 = -Inf, 3 = NaN)
+    s->append("(define-fun kova_p2_32 () Real 4294967296.0)\n")
+    s->append("(define-fun kova_p2_64 () Real (* kova_p2_32 kova_p2_32))\n")
+    s->append("(define-fun kova_p2_128 () Real (* kova_p2_64 kova_p2_64))\n")
+    s->append("(define-fun kova_p2_256 () Real (* kova_p2_128 kova_p2_128))\n")
+    s->append("(define-fun kova_p2_512 () Real (* kova_p2_256 kova_p2_256))\n")
+    s->append(
+        "(define-fun kova_p2_970 () Real (* kova_p2_512 kova_p2_256 kova_p2_128 kova_p2_64 1024.0))\n",
+    )
+    s->append(
+        "(define-fun kova_p2_1022 () Real (* kova_p2_512 kova_p2_256 kova_p2_128 kova_p2_64 kova_p2_32 1073741824.0))\n",
+    )
+    // Exact binary32 constants: MAX = (2^24 - 1) * 2^104, RN-even overflow threshold = (2^25 - 1) * 2^103
     s->append("(define-fun kova_f32_max () Real 340282346638528859811704183484516925440.0)\n")
+    s->append(
+        "(define-fun kova_f32_overflow_thresh () Real 340282356779733661637539395458142568448.0)\n",
+    )
+    s->append("(define-fun kova_f32_min_positive () Real (/ 4.0 kova_p2_128))\n")
+    s->append("(define-fun kova_f32_epsilon () Real (/ 1.0 8388608.0))\n")
     s->append(
         "(define-fun kova_f32_in_range ((x Real)) Bool (and (<= (- kova_f32_max) x) (<= x kova_f32_max)))\n",
     )
-    s->append("(define-fun kova_p10_20 () Real 100000000000000000000.0)\n")
-    s->append("(define-fun kova_p10_60 () Real (* kova_p10_20 kova_p10_20 kova_p10_20))\n")
-    s->append("(define-fun kova_p10_180 () Real (* kova_p10_60 kova_p10_60 kova_p10_60))\n")
     s->append(
-        "(define-fun kova_f64_max () Real (* 179769313.48623157 kova_p10_180 kova_p10_60 kova_p10_60))\n",
+        "(define-fun kova_f32_round_cls ((x Real)) Int (ite (>= x kova_f32_overflow_thresh) 1 (ite (<= x (- kova_f32_overflow_thresh)) 2 0)))\n",
     )
     s->append(
+        "(define-fun kova_f32_round_val ((x Real)) Real (ite (>= x kova_f32_overflow_thresh) 0.0 (ite (<= x (- kova_f32_overflow_thresh)) 0.0 (ite (> x kova_f32_max) kova_f32_max (ite (< x (- kova_f32_max)) (- kova_f32_max) x)))))\n",
+    )
+    s->append(
+        "(define-fun kova_f32_cast_cls ((x Real) (kx Int)) Int (ite (= kx 0) (kova_f32_round_cls x) kx))\n",
+    )
+    s->append(
+        "(define-fun kova_f32_cast_val ((x Real) (kx Int)) Real (ite (= kx 0) (kova_f32_round_val x) 0.0))\n",
+    )
+    // Exact binary64 constants: MAX = (2^53 - 1) * 2^971, RN-even overflow threshold = (2^54 - 1) * 2^970
+    s->append("(define-fun kova_f64_max () Real (* 9007199254740991.0 2.0 kova_p2_970))\n")
+    s->append("(define-fun kova_f64_overflow_thresh () Real (* 18014398509481983.0 kova_p2_970))\n")
+    s->append("(define-fun kova_f64_min_positive () Real (/ 1.0 kova_p2_1022))\n")
+    s->append("(define-fun kova_f64_epsilon () Real (/ 1.0 4503599627370496.0))\n")
+    s->append(
         "(define-fun kova_f64_in_range ((x Real)) Bool (and (<= (- kova_f64_max) x) (<= x kova_f64_max)))\n",
+    )
+    s->append(
+        "(define-fun kova_f64_round_cls ((x Real)) Int (ite (>= x kova_f64_overflow_thresh) 1 (ite (<= x (- kova_f64_overflow_thresh)) 2 0)))\n",
+    )
+    s->append(
+        "(define-fun kova_f64_round_val ((x Real)) Real (ite (>= x kova_f64_overflow_thresh) 0.0 (ite (<= x (- kova_f64_overflow_thresh)) 0.0 (ite (> x kova_f64_max) kova_f64_max (ite (< x (- kova_f64_max)) (- kova_f64_max) x)))))\n",
     )
     s->append("(define-fun kova_fcls_valid ((k Int)) Bool (and (<= 0 k) (<= k 3)))\n")
     s->append("(define-fun kova_fneg_cls ((k Int)) Int (ite (= k 1) 2 (ite (= k 2) 1 k)))\n")
@@ -217,7 +334,22 @@ pub fn smt_preamble() String {
         "(define-fun kova_fadd_cls_nf ((ka Int) (kb Int)) Int (ite (or (= ka 3) (= kb 3)) 3 (ite (and (= ka 0) (= kb 0)) 0 (ite (or (and (= ka 1) (= kb 2)) (and (= ka 2) (= kb 1))) 3 (ite (or (= ka 1) (= kb 1)) 1 2)))))\n",
     )
     s->append(
+        "(define-fun kova_fadd_cls ((ka Int) (kb Int) (fin_cls Int)) Int (ite (and (= ka 0) (= kb 0)) fin_cls (kova_fadd_cls_nf ka kb)))\n",
+    )
+    s->append(
+        "(define-fun kova_fsub_cls ((ka Int) (kb Int) (fin_cls Int)) Int (kova_fadd_cls ka (kova_fneg_cls kb) fin_cls))\n",
+    )
+    s->append(
         "(define-fun kova_fmul_cls_nf ((a Real) (ka Int) (b Real) (kb Int)) Int (ite (or (= ka 3) (= kb 3)) 3 (ite (and (= ka 0) (= kb 0)) 0 (ite (or (and (= ka 0) (= a 0.0)) (and (= kb 0) (= b 0.0))) 3 (ite (= (or (= ka 1) (and (= ka 0) (> a 0.0))) (or (= kb 1) (and (= kb 0) (> b 0.0)))) 1 2)))))\n",
+    )
+    s->append(
+        "(define-fun kova_fmul_cls ((a Real) (ka Int) (b Real) (kb Int) (fin_cls Int)) Int (ite (and (= ka 0) (= kb 0)) fin_cls (kova_fmul_cls_nf a ka b kb)))\n",
+    )
+    s->append(
+        "(define-fun kova_fdiv_raw ((a Real) (ka Int) (b Real) (kb Int)) Real (ite (and (= ka 0) (= kb 0) (not (= b 0.0))) (/ a (ite (not (= b 0.0)) b 1.0)) 0.0))\n",
+    )
+    s->append(
+        "(define-fun kova_fdiv_cls ((a Real) (ka Int) (b Real) (kb Int) (div0_inf Int) (fin_cls Int)) Int (ite (or (= ka 3) (= kb 3)) 3 (ite (and (or (= ka 1) (= ka 2)) (or (= kb 1) (= kb 2))) 3 (ite (and (= ka 0) (or (= kb 1) (= kb 2))) 0 (ite (and (or (= ka 1) (= ka 2)) (= kb 0)) (ite (= b 0.0) div0_inf (ite (> b 0.0) ka (kova_fneg_cls ka))) (ite (= b 0.0) (ite (= a 0.0) 3 div0_inf) fin_cls))))))\n",
     )
     s->append(
         "(define-fun kova_real_trunc ((x Real)) Int (ite (>= x 0.0) (to_int x) (- (to_int (- x)))))\n",

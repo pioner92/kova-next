@@ -146,7 +146,7 @@ fn (v: Sval).clone_val() Sval {
 fn (v: Sval).to_cval() Cval {
     match v {
         Sval.Int => return Cval.Int{ smt: v.smt.clone() }
-        Sval.Float => return Cval.Float{ smt: v.smt.clone(), cls: v.cls.clone() }
+        Sval.Float => return Cval.Float{ smt: v.smt.clone(), cls: v.cls.clone(), kind: v.kind }
         Sval.Bool => return Cval.Bool{ smt: v.smt.clone() }
         Sval.Str => return Cval.Str{ smt: v.smt.clone() }
         Sval.Opaque => return Cval.Opaque{ smt: v.smt.clone(), type_raw: v.type_raw }
@@ -457,6 +457,7 @@ enum Cval {
     Float {
         smt: String,
         cls: String,
+        kind: ?FloatKind,
     },
     Bool {
         smt: String,
@@ -514,7 +515,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
     let node: Cexpr = contracts.arena.nodes[expr_id]
     match node {
         Cexpr.IntLit => return Cval.Int{ smt: node.text.clone() }
-        Cexpr.FloatLit => return Cval.Float{ smt: node.text.clone(), cls: "0" }
+        Cexpr.FloatLit => return Cval.Float{ smt: node.text.clone(), cls: "0", kind: null }
         Cexpr.BoolLit => {
             if node.value {
                 return Cval.Bool{ smt: "true" }
@@ -858,6 +859,7 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                             return Cval.Float{
                                 smt: "(- ${inner.smt})",
                                 cls: "(kova_fneg_cls ${inner.cls})",
+                                kind: inner.kind,
                             }
                         }
                         _ => {
@@ -908,17 +910,19 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                 Cexpr.Ident => {
                     if !scope.contains(tnode.name) {
                         if tnode.name == "f64" || tnode.name == "f32" {
-                            if node.field == "INF" {
-                                return Cval.Float{ smt: "0.0", cls: "1" }
+                            let fk: FloatKind
+                            if tnode.name == "f32" {
+                                fk = FloatKind.F32
+                            } else {
+                                fk = FloatKind.F64
                             }
-                            if node.field == "NAN" {
-                                return Cval.Float{ smt: "0.0", cls: "3" }
-                            }
-                            if node.field == "MAX" {
-                                if tnode.name == "f32" {
-                                    return Cval.Float{ smt: "kova_f32_max", cls: "0" }
+                            let fl: ?FloatLitSmt = fk.smt_const(node.field)
+                            if fl != null {
+                                return Cval.Float{
+                                    smt: own fl.real_smt,
+                                    cls: "${fl.cls}",
+                                    kind: fk,
                                 }
-                                return Cval.Float{ smt: "kova_f64_max", cls: "0" }
                             }
                         }
                         let ekey: String = "${tnode.name}.${node.field}"
@@ -1064,12 +1068,20 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                                 "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${target.elem.kind.smt_in_range(sel)})))",
                                             )
                                         }
-                                        return Cval.Float{ smt: own sel, cls: own csel }
+                                        return Cval.Float{
+                                            smt: own sel,
+                                            cls: own csel,
+                                            kind: target.elem.kind,
+                                        }
                                     }
                                     let cls: String = ctx->fresh("c_elem_cls")
                                     ctx.decls->push("(declare-const ${cls} Int)")
                                     ctx.facts->push("(kova_fcls_valid ${cls})")
-                                    return Cval.Float{ smt: own sel, cls: own cls }
+                                    return Cval.Float{
+                                        smt: own sel,
+                                        cls: own cls,
+                                        kind: target.elem.kind,
+                                    }
                                 }
                                 ElemType.Opaque => {
                                     return Cval.Opaque{
@@ -1132,12 +1144,20 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                                 "(=> (and (<= 0 ${idx.smt}) (< ${idx.smt} ${target.len})) (and (kova_fcls_valid ${csel}) (=> (= ${csel} 0) ${target.elem.kind.smt_in_range(sel)})))",
                                             )
                                         }
-                                        return Cval.Float{ smt: own sel, cls: own csel }
+                                        return Cval.Float{
+                                            smt: own sel,
+                                            cls: own csel,
+                                            kind: target.elem.kind,
+                                        }
                                     }
                                     let cls: String = ctx->fresh("c_elem_cls")
                                     ctx.decls->push("(declare-const ${cls} Int)")
                                     ctx.facts->push("(kova_fcls_valid ${cls})")
-                                    return Cval.Float{ smt: own sel, cls: own cls }
+                                    return Cval.Float{
+                                        smt: own sel,
+                                        cls: own cls,
+                                        kind: target.elem.kind,
+                                    }
                                 }
                                 ElemType.Opaque => {
                                     return Cval.Opaque{
@@ -1866,39 +1886,16 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                         Cval.Float => {
                             match ru {
                                 Cval.Float => {
+                                    let fk: FloatKind = resolve_contract_float_kind(
+                                        lu.kind,
+                                        ru.kind,
+                                    )
+                                    let op_code: u8
                                     match node.op {
-                                        CbinOp.Add => {
-                                            return Cval.Float{
-                                                smt: "(+ ${lu.smt} ${ru.smt})",
-                                                cls: "(kova_fadd_cls_nf ${lu.cls} ${ru.cls})",
-                                            }
-                                        }
-                                        CbinOp.Sub => {
-                                            return Cval.Float{
-                                                smt: "(- ${lu.smt} ${ru.smt})",
-                                                cls: "(kova_fadd_cls_nf ${lu.cls} (kova_fneg_cls ${ru.cls}))",
-                                            }
-                                        }
-                                        CbinOp.Mul => {
-                                            return Cval.Float{
-                                                smt: "(* ${lu.smt} ${ru.smt})",
-                                                cls: "(kova_fmul_cls_nf ${lu.smt} ${lu.cls} ${ru.smt} ${ru.cls})",
-                                            }
-                                        }
-                                        CbinOp.Div => {
-                                            ctx->push_contract_definedness(
-                                                line,
-                                                col,
-                                                "float divisor in contract must be finite and non-zero",
-                                                "(and (= ${ru.cls} 0) (not (= ${ru.smt} 0.0)))",
-                                            )
-                                            let is_fin_div_inf: String = "(and (= ${lu.cls} 0) (or (= ${ru.cls} 1) (= ${ru.cls} 2)))"
-                                            let is_fin_div_nz: String = "(and (= ${lu.cls} 0) (= ${ru.cls} 0) (not (= ${ru.smt} 0.0)))"
-                                            return Cval.Float{
-                                                smt: "(ite ${is_fin_div_inf} 0.0 (/ ${lu.smt} (ite (not (= ${ru.smt} 0.0)) ${ru.smt} 1.0)))",
-                                                cls: "(ite (or ${is_fin_div_nz} ${is_fin_div_inf}) 0 3)",
-                                            }
-                                        }
+                                        CbinOp.Add => op_code = 0
+                                        CbinOp.Sub => op_code = 1
+                                        CbinOp.Mul => op_code = 2
+                                        CbinOp.Div => op_code = 3
                                         _ => {
                                             ctx->abort(
                                                 VerdictKind.Error,
@@ -1909,6 +1906,16 @@ fn (ctx: mut VerifierCtx)->eval_contract_expr(
                                             return Cval.Err
                                         }
                                     }
+                                    let fv: Sval = ctx->eval_float_binop_smt(
+                                        op_code,
+                                        lu.smt,
+                                        lu.cls,
+                                        ru.smt,
+                                        ru.cls,
+                                        fk,
+                                        ctx.quant_depth == 0,
+                                    )
+                                    return fv.to_cval()
                                 }
                                 _ => {
                                     ctx->abort(
@@ -2415,6 +2422,89 @@ fn (unit: LoadedUnit).check_call_reaches(
     return false
 }
 
+fn resolve_contract_float_kind(lk: ?FloatKind, rk: ?FloatKind) FloatKind {
+    if lk != null && rk != null {
+        if lk == FloatKind.F32 && rk == FloatKind.F32 {
+            return FloatKind.F32
+        }
+        return FloatKind.F64
+    }
+    if lk != null {
+        return lk
+    }
+    if rk != null {
+        return rk
+    }
+    return FloatKind.F64
+}
+
+/// Shared IEEE-754 float binary operation lowering (`0=Add`, `1=Sub`, `2=Mul`, `3=Div`)
+/// used identically by BOTH executable code (`eval_binop`) and contracts (`eval_contract_expr`).
+fn (ctx: mut VerifierCtx)->eval_float_binop_smt(
+    op_code: u8,
+    l_smt: String,
+    l_cls: String,
+    r_smt: String,
+    r_cls: String,
+    fk: FloatKind,
+    bind_fresh: bool,
+) Sval {
+    if op_code == 3 {
+        // Fresh sign choice in {1=+Inf, 2=-Inf} for division by +/-0.0 (sound over signed zeros
+        // since Real does not distinguish +0.0 from -0.0).
+        let div0_inf: String = ctx->fresh("fdiv0_inf")
+        ctx.decls->push("(declare-const ${div0_inf} Int)")
+        ctx.facts->push("(or (= ${div0_inf} 1) (= ${div0_inf} 2))")
+        let raw_expr: String = "(kova_fdiv_raw ${l_smt} ${l_cls} ${r_smt} ${r_cls})"
+        if bind_fresh {
+            let rv: String = ctx->bind_real("fdiv_raw", raw_expr)
+            let v: String = ctx->bind_real("fdiv", fk.smt_round_val(rv))
+            let cv: String = ctx->bind_int(
+                "fdiv_cls",
+                "(kova_fdiv_cls ${l_smt} ${l_cls} ${r_smt} ${r_cls} ${div0_inf} ${fk.smt_round_cls(rv)})",
+            )
+            return Sval.Float{ smt: own v, cls: own cv, kind: fk }
+        }
+        let v_inline: String = "(let ((_fraw ${raw_expr})) ${fk.smt_round_val("_fraw")})"
+        let c_inline: String = "(let ((_fraw ${raw_expr})) (kova_fdiv_cls ${l_smt} ${l_cls} ${r_smt} ${r_cls} ${div0_inf} ${fk.smt_round_cls("_fraw")}))"
+        return Sval.Float{ smt: own v_inline, cls: own c_inline, kind: fk }
+    }
+    let smt_op: String
+    if op_code == 0 {
+        smt_op = "+"
+    } else if op_code == 1 {
+        smt_op = "-"
+    } else {
+        smt_op = "*"
+    }
+    let raw_expr: String = "(${smt_op} ${l_smt} ${r_smt})"
+    if bind_fresh {
+        let rv: String = ctx->bind_real("farith_raw", raw_expr)
+        let val_expr: String = "(ite (and (= ${l_cls} 0) (= ${r_cls} 0)) ${fk.smt_round_val(rv)} 0.0)"
+        let v: String = ctx->bind_real("farith", val_expr)
+        let cls_expr: String
+        if op_code == 0 {
+            cls_expr = "(kova_fadd_cls ${l_cls} ${r_cls} ${fk.smt_round_cls(rv)})"
+        } else if op_code == 1 {
+            cls_expr = "(kova_fsub_cls ${l_cls} ${r_cls} ${fk.smt_round_cls(rv)})"
+        } else {
+            cls_expr = "(kova_fmul_cls ${l_smt} ${l_cls} ${r_smt} ${r_cls} ${fk.smt_round_cls(rv)})"
+        }
+        let cv: String = ctx->bind_int("fcls", cls_expr)
+        return Sval.Float{ smt: own v, cls: own cv, kind: fk }
+    }
+    let v_inline: String = "(ite (and (= ${l_cls} 0) (= ${r_cls} 0)) (let ((_fraw ${raw_expr})) ${fk.smt_round_val("_fraw")}) 0.0)"
+    let c_inline: String
+    if op_code == 0 {
+        c_inline = "(let ((_fraw ${raw_expr})) (kova_fadd_cls ${l_cls} ${r_cls} ${fk.smt_round_cls("_fraw")}))"
+    } else if op_code == 1 {
+        c_inline = "(let ((_fraw ${raw_expr})) (kova_fsub_cls ${l_cls} ${r_cls} ${fk.smt_round_cls("_fraw")}))"
+    } else {
+        c_inline = "(let ((_fraw ${raw_expr})) (kova_fmul_cls ${l_smt} ${l_cls} ${r_smt} ${r_cls} ${fk.smt_round_cls("_fraw")}))"
+    }
+    return Sval.Float{ smt: own v_inline, cls: own c_inline, kind: fk }
+}
+
 fn (ctx: mut VerifierCtx)->eval_binop(
     op: ast::BinOp,
     lhs: Sval,
@@ -2452,27 +2542,13 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                             return Sval.Void
                         }
                     }
-                    let smt_op: String
-                    let nf_cls: String
+                    let op_code: u8
                     match op {
-                        ast::BinOp.Add => {
-                            smt_op = "+"
-                            nf_cls = "(kova_fadd_cls_nf ${l_cls} ${r_cls})"
-                        }
-                        ast::BinOp.Sub => {
-                            smt_op = "-"
-                            nf_cls = "(kova_fadd_cls_nf ${l_cls} (kova_fneg_cls ${r_cls}))"
-                        }
-                        _ => {
-                            smt_op = "*"
-                            nf_cls = "(kova_fmul_cls_nf ${l_smt} ${l_cls} ${r_smt} ${r_cls})"
-                        }
+                        ast::BinOp.Add => op_code = 0
+                        ast::BinOp.Sub => op_code = 1
+                        _ => op_code = 2
                     }
-                    let raw: String = "(${smt_op} ${l_smt} ${r_smt})"
-                    let v: String = ctx->bind_real("farith", raw)
-                    let cls_expr: String = "(ite (and (= ${l_cls} 0) (= ${r_cls} 0)) (ite ${fk.smt_in_range(v)} 0 (ite (> ${v} 0.0) 1 2)) ${nf_cls})"
-                    let cv: String = ctx->bind_int("fcls", cls_expr)
-                    return Sval.Float{ smt: own v, cls: own cv, kind: fk }
+                    return ctx->eval_float_binop_smt(op_code, l_smt, l_cls, r_smt, r_cls, fk, true)
                 }
                 _ => {}
             }
@@ -2602,22 +2678,7 @@ fn (ctx: mut VerifierCtx)->eval_binop(
                             }
                             _ => return Sval.Void
                         }
-                        // Fresh sign choice in {1=+Inf, 2=-Inf} for division by ±0.0 (sound over
-                        // signed zeros since Real does not distinguish +0.0 from -0.0).
-                        let div0_inf: String = ctx->fresh("fdiv0_inf")
-                        ctx.decls->push("(declare-const ${div0_inf} Int)")
-                        ctx.facts->push("(or (= ${div0_inf} 1) (= ${div0_inf} 2))")
-                        let r_nz: String = "(and (= ${r_cls} 0) (not (= ${r_smt} 0.0)))"
-                        let l_inf: String = "(or (= ${l_cls} 1) (= ${l_cls} 2))"
-                        let r_inf: String = "(or (= ${r_cls} 1) (= ${r_cls} 2))"
-                        let safe_r: String = "(ite ${r_nz} ${r_smt} 1.0)"
-                        let raw_v: String = "(ite (and (= ${l_cls} 0) ${r_inf}) 0.0 (/ ${l_smt} ${safe_r}))"
-                        let v: String = ctx->bind_real("fdiv", raw_v)
-                        let fin_fin_cls: String = "(ite (= ${r_smt} 0.0) (ite (= ${l_smt} 0.0) 3 ${div0_inf}) (ite ${fk.smt_in_range(v)} 0 (ite (> ${v} 0.0) 1 2)))"
-                        let inf_fin_cls: String = "(ite (= ${r_smt} 0.0) ${div0_inf} (ite (> ${r_smt} 0.0) ${l_cls} (kova_fneg_cls ${l_cls})))"
-                        let cls_expr: String = "(ite (or (= ${l_cls} 3) (= ${r_cls} 3)) 3 (ite (and ${l_inf} ${r_inf}) 3 (ite (and (= ${l_cls} 0) ${r_inf}) 0 (ite (and ${l_inf} (= ${r_cls} 0)) ${inf_fin_cls} ${fin_fin_cls}))))"
-                        let cv: String = ctx->bind_int("fdiv_cls", cls_expr)
-                        return Sval.Float{ smt: own v, cls: own cv, kind: fk }
+                        return ctx->eval_float_binop_smt(3, l_smt, l_cls, r_smt, r_cls, fk, true)
                     }
                     _ => {}
                 }
@@ -3540,7 +3601,13 @@ fn (ctx: mut VerifierCtx)->eval_expr(
         checked::ExprKind.ParamFloat => {
             match ty {
                 Ktype.Float => {
-                    let fl: FloatLitSmt = ieee754_f64_bits_to_smt(k.f64_bits)
+                    let bits: u64
+                    if ty.kind == FloatKind.F32 {
+                        bits = k.f32_bits
+                    } else {
+                        bits = k.f64_bits
+                    }
+                    let fl: FloatLitSmt = ieee754_f64_bits_to_smt(bits)
                     return Sval.Float{ smt: own fl.real_smt, cls: "${fl.cls}", kind: ty.kind }
                 }
                 _ => {
@@ -3562,19 +3629,29 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                     return Sval.Void
                 }
                 Ktype.Float => {
+                    let cname: String
                     if k.which == checked::TypeConst.Inf {
-                        return Sval.Float{ smt: "0.0", cls: "1", kind: ty.kind }
+                        cname = "INF"
+                    } else if k.which == checked::TypeConst.Nan {
+                        cname = "NAN"
+                    } else if k.which == checked::TypeConst.Max {
+                        cname = "MAX"
+                    } else if k.which == checked::TypeConst.Min {
+                        cname = "MIN"
+                    } else if k.which == checked::TypeConst.Epsilon {
+                        cname = "EPSILON"
+                    } else {
+                        ctx->abort(
+                            VerdictKind.Unsupported,
+                            line,
+                            col,
+                            "unsupported float type constant",
+                        )
+                        return Sval.Void
                     }
-                    if k.which == checked::TypeConst.Nan {
-                        return Sval.Float{ smt: "0.0", cls: "3", kind: ty.kind }
-                    }
-                    if k.which == checked::TypeConst.Max {
-                        let max_smt: String
-                        match ty.kind {
-                            FloatKind.F32 => max_smt = "kova_f32_max"
-                            FloatKind.F64 => max_smt = "kova_f64_max"
-                        }
-                        return Sval.Float{ smt: own max_smt, cls: "0", kind: ty.kind }
+                    let fl: ?FloatLitSmt = ty.kind.smt_const(cname)
+                    if fl != null {
+                        return Sval.Float{ smt: own fl.real_smt, cls: "${fl.cls}", kind: ty.kind }
                     }
                     ctx->abort(
                         VerdictKind.Unsupported,
@@ -3835,15 +3912,23 @@ fn (ctx: mut VerifierCtx)->eval_expr(
                         }
                         Sval.Float => {
                             if ty.kind == FloatKind.F32 && inner.kind == FloatKind.F64 {
+                                ctx->push_vc(
+                                    "convert-range",
+                                    k.loc.line,
+                                    k.loc.col,
+                                    "checked f64-to-f32 conversion requires non-finite value or |x| < f32 overflow threshold",
+                                    env.path_cond,
+                                    "(=> (= ${inner.cls} 0) (and (< (- kova_f32_overflow_thresh) ${inner.smt}) (< ${inner.smt} kova_f32_overflow_thresh)))",
+                                )
+                                let rv: String = ctx->bind_real(
+                                    "f64_to_f32_val",
+                                    "(kova_f32_cast_val ${inner.smt} ${inner.cls})",
+                                )
                                 let cv: String = ctx->bind_int(
                                     "f64_to_f32_cls",
-                                    "(ite (= ${inner.cls} 0) (ite (kova_f32_in_range ${inner.smt}) 0 (ite (> ${inner.smt} 0.0) 1 2)) ${inner.cls})",
+                                    "(kova_f32_cast_cls ${inner.smt} ${inner.cls})",
                                 )
-                                return Sval.Float{
-                                    smt: inner.smt.clone(),
-                                    cls: own cv,
-                                    kind: FloatKind.F32,
-                                }
+                                return Sval.Float{ smt: own rv, cls: own cv, kind: FloatKind.F32 }
                             }
                             return Sval.Float{
                                 smt: inner.smt.clone(),

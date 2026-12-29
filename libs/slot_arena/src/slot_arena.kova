@@ -3,15 +3,91 @@
 //!
 //! Parallel flat slices (`gens: []u32`, `occupied: []bool`, `next_free: []u32`) keep hot handle
 //! lookups dense in Apple Silicon cache lines without loading freelist links, while `SlotTableState`
-//! binds every handle to `(owner_id, epoch, index, gen)`. Every `init_slot_table` /
-//! `reset_slot_table` monotonically increments `state.epoch` (refusing wrap-around at `u64.MAX`)
-//! so handles from any prior epoch or another table instance are statically proved invalid forever
-//! under Z3+cvc5 with zero caller preconditions (`audit=0`).
+//! binds every handle to `(owner_id, epoch, index, gen)`.
+//!
+//! Lifetime uniqueness contract:
+//! - Callers MUST obtain every `SlotTableState`'s `owner_id` from `OwnerIdAllocator.alloc_table_id()`
+//!   (or `OwnerIdAllocator.alloc_table_state()`), which is dual-solver proved to issue strictly
+//!   increasing unique non-zero 64-bit IDs across lifetimes. Never reuse an `owner_id` when
+//!   constructing a new `SlotTableState`.
+//! - To reinitialize an existing table safely, call `reset_slot_table()`, which monotonically
+//!   increments `state.epoch` (refusing wrap-around at `u64.MAX`) and advances every slot's
+//!   generation via `next_slot_gen` without ever resetting `epoch` or `gens` to zero.
+//!
+//! Every public function is total (zero `//@ requires`, `audit=0`), zero-allocation, panic-free,
+//! and dual-solver proved under Z3+cvc5.
 
 import std
 
 /// Sentinel slot index indicating an empty freelist or absent link (`u32.MAX`).
 pub const SLOT_NONE: u32 = 4294967295
+
+/// Errors returned by `OwnerIdAllocator` when the 64-bit owner ID space is exhausted.
+pub enum SlotError implements std::Error, std::Equality {
+    IdExhausted,
+}
+
+/// Pure monotonic allocator issuing strictly increasing unique non-zero `owner_id` values
+/// across `SlotTableState` lifetimes.
+pub struct OwnerIdAllocator implements std::Equality {
+    pub next_id: u64,
+}
+
+/// Constructs a fresh `OwnerIdAllocator` starting at `next_id = 1` (never issuing `0`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.next_id == 1
+pub fn OwnerIdAllocator.new() OwnerIdAllocator {
+    return OwnerIdAllocator{ next_id: 1 }
+}
+
+/// Allocates the next strictly increasing unique non-zero table `owner_id`.
+///
+/// Returns `SlotError.IdExhausted` without mutating `alloc` if `alloc.next_id == 0`
+/// or `alloc.next_id == u64.MAX` (refusing wrap-around).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX) ==> (result.error == SlotError.IdExhausted && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result == old(alloc.next_id) && result > 0 && result < u64.MAX && alloc.next_id == old(alloc.next_id) + 1 && alloc.next_id > result)
+pub fn (alloc: mut OwnerIdAllocator)->alloc_table_id() u64!SlotError {
+    if alloc.next_id == 0 || alloc.next_id == u64.MAX {
+        return SlotError.IdExhausted
+    }
+    let id: u64 = alloc.next_id
+    alloc.next_id = id + 1
+    return id
+}
+
+/// Allocates a fresh uninitialized `SlotTableState` bound to a unique monotonic non-zero `owner_id`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX) ==> (result.error == SlotError.IdExhausted && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result.owner_id == old(alloc.next_id) && result.owner_id > 0 && result.epoch == 0 && result.free_head == SLOT_NONE && result.live_count == 0 && alloc.next_id == old(alloc.next_id) + 1)
+pub fn (alloc: mut OwnerIdAllocator)->alloc_table_state() SlotTableState!SlotError {
+    let id: u64 = try alloc->alloc_table_id()
+    return SlotTableState.new(id)
+}
+
+/// Machine-checked monotonicity proof: two consecutive `alloc_table_id()` calls from a valid
+/// `OwnerIdAllocator` yield strictly increasing, distinct, non-zero IDs (`0 < id1 < id2`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX - 1) ==> result
+pub fn (alloc: mut OwnerIdAllocator)->verify_owner_id_monotonic() bool {
+    let id1_res: u64!SlotError = alloc->alloc_table_id()
+    if id1_res.error != null {
+        return false
+    }
+    let id2_res: u64!SlotError = alloc->alloc_table_id()
+    if id2_res.error != null {
+        return false
+    }
+    return id1_res > 0 && id2_res > id1_res
+}
 
 /// ABA-safe, reset-safe, cross-table-safe generational handle referencing one slot in a flat
 /// slot table bound to `(owner_id, epoch)`.
@@ -43,6 +119,11 @@ pub struct SlotMeta implements std::Equality {
 }
 
 /// Constructs an uninitialized `SlotTableState` bound to `owner_id` (`epoch == 0`).
+///
+/// Uniqueness contract: `owner_id` MUST be a unique lifetime ID supplied by
+/// `OwnerIdAllocator.alloc_table_id()` (prefer `alloc->alloc_table_state()`). Reusing an
+/// `owner_id` across two `SlotTableState` lifetimes would reset `epoch` back to `0`; to clear an
+/// existing table safely while preserving handle invalidation, call `reset_slot_table()` instead.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -137,9 +218,10 @@ pub fn (h: SlotHandle).is_alive(state: SlotTableState, gens: []u32, occupied: []
     return h.is_valid_in(state, gens, occupied)
 }
 
-/// Initializes or reinitializes parallel slot-table slices (`gen = 1`, `occupied = false`,
-/// intrusive freelist `0 -> 1 -> ... -> n-1 -> SLOT_NONE`), strictly incrementing `state.epoch`
-/// by `1` so every handle issued before this init/reset is permanently invalidated.
+/// Initializes or reinitializes parallel slot-table slices (`gens[k] = next_slot_gen(gens[k])`,
+/// `occupied = false`, intrusive freelist `0 -> 1 -> ... -> n-1 -> SLOT_NONE`), strictly
+/// incrementing `state.epoch` by `1` without ever resetting `epoch` or `gens` to zero so every
+/// handle issued before this init/reset is permanently invalidated.
 ///
 /// Returns `0` (`state.free_head`) on success, or `SLOT_NONE` if slices are empty, length-
 /// mismatched, exceed `SLOT_NONE` addressable slots, or `state.epoch == u64.MAX` (refusing
@@ -151,7 +233,7 @@ pub fn (h: SlotHandle).is_alive(state: SlotTableState, gens: []u32, occupied: []
 //@ ensures state.owner_id == old(state.owner_id)
 //@ ensures (gens.len() == 0 || gens.len() != occupied.len() || gens.len() != next_free.len() || gens.len() > SLOT_NONE || old(state.epoch) == u64.MAX) ==> (result == SLOT_NONE && state.epoch == old(state.epoch) && state.free_head == old(state.free_head) && state.live_count == old(state.live_count))
 //@ ensures (gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX) ==> (result == 0 && state.free_head == 0 && state.live_count == 0 && state.epoch == old(state.epoch) + 1 && state.epoch > 0 && state.epoch > old(state.epoch))
-//@ ensures result == 0 ==> (forall k in 0..<gens.len(): gens[k] == 1 && !occupied[k])
+//@ ensures result == 0 ==> (forall k in 0..<gens.len(): gens[k] >= 1 && gens[k] != old(gens[k]) && (old(gens[k]) == 0 ==> gens[k] == 1) && !occupied[k])
 //@ ensures result == 0 ==> (forall k in 0..<gens.len() - 1: next_free[k] == k + 1)
 //@ ensures result == 0 ==> next_free[gens.len() - 1] == SLOT_NONE
 pub fn (state: mut SlotTableState)->init_slot_table(
@@ -172,11 +254,12 @@ pub fn (state: mut SlotTableState)->init_slot_table(
     var i: usize = 0
     //@ invariant i <= n
     //@ invariant gens.len() == n && occupied.len() == n && next_free.len() == n
-    //@ invariant forall k in 0..<i: gens[k] == 1 && !occupied[k]
+    //@ invariant forall k in 0..<i: gens[k] >= 1 && gens[k] != old(gens[k]) && (old(gens[k]) == 0 ==> gens[k] == 1) && !occupied[k]
+    //@ invariant forall k in i..<n: gens[k] == old(gens[k])
     //@ invariant forall k in 0..<i: (k + 1 < n ==> next_free[k] == k + 1) && (k + 1 == n ==> next_free[k] == SLOT_NONE)
     //@ decreases n - i
     for i < n {
-        gens[i] = 1
+        gens[i] = next_slot_gen(gens[i])
         occupied[i] = false
         if i + 1 < n {
             next_free[i] = u32(i + 1)
@@ -191,8 +274,9 @@ pub fn (state: mut SlotTableState)->init_slot_table(
     return 0
 }
 
-/// Resets an existing slot table and monotonically bumps `state.epoch` so every prior handle
-/// is permanently invalid even after slots are reallocated with `gen == 1`.
+/// Resets an existing slot table, monotonically bumping `state.epoch` and advancing every slot's
+/// generation via `next_slot_gen` without ever resetting `epoch` or `gens` to zero so every
+/// prior handle stays permanently invalid even if a slot generation wraps past `u32.MAX`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -200,7 +284,7 @@ pub fn (state: mut SlotTableState)->init_slot_table(
 //@ ensures state.owner_id == old(state.owner_id)
 //@ ensures (gens.len() == 0 || gens.len() != occupied.len() || gens.len() != next_free.len() || gens.len() > SLOT_NONE || old(state.epoch) == u64.MAX) ==> (result == SLOT_NONE && state.epoch == old(state.epoch) && state.free_head == old(state.free_head) && state.live_count == old(state.live_count))
 //@ ensures (gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX) ==> (result == 0 && state.free_head == 0 && state.live_count == 0 && state.epoch == old(state.epoch) + 1 && state.epoch > 0 && state.epoch > old(state.epoch))
-//@ ensures result == 0 ==> (forall k in 0..<gens.len(): gens[k] == 1 && !occupied[k])
+//@ ensures result == 0 ==> (forall k in 0..<gens.len(): gens[k] >= 1 && gens[k] != old(gens[k]) && (old(gens[k]) == 0 ==> gens[k] == 1) && !occupied[k])
 //@ ensures result == 0 ==> (forall k in 0..<gens.len() - 1: next_free[k] == k + 1)
 //@ ensures result == 0 ==> next_free[gens.len() - 1] == SLOT_NONE
 pub fn (state: mut SlotTableState)->reset_slot_table(

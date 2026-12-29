@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 17;
+pub const EXPECTED_ABI_VERSION: u32 = 18;
 
 mod ffi {
     use std::ffi::c_char;
@@ -1490,7 +1490,7 @@ mod ffi {
         pub fn aq_bridge_epic_ticket_trouble_queued(
             stands_tag: u8,
             has_taken_back: bool,
-            has_needs_word: bool,
+            needs_word_tag: u8,
             started_too_often: bool,
             has_could_not_start: bool,
             may_try: bool,
@@ -7427,10 +7427,42 @@ pub fn epic_ticket_trouble_stage2(
     }
 }
 
+/// Canonical `Option<NeedsWord>` discriminator for `epic_ticket_trouble_queued`:
+/// `None (0)`, `ManyTurns (1 -> TroubleKind::NeedsWord)`, `Consent (2 -> TroubleKind::Consent)`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedsWordTag {
+    None = 0,
+    ManyTurns = 1,
+    Consent = 2,
+}
+
 pub fn epic_ticket_trouble_queued(
     stands_tag: u8,
     has_taken_back: bool,
-    has_needs_word: bool,
+    needs_word: NeedsWordTag,
+    started_too_often: bool,
+    has_could_not_start: bool,
+    may_try: bool,
+    has_limit: bool,
+) -> u8 {
+    raw_epic_ticket_trouble_queued(
+        stands_tag,
+        has_taken_back,
+        needs_word as u8,
+        started_too_often,
+        has_could_not_start,
+        may_try,
+        has_limit,
+    )
+}
+
+/// Raw adversarial helper exercising `aq_bridge_epic_ticket_trouble_queued` with arbitrary
+/// `needs_word_tag` values (unknown nonzero tags fail closed to `TroubleKindTag::NeedsWord = 12`).
+pub fn raw_epic_ticket_trouble_queued(
+    stands_tag: u8,
+    has_taken_back: bool,
+    needs_word_tag: u8,
     started_too_often: bool,
     has_could_not_start: bool,
     may_try: bool,
@@ -7440,7 +7472,7 @@ pub fn epic_ticket_trouble_queued(
         ffi::aq_bridge_epic_ticket_trouble_queued(
             stands_tag,
             has_taken_back,
-            has_needs_word,
+            needs_word_tag,
             started_too_often,
             has_could_not_start,
             may_try,

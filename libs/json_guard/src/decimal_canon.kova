@@ -2,27 +2,27 @@
 //! Mirrors `crates/core/src/json_numbers.rs::canonicalize_decimal_lexeme` bit-for-bit
 //! with full Z3+cvc5 bounds/overflow proofs and strict idempotence (`canon(canon(x)) == Ok(canon(x))`).
 //!
-//! Accepted input/output domain:
-//!   - Input & canonical output byte length `1..=256` (`MAX_DECIMAL_LEXEME_LEN`)
-//!   - Parsed exponent `|e| <= 10_000` (`MAX_DECIMAL_EXPONENT`)
-//!   - Normalized integer-mantissa exponent `exp >= -10_000` AND canonical scientific exponent
-//!     `sci_exp = exp + (sig_len - 1) <= 10_000` (so every accepted value canonicalizes into a
-//!     lexeme that re-canonicalizes identically).
+//! Accepted input/output domain (strict superset of legacy `len <= 256, |raw_exp| <= 10_000`
+//! so every previously accepted AQ token stays accepted with identical output, while
+//! guaranteeing strict idempotence `canon(canon(x)) == Ok(canon(x))`):
+//!   - Input & canonical output byte length `1..=272` (`MAX_DECIMAL_LEXEME_LEN`)
+//!   - Parsed exponent `|e| <= 10_256` (`MAX_DECIMAL_EXPONENT`)
+//!   - Canonical scientific exponent `|sci_exp| <= 10_256` (`sci_exp = exp + (sig_len - 1)`)
 //!
 //! Error codes returned on invalid input (`result < 0`):
-//!   -1 : numeric token length out of bounds (`len == 0 || len > 256` or canonical length `> 256`)
+//!   -1 : numeric token length out of bounds (`len == 0 || len > 272` or canonical length `> 272`)
 //!   -2 : malformed numeric token (missing mantissa after `-`)
 //!   -3 : malformed fractional digits
 //!   -4 : malformed integer digits
 //!   -5 : leading zero in numeric token
 //!   -6 : empty exponent
 //!   -7 : exponent out of range / non-numeric exponent
-//!   -8 : exponent magnitude exceeds limit (`|e| > 10_000`)
-//!   -9 : normalized/scientific exponent out of bounds (`exp < -10_000 || sci_exp > 10_000`)
+//!   -8 : exponent magnitude exceeds limit (`|e| > 10_256`)
+//!   -9 : canonical scientific exponent out of bounds (`|sci_exp| > 10_256`)
 //!  -10 : output buffer too small (`out.len() < 280`)
 
-pub const MAX_DECIMAL_LEXEME_LEN: usize = 256
-pub const MAX_DECIMAL_EXPONENT: i64 = 10000
+pub const MAX_DECIMAL_LEXEME_LEN: usize = 272
+pub const MAX_DECIMAL_EXPONENT: i64 = 10256
 pub const MAX_PLAIN_INT_DIGITS: i64 = 38
 pub const DECIMAL_CANON_BUF_CAP: usize = 280
 
@@ -61,12 +61,12 @@ fn mantissa_byte(
     return 48
 }
 
-/// Writes a signed integer `v` in `-10000..=10000` as ASCII decimal digits into `out[pos..]`.
+/// Writes a signed integer `v` in `-10256..=10256` as ASCII decimal digits into `out[pos..]`.
 /// Returns the new write position (`pos + 1..=pos + 6`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ requires v >= -10000 && v <= 10000
+//@ requires v >= -MAX_DECIMAL_EXPONENT && v <= MAX_DECIMAL_EXPONENT
 //@ requires out.len() >= DECIMAL_CANON_BUF_CAP
 //@ requires pos <= DECIMAL_CANON_BUF_CAP - 6
 //@ ensures result > pos && result <= pos + 6 && result <= DECIMAL_CANON_BUF_CAP
@@ -115,13 +115,13 @@ fn write_small_i64(v: i64, out: mut []u8, pos: usize) usize {
 }
 
 /// Canonicalizes a JSON decimal lexeme `raw` into `out[0..result]` with zero heap allocation.
-/// Returns written byte length (`1..=256`) on success or a negative error code (`-10..=-1`).
+/// Returns written byte length (`1..=272`) on success or a negative error code (`-10..=-1`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures out.len() < DECIMAL_CANON_BUF_CAP ==> result == -10
 //@ ensures (out.len() >= DECIMAL_CANON_BUF_CAP && (raw.len() == 0 || raw.len() > MAX_DECIMAL_LEXEME_LEN)) ==> result == -1
-//@ ensures result >= -10 && result <= 256
+//@ ensures result >= -10 && result <= 272
 //@ ensures result > 0 ==> result <= out.len()
 pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
     if out.len() < DECIMAL_CANON_BUF_CAP {
@@ -214,7 +214,7 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
         return -5
     }
 
-    // Parse optional exponent `(+|-)?[0-9]+`, rejecting empty, non-digit, or |exp| > 10_000.
+    // Parse optional exponent `(+|-)?[0-9]+`, rejecting empty, non-digit, or |exp| > 10_256.
     var exp: i64 = 0
     if has_exp {
         var ei: usize = mant_end + 1
@@ -233,7 +233,7 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
         }
         var mag: i64 = 0
         var mag_overflow: bool = false
-        //@ invariant ei <= n && mag >= 0 && mag <= 10000
+        //@ invariant ei <= n && mag >= 0 && mag <= MAX_DECIMAL_EXPONENT
         //@ decreases n - ei
         for ei < n {
             let eb: u8 = raw[ei]
@@ -241,10 +241,15 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
                 return -7
             }
             let dv: i64 = i64(eb - 48)
-            if mag > 1000 || (mag == 1000 && dv > 0) {
-                mag_overflow = true
+            if mag_overflow {
+                // Keep validating remaining bytes as ASCII digits.
             } else {
-                mag = mag * 10 + dv
+                let next_mag: i64 = mag * 10 + dv
+                if next_mag > MAX_DECIMAL_EXPONENT {
+                    mag_overflow = true
+                } else {
+                    mag = next_mag
+                }
             }
             ei += 1
         }
@@ -258,8 +263,8 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
         }
     }
 
-    // Adjust exponent by `-frac_len`. Since `frac_len <= 256` and `exp in -10000..=10000`,
-    // `exp` stays safely within `-10256..=10000`.
+    // Adjust exponent by `-frac_len`. Since `frac_len <= 272` and `exp in -10256..=10256`,
+    // `exp` stays safely within `-10528..=10256`.
     let total_digits: usize = int_len + frac_len
     exp -= i64(frac_len)
 
@@ -293,10 +298,10 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
     exp += i64(trailing_zeros)
     let sig_len_i: i64 = i64(sig_len)
     let sci_exp: i64 = exp + (sig_len_i - 1)
-    // Enforce idempotence domain: both normalized integer-mantissa exponent `exp` AND canonical
-    // scientific exponent `sci_exp` must stay within `-MAX_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT`
-    // so every emitted canonical token is accepted back unchanged by this parser.
-    if exp < -MAX_DECIMAL_EXPONENT || exp > MAX_DECIMAL_EXPONENT || sci_exp > MAX_DECIMAL_EXPONENT {
+    // Enforce idempotence domain by canonical scientific exponent `|sci_exp| <= 10_256`
+    // (a strict superset of legacy `len <= 256, |raw_exp| <= 10_000` inputs, since any legacy
+    // accepted value has `sci_exp in -10_000..=10_255` and canonical length `<= 261 <= 272`).
+    if sci_exp < -MAX_DECIMAL_EXPONENT || sci_exp > MAX_DECIMAL_EXPONENT {
         return -9
     }
 
@@ -407,14 +412,15 @@ pub fn canonicalize_decimal_lexeme_bytes(raw: []u8, out: mut []u8) i32 {
     }
 
     // Case 4: Canonical scientific notation: `[-]d[.ddd]e<sci_exp>`.
-    // Since `sig_len <= 256`, `wp` before `write_small_i64` is at most `1 + 1 + 1 + 255 + 1 = 259 <= 274`.
+    // Since `int_start == (1 if negative else 0)` and `sig_len <= n - int_start <= 272 - int_start`,
+    // `wp` before `write_small_i64` is at most `int_start + sig_len + 2 <= 274 = DECIMAL_CANON_BUF_CAP - 6`.
     out[wp] = mantissa_byte(raw, int_start, int_len, frac_start, frac_len, first_nz)
     wp += 1
     if sig_len > 1 {
         out[wp] = 46
         wp += 1
         var ci: usize = 1
-        //@ invariant ci >= 1 && ci <= sig_len && wp <= 2 + ci && sig_len <= 256
+        //@ invariant ci >= 1 && ci <= sig_len && wp == int_start + 1 + ci && int_start + sig_len <= MAX_DECIMAL_LEXEME_LEN
         //@ invariant out.len() >= DECIMAL_CANON_BUF_CAP
         //@ decreases sig_len - ci
         for ci < sig_len {

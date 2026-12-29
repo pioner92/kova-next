@@ -353,6 +353,7 @@ test "v4 in-memory SQLite queue idempotency, authority 403, NDJSON streaming chu
         lifecycle: init_background_lifecycle(1700000000000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -623,6 +624,7 @@ test "R2-03 unified source_id deduplication across turns and agent_queue without
         lifecycle: init_background_lifecycle(1000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: 1700000000000,
         clock_mono_override_ms: 1000,
         store: own store,
@@ -734,6 +736,7 @@ test "R1-07 unavailable supervisor retries queued item with bounded backoff, exh
         lifecycle: init_background_lifecycle(10000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: 1700000010000,
         clock_mono_override_ms: 10000,
         store: own store,
@@ -851,6 +854,7 @@ test "R1-08 transient SQLite failure preserves terminal finalization and blocks 
         lifecycle: init_background_lifecycle(10000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: 1700000005000,
         clock_mono_override_ms: 10000,
         store: own store,
@@ -996,6 +1000,7 @@ test "R2-05 unified timeout_ms validation distinguishes missing from invalid typ
         lifecycle: init_background_lifecycle(1000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -1051,6 +1056,578 @@ test "R2-05 unified timeout_ms validation distinguishes missing from invalid typ
         "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49989\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${q_valid.bytes().len()}\r\n\r\n${q_valid}",
     )
     testing::expect(q_v_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+
+    try rt.store->close()
+}
+
+test "R4-04 unscheduled queued head and due retry item progress without starvation and crash-paused stays paused" {
+    testing::expect(!QueueItemStatus.Paused.is_queue_terminal())
+    testing::expect(!QueueItemStatus.Paused.can_retry_not_started_spawn())
+    testing::expect(
+        decide_queue_cancel(true, QueueItemStatus.Paused) == QueueCancelVerdict.AllowCancel,
+    )
+
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("R404 Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "R404 Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1001,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r404",
+        instance_id: "inst-r404",
+        pid: 4450,
+        started_at_ms: 1700000000000,
+        bound_port: 49986,
+        http_addr: "127.0.0.1:49986",
+        control_socket: "/tmp/unit_r404/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(10000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        clock_wall_override_ms: 1700000010000,
+        clock_mono_override_ms: 10000,
+        store: own store,
+    }
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+
+    // 1. Ordinary two-item fixture: older unscheduled head (retry_count=0, retry_after_ms=0)
+    //    AND subsequent due retry item (retry_count=1, retry_after_ms=due).
+    let e1: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag.agent.id,
+        "r404-head-unsched",
+        "older unscheduled head",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000001000,
+    )
+    let e2: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag.agent.id,
+        "r404-due-retry",
+        "subsequent due retry",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000002000,
+    )
+    testing::expect(e1.item != null && e2.item != null)
+    if e1.item != null && e2.item != null {
+        try rt.store->record_queue_spawn_retry(
+            e2.item.id,
+            1,
+            1700000005000,
+            "prev busy",
+            1700000002500,
+        )
+
+        // First tick immediately acts on unscheduled head (no starvation!) -> retry_count becomes 1!
+        rt->tick_agent_queues(mut inert)
+        let after1: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+        testing::expect(after1.len() == 2 && after1[0].retry_count == 1)
+
+        // Advance across ticks: head progresses to terminal failed, then item 2 progresses cleanly!
+        var cur_mono: u64 = 10000
+        var cur_wall: u64 = 1700000010000
+        var step: u32 = 0
+        for step < 16 {
+            cur_mono += 10000
+            cur_wall += 10000
+            rt.clock_mono_override_ms = cur_mono
+            rt.clock_wall_override_ms = cur_wall
+            rt->tick_agent_queues(mut inert)
+            step += 1
+        }
+        let after_all: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+        testing::expect(after_all.len() == 2)
+        testing::expect(after_all[0].status == "failed" && after_all[1].status == "failed")
+        testing::expect(rt.queue_retry_deadlines.len() == 0)
+    }
+
+    // 2. Startup crash reconciliation explicitly marks remaining queued items behind an active
+    //    turn as 'paused' (NEVER left in 'queued'), never auto-started by ticks, and cancellable (200)!
+    let ag2: AgentCreateResult = try rt.store->create_agent_configured(
+        proj.project.id,
+        "R404 Crash Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1700000200000,
+    )
+    let c1: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag2.agent.id,
+        "r404-crash-active",
+        "active before crash",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000200001,
+    )
+    let c2: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag2.agent.id,
+        "r404-crash-behind",
+        "must become paused",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000200002,
+    )
+    let sha_c: ?String = net_sha256_hex("aqmcp_r404_crash_tok")
+    testing::expect(c1.item != null && c2.item != null && sha_c != null)
+    if c1.item != null && c2.item != null && sha_c != null {
+        let prep: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+            proj.project.id,
+            ag2.agent.id,
+            c1.item.id.clone(),
+            "r404-crash-active",
+            "active before crash",
+            "echo ok",
+            ".",
+            0,
+            30000,
+            sha_c,
+            9000000000000,
+            1700000200003,
+        )
+        try rt.store->mark_turn_running(prep.turn, 8010, 1700000200004)
+        try rt.store->reconcile_interrupted_executions(1700000200010)
+
+        let q_rec: List<QueueItemRow> = try rt.store->list_agent_queue(ag2.agent.id)
+        testing::expect(q_rec.len() == 2)
+        testing::expect(q_rec[0].status == "unknown_outcome")
+        testing::expect(q_rec[1].status == "paused" && q_rec[1].retry_after_ms == 0)
+
+        // Multiple ticks MUST NEVER start the crash-paused row!
+        rt.clock_mono_override_ms = 500000
+        rt->tick_agent_queues(mut inert)
+        rt->tick_agent_queues(mut inert)
+        let q_still: ?QueueItemRow = try rt.store->get_queue_item_by_id(c2.item.id)
+        testing::expect(q_still != null && q_still.status == "paused" && q_still.retry_count == 0)
+
+        // DELETE cancels 'paused' row cleanly with 200 OK!
+        let del_p: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "DELETE /v1/agents/${ag2.agent.id}/queue/${c2.item.id} HTTP/1.1\r\nHost: 127.0.0.1:49986\r\nX-Requested-With: AgentsQuarters\r\n\r\n",
+        )
+        testing::expect(del_p.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(del_p.response.contains("\"cancelled\":true"))
+    }
+
+    try rt.store->close()
+}
+
+test "R1-07 partial transient SQLite failure recording retry metadata retains pending persist and recovers cleanly" {
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("R107P Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "R107P Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1001,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r107p",
+        instance_id: "inst-r107p",
+        pid: 4451,
+        started_at_ms: 1700000000000,
+        bound_port: 49985,
+        http_addr: "127.0.0.1:49985",
+        control_socket: "/tmp/unit_r107p/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(10000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        clock_wall_override_ms: 1700000010000,
+        clock_mono_override_ms: 10000,
+        store: own store,
+    }
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+
+    let enq: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag.agent.id,
+        "r107p-item-1",
+        "recover retry persist",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000009000,
+    )
+    testing::expect(enq.item != null)
+    if enq.item != null {
+        let qid: String = enq.item.id.clone()
+        // Hold an active transaction so begin_tx() fails transiently during spawn/retry metadata write!
+        let hold_tx: sqlite::TxToken = try rt.store.db->begin_tx()
+        rt->tick_agent_queues(mut inert)
+
+        // Pending-retry-persist record is retained in memory while SQLite row still has retry_count=0.
+        testing::expect(rt.pending_retry_persists.len() == 1)
+        testing::expect(rt.pending_retry_persists[0].queue_item_id == qid)
+        testing::expect(rt.pending_retry_persists[0].retry_count == 1)
+        testing::expect(rt.pending_retry_persists[0].retry_after_mono_ms == 10100)
+        testing::expect(rt.pending_retry_persists[0].persist_attempts == 1)
+        let db_locked: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid)
+        testing::expect(db_locked != null && db_locked.retry_count == 0)
+
+        // Another tick while STILL locked retries persistence (blocks premature claim even if clock advances!).
+        rt.clock_mono_override_ms = 10050
+        rt->tick_agent_queues(mut inert)
+        testing::expect(
+            rt.pending_retry_persists.len() == 1
+            && rt.pending_retry_persists[0].persist_attempts == 2,
+        )
+
+        // Release SQLite lock: next tick persists retry_count=1 + journal event cleanly, and honors backoff!
+        try rt.store.db->rollback_tx(hold_tx)
+        let seq_before: u64 = try rt.store->latest_journal_seq()
+        rt->tick_agent_queues(mut inert)
+        testing::expect(rt.pending_retry_persists.len() == 0)
+        let db_persisted: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid)
+        testing::expect(
+            db_persisted != null
+            && db_persisted.status == "queued"
+            && db_persisted.retry_count == 1
+            && db_persisted.retry_after_ms == 1700000010100,
+        )
+        let seq_after: u64 = try rt.store->latest_journal_seq()
+        testing::expect(seq_after == seq_before + 1)
+
+        // Advance clock through remaining retries -> drains cleanly to terminal failed!
+        var cur_mono: u64 = 10050
+        var cur_wall: u64 = 1700000010000
+        var step: u32 = 0
+        for step < MAX_QUEUE_SPAWN_RETRIES + 2 {
+            cur_mono += 10000
+            cur_wall += 10000
+            rt.clock_mono_override_ms = cur_mono
+            rt.clock_wall_override_ms = cur_wall
+            rt->tick_agent_queues(mut inert)
+            step += 1
+        }
+        let db_end: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid)
+        testing::expect(
+            db_end != null
+            && db_end.status == "failed"
+            && db_end.retry_count == MAX_QUEUE_SPAWN_RETRIES,
+        )
+        testing::expect(rt.queue_retry_deadlines.len() == 0)
+    }
+
+    try rt.store->close()
+}
+
+test "R4-05 R4-06 R4-07 R4-08 R3-06 retry journal events, DB clear on claim/complete/cancel, unknown_outcome fail-closed, monotonic recovery, and cancel timer cleanup" {
+    testing::expect(SpawnAttemptKind.DefinitePreExecFailure.may_enter_pre_exec_retry())
+    testing::expect(!SpawnAttemptKind.UncertainPostLaunchOutcome.may_enter_pre_exec_retry())
+    testing::expect(!SpawnAttemptKind.Started.may_enter_pre_exec_retry())
+    testing::expect(
+        compute_recovered_retry_mono_deadline(1700000010500, 1700000010000, 20000, 5000) == 20500,
+    )
+    testing::expect(
+        compute_recovered_retry_mono_deadline(1700009999999, 1700000010000, 20000, 5000) == 25000,
+    )
+    testing::expect(
+        compute_recovered_retry_mono_deadline(1699999000000, 1700000010000, 20000, 5000) == 20000,
+    )
+
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("R4All Proj", ".", 1000)
+    let ag: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "R4All Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1001,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r4all",
+        instance_id: "inst-r4all",
+        pid: 4452,
+        started_at_ms: 1700000000000,
+        bound_port: 49984,
+        http_addr: "127.0.0.1:49984",
+        control_socket: "/tmp/unit_r4all/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(20000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        clock_wall_override_ms: 1700000010000,
+        clock_mono_override_ms: 20000,
+        store: own store,
+    }
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+
+    // 1. R4-05 + R3-06: Schedule retry -> appends atomic `queue_retry_scheduled` journal event & advances latest_seq;
+    //    DELETE cancels item -> clears DB retry_after_ms/last_error (R4-06) AND removes in-memory timer immediately (R3-06)!
+    let seq0: u64 = try rt.store->latest_journal_seq()
+    let qbody1 = "{\"text\":\"cancel scheduled retry\",\"source_id\":\"r306-cancel-1\"}"
+    let qresp1: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49984\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${qbody1.bytes().len()}\r\n\r\n${qbody1}",
+        mut inert,
+    )
+    testing::expect(qresp1.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(rt.queue_retry_deadlines.len() == 1)
+    let seq1: u64 = try rt.store->latest_journal_seq()
+    // Enqueue (+1) AND queue_retry_scheduled (+1) both appended atomically!
+    testing::expect(seq1 == seq0 + 2)
+    testing::expect(
+        qresp1.broadcast_sse_frame != null
+        && qresp1.broadcast_sse_frame.contains("event: queue_retry_scheduled\n"),
+    )
+
+    // Inspect durable journal_events via SSE replay (?once=1&after_seq=seq0) for R4-05 fields.
+    let rep_r405: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "GET /v1/events?once=1&after_seq=${seq0} HTTP/1.1\r\nHost: 127.0.0.1:49984\r\n\r\n",
+    )
+    testing::expect(rep_r405.response.contains("event: queue_retry_scheduled\n"))
+    testing::expect(rep_r405.response.contains("\"queue_id\":"))
+    testing::expect(rep_r405.response.contains("\"retry_count\":1"))
+    testing::expect(rep_r405.response.contains("\"retry_after_ms\":1700000010100"))
+    testing::expect(rep_r405.response.contains("\"last_error\":"))
+
+    let qlist1: List<QueueItemRow> = try rt.store->list_agent_queue(ag.agent.id)
+    testing::expect(qlist1.len() == 1)
+    let cancel_qid: String = qlist1[0].id.clone()
+    let del_r306: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "DELETE /v1/agents/${ag.agent.id}/queue/${cancel_qid} HTTP/1.1\r\nHost: 127.0.0.1:49984\r\nX-Requested-With: AgentsQuarters\r\n\r\n",
+    )
+    testing::expect(del_r306.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    // R3-06: 0 remaining retry timers immediately after cancellation!
+    testing::expect(rt.queue_retry_deadlines.len() == 0)
+    // R4-06: actual SQLite row cleared retry_after_ms & last_error on cancel!
+    let db_cancelled: ?QueueItemRow = try rt.store->get_queue_item_by_id(cancel_qid)
+    testing::expect(
+        db_cancelled != null
+        && db_cancelled.status == "cancelled"
+        && db_cancelled.retry_after_ms == 0
+        && db_cancelled.last_error == "",
+    )
+
+    // 2. R4-06: Retry succeeds -> claiming (`running`) AND completing (`completed`) clear retry_after_ms & last_error IN SQLITE!
+    let e_ok: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag.agent.id,
+        "r406-retry-ok",
+        "succeeds on retry",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000020000,
+    )
+    let sha_ok: ?String = net_sha256_hex("aqmcp_r406_retry_ok_tok")
+    testing::expect(e_ok.item != null && sha_ok != null)
+    if e_ok.item != null && sha_ok != null {
+        let qid_ok: String = e_ok.item.id.clone()
+        try rt.store->record_queue_spawn_retry(
+            qid_ok,
+            2,
+            1700000020500,
+            "temporary capacity",
+            1700000020100,
+        )
+        let db_before_claim: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid_ok)
+        testing::expect(
+            db_before_claim != null
+            && db_before_claim.retry_count == 2
+            && db_before_claim.retry_after_ms == 1700000020500
+            && db_before_claim.last_error == "temporary capacity",
+        )
+
+        // Claim row into 'running' -> DB row MUST immediately clear retry_after_ms=0 & last_error=""!
+        let prep_ok: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+            proj.project.id,
+            ag.agent.id,
+            qid_ok.clone(),
+            "r406-retry-ok",
+            "succeeds on retry",
+            "echo ok",
+            ".",
+            0,
+            30000,
+            sha_ok,
+            9000000000000,
+            1700000021000,
+        )
+        let db_running: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid_ok)
+        testing::expect(
+            db_running != null
+            && db_running.status == "running"
+            && db_running.retry_count == 2
+            && db_running.retry_after_ms == 0
+            && db_running.last_error == "",
+        )
+
+        // Complete turn -> DB row stays cleared (status='completed', retry_after_ms=0, last_error='')!
+        try rt.store->mark_turn_running(prep_ok.turn, 8011, 1700000021001)
+        try rt.store->finish_turn_and_execution(
+            prep_ok.turn.id,
+            prep_ok.execution.id,
+            ag.agent.id,
+            qid_ok.clone(),
+            TurnState.Completed,
+            0,
+            null,
+            "ok",
+            "done",
+            1700000021050,
+        )
+        let db_done: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid_ok)
+        testing::expect(
+            db_done != null
+            && db_done.status == "completed"
+            && db_done.retry_count == 2
+            && db_done.retry_after_ms == 0
+            && db_done.last_error == "",
+        )
+    }
+
+    // 3. R4-07: `schedule_queue_retry` on an `unknown_outcome` row fails cleanly (StoreError.Constraint)
+    //    with 0 journal events added and 0 in-memory retry timers!
+    let e_uo: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag.agent.id,
+        "r407-uo-row",
+        "post launch uncertain",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000030000,
+    )
+    let sha_uo: ?String = net_sha256_hex("aqmcp_r407_uo_tok")
+    testing::expect(e_uo.item != null && sha_uo != null)
+    if e_uo.item != null && sha_uo != null {
+        let qid_uo: String = e_uo.item.id.clone()
+        let prep_uo: TurnStartPrepared = try rt.store->prepare_turn_with_execution(
+            proj.project.id,
+            ag.agent.id,
+            qid_uo.clone(),
+            "r407-uo-row",
+            "post launch uncertain",
+            "echo ok",
+            ".",
+            0,
+            30000,
+            sha_uo,
+            9000000000000,
+            1700000030001,
+        )
+        try rt.store->finish_turn_and_execution(
+            prep_uo.turn.id,
+            prep_uo.execution.id,
+            ag.agent.id,
+            qid_uo.clone(),
+            TurnState.UnknownOutcome,
+            null,
+            null,
+            "",
+            "",
+            1700000030002,
+        )
+        let seq_pre_uo: u64 = try rt.store->latest_journal_seq()
+        let sched_uo: QueueRetryResult!StoreError = rt->schedule_queue_retry(
+            qid_uo,
+            ag.agent.id,
+            1,
+            100,
+            "should be rejected",
+        )
+        testing::expect(sched_uo.error == StoreError.Constraint)
+        testing::expect(rt.queue_retry_deadlines.len() == 0)
+        testing::expect(rt.pending_retry_persists.len() == 0)
+        testing::expect(try rt.store->latest_journal_seq() == seq_pre_uo)
+        let db_uo: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid_uo)
+        testing::expect(
+            db_uo != null && db_uo.status == "unknown_outcome" && db_uo.retry_count == 0,
+        )
+    }
+
+    // 4. R4-08: After restart (empty queue_retry_deadlines), first encounter clamps & pins
+    //    CLOCK_MONOTONIC deadline ONCE; huge backward wall-clock jump NEVER delays retry!
+    let e_rec: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag.agent.id,
+        "r408-recover-mono",
+        "recovered retry",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000040000,
+    )
+    testing::expect(e_rec.item != null)
+    if e_rec.item != null {
+        let qid_rec: String = e_rec.item.id.clone()
+        // Persist retry_after_ms = 1700000050500 (500ms after wall=1700000050000) with EMPTY in-memory map!
+        try rt.store->record_queue_spawn_retry(
+            qid_rec,
+            1,
+            1700000050500,
+            "transient before restart",
+            1700000050000,
+        )
+        rt.queue_retry_deadlines = List<QueueRetryDeadline>.new()
+        rt.clock_wall_override_ms = 1700000050000
+        rt.clock_mono_override_ms = 30000
+
+        // First encounter pins mono deadline ONCE at 30_000 + 500 = 30_500 (not yet due!).
+        rt->tick_agent_queues(mut inert)
+        testing::expect(rt.queue_retry_deadlines.len() == 1)
+        testing::expect(rt.get_queue_retry_mono_deadline(qid_rec) == 30500)
+        let db_r1: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid_rec)
+        testing::expect(db_r1 != null && db_r1.retry_count == 1)
+
+        // Massive backward wall-clock NTP jump (-100 billion ms!), while monotonic reaches 30_500 ->
+        // MUST evaluate strictly against CLOCK_MONOTONIC and fire retry #2 immediately!
+        rt.clock_wall_override_ms = 1600000000000
+        rt.clock_mono_override_ms = 30500
+        rt->tick_agent_queues(mut inert)
+        let db_r2: ?QueueItemRow = try rt.store->get_queue_item_by_id(qid_rec)
+        testing::expect(db_r2 != null && db_r2.retry_count == 2)
+    }
 
     try rt.store->close()
 }

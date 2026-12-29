@@ -1,6 +1,6 @@
 diff -ruN a/src/build_command.kova b/src/build_command.kova
---- a/src/build_command.kova	2026-12-28 01:21:47
-+++ b/src/build_command.kova	2026-12-29 00:05:33
+--- a/src/build_command.kova	2026-12-29 01:22:08
++++ b/src/build_command.kova	2026-12-29 01:22:09
 @@ -248,6 +248,9 @@
      checks: bool,
      use_packs: bool,
@@ -222,8 +222,8 @@ diff -ruN a/src/build_command.kova b/src/build_command.kova
          stderr::print(
              "error: use `--internal-wasm-compact` only for a pure Kova `--release --target=browser-wasm` build\n",
 diff -ruN a/src/build_javascript.kova b/src/build_javascript.kova
---- a/src/build_javascript.kova	2026-12-28 01:21:47
-+++ b/src/build_javascript.kova	2026-12-29 00:05:33
+--- a/src/build_javascript.kova	2026-12-29 01:22:08
++++ b/src/build_javascript.kova	2026-12-29 01:22:09
 @@ -78,6 +78,7 @@
                      checks: input.checks,
                      use_packs: made.use_packs,
@@ -233,8 +233,8 @@ diff -ruN a/src/build_javascript.kova b/src/build_javascript.kova
              }
              for d in made.snapshot.diags {
 diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
---- a/src/build_package_c.kova	2026-12-28 01:21:47
-+++ b/src/build_package_c.kova	2026-12-29 00:40:35
+--- a/src/build_package_c.kova	2026-12-29 01:22:08
++++ b/src/build_package_c.kova	2026-12-29 01:22:09
 @@ -344,6 +344,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
@@ -268,8 +268,8 @@ diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
          target::Os.Linux => {}
          target::Os.Macos => {
 diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
---- a/src/c_build/apple_link.kova	2026-12-28 01:21:47
-+++ b/src/c_build/apple_link.kova	2026-12-29 00:44:19
+--- a/src/c_build/apple_link.kova	2026-12-29 01:22:08
++++ b/src/c_build/apple_link.kova	2026-12-29 01:22:08
 @@ -2,6 +2,8 @@
  //! -why_load trace tells us which members actually joined the program.
  
@@ -279,7 +279,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
  import kova_compiler::link
  import kova_compiler::package
  
-@@ -136,4 +138,269 @@
+@@ -136,4 +138,391 @@
              member.symbols->push(String.over(symbol.name(body)).clone())
          }
      }
@@ -427,7 +427,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    NotFound,
 +}
 +
-+fn collect_l_dirs(words: []String, out: mut List<String>) {
++fn collect_driver_l_dirs(words: []String, out: mut List<String>) {
 +    var i: usize = 0
 +    for i < words.len() {
 +        let w: String = words[i]
@@ -443,10 +443,78 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    }
 +}
 +
++fn collect_linker_l_dirs(words: []String, out: mut List<String>) {
++    var i: usize = 0
++    for i < words.len() {
++        let w: String = words[i]
++        if w == "-Xlinker" && i + 1 < words.len() {
++            let arg: String = words[i + 1]
++            if arg == "-L" && i + 3 < words.len() && words[i + 2] == "-Xlinker" {
++                out->push(words[i + 3].clone())
++                i += 4
++                continue
++            }
++            if arg.starts_with("-L") && arg.len() > 2 {
++                out->push(arg[2..].clone())
++            }
++            i += 2
++            continue
++        }
++        if w.starts_with("-Wl,") {
++            var expect_dir = false
++            for p in w[4..].split(",") {
++                if expect_dir {
++                    out->push(p.clone())
++                    expect_dir = false
++                } else if p == "-L" {
++                    expect_dir = true
++                } else if p.starts_with("-L") && p.len() > 2 {
++                    out->push(p[2..].clone())
++                }
++            }
++        }
++        i += 1
++    }
++}
++
++fn update_search_dylibs_first(words: []String, dylibs_first: mut bool) {
++    var i: usize = 0
++    for i < words.len() {
++        let w: String = words[i]
++        if w == "-Xlinker" && i + 1 < words.len() {
++            let arg: String = words[i + 1]
++            if arg == "-search_dylibs_first" {
++                dylibs_first.* = true
++            } else if arg == "-search_paths_first" {
++                dylibs_first.* = false
++            }
++            i += 2
++            continue
++        }
++        if w.starts_with("-Wl,") {
++            for p in w[4..].split(",") {
++                if p == "-search_dylibs_first" {
++                    dylibs_first.* = true
++                } else if p == "-search_paths_first" {
++                    dylibs_first.* = false
++                }
++            }
++        }
++        i += 1
++    }
++}
++
++fn (flags: Flags).macos_search_dylibs_first() bool {
++    var dylibs_first = false
++    update_search_dylibs_first(flags.cc, mut dylibs_first)
++    update_search_dylibs_first(flags.machine, mut dylibs_first)
++    return dylibs_first
++}
++
 +fn (flags: Flags).macos_library_search_dirs(env: []String) List<String> {
 +    var dirs = List<String>.new()
-+    collect_l_dirs(flags.cc, mut dirs)
-+    collect_l_dirs(flags.machine, mut dirs)
++    collect_driver_l_dirs(flags.cc, mut dirs)
++    collect_driver_l_dirs(flags.machine, mut dirs)
 +    let lp: ?String = host::env_value(env, "LIBRARY_PATH")
 +    if lp != null && lp.len() != 0 {
 +        for seg in lp.split(":") {
@@ -457,45 +525,68 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            }
 +        }
 +    }
++    collect_linker_l_dirs(flags.cc, mut dirs)
++    collect_linker_l_dirs(flags.machine, mut dirs)
 +    return dirs
 +}
 +
-+fn resolve_macos_library(library: String, search_dirs: []String, io: std::Io) MacosLibKind {
-+    for dir in search_dirs {
-+        for ext in [".dylib", ".tbd"] {
-+            let cand: String = package::join(dir, "lib${library}${ext}")
-+            let st: ?fs::Stat!std::IoError = fs::stat(cand, io)
-+            if st.error == null && st != null && st.kind == fs::Kind.File {
++fn dir_has_dynamic_lib(dir: String, library: String, io: std::Io) bool {
++    for ext in [".dylib", ".tbd"] {
++        let cand: String = package::join(dir, "lib${library}${ext}")
++        let st: ?fs::Stat!std::IoError = fs::stat(cand, io)
++        if st.error == null && st != null && st.kind == fs::Kind.File {
++            return true
++        }
++    }
++    return false
++}
++
++fn dir_archive_lib(dir: String, library: String, io: std::Io) ?String {
++    let acand: String = package::join(dir, "lib${library}.a")
++    let ast: ?fs::Stat!std::IoError = fs::stat(acand, io)
++    if ast.error == null && ast != null && ast.kind == fs::Kind.File {
++        let rp: ?String!std::IoError = fs::realpath(acand, io)
++        if rp.error == null && rp != null {
++            return rp
++        }
++        return acand
++    }
++    return null
++}
++
++fn resolve_macos_library(
++    library: String,
++    search_dirs: []String,
++    dylibs_first: bool,
++    io: std::Io,
++) MacosLibKind {
++    if dylibs_first {
++        for dir in search_dirs {
++            if dir_has_dynamic_lib(dir, library, io) {
 +                return MacosLibKind.Dynamic
 +            }
 +        }
-+        let acand: String = package::join(dir, "lib${library}.a")
-+        let ast: ?fs::Stat!std::IoError = fs::stat(acand, io)
-+        if ast.error == null && ast != null && ast.kind == fs::Kind.File {
-+            let rp: ?String!std::IoError = fs::realpath(acand, io)
-+            if rp.error == null && rp != null {
-+                return MacosLibKind.Archive{ path: own rp }
++        for dir in search_dirs {
++            let apath: ?String = dir_archive_lib(dir, library, io)
++            if apath != null {
++                return MacosLibKind.Archive{ path: own apath }
 +            }
-+            return MacosLibKind.Archive{ path: own acand }
++        }
++        return MacosLibKind.NotFound
++    }
++    for dir in search_dirs {
++        if dir_has_dynamic_lib(dir, library, io) {
++            return MacosLibKind.Dynamic
++        }
++        let apath: ?String = dir_archive_lib(dir, library, io)
++        if apath != null {
++            return MacosLibKind.Archive{ path: own apath }
 +        }
 +    }
 +    return MacosLibKind.NotFound
 +}
 +
-+// Appends macOS library link flags with scoped Objective-C category retention:
-+// static `.a` archives declared in `objc_libs` or containing Mach-O Objective-C
-+// category/class metadata are linked via `-Xlinker -force_load -Xlinker <path>`
-+// so Apple ld64 never drops categories while keeping ordinary `-dead_strip` for
-+// all non-ObjC archives (and dead functions inside force-loaded archives).
-+pub fn append_macos_libraries(
-+    argv: mut List<String>,
-+    libraries: []String,
-+    objc_libs: []String,
-+    flags: Flags,
-+    env: []String,
-+    io: std::Io,
-+) {
-+    let search_dirs: List<String> = flags.macos_library_search_dirs(env)
++fn ordered_macos_libraries(libraries: []String, objc_libs: []String) List<String> {
 +    var ordered = List<String>.new()
 +    var seen = Set<String>.new()
 +    for lib in libraries {
@@ -510,27 +601,58 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            ordered->push(ol.clone())
 +        }
 +    }
-+    var emitted_objc_flag = false
++    return ordered
++}
++
++// Appends macOS library link flags using native `-l<name>` resolution and
++// Apple ld64's `-Wl,-ObjC` when Objective-C static-archive category/class
++// retention is needed:
++//   - Every library stays an ordinary `-l<name>` so Apple ld64 applies its
++//     exact native `.dylib`/`.tbd`-first resolution policy across all `-L`,
++//     `-Wl,-L`, `LIBRARY_PATH`, SDK, wrapper-CC, and `-search_dylibs_first` rules.
++//   - `-Wl,-ObjC` is emitted once per link command only when an explicitly
++//     declared `[c] objc_libs` entry is not shadowed by a `.dylib`/`.tbd` or an
++//     actually-selected static `.a` contains Mach-O Objective-C metadata.
++//   - Under `-Wl,-ObjC`, Apple ld64 loads only archive members defining ObjC
++//     classes/categories; unused ordinary C `.o` members in mixed archives stay
++//     lazily skipped, and `-Wl,-dead_strip` eliminates dead C functions.
++pub fn append_macos_libraries(
++    argv: mut List<String>,
++    libraries: []String,
++    objc_libs: []String,
++    flags: Flags,
++    env: []String,
++    io: std::Io,
++) {
++    let ordered: List<String> = ordered_macos_libraries(libraries, objc_libs)
++    let search_dirs: List<String> = flags.macos_library_search_dirs(env)
++    let dylibs_first: bool = flags.macos_search_dylibs_first()
++    var need_objc = false
 +    for lib in ordered {
++        if need_objc {
++            break
++        }
 +        let explicit_objc: bool = objc_libs.contains(lib)
-+        let resolved: MacosLibKind = resolve_macos_library(lib, search_dirs, io)
++        let resolved: MacosLibKind = resolve_macos_library(lib, search_dirs, dylibs_first, io)
 +        match resolved {
 +            MacosLibKind.Archive => {
 +                if explicit_objc || archive_has_objc_metadata(resolved.path, io) {
-+                    argv->append(["-Xlinker", "-force_load", "-Xlinker", resolved.path.clone()])
-+                } else {
-+                    argv->push("-l${lib}")
++                    need_objc = true
 +                }
 +            }
-+            MacosLibKind.Dynamic => argv->push("-l${lib}")
++            MacosLibKind.Dynamic => {}
 +            MacosLibKind.NotFound => {
-+                if explicit_objc && !emitted_objc_flag {
-+                    argv->push("-Wl,-ObjC")
-+                    emitted_objc_flag = true
++                if explicit_objc {
++                    need_objc = true
 +                }
-+                argv->push("-l${lib}")
 +            }
 +        }
++    }
++    if need_objc {
++        argv->push("-Wl,-ObjC")
++    }
++    for lib in ordered {
++        argv->push("-l${lib}")
 +    }
 +}
 +
@@ -550,8 +672,8 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    return out
  }
 diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
---- a/src/c_build/compile.kova	2026-12-28 01:21:47
-+++ b/src/c_build/compile.kova	2026-12-29 00:05:33
+--- a/src/c_build/compile.kova	2026-12-29 01:22:08
++++ b/src/c_build/compile.kova	2026-12-29 01:22:08
 @@ -109,6 +109,9 @@
      var words = List<String>.new()
      target::append_c_flags(mut words, prefix)
@@ -585,8 +707,8 @@ diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
      stamp.add_to(mut key)
      key->add(u64.to_little_endian(u64(env.len())))
 diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
---- a/src/c_build/cross.kova	2026-12-28 01:21:47
-+++ b/src/c_build/cross.kova	2026-12-29 00:39:37
+--- a/src/c_build/cross.kova	2026-12-29 01:22:08
++++ b/src/c_build/cross.kova	2026-12-29 01:22:08
 @@ -71,6 +71,31 @@
      }
  }
@@ -628,8 +750,8 @@ diff -ruN a/src/c_build/cross.kova b/src/c_build/cross.kova
          return SystemLinkError.Diagnostic{
              text: "error[not-supported]: this program links the system library `${c.libs[0].name}`, and kova has no copy of it for ${t.name()}: a program for ${t.name()} links only the C library\n",
 diff -ruN a/src/c_build/link_diagnostics.kova b/src/c_build/link_diagnostics.kova
---- a/src/c_build/link_diagnostics.kova	2026-12-28 01:21:47
-+++ b/src/c_build/link_diagnostics.kova	2026-12-29 00:40:52
+--- a/src/c_build/link_diagnostics.kova	2026-12-29 01:22:08
++++ b/src/c_build/link_diagnostics.kova	2026-12-29 01:22:08
 @@ -398,7 +398,8 @@
          if member == null {
              return
@@ -651,8 +773,8 @@ diff -ruN a/src/c_build/link_diagnostics.kova b/src/c_build/link_diagnostics.kov
      }
      let module: String = program.std_objects[slot - program.package_objects.len()].module
 diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
---- a/src/c_build/link_failure.kova	2026-12-28 01:21:47
-+++ b/src/c_build/link_failure.kova	2026-12-29 00:40:35
+--- a/src/c_build/link_failure.kova	2026-12-29 01:22:08
++++ b/src/c_build/link_failure.kova	2026-12-29 01:22:08
 @@ -92,6 +92,9 @@
              if phrase == "library '" && line != "ld: library '${name}' not found" {
                  return null
@@ -734,8 +856,8 @@ diff -ruN a/src/c_build/link_failure.kova b/src/c_build/link_failure.kova
                  "  the linker: ${note}\n",
              )
 diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
---- a/src/c_build/system_link.kova	2026-12-28 01:21:47
-+++ b/src/c_build/system_link.kova	2026-12-29 00:44:19
+--- a/src/c_build/system_link.kova	2026-12-29 01:22:08
++++ b/src/c_build/system_link.kova	2026-12-29 01:22:08
 @@ -18,6 +18,8 @@
      pub kova_object: String,
      pub inputs: LinkObjects,
@@ -912,7 +1034,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
      if flags.windows != null {
          append_windows_libraries(mut argv, flags.windows)
      }
-@@ -490,6 +548,71 @@
+@@ -490,6 +548,59 @@
      if machine.os == target::Os.Linux {
          argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
      }
@@ -931,24 +1053,12 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +        return argv
 +    }
 +    if machine.os == target::Os.Macos {
-+        var emitted_objc = false
-+        var seen = Set<String>.new()
-+        for library in program.libraries {
-+            seen->add(library.clone())
-+            if program.objc_libs.contains(library) && !emitted_objc {
-+                argv->push("-Wl,-ObjC")
-+                emitted_objc = true
-+            }
-+            argv->push("-l${library}")
++        let ordered: List<String> = ordered_macos_libraries(program.libraries, program.objc_libs)
++        if program.objc_libs.len() != 0 {
++            argv->push("-Wl,-ObjC")
 +        }
-+        for ol in program.objc_libs {
-+            if !seen.contains(ol) {
-+                if !emitted_objc {
-+                    argv->push("-Wl,-ObjC")
-+                    emitted_objc = true
-+                }
-+                argv->push("-l${ol}")
-+            }
++        for library in ordered {
++            argv->push("-l${library}")
 +        }
 +    } else {
 +        for library in program.libraries {
@@ -985,8 +1095,8 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
  }
  
 diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kova
---- a/src/c_build/system_link.test.kova	2026-12-28 01:21:47
-+++ b/src/c_build/system_link.test.kova	2026-12-29 00:44:19
+--- a/src/c_build/system_link.test.kova	2026-12-29 01:22:08
++++ b/src/c_build/system_link.test.kova	2026-12-29 01:22:08
 @@ -5,6 +5,7 @@
  import kova_compiler::host
  import kova_compiler::image
@@ -1003,10 +1113,11 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
      }
      let fragments = image::Packet<image::Image>.new(image::Image.new())
      let names = link::ObjectNames.new()
-@@ -225,4 +227,53 @@
+@@ -224,5 +226,226 @@
+             testing::expect(other.std_archive(own_sources, io) == null)
          }
      }
-     try fs::remove_tree(dir, io)
++    try fs::remove_tree(dir, io)
 +}
 +
 +test "macOS system link passes -framework flags and non-Apple targets reject ObjC and frameworks" {
@@ -1056,10 +1167,182 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    testing::expect(reject_apple_only_c(target::MACOS_ARM64, ol_c).error == null)
 +    testing::expect(reject_apple_only_c(target::LINUX_ARM64, ol_c).error != null)
 +    testing::expect(reject_apple_only_c(target::WINDOWS_ARM64, ol_c).error != null)
++}
++
++fn synthetic_macho_archive(with_objc_catlist: bool) List<u8> {
++    var obj = List<u8>.new()
++    let cmdsize: u32 = 72 + 80
++    // mach_header_64 (32 bytes): MH_MAGIC_64, ncmds=1, sizeofcmds=cmdsize
++    for word in [u32(0xfeed_facf), 0x0100_000c, 0, 1, 1, cmdsize, 0, 0] {
++        obj->append(u32.to_little_endian(word))
++    }
++    // LC_SEGMENT_64 (72 bytes): cmd=0x19, cmdsize=152, nsects=1 at offset 64
++    obj->append(u32.to_little_endian(0x19))
++    obj->append(u32.to_little_endian(cmdsize))
++    for _ in 0..<56 {
++        obj->push(0)
++    }
++    obj->append(u32.to_little_endian(1))
++    obj->append(u32.to_little_endian(0))
++    // section_64 (80 bytes): sectname[16], segname[16], padding[48]
++    let sect: String
++    let seg: String
++    if with_objc_catlist {
++        sect = "__objc_catlist"
++        seg = "__DATA_CONST"
++    } else {
++        sect = "__text"
++        seg = "__TEXT"
++    }
++    obj->append(sect)
++    for _ in sect.len()..<16 {
++        obj->push(0)
++    }
++    obj->append(seg)
++    for _ in seg.len()..<16 {
++        obj->push(0)
++    }
++    for _ in 0..<48 {
++        obj->push(0)
++    }
++    var ar = List<u8>.new()
++    let digits = "${obj.len()}"
++    ar->append("!<arch>\n")
++    ar->append("member.o        0           0     0     100644  ")
++    ar->append(digits)
++    ar->append(" ".repeat(10 - digits.len()))
++    ar->append("`\n")
++    let need_pad: bool = obj.len() % 2 != 0
++    ar->append(own obj)
++    if need_pad {
++        ar->push('\n')
++    }
++    return ar
++}
++
++test "R4-01 and R4-02: macOS link uses -Wl,-ObjC and native -l<name>, never -force_load" (
++    io: std::Io,
++) {
++    let dir: String = try fs::mkdtemp(io)
++    let d1 = "${dir}/d1"
++    let d2 = "${dir}/d2"
++    try fs::mkdir(d1, io)
++    try fs::mkdir(d2, io)
++
++    let objc_ar: List<u8> = synthetic_macho_archive(true)
++    let plain_ar: List<u8> = synthetic_macho_archive(false)
++
++    // Mixed/ObjC archive only, plus plain C archive in d1.
++    try write_link_input("${d1}/libmixed.a", objc_ar, io)
++    try write_link_input("${d1}/libplain.a", plain_ar, io)
++    // Both libboth.dylib and ObjC libboth.a in the same directory d1.
++    try write_link_input("${d1}/libboth.a", objc_ar, io)
++    try write_link_input("${d1}/libboth.dylib", "stub", io)
++    // Across dirs: d1 has ObjC libsplit.a, d2 has libsplit.dylib.
++    try write_link_input("${d1}/libsplit.a", objc_ar, io)
++    try write_link_input("${d2}/libsplit.dylib", "stub", io)
++
++    let t: target::Target = target::MACOS_ARM64
++    let base_flags = Flags{
++        cc: List<String>.from(["cc"]),
++        machine: native_flags(t),
++        release: true,
++        ..
++    }
++    let env_d1: List<String> = List<String>.from(["LIBRARY_PATH=${d1}"])
++    let env_both: List<String> = List<String>.from(["LIBRARY_PATH=${d1}:${d2}"])
++
++    // 1. Plain non-ObjC static archive: NO -Wl,-ObjC and NO -force_load.
++    var argv_plain = List<String>.new()
++    append_macos_libraries(mut argv_plain, ["plain"], [], base_flags, env_d1, io)
++    testing::expect(argv_plain == ["-lplain"])
++
++    // 2. R4-01: Auto-detected ObjC archive emits -Wl,-ObjC + native -l<name> (NEVER -force_load).
++    var argv_mixed = List<String>.new()
++    append_macos_libraries(mut argv_mixed, ["mixed", "plain"], [], base_flags, env_d1, io)
++    testing::expect(argv_mixed == ["-Wl,-ObjC", "-lmixed", "-lplain"])
++
++    // 3. R4-01: Explicit objc_libs emits -Wl,-ObjC once + deduplicated -l<name> (NEVER -force_load).
++    var argv_explicit = List<String>.new()
++    append_macos_libraries(
++        mut argv_explicit,
++        ["mixed", "plain"],
++        ["mixed", "external_objc"],
++        base_flags,
++        env_d1,
++        io,
++    )
++    testing::expect(argv_explicit == ["-Wl,-ObjC", "-lmixed", "-lplain", "-lexternal_objc"])
++
++    // 4. R4-02: Same directory has BOTH .dylib and ObjC .a -> keeps native -lboth (no -force_load,
++    //    no spurious -Wl,-ObjC) for both plain libs and explicit objc_libs.
++    var argv_both_plain = List<String>.new()
++    append_macos_libraries(mut argv_both_plain, ["both"], [], base_flags, env_d1, io)
++    testing::expect(argv_both_plain == ["-lboth"])
++    var argv_both_objc = List<String>.new()
++    append_macos_libraries(mut argv_both_objc, ["both"], ["both"], base_flags, env_d1, io)
++    testing::expect(argv_both_objc == ["-lboth"])
++
++    // 5. R4-02: Across dirs (d1=.a, d2=.dylib):
++    //    - default (-search_paths_first): selects d1's ObjC .a -> emits -Wl,-ObjC -lsplit (still -lsplit!)
++    //    - -Wl,-search_dylibs_first: selects d2's .dylib -> emits -lsplit
++    //    - driver -L d2 before LIBRARY_PATH=d1: selects d2's .dylib -> emits -lsplit
++    var argv_split_default = List<String>.new()
++    append_macos_libraries(mut argv_split_default, ["split"], [], base_flags, env_both, io)
++    testing::expect(argv_split_default == ["-Wl,-ObjC", "-lsplit"])
++
++    let flags_dylibs_first = Flags{
++        cc: List<String>.from(["cc", "-Wl,-search_dylibs_first"]),
++        machine: native_flags(t),
++        release: true,
++        ..
++    }
++    var argv_split_df = List<String>.new()
++    append_macos_libraries(mut argv_split_df, ["split"], [], flags_dylibs_first, env_both, io)
++    testing::expect(argv_split_df == ["-lsplit"])
++
++    let flags_l_d2 = Flags{
++        cc: List<String>.from(["cc", "-L", d2.clone()]),
++        machine: native_flags(t),
++        release: true,
++        ..
++    }
++    var argv_split_l = List<String>.new()
++    append_macos_libraries(mut argv_split_l, ["split"], [], flags_l_d2, env_d1, io)
++    testing::expect(argv_split_l == ["-lsplit"])
++
++    // 6. system_words with explicit objc_libs emits -Wl,-ObjC once before deduplicated -l flags.
++    let program = SystemProgram{
++        output: "build/app",
++        kova_object: "build/code.o",
++        inputs: LinkObjects{
++            runtime: "runtime.a",
++            package_objects: List<String>.new(),
++            std_objects: List<StdObject>.new(),
++        },
++        libraries: List<String>.from(["mixed", "c++"]),
++        objc_libs: List<String>.from(["mixed", "extra_objc"]),
++        frameworks: List<String>.from(["Foundation"]),
++    }
++    let fragments = image::Packet<image::Image>.new(image::Image.new())
++    let names = link::ObjectNames.new()
++    let sw: List<String> = program.system_words(t, base_flags, fragments, names)
++    let sw_slice: []String = sw
++    testing::expect(
++        sw_slice.ends_with([
++            "-Wl,-ObjC",
++            "-lmixed",
++            "-lc++",
++            "-lextra_objc",
++            "-framework",
++            "Foundation",
++        ]),
++    )
+     try fs::remove_tree(dir, io)
  }
 diff -ruN a/src/c_build/text_objects.kova b/src/c_build/text_objects.kova
---- a/src/c_build/text_objects.kova	2026-12-28 01:21:47
-+++ b/src/c_build/text_objects.kova	2026-12-29 00:05:33
+--- a/src/c_build/text_objects.kova	2026-12-29 01:22:08
++++ b/src/c_build/text_objects.kova	2026-12-29 01:22:08
 @@ -37,6 +37,7 @@
      env: List<String>,
      cwd: String,
@@ -1106,8 +1389,8 @@ diff -ruN a/src/c_build/text_objects.kova b/src/c_build/text_objects.kova
  }
  
 diff -ruN a/src/c_build/text_objects.test.kova b/src/c_build/text_objects.test.kova
---- a/src/c_build/text_objects.test.kova	2026-12-28 01:21:47
-+++ b/src/c_build/text_objects.test.kova	2026-12-29 00:05:33
+--- a/src/c_build/text_objects.test.kova	2026-12-29 01:22:08
++++ b/src/c_build/text_objects.test.kova	2026-12-29 01:22:08
 @@ -352,6 +352,7 @@
          env: List<String>.from(["PATH=/usr/bin:/bin"]),
          cwd: "${f.root}/one",
@@ -1160,8 +1443,8 @@ diff -ruN a/src/c_build/text_objects.test.kova b/src/c_build/text_objects.test.k
 +    try fs::remove_tree(f.root, io)
  }
 diff -ruN a/src/c_objects.kova b/src/c_objects.kova
---- a/src/c_objects.kova	2026-12-28 01:21:47
-+++ b/src/c_objects.kova	2026-12-29 00:05:33
+--- a/src/c_objects.kova	2026-12-29 01:22:08
++++ b/src/c_objects.kova	2026-12-29 01:22:09
 @@ -141,6 +141,7 @@
      sides: mut c_build::Sides,
      io: std::Io,
@@ -1171,8 +1454,8 @@ diff -ruN a/src/c_objects.kova b/src/c_objects.kova
      let result: c_build::BatchResult!c_build::CompileError = compile_c_sources(
          origins.c,
 diff -ruN a/src/check_command.kova b/src/check_command.kova
---- a/src/check_command.kova	2026-12-28 01:21:47
-+++ b/src/check_command.kova	2026-12-29 00:39:37
+--- a/src/check_command.kova	2026-12-29 01:22:08
++++ b/src/check_command.kova	2026-12-29 01:22:09
 @@ -1530,6 +1530,16 @@
              asked.owner = usize(rows[asked.owner])
          }
@@ -1205,8 +1488,8 @@ diff -ruN a/src/check_command.kova b/src/check_command.kova
      let marked: bool
      if known != null {
 diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
---- a/src/code_reuse.kova	2026-12-28 01:21:47
-+++ b/src/code_reuse.kova	2026-12-29 00:39:37
+--- a/src/code_reuse.kova	2026-12-29 01:22:08
++++ b/src/code_reuse.kova	2026-12-29 01:22:09
 @@ -15,6 +15,7 @@
  import kova_compiler::image
  import kova_compiler::index
@@ -1262,8 +1545,8 @@ diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
          return out
      }
 diff -ruN a/src/command_target.kova b/src/command_target.kova
---- a/src/command_target.kova	2026-12-28 01:21:47
-+++ b/src/command_target.kova	2026-12-29 00:43:54
+--- a/src/command_target.kova	2026-12-29 01:22:08
++++ b/src/command_target.kova	2026-12-29 01:22:09
 @@ -53,7 +53,10 @@
      }
      return ManifestFlags{
@@ -1277,8 +1560,8 @@ diff -ruN a/src/command_target.kova b/src/command_target.kova
      }
  }
 diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
---- a/src/library_outputs.kova	2026-12-28 01:21:47
-+++ b/src/library_outputs.kova	2026-12-29 00:40:35
+--- a/src/library_outputs.kova	2026-12-29 01:22:08
++++ b/src/library_outputs.kova	2026-12-29 01:22:09
 @@ -21,6 +21,8 @@
      pub kova_object: String,
      pub objects: c_build::LinkObjects,
@@ -1351,8 +1634,8 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
          if machine.os == target::Os.Linux {
              argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
 diff -ruN a/src/link/macho_relocatable.kova b/src/link/macho_relocatable.kova
---- a/src/link/macho_relocatable.kova	2026-12-28 01:21:47
-+++ b/src/link/macho_relocatable.kova	2026-12-29 00:05:33
+--- a/src/link/macho_relocatable.kova	2026-12-29 01:22:08
++++ b/src/link/macho_relocatable.kova	2026-12-29 01:22:09
 @@ -186,6 +186,17 @@
  // An arm64 `MH_OBJECT` of `p`'s fragments, its external names spelled by
  // `names` behind Mach-O's `_`. Nothing is returned on refusal.
@@ -1387,8 +1670,8 @@ diff -ruN a/src/link/macho_relocatable.kova b/src/link/macho_relocatable.kova
              targets[symbol_firsts[fi] + k] = MachoTarget{ symbol: id, .. }
              starts[at] = id
 diff -ruN a/src/mir/allocate.kova b/src/mir/allocate.kova
---- a/src/mir/allocate.kova	2026-12-28 01:21:47
-+++ b/src/mir/allocate.kova	2026-12-29 00:05:33
+--- a/src/mir/allocate.kova	2026-12-29 01:22:08
++++ b/src/mir/allocate.kova	2026-12-29 01:22:09
 @@ -544,7 +544,7 @@
      }
      // The register of a two-address definition's first input, which ends there.
@@ -1410,8 +1693,8 @@ diff -ruN a/src/mir/allocate.kova b/src/mir/allocate.kova
              def = i.fixed
              if def == NO_PREG {
 diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
---- a/src/mir/assign.kova	2026-12-28 01:21:47
-+++ b/src/mir/assign.kova	2026-12-29 00:05:33
+--- a/src/mir/assign.kova	2026-12-29 01:22:08
++++ b/src/mir/assign.kova	2026-12-29 01:22:09
 @@ -302,7 +302,13 @@
              continue
          }
@@ -1428,8 +1711,8 @@ diff -ruN a/src/mir/assign.kova b/src/mir/assign.kova
              a->pair(gd, u, 0)
              a->pair(l.gid[usize(u)], i.dst, 0)
 diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
---- a/src/mir/emit_arm64.kova	2026-12-28 01:21:47
-+++ b/src/mir/emit_arm64.kova	2026-12-29 00:05:33
+--- a/src/mir/emit_arm64.kova	2026-12-29 01:22:08
++++ b/src/mir/emit_arm64.kova	2026-12-29 01:22:09
 @@ -3268,7 +3268,21 @@
              w.e->vector_op(op.word, u32(def & 31), fields[0], fields[1], 1 << u64(def))
              after = false
@@ -1454,8 +1737,8 @@ diff -ruN a/src/mir/emit_arm64.kova b/src/mir/emit_arm64.kova
          // A 32-bit `rev` clears the upper half; a u16's swapped bytes are
          // the top two of the 32-bit swap.
 diff -ruN a/src/mir/select.kova b/src/mir/select.kova
---- a/src/mir/select.kova	2026-12-28 01:21:47
-+++ b/src/mir/select.kova	2026-12-29 00:05:33
+--- a/src/mir/select.kova	2026-12-29 01:22:08
++++ b/src/mir/select.kova	2026-12-29 01:22:09
 @@ -158,6 +158,10 @@
      defs: List<u32> = List<u32>.new(),
      core_values: usize = 0,
@@ -1531,8 +1814,8 @@ diff -ruN a/src/mir/select.kova b/src/mir/select.kova
                      }
                      _ => s->select_inst(mut m, g, p, inputs, inst, mut frame)
 diff -ruN a/src/mir/select_memory.kova b/src/mir/select_memory.kova
---- a/src/mir/select_memory.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_memory.kova	2026-12-29 00:05:33
+--- a/src/mir/select_memory.kova	2026-12-29 01:22:08
++++ b/src/mir/select_memory.kova	2026-12-29 01:22:09
 @@ -1059,6 +1059,81 @@
          s.access(mut m, g, store, ptr, lane_bytes(ty), null)
      }
@@ -1821,8 +2104,8 @@ diff -ruN a/src/mir/select_memory.kova b/src/mir/select_memory.kova
  
  // `kind` of `operands` in a shifted-register form: reading a fold deferred
 diff -ruN a/src/mir/select_term.kova b/src/mir/select_term.kova
---- a/src/mir/select_term.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_term.kova	2026-12-29 00:05:33
+--- a/src/mir/select_term.kova	2026-12-29 01:22:08
++++ b/src/mir/select_term.kova	2026-12-29 01:22:09
 @@ -1575,16 +1575,25 @@
              }
              // A fold reads what `write_def` will make it from.
@@ -1876,8 +2159,8 @@ diff -ruN a/src/mir/select_term.kova b/src/mir/select_term.kova
      }
  }
 diff -ruN a/src/mir/select_vector.kova b/src/mir/select_vector.kova
---- a/src/mir/select_vector.kova	2026-12-28 01:21:47
-+++ b/src/mir/select_vector.kova	2026-12-29 00:05:33
+--- a/src/mir/select_vector.kova	2026-12-29 01:22:08
++++ b/src/mir/select_vector.kova	2026-12-29 01:22:09
 @@ -330,6 +330,150 @@
      }
  }
@@ -2040,8 +2323,8 @@ diff -ruN a/src/mir/select_vector.kova b/src/mir/select_vector.kova
          core::VectorKind.Splat => s.vector_splat(mut m, g, lane, pair[0], dst)
          core::VectorKind.Some => s.mask_word(mut m, pair[0], dst)
 diff -ruN a/src/native_pipeline.kova b/src/native_pipeline.kova
---- a/src/native_pipeline.kova	2026-12-28 01:21:47
-+++ b/src/native_pipeline.kova	2026-12-29 00:05:33
+--- a/src/native_pipeline.kova	2026-12-29 01:22:08
++++ b/src/native_pipeline.kova	2026-12-29 01:22:09
 @@ -51,6 +51,8 @@
      pub note_facts: bool = false,
      // Keep whose each definition of a development image is.
@@ -2067,8 +2350,8 @@ diff -ruN a/src/native_pipeline.kova b/src/native_pipeline.kova
      plan.result = target.result
      plan.result_home = target.result_home
 diff -ruN a/src/native_release.kova b/src/native_release.kova
---- a/src/native_release.kova	2026-12-28 01:21:47
-+++ b/src/native_release.kova	2026-12-29 00:05:33
+--- a/src/native_release.kova	2026-12-29 01:22:08
++++ b/src/native_release.kova	2026-12-29 01:22:09
 @@ -50,6 +50,7 @@
      }
      config = config.image(true, false)
@@ -2087,7 +2370,7 @@ diff -ruN a/src/native_release.kova b/src/native_release.kova
  }
 diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 --- a/src/noop_release_cache.kova	1970-01-01 01:00:00
-+++ b/src/noop_release_cache.kova	2026-12-29 00:44:29
++++ b/src/noop_release_cache.kova	2026-12-29 01:22:09
 @@ -0,0 +1,2691 @@
 +//! Fail-closed, content-addressed no-op release build fast-path (v3).
 +//!
@@ -4781,8 +5064,8 @@ diff -ruN a/src/noop_release_cache.kova b/src/noop_release_cache.kova
 +    )
 +}
 diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
---- a/src/package/manifest.kova	2026-12-28 01:21:47
-+++ b/src/package/manifest.kova	2026-12-29 00:39:37
+--- a/src/package/manifest.kova	2026-12-29 01:22:08
++++ b/src/package/manifest.kova	2026-12-29 01:22:09
 @@ -2,9 +2,9 @@
  //! and tables. `name`, `version`, `public = ["api", …]`, the modules below the
  //! root that other packages may import; `targets = ["linux-x86_64", …]`, the
@@ -5028,8 +5311,8 @@ diff -ruN a/src/package/manifest.kova b/src/package/manifest.kova
          return false
      }
 diff -ruN a/src/package/package.kova b/src/package/package.kova
---- a/src/package/package.kova	2026-12-28 01:21:47
-+++ b/src/package/package.kova	2026-12-29 00:39:37
+--- a/src/package/package.kova	2026-12-29 01:22:08
++++ b/src/package/package.kova	2026-12-29 01:22:09
 @@ -126,7 +126,7 @@
          deps->push(r.name.clone())
      }
@@ -5092,8 +5375,8 @@ diff -ruN a/src/package/package.kova b/src/package/package.kova
      }
      return out
 diff -ruN a/src/package/package.test.kova b/src/package/package.test.kova
---- a/src/package/package.test.kova	2026-12-28 01:21:47
-+++ b/src/package/package.test.kova	2026-12-29 00:43:44
+--- a/src/package/package.test.kova	2026-12-29 01:22:08
++++ b/src/package/package.test.kova	2026-12-29 01:22:09
 @@ -390,3 +390,92 @@
      testing::expect(got[0] == "z" && got[1] == "" && got[2] == "p::x" && got[3] == "a")
      testing::expect(local.untested.len() == 6)
@@ -5189,7 +5472,7 @@ diff -ruN a/src/package/package.test.kova b/src/package/package.test.kova
 +}
 diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 --- a/src/proved_cert.kova	1970-01-01 01:00:00
-+++ b/src/proved_cert.kova	2026-12-29 00:05:33
++++ b/src/proved_cert.kova	2026-12-29 01:22:09
 @@ -0,0 +1,836 @@
 +//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 + membership verifier.
 +//!
@@ -6028,8 +6311,8 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +    return false
 +}
 diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
---- a/src/sanitized_image.kova	2026-12-28 01:21:47
-+++ b/src/sanitized_image.kova	2026-12-29 00:40:35
+--- a/src/sanitized_image.kova	2026-12-29 01:22:08
++++ b/src/sanitized_image.kova	2026-12-29 01:22:09
 @@ -239,6 +239,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
@@ -6055,8 +6338,8 @@ diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
      var evidence = c_build::Evidence{ .. }
      let linked: host::RunResult!c_build::SystemLinkError = program.link_package(
 diff -ruN a/src/start.kova b/src/start.kova
---- a/src/start.kova	2026-12-28 01:21:47
-+++ b/src/start.kova	2026-12-29 00:05:33
+--- a/src/start.kova	2026-12-29 01:22:08
++++ b/src/start.kova	2026-12-29 01:22:09
 @@ -237,18 +237,16 @@
          }
      }
@@ -6093,8 +6376,8 @@ diff -ruN a/src/start.kova b/src/start.kova
  fn source_commit(io: std::Io) String {
      let file: ?String = std_assets::installed_path("commit", io)
 diff -ruN a/src/std_assets/snapshot.kova b/src/std_assets/snapshot.kova
---- a/src/std_assets/snapshot.kova	2026-12-28 01:21:47
-+++ b/src/std_assets/snapshot.kova	2026-12-29 00:05:33
+--- a/src/std_assets/snapshot.kova	2026-12-29 01:22:08
++++ b/src/std_assets/snapshot.kova	2026-12-29 01:22:09
 @@ -73,8 +73,11 @@
          return false
      }
@@ -6119,8 +6402,8 @@ diff -ruN a/src/std_assets/snapshot.kova b/src/std_assets/snapshot.kova
          }
          var count: usize = 0
 diff -ruN a/src/tables/answers_values.kova b/src/tables/answers_values.kova
---- a/src/tables/answers_values.kova	2026-12-28 01:21:47
-+++ b/src/tables/answers_values.kova	2026-12-29 00:39:37
+--- a/src/tables/answers_values.kova	2026-12-29 01:22:08
++++ b/src/tables/answers_values.kova	2026-12-29 01:22:08
 @@ -234,6 +234,8 @@
          dir: "",
          c: package::Ctable{
@@ -6131,8 +6414,8 @@ diff -ruN a/src/tables/answers_values.kova b/src/tables/answers_values.kova
          },
          c_src: null,
 diff -ruN a/src/test_command.kova b/src/test_command.kova
---- a/src/test_command.kova	2026-12-28 01:21:47
-+++ b/src/test_command.kova	2026-12-29 00:05:33
+--- a/src/test_command.kova	2026-12-29 01:22:08
++++ b/src/test_command.kova	2026-12-29 01:22:09
 @@ -505,6 +505,11 @@
      if settings.error != null {
          return invalid_optimiser(io)

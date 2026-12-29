@@ -314,6 +314,7 @@ test "in-memory SQLite store, bootstrap/cookie auth, projects/agents FK, and liv
         lifecycle: init_background_lifecycle(1700000000000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -479,6 +480,7 @@ test "in-memory MCP anti-spoofing, tasks CSRF, path_guard, dag_guard, and contro
         lifecycle: init_background_lifecycle(1700000000000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -798,6 +800,7 @@ test "in-memory SQLite execution crash reconciliation, token revocation, and HTT
         lifecycle: init_background_lifecycle(1700000000000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -975,6 +978,7 @@ test "R1-10 & R1-21 SSE empty snapshot id=0 and multi-page (>250 events) exact r
         lifecycle: init_background_lifecycle(1000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -1111,6 +1115,7 @@ test "R2-07 control.sock status matches HTTP /v1/status across lifecycle and que
         lifecycle: init_background_lifecycle(5000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: 1700000001000,
         clock_mono_override_ms: 5000,
         store: own store,
@@ -1144,10 +1149,12 @@ test "R2-07 control.sock status matches HTTP /v1/status across lifecycle and que
 
     // 2. Transition lifecycle to GraceShutdown + add queued item + active execution -> exact parity!
     rt.lifecycle.background_mode = false
+    rt.clock_mono_override_ms = 6000
     rt->sync_lifecycle_clients(1, 6000)
+    rt.clock_mono_override_ms = 7000
     rt->sync_lifecycle_clients(0, 7000)
     testing::expect(rt.lifecycle.phase == aq_core::EnginePhase.GraceShutdown)
-    testing::expect(rt.lifecycle.grace_deadline_ms == 67000)
+    testing::expect(rt.lifecycle.grace_deadline_mono_ms == 67000)
 
     try rt.store->enqueue_agent_queue_item(
         ag.agent.id,
@@ -1218,8 +1225,8 @@ test "R2-07 control.sock status matches HTTP /v1/status across lifecycle and que
             && try cd2.get_req_str("phase") == "grace_shutdown",
         )
         testing::expect(
-            try hd2.get_req_u64("grace_deadline_ms") == 67000
-            && try cd2.get_req_u64("grace_deadline_ms") == 67000,
+            try hd2.get_req_u64("grace_deadline_ms") == 1700000061000
+            && try cd2.get_req_u64("grace_deadline_ms") == 1700000061000,
         )
         testing::expect(
             try hd2.get_req_str("awake") == "holding" && try cd2.get_req_str("awake") == "holding",
@@ -1255,6 +1262,7 @@ test "R2-08 CLOCK_MONOTONIC execution timeouts & grace deadlines ignore wall-clo
         lifecycle: init_background_lifecycle(10000),
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
         clock_wall_override_ms: 1700000000000,
         clock_mono_override_ms: 10000,
         store: own store,
@@ -1332,6 +1340,167 @@ test "R2-08 CLOCK_MONOTONIC execution timeouts & grace deadlines ignore wall-clo
     let m1: u64 = net_monotonic_ms()
     let m2: u64 = net_monotonic_ms()
     testing::expect(m2 >= m1)
+
+    try rt.store->close()
+}
+
+test "R3-07 internal monotonic grace_deadline_mono_ms exports as wall-clock Unix epoch on wire" {
+    testing::expect(translate_mono_deadline_to_wall_ms(null, 50000, 1767000000000) == null)
+    testing::expect(
+        translate_mono_deadline_to_wall_ms(86450000, 50000, 1767000000000) == 1767086400000,
+    )
+    testing::expect(
+        translate_mono_deadline_to_wall_ms(110000, 50000, 1767000000000) == 1767000060000,
+    )
+    testing::expect(
+        translate_mono_deadline_to_wall_ms(40000, 50000, 1767000000000) == 1767000000000,
+    )
+
+    let store: EngineStore = try EngineStore.open_memory()
+    var rt = EngineRuntime{
+        profile: "unit-r307",
+        instance_id: "inst-r307",
+        pid: 4248,
+        started_at_ms: 1767000000000,
+        bound_port: 49988,
+        http_addr: "127.0.0.1:49988",
+        control_socket: "/tmp/unit_r307/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: lifecycle_init_background(86400, 50000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        clock_wall_override_ms: 1767000000000,
+        clock_mono_override_ms: 50000,
+        store: own store,
+    }
+
+    // Enter GraceShutdown on monotonic tick 50_000 with idle_grace_secs = 86_400 (1 day = 86_400_000 ms).
+    rt.lifecycle.background_mode = false
+    rt->sync_lifecycle_clients(1, 50000)
+    rt->sync_lifecycle_clients(0, 50000)
+    testing::expect(rt.lifecycle.phase == aq_core::EnginePhase.GraceShutdown)
+    testing::expect(rt.lifecycle.grace_deadline_mono_ms == 86450000)
+
+    // Both GET /v1/status and control.sock status MUST export Unix epoch ~1_767_086_400_000 (NOT 86_450_000)!
+    let h1: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:49988\r\n\r\n",
+    )
+    let c1: ControlDispatchOutcome = rt->dispatch_control_line("{\"op\":\"status\"}\n")
+    let h1_cut: ?std::Cut = h1.response.cut("\r\n\r\n")
+    let c1_st: ?String = extract_json_field(c1.response_line.trim().clone(), "status")
+    testing::expect(h1_cut != null && c1_st != null)
+    if h1_cut != null && c1_st != null {
+        let hd: yyjson::JsonDoc = try yyjson::JsonDoc.parse(h1_cut.after.clone())
+        let cd: yyjson::JsonDoc = try yyjson::JsonDoc.parse(c1_st)
+        let h_gd: u64 = try hd.get_req_u64("grace_deadline_ms")
+        let c_gd: u64 = try cd.get_req_u64("grace_deadline_ms")
+        testing::expect(h_gd == 1767086400000 && c_gd == 1767086400000)
+    }
+
+    // Advance monotonic past grace_deadline_mono_ms -> wire clamps cleanly to current wall clock.
+    rt.clock_mono_override_ms = 90000000
+    rt.clock_wall_override_ms = 1767090000000
+    let h2: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:49988\r\n\r\n",
+    )
+    let h2_cut: ?std::Cut = h2.response.cut("\r\n\r\n")
+    testing::expect(h2_cut != null)
+    if h2_cut != null {
+        let hd2: yyjson::JsonDoc = try yyjson::JsonDoc.parse(h2_cut.after.clone())
+        testing::expect(try hd2.get_req_u64("grace_deadline_ms") == 1767090000000)
+    }
+
+    try rt.store->close()
+}
+
+test "R1-10 partial SSE replay read error and page cap abort fail-closed without live gap subscription" {
+    testing::expect(
+        decide_sse_replay_handoff(true, true, 0, 2, true) == SseReplayHandoffVerdict.AbortReadError,
+    )
+    testing::expect(
+        decide_sse_replay_handoff(false, true, 2, 5, true)
+        == SseReplayHandoffVerdict.AbortIncompleteReplay,
+    )
+    testing::expect(
+        decide_sse_replay_handoff(false, true, 5, 5, true)
+        == SseReplayHandoffVerdict.AllowLiveHandoff,
+    )
+    testing::expect(
+        decide_sse_replay_handoff(false, true, 5, 5, false)
+        == SseReplayHandoffVerdict.AllowSnapshotClose,
+    )
+
+    let store: EngineStore = try EngineStore.open_memory()
+    var rt = EngineRuntime{
+        profile: "unit-r110-err",
+        instance_id: "inst-r110-err",
+        pid: 4249,
+        started_at_ms: 1700000000000,
+        bound_port: 49987,
+        http_addr: "127.0.0.1:49987",
+        control_socket: "/tmp/unit_r110_err/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(1000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        clock_wall_override_ms: 1700000000000,
+        clock_mono_override_ms: 1000,
+        store: own store,
+    }
+
+    // 1. Insert 5 events (hi_seq == 5) and test page-cap hit (page_size=2, max_pages=1 -> cursor=2 < 5).
+    var k: u64 = 1
+    for k <= 5 {
+        try rt.store->create_task("Cap-${k}", ".", 1, null, null, 1000 + k)
+        k += 1
+    }
+    let cap_out: HttpDispatchOutcome = rt->handle_v1_events_with_limits(
+        "/v1/events?live=1&after_seq=0",
+        null,
+        2,
+        1,
+    )
+    testing::expect(!cap_out.is_sse_stream)
+    testing::expect(cap_out.sse_cursor_seq == 0)
+    testing::expect(cap_out.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(cap_out.response.contains("\"code\":\"replay_incomplete\""))
+    testing::expect(cap_out.response.contains("\"resume_after_seq\":2"))
+    testing::expect(cap_out.response.contains("\"hi_seq\":5"))
+
+    // 2. Simulate SQLite replay read failure with hi_seq = 2:
+    //    latest_journal_seq() reads MAX(seq)=2, while list_journal_events_range() fails SQLite read!
+    try rt.store.db->exec("DROP TABLE journal_events;")
+    try rt.store.db->exec("CREATE TABLE journal_events (seq INTEGER PRIMARY KEY);")
+    try rt.store.db->exec("INSERT INTO journal_events(seq) VALUES (1), (2);")
+    testing::expect(try rt.store->latest_journal_seq() == 2)
+
+    let err_out: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "GET /v1/events?live=1&after_seq=0 HTTP/1.1\r\nHost: 127.0.0.1:49987\r\n\r\n",
+    )
+    testing::expect(!err_out.is_sse_stream)
+    testing::expect(err_out.sse_cursor_seq == 0)
+    testing::expect(err_out.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(err_out.response.contains("\"code\":\"replay_read_failed\""))
+
+    // 3. Watermark read failure (dropped journal_events) ALSO aborts without live subscription!
+    try rt.store.db->exec("DROP TABLE journal_events;")
+    let wm_out: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "GET /v1/events?live=1&after_seq=0 HTTP/1.1\r\nHost: 127.0.0.1:49987\r\n\r\n",
+    )
+    testing::expect(!wm_out.is_sse_stream)
+    testing::expect(wm_out.sse_cursor_seq == 0)
+    testing::expect(wm_out.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(wm_out.response.contains("\"code\":\"replay_unavailable\""))
 
     try rt.store->close()
 }

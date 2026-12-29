@@ -140,14 +140,16 @@ test "slot_arena reset/reinit bumps epoch and permanently invalidates prior-epoc
     let old_h = SlotHandle{ owner_id: 100, epoch: 1, index: 0, gen: 1 }
     testing::expect(old_h.is_alive(st_a, gens_a[0..], occ_a[0..]))
 
-    // Reset/reinit table -> bumps epoch 1 -> 2 and resets gens[0] back to 1!
+    // Reset/reinit table -> bumps epoch 1 -> 2 AND advances slot generations 1 -> 2 (never resets to 0)!
     testing::expect(st_a->reset_slot_table(mut gens_a[0..], mut occ_a[0..], mut nxt_a[0..]) == 0)
-    testing::expect(st_a.epoch == 2 && st_a.live_count == 0 && st_a.free_head == 0)
+    testing::expect(
+        st_a.epoch == 2 && st_a.live_count == 0 && st_a.free_head == 0 && gens_a[0] == 2,
+    )
 
-    // Reallocate slot 0 in epoch 2 -> same (index=0, gen=1) but epoch=2!
+    // Reallocate slot 0 in epoch 2 -> index=0, epoch=2, gen=2.
     let new_h_opt: ?SlotHandle = st_a->slot_alloc(gens_a[0..], mut occ_a[0..], nxt_a[0..])
-    testing::expect(new_h_opt == SlotHandle{ owner_id: 100, epoch: 2, index: 0, gen: 1 })
-    let new_h = SlotHandle{ owner_id: 100, epoch: 2, index: 0, gen: 1 }
+    testing::expect(new_h_opt == SlotHandle{ owner_id: 100, epoch: 2, index: 0, gen: 2 })
+    let new_h = SlotHandle{ owner_id: 100, epoch: 2, index: 0, gen: 2 }
 
     // Prior-epoch handle old_h MUST be rejected by is_valid_in, is_alive, lookup, meta, and free!
     testing::expect(!old_h.is_valid_in(st_a, gens_a[0..], occ_a[0..]))
@@ -157,19 +159,22 @@ test "slot_arena reset/reinit bumps epoch and permanently invalidates prior-epoc
     testing::expect(m0_opt != null && !m0_opt.matches_handle(old_h) && m0_opt.matches_handle(new_h))
     testing::expect(!st_a->slot_free(mut gens_a[0..], mut occ_a[0..], mut nxt_a[0..], old_h))
     // New occupant in epoch 2 remains untouched and valid!
-    testing::expect(occ_a[0] && gens_a[0] == 1 && st_a.live_count == 1)
+    testing::expect(occ_a[0] && gens_a[0] == 2 && st_a.live_count == 1)
     testing::expect(new_h.is_alive(st_a, gens_a[0..], occ_a[0..]))
 
-    // Exercise machine-checked reset invalidation helper across epoch 2 -> 3.
+    // Even when a slot generation wraps u32.MAX -> 1 across reset, monotonic epoch STILL rejects old_h!
+    gens_a[0] = u32.MAX
     testing::expect(
         st_a->verify_prior_epoch_rejected_after_reset(
             mut gens_a[0..],
             mut occ_a[0..],
             mut nxt_a[0..],
-            new_h,
+            old_h,
         ),
     )
-    testing::expect(st_a.epoch == 3 && occ_a[0] && st_a.live_count == 1)
+    testing::expect(st_a.epoch == 3 && occ_a[0] && gens_a[0] == 1 && st_a.live_count == 1)
+    testing::expect(!old_h.is_alive(st_a, gens_a[0..], occ_a[0..]))
+    testing::expect(!new_h.is_alive(st_a, gens_a[0..], occ_a[0..]))
 
     // Cross-table isolation: Table B (owner=200) handle cannot access or free Table A (owner=100).
     var gens_b: [4]u32 = [4]u32.filled(0)
@@ -259,4 +264,58 @@ test "slot_arena defensive bounds, empty/mismatched slices, and corrupted freeli
     testing::expect(
         !(SlotHandle{ owner_id: 9, epoch: 1, index: 1, gen: 1 }).is_valid_in(st, g2[0..], o1[0..]),
     )
+}
+
+test "OwnerIdAllocator issues strictly increasing unique non-zero table IDs and rejects recreated-table handles" {
+    var alloc: OwnerIdAllocator = OwnerIdAllocator.new()
+    testing::expect(alloc.next_id == 1)
+
+    let id1: u64 = try alloc->alloc_table_id()
+    let id2: u64 = try alloc->alloc_table_id()
+    testing::expect(id1 == 1 && id2 == 2 && alloc.next_id == 3)
+    testing::expect(alloc->verify_owner_id_monotonic())
+    testing::expect(alloc.next_id == 5)
+
+    // Two sequentially recreated tables via OwnerIdAllocator receive strictly distinct owner_ids.
+    var st1: SlotTableState = try alloc->alloc_table_state()
+    var g1: [2]u32 = [2]u32.filled(0)
+    var o1: [2]bool = [2]bool.filled(false)
+    var n1: [2]u32 = [2]u32.filled(0)
+    testing::expect(st1->init_slot_table(mut g1[0..], mut o1[0..], mut n1[0..]) == 0)
+    let h1_opt: ?SlotHandle = st1->slot_alloc(g1[0..], mut o1[0..], n1[0..])
+    testing::expect(h1_opt != null)
+    if h1_opt != null {
+        let h1: SlotHandle = h1_opt
+
+        // Recreate a fresh table lifetime from the same allocator -> distinct owner_id rejects h1!
+        var st2: SlotTableState = try alloc->alloc_table_state()
+        testing::expect(st2.owner_id > st1.owner_id && st1.owner_id > 0)
+        var g2: [2]u32 = [2]u32.filled(0)
+        var o2: [2]bool = [2]bool.filled(false)
+        var n2: [2]u32 = [2]u32.filled(0)
+        testing::expect(st2->init_slot_table(mut g2[0..], mut o2[0..], mut n2[0..]) == 0)
+        let h2_opt: ?SlotHandle = st2->slot_alloc(g2[0..], mut o2[0..], n2[0..])
+        testing::expect(h2_opt != null)
+        if h2_opt != null {
+            let h2: SlotHandle = h2_opt
+            testing::expect(
+                h2.owner_id == st2.owner_id && h2.epoch == 1 && h2.index == 0 && h2.gen == 1,
+            )
+            testing::expect(!h1.is_valid_in(st2, g2[0..], o2[0..]))
+            testing::expect(st2.slot_lookup_index(g2[0..], o2[0..], h1) == null)
+            testing::expect(!st2->slot_free(mut g2[0..], mut o2[0..], mut n2[0..], h1))
+            testing::expect(o2[0] && st2.live_count == 1)
+        }
+    }
+
+    // Exhaustion guards at next_id == u64.MAX and next_id == 0 fail without wrap-around.
+    var alloc_max = OwnerIdAllocator{ next_id: u64.MAX }
+    let err_max: u64!SlotError = alloc_max->alloc_table_id()
+    testing::expect(err_max.error == SlotError.IdExhausted && alloc_max.next_id == u64.MAX)
+    let st_err_max: SlotTableState!SlotError = alloc_max->alloc_table_state()
+    testing::expect(st_err_max.error == SlotError.IdExhausted)
+
+    var alloc_zero = OwnerIdAllocator{ next_id: 0 }
+    let err_zero: u64!SlotError = alloc_zero->alloc_table_id()
+    testing::expect(err_zero.error == SlotError.IdExhausted && alloc_zero.next_id == 0)
 }

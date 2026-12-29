@@ -15,6 +15,18 @@ pub struct QueueRetryDeadline {
     pub retry_after_mono_ms: u64,
 }
 
+pub struct PendingQueueRetryPersist {
+    pub queue_item_id: String,
+    pub agent_id: String,
+    pub retry_count: u32,
+    pub retry_after_wall_ms: u64,
+    pub retry_after_mono_ms: u64,
+    pub last_error: String,
+    pub is_terminal_fail: bool,
+    pub failed_at_ms: u64,
+    pub persist_attempts: u32,
+}
+
 pub struct ActiveExec {
     pub handle_id: u64,
     pub exec_id: String,
@@ -102,6 +114,7 @@ pub struct EngineRuntime {
     pub lifecycle: EngineLifecycleSnapshot,
     pub active_procs: List<ActiveExec>,
     pub queue_retry_deadlines: List<QueueRetryDeadline>,
+    pub pending_retry_persists: List<PendingQueueRetryPersist>,
     pub clock_wall_override_ms: ?u64,
     pub clock_mono_override_ms: ?u64,
     pub store: EngineStore,
@@ -178,6 +191,73 @@ pub fn (rt: EngineRuntime).get_queue_retry_mono_deadline(qid: String) ?u64 {
         i += 1
     }
     return null
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).has_pending_retry_persists() bool {
+    return rt.pending_retry_persists.len() > 0
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).has_pending_retry_persist_for(qid: String) bool {
+    var i: usize = 0
+    for i < rt.pending_retry_persists.len() {
+        if rt.pending_retry_persists[i].queue_item_id == qid {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->upsert_pending_retry_persist(entry: PendingQueueRetryPersist) {
+    let copy = PendingQueueRetryPersist{
+        queue_item_id: entry.queue_item_id.clone(),
+        agent_id: entry.agent_id.clone(),
+        retry_count: entry.retry_count,
+        retry_after_wall_ms: entry.retry_after_wall_ms,
+        retry_after_mono_ms: entry.retry_after_mono_ms,
+        last_error: entry.last_error.clone(),
+        is_terminal_fail: entry.is_terminal_fail,
+        failed_at_ms: entry.failed_at_ms,
+        persist_attempts: entry.persist_attempts,
+    }
+    var i: usize = 0
+    for i < rt.pending_retry_persists.len() {
+        if rt.pending_retry_persists[i].queue_item_id == copy.queue_item_id {
+            rt.pending_retry_persists[i] = own copy
+            return
+        }
+        i += 1
+    }
+    rt.pending_retry_persists->push(own copy)
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->clear_pending_retry_persist(qid: String) {
+    var next: List<PendingQueueRetryPersist> = List<PendingQueueRetryPersist>.new()
+    var i: usize = 0
+    for i < rt.pending_retry_persists.len() {
+        if rt.pending_retry_persists[i].queue_item_id != qid {
+            let cur: PendingQueueRetryPersist = rt.pending_retry_persists[i]
+            next->push(
+                PendingQueueRetryPersist{
+                    queue_item_id: cur.queue_item_id.clone(),
+                    agent_id: cur.agent_id.clone(),
+                    retry_count: cur.retry_count,
+                    retry_after_wall_ms: cur.retry_after_wall_ms,
+                    retry_after_mono_ms: cur.retry_after_mono_ms,
+                    last_error: cur.last_error.clone(),
+                    is_terminal_fail: cur.is_terminal_fail,
+                    failed_at_ms: cur.failed_at_ms,
+                    persist_attempts: cur.persist_attempts,
+                },
+            )
+        }
+        i += 1
+    }
+    rt.pending_retry_persists = own next
 }
 
 /// Unified optional `timeout_ms` parser distinguishing missing (uses default) from invalid type
@@ -525,7 +605,12 @@ fn append_bounded_preview(prev: String, chunk: String) String {
 
 //@ effects c
 pub fn build_http_json_response(status: u16, body: String, extra_header: ?String) String {
-    let reason: String = http_wire::http_status_text(status)
+    let reason: String
+    if status == 503 {
+        reason = "Service Unavailable"
+    } else {
+        reason = http_wire::http_status_text(status)
+    }
     let blen: usize = body.bytes().len()
     var resp: String = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${blen}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
     if extra_header != null && extra_header.len() > 0 {
@@ -623,6 +708,12 @@ fn (rt: mut EngineRuntime)->collect_status_snapshot() StatusSnapshotData {
     }
     running_cmds->append("]")
 
+    let wire_grace_deadline_ms: ?u64 = translate_mono_deadline_to_wall_ms(
+        rt.lifecycle.grace_deadline_mono_ms,
+        rt.mono_now_ms(),
+        rt.wall_now_ms(),
+    )
+
     return StatusSnapshotData{
         projects_count: project_count,
         agents_count: agent_count,
@@ -636,7 +727,7 @@ fn (rt: mut EngineRuntime)->collect_status_snapshot() StatusSnapshotData {
         phase: lifecycle_phase_name(rt.lifecycle.phase),
         background_mode: rt.lifecycle.background_mode,
         idle_grace_secs: rt.lifecycle.idle_grace_secs,
-        grace_deadline_ms: rt.lifecycle.grace_deadline_ms,
+        grace_deadline_ms: wire_grace_deadline_ms,
         waiting_reason: lifecycle_waiting_reason_name(rt.lifecycle.waiting_reason),
         awake: rt.lifecycle.lifecycle_awake_state(),
         active_executions: rt.active_executions,
@@ -689,9 +780,11 @@ fn (rt: mut EngineRuntime)->build_v1_status_payload() String {
 }
 
 //@ effects c
-fn (rt: mut EngineRuntime)->handle_v1_events(
+pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
     target: String,
     last_event_id_opt: ?String,
+    page_size: u64,
+    max_pages: u64,
 ) HttpDispatchOutcome {
     let q: SseQuerySpec = parse_sse_query_bytes(target.bytes())
     var has_after: bool = q.has_after_seq
@@ -705,11 +798,18 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
     }
 
     // Capture durable high-water mark BEFORE paginated replay (R1-10 + R1-21).
-    var hi_seq: u64 = 0
+    // Fail closed if SQLite cannot read the durable watermark (NEVER fall back to 0!).
     let sq: u64!StoreError = rt.store->latest_journal_seq()
-    if sq.error == null {
-        hi_seq = sq
+    if sq.error != null {
+        return http_outcome(
+            build_http_error_json(
+                503,
+                "replay_unavailable",
+                "failed to read durable journal watermark; retry with Last-Event-ID",
+            ),
+        )
     }
+    let hi_seq: u64 = sq
 
     let snap: String = rt->build_v1_status_payload()
     if !status_json_has_no_secret_keys(snap.bytes()) {
@@ -722,20 +822,24 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
         body->append("${retry_line}\n")
     }
 
-    var sse_cursor_seq: u64 = sse_snapshot_event_id(hi_seq)
+    var cursor: u64 = after_seq
+    var read_error: bool = false
+    var replayed_any: bool = false
 
     if has_after {
         // Multi-page paginated replay up to hi_seq with strictly monotonic cursor (R1-10).
-        var cursor: u64 = after_seq
         var pages: u64 = 0
-        var replayed_any: bool = false
-        for pages < SSE_REPLAY_MAX_PAGES && cursor < hi_seq {
+        for pages < max_pages && cursor < hi_seq {
             let batch: List<JournalEventRow>!StoreError = rt.store->list_journal_events_range(
                 cursor,
                 hi_seq,
-                SSE_REPLAY_PAGE_SIZE,
+                page_size,
             )
-            if batch.error != null || batch.len() == 0 {
+            if batch.error != null {
+                read_error = true
+                break
+            }
+            if batch.len() == 0 {
                 break
             }
             var advanced: bool = false
@@ -757,11 +861,37 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
             }
             pages += 1
         }
-        var snap_id: u64 = sse_snapshot_event_id(hi_seq)
-        if cursor < hi_seq {
-            snap_id = cursor
+    }
+
+    // Formally verified handoff gate (R1-10): NEVER subscribe live on read error or gap (cursor < hi_seq)!
+    let handoff: SseReplayHandoffVerdict = decide_sse_replay_handoff(
+        read_error,
+        has_after,
+        cursor,
+        hi_seq,
+        q.is_live,
+    )
+    match handoff {
+        SseReplayHandoffVerdict.AbortReadError => {
+            return http_outcome(
+                build_http_error_json(
+                    503,
+                    "replay_read_failed",
+                    "durable journal replay failed; reconnect with Last-Event-ID",
+                ),
+            )
         }
-        sse_cursor_seq = snap_id
+        SseReplayHandoffVerdict.AbortIncompleteReplay => {
+            let err_body: String = "{\"ok\":false,\"code\":\"replay_incomplete\",\"retryable\":true,\"resume_after_seq\":${cursor},\"hi_seq\":${hi_seq},\"message\":\"SSE replay reached safety page bound before catching up; reconnect with after_seq\"}"
+            return http_outcome(build_http_json_response(503, err_body, "Retry-After: 1"))
+        }
+        SseReplayHandoffVerdict.AllowLiveHandoff, SseReplayHandoffVerdict.AllowSnapshotClose => {}
+    }
+
+    let snap_id: u64 = sse_snapshot_event_id(hi_seq)
+    let sse_cursor_seq: u64 = snap_id
+
+    if has_after {
         let ev_line: String = "event: status"
         let data_line: String = "data: ${snap}"
         if replayed_any {
@@ -782,9 +912,7 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
                 body->append("${id_line}\n${ev_line}\n${data_line}\n\n")
             }
         }
-    } else if q.is_live {
-        let snap_id: u64 = sse_snapshot_event_id(hi_seq)
-        sse_cursor_seq = snap_id
+    } else if handoff == SseReplayHandoffVerdict.AllowLiveHandoff {
         let id_line: String = "id: ${snap_id}"
         let ev_line: String = "event: status"
         let data_line: String = "data: ${snap}"
@@ -797,8 +925,6 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
         }
     } else {
         // Snapshot mode (R1-21): emit actual last_durable_seq (e.g. 0 on empty DB, NEVER next_seq!).
-        let snap_id: u64 = sse_snapshot_event_id(hi_seq)
-        sse_cursor_seq = snap_id
         var i: u64 = 0
         for i < q.count {
             let id_line: String = "id: ${snap_id}"
@@ -815,8 +941,9 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
         }
     }
 
+    let is_live_out: bool = handoff == SseReplayHandoffVerdict.AllowLiveHandoff
     let conn_hdr: String
-    if q.is_live {
+    if is_live_out {
         conn_hdr = "keep-alive"
     } else {
         conn_hdr = "close"
@@ -825,10 +952,23 @@ fn (rt: mut EngineRuntime)->handle_v1_events(
     resp->append(body)
     return HttpDispatchOutcome{
         response: own resp,
-        is_sse_stream: q.is_live,
+        is_sse_stream: is_live_out,
         broadcast_sse_frame: null,
         sse_cursor_seq: sse_cursor_seq,
     }
+}
+
+//@ effects c
+fn (rt: mut EngineRuntime)->handle_v1_events(
+    target: String,
+    last_event_id_opt: ?String,
+) HttpDispatchOutcome {
+    return rt->handle_v1_events_with_limits(
+        target,
+        last_event_id_opt,
+        SSE_REPLAY_PAGE_SIZE,
+        SSE_REPLAY_MAX_PAGES,
+    )
 }
 
 // --- Bootstrap Exchange, Session Auth, & Logout ---
@@ -1672,8 +1812,15 @@ pub fn (rt: mut EngineRuntime)->try_persist_pending_finalization_at(
             rt.active_procs[idx].pending_persist_attempts += 1
             return false
         }
-        // Durable commit succeeded: NOW retire in-memory ownership, broadcast SSE, and drain queue!
+        // Durable commit succeeded: NOW retire in-memory ownership, clear timers, broadcast SSE, and drain queue!
         rt->remove_active_proc_at(idx)
+        if queue_item_id != null {
+            rt->clear_queue_retry_mono_deadline(queue_item_id)
+            rt->clear_pending_retry_persist(queue_item_id)
+        }
+        if !final_turn_state.should_auto_drain_queue_after_turn() {
+            rt->prune_stale_queue_retry_deadlines()
+        }
         rt->sync_lifecycle_work_counts()
         if fin_res.event.seq > 0 {
             rt->broadcast_event_if_valid(fin_res.event, mut srv)

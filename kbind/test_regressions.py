@@ -3590,6 +3590,208 @@ fn main(io: std::Io) !std::IoError {
                 assert "kbind_r202_dead_cpp_tu" not in nm_out, f"[{mode}] dead C++ TU fn not stripped!"
 
 
+def test_r4_01_mixed_objc_archive_skips_unused_dup_c_tu() -> None:
+    """R4-01 + R4-02: kbind ObjC category bridge archive skips unused colliding C++ TU
+    under -Wl,-ObjC and respects native .dylib-first selection."""
+    if sys.platform != "darwin":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="kbind_r4_01_") as td:
+        base = Path(td)
+        src_dir = base / "src"
+        pkg_dir = base / "pkg_mixed"
+        src_dir.mkdir()
+
+        (src_dir / "mixed_api.hpp").write_text(
+            """#pragma once
+#include <cstdint>
+#include <string>
+
+namespace mixedbridge {
+std::string apply_mixed_cat(const std::string &text);
+int32_t mixed_used_cpp();
+} // namespace mixedbridge
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "mixed_api.cpp").write_text(
+            """#include "mixed_api.hpp"
+#include <cstdlib>
+
+extern "C" char *kbind_r401_run_category(const char *s, size_t len);
+
+namespace mixedbridge {
+std::string apply_mixed_cat(const std::string &text) {
+    char *raw = kbind_r401_run_category(text.data(), text.size());
+    std::string out(raw ? raw : "");
+    std::free(raw);
+    return out;
+}
+int32_t mixed_used_cpp() { return 42; }
+} // namespace mixedbridge
+""",
+            encoding="utf-8",
+        )
+        # Unused ordinary C++ TU compiled into the SAME static archive defining a strong symbol
+        # that ALSO exists in the consumer's C source. Under -force_load this failed to link;
+        # under -Wl,-ObjC + -l<name> ld64 skips this unused member cleanly!
+        (src_dir / "unused_dup.cpp").write_text(
+            """#include <cstdint>
+extern "C" int32_t kbind_r401_dup_sym(void) { return 9999; }
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "cat_ext.m").write_text(
+            """#import <Foundation/Foundation.h>
+
+@interface NSString (KbindR401Ext)
+- (NSString *)kbind_r401_tag;
+@end
+
+@implementation NSString (KbindR401Ext)
+- (NSString *)kbind_r401_tag {
+    return [NSString stringWithFormat:@"KBIND_R401<%@>", self];
+}
+@end
+""",
+            encoding="utf-8",
+        )
+        (src_dir / "cat_caller.m").write_text(
+            """#import <Foundation/Foundation.h>
+#include <stdlib.h>
+#include <string.h>
+
+@interface NSString (KbindR401Ext)
+- (NSString *)kbind_r401_tag;
+@end
+
+char *kbind_r401_run_category(const char *s, size_t len) {
+    @autoreleasepool {
+        NSString *ns = [[NSString alloc] initWithBytes:s length:len encoding:NSUTF8StringEncoding];
+        NSString *res = [(ns ?: @"") kbind_r401_tag];
+        const char *utf8 = [res UTF8String];
+        return strdup(utf8 ? utf8 : "");
+    }
+}
+""",
+            encoding="utf-8",
+        )
+
+        # Build a separate prebuilt library with BOTH libchoose.a (ObjC, returns 100) and
+        # libchoose.dylib (returns 200) in an extra search dir to verify R4-02 alongside R4-01.
+        choose_dir = base / "choose_lib"
+        choose_dir.mkdir()
+        (base / "choose_a.m").write_text(
+            """#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KbindR402Cat)
+- (int32_t)kbind_r402_cat;
+@end
+@implementation NSString (KbindR402Cat)
+- (int32_t)kbind_r402_cat { return 100; }
+@end
+int32_t kbind_r402_val(void) { return 100; }
+""",
+            encoding="utf-8",
+        )
+        (base / "choose_d.m").write_text(
+            """#import <Foundation/Foundation.h>
+#include <stdint.h>
+int32_t kbind_r402_val(void) { return 200; }
+""",
+            encoding="utf-8",
+        )
+        run_cmd(["clang", "-O2", "-fobjc-arc", "-c", str(base / "choose_a.m"), "-o", str(base / "choose_a.o")])
+        run_cmd(["libtool", "-static", "-D", "-o", str(choose_dir / "libkbind_r402_choose.a"), str(base / "choose_a.o")])
+        run_cmd(
+            [
+                "clang", "-O2", "-fobjc-arc", "-dynamiclib", "-framework", "Foundation",
+                "-install_name", str(choose_dir / "libkbind_r402_choose.dylib"),
+                str(base / "choose_d.m"), "-o", str(choose_dir / "libkbind_r402_choose.dylib"),
+            ]
+        )
+
+        kbind_args = [
+            "--header", str(src_dir / "mixed_api.hpp"),
+            "--name", "mixed_api",
+            "--out-dir", str(pkg_dir),
+            "--cpp-src", str(src_dir / "mixed_api.cpp"),
+            "--cpp-src", str(src_dir / "unused_dup.cpp"),
+            "--objc-src", str(src_dir / "cat_ext.m"),
+            "--objc-src", str(src_dir / "cat_caller.m"),
+            "--link-lib", "kbind_r402_choose",
+            "--framework", "Foundation",
+            "--strict",
+            "--build",
+        ]
+        run_kbind(kbind_args)
+        toml_text = (pkg_dir / "kova.toml").read_text(encoding="utf-8")
+        assert 'objc_libs = ["mixed_api_cpp_bridge"]' in toml_text, toml_text
+
+        if KOVA_PROVED.is_file():
+            # Add a local C file defining the conflicting symbol `kbind_r401_dup_sym` -> 1234
+            # and calling `kbind_r402_val` (expecting 200 from .dylib, NOT 100 from .a).
+            (pkg_dir / "local_dup.c").write_text(
+                """#include <stdint.h>
+int32_t kbind_r401_dup_sym(void) { return 1234; }
+""",
+                encoding="utf-8",
+            )
+            ch_orig = (pkg_dir / "c.h").read_text(encoding="utf-8")
+            (pkg_dir / "c.h").write_text(
+                ch_orig + "\nint32_t kbind_r401_dup_sym(void);\nint32_t kbind_r402_val(void);\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "kova.toml").write_text(
+                toml_text + 'sources = ["local_dup.c"]\n',
+                encoding="utf-8",
+            )
+            (pkg_dir / "src" / "main.kova").write_text(
+                r"""import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn call_dup() i32 {
+    return c::kbind_r401_dup_sym()
+}
+
+#c(never_blocks)
+fn call_choose() i32 {
+    return c::kbind_r402_val()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let cat: String!CppError = apply_mixed_cat("CleanLink")
+    if cat.error != null {
+        try stdout::print("ERR\n", io)
+        return
+    }
+    let used: i32!CppError = mixed_used_cpp()
+    if used.error != null {
+        try stdout::print("ERR\n", io)
+        return
+    }
+    let d: i32 = call_dup()
+    let ch: i32 = call_choose()
+    try stdout::print("${cat}:${used}:${d}:${ch}\n", io)
+}
+""",
+                encoding="utf-8",
+            )
+            env = kova_env(pkg_dir, sanitize=False)
+            env["LIBRARY_PATH"] = f"{pkg_dir / 'lib'}:{choose_dir}"
+            for mode in ("debug", "release"):
+                out_dir = base / f"out_{mode}"
+                out_dir.mkdir()
+                cmd = [str(KOVA_PROVED), "build", "--no-cache", f"--out-dir={out_dir}"]
+                if mode == "release":
+                    cmd.insert(2, "--release")
+                run_cmd(cmd, cwd=pkg_dir, env=env)
+                got = run_cmd([str(out_dir / "mixed_api")]).stdout.strip()
+                assert got == "KBIND_R401<CleanLink>:42:1234:200", f"[{mode}] got {got!r}"
+
+
 TESTS = [
     ("F1", test_f1_std_string_embedded_nul_empty_unicode),
     ("R2-014", test_r2_014_non_const_ref_mutations_and_rejection),
@@ -3622,6 +3824,7 @@ TESTS = [
     ("OBJC-FW", test_objc_src_and_frameworks),
     ("R1-05", test_r1_05_macos_deployment_target_and_sdk_cache_key),
     ("R2-02", test_r2_02_objc_categories_in_static_archive),
+    ("R4-01", test_r4_01_mixed_objc_archive_skips_unused_dup_c_tu),
 ]
 
 

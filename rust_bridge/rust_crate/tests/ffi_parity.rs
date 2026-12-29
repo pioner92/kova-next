@@ -222,10 +222,15 @@ fn batch3_triggers_growth_quotas_and_decimal_abi_v5() {
     assert_eq!(canonicalize_decimal_lexeme("-12.3e40").unwrap(), "-1.23e41");
     assert_eq!(canonicalize_decimal_lexeme("12345e-2").unwrap(), "123.45");
     assert_eq!(canonicalize_decimal_lexeme("1e-10000").unwrap(), "1e-10000");
+    assert_eq!(
+        canonicalize_decimal_lexeme("12e10000").unwrap(),
+        "1.2e10001"
+    );
+    assert_eq!(canonicalize_decimal_lexeme("10e10000").unwrap(), "1e10001");
     assert!(canonicalize_decimal_lexeme("").is_err());
     assert!(canonicalize_decimal_lexeme("01").is_err());
-    assert!(canonicalize_decimal_lexeme("1e10001").is_err());
-    assert!(canonicalize_decimal_lexeme("10e10000").is_err());
+    assert!(canonicalize_decimal_lexeme("1e10257").is_err());
+    assert!(canonicalize_decimal_lexeme("10e10256").is_err());
 }
 
 #[test]
@@ -1994,8 +1999,8 @@ fn abi_v15_batch13_bug_reports_errors_triggers_tasks_backlog_portraits_roles_fol
 fn abi_v16_batch14_checks_settle_incidents_wakes_and_updates() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 17);
-    assert_eq!(abi_version(), 17);
+    assert_eq!(EXPECTED_ABI_VERSION, 18);
+    assert_eq!(abi_version(), 18);
 
     // Batch 10 / 11 updates (#140, #141)
     let lf = team_step_check_limits_flags(4, false, false, false, true, false, None, None);
@@ -2083,9 +2088,9 @@ fn abi_v16_batch14_checks_settle_incidents_wakes_and_updates() {
 }
 
 #[test]
-fn batch15_abi_v17_parity() {
+fn batch15_abi_v18_parity() {
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 17);
+    assert_eq!(EXPECTED_ABI_VERSION, 18);
 
     assert!(aq_kova_bridge::delegation_state_is_final(6));
     assert_eq!(aq_kova_bridge::delegation_state_next_mask(0, 0), 62);
@@ -2232,29 +2237,121 @@ fn r1_r2_audit_fixes_parity_and_scaling() {
         aq_kova_bridge::epic_ticket_trouble_stage2(1, false, false, false, false, false, false);
     assert_eq!(t_stopped, aq_kova_bridge::TroubleKindTag::Stopped as u8);
     assert_eq!(aq_kova_bridge::raw_trouble_kind_flags_tag(t_stopped), 6);
-    let t_too_often =
-        aq_kova_bridge::epic_ticket_trouble_queued(0, false, false, true, false, false, false);
+    let t_too_often = aq_kova_bridge::epic_ticket_trouble_queued(
+        0,
+        false,
+        aq_kova_bridge::NeedsWordTag::None,
+        true,
+        false,
+        false,
+        false,
+    );
     assert_eq!(t_too_often, aq_kova_bridge::TroubleKindTag::TooOften as u8);
     assert_eq!(aq_kova_bridge::raw_trouble_kind_flags_tag(t_too_often), 6);
+    // R2-04 Part B: NeedsWord::ManyTurns vs NeedsWord::Consent vs None discrimination
+    let t_needs_word = aq_kova_bridge::epic_ticket_trouble_queued(
+        0,
+        false,
+        aq_kova_bridge::NeedsWordTag::ManyTurns,
+        true,
+        true,
+        false,
+        true,
+    );
+    assert_eq!(
+        t_needs_word,
+        aq_kova_bridge::TroubleKindTag::NeedsWord as u8
+    );
+    assert_eq!(aq_kova_bridge::raw_trouble_kind_flags_tag(t_needs_word), 2);
+    let t_consent = aq_kova_bridge::epic_ticket_trouble_queued(
+        0,
+        false,
+        aq_kova_bridge::NeedsWordTag::Consent,
+        true,
+        true,
+        false,
+        true,
+    );
+    assert_eq!(t_consent, aq_kova_bridge::TroubleKindTag::Consent as u8);
+    assert_eq!(aq_kova_bridge::raw_trouble_kind_flags_tag(t_consent), 1);
+    assert_eq!(
+        aq_kova_bridge::epic_ticket_trouble_queued(
+            0,
+            true,
+            aq_kova_bridge::NeedsWordTag::Consent,
+            false,
+            false,
+            false,
+            false,
+        ),
+        aq_kova_bridge::TroubleKindTag::TakenBack as u8
+    );
+    assert_eq!(
+        aq_kova_bridge::epic_ticket_trouble_queued(
+            1,
+            false,
+            aq_kova_bridge::NeedsWordTag::Consent,
+            false,
+            false,
+            false,
+            false,
+        ),
+        255
+    );
+    // Adversarial nonzero needs_word_tag fails closed to TroubleKindTag::NeedsWord (12)
+    assert_eq!(
+        aq_kova_bridge::raw_epic_ticket_trouble_queued(0, false, 99, false, false, false, false),
+        aq_kova_bridge::TroubleKindTag::NeedsWord as u8
+    );
 
-    // R1-17: decimal canonicalizer idempotence at exponent & length boundaries
-    for raw in [
-        "1e10000",
-        "1.2e10000",
-        "12e9999",
-        "12e-10000",
-        "1e-10000",
-        "-12.3e40",
+    // R1-17 + R3-04: 100% backward compat with legacy (len<=256, |raw_exp|<=10000) AND strict idempotence
+    let nines_256 = "9".repeat(256);
+    let nines_267 = "9".repeat(267);
+    let nines_268 = "9".repeat(268);
+    let neg_nines_255 = format!("-{}", "9".repeat(255));
+    let max_legacy_exp = format!("1{}e10000", "2".repeat(248));
+    for (raw, expected) in [
+        ("1e10000", "1e10000"),
+        ("1.2e10000", "1.2e10000"),
+        ("12e9999", "1.2e10000"),
+        ("12e10000", "1.2e10001"),
+        ("123e9999", "1.23e10001"),
+        ("12e-10000", "1.2e-9999"),
+        ("1.2e-10000", "1.2e-10000"),
+        ("1e-10000", "1e-10000"),
+        ("-12.3e40", "-1.23e41"),
+        ("1e10256", "1e10256"),
+        ("1.2e10256", "1.2e10256"),
+        ("12e10255", "1.2e10256"),
+        ("1e-10256", "1e-10256"),
+        ("1.2e-10256", "1.2e-10256"),
     ] {
         let c1 = aq_kova_bridge::canonicalize_decimal_lexeme(raw).expect(raw);
+        assert_eq!(c1, expected, "canonical value mismatch for {raw}");
         let c2 = aq_kova_bridge::canonicalize_decimal_lexeme(&c1).expect(&c1);
         assert_eq!(c1, c2, "idempotence failed for {raw}");
     }
-    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("12e10000").is_err());
-    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("123e9999").is_err());
-    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("1.2e-10000").is_err());
-    let nines_256 = "9".repeat(256);
-    assert!(aq_kova_bridge::canonicalize_decimal_lexeme(&nines_256).is_err());
+    for raw in [
+        nines_256.as_str(),
+        neg_nines_255.as_str(),
+        max_legacy_exp.as_str(),
+        nines_267.as_str(),
+    ] {
+        let c1 = aq_kova_bridge::canonicalize_decimal_lexeme(raw).expect(raw);
+        let c2 = aq_kova_bridge::canonicalize_decimal_lexeme(&c1).expect(&c1);
+        assert_eq!(
+            c1,
+            c2,
+            "long-token idempotence failed for len={}",
+            raw.len()
+        );
+    }
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("12e10256").is_err());
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("1e10257").is_err());
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("0.1e-10256").is_err());
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme("1e-10257").is_err());
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme(&nines_268).is_err());
+    assert!(aq_kova_bridge::canonicalize_decimal_lexeme(&format!("1{}", "0".repeat(272))).is_err());
 
     // R1-18: strict RFC 3629 UTF-8 rejection in JSON string scanner
     assert!(aq_kova_bridge::json_scan_string_end(b"\"caf\xC3\xA9\"", 0).is_some());
@@ -2320,6 +2417,38 @@ fn r1_r2_audit_fixes_parity_and_scaling() {
             &mut vis,
             &mut hits,
             10,
+        ),
+        -2
+    );
+    // R1-20 residual: out-of-bounds col_idx in an unreachable/unvisited row -> -2
+    let mut q3 = [0usize; 3];
+    let mut vis3 = [0u8; 3];
+    let mut hits3 = [0u8; 3];
+    assert_eq!(
+        aq_kova_bridge::dag_bfs_reach_csr(
+            3,
+            &[0, 0, 0, 1],
+            &[99],
+            0,
+            &[0, 0, 0],
+            &mut q3,
+            &mut vis3,
+            &mut hits3,
+            10,
+        ),
+        -2
+    );
+    assert_eq!(
+        aq_kova_bridge::dag_bfs_reach_csr(
+            3,
+            &[0, 0, 0, 1],
+            &[3],
+            0,
+            &[1, 0, 0],
+            &mut q3,
+            &mut vis3,
+            &mut hits3,
+            0,
         ),
         -2
     );

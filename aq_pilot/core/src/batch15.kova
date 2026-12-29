@@ -664,18 +664,26 @@ pub fn epic_ticket_trouble_stage2(
 }
 
 /// Third-stage queued-ticket trouble classifier.
+/// `needs_word_tag` uses canonical `NEEDS_WORD_*` tags (`canonical_tags.kova`):
+///   `NEEDS_WORD_NONE (0)`, `NEEDS_WORD_MANY_TURNS (1)` -> `TROUBLE_KIND_NEEDS_WORD (12)`,
+///   `NEEDS_WORD_CONSENT (2)` -> `TROUBLE_KIND_CONSENT (13)` (any other nonzero tag fails closed
+///   to `TROUBLE_KIND_NEEDS_WORD (12)`).
 /// Returns canonical `TroubleKind` tags (`canonical_tags.kova`):
-///   `TROUBLE_KIND_TAKEN_BACK (11)`, `TROUBLE_KIND_NEEDS_WORD (12)`, `TROUBLE_KIND_TOO_OFTEN (2)`,
-///   `TROUBLE_KIND_NOT_STARTED (1)`, `TROUBLE_KIND_LIMIT (15)`, `TROUBLE_NONE (255)`.
+///   `TROUBLE_KIND_TAKEN_BACK (11)`, `TROUBLE_KIND_NEEDS_WORD (12)`, `TROUBLE_KIND_CONSENT (13)`,
+///   `TROUBLE_KIND_TOO_OFTEN (2)`, `TROUBLE_KIND_NOT_STARTED (1)`, `TROUBLE_KIND_LIMIT (15)`,
+///   `TROUBLE_NONE (255)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result == TROUBLE_KIND_TAKEN_BACK || result == TROUBLE_KIND_NEEDS_WORD || result == TROUBLE_KIND_TOO_OFTEN || result == TROUBLE_KIND_NOT_STARTED || result == TROUBLE_KIND_LIMIT || result == TROUBLE_NONE
+//@ ensures result == TROUBLE_KIND_TAKEN_BACK || result == TROUBLE_KIND_NEEDS_WORD || result == TROUBLE_KIND_CONSENT || result == TROUBLE_KIND_TOO_OFTEN || result == TROUBLE_KIND_NOT_STARTED || result == TROUBLE_KIND_LIMIT || result == TROUBLE_NONE
 //@ ensures stands_tag != 0 ==> result == TROUBLE_NONE
+//@ ensures (stands_tag == 0 && !has_taken_back && needs_word_tag == NEEDS_WORD_MANY_TURNS) ==> result == TROUBLE_KIND_NEEDS_WORD
+//@ ensures (stands_tag == 0 && !has_taken_back && needs_word_tag == NEEDS_WORD_CONSENT) ==> result == TROUBLE_KIND_CONSENT
+//@ ensures (stands_tag == 0 && !has_taken_back && needs_word_tag != NEEDS_WORD_NONE && needs_word_tag != NEEDS_WORD_CONSENT) ==> result == TROUBLE_KIND_NEEDS_WORD
 pub fn epic_ticket_trouble_queued(
     stands_tag: u8,
     has_taken_back: bool,
-    has_needs_word: bool,
+    needs_word_tag: u8,
     started_too_often: bool,
     has_could_not_start: bool,
     may_try: bool,
@@ -687,7 +695,10 @@ pub fn epic_ticket_trouble_queued(
     if has_taken_back {
         return TROUBLE_KIND_TAKEN_BACK
     }
-    if has_needs_word {
+    if needs_word_tag == NEEDS_WORD_CONSENT {
+        return TROUBLE_KIND_CONSENT
+    }
+    if needs_word_tag != NEEDS_WORD_NONE {
         return TROUBLE_KIND_NEEDS_WORD
     }
     if started_too_often {

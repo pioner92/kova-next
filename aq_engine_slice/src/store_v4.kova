@@ -73,6 +73,11 @@ pub struct QueueFailResult {
     pub event: ?JournalEventRow,
 }
 
+pub struct QueueRetryResult {
+    pub item: QueueItemRow,
+    pub event: JournalEventRow,
+}
+
 pub struct SourceIdLookupResult {
     pub turn: ?TurnRow,
     pub queue_item: ?QueueItemRow,
@@ -160,6 +165,34 @@ pub fn (q: QueueItemRow).format_queue_item_json() String {
     w->set_u64("retry_count", u64(q.retry_count))
     w->set_u64("retry_after_ms", q.retry_after_ms)
     w->set_str("last_error", q.last_error)
+    let out: String!yyjson::JsonError = w.to_string()
+    if out.error != null {
+        return "{}"
+    }
+    return out
+}
+
+//@ effects c
+pub fn (q: QueueItemRow).format_queue_retry_event_json() String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return "{}"
+    }
+    w->set_str("queue_id", q.id)
+    w->set_str("id", q.id)
+    w->set_u64("seq", q.seq)
+    w->set_str("agent_id", q.agent_id)
+    w->set_str("source_id", q.source_id)
+    w->set_str("status", q.status)
+    w->set_u64("retry_count", u64(q.retry_count))
+    w->set_u64("retry_after_ms", q.retry_after_ms)
+    w->set_str("last_error", q.last_error)
+    w->set_u64("created_at_ms", q.created_at_ms)
+    if q.finished_at_ms == null {
+        w->set_null("finished_at_ms")
+    } else {
+        w->set_u64("finished_at_ms", q.finished_at_ms)
+    }
     let out: String!yyjson::JsonError = w.to_string()
     if out.error != null {
         return "{}"
@@ -388,7 +421,7 @@ pub fn (s: mut EngineStore)->max_queue_seq() u64!StoreError {
 //@ effects c
 pub fn (s: mut EngineStore)->count_all_pending_queue_items() u64!StoreError {
     var st: sqlite::Stmt = try s->prep(
-        "SELECT COUNT(*) FROM agent_queue WHERE status IN ('queued', 'running')",
+        "SELECT COUNT(*) FROM agent_queue WHERE status IN ('queued', 'paused', 'running')",
     )
     let status: sqlite::StepStatus = try step_stmt(mut st)
     if status != sqlite::StepStatus.Row {
@@ -472,9 +505,9 @@ fn (s: mut EngineStore)->enqueue_agent_queue_tx(
         }
     }
 
-    // 2. Count currently queued items for this agent.
+    // 2. Count currently queued/paused items for this agent.
     var cnt_st: sqlite::Stmt = try s->prep(
-        "SELECT COUNT(*) FROM agent_queue WHERE agent_id = ?1 AND status = 'queued'",
+        "SELECT COUNT(*) FROM agent_queue WHERE agent_id = ?1 AND status IN ('queued', 'paused')",
     )
     try bind_text(mut cnt_st, 1, agent_id)
     let cnt_status: sqlite::StepStatus = try step_stmt(mut cnt_st)
@@ -636,6 +669,24 @@ pub fn (s: mut EngineStore)->list_agent_queue(agent_id: String) List<QueueItemRo
 }
 
 //@ effects c
+fn (s: mut EngineStore)->get_queue_item_in_tx(qid: String) ?QueueItemRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms, retry_count, retry_after_ms, last_error FROM agent_queue WHERE id = ?1",
+    )
+    try bind_text(mut st, 1, qid)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return read_queue_item_row(mut st)
+}
+
+//@ effects c
+pub fn (s: mut EngineStore)->get_queue_item_by_id(qid: String) ?QueueItemRow!StoreError {
+    return try s->get_queue_item_in_tx(qid)
+}
+
+//@ effects c
 pub fn (s: mut EngineStore)->peek_next_queued_item(agent_id: String) ?QueueItemRow!StoreError {
     var st: sqlite::Stmt = try s->prep(
         "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms, retry_count, retry_after_ms, last_error FROM agent_queue WHERE agent_id = ?1 AND status = 'queued' ORDER BY priority DESC, seq ASC LIMIT 1",
@@ -646,6 +697,57 @@ pub fn (s: mut EngineStore)->peek_next_queued_item(agent_id: String) ?QueueItemR
         return null
     }
     return read_queue_item_row(mut st)
+}
+
+/// Returns the head runnable `'queued'` item (strictly excluding `'paused'` and HoldNoProvider items
+/// that have neither `cmd_override` nor `agent.provider_cmd`) in steer-priority + FIFO order (R4-04).
+//@ effects c
+pub fn (s: mut EngineStore)->next_runnable_queue_item(agent_id: String) ?QueueItemRow!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT q.id, q.seq, q.agent_id, q.source_id, q.text, q.delivery, q.priority, q.status, q.turn_id, q.cmd_override, q.cwd_override, q.budget_override, q.timeout_override, q.created_at_ms, q.started_at_ms, q.finished_at_ms, q.retry_count, q.retry_after_ms, q.last_error FROM agent_queue q JOIN agents a ON a.id = q.agent_id WHERE q.agent_id = ?1 AND q.status = 'queued' AND (q.cmd_override != '' OR a.provider_cmd != '') ORDER BY q.priority DESC, q.seq ASC LIMIT 1",
+    )
+    try bind_text(mut st, 1, agent_id)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return null
+    }
+    return read_queue_item_row(mut st)
+}
+
+/// Lists all agents with runnable `'queued'` items (either unscheduled head or scheduled retry;
+/// crash-paused `'paused'` items and HoldNoProvider items are excluded, R4-04).
+//@ effects c
+pub fn (s: mut EngineStore)->list_agent_ids_with_runnable_queued_items() List<String>!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT DISTINCT q.agent_id FROM agent_queue q JOIN agents a ON a.id = q.agent_id WHERE q.status = 'queued' AND (q.cmd_override != '' OR a.provider_cmd != '') ORDER BY q.agent_id ASC",
+    )
+    var out: List<String> = List<String>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        out->push(st->col_text(0))
+    }
+    return out
+}
+
+/// Lists all persisted `'queued'` items with `retry_after_ms > 0` for one-time monotonic
+/// recovery hydration on daemon startup (R4-08).
+//@ effects c
+pub fn (s: mut EngineStore)->list_persisted_retry_queued_items() List<QueueItemRow>!StoreError {
+    var st: sqlite::Stmt = try s->prep(
+        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms, retry_count, retry_after_ms, last_error FROM agent_queue WHERE status = 'queued' AND retry_after_ms > 0 ORDER BY priority DESC, seq ASC",
+    )
+    var out: List<QueueItemRow> = List<QueueItemRow>.new()
+    for {
+        let status: sqlite::StepStatus = try step_stmt(mut st)
+        if status != sqlite::StepStatus.Row {
+            break
+        }
+        out->push(read_queue_item_row(mut st))
+    }
+    return out
 }
 
 //@ effects c
@@ -670,7 +772,8 @@ fn (s: mut EngineStore)->record_queue_spawn_retry_tx(
     retry_count: u32,
     retry_after_ms: u64,
     last_error: String,
-) !StoreError {
+    now_ms: u64,
+) QueueRetryResult!StoreError {
     var ust: sqlite::Stmt = try s->prep(
         "UPDATE agent_queue SET status = 'queued', turn_id = NULL, started_at_ms = NULL, retry_count = ?1, retry_after_ms = ?2, last_error = ?3 WHERE id = ?4 AND status = 'queued'",
     )
@@ -679,22 +782,47 @@ fn (s: mut EngineStore)->record_queue_spawn_retry_tx(
     try bind_text(mut ust, 3, last_error)
     try bind_text(mut ust, 4, qid)
     try step_stmt(mut ust)
+    // Fail closed if 0 rows matched (e.g. row transitioned to unknown_outcome, paused, or terminal, R4-07).
+    if s.db->changes() != 1 {
+        return StoreError.Constraint
+    }
+
+    let row_opt: ?QueueItemRow = try s->get_queue_item_in_tx(qid)
+    if row_opt == null {
+        return StoreError.NotFound
+    }
+    let row: QueueItemRow = own row_opt
+    let payload_json: String = row.format_queue_retry_event_json()
+    let ev_seq: u64 = try s->append_journal_in_tx("queue_retry_scheduled", payload_json, now_ms)
+    return QueueRetryResult{
+        item: own row,
+        event: JournalEventRow{
+            seq: ev_seq,
+            event_type: "queue_retry_scheduled",
+            payload_json: own payload_json,
+            created_at_ms: now_ms,
+        },
+    }
 }
 
-/// Persists bounded backoff retry metadata for a confirmed not-started queued item (R1-07).
+/// Atomically persists bounded backoff retry metadata for a confirmed not-started `'queued'` item
+/// AND appends `queue_retry_scheduled` to `journal_events` inside ONE linear `TxToken` (R1-07/R4-05/R4-07).
+/// Fails closed with `StoreError.Constraint` if the row is no longer `'queued'` (`changes() != 1`).
 //@ effects c
 pub fn (s: mut EngineStore)->record_queue_spawn_retry(
     qid: String,
     retry_count: u32,
     retry_after_ms: u64,
     last_error: String,
-) !StoreError {
+    now_ms: u64,
+) QueueRetryResult!StoreError {
     let tx: sqlite::TxToken = try s->begin_tx()
-    let res: !StoreError = s->record_queue_spawn_retry_tx(
+    let res: QueueRetryResult!StoreError = s->record_queue_spawn_retry_tx(
         qid,
         retry_count,
         retry_after_ms,
         last_error,
+        now_ms,
     )
     if res.error != null {
         let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
@@ -705,6 +833,7 @@ pub fn (s: mut EngineStore)->record_queue_spawn_retry(
     if com.error != null {
         return map_sql_err(com.error)
     }
+    return res
 }
 
 //@ effects c
@@ -714,17 +843,13 @@ fn (s: mut EngineStore)->fail_queued_item_not_started_tx(
     last_error: String,
     now_ms: u64,
 ) QueueFailResult!StoreError {
-    var sel: sqlite::Stmt = try s->prep(
-        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms, retry_count, retry_after_ms, last_error FROM agent_queue WHERE id = ?1",
-    )
-    try bind_text(mut sel, 1, qid)
-    let st_row: sqlite::StepStatus = try step_stmt(mut sel)
-    if st_row != sqlite::StepStatus.Row {
-        return QueueFailResult{ item: null, event: null }
+    let row_opt: ?QueueItemRow = try s->get_queue_item_in_tx(qid)
+    if row_opt == null {
+        return StoreError.NotFound
     }
-    let row: QueueItemRow = read_queue_item_row(mut sel)
+    let row: QueueItemRow = own row_opt
     if row.status != "queued" {
-        return QueueFailResult{ item: own row, event: null }
+        return StoreError.Constraint
     }
 
     var ust: sqlite::Stmt = try s->prep(
@@ -736,31 +861,15 @@ fn (s: mut EngineStore)->fail_queued_item_not_started_tx(
     try bind_text(mut ust, 4, qid)
     try step_stmt(mut ust)
     if s.db->changes() != 1 {
-        return QueueFailResult{ item: own row, event: null }
+        return StoreError.Constraint
     }
 
-    let failed_item = QueueItemRow{
-        id: row.id.clone(),
-        seq: row.seq,
-        agent_id: row.agent_id.clone(),
-        source_id: row.source_id.clone(),
-        text: row.text.clone(),
-        delivery: row.delivery.clone(),
-        priority: row.priority,
-        status: "failed",
-        turn_id: null,
-        cmd_override: row.cmd_override.clone(),
-        cwd_override: row.cwd_override.clone(),
-        budget_override: row.budget_override,
-        timeout_override: row.timeout_override,
-        created_at_ms: row.created_at_ms,
-        started_at_ms: null,
-        finished_at_ms: now_ms,
-        retry_count: retry_count,
-        retry_after_ms: 0,
-        last_error: last_error.clone(),
+    let failed_opt: ?QueueItemRow = try s->get_queue_item_in_tx(qid)
+    if failed_opt == null {
+        return StoreError.NotFound
     }
-    let payload_json: String = failed_item.format_queue_item_json()
+    let failed_item: QueueItemRow = own failed_opt
+    let payload_json: String = failed_item.format_queue_retry_event_json()
     let ev_seq: u64 = try s->append_journal_in_tx("queue_failed", payload_json, now_ms)
     return QueueFailResult{
         item: own failed_item,
@@ -834,7 +943,7 @@ fn (s: mut EngineStore)->cancel_agent_queue_tx(
     }
 
     var ust: sqlite::Stmt = try s->prep(
-        "UPDATE agent_queue SET status = 'cancelled', finished_at_ms = ?1 WHERE id = ?2 AND agent_id = ?3 AND status = 'queued'",
+        "UPDATE agent_queue SET status = 'cancelled', finished_at_ms = ?1, retry_after_ms = 0, last_error = '' WHERE id = ?2 AND agent_id = ?3 AND status IN ('queued', 'paused')",
     )
     try bind_i64(mut ust, 1, i64(now_ms))
     try bind_text(mut ust, 2, qid)
@@ -848,27 +957,11 @@ fn (s: mut EngineStore)->cancel_agent_queue_tx(
         }
     }
 
-    let cancelled = QueueItemRow{
-        id: row.id.clone(),
-        seq: row.seq,
-        agent_id: row.agent_id.clone(),
-        source_id: row.source_id.clone(),
-        text: row.text.clone(),
-        delivery: row.delivery.clone(),
-        priority: row.priority,
-        status: "cancelled",
-        turn_id: row.turn_id.clone(),
-        cmd_override: row.cmd_override.clone(),
-        cwd_override: row.cwd_override.clone(),
-        budget_override: row.budget_override,
-        timeout_override: row.timeout_override,
-        created_at_ms: row.created_at_ms,
-        started_at_ms: row.started_at_ms,
-        finished_at_ms: now_ms,
-        retry_count: row.retry_count,
-        retry_after_ms: 0,
-        last_error: row.last_error.clone(),
+    let cancelled_opt: ?QueueItemRow = try s->get_queue_item_in_tx(qid)
+    if cancelled_opt == null {
+        return StoreError.NotFound
     }
+    let cancelled: QueueItemRow = own cancelled_opt
     let payload_json: String = cancelled.format_queue_item_json()
     let ev_seq: u64 = try s->append_journal_in_tx("queue_cancelled", payload_json, now_ms)
     return QueueCancelResult{
@@ -1112,7 +1205,7 @@ fn (s: mut EngineStore)->prepare_turn_with_exec_tx(
 
     if queue_item_id != null {
         var qst: sqlite::Stmt = try s->prep(
-            "UPDATE agent_queue SET status = 'running', turn_id = ?1, started_at_ms = ?2 WHERE id = ?3 AND status = 'queued'",
+            "UPDATE agent_queue SET status = 'running', turn_id = ?1, started_at_ms = ?2, retry_after_ms = 0, last_error = '' WHERE id = ?3 AND status = 'queued'",
         )
         try bind_text(mut qst, 1, turn_id)
         try bind_i64(mut qst, 2, i64(now_ms))
@@ -1753,12 +1846,23 @@ fn (s: mut EngineStore)->finish_turn_and_exec_tx(
     if queue_item_id != null {
         let q_st: String = final_turn_state.turn_state_to_queue_status().queue_status_name()
         var qst: sqlite::Stmt = try s->prep(
-            "UPDATE agent_queue SET status = ?1, finished_at_ms = ?2 WHERE id = ?3",
+            "UPDATE agent_queue SET status = ?1, finished_at_ms = ?2, retry_after_ms = 0, last_error = '' WHERE id = ?3",
         )
         try bind_text(mut qst, 1, q_st)
         try bind_i64(mut qst, 2, i64(finished_at_ms))
         try bind_text(mut qst, 3, queue_item_id)
         try step_stmt(mut qst)
+    }
+
+    // Explicitly transition any remaining queued items for this agent to 'paused' whenever a turn
+    // ends non-cleanly (unknown_outcome/failed/budget_exceeded/timed_out/cancelled) so paused
+    // items are never mixed into runnable 'queued' rows (R4-04).
+    if !final_turn_state.should_auto_drain_queue_after_turn() {
+        var pqst: sqlite::Stmt = try s->prep(
+            "UPDATE agent_queue SET status = 'paused', retry_after_ms = 0 WHERE agent_id = ?1 AND status = 'queued'",
+        )
+        try bind_text(mut pqst, 1, agent_id)
+        try step_stmt(mut pqst)
     }
 
     var ast: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'idle' WHERE id = ?1")
@@ -1834,6 +1938,9 @@ fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64
         rows->push(read_turn_row(mut sel))
     }
 
+    var paused_agent_set: Set<String> = Set<String>.new()
+    var paused_agent_list: List<String> = List<String>.new()
+
     var count: u64 = 0
     var i: usize = 0
     for i < rows.len() {
@@ -1849,6 +1956,11 @@ fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64
         let next_name: String = next_state.turn_state_name()
         let q_name: String = next_state.turn_state_to_queue_status().queue_status_name()
 
+        if next_state == TurnState.UnknownOutcome && !paused_agent_set.contains(row.agent_id) {
+            paused_agent_set->add(row.agent_id.clone())
+            paused_agent_list->push(row.agent_id.clone())
+        }
+
         var ust: sqlite::Stmt = try s->prep(
             "UPDATE turns SET state = ?1, finished_at_ms = ?2 WHERE id = ?3",
         )
@@ -1861,7 +1973,7 @@ fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64
 
         if row.queue_item_id != null {
             var qst: sqlite::Stmt = try s->prep(
-                "UPDATE agent_queue SET status = ?1, finished_at_ms = ?2 WHERE id = ?3 AND status = 'running'",
+                "UPDATE agent_queue SET status = ?1, finished_at_ms = ?2, retry_after_ms = 0, last_error = '' WHERE id = ?3 AND status = 'running'",
             )
             try bind_text(mut qst, 1, q_name)
             try bind_i64(mut qst, 2, i64(now_ms))
@@ -1897,12 +2009,40 @@ fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64
         i += 1
     }
 
+    // Collect any agents with orphaned 'running' queue items before marking them unknown_outcome.
+    var osel: sqlite::Stmt = try s->prep(
+        "SELECT DISTINCT agent_id FROM agent_queue WHERE status = 'running'",
+    )
+    for {
+        let ost: sqlite::StepStatus = try step_stmt(mut osel)
+        if ost != sqlite::StepStatus.Row {
+            break
+        }
+        let oaid: String = osel->col_text(0)
+        if !paused_agent_set.contains(oaid) {
+            paused_agent_set->add(oaid.clone())
+            paused_agent_list->push(own oaid)
+        }
+    }
+
     // Reconcile any orphaned running queue items and reset stuck agents to idle.
     var qfix: sqlite::Stmt = try s->prep(
-        "UPDATE agent_queue SET status = 'unknown_outcome', finished_at_ms = ?1 WHERE status = 'running'",
+        "UPDATE agent_queue SET status = 'unknown_outcome', finished_at_ms = ?1, retry_after_ms = 0, last_error = '' WHERE status = 'running'",
     )
     try bind_i64(mut qfix, 1, i64(now_ms))
     try step_stmt(mut qfix)
+
+    // Explicitly transition remaining 'queued' rows behind any crash-reconciled agent to 'paused'
+    // so crash-paused items are NEVER mixed into runnable 'queued' rows (R4-04).
+    var pi: usize = 0
+    for pi < paused_agent_list.len() {
+        var pfix: sqlite::Stmt = try s->prep(
+            "UPDATE agent_queue SET status = 'paused', retry_after_ms = 0 WHERE agent_id = ?1 AND status = 'queued'",
+        )
+        try bind_text(mut pfix, 1, paused_agent_list[pi])
+        try step_stmt(mut pfix)
+        pi += 1
+    }
 
     var afix: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'idle' WHERE state = 'running'")
     try step_stmt(mut afix)

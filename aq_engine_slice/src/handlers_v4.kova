@@ -20,6 +20,7 @@ struct ParsedProviderArgs {
 }
 
 struct StartedTurnOutcome {
+    kind: SpawnAttemptKind,
     ok: bool,
     http_status: u16,
     err_code: String,
@@ -333,6 +334,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
 ) StartedTurnOutcome {
     if rt.agent_has_active_turn(agent.id) {
         return StartedTurnOutcome{
+            kind: SpawnAttemptKind.DefinitePreExecFailure,
             ok: false,
             http_status: 409,
             err_code: "agent_busy",
@@ -349,6 +351,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     )
     if v != ExecValidateVerdict.Ok {
         return StartedTurnOutcome{
+            kind: SpawnAttemptKind.DefinitePreExecFailure,
             ok: false,
             http_status: 400,
             err_code: "invalid_input",
@@ -360,6 +363,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
 
     if rt.active_procs.len() >= MAX_CONCURRENT_EXECS {
         return StartedTurnOutcome{
+            kind: SpawnAttemptKind.DefinitePreExecFailure,
             ok: false,
             http_status: 429,
             err_code: "too_many_executions",
@@ -373,6 +377,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     let rhex: ?String = net_random_hex(32)
     if rhex == null {
         return StartedTurnOutcome{
+            kind: SpawnAttemptKind.DefinitePreExecFailure,
             ok: false,
             http_status: 500,
             err_code: "internal",
@@ -385,6 +390,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     let sha_opt: ?String = net_sha256_hex(token_plain)
     if sha_opt == null {
         return StartedTurnOutcome{
+            kind: SpawnAttemptKind.DefinitePreExecFailure,
             ok: false,
             http_status: 500,
             err_code: "internal",
@@ -415,6 +421,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     if prep_res.error != null {
         if prep_res.error == StoreError.Constraint {
             return StartedTurnOutcome{
+                kind: SpawnAttemptKind.DefinitePreExecFailure,
                 ok: false,
                 http_status: 409,
                 err_code: "conflict",
@@ -424,6 +431,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             }
         }
         return StartedTurnOutcome{
+            kind: SpawnAttemptKind.DefinitePreExecFailure,
             ok: false,
             http_status: 500,
             err_code: "store_error",
@@ -459,6 +467,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
         match spawn_res.error {
             ProcSpawnError.TableFull => {
                 return StartedTurnOutcome{
+                    kind: SpawnAttemptKind.DefinitePreExecFailure,
                     ok: false,
                     http_status: 429,
                     err_code: "too_many_executions",
@@ -469,6 +478,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             }
             ProcSpawnError.InvalidCwd => {
                 return StartedTurnOutcome{
+                    kind: SpawnAttemptKind.DefinitePreExecFailure,
                     ok: false,
                     http_status: 400,
                     err_code: "invalid_cwd",
@@ -479,6 +489,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             }
             ProcSpawnError.InvalidInput => {
                 return StartedTurnOutcome{
+                    kind: SpawnAttemptKind.DefinitePreExecFailure,
                     ok: false,
                     http_status: 400,
                     err_code: "invalid_input",
@@ -489,6 +500,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             }
             ProcSpawnError.SupervisorUnavailable => {
                 return StartedTurnOutcome{
+                    kind: SpawnAttemptKind.DefinitePreExecFailure,
                     ok: false,
                     http_status: 503,
                     err_code: "supervisor_unavailable",
@@ -499,6 +511,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             }
             ProcSpawnError.SystemError => {
                 return StartedTurnOutcome{
+                    kind: SpawnAttemptKind.DefinitePreExecFailure,
                     ok: false,
                     http_status: 500,
                     err_code: "spawn_failed",
@@ -520,8 +533,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     )
     if started_res.error != null {
         // Child was already spawned (pid > 0): kill process group and mark unknown_outcome
-        // (NEVER delete or mark cancelled!). If DB is still unavailable, the durable 'starting'
-        // row reconciles strictly to unknown_outcome on restart (R1-09).
+        // (NEVER delete, mark cancelled, or enter pre-exec retry path! R1-09/R4-07).
         srv->proc_signal_group(spawned.handle_id, true)
         let uo: TurnEventBundle!StoreError = rt.store->finish_turn_and_execution(
             prepared.turn.id,
@@ -535,14 +547,18 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             "",
             rt.wall_now_ms(),
         )
-        if uo.error != null {}
+        var uo_ev: ?JournalEventRow = null
+        if uo.error == null && uo.event.seq > 0 {
+            uo_ev = own uo.event
+        }
         return StartedTurnOutcome{
+            kind: SpawnAttemptKind.UncertainPostLaunchOutcome,
             ok: false,
             http_status: 500,
-            err_code: "store_error",
-            err_message: "failed to mark turn running",
+            err_code: "unknown_outcome",
+            err_message: "failed to mark turn running after process launch",
             turn: null,
-            event: null,
+            event: own uo_ev,
         }
     }
     let started: TurnEventBundle = own started_res
@@ -589,6 +605,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     rt->sync_lifecycle_work_counts()
 
     return StartedTurnOutcome{
+        kind: SpawnAttemptKind.Started,
         ok: true,
         http_status: 200,
         err_code: "",
@@ -887,10 +904,215 @@ pub fn (rt: mut EngineRuntime)->handle_turn_stderr_chunk(
     }
 }
 
-/// Attempts to start a single confirmed not-started `queued` item for an idle agent (R1-07).
-/// On pre-exec transient spawn failure (`429`/`503`/`500`), persists bounded backoff retry
-/// metadata in `agent_queue` + monotonic deadline; transitions to explicit `failed` on retry
-/// exhaustion or permanent `400` config error. NEVER retries `unknown_outcome`.
+/// Persists a scheduled pre-exec retry + atomic `queue_retry_scheduled` journal event and pins
+/// its monotonic backoff deadline. Fails closed with `StoreError.Constraint` (leaving 0 timers!)
+/// if the row is no longer `'queued'` (e.g. `unknown_outcome`, R4-07). On transient SQLite write
+/// error (`StoreError.Sql`), retains a `PendingQueueRetryPersist` record so `poll()` retries
+/// persistence before allowing any premature re-claim (R1-07).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->schedule_queue_retry(
+    qid: String,
+    agent_id: String,
+    next_retry_count: u32,
+    backoff_ms: u64,
+    err_message: String,
+) QueueRetryResult!StoreError {
+    let now_wall: u64 = rt.wall_now_ms()
+    let now_mono: u64 = rt.mono_now_ms()
+    let retry_wall: u64 = now_wall + backoff_ms
+    let retry_mono: u64 = now_mono + backoff_ms
+    let rec: QueueRetryResult!StoreError = rt.store->record_queue_spawn_retry(
+        qid,
+        next_retry_count,
+        retry_wall,
+        err_message,
+        now_wall,
+    )
+    if rec.error == null {
+        rt->clear_pending_retry_persist(qid)
+        rt->set_queue_retry_mono_deadline(qid, retry_mono)
+        return rec
+    }
+    if rec.error == StoreError.Constraint || rec.error == StoreError.NotFound {
+        rt->clear_queue_retry_mono_deadline(qid)
+        rt->clear_pending_retry_persist(qid)
+        return rec.error
+    }
+    rt->upsert_pending_retry_persist(
+        PendingQueueRetryPersist{
+            queue_item_id: qid.clone(),
+            agent_id: agent_id.clone(),
+            retry_count: next_retry_count,
+            retry_after_wall_ms: retry_wall,
+            retry_after_mono_ms: retry_mono,
+            last_error: err_message.clone(),
+            is_terminal_fail: false,
+            failed_at_ms: 0,
+            persist_attempts: 1,
+        },
+    )
+    rt->set_queue_retry_mono_deadline(qid, retry_mono)
+    return rec.error
+}
+
+/// Resolves the `CLOCK_MONOTONIC` retry deadline for `item`, performing a one-time clamped
+/// wall-to-monotonic recovery pin on first encounter after restart (`retry_after_ms > 0` with
+/// no in-memory entry yet, R4-08). Subsequent checks NEVER consult wall clock again!
+//@ effects c
+pub fn (rt: mut EngineRuntime)->resolve_queue_retry_mono_deadline(item: QueueItemRow) u64 {
+    let existing: ?u64 = rt.get_queue_retry_mono_deadline(item.id)
+    if existing != null {
+        return existing
+    }
+    if item.retry_after_ms == 0 {
+        return 0
+    }
+    let recovered: u64 = compute_recovered_retry_mono_deadline(
+        item.retry_after_ms,
+        rt.wall_now_ms(),
+        rt.mono_now_ms(),
+        QUEUE_RETRY_MAX_MS,
+    )
+    rt->set_queue_retry_mono_deadline(item.id, recovered)
+    return recovered
+}
+
+/// Hydrates in-memory monotonic deadlines on startup for all persisted `'queued'` items with
+/// `retry_after_ms > 0` so backward wall-clock jumps after restart never delay retries (R4-08).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->hydrate_persisted_queue_retry_deadlines() {
+    let rows_res: List<QueueItemRow>!StoreError = rt.store->list_persisted_retry_queued_items()
+    if rows_res.error != null {
+        return
+    }
+    var i: usize = 0
+    for i < rows_res.len() {
+        let dl: u64 = rt->resolve_queue_retry_mono_deadline(rows_res[i])
+        if dl > 0 {}
+        i += 1
+    }
+}
+
+/// Retries durable SQLite persistence for any queue retry/fail updates that previously hit a
+/// transient SQLite write error (e.g. SQLITE_BUSY, R1-07).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->tick_pending_retry_persists(srv: mut NetServer) {
+    if rt.pending_retry_persists.len() == 0 {
+        return
+    }
+    var remaining: List<PendingQueueRetryPersist> = List<PendingQueueRetryPersist>.new()
+    var i: usize = 0
+    for i < rt.pending_retry_persists.len() {
+        let p: PendingQueueRetryPersist = rt.pending_retry_persists[i]
+        let qid_p: String = p.queue_item_id.clone()
+        let aid_p: String = p.agent_id.clone()
+        let err_p: String = p.last_error.clone()
+        let rc_p: u32 = p.retry_count
+        let rwall_p: u64 = p.retry_after_wall_ms
+        let rmono_p: u64 = p.retry_after_mono_ms
+        let is_term_p: bool = p.is_terminal_fail
+        let failed_at_p: u64 = p.failed_at_ms
+        let attempts_p: u32 = p.persist_attempts
+        if is_term_p {
+            let fres: QueueFailResult!StoreError = rt.store->fail_queued_item_not_started(
+                qid_p,
+                rc_p,
+                err_p,
+                failed_at_p,
+            )
+            if fres.error == null {
+                rt->clear_queue_retry_mono_deadline(qid_p)
+                rt->sync_lifecycle_work_counts()
+                if fres.event != null {
+                    rt->broadcast_event_if_valid(fres.event, mut srv)
+                }
+            } else if fres.error == StoreError.Constraint || fres.error == StoreError.NotFound {
+                rt->clear_queue_retry_mono_deadline(qid_p)
+            } else {
+                remaining->push(
+                    PendingQueueRetryPersist{
+                        queue_item_id: own qid_p,
+                        agent_id: own aid_p,
+                        retry_count: rc_p,
+                        retry_after_wall_ms: rwall_p,
+                        retry_after_mono_ms: rmono_p,
+                        last_error: own err_p,
+                        is_terminal_fail: true,
+                        failed_at_ms: failed_at_p,
+                        persist_attempts: attempts_p + 1,
+                    },
+                )
+            }
+        } else {
+            let rec: QueueRetryResult!StoreError = rt.store->record_queue_spawn_retry(
+                qid_p,
+                rc_p,
+                rwall_p,
+                err_p,
+                rt.wall_now_ms(),
+            )
+            if rec.error == null {
+                rt->set_queue_retry_mono_deadline(qid_p, rmono_p)
+                rt->broadcast_event_if_valid(rec.event, mut srv)
+            } else if rec.error == StoreError.Constraint || rec.error == StoreError.NotFound {
+                rt->clear_queue_retry_mono_deadline(qid_p)
+            } else {
+                remaining->push(
+                    PendingQueueRetryPersist{
+                        queue_item_id: own qid_p,
+                        agent_id: own aid_p,
+                        retry_count: rc_p,
+                        retry_after_wall_ms: rwall_p,
+                        retry_after_mono_ms: rmono_p,
+                        last_error: own err_p,
+                        is_terminal_fail: false,
+                        failed_at_ms: 0,
+                        persist_attempts: attempts_p + 1,
+                    },
+                )
+            }
+        }
+        i += 1
+    }
+    rt.pending_retry_persists = own remaining
+}
+
+/// Prunes any stale in-memory retry timers whose queue item is missing or no longer `'queued'`
+/// (e.g. cancelled, paused, running, or terminal), keeping `queue_retry_deadlines` strictly
+/// bounded and letting `poll()` return to idle sleep (R3-06).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->prune_stale_queue_retry_deadlines() {
+    if rt.queue_retry_deadlines.len() == 0 {
+        return
+    }
+    var kept: List<QueueRetryDeadline> = List<QueueRetryDeadline>.new()
+    var i: usize = 0
+    for i < rt.queue_retry_deadlines.len() {
+        let qid: String = rt.queue_retry_deadlines[i].queue_item_id.clone()
+        let dl: u64 = rt.queue_retry_deadlines[i].retry_after_mono_ms
+        var keep: bool = rt.has_pending_retry_persist_for(qid)
+        if !keep {
+            let row_res: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(qid)
+            if row_res.error != null {
+                // On transient SQLite read error keep entry until next reconciliation tick.
+                keep = true
+            } else if row_res != null && row_res.status == "queued" {
+                keep = true
+            }
+        }
+        if keep {
+            kept->push(QueueRetryDeadline{ queue_item_id: own qid, retry_after_mono_ms: dl })
+        }
+        i += 1
+    }
+    rt.queue_retry_deadlines = own kept
+}
+
+/// Attempts to start a single confirmed not-started `queued` item for an idle agent (R1-07/R4-07).
+/// On confirmed pre-exec transient spawn failure (`429`/`503`/`500`), persists bounded backoff retry
+/// metadata + atomic `queue_retry_scheduled` journal event + monotonic deadline; transitions to
+/// explicit `failed` on retry exhaustion or permanent `400` config error. NEVER retries
+/// `UncertainPostLaunchOutcome` or `unknown_outcome`.
 //@ effects c
 fn (rt: mut EngineRuntime)->attempt_start_queued_item(
     agent: AgentRow,
@@ -904,7 +1126,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
         updated_item: null,
         event: null,
     }
-    if rt.agent_has_active_turn(agent.id) {
+    if rt.agent_has_active_turn(agent.id) || rt.has_pending_retry_persist_for(item.id) {
         return none
     }
     let st_opt: ?QueueItemStatus = parse_queue_status(item.status.bytes())
@@ -969,15 +1191,46 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
         item.id.clone(),
         mut srv,
     )
-    if started.ok && started.turn != null {
-        rt->clear_queue_retry_mono_deadline(item.id)
-        return QueueStartAttemptResult{
-            started: true,
-            failed_permanently: false,
-            turn: own started.turn,
-            updated_item: null,
-            event: own started.event,
+    match started.kind {
+        SpawnAttemptKind.Started => {
+            rt->clear_queue_retry_mono_deadline(item.id)
+            rt->clear_pending_retry_persist(item.id)
+            var persisted_item: ?QueueItemRow = null
+            let prow_res: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(item.id)
+            if prow_res.error == null && prow_res != null {
+                persisted_item = own prow_res
+            }
+            return QueueStartAttemptResult{
+                started: true,
+                failed_permanently: false,
+                turn: own started.turn,
+                updated_item: own persisted_item,
+                event: own started.event,
+            }
         }
+        SpawnAttemptKind.UncertainPostLaunchOutcome => {
+            // Post-launch uncertain error (already reconciled to unknown_outcome): NEVER retry (R4-07)!
+            rt->clear_queue_retry_mono_deadline(item.id)
+            rt->clear_pending_retry_persist(item.id)
+            rt->prune_stale_queue_retry_deadlines()
+            var db_item: ?QueueItemRow = null
+            let prow_res: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(item.id)
+            if prow_res.error == null && prow_res != null {
+                db_item = own prow_res
+            }
+            return QueueStartAttemptResult{
+                started: false,
+                failed_permanently: false,
+                turn: null,
+                updated_item: own db_item,
+                event: own started.event,
+            }
+        }
+        SpawnAttemptKind.DefinitePreExecFailure => {}
+    }
+
+    if !started.kind.may_enter_pre_exec_retry() {
+        return none
     }
     if started.http_status == 409 && started.err_code == "agent_busy" {
         return none
@@ -993,77 +1246,70 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
     )
     match dec.action {
         QueueSpawnFailAction.RetryWithBackoff => {
-            let now_wall: u64 = rt.wall_now_ms()
-            let now_mono: u64 = rt.mono_now_ms()
-            let retry_wall: u64 = now_wall + dec.backoff_ms
-            let retry_mono: u64 = now_mono + dec.backoff_ms
-            let rec: !StoreError = rt.store->record_queue_spawn_retry(
+            let rec: QueueRetryResult!StoreError = rt->schedule_queue_retry(
                 item.id,
+                item.agent_id,
                 dec.next_retry_count,
-                retry_wall,
+                dec.backoff_ms,
                 started.err_message,
             )
             if rec.error == null {
-                rt->set_queue_retry_mono_deadline(item.id, retry_mono)
-                let retried = QueueItemRow{
-                    id: item.id.clone(),
-                    seq: item.seq,
-                    agent_id: item.agent_id.clone(),
-                    source_id: item.source_id.clone(),
-                    text: item.text.clone(),
-                    delivery: item.delivery.clone(),
-                    priority: item.priority,
-                    status: "queued",
-                    turn_id: null,
-                    cmd_override: item.cmd_override.clone(),
-                    cwd_override: item.cwd_override.clone(),
-                    budget_override: item.budget_override,
-                    timeout_override: item.timeout_override,
-                    created_at_ms: item.created_at_ms,
-                    started_at_ms: null,
-                    finished_at_ms: null,
-                    retry_count: dec.next_retry_count,
-                    retry_after_ms: retry_wall,
-                    last_error: started.err_message.clone(),
-                }
                 return QueueStartAttemptResult{
                     started: false,
                     failed_permanently: false,
                     turn: null,
-                    updated_item: own retried,
-                    event: null,
+                    updated_item: own rec.item,
+                    event: own rec.event,
                 }
             }
             return none
         }
         QueueSpawnFailAction.FailExhausted, QueueSpawnFailAction.FailPermanent => {
-            rt->clear_queue_retry_mono_deadline(item.id)
+            let fail_wall: u64 = rt.wall_now_ms()
             let fres: QueueFailResult!StoreError = rt.store->fail_queued_item_not_started(
                 item.id,
                 dec.next_retry_count,
                 started.err_message,
-                rt.wall_now_ms(),
+                fail_wall,
             )
-            var fev: ?JournalEventRow = null
-            var fitem: ?QueueItemRow = null
             if fres.error == null {
-                fev = own fres.event
-                fitem = own fres.item
+                rt->clear_queue_retry_mono_deadline(item.id)
+                rt->clear_pending_retry_persist(item.id)
+                rt->sync_lifecycle_work_counts()
+                return QueueStartAttemptResult{
+                    started: false,
+                    failed_permanently: true,
+                    turn: null,
+                    updated_item: own fres.item,
+                    event: own fres.event,
+                }
             }
-            rt->sync_lifecycle_work_counts()
-            return QueueStartAttemptResult{
-                started: false,
-                failed_permanently: true,
-                turn: null,
-                updated_item: own fitem,
-                event: own fev,
+            if fres.error == StoreError.Sql {
+                rt->upsert_pending_retry_persist(
+                    PendingQueueRetryPersist{
+                        queue_item_id: item.id.clone(),
+                        agent_id: item.agent_id.clone(),
+                        retry_count: dec.next_retry_count,
+                        retry_after_wall_ms: 0,
+                        retry_after_mono_ms: 0,
+                        last_error: started.err_message.clone(),
+                        is_terminal_fail: true,
+                        failed_at_ms: fail_wall,
+                        persist_attempts: 1,
+                    },
+                )
+            } else {
+                rt->clear_queue_retry_mono_deadline(item.id)
+                rt->clear_pending_retry_persist(item.id)
             }
+            return none
         }
     }
 }
 
-/// Automatically claims and starts the next due `queued` item in `agent_queue` for an idle agent
-/// (respecting steer priority, FIFO order, bounded retry backoff, and `aq_core::RunSpend` gate).
+/// Automatically claims and starts the next runnable `'queued'` item in `agent_queue` for an idle
+/// agent (respecting steer priority, FIFO order, bounded monotonic retry backoff, pending-persist
+/// settlement, and `aq_core::RunSpend` gate; strictly skips `'paused'` items, R4-04/R4-08/R1-07).
 //@ effects c
 pub fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mut NetServer) {
     if rt.agent_has_active_turn(agent_id) {
@@ -1075,20 +1321,17 @@ pub fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv
     }
     let agent: AgentRow = own ag_res
 
-    let next_res: ?QueueItemRow!StoreError = rt.store->peek_next_queued_item(agent_id)
+    let next_res: ?QueueItemRow!StoreError = rt.store->next_runnable_queue_item(agent_id)
     if next_res.error != null || next_res == null {
         return
     }
     let item: QueueItemRow = own next_res
-
-    let mono_dl: ?u64 = rt.get_queue_retry_mono_deadline(item.id)
-    let ready: bool
-    if mono_dl != null {
-        ready = is_queue_item_ready_to_retry(mono_dl, rt.mono_now_ms())
-    } else {
-        ready = is_queue_item_ready_to_retry(item.retry_after_ms, rt.wall_now_ms())
+    if rt.has_pending_retry_persist_for(item.id) {
+        return
     }
-    if !ready {
+
+    let mono_dl: u64 = rt->resolve_queue_retry_mono_deadline(item)
+    if !is_queue_item_ready_to_retry(mono_dl, rt.mono_now_ms()) {
         return
     }
 
@@ -1098,13 +1341,18 @@ pub fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv
     }
 }
 
-/// Periodic `poll()`-loop tick that automatically retries ONLY due confirmed not-started queued
-/// items explicitly scheduled for pre-exec retry (`retry_count > 0 && retry_after_ms > 0`, R1-07).
-/// Items paused behind a crashed/failed turn (`retry_count == 0`) stay safely paused, and
-/// `unknown_outcome` is NEVER retried.
+/// Periodic `poll()`-loop tick that:
+/// 1. Flushes any pending retry/fail SQLite metadata persists (R1-07).
+/// 2. Prunes stale in-memory retry deadlines for cancelled/paused/terminal rows (R3-06).
+/// 3. Drives every idle agent with runnable `'queued'` work (starting unscheduled heads immediately
+///    and evaluating due retries on `CLOCK_MONOTONIC` without starving behind unscheduled heads,
+///    while crash-paused `'paused'` items and `unknown_outcome` rows are NEVER auto-started, R4-04).
 //@ effects c
 pub fn (rt: mut EngineRuntime)->tick_agent_queues(srv: mut NetServer) {
-    let ids_res: List<String>!StoreError = rt.store->list_agent_ids_with_retry_queued_items()
+    rt->tick_pending_retry_persists(mut srv)
+    rt->prune_stale_queue_retry_deadlines()
+
+    let ids_res: List<String>!StoreError = rt.store->list_agent_ids_with_runnable_queued_items()
     if ids_res.error != null || ids_res.len() == 0 {
         return
     }
@@ -1112,17 +1360,7 @@ pub fn (rt: mut EngineRuntime)->tick_agent_queues(srv: mut NetServer) {
     for i < ids_res.len() {
         let aid: String = ids_res[i]
         if !rt.agent_has_active_turn(aid) {
-            let next_res: ?QueueItemRow!StoreError = rt.store->peek_next_queued_item(aid)
-            if next_res.error == null && next_res != null {
-                let head: QueueItemRow = own next_res
-                let st_opt: ?QueueItemStatus = parse_queue_status(head.status.bytes())
-                if (
-                    st_opt != null
-                    && st_opt.is_scheduled_for_spawn_retry(head.retry_count, head.retry_after_ms)
-                ) {
-                    rt->try_drain_next_queued_turn(aid, mut srv)
-                }
-            }
+            rt->try_drain_next_queued_turn(aid, mut srv)
         }
         i += 1
     }
@@ -1480,51 +1718,54 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
 
     var out_item: QueueItemRow = own item
     if deliv_act == QueueDeliveryAction.StartImmediate {
-        let att: QueueStartAttemptResult = rt->attempt_start_queued_item(agent, out_item, mut srv)
-        if att.event != null {
-            seq_out = att.event.seq
-            sse_frames = concat_opt_sse_frames(sse_frames, att.event.format_sse_event_frame())
-        }
-        if att.started && att.turn != null {
-            let st_turn: TurnRow = own att.turn
-            let running_item = QueueItemRow{
-                id: out_item.id.clone(),
-                seq: out_item.seq,
-                agent_id: out_item.agent_id.clone(),
-                source_id: out_item.source_id.clone(),
-                text: out_item.text.clone(),
-                delivery: out_item.delivery.clone(),
-                priority: out_item.priority,
-                status: "running",
-                turn_id: st_turn.id.clone(),
-                cmd_override: out_item.cmd_override.clone(),
-                cwd_override: out_item.cwd_override.clone(),
-                budget_override: out_item.budget_override,
-                timeout_override: out_item.timeout_override,
-                created_at_ms: out_item.created_at_ms,
-                started_at_ms: st_turn.started_at_ms,
-                finished_at_ms: null,
-                retry_count: out_item.retry_count,
-                retry_after_ms: 0,
-                last_error: "",
-            }
-            let ij: String = running_item.format_queue_item_json()
-            let tid_q: String = json_quote(st_turn.id)
-            let eid_q: String = json_quote(st_turn.execution_id)
-            let resp: String = build_http_json_response(
-                200,
-                "{\"ok\":true,\"deduplicated\":false,\"started\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"item\":${ij},\"seq\":${seq_out}}",
-                null,
+        // Strictly honor FIFO + steer priority (R4-04): only start `out_item` immediately when it
+        // IS the runnable head; otherwise try draining the older runnable head cleanly first!
+        let head_res: ?QueueItemRow!StoreError = rt.store->next_runnable_queue_item(agent.id)
+        let is_head: bool = head_res.error == null && head_res != null && head_res.id == out_item.id
+        if is_head {
+            let att: QueueStartAttemptResult = rt->attempt_start_queued_item(
+                agent,
+                out_item,
+                mut srv,
             )
-            return HttpDispatchOutcome{
-                response: own resp,
-                is_sse_stream: false,
-                broadcast_sse_frame: own sse_frames,
-                sse_cursor_seq: 0,
+            if att.event != null {
+                seq_out = att.event.seq
+                sse_frames = concat_opt_sse_frames(sse_frames, att.event.format_sse_event_frame())
             }
-        }
-        if att.updated_item != null {
-            out_item = own att.updated_item
+            if att.started && att.turn != null {
+                let st_turn: TurnRow = own att.turn
+                // Construct HTTP response strictly from the persisted SQLite row (R4-06).
+                let running_item: QueueItemRow
+                if att.updated_item != null {
+                    running_item = own att.updated_item
+                } else {
+                    let db_q: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(out_item.id)
+                    if db_q.error == null && db_q != null {
+                        running_item = own db_q
+                    } else {
+                        running_item = own out_item
+                    }
+                }
+                let ij: String = running_item.format_queue_item_json()
+                let tid_q: String = json_quote(st_turn.id)
+                let eid_q: String = json_quote(st_turn.execution_id)
+                let resp: String = build_http_json_response(
+                    200,
+                    "{\"ok\":true,\"deduplicated\":false,\"started\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"item\":${ij},\"seq\":${seq_out}}",
+                    null,
+                )
+                return HttpDispatchOutcome{
+                    response: own resp,
+                    is_sse_stream: false,
+                    broadcast_sse_frame: own sse_frames,
+                    sse_cursor_seq: 0,
+                }
+            }
+            if att.updated_item != null {
+                out_item = own att.updated_item
+            }
+        } else {
+            rt->try_drain_next_queued_turn(agent.id, mut srv)
         }
     }
 
@@ -1583,7 +1824,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
     let cres: QueueCancelResult!StoreError = rt.store->cancel_agent_queue_item(
         agent_id,
         qid,
-        net_now_ms(),
+        rt.wall_now_ms(),
     )
     if cres.error != null {
         return http_outcome(
@@ -1593,6 +1834,8 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
     let cancel: QueueCancelResult = own cres
     let http_status: u16 = cancel.verdict.queue_cancel_http_status()
     if cancel.verdict == QueueCancelVerdict.DenyNotFound {
+        rt->clear_queue_retry_mono_deadline(qid)
+        rt->clear_pending_retry_persist(qid)
         return http_outcome(build_http_error_json(http_status, "not_found", "queue item not found"))
     }
     if cancel.verdict == QueueCancelVerdict.DenyAlreadyRunning {
@@ -1605,6 +1848,8 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
         )
     }
     if cancel.verdict == QueueCancelVerdict.DenyAlreadyTerminal {
+        rt->clear_queue_retry_mono_deadline(qid)
+        rt->clear_pending_retry_persist(qid)
         return http_outcome(
             build_http_error_json(
                 http_status,
@@ -1614,6 +1859,9 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
         )
     }
 
+    // Immediately remove cancelled item from in-memory retry timers & pending persists (R3-06).
+    rt->clear_queue_retry_mono_deadline(qid)
+    rt->clear_pending_retry_persist(qid)
     rt->sync_lifecycle_work_counts()
     let item_json: String
     if cancel.item != null {

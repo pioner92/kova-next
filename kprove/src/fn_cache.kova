@@ -21,7 +21,7 @@ import std::fs
 import kova_compiler::checked
 import kova_compiler::lexer
 
-pub const FN_CACHE_SCHEMA: String = "kprove-fn-v8"
+pub const FN_CACHE_SCHEMA: String = "kprove-fn-v9"
 
 pub struct UnitTypeFingerprints {
     pub types_digest: String,
@@ -350,7 +350,7 @@ fn (unit: LoadedUnit).collect_inlined_body_rows(
     }
 }
 
-pub fn (unit: LoadedUnit).fn_modular_key(
+pub fn (unit: LoadedUnit).fn_modular_key_preimage(
     bound: BoundContracts,
     tfp: UnitTypeFingerprints,
     fn_row: usize,
@@ -360,20 +360,20 @@ pub fn (unit: LoadedUnit).fn_modular_key(
     if self_src == null {
         return null
     }
-    var h = crypto::Sha256.new()
-    h->update("${FN_CACHE_SCHEMA}\n".bytes())
-    h->update("PROVER:${KPROVE_PROVER_SEMANTICS}\n".bytes())
-    h->update("KOVA:${KPROVE_KOVA_VERSION}\n".bytes())
-    h->update("TARGET:${host_target_tag()}\n".bytes())
-    h->update("SOLVER:${cfg.solver.label()}\n".bytes())
-    h->update("Z3:${cfg.z3_version}\n".bytes())
-    h->update("CVC5:${cfg.cvc5_version}\n".bytes())
-    h->update("TO:${cfg.timeout_sec}\n".bytes())
-    h->update("TYPES:${tfp.types_digest}\n".bytes())
-    h->update("SELF_SIG:${unit.fn_contract_fingerprint(bound, fn_row)}\n".bytes())
-    h->update("SELF_SRC:\n".bytes())
-    h->update(self_src.bytes())
-    h->update("\nEND_SELF\n".bytes())
+    var pre = ""
+    pre->append("${FN_CACHE_SCHEMA}\n")
+    pre->append("PROVER:${KPROVE_PROVER_SEMANTICS}\n")
+    pre->append("KOVA:${KPROVE_KOVA_VERSION}\n")
+    pre->append("TARGET:${host_target_tag()}\n")
+    pre->append("SOLVER:${cfg.solver.label()}\n")
+    pre->append("Z3:${cfg.z3_version}\n")
+    pre->append("CVC5:${cfg.cvc5_version}\n")
+    pre->append("TO:${cfg.timeout_sec}\n")
+    pre->append("TYPES:${tfp.types_digest}\n")
+    pre->append("SELF_SIG:${unit.fn_contract_fingerprint(bound, fn_row)}\n")
+    pre->append("SELF_SRC:\n")
+    pre->append(self_src)
+    pre->append("\nEND_SELF\n")
 
     let f: checked::Function = unit.module.function_rows()[fn_row]
     let body: checked::Body = unit.module.bodies.body(f.body)
@@ -459,7 +459,7 @@ pub fn (unit: LoadedUnit).fn_modular_key(
     }
     callee_sigs->sort()
     for cs in callee_sigs {
-        h->update("CALLEE:${cs}\n".bytes())
+        pre->append("CALLEE:${cs}\n")
     }
 
     // Inlined pure contract predicates & `//@ equivalent` refs MUST hash full body source!
@@ -475,10 +475,25 @@ pub fn (unit: LoadedUnit).fn_modular_key(
         }
     }
     for isrc in inlined_srcs {
-        h->update(isrc.bytes())
-        h->update("\n".bytes())
+        pre->append(isrc)
+        pre->append("\n")
     }
 
+    return pre
+}
+
+pub fn (unit: LoadedUnit).fn_modular_key(
+    bound: BoundContracts,
+    tfp: UnitTypeFingerprints,
+    fn_row: usize,
+    cfg: SmtConfig,
+) ?String {
+    let pre: ?String = unit.fn_modular_key_preimage(bound, tfp, fn_row, cfg)
+    if pre == null {
+        return null
+    }
+    var h = crypto::Sha256.new()
+    h->update(pre.bytes())
     return hex_of_digest(h.digest())
 }
 

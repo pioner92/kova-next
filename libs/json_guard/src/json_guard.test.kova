@@ -18,28 +18,69 @@ test "json_guard decimal canonicalizer and RFC 8259 duplicate-key rejection" {
     testing::expect(canon_str("-12.3e40") == "-1.23e41")
     testing::expect(canon_str("01") == "ERR:-5")
 
-    // R1-17: boundary exponent & canonical length idempotence (`canon(canon(x)) == canon(x)`)
+    // R1-17 + R3-04: backward compatibility with every legacy (len<=256, |raw_exp|<=10000) token
+    // AND strict idempotence (`canon(canon(x)) == canon(x)`) across the (272, 10256) envelope.
     testing::expect(canon_str("1e10000") == "1e10000")
     testing::expect(canon_str("1.2e10000") == "1.2e10000")
     testing::expect(canon_str("12e9999") == "1.2e10000")
     testing::expect(canon_str(canon_str("12e9999")) == "1.2e10000")
-    testing::expect(canon_str("12e10000") == "ERR:-9")
-    testing::expect(canon_str("123e9999") == "ERR:-9")
+    testing::expect(canon_str("12e10000") == "1.2e10001")
+    testing::expect(canon_str(canon_str("12e10000")) == "1.2e10001")
+    testing::expect(canon_str("123e9999") == "1.23e10001")
+    testing::expect(canon_str(canon_str("123e9999")) == "1.23e10001")
     testing::expect(canon_str("12e-10000") == "1.2e-9999")
     testing::expect(canon_str(canon_str("12e-10000")) == "1.2e-9999")
-    testing::expect(canon_str("1.2e-10000") == "ERR:-9")
+    testing::expect(canon_str("1.2e-10000") == "1.2e-10000")
+    testing::expect(canon_str(canon_str("1.2e-10000")) == "1.2e-10000")
     testing::expect(canon_str("1e-10000") == "1e-10000")
     testing::expect(canon_str(canon_str("1e-10000")) == "1e-10000")
-    var all_nines = List<u8>.new()
+    // Exact boundary of MAX_DECIMAL_EXPONENT = 10256
+    testing::expect(canon_str("1e10256") == "1e10256")
+    testing::expect(canon_str("1.2e10256") == "1.2e10256")
+    testing::expect(canon_str("12e10255") == "1.2e10256")
+    testing::expect(canon_str(canon_str("12e10255")) == "1.2e10256")
+    testing::expect(canon_str("12e10256") == "ERR:-9")
+    testing::expect(canon_str("1e10257") == "ERR:-8")
+    testing::expect(canon_str("1e-10256") == "1e-10256")
+    testing::expect(canon_str("1.2e-10256") == "1.2e-10256")
+    testing::expect(canon_str(canon_str("1.2e-10256")) == "1.2e-10256")
+    testing::expect(canon_str("0.1e-10256") == "ERR:-9")
+    testing::expect(canon_str("1e-10257") == "ERR:-8")
+    // Legacy 256-digit input canonicalizes to 261 bytes (<= 272) and re-canonicalizes identically
+    var nines_256 = List<u8>.new()
     for _ in 0..<256 {
-        all_nines->push(57)
+        nines_256->push(57)
     }
     var out_buf = List<u8>.new()
     for _ in 0..<DECIMAL_CANON_BUF_CAP {
         out_buf->push(0)
     }
-    // 256 non-zero digits would emit 261-byte scientific notation (> MAX_DECIMAL_LEXEME_LEN=256)
-    testing::expect(canonicalize_decimal_lexeme_bytes(all_nines[0..], mut out_buf[0..]) == -1)
+    let len_256: i32 = canonicalize_decimal_lexeme_bytes(nines_256[0..], mut out_buf[0..])
+    testing::expect(len_256 == 261)
+    var out_buf2 = List<u8>.new()
+    for _ in 0..<DECIMAL_CANON_BUF_CAP {
+        out_buf2->push(0)
+    }
+    let len_256_idem: i32 = canonicalize_decimal_lexeme_bytes(
+        out_buf[0..<usize(len_256)],
+        mut out_buf2[0..],
+    )
+    testing::expect(len_256_idem == 261)
+    // 267 nines emits 272 bytes (exact MAX_DECIMAL_LEXEME_LEN) and is idempotent; 268 nines emits 273 (> 272) -> -1
+    var nines_267 = List<u8>.new()
+    for _ in 0..<267 {
+        nines_267->push(57)
+    }
+    let len_267: i32 = canonicalize_decimal_lexeme_bytes(nines_267[0..], mut out_buf[0..])
+    testing::expect(len_267 == 272)
+    testing::expect(
+        canonicalize_decimal_lexeme_bytes(out_buf[0..<usize(len_267)], mut out_buf2[0..]) == 272,
+    )
+    var nines_268 = List<u8>.new()
+    for _ in 0..<268 {
+        nines_268->push(57)
+    }
+    testing::expect(canonicalize_decimal_lexeme_bytes(nines_268[0..], mut out_buf[0..]) == -1)
 
     // Valid JSON documents (including same key in sibling/nested objects)
     let ok1: JsonDupCheck = reject_duplicate_json_keys_bytes(

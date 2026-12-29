@@ -500,4 +500,272 @@ if ! grep -Fq "error[not-supported]" "${CROSS_OL_LOG}"; then
 fi
 echo "PASS: R2-02 static .a ObjC categories retained in debug & release while dead code is stripped"
 
+echo "=== 9. R4-01: Mixed C + ObjC static .a skips unused conflicting C .o members ==="
+R401_DIR="${TMPD}/r401_mixed"
+R401_LIB_DIR="${R401_DIR}/lib"
+mkdir -p "${R401_DIR}/src" "${R401_LIB_DIR}"
+
+cat > "${R401_DIR}/cat.m" <<'EOF'
+#import <Foundation/Foundation.h>
+@interface NSString (KovaR401Cat)
+- (NSString *)kova_r401_decorated;
+@end
+@implementation NSString (KovaR401Cat)
+- (NSString *)kova_r401_decorated {
+    return [NSString stringWithFormat:@"R401_CAT[%@]", self];
+}
+@end
+int kova_r401_dead_in_cat_tu(void) { return 771122; }
+EOF
+
+cat > "${R401_DIR}/used_c.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+@interface NSString (KovaR401Cat)
+- (NSString *)kova_r401_decorated;
+@end
+int32_t kova_r401_invoke_cat(const char *input, uint8_t *buf, size_t cap) {
+    @autoreleasepool {
+        NSString *s = [NSString stringWithUTF8String:input ? input : ""];
+        NSString *res = [s kova_r401_decorated];
+        const char *utf8 = [res UTF8String];
+        if (!utf8) return -1;
+        size_t n = strlen(utf8);
+        if (n >= cap) n = cap - 1;
+        memcpy(buf, utf8, n);
+        buf[n] = '\0';
+        return (int32_t)n;
+    }
+}
+int32_t kova_r401_used_helper(void) { return 42; }
+int32_t kova_r401_dead_in_used_tu(void) { return 882233; }
+EOF
+
+cat > "${R401_DIR}/unused_dup.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r401_dup_sym(void) { return 9999; }
+EOF
+
+clang -O2 -fobjc-arc -c "${R401_DIR}/cat.m" -o "${R401_DIR}/cat.o"
+clang -O2 -fobjc-arc -c "${R401_DIR}/used_c.m" -o "${R401_DIR}/used_c.o"
+clang -O2 -c "${R401_DIR}/unused_dup.c" -o "${R401_DIR}/unused_dup.o"
+libtool -static -D -o "${R401_LIB_DIR}/libkova_r401_mixed.a" \
+  "${R401_DIR}/cat.o" "${R401_DIR}/used_c.o" "${R401_DIR}/unused_dup.o"
+
+cat > "${R401_DIR}/local_dup.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r401_dup_sym(void) { return 1234; }
+EOF
+
+cat > "${R401_DIR}/c.h" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+int32_t kova_r401_invoke_cat(const char *input, uint8_t *buf, size_t cap);
+int32_t kova_r401_used_helper(void);
+int32_t kova_r401_dup_sym(void);
+EOF
+
+cat > "${R401_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn invoke_cat() String {
+    var buf = [128]u8.filled(0)
+    let n: i32 = c::kova_r401_invoke_cat("M3Max", mut buf[0..], buf.len())
+    if n < 0 {
+        return "ERR"
+    }
+    return String.over(buf[0..<usize(n)]).clone()
+}
+
+#c(never_blocks)
+fn invoke_helper() i32 {
+    return c::kova_r401_used_helper()
+}
+
+#c(never_blocks)
+fn invoke_dup() i32 {
+    return c::kova_r401_dup_sym()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let s: String = invoke_cat()
+    let h: i32 = invoke_helper()
+    let d: i32 = invoke_dup()
+    try stdout::print("${s}:${h}:${d}\n", io)
+}
+EOF
+
+for cfg in auto explicit; do
+  if [[ "$cfg" == "explicit" ]]; then
+    cat > "${R401_DIR}/kova.toml" <<'EOF'
+name = "r401_mixed_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dup.c"]
+libs = ["kova_r401_mixed"]
+objc_libs = ["kova_r401_mixed"]
+frameworks = ["Foundation"]
+EOF
+  else
+    cat > "${R401_DIR}/kova.toml" <<'EOF'
+name = "r401_mixed_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dup.c"]
+libs = ["kova_r401_mixed"]
+frameworks = ["Foundation"]
+EOF
+  fi
+
+  for mode in debug release; do
+    OUT_R401="${TMPD}/out_r401_${cfg}_${mode}"
+    if [[ "$mode" == "release" ]]; then
+      (cd "${R401_DIR}" && LIBRARY_PATH="${R401_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+        "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R401}")
+    else
+      (cd "${R401_DIR}" && LIBRARY_PATH="${R401_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+        "$KOVA_PROVED" build --no-cache --out-dir="${OUT_R401}")
+    fi
+    R401_RUN="$("${OUT_R401}/r401_mixed_app")"
+    if [[ "$R401_RUN" != "R401_CAT[M3Max]:42:1234" ]]; then
+      echo "FAIL [R4-01 ${cfg}-${mode}]: expected 'R401_CAT[M3Max]:42:1234', got '${R401_RUN}'" >&2
+      exit 1
+    fi
+    R401_NM_FILE="${TMPD}/r401_nm_${cfg}_${mode}.txt"
+    nm "${OUT_R401}/r401_mixed_app" > "$R401_NM_FILE"
+    for dead_sym in kova_r401_dead_in_cat_tu kova_r401_dead_in_used_tu; do
+      if grep -Fq "$dead_sym" "$R401_NM_FILE"; then
+        echo "FAIL [R4-01 ${cfg}-${mode}]: dead symbol ${dead_sym} was NOT dead-stripped!" >&2
+        exit 1
+      fi
+    done
+  done
+done
+echo "PASS: R4-01 mixed C+ObjC static archive skips unused conflicting C .o members while retaining ObjC categories"
+
+echo "=== 10. R4-02: Native macOS ld64 .dylib-first resolution preserved (same dir, -search_dylibs_first, wrapper CC) ==="
+R402_DIR="${TMPD}/r402_dylib_first"
+R402_SAME_DIR="${R402_DIR}/lib_same"
+R402_A_DIR="${R402_DIR}/lib_a"
+R402_DYLIB_DIR="${R402_DIR}/lib_dylib"
+mkdir -p "${R402_DIR}/src" "${R402_SAME_DIR}" "${R402_A_DIR}" "${R402_DYLIB_DIR}"
+
+cat > "${R402_DIR}/choose_static.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR402StaticCat)
+- (int32_t)kova_r402_static_cat;
+@end
+@implementation NSString (KovaR402StaticCat)
+- (int32_t)kova_r402_static_cat { return 100; }
+@end
+int32_t kova_r402_choose_val(void) { return 100; }
+EOF
+
+cat > "${R402_DIR}/choose_dylib.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+int32_t kova_r402_choose_val(void) { return 200; }
+EOF
+
+clang -O2 -fobjc-arc -c "${R402_DIR}/choose_static.m" -o "${R402_DIR}/choose_static.o"
+libtool -static -D -o "${R402_SAME_DIR}/libkova_r402_choose.a" "${R402_DIR}/choose_static.o"
+cp "${R402_SAME_DIR}/libkova_r402_choose.a" "${R402_A_DIR}/libkova_r402_choose.a"
+
+clang -O2 -fobjc-arc -dynamiclib -framework Foundation \
+  -install_name "${R402_SAME_DIR}/libkova_r402_choose.dylib" \
+  "${R402_DIR}/choose_dylib.m" -o "${R402_SAME_DIR}/libkova_r402_choose.dylib"
+clang -O2 -fobjc-arc -dynamiclib -framework Foundation \
+  -install_name "${R402_DYLIB_DIR}/libkova_r402_choose.dylib" \
+  "${R402_DIR}/choose_dylib.m" -o "${R402_DYLIB_DIR}/libkova_r402_choose.dylib"
+
+cat > "${R402_DIR}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r402_choose_val(void);
+EOF
+
+cat > "${R402_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn read_val() i32 {
+    return c::kova_r402_choose_val()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = read_val()
+    try stdout::print("${v}\n", io)
+}
+EOF
+
+CC_WRAP="${R402_DIR}/cc_wrap.sh"
+cat > "${CC_WRAP}" <<EOF
+#!/usr/bin/env bash
+exec clang -L"${R402_DYLIB_DIR}" "\$@"
+EOF
+chmod +x "${CC_WRAP}"
+
+for cfg in libs objc_libs; do
+  if [[ "$cfg" == "objc_libs" ]]; then
+    cat > "${R402_DIR}/kova.toml" <<'EOF'
+name = "r402_choose_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r402_choose"]
+objc_libs = ["kova_r402_choose"]
+frameworks = ["Foundation"]
+EOF
+  else
+    cat > "${R402_DIR}/kova.toml" <<'EOF'
+name = "r402_choose_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r402_choose"]
+frameworks = ["Foundation"]
+EOF
+  fi
+
+  # 10a. Same search dir with BOTH .dylib (200) and ObjC .a (100) -> MUST pick .dylib (200)
+  OUT_10A="${TMPD}/out_r402_10a_${cfg}"
+  (cd "${R402_DIR}" && LIBRARY_PATH="${R402_SAME_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_10A}")
+  GOT_10A="$("${OUT_10A}/r402_choose_app")"
+  if [[ "$GOT_10A" != "200" ]]; then
+    echo "FAIL [R4-02 10a ${cfg}]: expected 200 from .dylib, got '${GOT_10A}'" >&2
+    exit 1
+  fi
+
+  # 10b. Across dirs (d1=.a, d2=.dylib) with -Wl,-search_dylibs_first -> MUST pick d2/.dylib (200)
+  OUT_10B="${TMPD}/out_r402_10b_${cfg}"
+  (cd "${R402_DIR}" && CC="clang -Wl,-search_dylibs_first" LIBRARY_PATH="${R402_A_DIR}:${R402_DYLIB_DIR}" \
+    XDG_CACHE_HOME="${CACHE_DIR}" "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_10B}")
+  GOT_10B="$("${OUT_10B}/r402_choose_app")"
+  if [[ "$GOT_10B" != "200" ]]; then
+    echo "FAIL [R4-02 10b ${cfg}]: expected 200 under -Wl,-search_dylibs_first, got '${GOT_10B}'" >&2
+    exit 1
+  fi
+
+  # 10c. Wrapper CC injecting -L d2 ahead of LIBRARY_PATH=d1 -> MUST pick d2/.dylib (200)
+  OUT_10C="${TMPD}/out_r402_10c_${cfg}"
+  (cd "${R402_DIR}" && CC="${CC_WRAP}" LIBRARY_PATH="${R402_A_DIR}" \
+    XDG_CACHE_HOME="${CACHE_DIR}" "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_10C}")
+  GOT_10C="$("${OUT_10C}/r402_choose_app")"
+  if [[ "$GOT_10C" != "200" ]]; then
+    echo "FAIL [R4-02 10c ${cfg}]: expected 200 via wrapper CC -L, got '${GOT_10C}'" >&2
+    exit 1
+  fi
+done
+echo "PASS: R4-02 native macOS ld64 .dylib-first resolution preserved across all search modes"
+
 echo "=== ALL OBJECTIVE-C & APPLE FRAMEWORKS TESTS PASSED ==="

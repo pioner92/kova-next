@@ -2,14 +2,39 @@
 set -euo pipefail
 
 PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
-KPROVE="${KPROVE:-/tmp/aq_r1r2_bin/kprove}"
+ROOT="$(cd "$PKG_DIR/../.." && pwd)"
 
-if [ ! -x "$KPROVE" ]; then
-    KPROVE="/Users/alex/Documents/lang/kprove/kova-out/release/kprove"
+if [ -n "${KPROVE:-}" ]; then
+    if [ ! -f "$KPROVE" ] || [ ! -x "$KPROVE" ]; then
+        echo "FAIL: explicit KPROVE override does not exist or is not executable: $KPROVE" >&2
+        exit 1
+    fi
+else
+    KPROVE="$ROOT/kprove/kova-out/release/kprove"
+    if [ ! -f "$KPROVE" ] || [ ! -x "$KPROVE" ]; then
+        echo "FAIL: default kprove binary not found or not executable at $KPROVE" >&2
+        exit 1
+    fi
 fi
-if [ ! -x "$KPROVE" ]; then
-    echo "FAIL: kprove binary not found or not executable at $KPROVE" >&2
-    exit 1
+
+KPROVE_RESOLVED="$(cd "$(dirname "$KPROVE")" && pwd)/$(basename "$KPROVE")"
+KPROVE_SHA256="$(shasum -a 256 "$KPROVE_RESOLVED" | awk '{print $1}')"
+echo "INFO: kprove=$KPROVE_RESOLVED sha256=$KPROVE_SHA256"
+
+# Self-check (R4-09): an invalid explicit KPROVE override MUST fail fast non-zero (never fall back).
+if [ "${_GPU_NEG_SELFCHECK:-0}" != "1" ]; then
+    sc_out=""
+    sc_rc=0
+    sc_out="$(_GPU_NEG_SELFCHECK=1 KPROVE="/nonexistent/kprove" bash "$0" 2>&1)" || sc_rc=$?
+    if [ "$sc_rc" -eq 0 ]; then
+        echo "FAIL [00_invalid_kprove_override]: invalid KPROVE=/nonexistent/kprove exited 0!" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$sc_out" | grep -Fq "explicit KPROVE override"; then
+        echo "FAIL [00_invalid_kprove_override]: unexpected error message: $sc_out" >&2
+        exit 1
+    fi
+    echo "PASS [00_invalid_kprove_override]: invalid explicit KPROVE fails fast (rc=$sc_rc)"
 fi
 
 TMP_ROOT="$(mktemp -d)"
@@ -163,7 +188,10 @@ run_negative_case \
     pass = pass.draw(3)
     let rec: FrameCompletionReceipt = cmd.commit_command_buffer()
     let cmd2: CommandBufferToken = pass.end_render_pass()
-    try cmd2.abort_frame(mut ring)
+    let rem: ?CommandBufferToken = cmd2.abort_frame(mut ring)
+    if rem != null {
+        rem.commit_command_buffer()
+    }
     return rec
 }'
 
@@ -179,7 +207,10 @@ run_negative_case \
     let rec: FrameCompletionReceipt = cmd2.commit_command_buffer()
     let pass_bad: RenderPassToken = pass.draw(6)
     let cmd3: CommandBufferToken = pass_bad.end_render_pass()
-    try cmd3.abort_frame(mut ring)
+    let rem: ?CommandBufferToken = cmd3.abort_frame(mut ring)
+    if rem != null {
+        rem.commit_command_buffer()
+    }
     return rec
 }'
 
@@ -195,7 +226,10 @@ run_negative_case \
     let rec: FrameCompletionReceipt = cmd2.commit_command_buffer()
     let pass2: RenderPassToken = cmd2.begin_render_pass()
     let cmd3: CommandBufferToken = pass2.end_render_pass()
-    try cmd3.abort_frame(mut ring)
+    let rem: ?CommandBufferToken = cmd3.abort_frame(mut ring)
+    if rem != null {
+        rem.commit_command_buffer()
+    }
     return rec
 }'
 
@@ -207,9 +241,15 @@ run_negative_case \
     let cmd: CommandBufferToken = try ring->begin_command_buffer()
     var pass: RenderPassToken = cmd.begin_render_pass()
     pass = pass.draw(3)
-    try cmd.abort_frame(mut ring)
+    let rem1: ?CommandBufferToken = cmd.abort_frame(mut ring)
+    if rem1 != null {
+        rem1.commit_command_buffer()
+    }
     let cmd2: CommandBufferToken = pass.end_render_pass()
-    try cmd2.abort_frame(mut ring)
+    let rem2: ?CommandBufferToken = cmd2.abort_frame(mut ring)
+    if rem2 != null {
+        rem2.commit_command_buffer()
+    }
 }'
 
 # 10. R1-26 Type-system check: cannot call `draw` directly on CommandBufferToken
@@ -232,4 +272,38 @@ run_type_negative_case \
     return pass.commit_command_buffer()
 }'
 
-echo "ALL 11 GPU LINEAR & TYPESTATE NEGATIVE CHECKS PASSED"
+# 12. R3-05: Discarding the ?CommandBufferToken returned by abort_frame MUST be rejected
+run_negative_case \
+    "12_discard_abort_frame_result" \
+    "discarded return value of \`//@ must_consume\` type \`CommandBufferToken\`" \
+'pub fn (ring_a: mut FrameRingState)->neg_discard_abort_frame_result(ring_b: mut FrameRingState) !GpuError {
+    let cmd: CommandBufferToken = try ring_a->begin_command_buffer()
+    cmd.abort_frame(mut ring_b)
+}'
+
+# 13. R3-05: Returning without checking/consuming ?CommandBufferToken returned by abort_frame
+run_negative_case \
+    "13_leak_abort_returned_token" \
+    "drops unconsumed \`//@ must_consume\` resource \`rem\` of type \`CommandBufferToken\`" \
+'pub fn (ring_a: mut FrameRingState)->neg_leak_abort_returned_token(ring_b: mut FrameRingState) !GpuError {
+    let cmd: CommandBufferToken = try ring_a->begin_command_buffer()
+    let rem: ?CommandBufferToken = cmd.abort_frame(mut ring_b)
+    if ring_b.in_flight_count() > 0 {
+        return GpuError.InvalidToken
+    }
+    return GpuError.InvalidToken
+}'
+
+# 14. R3-05: Returning inside `if rem != null` without consuming the returned token
+run_negative_case \
+    "14_leak_abort_token_on_mismatch_branch" \
+    "drops unconsumed \`//@ must_consume\` resource \`rem\` of type \`CommandBufferToken\`" \
+'pub fn (ring_a: mut FrameRingState)->neg_leak_abort_token_on_mismatch_branch(ring_b: mut FrameRingState) !GpuError {
+    let cmd: CommandBufferToken = try ring_a->begin_command_buffer()
+    let rem: ?CommandBufferToken = cmd.abort_frame(mut ring_b)
+    if rem != null {
+        return GpuError.InvalidToken
+    }
+}'
+
+echo "ALL 14 GPU LINEAR & TYPESTATE NEGATIVE CHECKS PASSED (+ R4-09 self-check)"

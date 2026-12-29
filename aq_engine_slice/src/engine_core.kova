@@ -104,6 +104,13 @@ pub struct SseQuerySpec implements std::Equality {
     pub count: u64,
 }
 
+pub enum SseReplayHandoffVerdict implements std::Equality {
+    AllowLiveHandoff,
+    AllowSnapshotClose,
+    AbortReadError,
+    AbortIncompleteReplay,
+}
+
 pub enum McpAuthVerdict implements std::Equality {
     Allow,
     ForbiddenOrigin,
@@ -2060,6 +2067,68 @@ pub fn sse_snapshot_event_id(last_durable_seq: u64) u64 {
 //@ ensures event_seq <= cursor_seq ==> !result
 pub fn should_deliver_live_sse_seq(event_seq: u64, cursor_seq: u64) bool {
     return event_seq > cursor_seq
+}
+
+/// Formally verified SSE replay-to-live handoff gate (R1-10):
+/// - Any SQLite read error aborts (`AbortReadError`) and NEVER subscribes live.
+/// - Incomplete replay (`has_after && cursor_seq < hi_seq`, e.g. page cap hit before catching up)
+///   aborts (`AbortIncompleteReplay`) and NEVER registers a live client with a sequence gap.
+/// - Complete replay transitions to live (`AllowLiveHandoff`) iff `is_live`, else closes cleanly.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures read_error ==> result == SseReplayHandoffVerdict.AbortReadError
+//@ ensures (!read_error && has_after && cursor_seq < hi_seq) ==> result == SseReplayHandoffVerdict.AbortIncompleteReplay
+//@ ensures (!read_error && (!has_after || cursor_seq >= hi_seq) && is_live) ==> result == SseReplayHandoffVerdict.AllowLiveHandoff
+//@ ensures (!read_error && (!has_after || cursor_seq >= hi_seq) && !is_live) ==> result == SseReplayHandoffVerdict.AllowSnapshotClose
+//@ ensures result == SseReplayHandoffVerdict.AllowLiveHandoff ==> (!read_error && is_live && (!has_after || cursor_seq >= hi_seq))
+pub fn decide_sse_replay_handoff(
+    read_error: bool,
+    has_after: bool,
+    cursor_seq: u64,
+    hi_seq: u64,
+    is_live: bool,
+) SseReplayHandoffVerdict {
+    if read_error {
+        return SseReplayHandoffVerdict.AbortReadError
+    }
+    if has_after && cursor_seq < hi_seq {
+        return SseReplayHandoffVerdict.AbortIncompleteReplay
+    }
+    if is_live {
+        return SseReplayHandoffVerdict.AllowLiveHandoff
+    }
+    return SseReplayHandoffVerdict.AllowSnapshotClose
+}
+
+/// Translates an internal `CLOCK_MONOTONIC` grace deadline to a wall-clock Unix epoch
+/// millisecond timestamp for wire JSON export (`GET /v1/status` and `control.sock` `status`, R3-07).
+/// Returns `null` when unset, `now_wall_ms` when already elapsed, or saturating
+/// `now_wall_ms + (deadline_mono_ms - now_mono_ms)` when in the future.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures deadline_mono_ms == null ==> result == null
+//@ ensures deadline_mono_ms != null ==> result != null
+//@ ensures (deadline_mono_ms != null && deadline_mono_ms <= now_mono_ms) ==> result == now_wall_ms
+//@ ensures (deadline_mono_ms != null && deadline_mono_ms > now_mono_ms && now_wall_ms <= u64.MAX - (deadline_mono_ms - now_mono_ms)) ==> result == now_wall_ms + (deadline_mono_ms - now_mono_ms)
+pub fn translate_mono_deadline_to_wall_ms(
+    deadline_mono_ms: ?u64,
+    now_mono_ms: u64,
+    now_wall_ms: u64,
+) ?u64 {
+    if deadline_mono_ms == null {
+        return null
+    }
+    let dl: u64 = deadline_mono_ms
+    if dl <= now_mono_ms {
+        return now_wall_ms
+    }
+    let rem: u64 = dl - now_mono_ms
+    if now_wall_ms > u64.MAX - rem {
+        return u64.MAX
+    }
+    return now_wall_ms + rem
 }
 
 // --- Zero-allocation verified JSON scanning & zero-secrets status guard ---
