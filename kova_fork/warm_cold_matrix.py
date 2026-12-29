@@ -414,22 +414,44 @@ class MatrixHarness:
         *,
         extra_env: dict[str, str | None] | None = None,
         primary: bool = False,
-        allow_uncacheable: bool = False,
     ) -> None:
-        if allow_uncacheable and self.count_v3_stamps(warm_cache) == 0:
-            tracker.record_aux(name, cacheable=False, stamp_count=0)
-            return
         noop = self.verify_noop_v3_hit(pkg_dir, bin_path, warm_cache, extra_env=extra_env)
         tracker.record_aux(name, cacheable=True, noop=noop.to_dict())
         if primary:
             tracker.noop_hit = noop
             tracker.warm_noop_ms = noop.latency_ms
 
-    def require_no_stamps(self, tracker: CaseTracker, name: str, cache: Path) -> None:
+    def assert_no_stamps(self, name: str, cache: Path) -> None:
         count = self.count_v3_stamps(cache)
         if count != 0:
             raise MatrixCheckError(f"{name}: unexpectedly wrote {count} noop-rel-v3 stamp(s)")
-        tracker.record_aux(name, stamp_count=count)
+
+    def require_no_stamps(self, tracker: CaseTracker, name: str, cache: Path) -> None:
+        self.assert_no_stamps(name, cache)
+        tracker.record_aux(name, stamp_count=0)
+
+    def track_uncacheable_wrapper(
+        self, tracker: CaseTracker, name: str, pkg_dir: Path, bin_path: Path,
+        warm_cache: Path, *, extra_env: dict[str, str | None], expected_stdout: str,
+    ) -> None:
+        # macOS #! drivers are deliberately excluded from noop-rel-v3 because
+        # they can introduce linker inputs outside the recognized cache key.
+        # An unchanged repeat must still produce exactly the same behavior and
+        # bytes, but a shortcut hit/inode preservation is NOT expected.
+        self.assert_no_stamps(name, warm_cache)
+        before = sha256_file(bin_path)
+        res = self.build_warm(pkg_dir, warm_cache, extra_env=extra_env)
+        after = sha256_file(bin_path)
+        run = self.run_binary(bin_path)
+        if run.returncode != 0 or run.stdout != expected_stdout:
+            raise MatrixCheckError(f"{name}: unchanged wrapper rebuild returned {run.returncode}, {run.stdout!r}; expected 0, {expected_stdout!r}")
+        if after != before or sha256_file(bin_path) != after:
+            raise MatrixCheckError(f"{name}: unchanged wrapper rebuild or execution changed output bytes")
+        self.assert_no_stamps(name, warm_cache)
+        tracker.warm_duration_ms = round(tracker.warm_duration_ms + res.duration_ms, 3)
+        tracker.record_aux(name, cacheable=False, stamp_count=0, repeat_returncode=run.returncode,
+                           repeat_stdout=run.stdout, repeat_artifact_sha256=after,
+                           repeat_build_ms=round(res.duration_ms, 3))
 
     def run_binary(self, bin_path: Path, args: list[str] | None = None) -> CmdResult:
         return self.run_cmd([str(bin_path), *(args or [])], env=self.clean_env())
@@ -2175,13 +2197,14 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             expected_stdout="200\n",
             expected_rc=0,
         )
-        h.track_noop(tracker, "forward_wrapper_cache_policy", pkg, warm_bin, warm_cache,
-                     extra_env=env_fwd, primary=True, allow_uncacheable=True)
+        h.track_uncacheable_wrapper(tracker, "forward_wrapper_no_stamp", pkg, warm_bin, warm_cache,
+                                    extra_env=env_fwd, expected_stdout="200\n")
 
         # Step 2: Inverse wrapper (-L dir_a ahead of LIBRARY_PATH=dir_dylib) -> ObjC .a wins + category retained (17)
         ino1 = file_inode(warm_bin)
         env_inv: dict[str, str | None] = {"CC": str(wrap_inv), "LIBRARY_PATH": str(dir_dylib)}
         w1 = h.build_warm(pkg, warm_cache, extra_env=env_inv)
+        h.assert_no_stamps("wrapper_inverse_objc_static_category", warm_cache)
         c1_dir = base / "cold_1"
         c1 = h.build_cold(pkg, cold_cache, c1_dir, extra_env=env_inv)
         ref1 = h.link_native_clang_ref(
@@ -2233,8 +2256,8 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             prev_inode=ino2,
             expect_rebuild=True,
         )
-        h.track_noop(tracker, "mutable_wrapper_before_edit_noop", pkg, warm_bin,
-                     warm_cache, extra_env=env_mut)
+        h.track_uncacheable_wrapper(tracker, "mutable_wrapper_before_edit_no_stamp", pkg, warm_bin,
+                                    warm_cache, extra_env=env_mut, expected_stdout="200\n")
 
         ino3 = file_inode(warm_bin)
         # Change only the script contents: both CC and LIBRARY_PATH are held constant.
@@ -2243,6 +2266,7 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             f'#!/usr/bin/env bash\n# flipped to inverse\nexec clang -L"{dir_a}" "$@"\n',
         )
         w3 = h.build_warm(pkg, warm_cache, extra_env=env_mut)
+        h.assert_no_stamps("wrapper_inplace_after_edit_static_category", warm_cache)
         c3_dir = base / "cold_3"
         c3 = h.build_cold(pkg, cold_cache, c3_dir, extra_env=env_mut)
         ref3 = h.link_native_clang_ref(
@@ -2280,12 +2304,13 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             warm_build_ms=w4.duration_ms, cold_build_ms=c4.duration_ms,
             expected_stdout="17\n", expected_rc=0, prev_outcome=out3,
         )
-        h.track_noop(tracker, "environment_only_baseline_noop", pkg, warm_bin,
-                     warm_cache, extra_env=neutral_static)
+        h.track_uncacheable_wrapper(tracker, "environment_only_baseline_no_stamp", pkg, warm_bin,
+                                    warm_cache, extra_env=neutral_static, expected_stdout="17\n")
 
         ino5 = file_inode(warm_bin)
         neutral_dylib = {"CC": str(wrap_neutral), "LIBRARY_PATH": str(dir_dylib)}
         w5 = h.build_warm(pkg, warm_cache, extra_env=neutral_dylib)
+        h.assert_no_stamps("wrapper_environment_only_dylib_wins", warm_cache)
         c5_dir = base / "cold_5"
         c5 = h.build_cold(pkg, cold_cache, c5_dir, extra_env=neutral_dylib)
         ref5 = h.link_native_clang_ref(
@@ -2926,11 +2951,11 @@ CASE_VALIDATIONS: dict[str, tuple[str, ...]] = {
         "step:response_file_r802_static_first", "step:response_file_r802_mutated_dylib_first",
     ),
     "M08_wrapper_cc_forward_and_inverse": (
-        "step:wrapper_forward_dylib_wins", "aux:forward_wrapper_cache_policy",
+        "step:wrapper_forward_dylib_wins", "aux:forward_wrapper_no_stamp",
         "step:wrapper_inverse_objc_static_category",
-        "step:wrapper_inplace_before_edit_dylib", "aux:mutable_wrapper_before_edit_noop",
+        "step:wrapper_inplace_before_edit_dylib", "aux:mutable_wrapper_before_edit_no_stamp",
         "step:wrapper_inplace_after_edit_static_category",
-        "step:wrapper_environment_only_static_baseline", "aux:environment_only_baseline_noop",
+        "step:wrapper_environment_only_static_baseline", "aux:environment_only_baseline_no_stamp",
         "step:wrapper_environment_only_dylib_wins",
     ),
     "M09_kbind_deployment_target_and_objc_categories": (

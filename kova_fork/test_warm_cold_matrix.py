@@ -192,7 +192,7 @@ class WrapperMutationTests(unittest.TestCase):
         h.build_warm.side_effect = warm_run
         h.build_cold.side_effect = cold_run
         h.diff_step.side_effect = diff
-        h.track_noop.side_effect = lambda tracker, name, *_args, **_kw: tracker.record_aux(name)
+        h.track_uncacheable_wrapper.side_effect = lambda tracker, name, *_args, **_kw: tracker.record_aux(name)
         tracker = matrix.CaseTracker("M08_wrapper_cc_forward_and_inverse", "test", "test")
         with patch.object(matrix, "_setup_dylib_vs_static_objc_fixture", side_effect=fixture):
             matrix.case_m08_wrapper_cc_forward_and_inverse(h, tracker)
@@ -208,6 +208,9 @@ class WrapperMutationTests(unittest.TestCase):
         self.assertEqual(warm[4][1], warm[5][1])
         self.assertNotEqual(warm[4][0]["LIBRARY_PATH"], warm[5][0]["LIBRARY_PATH"])
         self.assertEqual([s.warm_stdout for s in tracker.steps], ["200\n", "17\n", "200\n", "17\n", "17\n", "200\n"])
+        self.assertEqual([call.kwargs["expected_stdout"] for call in h.track_uncacheable_wrapper.call_args_list],
+                         ["200\n", "200\n", "17\n"])
+        h.track_noop.assert_not_called()
 
     def test_missing_common_validator_fails_before_native_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -224,6 +227,43 @@ class WrapperMutationTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("required Evidence v1 validator not found", proc.stderr)
+
+
+class UncacheableWrapperTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.binary = self.root / "app"
+        matrix.write_executable(self.binary, "fixture bytes")
+        self.harness = matrix.MatrixHarness(self.binary, self.binary)
+        self.tracker = matrix.CaseTracker("M08_wrapper_cc_forward_and_inverse", "test", "test")
+
+    def repeat(self, counts, result):
+        with patch.object(self.harness, "count_v3_stamps", side_effect=counts), \
+             patch.object(self.harness, "build_warm", return_value=matrix.CmdResult([], 0, "", "", 1)), \
+             patch.object(self.harness, "run_binary", return_value=result):
+            self.harness.track_uncacheable_wrapper(
+                self.tracker, "wrapper_no_stamp", self.root, self.binary, self.root,
+                extra_env={"CC": "fixture-wrapper"}, expected_stdout="200\n",
+            )
+
+    def test_repeat_without_stamp_preserves_output_and_artifact(self):
+        self.repeat([0, 0], matrix.CmdResult([], 0, "200\n", "", 1))
+        details = self.tracker.validations[0]["details"]
+        self.assertEqual(details["stamp_count"], 0)
+        self.assertEqual(details["repeat_artifact_sha256"], matrix.sha256_file(self.binary))
+        self.assertFalse(details["cacheable"])
+
+    def test_stamp_or_wrong_repeat_output_is_rejected(self):
+        for counts, result in (
+            ([1], matrix.CmdResult([], 0, "200\n", "", 1)),
+            ([0, 1], matrix.CmdResult([], 0, "200\n", "", 1)),
+            ([0, 0], matrix.CmdResult([], 0, "17\n", "", 1)),
+        ):
+            with self.subTest(counts=counts, result=result), self.assertRaises(matrix.MatrixCheckError):
+                self.repeat(counts, result)
+            self.assertFalse(self.tracker.validations)
 
 
 class FailureOracleTests(unittest.TestCase):
