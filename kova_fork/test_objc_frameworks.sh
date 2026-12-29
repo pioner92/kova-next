@@ -1436,7 +1436,7 @@ if [[ "$rc_bad" -eq 0 ]] || ! grep -Fq "error[c-lib]" "${R702_BAD_LOG}"; then
 fi
 echo "PASS: R7-02 >128 MiB archive (${HUGE_AR_SIZE} B -> bin ${R702_BIN_SIZE} B) returned 13 and malformed archive failed explicitly"
 
-echo "=== 16. R7-03 + R5-01: Opaque clang launcher without -### retains category (13), isolates unrelated archive, and fails closed on hidden objc_libs ==="
+echo "=== 16. R7-03 + R5-01: -### or verified -v early-stop preserves native wrapper precedence ==="
 R703_DIR="${TMPD}/r703_opaque"
 R703_LIB="${R703_DIR}/lib"
 R703_HIDDEN="${R703_DIR}/hidden_lib"
@@ -1444,9 +1444,16 @@ mkdir -p "${R703_DIR}/src" "${R703_LIB}" "${R703_HIDDEN}"
 libtool -static -D -o "${R703_LIB}/libkova_r703_cat.a" "${R702_DIR}/cat13.o" "${R702_DIR}/caller13.o"
 cp "${R703_LIB}/libkova_r703_cat.a" "${R703_HIDDEN}/libkova_r703_hidden.a"
 
-# Clang launcher wrapper that rejects -### (simulating opaque launcher) and injects unrelated colliding archive
-CC_OPAQUE_OK="${R703_DIR}/cc_opaque_ok.sh"
-cat > "${CC_OPAQUE_OK}" <<EOF
+# Supported launcher with unrelated archives; its -### output is authoritative.
+CC_FORWARD_OK="${R703_DIR}/cc_forward_ok.sh"
+cat > "${CC_FORWARD_OK}" <<EOF
+#!/usr/bin/env bash
+exec clang -Wl,"${R501_LIB_DIR}/libkova_r501_other_cls.a" -Wl,"${R501_LIB_DIR}/libkova_r501_other_cat.a" "\$@"
+EOF
+chmod +x "${CC_FORWARD_OK}"
+
+CC_OPAQUE_VISIBLE="${R703_DIR}/cc_opaque_visible.sh"
+cat > "${CC_OPAQUE_VISIBLE}" <<EOF
 #!/usr/bin/env bash
 for arg in "\$@"; do
   if [[ "\$arg" == "-###" ]]; then
@@ -1455,7 +1462,7 @@ for arg in "\$@"; do
 done
 exec clang -Wl,"${R501_LIB_DIR}/libkova_r501_other_cls.a" -Wl,"${R501_LIB_DIR}/libkova_r501_other_cat.a" "\$@"
 EOF
-chmod +x "${CC_OPAQUE_OK}"
+chmod +x "${CC_OPAQUE_VISIBLE}"
 
 CC_OPAQUE_HIDDEN="${R703_DIR}/cc_opaque_hidden.sh"
 cat > "${CC_OPAQUE_HIDDEN}" <<EOF
@@ -1468,6 +1475,19 @@ done
 exec clang -L"${R703_HIDDEN}" "\$@"
 EOF
 chmod +x "${CC_OPAQUE_HIDDEN}"
+
+# Truly opaque: no dry-run or actual verbose linker command may be observed.
+CC_OPAQUE_NEITHER="${R703_DIR}/cc_opaque_neither.sh"
+cat > "${CC_OPAQUE_NEITHER}" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\$arg" == "-###" || "\$arg" == "-v" ]]; then
+    exit 1
+  fi
+done
+exec clang -L"${R703_HIDDEN}" "\$@"
+EOF
+chmod +x "${CC_OPAQUE_NEITHER}"
 
 cp "${R501_DIR}/local_dups.c" "${R703_DIR}/local_dups.c"
 cat > "${R703_DIR}/c.h" <<'EOF'
@@ -1506,16 +1526,63 @@ sources = ["local_dups.c"]
 libs = ["kova_r703_cat"]
 frameworks = ["Foundation"]
 EOF
-OUT_R703="${TMPD}/out_r703"
-(cd "${R703_DIR}" && CC="${CC_OPAQUE_OK}" LIBRARY_PATH="${R703_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
-  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R703}")
-GOT_R703="$("${OUT_R703}/r703_app")"
-if [[ "$GOT_R703" != "13:333" ]]; then
-  echo "FAIL [R7-03 16a]: expected '13:333' through opaque wrapper without -###, got '${GOT_R703}'" >&2
-  exit 1
-fi
+for mode in forward visible; do
+  case "$mode" in
+    forward) CC_R703="$CC_FORWARD_OK" ;;
+    visible) CC_R703="$CC_OPAQUE_VISIBLE" ;;
+  esac
+  OUT_R703="${TMPD}/out_r703_${mode}"
+  (cd "${R703_DIR}" && CC="${CC_R703}" LIBRARY_PATH="${R703_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R703}")
+  GOT_R703="$("${OUT_R703}/r703_app")"
+  if [[ "$GOT_R703" != "13:333" ]]; then
+    echo "FAIL [R7-03 16a]: expected '13:333' through ${mode} wrapper, got '${GOT_R703}'" >&2
+    exit 1
+  fi
+done
 
-# 16b. Opaque wrapper hiding an explicit objc_libs archive NOT in visible LIBRARY_PATH -> fail closed!
+# 16b. Verbose fallback must follow a hidden higher-priority archive;
+# both inferred and explicit selections must load the actual hidden category.
+# Use a genuinely different payload, not just another name for equal bytes.
+sed 's/return 13;/return 14;/' "${R702_DIR}/cat13.m" > "${R703_DIR}/cat14.m"
+clang -O2 -fobjc-arc -c "${R703_DIR}/cat14.m" -o "${R703_DIR}/cat14.o"
+libtool -static -D -o "${R703_HIDDEN}/libkova_r703_cat.a" "${R703_DIR}/cat14.o" "${R702_DIR}/caller13.o"
+CC_FORWARD_HIDDEN="${R703_DIR}/cc_forward_hidden.sh"
+cat > "$CC_FORWARD_HIDDEN" <<EOF
+#!/usr/bin/env bash
+exec clang -L"${R703_HIDDEN}" "\$@"
+EOF
+chmod +x "$CC_FORWARD_HIDDEN"
+(cd "${R703_DIR}" && CC="${CC_FORWARD_HIDDEN}" LIBRARY_PATH="${R703_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r703_forward_hidden")
+[[ "$("${TMPD}/out_r703_forward_hidden/r703_app")" == "14:333" ]]
+for decl in libs objc_libs; do
+  cat > "${R703_DIR}/kova.toml" <<EOF
+name = "r703_app"
+version = "0.1.0"
+[c]
+sources = ["local_dups.c"]
+${decl} = ["kova_r703_cat"]
+frameworks = ["Foundation"]
+EOF
+  (cd "${R703_DIR}" && CC="${CC_OPAQUE_HIDDEN}" LIBRARY_PATH="${R703_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r703_verbose_${decl}")
+  [[ "$("${TMPD}/out_r703_verbose_${decl}/r703_app")" == "14:333" ]]
+  # The identical intended link without an observable plan must fail closed.
+  R703_VIS_LOG="${TMPD}/r703_hidden_${decl}.log"
+  set +e
+  (cd "${R703_DIR}" && CC="${CC_OPAQUE_NEITHER}" LIBRARY_PATH="${R703_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r703_neither_${decl}" >"${R703_VIS_LOG}" 2>&1)
+  rc_r703_v=$?
+  set -e
+  if [[ "$rc_r703_v" -eq 0 ]] || ! grep -Fq "cannot determine native library precedence" "${R703_VIS_LOG}"; then
+    echo "FAIL [R7-03 ${decl}]: expected explicit failure through an unobservable wrapper" >&2
+    cat "${R703_VIS_LOG}" >&2
+    exit 1
+  fi
+done
+
+# 16c. A wrapper with only hidden explicit library paths also works.
 cat > "${R703_DIR}/kova.toml" <<'EOF'
 name = "r703_app"
 version = "0.1.0"
@@ -1525,18 +1592,46 @@ sources = ["local_dups.c"]
 objc_libs = ["kova_r703_hidden"]
 frameworks = ["Foundation"]
 EOF
-R703_FAIL_LOG="${TMPD}/r703_hidden.log"
-set +e
 (cd "${R703_DIR}" && CC="${CC_OPAQUE_HIDDEN}" LIBRARY_PATH="" XDG_CACHE_HOME="${CACHE_DIR}" \
-  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r703_hidden" >"${R703_FAIL_LOG}" 2>&1)
-rc_r703_h=$?
-set -e
-if [[ "$rc_r703_h" -eq 0 ]] || ! grep -Fq "error[c-lib]" "${R703_FAIL_LOG}"; then
-  echo "FAIL [R7-03+R5-01 16b]: expected explicit fail-closed error[c-lib] for unresolvable opaque objc_libs, rc=${rc_r703_h}:" >&2
-  cat "${R703_FAIL_LOG}" >&2
-  exit 1
-fi
-echo "PASS: R7-03 + R5-01 opaque wrapper without -### retained category (13), isolated unrelated archives, and failed closed on hidden objc_libs"
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r703_hidden_only")
+[[ "$("${TMPD}/out_r703_hidden_only/r703_app")" == "13:333" ]]
+
+# 16d. Real ordinary pure-C named library, no Objective-C dependency needed,
+# through the same -###-rejecting wrapper. It must remain supported.
+R703_PLAIN="${R703_DIR}/plain_app"
+mkdir -p "${R703_PLAIN}/src"
+printf '%s\n' '#include <stdint.h>' 'int32_t kova_r703_plain(void) { return 91; }' > "${R703_DIR}/plain.c"
+clang -O2 -c "${R703_DIR}/plain.c" -o "${R703_DIR}/plain.o"
+libtool -static -D -o "${R703_LIB}/libkova_r703_plain.a" "${R703_DIR}/plain.o"
+cat > "${R703_PLAIN}/kova.toml" <<'EOF'
+name = "r703_plain"
+version = "0.1.0"
+[c]
+libs = ["kova_r703_plain"]
+EOF
+cat > "${R703_PLAIN}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r703_plain(void);
+EOF
+cat > "${R703_PLAIN}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(never_blocks)
+fn plain() i32 {
+    return c::kova_r703_plain()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = plain()
+    try stdout::print("${v}\n", io)
+}
+EOF
+(cd "${R703_PLAIN}" && CC="${CC_OPAQUE_HIDDEN}" LIBRARY_PATH="${R703_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r703_plain")
+[[ "$("${TMPD}/out_r703_plain/r703_plain")" == "91" ]]
+echo "PASS: -### and verified -v preserved visible/hidden category selection and pure C; wrappers hiding both failed closed"
 
 echo "=== 17. R7-04: Coordinate scoped extraction with native -Wl,-ObjC, -Wl,-all_load, and -Wl,-force_load ==="
 R704_DIR="${R701_DIR}/cls_app"
@@ -1894,5 +1989,52 @@ if [[ "$SCOPED_COUNT_1" != "1" || "$SCOPED_COUNT_2" != "1" ]]; then
   exit 1
 fi
 echo "PASS: R8-03 dsymutil (0 warnings) & dwarfdump verified for BOTH pure & mixed ObjC archives (scoped cache dedup=${SCOPED_COUNT_2}, target-dir bloat=0)"
+
+echo "=== 21. R9-01: exact scoped cache bytes and fresh no-cache publication ==="
+SCOPED_ARCHIVE="$(find "${R803_CACHE}/kova/objc-scoped" -type f -name '*.a' -print)"
+cp "${SCOPED_ARCHIVE}" "${TMPD}/r803_scoped_reference.a"
+# A same-size damaged local archive must never be treated as a valid hit.
+python3 - "$SCOPED_ARCHIVE" <<'PYFIX'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+data = bytearray(p.read_bytes())
+data[0] = 0
+p.write_bytes(data)
+PYFIX
+(cd "${R803_DIR}/mixed_app" && LIBRARY_PATH="${R803_LIB}" XDG_CACHE_HOME="${R803_CACHE}" \
+  "$KOVA_PROVED" build --release --out-dir="${TMPD}/out_r903_repair")
+[[ "$("${TMPD}/out_r903_repair/r803_mixed")" == "90" ]]
+cmp "${SCOPED_ARCHIVE}" "${TMPD}/r803_scoped_reference.a"
+# Fresh must actually regenerate an otherwise valid cache entry (not read it).
+INODE_BEFORE="$(stat -f %i "${SCOPED_ARCHIVE}")"
+(cd "${R803_DIR}/mixed_app" && LIBRARY_PATH="${R803_LIB}" XDG_CACHE_HOME="${R803_CACHE}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r903_fresh")
+[[ "$("${TMPD}/out_r903_fresh/r803_mixed")" == "90" ]]
+cmp "${SCOPED_ARCHIVE}" "${TMPD}/r803_scoped_reference.a"
+[[ "$(stat -f %i "${SCOPED_ARCHIVE}")" != "$INODE_BEFORE" ]]
+echo "PASS: same-size corruption repaired, --no-cache republished correct bytes"
+
+echo "=== 22. R8-03: external debug archive cannot use disposable scratch ==="
+BAD_CACHE="${TMPD}/r803_bad_cache"
+printf x > "$BAD_CACHE"
+set +e
+(cd "${R803_DIR}/mixed_app" && LIBRARY_PATH="${R803_LIB}" XDG_CACHE_HOME="${BAD_CACHE}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r803_debug_bad" >"${TMPD}/r803_debug_bad.log" 2>&1)
+debug_bad_rc=$?
+set -e
+if [[ "$debug_bad_rc" -eq 0 ]] || ! grep -Fq "no writable persistent Objective-C archive cache" "${TMPD}/r803_debug_bad.log"; then
+  echo "FAIL: a debug link with no persistent archive cache must fail explicitly" >&2
+  cat "${TMPD}/r803_debug_bad.log" >&2
+  exit 1
+fi
+
+echo "=== 23. Prefix-matching BSD symbol table names must retain ordinary members ==="
+cp "${R803_DIR}/r803_cat.o" "${R803_DIR}/__.SYMDEF_category.o"
+libtool -static -D -o "${R803_LIB}/libkova_r803_mixed.a" "${R803_DIR}/__.SYMDEF_category.o" "${R803_DIR}/r803_c_helper.o"
+(cd "${R803_DIR}/mixed_app" && LIBRARY_PATH="${R803_LIB}" XDG_CACHE_HOME="${R803_CACHE}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r803_symdef")
+[[ "$("${TMPD}/out_r803_symdef/r803_mixed")" == "90" ]]
+echo "PASS: ordinary __.SYMDEF_category.o retains its category"
 
 echo "=== ALL OBJECTIVE-C & APPLE FRAMEWORKS TESTS PASSED ==="

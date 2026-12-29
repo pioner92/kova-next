@@ -207,6 +207,7 @@ def main():
                 lines = path.read_text().splitlines()
                 entries = [line.split("\t") for line in lines[1:] if not line.startswith("@")]
                 require(lines[0] == "kprove-cert-v4" and {row[1] for row in entries} == cert_names and len(entries) == len(cert_names), lines)
+                require(lines.count("@meta\tprover_semantics\tdirect-vir-v10") == 1, lines)
                 require(all(row[2] == hashlib.sha256(cert_file.read_bytes()).hexdigest() for row in entries), entries)
             return detail
         if baseline:
@@ -247,8 +248,10 @@ def main():
             require(old.keys() == new.keys(), (old.keys(), new.keys()))
             for name in old:
                 require(old[name]["preimage"].splitlines()[1] == "PROVER:direct-vir-v8", old[name]["preimage"][:150])
-                require(new[name]["preimage"].splitlines()[1] == "PROVER:direct-vir-v9", new[name]["preimage"][:150])
-                require(old[name]["preimage"].replace("PROVER:direct-vir-v8\n", "PROVER:direct-vir-v9\n", 1) == new[name]["preimage"] and old[name]["key"] != new[name]["key"], name)
+                candidate_semantics = new[name]["preimage"].splitlines()[1]
+                version = re.fullmatch(r"PROVER:direct-vir-v(\d+)", candidate_semantics)
+                require(version is not None and int(version[1]) >= 9, candidate_semantics)
+                require(old[name]["preimage"].replace("PROVER:direct-vir-v8\n", candidate_semantics + "\n", 1) == new[name]["preimage"] and old[name]["key"] != new[name]["key"], name)
             return "6/6 real modular preimages differ only by prover semantics; keys separated"
 
         if baseline:

@@ -583,6 +583,8 @@ pub fn (old_unit: LoadedUnit).diff_units(
             cur_fn_line: 1,
             cur_contract_file: old_f_file.clone(),
             cur_contract_module: old_f_mod.clone(),
+            track_decimal_rounding: old_bound.arena.has_decimal_float
+            || new_bound.arena.has_decimal_float,
             ..
         }
         var entry_scope = Map<String, Sval>.new()
@@ -769,6 +771,31 @@ pub fn (old_unit: LoadedUnit).diff_units(
             }
         }
 
+        if ctx.fail_kind == null {
+            let first_guard: usize = ctx.vcs.len()
+            ctx->activate_decimal_rounding_guards()
+            for i in first_guard..<ctx.vcs.len() {
+                let guard: VcItem = ctx.vcs[i]
+                let checked_guard: SmtResult = check_vc(
+                    ctx.decls,
+                    ctx.facts[0..<guard.fact_count],
+                    guard.path_cond,
+                    guard.vc_cond,
+                    ctx.model_vars,
+                    cfg,
+                    io,
+                )
+                if checked_guard.status != SmtStatus.Proved {
+                    ctx->abort(
+                        VerdictKind.Unsupported,
+                        guard.line,
+                        guard.col,
+                        "native intermediate rounding is not established by the current Real model",
+                    )
+                    break
+                }
+            }
+        }
         if ctx.fail_kind != null {
             reports->push(
                 FnDiffReport{

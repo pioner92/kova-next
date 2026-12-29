@@ -238,6 +238,7 @@ CERT_V4="$TMPD/valid_v4.kproof"
 cat > "$CERT_V4" <<EOF
 kprove-cert-v4
 @meta	kova_version	0.3.1
+@meta	prover_semantics	direct-vir-v10
 @meta	target	macos-arm64
 @meta	dep_count	2
 @dep	${TOML_REAL}	${TOML_SHA}

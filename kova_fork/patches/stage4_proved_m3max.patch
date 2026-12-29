@@ -235,7 +235,23 @@ diff -ruN a/src/build_javascript.kova b/src/build_javascript.kova
 diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
 --- a/src/build_package_c.kova	2026-12-28 01:21:47
 +++ b/src/build_package_c.kova	2026-12-29 09:43:54
-@@ -344,6 +344,14 @@
+@@ -29,6 +29,7 @@
+ fn PackageCompiler.startable(
+     entries: []String,
+     release: bool,
++    fresh: bool,
+     entry: Entry,
+     io: std::Io,
+ ) ?PackageCompiler!std::IoError {
+@@ -56,6 +57,7 @@
+             cc: own words,
+             machine: c_build::native_flags(host::running_target()),
+             release: release,
++            fresh: fresh,
+             library: entry == Entry.Library,
+             ..
+         },
+@@ -344,6 +346,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
      }
@@ -250,7 +266,7 @@ diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
      let program = c_build::SystemProgram{
          output: path.clone(),
          kova_object: "${dir}/kova-code.o",
-@@ -353,6 +361,8 @@
+@@ -353,6 +363,8 @@
              std_objects: own support,
          },
          libraries: own libs,
@@ -259,7 +275,22 @@ diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
      }
      mem::swap(mut batch.evidence, mut evidence)
      let ran: host::RunResult = try program.link_package(
-@@ -488,6 +498,7 @@
+@@ -457,7 +469,13 @@
+ ) ?PackageCompiler!std::IoError {
+     // MinGW supplies the same tools on Windows itself as on other hosts.
+     if t == host::running_target() && t.os != target::Os.Windows {
+-        return try PackageCompiler.startable(entries, runtime.release, runtime.entry, io)
++        return try PackageCompiler.startable(
++            entries,
++            runtime.release,
++            runtime.fresh,
++            runtime.entry,
++            io,
++        )
+     }
+     let cc: PackageCompiler!c_build::SystemLinkError = cross_compiler(
+         entries,
+@@ -488,6 +506,7 @@
      bin: String,
      io: std::Io,
  ) PackageCompiler!c_build::SystemLinkError {
@@ -270,7 +301,7 @@ diff -ruN a/src/build_package_c.kova b/src/build_package_c.kova
 diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 --- a/src/c_build/apple_link.kova	2026-12-28 01:21:47
 +++ b/src/c_build/apple_link.kova	2026-12-29 11:05:29
-@@ -2,9 +2,26 @@
+@@ -2,8 +2,25 @@
  //! -why_load trace tells us which members actually joined the program.
  
  import std
@@ -285,7 +316,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
  import kova_compiler::package
 +import kova_compiler::store
 +import kova_compiler::target
- 
++
 +const STREAM_CHUNK_BYTES: usize = 65536
 +const MAX_MACHO_BUFFERED_CMDS: u64 = 1024 * 1024
 +const MAX_AR_LONG_NAME_BYTES: u64 = 65536
@@ -293,11 +324,10 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +const MAX_RESPONSE_DEPTH: usize = 16
 +const MAX_LOADED_MEMBER_BYTES: u64 = 256 * 1024 * 1024
 +const NM_BATCH_SIZE: usize = 64
-+
+ 
  // Remove the trace from either output stream without dropping warnings or
  // changing line endings. The runtime archive is traced too, but isn't a lib.
- fn load_report(members: mut List<LinkMember>, libs: []package::Clib, bytes: []u8) List<u8> {
-@@ -74,24 +91,137 @@
+@@ -74,21 +91,134 @@
      return false
  }
  
@@ -328,9 +358,9 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 -        }
 +        read_loaded_archive_members_stream(archive_path.clone(), mut members[start..<end], io)
          start = end
-     }
- }
- 
++    }
++}
++
 +fn read_loaded_archive_members_stream(
 +    archive_path: String,
 +    members: mut []LinkMember,
@@ -437,17 +467,13 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                break
 +            }
 +        }
-+    }
-+}
-+
- fn read_archive_members(members: mut []LinkMember, file: []u8) {
-     var index = List<link::ArMember>.new()
-     var offset: usize = 8
-@@ -136,4 +266,2010 @@
-             member.symbols->push(String.over(symbol.name(body)).clone())
+     }
+ }
+ 
+@@ -137,3 +267,2470 @@
          }
      }
-+}
+ }
 +
 +// OPT-05: Zero-allocation borrowed NUL-trimmed slice over 16-byte Mach-O names.
 +fn cstr16_slice(bytes: []u8) []u8 in bytes {
@@ -580,6 +606,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    sizeofcmds: u64,
 +    archive_path: String,
 +    member_name: String,
++    find_debug: bool,
 +    io: std::Io,
 +) bool!SystemLinkError {
 +    var pos: u64 = 0
@@ -632,7 +659,10 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                }
 +                let sect: []u8 = cstr16_slice(sec_names[0..<16])
 +                let seg: []u8 = cstr16_slice(sec_names[16..<32])
-+                if is_objc_segment_name(seg) && is_objc_section_name(sect) {
++                if (
++                    (find_debug && seg == "__DWARF".bytes())
++                    || (!find_debug && is_objc_segment_name(seg) && is_objc_section_name(sect))
++                ) {
 +                    return true
 +                }
 +                sec_off += 80
@@ -988,7 +1018,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +// Reads only 60-byte member headers and Mach-O load commands, seeking past unrelated
 +// multi-hundred-MiB C members without loading them into RAM. Fails explicitly on
 +// I/O errors, malformed archives, or unsupported/corrupt object members.
-+fn scan_archive_file(archive_path: String, env: []String, io: std::Io) ArchiveScan!SystemLinkError {
++fn open_archive_reader(archive_path: String, io: std::Io) fs::FileReader!SystemLinkError {
 +    let opened: fs::FileReader!std::IoError = fs::FileReader.open(archive_path, io)
 +    if opened.error != null {
 +        return SystemLinkError.Diagnostic{
@@ -1002,6 +1032,52 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            text: "error[c-lib]: cannot stat static archive `${archive_path}` for Objective-C inspection\n",
 +        }
 +    }
++    return file
++}
++
++fn same_archive_snapshot(a: fs::FileSnapshot, b: fs::FileSnapshot) bool {
++    return a.identity == b.identity && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime
++}
++
++fn archive_snapshot(
++    file: fs::FileReader,
++    archive_path: String,
++    io: std::Io,
++) fs::FileSnapshot!SystemLinkError {
++    let st: fs::FileSnapshot!std::IoError = file.snapshot(io)
++    if st.error != null {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot snapshot static archive `${archive_path}` (${st.error})\n",
++        }
++    }
++    return st
++}
++
++// Never pair an archive's previously selected offsets with a newly opened inode.
++// Recheck the pathname as well as the descriptor before handing off to native ld.
++fn require_archive_snapshot(
++    reader: fs::FileReader,
++    archive_path: String,
++    before: fs::FileSnapshot,
++    io: std::Io,
++) !SystemLinkError {
++    let after: fs::FileSnapshot = try archive_snapshot(reader, archive_path, io)
++    let path_reader: fs::FileReader = try open_archive_reader(archive_path, io)
++    let named_st: fs::FileSnapshot = try archive_snapshot(path_reader, archive_path, io)
++    if !same_archive_snapshot(before, after) || !same_archive_snapshot(before, named_st) {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: static archive `${archive_path}` changed during Objective-C inspection; retry after its build is complete\n",
++        }
++    }
++}
++
++fn scan_archive_file(
++    file: fs::FileReader,
++    st: fs::FileSnapshot,
++    archive_path: String,
++    env: []String,
++    io: std::Io,
++) ArchiveScan!SystemLinkError {
 +    let range: ArchiveSliceRange = try resolve_archive_slice_range(file, st.size, archive_path, io)
 +    let slice_end: u64 = range.start + range.size
 +    var scan = ArchiveScan{ .. }
@@ -1116,7 +1192,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            name_text == "/"
 +            || name_text == "/SYM64/"
 +            || name_text == "//"
-+            || name_text.starts_with("__.SYMDEF")
++            || link::is_bsd_archive_index(name_text)
 +        ) {
 +            cursor = next_cursor
 +            continue
@@ -1197,6 +1273,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                    sizeofcmds,
 +                    archive_path,
 +                    name_text,
++                    false,
 +                    io,
 +                )
 +            }
@@ -1227,8 +1304,16 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +}
 +
 +pub fn archive_has_objc_metadata(path: String, io: std::Io) bool {
-+    let scan: ArchiveScan!SystemLinkError = scan_archive_file(path, [], io)
-+    if scan.error != null {
++    let reader: fs::FileReader!SystemLinkError = open_archive_reader(path, io)
++    if reader.error != null {
++        return false
++    }
++    let st: fs::FileSnapshot!SystemLinkError = archive_snapshot(reader, path, io)
++    if st.error != null {
++        return false
++    }
++    let scan: ArchiveScan!SystemLinkError = scan_archive_file(reader, st, path, [], io)
++    if scan.error != null || require_archive_snapshot(reader, path, st, io).error != null {
 +        return false
 +    }
 +    return scan.objc_count != 0
@@ -1274,30 +1359,54 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    return total
 +}
 +
++fn (m: ScannedMember).scoped_member_header(written: u64) List<u8> {
++    let name: []u8
++    if m.name.len() != 0 {
++        name = m.name
++    } else {
++        name = "member.o".bytes()
++    }
++    let min_len = u64(name.len() + 1)
++    let rem: u64 = (written + 60 + min_len) % 8
++    let long_len: u64 = min_len + (8 - rem) % 8
++    let total_size: u64 = long_len + m.body_size
++    let tag = "#1/${long_len}"
++    let sz_text = "${total_size}"
++    var header = List<u8>.new()
++    header->append(tag)
++    for _ in tag.len()..<16 {
++        header->push(' ')
++    }
++    header->append("0           0     0     100644  ")
++    header->append(sz_text)
++    for _ in sz_text.len()..<10 {
++        header->push(' ')
++    }
++    header->append("`\n")
++    header->append(name)
++    for _ in u64(name.len())..<long_len {
++        header->push(0)
++    }
++    return header
++}
++
++// Hash the ACTUAL canonical BSD bytes, not just member identities. A matching
++// cache entry must contain exactly these bytes, including names and padding.
 +fn hash_scoped_objc_members(
 +    reader: fs::FileReader,
-+    lib: String,
 +    scan: ArchiveScan,
 +    buf: mut []u8,
 +    io: std::Io,
 +) String!std::IoError {
 +    var h = crypto::Sha256.new()
-+    h->update("kova-objc-scoped-v1\x00")
-+    h->update(u64.to_little_endian(u64(lib.len())))
-+    h->update(lib.bytes())
++    h->update("!<arch>\n".bytes())
++    var written: u64 = 8
 +    for m in scan.members {
 +        if !m.is_objc {
 +            continue
 +        }
-+        let name: []u8
-+        if m.name.len() != 0 {
-+            name = m.name
-+        } else {
-+            name = "member.o".bytes()
-+        }
-+        h->update(u64.to_little_endian(u64(name.len())))
-+        h->update(name)
-+        h->update(u64.to_little_endian(m.body_size))
++        let header: List<u8> = m.scoped_member_header(written)
++        h->update(header)
 +        var pos: u64 = 0
 +        for pos < m.body_size {
 +            let take = usize(math::min(u64(buf.len()), m.body_size - pos))
@@ -1305,72 +1414,138 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            h->update(buf[0..<take])
 +            pos += u64(take)
 +        }
++        written += u64(header.len()) + m.body_size
++        if written % 2 != 0 {
++            h->update("\n".bytes())
++            written += 1
++        }
 +    }
 +    let dig: [32]u8 = h.digest()
 +    return hex::encode(dig[0..])
 +}
 +
++fn scoped_archive_matches(
++    candidate: String,
++    size: u64,
++    digest: String,
++    buf: mut []u8,
++    io: std::Io,
++) bool {
++    let opened: fs::FileReader!std::IoError = fs::FileReader.open(candidate, io)
++    if opened.error != null {
++        return false
++    }
++    let reader: fs::FileReader = own opened
++    let st: fs::FileSnapshot!std::IoError = reader.snapshot(io)
++    if st.error != null || st.size != size {
++        return false
++    }
++    var h = crypto::Sha256.new()
++    var pos: u64 = 0
++    for pos < size {
++        let take = usize(math::min(u64(buf.len()), size - pos))
++        if reader.read_exact_at(pos, mut buf[0..<take], io).error != null {
++            return false
++        }
++        h->update(buf[0..<take])
++        pos += u64(take)
++    }
++    let after: fs::FileSnapshot!std::IoError = reader.snapshot(io)
++    if after.error != null || !same_archive_snapshot(st, after) {
++        return false
++    }
++    let path_reader: fs::FileReader!std::IoError = fs::FileReader.open(candidate, io)
++    if path_reader.error != null {
++        return false
++    }
++    let named_st: fs::FileSnapshot!std::IoError = path_reader.snapshot(io)
++    if named_st.error != null || !same_archive_snapshot(st, named_st) {
++        return false
++    }
++    let dig: [32]u8 = h.digest()
++    return hex::encode(dig[0..]) == digest
++}
++
 +// Streams selected ObjC members directly into an 8-byte-aligned BSD archive file
-+// using bounded 64 KiB chunks (OPT-22), closing the writer on return.
++// using bounded 64 KiB chunks. The returned digest covers exactly the bytes
++// written, so a change between hashing and writing cannot be published.
 +fn write_scoped_archive_stream(
 +    file: own fs::FileWriter,
 +    reader: fs::FileReader,
 +    scan: ArchiveScan,
 +    buf: mut []u8,
 +    io: std::Io,
-+) !std::IoError {
++) String!std::IoError {
 +    var writer: fs::FileWriter = own file
++    var h = crypto::Sha256.new()
 +    try writer->write("!<arch>\n".bytes(), io)
++    h->update("!<arch>\n".bytes())
 +    var written: u64 = 8
-+    let zeros = [16]u8.filled(0)
-+    let nl = [1]u8.filled(10)
 +    for m in scan.members {
 +        if !m.is_objc {
 +            continue
 +        }
-+        if written % 2 != 0 {
-+            try writer->write(nl[0..], io)
-+            written += 1
-+        }
-+        let name: []u8
-+        if m.name.len() != 0 {
-+            name = m.name
-+        } else {
-+            name = "member.o".bytes()
-+        }
-+        let min_len = u64(name.len() + 1)
-+        let rem: u64 = (written + 60 + min_len) % 8
-+        let pad: u64 = (8 - rem) % 8
-+        let long_len: u64 = min_len + pad
-+        let total_size: u64 = long_len + m.body_size
-+        let tag = "#1/${long_len}"
-+        let sz_text = "${total_size}"
-+        var header = List<u8>.new()
-+        header->append(tag)
-+        for _ in tag.len()..<16 {
-+            header->push(' ')
-+        }
-+        header->append("0           0     0     100644  ")
-+        header->append(sz_text)
-+        for _ in sz_text.len()..<10 {
-+            header->push(' ')
-+        }
-+        header->append("`\n")
++        let header: List<u8> = m.scoped_member_header(written)
 +        try writer->write(header, io)
-+        try writer->write(name, io)
-+        var zrem: u64 = long_len - u64(name.len())
-+        for zrem > 0 {
-+            let chunk = usize(math::min(u64(zeros.len()), zrem))
-+            try writer->write(zeros[0..<chunk], io)
-+            zrem -= u64(chunk)
++        h->update(header)
++        var pos: u64 = 0
++        for pos < m.body_size {
++            let take = usize(math::min(u64(buf.len()), m.body_size - pos))
++            try reader.read_exact_at(m.body_off + pos, mut buf[0..<take], io)
++            try writer->write(buf[0..<take], io)
++            h->update(buf[0..<take])
++            pos += u64(take)
 +        }
-+        try copy_reader_range_to_writer(reader, m.body_off, m.body_size, mut writer, mut buf, io)
-+        written = written + 60 + total_size
++        written += u64(header.len()) + m.body_size
 +        if written % 2 != 0 {
-+            try writer->write(nl[0..], io)
++            try writer->write("\n".bytes(), io)
++            h->update("\n".bytes())
 +            written += 1
 +        }
 +    }
++    let dig: [32]u8 = h.digest()
++    return hex::encode(dig[0..])
++}
++
++// Only needed when the persistent cache is unavailable. A release binary can
++// include DWARF from an external .a, so the release flag alone is insufficient.
++fn scoped_archive_needs_debug_provenance(
++    reader: fs::FileReader,
++    scan: ArchiveScan,
++    archive_path: String,
++    io: std::Io,
++) bool!SystemLinkError {
++    for m in scan.members {
++        if !m.is_objc {
++            continue
++        }
++        // LLVM bitcode debug metadata may not be represented in Mach-O sections.
++        if m.kind == MemberKind.Bitcode {
++            return true
++        }
++        var header = [32]u8.filled(0)
++        if reader.read_exact_at(m.body_off, mut header[0..], io).error != null {
++            return true
++        }
++        let ncmds = usize(u32.from_little_endian(header[16..<20]))
++        let sizeofcmds = u64(u32.from_little_endian(header[20..<24]))
++        if m.body_size < 32 || sizeofcmds > m.body_size - 32 {
++            return true
++        }
++        if try macho_stream_large_cmds_has_objc_metadata(
++            reader,
++            m.body_off + 32,
++            ncmds,
++            sizeofcmds,
++            archive_path,
++            String.over(m.name),
++            true,
++            io,
++        ) {
++            return true
++        }
++    }
++    return false
 +}
 +
 +fn absolutize_path(raw: String, io: std::Io) String {
@@ -1411,11 +1586,15 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +// R8-03 Case B + OPT-22: Streams only the Objective-C members of a mixed archive
 +// into a content-addressed persistent cache path (<cache>/objc-scoped/<sha256>/lib<lib>.a)
 +// using atomic publish_replace so dsymutil/dwarfdump always find the DWARF objects
-+// with 0 target-dir bloat and deduplication across repeated builds.
++// with 0 target-dir bloat and deduplication across repeated builds. Old member-key
++// cache entries are no longer consulted; ordinary cache cleanup may remove them.
 +fn stage_cached_objc_archive(
 +    archive_path: String,
 +    lib: String,
++    reader: fs::FileReader,
++    before: fs::FileSnapshot,
 +    scan: ArchiveScan,
++    fresh: bool,
 +    env: []String,
 +    scratch: String,
 +    index: usize,
@@ -1428,21 +1607,9 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            text: "error[c-lib]: Objective-C member headers in `${archive_path}` exceed BSD archive header limits\n",
 +        }
 +    }
-+    let opened: fs::FileReader!std::IoError = fs::FileReader.open(archive_path, io)
-+    if opened.error != null {
-+        return SystemLinkError.Diagnostic{
-+            text: "error[c-lib]: cannot reopen static archive `${archive_path}` for Objective-C extraction (${opened.error})\n",
-+        }
-+    }
-+    let reader: fs::FileReader = own opened
++    try require_archive_snapshot(reader, archive_path, before, io)
 +    var buf = [STREAM_CHUNK_BYTES]u8.filled(0)
-+    let digest_res: String!std::IoError = hash_scoped_objc_members(
-+        reader,
-+        lib,
-+        scan,
-+        mut buf[0..],
-+        io,
-+    )
++    let digest_res: String!std::IoError = hash_scoped_objc_members(reader, scan, mut buf[0..], io)
 +    if digest_res.error != null {
 +        return SystemLinkError.Diagnostic{
 +            text: "error[c-lib]: I/O error hashing Objective-C members of `${archive_path}` (${digest_res.error})\n",
@@ -1459,13 +1626,17 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            if opened_dir.error == null {
 +                let dir: fs::Dir = own opened_dir
 +                let final_path = "${entry_dir}/${target_name}"
-+                let existing: ?fs::Stat!std::IoError = fs::stat(final_path, io)
 +                if (
-+                    existing.error == null
-+                    && existing != null
-+                    && existing.kind == fs::Kind.File
-+                    && existing.size == expected_size
++                    !fresh
++                    && scoped_archive_matches(
++                        final_path,
++                        expected_size,
++                        digest_hex,
++                        mut buf[0..],
++                        io,
++                    )
 +                ) {
++                    try require_archive_snapshot(reader, archive_path, before, io)
 +                    return final_path
 +                }
 +                var entropy = [16]u8.filled(0)
@@ -1477,7 +1648,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                        text: "error[c-lib]: cannot create scoped Objective-C cache file in `${entry_dir}` (${created.error})\n",
 +                    }
 +                }
-+                let wrote: !std::IoError = write_scoped_archive_stream(
++                let wrote: String!std::IoError = write_scoped_archive_stream(
 +                    own created,
 +                    reader,
 +                    scan,
@@ -1488,6 +1659,18 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                    if dir.remove_file(stage, io).error != null {}
 +                    return SystemLinkError.Diagnostic{
 +                        text: "error[c-lib]: failed writing scoped Objective-C archive for `${lib}` (${wrote.error})\n",
++                    }
++                }
++                let stable: !SystemLinkError = require_archive_snapshot(
++                    reader,
++                    archive_path,
++                    before,
++                    io,
++                )
++                if wrote != digest_hex || stable.error != null {
++                    if dir.remove_file(stage, io).error != null {}
++                    return SystemLinkError.Diagnostic{
++                        text: "error[c-lib]: source archive `${archive_path}` changed while writing scoped Objective-C archive; retry after its build is complete\n",
 +                    }
 +                }
 +                let pub_res: !std::IoError = dir.publish_replace(stage, dir, target_name, io)
@@ -1502,7 +1685,13 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        }
 +    }
 +
-+    // Fallback when no persistent cache directory is available: stage in scratch.
++    // Scratch staging is safe only when the selected objects have no debug
++    // references to preserve. Otherwise returning success would break dsymutil.
++    if try scoped_archive_needs_debug_provenance(reader, scan, archive_path, io) {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: no writable persistent Objective-C archive cache for `${lib}`; set XDG_CACHE_HOME to a writable persistent directory to preserve external debug objects\n",
++        }
++    }
 +    let base: String
 +    if scratch.len() == 0 {
 +        base = "."
@@ -1539,7 +1728,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +            text: "error[c-lib]: cannot create scoped Objective-C archive `${scoped_path}` (${created.error})\n",
 +        }
 +    }
-+    let wrote: !std::IoError = write_scoped_archive_stream(
++    let wrote: String!std::IoError = write_scoped_archive_stream(
 +        own created,
 +        reader,
 +        scan,
@@ -1549,6 +1738,12 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    if wrote.error != null {
 +        return SystemLinkError.Diagnostic{
 +            text: "error[c-lib]: failed writing scoped Objective-C archive `${scoped_path}` (${wrote.error})\n",
++        }
++    }
++    try require_archive_snapshot(reader, archive_path, before, io)
++    if wrote != digest_hex {
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: source archive `${archive_path}` changed while writing scoped Objective-C archive\n",
 +        }
 +    }
 +    return scoped_path
@@ -2182,6 +2377,10 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    if ld_words == null {
 +        return null
 +    }
++    return macos_link_search_from_words(ld_words, io)
++}
++
++fn macos_link_search_from_words(ld_words: []String, io: std::Io) MacosLinkSearch {
 +    var dirs = List<String>.new()
 +    var dylibs_first = false
 +    var syslibroots = List<String>.new()
@@ -2212,10 +2411,245 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    }
 +}
 +
++// Clang -v prints the actual linker command in mixed quoted/unquoted form.
++// Unlike -###, it does not quote every token. Reject an unterminated shell
++// quote or escape instead of allowing an ambiguous printed argument list.
++fn verbose_link_line_is_balanced(line: String) bool {
++    var quote_char: u8 = 0
++    var escaped = false
++    for ch in line.bytes() {
++        if escaped {
++            escaped = false
++            continue
++        }
++        if ch == '\\' && quote_char != '\'' {
++            escaped = true
++            continue
++        }
++        if quote_char != 0 {
++            if ch == quote_char {
++                quote_char = 0
++            }
++        } else if ch == '"' || ch == '\'' {
++            quote_char = ch
++        }
++    }
++    return quote_char == 0 && !escaped
++}
++
++// Verify this was the command for OUR intentionally stopped probe, not some
++// other linker invocation or arbitrary diagnostic emitted by a wrapper.
++fn verbose_probe_args_match(
++    args: []String,
++    output: String,
++    marker: String,
++    ordered: []String,
++) bool {
++    var seen_output: usize = 0
++    var seen_marker: usize = 0
++    var libs = List<String>.new()
++    var i: usize = 0
++    for i < args.len() {
++        let arg: String = args[i]
++        i += 1
++        if arg == marker {
++            seen_marker += 1
++        } else if arg == "-o" {
++            if i >= args.len() || args[i] != output {
++                return false
++            }
++            seen_output += 1
++            i += 1
++        } else if arg == "-l" {
++            if i >= args.len() {
++                return false
++            }
++            if ordered.contains(args[i]) {
++                libs->push(args[i].clone())
++            }
++            i += 1
++        } else if arg == "-L" || arg == "-syslibroot" || arg == "-force_load" {
++            if i >= args.len() {
++                return false
++            }
++            i += 1
++        } else {
++            let skip: usize = ld64_extra_arg_count(arg)
++            if skip > args.len() - i {
++                return false
++            }
++            if skip == 0 && arg.starts_with("-l") && arg.len() > 2 {
++                let lib: String = arg[2..]
++                if ordered.contains(lib) {
++                    libs->push(lib.clone())
++                }
++            }
++            i += skip
++        }
++    }
++    if seen_output != 1 || seen_marker != 1 {
++        return false
++    }
++    // Ignore unrelated driver-injected libraries; the requested names must
++    // occur in precisely the same order and multiplicity. A duplicate
++    // requested name added by a wrapper is ambiguous here, so fail closed.
++    return libs == ordered
++}
++
++fn verified_verbose_link_words(
++    plan: String,
++    output: String,
++    marker: String,
++    ordered: []String,
++) ?List<String> {
++    var ld_words: ?List<String> = null
++    var refused = false
++    for line in plan.split("\n") {
++        let trimmed: String = line.trim()
++        if (
++            trimmed == "ld: unknown options: ${marker}"
++            || trimmed == "ld: unknown option: ${marker}"
++            || trimmed == "ld64.lld: error: unknown argument '${marker}'"
++        ) {
++            if refused {
++                return null
++            }
++            refused = true
++            continue
++        }
++        let words: List<String> = tokenize_response_file(line)
++        if words.len() < 2 || !is_apple_ld_path(words[0]) {
++            continue
++        }
++        if (
++            ld_words != null
++            || !path::is_absolute(words[0])
++            || !verbose_link_line_is_balanced(line)
++            || words_have_response_file(words)
++            || !verbose_probe_args_match(words[1..], output, marker, ordered)
++        ) {
++            return null
++        }
++        ld_words = own words
++    }
++    if !refused {
++        return null
++    }
++    return ld_words
++}
++
++// Some real compiler launchers reject dry-run (-###) while forwarding -v.
++// In that case run one more driver process with a unique, deliberately unknown
++// linker option. Apple ld rejects it before producing output, while clang -v
++// emits the ACTUAL linker argv including wrapper-added -L and native flags.
++// No duplicate full link, script inspection, guessed precedence or global
++// -ObjC. If the launcher hides both plans, refuses the probe in another way,
++// or alters the probe command ambiguously, keep the fail-closed boundary.
++// CC remains a user-configured executable: the probe is not a sandbox for
++// arbitrary wrapper side effects. As with -### it must preserve ordinary
++// semantic link arguments when accepting observation flags.
++fn (flags: Flags).probe_verbose_wrapper_cc_search(
++    env: []String,
++    ordered: []String,
++    probe_object: String,
++    native_prefix: []String,
++    frameworks: []String,
++    io: std::Io,
++) ?MacosLinkSearch {
++    let made: host::Temp!std::IoError = host::Temp.make(env, "kova-objc-search", io)
++    if made.error != null {
++        return null
++    }
++    let probe: host::Temp = own made
++    let output = "${probe.path}/link-probe"
++    let marker = "-kova-probe-stop-${path::basename(probe.path)}"
++    var argv = List<String>.new()
++    if native_prefix.len() != 0 {
++        var i: usize = 0
++        var output_count: usize = 0
++        for i < native_prefix.len() {
++            let word: String = native_prefix[i]
++            argv->push(word.clone())
++            i += 1
++            if word == "-o" {
++                if i >= native_prefix.len() {
++                    (own probe).finish(io)
++                    return null
++                }
++                output_count += 1
++                argv->push(output.clone())
++                i += 1
++            }
++        }
++        if output_count != 1 {
++            (own probe).finish(io)
++            return null
++        }
++    } else {
++        // Unit-level argument inspection may not have a native link prefix.
++        argv = flags.cc.clone()
++        target::append_c_flags(mut argv, flags.machine)
++        argv->append(["-o", output.clone()])
++        var used_obj = false
++        if probe_object.len() != 0 {
++            let st: ?fs::Stat!std::IoError = fs::stat(probe_object, io)
++            if st.error == null && st != null && st.kind == fs::Kind.File {
++                argv->push(probe_object.clone())
++                used_obj = true
++            }
++        }
++        if !used_obj {
++            argv->append(["-x", "c", "/dev/null", "-x", "none"])
++        }
++    }
++    argv->append(["-v", "-Xlinker", marker.clone()])
++    for lib in ordered {
++        argv->push("-l${lib}")
++    }
++    for framework in frameworks {
++        argv->append(["-framework", framework.clone()])
++    }
++    var env_list = List<String>.new()
++    for e in env {
++        env_list->push(e.clone())
++    }
++    let run: host::RunResult!host::RunError = host::run_tool(
++        argv,
++        host::RunOptions{ env: env_list, test_timeout: 10, .. },
++        io,
++    )
++    var ld_words: ?List<String> = null
++    if run.error == null {
++        match run.term {
++            host::Term.Exited => {
++                if run.term.code != 0 {
++                    let st: ?fs::Stat!std::IoError = fs::lstat(output, io)
++                    if st.error == null && st == null {
++                        ld_words = verified_verbose_link_words(
++                            String.over(run.stderr),
++                            output,
++                            marker,
++                            ordered,
++                        )
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++    (own probe).finish(io)
++    if ld_words == null {
++        return null
++    }
++    return macos_link_search_from_words(ld_words, io)
++}
++
 +fn (flags: Flags).resolve_macos_link_search(
 +    env: []String,
 +    ordered: []String,
 +    probe_object: String,
++    native_prefix: []String,
++    frameworks: []String,
 +    io: std::Io,
 +) MacosLinkSearch {
 +    let standard_cc: bool = flags.is_standard_apple_cc(env, io)
@@ -2231,6 +2665,19 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        return probed
 +    }
 +    var fallback: MacosLinkSearch = flags.parse_driver_macos_search(env, io)
++    if !standard_cc && !fallback.has_objc_flag && !fallback.has_all_load {
++        let verbose: ?MacosLinkSearch = flags.probe_verbose_wrapper_cc_search(
++            env,
++            ordered,
++            probe_object,
++            native_prefix,
++            frameworks,
++            io,
++        )
++        if verbose != null {
++            return verbose
++        }
++    }
 +    fallback.opaque_wrapper = !standard_cc
 +    return fallback
 +}
@@ -2358,8 +2805,8 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +//     (R7-04) so duplicate `-force_load` flags are never emitted.
 +//   - Expands `@response_file` arguments (both via Clang `-###` and in-process
 +//     GNU/Clang tokenization, R8-02) and runs scoped resolution even through
-+//     opaque wrappers that reject `-###` (R7-03), failing closed if an explicit
-+//     `objc_libs` archive cannot be located in visible search paths.
++//     wrappers forwarding `-###`, or a verified actual verbose early-stop
++//     command (R7-03). Reject unprovable library precedence instead of guessing.
 +//   - Scans EVERY archive in `ordered` (`libraries` + `objc_libs`) independently
 +//     for BOTH Objective-C classes and categories (R7-01) across 64-bit Mach-O
 +//     and LLVM Full/ThinLTO bitcode members (R8-01) via streaming header reads
@@ -2379,20 +2826,61 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +    temp_dirs: mut List<String>,
 +    io: std::Io,
 +) !SystemLinkError {
++    try append_macos_libraries_with_frameworks(
++        mut argv,
++        libraries,
++        objc_libs,
++        [],
++        flags,
++        env,
++        scratch,
++        probe_object,
++        mut temp_dirs,
++        io,
++    )
++}
++
++pub fn append_macos_libraries_with_frameworks(
++    argv: mut List<String>,
++    libraries: []String,
++    objc_libs: []String,
++    frameworks: []String,
++    flags: Flags,
++    env: []String,
++    scratch: String,
++    probe_object: String,
++    temp_dirs: mut List<String>,
++    io: std::Io,
++) !SystemLinkError {
 +    let ordered: List<String> = ordered_macos_libraries(libraries, objc_libs)
 +    if ordered.len() == 0 {
 +        return
 +    }
-+    let search: MacosLinkSearch = flags.resolve_macos_link_search(env, ordered, probe_object, io)
++    let search: MacosLinkSearch = flags.resolve_macos_link_search(
++        env,
++        ordered,
++        probe_object,
++        argv,
++        frameworks,
++        io,
++    )
 +    if search.has_objc_flag || search.has_all_load {
 +        for lib in ordered {
 +            argv->push("-l${lib}")
 +        }
 +        return
 +    }
++    if search.opaque_wrapper {
++        // Hidden search paths may select a different archive even when a visible
++        // candidate is plain C. Without the driver's plan there is no way to
++        // distinguish that case from a safe visible-only wrapper.
++        let driver: String = flags.cc[0]
++        return SystemLinkError.Diagnostic{
++            text: "error[c-lib]: cannot determine native library precedence through C driver `${driver}` (no authoritative -### or verified -v link plan); use a clang-compatible wrapper forwarding either, or explicitly select native loading flags if appropriate\n",
++        }
++    }
 +    let effective_dirs: List<String> = search.effective_macos_search_dirs(io)
 +    for idx, lib in ordered {
-+        let explicit_objc: bool = objc_libs.contains(lib)
 +        let resolved: MacosLibKind = resolve_macos_library(lib, search, effective_dirs, io)
 +        match resolved {
 +            MacosLibKind.Archive => {
@@ -2400,7 +2888,16 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                    argv->push("-l${lib}")
 +                    continue
 +                }
-+                let scan: ArchiveScan = try scan_archive_file(resolved.path, env, io)
++                let reader: fs::FileReader = try open_archive_reader(resolved.path, io)
++                let before: fs::FileSnapshot = try archive_snapshot(reader, resolved.path, io)
++                let scan: ArchiveScan = try scan_archive_file(
++                    reader,
++                    before,
++                    resolved.path,
++                    env,
++                    io,
++                )
++                try require_archive_snapshot(reader, resolved.path, before, io)
 +                if scan.objc_count == 0 {
 +                    argv->push("-l${lib}")
 +                } else if scan.objc_count == scan.total_objects {
@@ -2409,7 +2906,10 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                    let staged: String = try stage_cached_objc_archive(
 +                        resolved.path,
 +                        lib,
++                        reader,
++                        before,
 +                        scan,
++                        flags.fresh,
 +                        env,
 +                        scratch,
 +                        idx,
@@ -2421,20 +2921,7 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +                }
 +            }
 +            MacosLibKind.Dynamic => argv->push("-l${lib}")
-+            MacosLibKind.NotFound => {
-+                if search.opaque_wrapper && explicit_objc {
-+                    let driver: String
-+                    if flags.cc.len() != 0 {
-+                        driver = flags.cc[0]
-+                    } else {
-+                        driver = "cc"
-+                    }
-+                    return SystemLinkError.Diagnostic{
-+                        text: "error[c-lib]: cannot locate `[c] objc_libs` archive `${lib}` through opaque C driver `${driver}` (the driver did not respond to `-###` and `lib${lib}.a` was not found in visible `-L`/`LIBRARY_PATH` search paths): pass its search directory via `-L` or `LIBRARY_PATH`, or use a clang-compatible driver that supports `-###`\n",
-+                    }
-+                }
-+                argv->push("-l${lib}")
-+            }
++            MacosLibKind.NotFound => argv->push("-l${lib}")
 +        }
 +    }
 +}
@@ -2453,11 +2940,19 @@ diff -ruN a/src/c_build/apple_link.kova b/src/c_build/apple_link.kova
 +        }
 +    }
 +    return out
- }
++}
 diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
 --- a/src/c_build/compile.kova	2026-12-28 01:21:47
 +++ b/src/c_build/compile.kova	2026-12-29 09:43:54
-@@ -109,6 +109,9 @@
+@@ -35,6 +35,7 @@
+     pub windows: ?List<String> = null,
+     pub cross: ?Cross = null,
+     pub release: bool,
++    pub fresh: bool = false,
+     pub sanitizer: core::Sanitizer = core::Sanitizer.None,
+     pub library: bool = false,
+ }
+@@ -109,6 +110,9 @@
      var words = List<String>.new()
      target::append_c_flags(mut words, prefix)
      target::append_c_flags(mut words, source.flags)
@@ -2467,7 +2962,7 @@ diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
      words->push("-w")
      // Apple's linker leaves debug information in the objects, gone when the build ends, and
      // records the directory each was compiled in: for these, the build's temporary one.
-@@ -403,6 +406,7 @@
+@@ -403,6 +407,7 @@
      if (
          (
              source.path.ends_with(".c")
@@ -2475,7 +2970,7 @@ diff -ruN a/src/c_build/compile.kova b/src/c_build/compile.kova
              || (batch.evidence.enabled && source.in_std && source.path.ends_with(".S"))
          )
          && !source.path.starts_with("@")
-@@ -911,8 +915,11 @@
+@@ -911,8 +916,11 @@
      if stamp.error != null {
          return null
      }
@@ -2675,7 +3170,7 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
  }
  
  // Cold native link for a single package without C headers or Kova C exports.
-@@ -88,6 +97,8 @@
+@@ -88,11 +97,23 @@
          manifest.requires.len() != 0
          || manifest.c.sources.len() != program.inputs.package_objects.len()
          || manifest.c.libs.len() != program.libraries.len()
@@ -2684,10 +3179,11 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
      ) {
          return SystemLinkError.Unsupported
      }
-@@ -96,6 +107,16 @@
-             return SystemLinkError.Unsupported
-         }
-     }
+     for i, lib in manifest.c.libs {
+         if lib.value != program.libraries[i] {
++            return SystemLinkError.Unsupported
++        }
++    }
 +    for i, ol in manifest.c.objc_libs {
 +        if ol.value != program.objc_libs[i] {
 +            return SystemLinkError.Unsupported
@@ -2695,13 +3191,10 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +    }
 +    for i, fw in manifest.c.frameworks {
 +        if fw.value != program.frameworks[i] {
-+            return SystemLinkError.Unsupported
-+        }
-+    }
-     let header: ?fs::Stat!std::IoError = fs::lstat(package::join(manifest.dir, "c.h"), io)
-     if header.error != null {
-         return SystemLinkError.File{ why: header.error }
-@@ -154,7 +175,12 @@
+             return SystemLinkError.Unsupported
+         }
+     }
+@@ -154,11 +175,26 @@
      io: std::Io,
  ) host::RunResult!SystemLinkError {
      try check_native_c_route(machine, flags, false)
@@ -2715,10 +3208,10 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
          return SystemLinkError.Unsupported
      }
      for i, lib in origins.c.libs {
-@@ -162,6 +188,16 @@
-             return SystemLinkError.Unsupported
-         }
-     }
+         if lib.name != program.libraries[i] {
++            return SystemLinkError.Unsupported
++        }
++    }
 +    for i, ol in origins.c.objc_libs {
 +        if ol.name != program.objc_libs[i] {
 +            return SystemLinkError.Unsupported
@@ -2726,12 +3219,9 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +    }
 +    for i, fw in origins.c.frameworks {
 +        if fw.name != program.frameworks[i] {
-+            return SystemLinkError.Unsupported
-+        }
-+    }
-     var definitions = Map<String, Definitions>.new()
-     let object: List<u8> = try program.inputs.preflight_object(
-         origins,
+             return SystemLinkError.Unsupported
+         }
+     }
 @@ -174,7 +210,8 @@
          mut definitions,
          io,
@@ -2864,13 +3354,10 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
                  argv->push("-Wl,-why_load")
              }
          }
-@@ -476,13 +548,20 @@
+@@ -476,20 +548,90 @@
      argv->append([program.kova_object.clone(), program.inputs.runtime.clone()])
      target::append_c_flags(mut argv, program.inputs.package_objects)
      argv->append(std_link_paths(program.inputs.std_objects))
--    if other != null && !other.page {
--        target::append_c_flags(mut argv, other.archives)
--        return argv
 +    return argv
 +}
 +
@@ -2884,17 +3371,14 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +            argv->push("-framework")
 +            argv->push(framework.clone())
 +        }
-     }
--    for library in program.libraries {
--        argv->push("-l${library}")
--    }
-     if flags.windows != null {
-         append_windows_libraries(mut argv, flags.windows)
-     }
-@@ -490,6 +569,68 @@
-     if machine.os == target::Os.Linux {
-         argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
-     }
++    }
++    if flags.windows != null {
++        append_windows_libraries(mut argv, flags.windows)
++    }
++    // Apple's driver already links the math functions in libSystem.
++    if machine.os == target::Os.Linux {
++        argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
++    }
 +}
 +
 +fn (program: SystemProgram).system_words(
@@ -2905,10 +3389,20 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +) List<String> {
 +    var argv: List<String> = program.system_words_prefix(machine, flags, fragments, names)
 +    let other: ?Cross = flags.cross
-+    if other != null && !other.page {
-+        target::append_c_flags(mut argv, other.archives)
-+        return argv
-+    }
+     if other != null && !other.page {
+         target::append_c_flags(mut argv, other.archives)
+         return argv
+     }
+-    for library in program.libraries {
+-        argv->push("-l${library}")
+-    }
+-    if flags.windows != null {
+-        append_windows_libraries(mut argv, flags.windows)
+-    }
+-    // Apple's driver already links the math functions in libSystem.
+-    if machine.os == target::Os.Linux {
+-        argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+-    }
 +    if machine.os == target::Os.Macos {
 +        let ordered: List<String> = ordered_macos_libraries(program.libraries, program.objc_libs)
 +        for library in ordered {
@@ -2940,10 +3434,11 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
 +        return argv
 +    }
 +    if machine.os == target::Os.Macos {
-+        try append_macos_libraries(
++        try append_macos_libraries_with_frameworks(
 +            mut argv,
 +            program.libraries,
 +            program.objc_libs,
++            program.frameworks,
 +            flags,
 +            env,
 +            scratch,
@@ -2961,8 +3456,8 @@ diff -ruN a/src/c_build/system_link.kova b/src/c_build/system_link.kova
  }
  
 diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kova
---- a/src/c_build/system_link.test.kova	2026-12-28 01:21:47
-+++ b/src/c_build/system_link.test.kova	2026-12-29 11:05:30
+--- a/src/c_build/system_link.test.kova
++++ b/src/c_build/system_link.test.kova
 @@ -5,6 +5,7 @@
  import kova_compiler::host
  import kova_compiler::image
@@ -2979,12 +3474,10 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
      }
      let fragments = image::Packet<image::Image>.new(image::Image.new())
      let names = link::ObjectNames.new()
-@@ -224,5 +226,765 @@
-             testing::expect(other.std_archive(own_sources, io) == null)
-         }
+@@ -226,3 +228,977 @@
      }
-+    try fs::remove_tree(dir, io)
-+}
+     try fs::remove_tree(dir, io)
+ }
 +
 +test "macOS system link passes -framework flags and non-Apple targets reject ObjC and frameworks" {
 +    let t: target::Target = target::MACOS_ARM64
@@ -3608,8 +4101,8 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    // 9. R4-02, R7-03, R5-01 wrapper CC:
 +    //    - forward wrapper (-L d2 ahead of LIBRARY_PATH=d1) picks dylib
 +    //    - inverse wrapper (-L d1 ahead of LIBRARY_PATH=d2) extracts scoped ObjC archive
-+    //    - opaque wrapper without -### still scopes visible LIBRARY_PATH archives (no global -Wl,-ObjC!)
-+    //      and fails closed when explicit objc_libs cannot be resolved!
++    //    - wrappers hiding both -### and the verified -v plan fail closed,
++    //      even with visible paths; the real native wrapper suite exercises -v fallback.
 +    if host::running_target().os == target::Os.Macos {
 +        let wrap_fwd = "${dir}/wrap_fwd.sh"
 +        let wrap_inv = "${dir}/wrap_inv.sh"
@@ -3686,11 +4179,11 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +            expect_scoped_force_load(argv_inv, "split", io)
 +        }
 +
-+        // R7-03: Opaque wrapper without -### still scopes visible LIBRARY_PATH=d1 archives
-+        // cleanly without ever emitting global -Wl,-ObjC!
++        // R7-03: Even visible paths are not authoritative through a wrapper
++        // that hides the link plan: hidden -L may select another archive.
 +        for ol_list in [List<String>.new(), List<String>.from(["split"])] {
 +            var argv_op_ok = List<String>.new()
-+            try append_macos_libraries(
++            let op_visible_res: !SystemLinkError = append_macos_libraries(
 +                mut argv_op_ok,
 +                ["split"],
 +                ol_list,
@@ -3701,8 +4194,29 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +                mut temp,
 +                io,
 +            )
-+            expect_scoped_force_load(argv_op_ok, "split", io)
++            testing::expect(op_visible_res.error != null)
++            testing::expect(argv_op_ok.len() == 0)
 +        }
++
++        let op_native = Flags{
++            cc: List<String>.from([wrap_opaque.clone(), "-Wl,-ObjC"]),
++            machine: native_flags(t),
++            release: true,
++            ..
++        }
++        var argv_op_native = List<String>.new()
++        try append_macos_libraries(
++            mut argv_op_native,
++            ["split"],
++            [],
++            op_native,
++            env_wrap_d1,
++            scratch,
++            "",
++            mut temp,
++            io,
++        )
++        testing::expect(argv_op_native == ["-lsplit"])
 +
 +        // R5-01 + R7-03: Opaque wrapper + unresolvable explicit objc_libs fails closed
 +        // (never falls back to global -Wl,-ObjC!).
@@ -3743,8 +4257,201 @@ diff -ruN a/src/c_build/system_link.test.kova b/src/c_build/system_link.test.kov
 +    testing::expect(
 +        sw_slice.ends_with(["-lmixed", "-lc++", "-lextra_objc", "-framework", "Foundation"]),
 +    )
-     try fs::remove_tree(dir, io)
- }
++    try fs::remove_tree(dir, io)
++}
++
++fn overwrite_scoped_fixture(path: String, data: []u8, io: std::Io) !std::IoError {
++    var out: fs::FileWriter = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
++    try out->write(data, io)
++}
++
++test "R9-01: scoped archive content is verified, no-cache regenerates, and source snapshots are stable" (
++    io: std::Io,
++) {
++    let dir: String = try fs::mkdtemp(io)
++    let root = "${dir}/cache"
++    let scratch = "${dir}/scratch"
++    try fs::mkdir(root, io)
++    try fs::mkdir(scratch, io)
++    let source = "${dir}/libmixed.a"
++    let cat: List<u8> = synthetic_macho_object("__objc_catlist", "__DATA_CONST")
++    let plain: List<u8> = synthetic_macho_object("__text", "__TEXT")
++    var archive = List<u8>.new()
++    archive->append("!<arch>\n")
++    // This name is not a BSD symbol index, despite its prefix.
++    synthetic_ar_append(mut archive, "__.SYMDEF_cat.o", cat)
++    synthetic_ar_append(mut archive, "unused_c.o", plain)
++    try write_link_input(source, archive, io)
++    let reader: fs::FileReader = try open_archive_reader(source, io)
++    let snapshot: fs::FileSnapshot = try archive_snapshot(reader, source, io)
++    let scan: ArchiveScan = try scan_archive_file(reader, snapshot, source, [], io)
++    testing::expect(scan.objc_count == 1 && scan.total_objects == 2)
++    let env = List<String>.from(["XDG_CACHE_HOME=${root}"])
++    var temp = List<String>.new()
++    let scoped: String = try stage_cached_objc_archive(
++        source,
++        "mixed",
++        reader,
++        snapshot,
++        scan,
++        false,
++        env,
++        scratch,
++        0,
++        mut temp,
++        io,
++    )
++    let clean: String = try package::read_file(scoped, io)
++    let clean_reader: fs::FileReader = try fs::FileReader.open(scoped, io)
++    let clean_stamp: fs::FileSnapshot = try clean_reader.snapshot(io)
++
++    // Verify ordinary prefixed name survives the generic archive iterator too.
++    var iter: link::Members = try link::Members.of(clean.bytes())
++    let member: ?link::ArMember = try iter->next(clean.bytes())
++    testing::expect(member != null)
++    if member != null {
++        testing::expect(
++            String.over(clean.bytes()[member.name_start..<(member.name_start + member.name_len)])
++            == "__.SYMDEF_cat.o",
++        )
++    }
++
++    var bad: List<u8> = List<u8>.from(clean.bytes())
++    bad[bad.len() - 1] = 'x'
++    try overwrite_scoped_fixture(scoped, bad, io)
++    let warm: String = try stage_cached_objc_archive(
++        source,
++        "mixed",
++        reader,
++        snapshot,
++        scan,
++        false,
++        env,
++        scratch,
++        0,
++        mut temp,
++        io,
++    )
++    testing::expect(warm == scoped && (try package::read_file(warm, io)) == clean)
++    let warm_reader: fs::FileReader = try fs::FileReader.open(warm, io)
++    let warm_stamp: fs::FileSnapshot = try warm_reader.snapshot(io)
++    testing::expect(warm_stamp.identity != clean_stamp.identity)
++    let fresh_path: String = try stage_cached_objc_archive(
++        source,
++        "mixed",
++        reader,
++        snapshot,
++        scan,
++        true,
++        env,
++        scratch,
++        0,
++        mut temp,
++        io,
++    )
++    let fresh_reader: fs::FileReader = try fs::FileReader.open(fresh_path, io)
++    let fresh_stamp: fs::FileSnapshot = try fresh_reader.snapshot(io)
++    testing::expect(fresh_path == scoped && (try package::read_file(fresh_path, io)) == clean)
++    testing::expect(fresh_stamp.identity != warm_stamp.identity)
++
++    // Existing non-debug scratch fallback still works and remains temporary.
++    let blocked = "${dir}/not-a-directory"
++    try write_link_input(blocked, "file", io)
++    let blocked_env = List<String>.from(["XDG_CACHE_HOME=${blocked}"])
++    let fallback: String = try stage_cached_objc_archive(
++        source,
++        "mixed",
++        reader,
++        snapshot,
++        scan,
++        true,
++        blocked_env,
++        scratch,
++        0,
++        mut temp,
++        io,
++    )
++    testing::expect(
++        fallback.starts_with(scratch) && (try package::read_file(fallback, io)) == clean,
++    )
++    cleanup_macos_objc_temp(temp, io)
++
++    // Deterministic replacement between scan and staging, even with equal size
++    // and saved mtime. The reader still sees its original inode, but the
++    // filename now points to another one: the operation must fail before use.
++    let next = "${dir}/next.a"
++    try write_link_input(next, archive, io)
++    try fs::set_mtime(next, snapshot.mtime, io)
++    try fs::rename(next, source, io)
++    let changed: String!SystemLinkError = stage_cached_objc_archive(
++        source,
++        "mixed",
++        reader,
++        snapshot,
++        scan,
++        false,
++        env,
++        scratch,
++        0,
++        mut temp,
++        io,
++    )
++    testing::expect(changed.error != null)
++    try fs::remove_tree(dir, io)
++}
++
++test "R7-03: verified verbose linker probe rejects incomplete and ambiguous plans" {
++    let output = "/private/tmp/kova owned/probe"
++    let marker = "-kova-probe-stop-test"
++    let command = " \"/usr/bin/ld\" -arch arm64 -o \"${output}\" \"-L/hidden with space\" -L/visible ${marker} -lfoo"
++    let rejection = "ld: unknown options: ${marker} "
++    let valid: ?List<String> = verified_verbose_link_words(
++        "${command}\n${rejection}\n",
++        output,
++        marker,
++        ["foo"],
++    )
++    testing::expect(valid != null)
++    if valid != null {
++        testing::expect(valid.contains("-L/hidden with space"))
++        testing::expect(valid.contains("-L/visible"))
++    }
++    for bad in [
++        command.clone(),
++        "${command}\n${command}\n${rejection}\n",
++        "${command} ${marker}\n${rejection}\n",
++        "${command} -o /another/output\n${rejection}\n",
++        "${command} @args.rsp\n${rejection}\n",
++        "${command} \"unfinished\n${rejection}\n",
++        "${command}\nld: unrelated failure\n",
++    ] {
++        testing::expect(verified_verbose_link_words(bad, output, marker, ["foo"]) == null)
++    }
++    testing::expect(
++        verified_verbose_link_words("${command}\n${rejection}", output, marker, ["foo", "missing"])
++        == null,
++    )
++
++    // The projected requested names retain order and exact multiplicity;
++    // unrelated default libraries are not part of that comparison.
++    let ordered_plan = "${command} -lSystem -l bar\n${rejection}"
++    testing::expect(
++        verified_verbose_link_words(ordered_plan, output, marker, ["foo", "bar"]) != null,
++    )
++    testing::expect(
++        verified_verbose_link_words(ordered_plan, output, marker, ["bar", "foo"]) == null,
++    )
++    for repeated in ["-lfoo -lbar", "-lbar -lfoo", "-lbar -lbar"] {
++        testing::expect(
++            verified_verbose_link_words(
++                "${command} ${repeated}\n${rejection}",
++                output,
++                marker,
++                ["foo", "bar"],
++            ) == null,
++        )
++    }
++}
 diff -ruN a/src/c_build/text_objects.kova b/src/c_build/text_objects.kova
 --- a/src/c_build/text_objects.kova	2026-12-28 01:21:47
 +++ b/src/c_build/text_objects.kova	2026-12-29 09:43:54
@@ -3893,58 +4600,271 @@ diff -ruN a/src/check_command.kova b/src/check_command.kova
      let marked: bool
      if known != null {
 diff -ruN a/src/checker/check_declarations.kova b/src/checker/check_declarations.kova
---- a/src/checker/check_declarations.kova	2026-12-28 01:21:47
-+++ b/src/checker/check_declarations.kova	2026-12-29 12:07:45
-@@ -22,6 +22,10 @@
+--- a/src/checker/check_declarations.kova
++++ b/src/checker/check_declarations.kova
+@@ -1,5 +1,6 @@
+ //! Admission and usage of types, aliases, and constants in a cold package check.
+ 
++import std
+ import std::mem
+ import kova_compiler::ast
+ import kova_compiler::cells
+@@ -22,6 +23,8 @@
  ) ?tables::CheckGap!tables::RowError {
      let reads: Map<String, SiblingReads> = sibling_reads(mut units)
      var constants = Map<String, tables::ExportSite>.new()
-+    var decl_spans = List<?DeclSpanIndex>.new()
-+    for _ in 0..<units.len() {
-+        decl_spans->push(null)
-+    }
++    // Lazily keep state only when a large sibling reader is actually encountered.
++    var decl_lookups = List<DeclReadLookup>.new()
      for k in 0..<units.len() {
          let u: tables::Unit = units[k]
          var kept = List<usize>.new()
-@@ -32,6 +36,7 @@
+@@ -32,6 +35,7 @@
                  u32(k),
                  units,
                  reads,
-+                mut decl_spans,
++                mut decl_lookups,
                  mut constants,
                  mut cross_constants,
                  mut diags,
-@@ -52,6 +57,8 @@
+@@ -52,6 +56,10 @@
                  retained->push(u.file.decls[i].clone())
              }
              units[k].file.decls = own retained
-+            // Projection mutated `units[k].file.decls`; invalidate any cached spans for unit `k`.
-+            decl_spans[k] = null
++            // Projection changes the declaration order/interval proof and work budget.
++            if k < decl_lookups.len() {
++                decl_lookups[k] = DeclReadLookup{ .. }
++            }
          }
      }
      return null
-@@ -253,6 +260,7 @@
+@@ -253,6 +261,7 @@
      file: u32,
      units: []tables::Unit,
      reads: Map<String, SiblingReads>,
-+    decl_spans: mut List<?DeclSpanIndex>,
++    decl_lookups: mut List<DeclReadLookup>,
      constants: mut Map<String, tables::ExportSite>,
      cross_constants: mut List<CrossConstant>,
      diags: mut diag::DiagnosticList,
-@@ -299,7 +307,7 @@
+@@ -299,7 +308,7 @@
                      },
                  )
              }
 -            sibling_constant_reads(units, reads, file, c, mut cross_constants)
-+            sibling_constant_reads(units, reads, mut decl_spans, file, c, mut cross_constants)
++            sibling_constant_reads(units, reads, mut decl_lookups, file, c, mut cross_constants)
          }
          _ => {}
      }
-@@ -476,11 +484,137 @@
+@@ -476,11 +485,381 @@
      }
  }
  
-+const DECL_SPAN_INDEX_THRESHOLD: usize = 32
++const DECL_READ_ORDER_THRESHOLD: usize = 32
++const DECL_READ_PACKED_PASSES: usize = 8
++
++enum DeclReadKind implements std::Equality {
++    None,
++    Initializer,
++    Body,
++}
++
++enum DeclReadOrder implements std::Equality {
++    Unknown,
++    Ordered,
++    Irregular,
++    Packed,
++}
++
++// Only per-unit state until actual demand justifies more work. After one
++// declaration-list's worth of linear visits, certify the AST for allocation-free
++// binary search. Only truly irregular files with sustained dense reads allocate
++// a packed union of spans.
++struct DeclReadLookup {
++    order: DeclReadOrder = DeclReadOrder.Unknown,
++    visited: usize = 0,
++    span_index: ?DeclSpanIndex = null,
++}
++
++fn decl_source_start(d: ast::Decl) u32 {
++    match d {
++        ast::Decl.Struct => return d.value.start
++        ast::Decl.Enum => return d.value.start
++        ast::Decl.Interface => return d.value.start
++        ast::Decl.Alias => return d.value.start
++        ast::Decl.Const => return d.value.start
++        ast::Decl.Func => return d.value.start
++        ast::Decl.Test => return d.value.start
++        ast::Decl.Builtin => return d.value.start
++    }
++}
++
++// Certify that each nonempty read interval lies in its declaration's
++// [start, next_start) bucket. Do not assume the parser's normal source order:
++// hoisted declarations and recovery can break the invariant. An exact adjacent
++// #also_mut synthetic twin covers the same body, so either duplicate is safe.
++fn decl_reads_ordered(file: ast::File) bool {
++    var previous_start: u32 = 0
++    var previous_end: u32 = 0
++    var previous_open: u32 = 0
++    var previous_body = false
++    for d in file.decls {
++        let start: u32 = decl_source_start(d)
++        if start < previous_end {
++            match d {
++                ast::Decl.Func => {
++                    if (
++                        d.value.synthetic_twin
++                        && previous_body
++                        && start == previous_start
++                        && d.value.open == previous_open
++                        && d.value.end == previous_end
++                    ) {
++                        continue
++                    }
++                }
++                _ => {}
++            }
++            return false
++        }
++        var end: u32 = start
++        previous_body = false
++        match d {
++            ast::Decl.Const => {
++                let value: ast::Expr = file.arena.expr(d.value.value)
++                if value.start < value.end {
++                    if value.start < start {
++                        return false
++                    }
++                    if value.end > end {
++                        end = value.end
++                    }
++                }
++                let written: ?ast::Name = d.value.type_name
++                if written != null {
++                    let type_end: u32 = written.start + u32(written.spelling.size())
++                    if written.start < type_end {
++                        if written.start < start {
++                            return false
++                        }
++                        if type_end > end {
++                            end = type_end
++                        }
++                    }
++                }
++            }
++            ast::Decl.Func => {
++                if d.value.open != 0 && d.value.open < d.value.end {
++                    if d.value.open < start {
++                        return false
++                    }
++                    if d.value.end > end {
++                        end = d.value.end
++                    }
++                    previous_body = true
++                    previous_open = d.value.open
++                }
++            }
++            ast::Decl.Test => {
++                if d.value.open < d.value.end {
++                    if d.value.open < start {
++                        return false
++                    }
++                    if d.value.end > end {
++                        end = d.value.end
++                    }
++                }
++            }
++            _ => {}
++        }
++        previous_start = start
++        previous_end = end
++    }
++    return true
++}
++
++fn declaration_read_kind(file: ast::File, d: ast::Decl, at: u32) DeclReadKind {
++    match d {
++        ast::Decl.Const => {
++            let value: ast::Expr = file.arena.expr(d.value.value)
++            if value.start <= at && at < value.end {
++                return DeclReadKind.Initializer
++            }
++            // An array's length in its type.
++            let written: ?ast::Name = d.value.type_name
++            if (
++                written != null
++                && written.start <= at
++                && at < written.start + u32(written.spelling.size())
++            ) {
++                return DeclReadKind.Initializer
++            }
++        }
++        ast::Decl.Func => {
++            if d.value.open != 0 && d.value.open < at && at < d.value.end {
++                return DeclReadKind.Body
++            }
++        }
++        ast::Decl.Test => {
++            if d.value.open < at && at < d.value.end {
++                return DeclReadKind.Body
++            }
++        }
++        _ => {}
++    }
++    return DeclReadKind.None
++}
++
++fn (lookup: mut DeclReadLookup)->note_decl_read_work(count: usize, visited: usize) {
++    var limit: usize = count
++    if lookup.order == DeclReadOrder.Irregular {
++        if count <= DECL_READ_ORDER_THRESHOLD || count > usize.MAX / DECL_READ_PACKED_PASSES {
++            return
++        }
++        limit = count * DECL_READ_PACKED_PASSES
++    }
++    if lookup.visited < limit {
++        // Saturate at the demand threshold rather than counting unbounded reads.
++        if visited >= limit - lookup.visited {
++            lookup.visited = limit
++        } else {
++            lookup.visited += visited
++        }
++    }
++}
++
++fn linear_decl_read(file: ast::File, at: u32, lookup: mut DeclReadLookup) DeclReadKind {
++    var kind = DeclReadKind.None
++    for i, d in file.decls {
++        let here: DeclReadKind = declaration_read_kind(file, d, at)
++        if here == DeclReadKind.Initializer {
++            lookup->note_decl_read_work(file.decls.len(), i + 1)
++            return here
++        }
++        // On irregular ASTs keep looking for a constant initializer, which takes
++        // precedence over body spans even if they overlap.
++        if here == DeclReadKind.Body {
++            kind = here
++        }
++    }
++    lookup->note_decl_read_work(file.decls.len(), file.decls.len())
++    return kind
++}
++
++fn ordered_decl_read(file: ast::File, at: u32) DeclReadKind {
++    var lo: usize = 0
++    var hi: usize = file.decls.len()
++    for lo < hi {
++        let mid: usize = lo + (hi - lo) / 2
++        if decl_source_start(file.decls[mid]) <= at {
++            lo = mid + 1
++        } else {
++            hi = mid
++        }
++    }
++    if lo == 0 {
++        return DeclReadKind.None
++    }
++    return declaration_read_kind(file, file.decls[lo - 1], at)
++}
 +
 +// Sorted, disjoint half-open intervals `[start, end)` packed as `(u64(start) << 32) | u64(end)`.
 +struct DeclSpanIndex {
@@ -3970,7 +4890,9 @@ diff -ruN a/src/checker/check_declarations.kova b/src/checker/check_declarations
 +        return
 +    }
 +    spans->sort()
-+    var merged = List<u64>.new()
++    // Compact the sorted union in place: the write cursor never overtakes
++    // the unread input, so no additional merged allocation is needed.
++    var written: usize = 0
 +    var cur_lo: u32 = u32(spans[0] >> 32)
 +    var cur_hi: u32 = u32(spans[0] & 0xffffffff)
 +    for i in 1..<spans.len() {
@@ -3982,13 +4904,14 @@ diff -ruN a/src/checker/check_declarations.kova b/src/checker/check_declarations
 +                cur_hi = hi
 +            }
 +        } else {
-+            merged->push((u64(cur_lo) << 32) | u64(cur_hi))
++            spans[written] = (u64(cur_lo) << 32) | u64(cur_hi)
++            written += 1
 +            cur_lo = lo
 +            cur_hi = hi
 +        }
 +    }
-+    merged->push((u64(cur_lo) << 32) | u64(cur_hi))
-+    spans.* = own merged
++    spans[written] = (u64(cur_lo) << 32) | u64(cur_hi)
++    spans->keep_first(written + 1)
 +}
 +
 +fn build_decl_span_index(file: ast::File) DeclSpanIndex {
@@ -4001,14 +4924,6 @@ diff -ruN a/src/checker/check_declarations.kova b/src/checker/check_declarations
 +    for d in file.decls {
 +        match d {
 +            ast::Decl.Const => {
-+                let value: ast::Expr = file.arena.expr(d.value.value)
-+                push_span_u32(
-+                    mut const_spans,
-+                    mut const_prev_hi,
-+                    mut const_needs_merge,
-+                    value.start,
-+                    value.end,
-+                )
 +                let written: ?ast::Name = d.value.type_name
 +                if written != null {
 +                    push_span_u32(
@@ -4019,6 +4934,14 @@ diff -ruN a/src/checker/check_declarations.kova b/src/checker/check_declarations
 +                        written.start + u32(written.spelling.size()),
 +                    )
 +                }
++                let value: ast::Expr = file.arena.expr(d.value.value)
++                push_span_u32(
++                    mut const_spans,
++                    mut const_prev_hi,
++                    mut const_needs_merge,
++                    value.start,
++                    value.end,
++                )
 +            }
 +            ast::Decl.Func => {
 +                if d.value.open != 0 && d.value.open < u32.MAX && d.value.open + 1 < d.value.end {
@@ -4069,62 +4992,290 @@ diff -ruN a/src/checker/check_declarations.kova b/src/checker/check_declarations
 +    return false
 +}
 +
++fn lookup_decl_read(file: ast::File, at: u32, lookup: mut DeclReadLookup) DeclReadKind {
++    let count: usize = file.decls.len()
++    if count > DECL_READ_ORDER_THRESHOLD && lookup.order == DeclReadOrder.Unknown {
++        if lookup.visited >= count {
++            if decl_reads_ordered(file) {
++                lookup.order = DeclReadOrder.Ordered
++            } else {
++                lookup.order = DeclReadOrder.Irregular
++            }
++        }
++    }
++    if lookup.order == DeclReadOrder.Ordered {
++        return ordered_decl_read(file, at)
++    }
++    if (
++        lookup.order == DeclReadOrder.Irregular
++        && count > DECL_READ_ORDER_THRESHOLD
++        && lookup.visited / count >= DECL_READ_PACKED_PASSES
++    ) {
++        lookup.span_index = build_decl_span_index(file)
++        lookup.order = DeclReadOrder.Packed
++    }
++    let idx: ?DeclSpanIndex = lookup.span_index
++    if idx != null {
++        if span_contains_u32(idx.const_spans[0..], at) {
++            return DeclReadKind.Initializer
++        }
++        if span_contains_u32(idx.body_spans[0..], at) {
++            return DeclReadKind.Body
++        }
++        return DeclReadKind.None
++    }
++    return linear_decl_read(file, at, mut lookup)
++}
++
  // Consume in declaration then file order. Earlier files may have lost
  // initializers to inventory projection since we scanned their source.
  fn sibling_constant_reads(
      units: []tables::Unit,
      reads: Map<String, SiblingReads>,
-+    decl_spans: mut List<?DeclSpanIndex>,
++    decl_lookups: mut List<DeclReadLookup>,
      file: u32,
      c: ast::Const,
      cross_constants: mut List<CrossConstant>,
-@@ -495,17 +629,38 @@
+@@ -495,14 +874,27 @@
              continue
          }
          let u: tables::Unit = units[k]
-+        let use_index: bool = u.file.decls.len() > DECL_SPAN_INDEX_THRESHOLD
++        let large: bool = u.file.decls.len() > DECL_READ_ORDER_THRESHOLD
++        if large && k >= decl_lookups.len() {
++            for _ in decl_lookups.len()..<(k + 1) {
++                decl_lookups->push(DeclReadLookup{ .. })
++            }
++        }
++        var small = DeclReadLookup{ order: DeclReadOrder.Irregular, .. }
          var read: ?ast::Name = null
          var initializer = false
--        for at in reader.positions {
+         for at in reader.positions {
 -            let in_value: bool = inside_constant_value(u.file, at.start)
--            // The original source also includes tests removed by selection.
++            let kind: DeclReadKind
++            if large {
++                kind = lookup_decl_read(u.file, at.start, mut decl_lookups[k])
++            } else {
++                kind = linear_decl_read(u.file, at.start, mut small)
++            }
+             // The original source also includes tests removed by selection.
 -            if !in_value && !inside_checked_body(u.file, at.start) {
--                continue
-+        if use_index {
-+            if decl_spans[k] == null {
-+                decl_spans[k] = build_decl_span_index(u.file)
++            if kind == DeclReadKind.None {
+                 continue
              }
--            if in_value || !initializer {
--                initializer = in_value
--                read = at
-+            let idx: ?DeclSpanIndex = decl_spans[k]
-+            if idx != null {
-+                for at in reader.positions {
-+                    let in_value: bool = span_contains_u32(idx.const_spans[0..], at.start)
-+                    // The original source also includes tests removed by selection.
-+                    if !in_value && !span_contains_u32(idx.body_spans[0..], at.start) {
-+                        continue
-+                    }
-+                    if in_value || !initializer {
-+                        initializer = in_value
-+                        read = at
-+                    }
++            let in_value: bool = kind == DeclReadKind.Initializer
+             if in_value || !initializer {
+                 initializer = in_value
+                 read = at
+@@ -545,49 +937,6 @@
+     }
+ }
+ 
+-fn inside_constant_value(file: ast::File, at: u32) bool {
+-    for d in file.decls {
+-        match d {
+-            ast::Decl.Const => {
+-                let value: ast::Expr = file.arena.expr(d.value.value)
+-                if value.start <= at && at < value.end {
+-                    return true
+-                }
+-                // An array's length in its type.
+-                let written: ?ast::Name = d.value.type_name
+-                if (
+-                    written != null
+-                    && written.start <= at
+-                    && at < written.start + u32(written.spelling.size())
+-                ) {
+-                    return true
+-                }
+-            }
+-            _ => {}
+-        }
+-    }
+-    return false
+-}
+-
+-fn inside_checked_body(file: ast::File, at: u32) bool {
+-    for d in file.decls {
+-        match d {
+-            ast::Decl.Func => {
+-                if d.value.open != 0 && d.value.open < at && at < d.value.end {
+-                    return true
+-                }
+-            }
+-            ast::Decl.Test => {
+-                if d.value.open < at && at < d.value.end {
+-                    return true
+-                }
+-            }
+-            _ => {}
+-        }
+-    }
+-    return false
+-}
+-
+ fn reported(items: []diag::Diagnostic, name: String) bool {
+     for d in items {
+         if d.name == name {
+diff -ruN a/src/checker/check_declarations.test.kova b/src/checker/check_declarations.test.kova
+--- a/src/checker/check_declarations.test.kova
++++ b/src/checker/check_declarations.test.kova
+@@ -420,4 +420,156 @@
+     testing::expect(diags.items.len() == 0 && reads.len() == 2)
+     testing::expect(reads[0].declared_in == 1 && reads[0].read_in == 0 && !reads[0].initializer)
+     testing::expect(reads[1].declared_in == 1 && reads[1].read_in == 3 && reads[1].initializer)
++}
++
++// Compare every source offset against the old independent pair of scans,
++// including declaration boundaries, gaps, written types, functions and tests.
++fn legacy_decl_read(file: ast::File, at: u32) DeclReadKind {
++    if inside_constant_value(file, at) {
++        return DeclReadKind.Initializer
++    }
++    if inside_checked_body(file, at) {
++        return DeclReadKind.Body
++    }
++    return DeclReadKind.None
++}
++
++fn inside_constant_value(file: ast::File, at: u32) bool {
++    for d in file.decls {
++        match d {
++            ast::Decl.Const => {
++                let value: ast::Expr = file.arena.expr(d.value.value)
++                if value.start <= at && at < value.end {
++                    return true
++                }
++                // An array's length in its type.
++                let written: ?ast::Name = d.value.type_name
++                if (
++                    written != null
++                    && written.start <= at
++                    && at < written.start + u32(written.spelling.size())
++                ) {
++                    return true
 +                }
 +            }
-+        } else {
-+            for at in reader.positions {
-+                let in_value: bool = inside_constant_value(u.file, at.start)
-+                // The original source also includes tests removed by selection.
-+                if !in_value && !inside_checked_body(u.file, at.start) {
-+                    continue
++            _ => {}
++        }
++    }
++    return false
++}
++
++fn inside_checked_body(file: ast::File, at: u32) bool {
++    for d in file.decls {
++        match d {
++            ast::Decl.Func => {
++                if d.value.open != 0 && d.value.open < at && at < d.value.end {
++                    return true
 +                }
-+                if in_value || !initializer {
-+                    initializer = in_value
-+                    read = at
++            }
++            ast::Decl.Test => {
++                if d.value.open < at && at < d.value.end {
++                    return true
 +                }
-             }
-         }
-         if read != null {
++            }
++            _ => {}
++        }
++    }
++    return false
++}
++
++fn decl_read_fixture() String {
++    var text = "const EARLY: [LIMIT]u8 = VALUE\n"
++    for i in 0..<40 {
++        text->append("const C_${i}: u32 = ${i}\n")
++    }
++    text->append(
++        "const LATE: u32 = VALUE\nfn read() u32 { return VALUE }\ntest \"read\" { let _ = VALUE }\n",
++    )
++    return text
++}
++
++test "declaration lookup spends actual visits before certifying the AST" {
++    let text: String = decl_read_fixture()
++    var src = diag::Source.init("reader.kova", text.clone())
++    var diags = diag::DiagnosticList{ .. }
++    let file: ast::File = try parser::parse(mut src, mut diags)
++    testing::expect(file.decls.len() == 44 && file.decls.len() > DECL_READ_ORDER_THRESHOLD)
++    var lookup = DeclReadLookup{ .. }
++    let early: u32 = u32(text.index_of("LIMIT") ?? 0)
++    testing::expect(lookup_decl_read(file, early, mut lookup) == DeclReadKind.Initializer)
++    testing::expect(lookup.order == DeclReadOrder.Unknown && lookup.visited == 1)
++    let late: u32 = u32(text.index_of("LATE: u32 = VALUE") ?? 0) + 12
++    testing::expect(lookup_decl_read(file, late, mut lookup) == DeclReadKind.Initializer)
++    testing::expect(lookup.order == DeclReadOrder.Unknown && lookup.visited == 43)
++    testing::expect(lookup_decl_read(file, late, mut lookup) == DeclReadKind.Initializer)
++    testing::expect(lookup.order == DeclReadOrder.Unknown && lookup.visited == file.decls.len())
++    testing::expect(lookup_decl_read(file, late, mut lookup) == DeclReadKind.Initializer)
++    testing::expect(lookup.order == DeclReadOrder.Ordered)
++    for at in 0..<text.len() {
++        testing::expect(
++            lookup_decl_read(file, u32(at), mut lookup) == legacy_decl_read(file, u32(at)),
++        )
++    }
+ }
++
++test "declaration lookup falls back on recovery or overlapping declaration order" {
++    let text: String = decl_read_fixture()
++    var src = diag::Source.init("reader.kova", text.clone())
++    var diags = diag::DiagnosticList{ .. }
++    var file: ast::File = try parser::parse(mut src, mut diags)
++    // An AST with a non-source-ordered duplicate (like a recovered hoisted declaration).
++    let repeated: ast::Decl = file.decls[0].clone()
++    file.decls->push(own repeated)
++    var lookup = DeclReadLookup{ visited: file.decls.len(), .. }
++    testing::expect(lookup_decl_read(file, 0, mut lookup) == legacy_decl_read(file, 0))
++    testing::expect(lookup.order == DeclReadOrder.Irregular && lookup.span_index == null)
++    for at in 0..<text.len() {
++        testing::expect(
++            lookup_decl_read(file, u32(at), mut lookup) == legacy_decl_read(file, u32(at)),
++        )
++    }
++    testing::expect(lookup.order == DeclReadOrder.Packed && lookup.span_index != null)
++}
++
++test "ordered declaration lookup sees the projected AST rather than cached intervals" {
++    let text: String = decl_read_fixture()
++    var src = diag::Source.init("reader.kova", text.clone())
++    var diags = diag::DiagnosticList{ .. }
++    var file: ast::File = try parser::parse(mut src, mut diags)
++    var lookup = DeclReadLookup{ visited: file.decls.len(), .. }
++    let removed: u32 = u32(text.index_of("LIMIT") ?? 0)
++    testing::expect(lookup_decl_read(file, removed, mut lookup) == DeclReadKind.Initializer)
++    testing::expect(lookup.order == DeclReadOrder.Ordered)
++    file.decls->remove_at(0)
++    // The production inventory projection resets the ordering certificate.
++    lookup = DeclReadLookup{ .. }
++    testing::expect(lookup_decl_read(file, removed, mut lookup) == DeclReadKind.None)
++    for at in 0..<text.len() {
++        testing::expect(
++            lookup_decl_read(file, u32(at), mut lookup) == legacy_decl_read(file, u32(at)),
++        )
++    }
++}
++
++test "dense declaration reads remain allocation-free for exact also_mut twins" {
++    var text = "struct Zone { z: u16 }\n#also_mut\n"
++    text->append("fn (z: Zone).zed() u16 in z { let _ = VALUE\n return z.z }\n")
++    for i in 0..<40 {
++        text->append("const C_${i}: u16 = VALUE\n")
++    }
++    var src = diag::Source.init("reader.kova", text.clone())
++    var diags = diag::DiagnosticList{ .. }
++    let file: ast::File = try parser::parse(mut src, mut diags)
++    let before: usize = file.decls.len()
++    var units = List<tables::Unit>.from([tables::Unit{ src: own src, file: own file, .. }])
++    expand_twins(mut units, mut diags)
++    testing::expect(diags.items.len() == 0 && units[0].file.decls.len() == before + 1)
++    let expanded: ast::File = units[0].file
++    var lookup = DeclReadLookup{ visited: expanded.decls.len(), .. }
++    for at in 0..<text.len() {
++        testing::expect(
++            lookup_decl_read(expanded, u32(at), mut lookup) == legacy_decl_read(expanded, u32(at)),
++        )
++    }
++    testing::expect(lookup.order == DeclReadOrder.Ordered && lookup.span_index == null)
++}
 diff -ruN a/src/code_reuse.kova b/src/code_reuse.kova
 --- a/src/code_reuse.kova	2026-12-28 01:21:47
 +++ b/src/code_reuse.kova	2026-12-29 09:43:54
@@ -4209,7 +5360,15 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
      pub private_heap: bool,
  }
  
-@@ -358,10 +360,20 @@
+@@ -116,6 +118,7 @@
+             cc: own words,
+             machine: c_build::native_flags(machine),
+             release: opts.release,
++            fresh: opts.fresh,
+             sanitizer: opts.sanitizer,
+             library: true,
+             ..
+@@ -358,10 +361,20 @@
      for lib in origins.c.libs {
          libraries->push(lib.name.clone())
      }
@@ -4230,7 +5389,7 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
          private_heap: shipped,
      }
      let assembly: LibraryAssembly = try outputs.stage_native_library(
-@@ -484,7 +496,13 @@
+@@ -484,7 +497,13 @@
              return failed
          }
          if darwin {
@@ -4245,7 +5404,7 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
              c_build::append_repeatable(mut argv, scratch)
          } else {
              argv->append([
-@@ -507,14 +525,42 @@
+@@ -507,14 +526,43 @@
              core::Sanitizer.Address => target::append_c_flags(mut argv, target::C_ADDRESS)
              core::Sanitizer.Thread => target::append_c_flags(mut argv, target::C_THREAD)
          }
@@ -4255,10 +5414,11 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
 +        argv->append(["-o", made.clone(), object.clone()])
 +        var objc_temp_dirs = List<String>.new()
 +        if darwin {
-+            let mac_libs: !c_build::SystemLinkError = c_build::append_macos_libraries(
++            let mac_libs: !c_build::SystemLinkError = c_build::append_macos_libraries_with_frameworks(
 +                mut argv,
 +                inputs.libraries,
 +                inputs.objc_libs,
++                inputs.frameworks,
 +                flags,
 +                env,
 +                scratch,
@@ -4292,6 +5452,35 @@ diff -ruN a/src/library_outputs.kova b/src/library_outputs.kova
          if linked.term != host::Term.Exited{ code: 0 } {
              return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own linked }
          }
+diff -ruN a/src/link/ar.kova b/src/link/ar.kova
+--- a/src/link/ar.kova
++++ b/src/link/ar.kova
+@@ -44,6 +44,16 @@
+ }
+ 
+ const ARCH_MAGIC: String = "!<arch>\n"
++
++// BSD symbol-table names are reserved exactly, not by prefix.
++pub fn is_bsd_archive_index(name: String) bool {
++    return (
++        name == "__.SYMDEF"
++        || name == "__.SYMDEF SORTED"
++        || name == "__.SYMDEF_64"
++        || name == "__.SYMDEF_64 SORTED"
++    )
++}
+ 
+ fn trim_spaces(field: []u8) []u8 in field {
+     var end: usize = field.len()
+@@ -358,7 +368,7 @@
+             m.names_len = found.size
+             continue
+         }
+-        if text == "/" || text == "/SYM64/" || text.starts_with("__.SYMDEF") {
++        if text == "/" || text == "/SYM64/" || is_bsd_archive_index(text) {
+             continue
+         }
+         var start: usize = found.name_start
 diff -ruN a/src/link/macho_relocatable.kova b/src/link/macho_relocatable.kova
 --- a/src/link/macho_relocatable.kova	2026-12-28 01:21:47
 +++ b/src/link/macho_relocatable.kova	2026-12-29 09:43:54
@@ -8392,11 +9581,11 @@ diff -ruN a/src/package_io.kova b/src/package_io.kova
 diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 --- a/src/proved_cert.kova	1970-01-01 01:00:00
 +++ b/src/proved_cert.kova	2026-12-29 09:43:54
-@@ -0,0 +1,836 @@
+@@ -0,0 +1,851 @@
 +//! Stage 4: Tamper-evident `kprove` proof certificate loader & live SHA-256 + membership verifier.
 +//!
 +//! Reads `KOVA_PROVED_CERT` (`kprove-cert-v4`), verifies required `@meta` (`kova_version`,
-+//! `target`, `dep_count`), verifies every `@dep` file's live SHA-256 on disk upfront, seals exact
++//! `target`, `prover_semantics`, `dep_count`), verifies every `@dep` file's live SHA-256 on disk upfront, seals exact
 +//! source/dependency membership against both `checked::Module` and on-disk package trees, and
 +//! allows `native_pipeline.kova` to set `plan.checked = false` ONLY for certified functions when
 +//! the entire manifest membership check passes (fail closed otherwise, keeping 100% checks).
@@ -8414,6 +9603,9 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +
 +const EXPECTED_KOVA_VERSION: String = "0.3.1"
 +const EXPECTED_CERT_HEADER: String = "kprove-cert-v4"
++// Match KPROVE_PROVER_SEMANTICS in kprove/src/cert.kova exactly. Older
++// semantics may have certified an unsound proof, despite matching sources.
++const EXPECTED_PROVER_SEMANTICS: String = "direct-vir-v10"
 +
 +fn host_target_tag() String {
 +    let t: target::Target = host::running_target()
@@ -8532,7 +9724,7 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +    if h == null {
 +        return " proved-missing"
 +    }
-+    return " proved-v4-${h[0..<16]}"
++    return " proved-v4-${EXPECTED_PROVER_SEMANTICS}-${h[0..<16]}"
 +}
 +
 +fn add_unique_root(root: String, seen: mut Set<String>, roots: mut List<String>) {
@@ -8580,6 +9772,7 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +    var first_line: bool = true
 +    var seen_kova_version: bool = false
 +    var seen_target: bool = false
++    var seen_prover_semantics: bool = false
 +    var seen_dep_count: bool = false
 +    var expected_dep_count: usize = 0
 +    var parsed_dep_count: usize = 0
@@ -8637,6 +9830,17 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +                    return null
 +                }
 +                seen_target = true
++            } else if mkey == "prover_semantics" {
++                if seen_prover_semantics || mval != EXPECTED_PROVER_SEMANTICS {
++                    if log {
++                        stderr::print(
++                            "kova-proved: invalid or duplicate cert prover_semantics (`${mval}`, expected `${EXPECTED_PROVER_SEMANTICS}`) — keeping all checks\n",
++                            io,
++                        )
++                    }
++                    return null
++                }
++                seen_prover_semantics = true
 +            } else if mkey == "dep_count" {
 +                let parsed_n: ?usize = parse_positive_usize(mval)
 +                if seen_dep_count || parsed_n == null {
@@ -8784,10 +9988,10 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 +        }
 +        return null
 +    }
-+    if !seen_kova_version || !seen_target || !seen_dep_count {
++    if !seen_kova_version || !seen_target || !seen_prover_semantics || !seen_dep_count {
 +        if log {
 +            stderr::print(
-+                "kova-proved: missing required @meta fields (kova_version, target, dep_count) — rejecting cert and keeping all runtime checks\n",
++                "kova-proved: missing required @meta fields (kova_version, target, prover_semantics, dep_count) — rejecting cert and keeping all runtime checks\n",
 +                io,
 +            )
 +        }
@@ -9232,7 +10436,15 @@ diff -ruN a/src/proved_cert.kova b/src/proved_cert.kova
 diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
 --- a/src/sanitized_image.kova	2026-12-28 01:21:47
 +++ b/src/sanitized_image.kova	2026-12-29 09:43:54
-@@ -239,6 +239,14 @@
+@@ -206,6 +206,7 @@
+         cc: words.clone(),
+         machine: c_build::native_flags(request.build_for),
+         release: request.release,
++        fresh: request.fresh,
+         sanitizer: request.sanitizer,
+         ..
+     }
+@@ -239,6 +240,14 @@
      for lib in origins.c.libs {
          libs->push(lib.name.clone())
      }
@@ -9247,7 +10459,7 @@ diff -ruN a/src/sanitized_image.kova b/src/sanitized_image.kova
      let source: String = try runtime_source(root, request.sanitizer, io)
      let name = "native-runtime.c"
      try c_build::write_link_input("${dir}/${name}", source, io)
-@@ -291,6 +299,8 @@
+@@ -291,6 +300,8 @@
              std_objects: own support,
          },
          libraries: own libs,
