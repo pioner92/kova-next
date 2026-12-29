@@ -760,6 +760,29 @@ def run_assurance_step(cmd, cwd, env, timeout_seconds, cancelled=None):
         return proc.returncode, stdout, stderr, False
 
 
+def run_assurance_serial(cmd, cwd, env, timeout_seconds):
+    """Cancel the owned child session if the serial gate receives a signal."""
+    import signal
+
+    interrupted = 0
+
+    def on_interrupt(signum, _frame):
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig in handlers:
+            signal.signal(sig, on_interrupt)
+        result = run_assurance_step(cmd, cwd, env, timeout_seconds, cancelled=lambda: bool(interrupted))
+        if interrupted:
+            raise SystemExit(128 + interrupted)
+        return result
+    finally:
+        for sig, old_handler in handlers.items():
+            signal.signal(sig, old_handler)
+
+
 def run_assurance_parallel(steps, timeout_seconds):
     """Two independent process-owning workers; the main thread alone handles signals.
 
@@ -853,11 +876,10 @@ def main() -> None:
     )
     default_kova_tia = (lang_root / "scripts/kova-tia.py").resolve()
     kova_tia_env = os.environ.get("KOVA_TIA")
-    kova_tia = kova_tia_env or str(default_kova_tia)
-    use_inprocess_tia = (
-        not kova_tia_env
-        or (Path(kova_tia_env).exists() and Path(kova_tia_env).resolve() == default_kova_tia)
-    ) and default_kova_tia.is_file()
+    # Explicit overrides retain the historical subprocess cwd (lang_root),
+    # including when the caller has an identically named file or symlink.
+    kova_tia = str(lang_root / kova_tia_env) if kova_tia_env else str(default_kova_tia)
+    use_inprocess_tia = not kova_tia_env and default_kova_tia.is_file()
     quint_cached = os.environ.get("QUINT_CACHED") or str(lang_root / "scripts/quint-cached.sh")
     quint_manifest = os.environ.get("QUINT_MANIFEST") or str(lang_root / "specs/quint-manifest.tsv")
     m3_prof = os.environ.get("M3_PROF") or str(lang_root / "tools/m3_prof/m3_prof.py")
@@ -1398,26 +1420,40 @@ def main() -> None:
                         st["name"], (127, "", "required assurance check was not dispatched\n", False, True, 0.0)
                     )
                 elif tier == "assurance":
-                    rc, stdout_s, stderr_s, timed_out = run_assurance_step(
+                    rc, stdout_s, stderr_s, timed_out = run_assurance_serial(
                         cmd, st["cwd"], env, cfg["assurance_timeout"] or 900
                     )
                 elif st.get("inprocess_tia_argv") is not None and not st["env"]:
-                    if tia_inproc_mod is None:
-                        import importlib.util
+                    try:
+                        if tia_inproc_mod is None:
+                            import importlib.util
 
-                        spec = importlib.util.spec_from_file_location(
-                            "kova_tia_inproc", str(default_kova_tia)
+                            spec = importlib.util.spec_from_file_location(
+                                "kova_tia_inproc", str(default_kova_tia)
+                            )
+                            if spec is None or spec.loader is None:
+                                raise OSError(f"cannot load module spec from {default_kova_tia}")
+                            mod = importlib.util.module_from_spec(spec)
+                            sys.modules["kova_tia_inproc"] = mod
+                            try:
+                                # Source is the evidence input. Never reuse timestamp/size
+                                # bytecode or create a pyc in the selected checkout.
+                                code = compile(default_kova_tia.read_bytes(), str(default_kova_tia), "exec", dont_inherit=True)
+                                exec(code, mod.__dict__)
+                            except BaseException:
+                                sys.modules.pop("kova_tia_inproc", None)
+                                raise
+                            tia_inproc_mod = mod
+                        rc, stdout_s, stderr_s = tia_inproc_mod.execute_cli(
+                            st["inprocess_tia_argv"],
+                            base_cwd=Path(st["cwd"]),
                         )
-                        if spec is None or spec.loader is None:
-                            raise OSError(f"cannot load module spec from {default_kova_tia}")
-                        mod = importlib.util.module_from_spec(spec)
-                        sys.modules["kova_tia_inproc"] = mod
-                        spec.loader.exec_module(mod)
-                        tia_inproc_mod = mod
-                    rc, stdout_s, stderr_s = tia_inproc_mod.execute_cli(
-                        st["inprocess_tia_argv"],
-                        base_cwd=Path(st["cwd"]),
-                    )
+                    except OSError:
+                        raise
+                    except (Exception, SystemExit) as exc:
+                        # A normal Python failure must be a failed step, just as
+                        # in subprocess mode. Do not swallow KeyboardInterrupt.
+                        rc, stdout_s, stderr_s = 1, "", f"{type(exc).__name__}: {exc}\n"
                 else:
                     proc = subprocess.run(
                         cmd,

@@ -7,6 +7,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 import statistics
 import struct
 import subprocess
@@ -102,12 +103,14 @@ class Stage6VirGatesTest(unittest.TestCase):
             cert_a_txt = (
                 "kprove-cert-v4\n"
                 "@meta\tkova_version\t0.3.1\n"
+                "@meta\tprover_semantics\tdirect-vir-v10\n"
                 f"@dep\t{ws_a}/src/foo.kova\taaa111\n"
                 f"{ws_a}/src/foo.kova\tfn_one\taaa111\n"
             )
             cert_b_same_txt = (
                 "kprove-cert-v4\n"
                 "@meta\tkova_version\t0.3.1\n"
+                "@meta\tprover_semantics\tdirect-vir-v10\n"
                 f"@dep\t{ws_b}/src/foo.kova\taaa111\n"
                 f"{ws_b}/src/foo.kova\tfn_one\taaa111\n"
             )
@@ -115,6 +118,7 @@ class Stage6VirGatesTest(unittest.TestCase):
             cert_b_tampered_txt = (
                 "kprove-cert-v4\n"
                 "@meta\tkova_version\t0.3.1\n"
+                "@meta\tprover_semantics\tdirect-vir-v10\n"
                 f"@dep\t{ws_b}/src/foo.kova\tbbb222\n"
                 f"{ws_b}/src/foo.kova\tfn_one\tbbb222\n"
             )
@@ -366,215 +370,9 @@ class Stage6VirGatesTest(unittest.TestCase):
             if rev_b_sha == real_rev_b:
                 rev_b_sha = "0123456789abcdef0123456789abcdef01234567"
 
-            def mk_summary(vals: list[float]) -> dict[str, object]:
-                return fg.summarize(vals)
-
-            def mk_ab_summary(a_vals: list[float], b_vals: list[float], with_delta: bool = True) -> dict[str, object]:
-                sa = mk_summary(a_vals)
-                sb = mk_summary(b_vals)
-                out: dict[str, object] = {"A": sa, "B": sb}
-                if with_delta:
-                    out["delta_pct"] = fg.pct_delta(statistics.median(b_vals), statistics.median(a_vals))
-                return out
-
-            def mk_bin_parity(
-                sz_a: int,
-                txt_a: int,
-                *,
-                sz_b: int | None = None,
-                txt_b: int | None = None,
-                bin_sha_a: str = sha_a,
-                bin_sha_b: str = sha_a,
-                txt_sha_a: str = sha_b,
-                txt_sha_b: str = sha_b,
-            ) -> dict[str, object]:
-                sb = sz_a if sz_b is None else sz_b
-                tb = txt_a if txt_b is None else txt_b
-                return {
-                    "bin_bytes": {"A": sz_a, "B": sb, "delta_pct": fg.pct_delta(sb, sz_a)},
-                    "bin_kib": {
-                        "A": round(sz_a / 1024.0, 1),
-                        "B": round(sb / 1024.0, 1),
-                        "delta_pct": fg.pct_delta(sb, sz_a),
-                    },
-                    "bin_sha256": {"A": bin_sha_a, "B": bin_sha_b},
-                    "bin_exact_match": bin_sha_a == bin_sha_b,
-                    "text_bytes": {"A": txt_a, "B": tb, "delta_pct": fg.pct_delta(tb, txt_a)},
-                    "text_kib": {
-                        "A": round(txt_a / 1024.0, 1),
-                        "B": round(tb / 1024.0, 1),
-                        "delta_pct": fg.pct_delta(tb, txt_a),
-                    },
-                    "text_sha256": {"A": txt_sha_a, "B": txt_sha_b},
-                    "text_exact_match": txt_sha_a == txt_sha_b,
-                }
-
-            def mk_wave() -> dict[str, object]:
-                wave_lats = [
-                    [570.0, 574.0, 578.0, 580.0, 582.0, 586.0, 590.0, 596.0],
-                    [580.0, 584.0, 588.0, 590.0, 592.0, 596.0, 600.0, 606.0],
-                    [590.0, 594.0, 598.0, 600.0, 602.0, 606.0, 610.0, 616.0],
-                ]
-                wp50_runs = [round(statistics.median(w), 2) for w in wave_lats]
-                wp95_runs = [round(fg.percentile(w, 95), 2) for w in wave_lats]
-                side_obj = {
-                    "worker_count": 8,
-                    "workers": [f"wt_{i}" for i in range(8)],
-                    "worker_latencies_per_wave": copy.deepcopy(wave_lats),
-                    "total_wall_ms": mk_summary([600.0, 610.0, 620.0]),
-                    "worker_p50_ms": mk_summary(wp50_runs),
-                    "worker_p95_ms": mk_summary(wp95_runs),
-                    "peak_concurrent_rss_mib": mk_summary([320.0, 330.0, 340.0]),
-                    "peak_concurrent_cpu_pct": mk_summary([95.0, 96.0, 97.0]),
-                    "solver_runs_median": 8,
-                    "inflight_waits_median": 0,
-                }
-                return {"A": copy.deepcopy(side_obj), "B": copy.deepcopy(side_obj), "wall_delta_pct": 0.0}
-
             def mk_valid_report() -> dict[str, object]:
-                kp_bp = mk_bin_parity(
-                    25000000,
-                    22000000,
-                    sz_b=25010000,
-                    txt_b=22008000,
-                    bin_sha_a=sha_a,
-                    bin_sha_b=sha_b,
-                    txt_sha_a=sha_a,
-                    txt_sha_b=sha_b,
-                )
-                aq_bp = mk_bin_parity(591257, 459571)
-                sb_bp = mk_bin_parity(186265, 127180)
-                return {
-                    "meta": {
-                        "rev_A": rev_a_sha,
-                        "rev_A_input": "5076129",
-                        "rev_B": rev_b_sha,
-                        "rev_B_input": "HEAD",
-                        "rev_B_mode": "immutable_git_archive",
-                        "dirty": False,
-                        "dirty_diff_sha256": None,
-                        "dirty_status_count": 0,
-                        "diff_A_to_B_sha256": sha_c,
-                        "kova_version": "kova 0.3.1",
-                        "kova_bin_sha256": sha_a,
-                        "kova_proved_bin_sha256": sha_b,
-                        "z3_version": "Z3 version 5.5.0",
-                        "z3_bin_sha256": sha_a,
-                        "cvc5_version": "cvc5 1.5.0",
-                        "cvc5_bin_sha256": sha_b,
-                        "input_digests": {
-                            "kprove_A_sha256": sha_a,
-                            "kprove_B_sha256": sha_b,
-                            "aq_pilot_A_sha256": sha_a,
-                            "aq_pilot_B_sha256": sha_a,
-                            "libs_A_sha256": sha_a,
-                            "libs_B_sha256": sha_a,
-                        },
-                    },
-                    "suite0_kprove_toolchain": {
-                        "kprove_a_sha256": sha_a,
-                        "kprove_b_sha256": sha_b,
-                        "kprove_binary_parity": kp_bp,
-                        "kprove_bin_kib": kp_bp["bin_kib"],
-                        "kprove_text_kib": kp_bp["text_kib"],
-                        "kprove_cold_build_ms": mk_ab_summary([7000.0, 7100.0], [6800.0, 6900.0]),
-                        "kprove_cold_build_rss_mib": mk_ab_summary([1250.0, 1260.0], [1260.0, 1270.0]),
-                        "kprove_cold_build_footprint_mib": mk_ab_summary([900.0, 910.0], [910.0, 920.0]),
-                    },
-                    "suite1_regular_builds_tests": {
-                        wl: {
-                            "wall_ms": mk_ab_summary([50.0, 52.0], [50.0, 51.0]),
-                            "rss_mib": mk_ab_summary([60.0, 61.0], [60.0, 61.0]),
-                        }
-                        for wl in ab.REQUIRED_SUITE1_WORKLOADS
-                    },
-                    "suite2_incremental_verify": {
-                        sc: {
-                            "prove_ms": mk_ab_summary([35.0, 36.0], [34.0, 35.0]),
-                            "e2e_edit_build_test_prove_ms": mk_ab_summary([450.0, 460.0], [440.0, 450.0]),
-                            "rss_mib": mk_ab_summary([35.0, 36.0], [35.0, 36.0], with_delta=False),
-                            "vcs_total_median": {"A": 136, "B": 136},
-                            "vcs_recomputed_median": {"A": 14, "B": 14},
-                            "vc_cache_hit_rate_pct_median": {"A": 89.7, "B": 89.7},
-                            "solver_runs_median": {"A": 1, "B": 1},
-                        }
-                        for sc in ab.REQUIRED_SUITE2_SCENARIOS
-                    },
-                    "suite3_parallel_8_worktrees": {
-                        "n_worktrees": 8,
-                        "worker_count": 8,
-                        "workers": [f"wt_{i}" for i in range(8)],
-                        "cold_8wt": mk_wave(),
-                        "warm_8wt": mk_wave(),
-                        "divergent_8wt": mk_wave(),
-                        "disk": {
-                            "A": {
-                                "worktrees_total_kib": 74000,
-                                "local_release_outputs_kib": 4600,
-                                "shared_kova_cache_kib": 2200,
-                                "shared_kprove_cache_kib": 4400,
-                                "grand_total_mib": round((74000 + 2200 + 4400) / 1024.0, 2),
-                            },
-                            "B": {
-                                "worktrees_total_kib": 74000,
-                                "local_release_outputs_kib": 4600,
-                                "shared_kova_cache_kib": 2200,
-                                "shared_kprove_cache_kib": 4400,
-                                "grand_total_mib": round((74000 + 2200 + 4400) / 1024.0, 2),
-                            },
-                            "total_delta_pct": 0.0,
-                            "kprove_cache_delta_pct": 0.0,
-                        },
-                        "stale_rejection_pass": {"A": True, "B": True},
-                    },
-                    "suite4_user_binary_and_runtime": {
-                        "aq_pilot_bin_kib": aq_bp["bin_kib"],
-                        "aq_pilot_text_kib": aq_bp["text_kib"],
-                        "aq_pilot_binary_parity": aq_bp,
-                        "stage4_bench_bin_kib": sb_bp["bin_kib"],
-                        "stage4_bench_text_kib": sb_bp["text_kib"],
-                        "stage4_bench_binary_parity": sb_bp,
-                        "cert_parity": {
-                            "count_A": 13,
-                            "count_B": 13,
-                            "raw_sha256": {"A": sha_a, "B": sha_a},
-                            "raw_bytes_exact_match": True,
-                            "normalized_sha256": {"A": sha_b, "B": sha_b},
-                            "semantic_exact_match": True,
-                            "exact_match": True,
-                        },
-                        "cold_startup_stage4_bench": {
-                            "wall_ms": mk_ab_summary([5.5, 5.6], [5.4, 5.5]),
-                            "rss_mib": mk_ab_summary([1.56, 1.56], [1.56, 1.56], with_delta=False),
-                        },
-                        "aq_pilot_full_workload": {
-                            "wall_ms": mk_ab_summary([380.0, 382.0], [375.0, 378.0]),
-                            "rss_mib": mk_ab_summary([4.08, 4.09], [4.08, 4.09], with_delta=False),
-                        },
-                        "runtime_benchmarks": {
-                            mode: {
-                                "reference_stdout_sha256": sha_c,
-                                "all_runs_digest_match": True,
-                                "mismatch_count": 0,
-                                "warmup_runs_verified": {"A": 1, "B": 1},
-                                "timed_runs_verified": {"A": 7, "B": 7},
-                                "total_runs_verified": 16,
-                                "wall_ms": mk_ab_summary(
-                                    [13.0, 13.1, 13.2, 13.3, 13.4, 13.5, 13.6],
-                                    [12.9, 13.0, 13.1, 13.2, 13.3, 13.4, 13.5],
-                                ),
-                                "rss_mib": mk_ab_summary(
-                                    [9.22] * 7,
-                                    [9.22] * 7,
-                                    with_delta=False,
-                                ),
-                            }
-                            for mode in ab.REQUIRED_RUNTIME_MODES
-                        },
-                    },
-                }
+                return self._build_consistent_full_report(rev_a_sha, rev_b_sha)
 
-            # Real structured report passes verify_full_report (including matching rev_a & rev_b)
             valid = root / "valid.json"
             valid_data = mk_valid_report()
             valid.write_text(json.dumps(valid_data), encoding="utf-8")
@@ -847,7 +645,10 @@ class Stage6VirGatesTest(unittest.TestCase):
         sha_b = "b" * 64
         sha_c = "c" * 64
 
-        def mk_ab(a_vals: list[float], b_vals: list[float], with_delta: bool = True) -> dict[str, object]:
+        def mk_ab(a_vals: list[float], b_vals: list[float], with_delta: bool = True, *, n: int | None = None) -> dict[str, object]:
+            if n is not None:
+                a_vals = [a_vals[i % len(a_vals)] for i in range(n)]
+                b_vals = [b_vals[i % len(b_vals)] for i in range(n)]
             out: dict[str, object] = {"A": fg.summarize(a_vals), "B": fg.summarize(b_vals)}
             if with_delta:
                 out["delta_pct"] = fg.pct_delta(statistics.median(b_vals), statistics.median(a_vals))
@@ -930,6 +731,14 @@ class Stage6VirGatesTest(unittest.TestCase):
                 "dirty_diff_sha256": None,
                 "dirty_status_count": 0,
                 "diff_A_to_B_sha256": sha_c,
+                "snapshot_provenance": {
+                    "rev_A": rev_a_sha, "rev_B": rev_b_sha,
+                    "rev_A_archive_sha256": sha_a, "rev_B_archive_sha256": sha_b,
+                    "snapshot_A_tree_sha256": sha_a, "snapshot_B_tree_sha256": sha_b,
+                    "rev_B_mode": "immutable_git_archive", "dirty": False,
+                    "dirty_diff_sha256": None, "diff_A_to_B_sha256": sha_c,
+                },
+                "expected_reps": dict(fg.FULL_EXPECTED_REPS),
                 "kova_version": "kova 0.3.1",
                 "kova_bin_sha256": sha_a,
                 "kova_proved_bin_sha256": sha_b,
@@ -944,6 +753,7 @@ class Stage6VirGatesTest(unittest.TestCase):
                     "aq_pilot_B_sha256": sha_a,
                     "libs_A_sha256": sha_a,
                     "libs_B_sha256": sha_a,
+                    "stage4_bench_B_sha256": sha_a,
                 },
             },
             "suite0_kprove_toolchain": {
@@ -952,22 +762,22 @@ class Stage6VirGatesTest(unittest.TestCase):
                 "kprove_binary_parity": kp_bp,
                 "kprove_bin_kib": kp_bp["bin_kib"],
                 "kprove_text_kib": kp_bp["text_kib"],
-                "kprove_cold_build_ms": mk_ab([7000.0, 7100.0], [6800.0, 6900.0]),
-                "kprove_cold_build_rss_mib": mk_ab([1250.0, 1260.0], [1260.0, 1270.0]),
-                "kprove_cold_build_footprint_mib": mk_ab([900.0, 910.0], [910.0, 920.0]),
+                "kprove_cold_build_ms": mk_ab([7000.0, 7100.0], [6800.0, 6900.0], n=5),
+                "kprove_cold_build_rss_mib": mk_ab([1250.0, 1260.0], [1260.0, 1270.0], n=5),
+                "kprove_cold_build_footprint_mib": mk_ab([900.0, 910.0], [910.0, 920.0], n=5),
             },
             "suite1_regular_builds_tests": {
                 wl: {
-                    "wall_ms": mk_ab([50.0, 52.0], [50.0, 51.0]),
-                    "rss_mib": mk_ab([60.0, 61.0], [60.0, 61.0]),
+                    "wall_ms": mk_ab([50.0, 52.0], [50.0, 51.0], n=5),
+                    "rss_mib": mk_ab([60.0, 61.0], [60.0, 61.0], n=5),
                 }
                 for wl in ab.REQUIRED_SUITE1_WORKLOADS
             },
             "suite2_incremental_verify": {
                 sc: {
-                    "prove_ms": mk_ab([35.0, 36.0], [34.0, 35.0]),
-                    "e2e_edit_build_test_prove_ms": mk_ab([450.0, 460.0], [440.0, 450.0]),
-                    "rss_mib": mk_ab([35.0, 36.0], [35.0, 36.0], with_delta=False),
+                    "prove_ms": mk_ab([35.0, 36.0], [34.0, 35.0], n=7),
+                    "e2e_edit_build_test_prove_ms": mk_ab([450.0, 460.0], [440.0, 450.0], n=7),
+                    "rss_mib": mk_ab([35.0, 36.0], [35.0, 36.0], with_delta=False, n=7),
                     "vcs_total_median": {"A": 136, "B": 136},
                     "vcs_recomputed_median": {"A": 14, "B": 14},
                     "vc_cache_hit_rate_pct_median": {"A": 89.7, "B": 89.7},
@@ -1019,12 +829,12 @@ class Stage6VirGatesTest(unittest.TestCase):
                     "exact_match": True,
                 },
                 "cold_startup_stage4_bench": {
-                    "wall_ms": mk_ab([5.5, 5.6], [5.4, 5.5]),
-                    "rss_mib": mk_ab([1.56, 1.56], [1.56, 1.56], with_delta=False),
+                    "wall_ms": mk_ab([5.5, 5.6], [5.4, 5.5], n=15),
+                    "rss_mib": mk_ab([1.56, 1.56], [1.56, 1.56], with_delta=False, n=15),
                 },
                 "aq_pilot_full_workload": {
-                    "wall_ms": mk_ab([380.0, 382.0], [375.0, 378.0]),
-                    "rss_mib": mk_ab([4.08, 4.09], [4.08, 4.09], with_delta=False),
+                    "wall_ms": mk_ab([380.0, 382.0], [375.0, 378.0], n=5),
+                    "rss_mib": mk_ab([4.08, 4.09], [4.08, 4.09], with_delta=False, n=5),
                 },
                 "runtime_benchmarks": {
                     mode: {
@@ -1272,6 +1082,7 @@ class Stage6VirGatesTest(unittest.TestCase):
                 "dirty_status_count": 0 if not dirty else 1,
                 "diff_A_to_B_sha256": diff_sha,
                 "snapshot_provenance": sp,
+                "input_digests": self._build_consistent_full_report(rev_a, rev_b)["meta"]["input_digests"],
                 "kprove_A_sha256": sha_a,
                 "kprove_B_sha256": sha_b,
                 "kova_version": "kova 0.3.1",
@@ -1306,6 +1117,10 @@ class Stage6VirGatesTest(unittest.TestCase):
             self.assertEqual(len(ref_snaps["rev_b_archive_sha256"]), 64)
 
             full_rep = self._build_consistent_full_report(rev_a, rev_b1)
+            proved = root / "kova_proved"
+            proved.write_bytes(b"executable fixture")
+            proved.chmod(0o755)
+            full_rep["meta"]["kova_proved_bin_sha256"] = fg.sha256_file(proved)  # type: ignore[index]
             full_rep["meta"]["diff_A_to_B_sha256"] = ref_snaps["diff_a_to_b_sha256"]  # type: ignore[index]
             full_rep["meta"]["snapshot_provenance"] = copy.deepcopy(ref_snaps["snapshot_provenance"])  # type: ignore[index]
             full_path = root / "full.json"
@@ -1376,6 +1191,8 @@ class Stage6VirGatesTest(unittest.TestCase):
                         "4",
                         "--out",
                         str(elseif_out),
+                        "--kova-proved",
+                        str(proved),
                         "--full-report",
                         str(full_path),
                     ]
@@ -1415,6 +1232,8 @@ class Stage6VirGatesTest(unittest.TestCase):
                         "4",
                         "--out",
                         str(elseif_out),
+                        "--kova-proved",
+                        str(proved),
                         "--full-report",
                         str(full_path),
                     ]
@@ -1448,6 +1267,8 @@ class Stage6VirGatesTest(unittest.TestCase):
                         "4",
                         "--out",
                         str(elseif_out),
+                        "--kova-proved",
+                        str(proved),
                         "--full-report",
                         str(stale_diff_path),
                     ]
@@ -1540,7 +1361,7 @@ class Stage6VirGatesTest(unittest.TestCase):
                     rep["suite3_parallel_8_worktrees"]["cold_8wt"]["A"]["total_wall_ms"]["p50"],  # type: ignore[index]
                 )
 
-            write_and_check(drop_s3_wave_b, "unbalanced A/B sample count", "drop_s3_wave_b")
+            write_and_check(drop_s3_wave_b, "sample count mismatch", "drop_s3_wave_b")
 
             # 6. Missing 1 sample on Side B in suite4 cold_startup
             def drop_s4_startup(rep: dict[str, object]) -> None:
@@ -1566,7 +1387,7 @@ class Stage6VirGatesTest(unittest.TestCase):
             def mismatch_expected_reps(rep: dict[str, object]) -> None:
                 rep["meta"]["expected_reps"] = {"suite1_regular_builds_tests": 5}  # type: ignore[index]
 
-            write_and_check(mismatch_expected_reps, "sample count mismatch", "mismatch_exp_reps")
+            write_and_check(mismatch_expected_reps, "meta.expected_reps", "mismatch_exp_reps")
 
             # 9. Elseif report missing 1 timed sample on Side B MUST be rejected!
             es = self._build_consistent_elseif_report(rev_a, rev_b, reps=4)
@@ -1645,6 +1466,9 @@ class Stage6VirGatesTest(unittest.TestCase):
             dirty_rep["meta"]["dirty_diff_sha256"] = "d" * 64  # type: ignore[index]
             dirty_rep["meta"]["dirty_status_count"] = 1  # type: ignore[index]
             dirty_rep["meta"]["rev_B_mode"] = "dirty_worktree_snapshot"  # type: ignore[index]
+            dirty_rep["meta"]["snapshot_provenance"].update(  # type: ignore[index]
+                dirty=True, dirty_diff_sha256="d" * 64, rev_B_mode="dirty_worktree_snapshot", rev_B_archive_sha256=None,
+            )
             dirty_path = root / "dirty.json"
             dirty_path.write_text(json.dumps(dirty_rep), encoding="utf-8")
 
@@ -1767,6 +1591,167 @@ class Stage6VirGatesTest(unittest.TestCase):
                     expected_rev_b=rev_b,
                     expected_provenance=runner_meta,  # type: ignore[arg-type]
                 )
+
+
+    def test_r1_30_required_snapshot_and_runner_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "full.json"
+            rev_a, rev_b = "1" * 40, "2" * 40
+            valid = self._build_consistent_full_report(rev_a, rev_b)
+            runner = self._build_consistent_elseif_report(rev_a, rev_b)["meta"]
+            path.write_text(json.dumps(valid), encoding="utf-8")
+            self.assertTrue(ab.verify_full_report(path, expected_provenance=runner)["runtime_provenance_compared"])
+            self.assertFalse(ab.verify_full_report(path)["runtime_provenance_compared"])
+
+            def reject(mutator, pattern, expected=runner):
+                report = copy.deepcopy(valid)
+                mutator(report)
+                path.write_text(json.dumps(report), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ab.verify_full_report(path, expected_provenance=expected)
+
+            reject(lambda r:r["meta"].pop("snapshot_provenance"), "meta.snapshot_provenance")
+            reject(lambda r:r["meta"]["snapshot_provenance"].pop("snapshot_B_tree_sha256"), "snapshot_B_tree_sha256")
+            reject(lambda r:r["meta"]["snapshot_provenance"].update(snapshot_B_tree_sha256="f"*64), "snapshot_B_tree_sha256")
+            reject(lambda r:r["meta"]["input_digests"].update(kprove_A_sha256="f"*64), "snapshot input digest mismatch for kprove_A_sha256")
+            reject(lambda r:r["meta"]["input_digests"].pop("stage4_bench_B_sha256"), "stage4_bench_B_sha256")
+
+            def stale_kprove(r):
+                s0 = r["suite0_kprove_toolchain"]
+                s0["kprove_a_sha256"] = "f" * 64
+                s0["kprove_binary_parity"]["bin_sha256"]["A"] = "f" * 64
+            reject(stale_kprove, "kprove binary provenance mismatch for kprove_A_sha256")
+            reject(lambda r:r["meta"].pop("expected_reps"), "meta.expected_reps")
+            reject(lambda r:r["meta"]["expected_reps"].update(suite0_kprove_cold_build=1), "expected_reps mismatch")
+
+            def underreport_both(r):
+                s0 = r["suite0_kprove_toolchain"]
+                for key in ("kprove_cold_build_ms", "kprove_cold_build_rss_mib", "kprove_cold_build_footprint_mib"):
+                    s0[key]["A"] = fg.summarize([s0[key]["A"]["runs"][0]])
+                    s0[key]["B"] = fg.summarize([s0[key]["B"]["runs"][0]])
+                    s0[key]["delta_pct"] = fg.pct_delta(s0[key]["B"]["p50"], s0[key]["A"]["p50"])
+            reject(underreport_both, "sample count mismatch")
+            missing_runner = copy.deepcopy(runner)
+            missing_runner.pop("kova_bin_sha256")
+            reject(lambda r:None, "runner.kova_bin_sha256", expected=missing_runner)
+            missing_runner = copy.deepcopy(runner)
+            missing_runner.pop("input_digests")
+            reject(lambda r:None, "runner.input_digests", expected=missing_runner)
+
+    def test_r1_30_measured_memory_must_not_be_zero_or_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "full.json"
+            valid = self._build_consistent_full_report("1" * 40, "2" * 40)
+            for key in ("kprove_cold_build_rss_mib", "kprove_cold_build_footprint_mib"):
+                with self.subTest(key=key):
+                    report = copy.deepcopy(valid)
+                    metric = report["suite0_kprove_toolchain"][key]
+                    metric["A"] = fg.summarize([0.0] * 5)
+                    metric["B"] = fg.summarize([0.0] * 5)
+                    metric["delta_pct"] = 0.0
+                    path.write_text(json.dumps(report), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "invalid numeric run sample"):
+                        ab.verify_full_report(path)
+            # Missing RSS is an infrastructure error, not a 0-MiB improvement.
+            for line in ("", "0 maximum resident set size"):
+                fake = subprocess.CompletedProcess([], 0, stdout="", stderr=line)
+                with mock.patch.object(subprocess, "run", return_value=fake):
+                    for run in (fg.run_time_l, ab.run_time_l):
+                        with self.assertRaisesRegex(RuntimeError, "missing or zero maximum resident set size"):
+                            run(["fixture"])
+            fake = subprocess.CompletedProcess([], 0, stdout="", stderr="1048576 maximum resident set size\n")
+            with mock.patch.object(subprocess, "run", return_value=fake):
+                result = fg.run_time_l(["fixture"])
+                self.assertEqual(result["rss_mib"], 1.0)
+                self.assertIsNone(result["footprint_mib"])
+
+
+    def test_r1_30_mode_all_binds_current_proved_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            rev_a, rev_b = init_temp_git_repo(repo)
+            full = self._build_consistent_full_report(rev_a, rev_b)
+            runner = self._build_consistent_elseif_report(rev_a, rev_b)
+            proved = root / "kova_proved"
+            proved.write_bytes(b"current compiler fixture")
+            proved.chmod(0o755)
+            full["meta"]["kova_proved_bin_sha256"] = fg.sha256_file(proved)
+            report = root / "full.json"
+            report.write_text(json.dumps(full), encoding="utf-8")
+            argv = ["--mode", "all", "--repo", str(repo), "--rev-a", rev_a, "--rev-b", rev_b,
+                    "--full-report", str(report), "--out", str(root / "elseif.json")]
+
+            def run(args, side_effect=None):
+                err = io.StringIO()
+                with (mock.patch.object(ab, "run_elseif_ab", return_value=runner, side_effect=side_effect) as run_ab,
+                      mock.patch.object(fg, "KOVA_PROVED", proved),
+                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err)):
+                    rc = ab.main(argv + args)
+                    return rc, err.getvalue(), run_ab.call_count
+
+            # Same default as full runner; explicit pinned path works too.
+            self.assertEqual(run([]), (0, "", 1))
+            self.assertEqual(run(["--kova-proved", str(proved)]), (0, "", 1))
+            different = root / "different"
+            different.write_bytes(b"different compiler fixture")
+            different.chmod(0o755)
+            rc, err, calls = run(["--kova-proved", str(different)])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("kova_proved_bin_sha256", err)
+            self.assertEqual(calls, 0)
+            rc, _, calls = run(["--kova-proved", str(root / "missing")])
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(calls, 0)
+            proved.chmod(0o644)
+            rc, err, calls = run([])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("not an executable file", err)
+            self.assertEqual(calls, 0)
+            proved.chmod(0o755)
+
+            def changed(*args, **kwargs):
+                proved.write_bytes(b"changed during benchmark")
+                return runner
+            rc, err, calls = run([], side_effect=changed)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("identity changed during benchmark", err)
+            self.assertEqual(calls, 1)
+
+
+    def test_r1_30_path_tool_selection_matches_executed_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            caller, worktree = root / "caller", root / "worktree"
+            caller.mkdir()
+            worktree.mkdir()
+            (caller / "bin").mkdir()
+            path_tool = caller / "bin/fixture_tool"
+            cwd_tool = caller / "fixture_tool"
+            for path, output in ((path_tool, "on PATH"), (cwd_tool, "in cwd")):
+                path.write_text(f"#!/bin/sh\nprintf '%s' '{output}'\n", encoding="utf-8")
+                path.chmod(0o755)
+            original_cwd = Path.cwd()
+            try:
+                os.chdir(caller)
+                with mock.patch.dict(os.environ, {"PATH": "bin:/usr/bin"}):
+                    tool_env = fg.runner_tool_environment()
+                    identity = fg.resolve_tool_sha256("fixture_tool", env=tool_env)
+                    self.assertEqual(identity, (str(path_tool), fg.sha256_file(path_tool)))
+                    self.assertEqual(subprocess.check_output(["fixture_tool"], env=tool_env, cwd=worktree, text=True), "on PATH")
+                    self.assertEqual(subprocess.check_output([identity[0]], env=tool_env, cwd=worktree, text=True), "on PATH")
+                    self.assertEqual(fg.resolve_tool_sha256(Path("fixture_tool"))[1], fg.sha256_file(cwd_tool))
+                    self.assertEqual(fg.resolve_tool_sha256("./fixture_tool")[1], fg.sha256_file(cwd_tool))
+                    fg.require_stable_toolchain({"fixture_tool": identity}, tool_env)
+                    with self.assertRaises(FileNotFoundError):
+                        fg.resolve_tool_sha256("fixture_tool", env={"PATH": "/usr/bin"})
+                    with self.assertRaises(FileNotFoundError):
+                        fg.resolve_tool_sha256(Path("bin/absent"), env=tool_env)
+                    path_tool.write_text("#!/bin/sh\nprintf changed\n", encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                        fg.require_stable_toolchain({"fixture_tool": identity}, tool_env)
+            finally:
+                os.chdir(original_cwd)
 
 
 if __name__ == "__main__":

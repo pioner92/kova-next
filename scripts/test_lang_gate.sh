@@ -356,6 +356,7 @@ assert d["total_elapsed_ms"] >= d["steps_elapsed_ms"] > 0.0
 assert d["planning_elapsed_ms"] >= 0.0
 assert "selected=3/62" in d["steps"][0]["stdout"], d["steps"][0]["stdout"]
 PY
+python3 "$LANG_ROOT/scripts/test_tia_gate.py"
 echo "PASS [9/9]: OPT-07 (in-process TIA + KOVA_TIA override) & OPT-11 (lazy fast plan + honest timing) passed"
 
 echo "=== ALL 9 lang-gate.sh TESTS PASSED ==="

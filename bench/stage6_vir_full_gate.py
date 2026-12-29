@@ -41,6 +41,15 @@ KOVA_PROVED = LANG / "kova_fork/src_work/kova-out/release/kova_proved"
 OUT_JSON = LANG / "bench/results/stage6-vir-ab-full.json"
 DEFAULT_REV_A = "5076129"
 DEFAULT_REV_B = "HEAD"
+FULL_EXPECTED_REPS = {
+    "suite0_kprove_cold_build": 5,
+    "suite1_regular_builds_tests": 5,
+    "suite2_incremental_verify": 7,
+    "suite3_parallel_8_worktrees": 3,
+    "suite4_cold_startup": 15,
+    "suite4_aq_pilot_full_workload": 5,
+    "suite4_runtime_benchmarks": 7,
+}
 
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
@@ -87,6 +96,20 @@ def hash_directory_tree(
             digest = sha256_file(fp)
             h.update(f"F\0{rel}\0{st.st_size}\0{digest}\n".encode("utf-8"))
     return h.hexdigest()
+
+
+def capture_snapshot_input_digests(repo_a: Path, repo_b: Path) -> dict[str, str]:
+    """Record the identical input inventory for both independent runners."""
+    return {
+        f"{name}_{side}_sha256": hash_directory_tree(repo / rel)
+        for name, rel, sides in (
+            ("kprove", "kprove", (("A", repo_a), ("B", repo_b))),
+            ("aq_pilot", "aq_pilot", (("A", repo_a), ("B", repo_b))),
+            ("libs", "libs", (("A", repo_a), ("B", repo_b))),
+            ("stage4_bench", "bench/stage4_bench", (("B", repo_b),)),
+        )
+        for side, repo in sides
+    }
 
 
 def _extract_macho64_text_slice(data: bytes, base_off: int, slice_size: int) -> bytes:
@@ -612,13 +635,13 @@ def run_time_l(
         raise RuntimeError(
             f"cmd failed rc={p.returncode}: {cmd}\nSTDOUT:\n{p.stdout[-1500:]}\nSTDERR:\n{p.stderr[-1500:]}"
         )
-    rss = foot = insts = 0
+    insts = 0
     m = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
-    if m:
-        rss = int(m.group(1))
+    if not m or int(m.group(1)) <= 0:
+        raise RuntimeError(f"missing or zero maximum resident set size: {cmd}")
+    rss = int(m.group(1))
     m = re.search(r"(\d+)\s+peak memory footprint", p.stderr)
-    if m:
-        foot = int(m.group(1))
+    foot = int(m.group(1)) if m and int(m.group(1)) > 0 else None
     m = re.search(r"(\d+)\s+instructions retired", p.stderr)
     if m:
         insts = int(m.group(1))
@@ -626,7 +649,7 @@ def run_time_l(
         "rc": p.returncode,
         "wall_ms": dt_ms,
         "rss_mib": rss / (1024 * 1024),
-        "footprint_mib": foot / (1024 * 1024),
+        "footprint_mib": foot / (1024 * 1024) if foot is not None else None,
         "insts_m": insts / 1e6,
         "stdout": p.stdout,
         "stderr": p.stderr,
@@ -647,15 +670,39 @@ def parse_kprove_stats(stdout: str) -> dict[str, int]:
     return res
 
 
-def resolve_tool_sha256(name_or_path: str | Path) -> tuple[str, str]:
-    p = Path(name_or_path)
-    if not p.is_file():
-        found = shutil.which(str(name_or_path))
-        if not found:
-            raise FileNotFoundError(f"tool binary not found: {name_or_path}")
-        p = Path(found)
-    resolved = p.resolve()
-    return str(resolved), sha256_file(resolved)
+def absolute_tool_spelling(path: str) -> str:
+    # Preserve symlink/.. traversal exactly as the OS would resolve it.
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path or os.curdir)
+
+
+def runner_tool_environment() -> dict[str, str]:
+    """Freeze PATH against the caller cwd before running in isolated worktrees."""
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join(absolute_tool_spelling(part) for part in os.get_exec_path(env))
+    return env
+
+
+def resolve_tool_sha256(name_or_path: str | Path, *, env: dict[str, str] | None = None) -> tuple[str, str]:
+    # Bare command strings follow execvp/PATH lookup; a Path or qualified
+    # string explicitly names a file. Never prefer an unrelated cwd file.
+    raw = os.fspath(name_or_path)
+    if isinstance(name_or_path, str) and not os.path.dirname(raw):
+        found = shutil.which(raw, path=env.get("PATH") if env is not None else None)
+        if found is None:
+            raise FileNotFoundError(f"tool binary not found on PATH: {raw}")
+        raw = found
+    selected = Path(absolute_tool_spelling(raw))
+    if not selected.is_file() or not os.access(selected, os.X_OK):
+        raise FileNotFoundError(f"tool binary not executable: {selected}")
+    # Keep the absolute executable spelling for argv[0]/symlink dispatch,
+    # while the digest reads the actual target bytes.
+    return str(selected), sha256_file(selected)
+
+
+def require_stable_toolchain(identities: dict[str | Path, tuple[str, str]], env: dict[str, str]) -> None:
+    for selector, expected in identities.items():
+        if resolve_tool_sha256(selector, env=env) != expected:
+            raise RuntimeError(f"tool binary identity changed during benchmark: {selector}")
 
 
 class ProcTreeSampler:
@@ -676,6 +723,8 @@ class ProcTreeSampler:
     def stop(self) -> dict[str, float]:
         self._stop.set()
         self._thread.join(timeout=2.0)
+        if self._thread.is_alive() or not self.samples or self.peak_rss_mib <= 0:
+            raise RuntimeError("parallel wave resource sampling missing or incomplete")
         return {
             "peak_concurrent_rss_mib": round(self.peak_rss_mib, 2),
             "peak_concurrent_cpu_pct": round(self.peak_cpu_pct, 1),
@@ -775,30 +824,25 @@ def main(argv: list[str] | None = None) -> int:
         repo_a: Path = snaps["repo_a"]
         repo_b: Path = snaps["repo_b"]
 
-        # Toolchain versions and exact binary digests
-        kova_ver = subprocess.run(["kova", "--version"], capture_output=True, text=True, check=True).stdout.strip()
-        z3_ver = subprocess.run(["z3", "--version"], capture_output=True, text=True, check=True).stdout.strip()
-        cvc5_ver = subprocess.run(["cvc5", "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0].strip()
-        kova_bin_path, kova_bin_sha256 = resolve_tool_sha256("kova")
-        kova_proved_path, kova_proved_sha256 = resolve_tool_sha256(kova_proved_bin)
-        z3_bin_path, z3_bin_sha256 = resolve_tool_sha256("z3")
-        cvc5_bin_path, cvc5_bin_sha256 = resolve_tool_sha256("cvc5")
+        # Bind the actual PATH selection and use it in every worktree.
+        tool_env = runner_tool_environment()
+        tool_ids = {name: resolve_tool_sha256(name, env=tool_env)
+                    for name in ("kova", "z3", "cvc5", kova_proved_bin)}
+        kova_bin_path, kova_bin_sha256 = tool_ids["kova"]
+        kova_proved_path, kova_proved_sha256 = tool_ids[kova_proved_bin]
+        z3_bin_path, z3_bin_sha256 = tool_ids["z3"]
+        cvc5_bin_path, cvc5_bin_sha256 = tool_ids["cvc5"]
+        kova_ver = subprocess.run([kova_bin_path, "--version"], env=tool_env, capture_output=True, text=True, check=True).stdout.strip()
+        z3_ver = subprocess.run([z3_bin_path, "--version"], env=tool_env, capture_output=True, text=True, check=True).stdout.strip()
+        cvc5_ver = subprocess.run([cvc5_bin_path, "--version"], env=tool_env, capture_output=True, text=True, check=True).stdout.splitlines()[0].strip()
 
-        input_digests = {
-            "kprove_A_sha256": hash_directory_tree(repo_a / "kprove"),
-            "kprove_B_sha256": hash_directory_tree(repo_b / "kprove"),
-            "aq_pilot_A_sha256": hash_directory_tree(repo_a / "aq_pilot"),
-            "aq_pilot_B_sha256": hash_directory_tree(repo_b / "aq_pilot"),
-            "libs_A_sha256": hash_directory_tree(repo_a / "libs"),
-            "libs_B_sha256": hash_directory_tree(repo_b / "libs"),
-            "stage4_bench_B_sha256": hash_directory_tree(repo_b / "bench/stage4_bench"),
-        }
+        input_digests = capture_snapshot_input_digests(repo_a, repo_b)
 
         # ------------------------------------------------------------------
         # 0. Interleaved 5-rep clean kprove build (checks build time & RSS!)
         # ------------------------------------------------------------------
         print("=== [0/4] Interleaved 5-rep kprove cold build (A vs B) ===", flush=True)
-        env_base = {**os.environ, "LIBRARY_PATH": str(cread_dir), "CPATH": str(cread_dir)}
+        env_base = {**tool_env, "LIBRARY_PATH": str(cread_dir), "CPATH": str(cread_dir)}
         build_a_ms, build_b_ms = [], []
         build_a_rss, build_b_rss = [], []
         build_a_foot, build_b_foot = [], []
@@ -813,12 +857,14 @@ def main(argv: list[str] | None = None) -> int:
                 with tempfile.TemporaryDirectory(dir=ab_root) as td:
                     xdg = make_isolated_xdg(Path(td))
                     r = run_time_l(
-                        ["kova", "build", "--release"],
+                        [kova_bin_path, "build", "--release"],
                         cwd=kdir,
                         env={**env_base, "XDG_CACHE_HOME": str(xdg)},
                     )
                     l_ms.append(r["wall_ms"])
                     l_rss.append(r["rss_mib"])
+                    if r["footprint_mib"] is None:
+                        raise RuntimeError("missing or zero peak memory footprint for kprove cold build")
                     l_foot.append(r["footprint_mib"])
             print(
                 f"  rep {rep+1}/5: A={build_a_ms[-1]:.0f}ms ({build_a_rss[-1]:.0f}MiB) | "
@@ -874,33 +920,33 @@ def main(argv: list[str] | None = None) -> int:
                     tdp = Path(td)
                     proj = copy_user_proj(tdp / "ws", src_repo)
                     xdg = make_isolated_xdg(tdp)
-                    env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
-                    r = run_time_l(["kova", "check"], cwd=proj, env=env)
+                    env = {**tool_env, "XDG_CACHE_HOME": str(xdg)}
+                    r = run_time_l([kova_bin_path, "check"], cwd=proj, env=env)
                     s1_metrics["cold_check"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["cold_check"][f"{side}_rss"].append(r["rss_mib"])
-                    r = run_time_l(["kova", "check"], cwd=proj, env=env)
+                    r = run_time_l([kova_bin_path, "check"], cwd=proj, env=env)
                     s1_metrics["warm_check"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["warm_check"][f"{side}_rss"].append(r["rss_mib"])
                 with tempfile.TemporaryDirectory(dir=ab_root) as td:
                     tdp = Path(td)
                     proj = copy_user_proj(tdp / "ws", src_repo)
                     xdg = make_isolated_xdg(tdp)
-                    env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
-                    r = run_time_l(["kova", "build", "--release"], cwd=proj, env=env)
+                    env = {**tool_env, "XDG_CACHE_HOME": str(xdg)}
+                    r = run_time_l([kova_bin_path, "build", "--release"], cwd=proj, env=env)
                     s1_metrics["cold_build_rel"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["cold_build_rel"][f"{side}_rss"].append(r["rss_mib"])
-                    r = run_time_l(["kova", "build", "--release"], cwd=proj, env=env)
+                    r = run_time_l([kova_bin_path, "build", "--release"], cwd=proj, env=env)
                     s1_metrics["warm_build_rel"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["warm_build_rel"][f"{side}_rss"].append(r["rss_mib"])
                 with tempfile.TemporaryDirectory(dir=ab_root) as td:
                     tdp = Path(td)
                     proj = copy_user_proj(tdp / "ws", src_repo)
                     xdg = make_isolated_xdg(tdp)
-                    env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
-                    r = run_time_l(["kova", "test"], cwd=proj, env=env)
+                    env = {**tool_env, "XDG_CACHE_HOME": str(xdg)}
+                    r = run_time_l([kova_bin_path, "test"], cwd=proj, env=env)
                     s1_metrics["cold_test"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["cold_test"][f"{side}_rss"].append(r["rss_mib"])
-                    r = run_time_l(["kova", "test"], cwd=proj, env=env)
+                    r = run_time_l([kova_bin_path, "test"], cwd=proj, env=env)
                     s1_metrics["warm_test"][f"{side}_ms"].append(r["wall_ms"])
                     s1_metrics["warm_test"][f"{side}_rss"].append(r["rss_mib"])
 
@@ -936,9 +982,9 @@ def main(argv: list[str] | None = None) -> int:
             xdg = make_isolated_xdg(sd)
             kcache = sd / "kprove_cache"
             kcache.mkdir(parents=True, exist_ok=True)
-            env = {**os.environ, "XDG_CACHE_HOME": str(xdg), "KPROVE_CACHE_DIR": str(kcache)}
-            run_time_l(["kova", "build", "--release"], cwd=proj, env=env)
-            run_time_l(["kova", "test"], cwd=proj, env=env)
+            env = {**tool_env, "XDG_CACHE_HOME": str(xdg), "KPROVE_CACHE_DIR": str(kcache)}
+            run_time_l([kova_bin_path, "build", "--release"], cwd=proj, env=env)
+            run_time_l([kova_bin_path, "test"], cwd=proj, env=env)
             run_time_l([str(kp_bin), "--package", "--summary", "--stats", str(proj / "core")], env=env)
             s2_ws[side] = {"proj": proj, "xdg": xdg, "kcache": kcache, "kp": kp_bin}
 
@@ -954,12 +1000,12 @@ def main(argv: list[str] | None = None) -> int:
             new_send = orig_send.replace(anchor_leaf, mut_expr, 1)
             for side in ["A", "B"]:
                 ws = s2_ws[side]
-                env = {**os.environ, "XDG_CACHE_HOME": str(ws["xdg"]), "KPROVE_CACHE_DIR": str(ws["kcache"])}
+                env = {**tool_env, "XDG_CACHE_HOME": str(ws["xdg"]), "KPROVE_CACHE_DIR": str(ws["kcache"])}
                 sg = ws["proj"] / "core/src/send_guard.kova"
                 sg.write_text(new_send)
                 t0 = time.perf_counter()
-                run_time_l(["kova", "build", "--release"], cwd=ws["proj"], env=env)
-                run_time_l(["kova", "test"], cwd=ws["proj"] / "core", env=env)
+                run_time_l([kova_bin_path, "build", "--release"], cwd=ws["proj"], env=env)
+                run_time_l([kova_bin_path, "test"], cwd=ws["proj"] / "core", env=env)
                 pr = run_time_l(
                     [str(ws["kp"]), "--package", f"--affected={sg}", "--summary", "--stats", str(ws["proj"] / "core")],
                     env=env,
@@ -999,12 +1045,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             for side in ["A", "B"]:
                 ws = s2_ws[side]
-                env = {**os.environ, "XDG_CACHE_HOME": str(ws["xdg"]), "KPROVE_CACHE_DIR": str(ws["kcache"])}
+                env = {**tool_env, "XDG_CACHE_HOME": str(ws["xdg"]), "KPROVE_CACHE_DIR": str(ws["kcache"])}
                 lc = ws["proj"] / "core/src/lifecycle.kova"
                 lc.write_text(new_lc)
                 t0 = time.perf_counter()
-                run_time_l(["kova", "build", "--release"], cwd=ws["proj"], env=env)
-                run_time_l(["kova", "test"], cwd=ws["proj"] / "core", env=env)
+                run_time_l([kova_bin_path, "build", "--release"], cwd=ws["proj"], env=env)
+                run_time_l([kova_bin_path, "test"], cwd=ws["proj"] / "core", env=env)
                 pr = run_time_l(
                     [str(ws["kp"]), "--package", f"--affected={lc}", "--summary", "--stats", str(ws["proj"] / "core")],
                     env=env,
@@ -1124,7 +1170,7 @@ def main(argv: list[str] | None = None) -> int:
             }
 
         def task_kprove_pkg(wi: int, wt: Path, kp_bin: Path, caches: dict[str, Path]) -> dict[str, Any]:
-            env = {**os.environ, "XDG_CACHE_HOME": str(caches["xdg"]), "KPROVE_CACHE_DIR": str(caches["kcache"])}
+            env = {**tool_env, "XDG_CACHE_HOME": str(caches["xdg"]), "KPROVE_CACHE_DIR": str(caches["kcache"])}
             r = run_time_l([str(kp_bin), "--package", "--summary", "--stats", str(wt / "aq_pilot/core")], env=env)
             st = parse_kprove_stats(r["stdout"])
             assert st.get("smt_proved") == 45 and st.get("refuted") == 0, f"wt {wi} unexpected verdict: {r['stdout'][-400:]}"
@@ -1175,15 +1221,15 @@ def main(argv: list[str] | None = None) -> int:
                     edited_rels.append(rel)
 
                 def task_div(wi: int, wt: Path, kp: Path, caches: dict[str, Path]) -> dict[str, Any]:
-                    env = {**os.environ, "XDG_CACHE_HOME": str(caches["xdg"]), "KPROVE_CACHE_DIR": str(caches["kcache"])}
+                    env = {**tool_env, "XDG_CACHE_HOME": str(caches["xdg"]), "KPROVE_CACHE_DIR": str(caches["kcache"])}
                     t0 = time.perf_counter()
-                    run_time_l(["kova", "test"], cwd=wt / "aq_pilot/core", env=env)
+                    run_time_l([kova_bin_path, "test"], cwd=wt / "aq_pilot/core", env=env)
                     eff_file = wt / "aq_pilot" / edited_rels[wi]
                     pr = run_time_l(
                         [str(kp), "--package", f"--affected={eff_file}", "--summary", "--stats", str(wt / "aq_pilot/core")],
                         env=env,
                     )
-                    run_time_l(["kova", "build", "--release"], cwd=wt / "aq_pilot", env=env)
+                    run_time_l([kova_bin_path, "build", "--release"], cwd=wt / "aq_pilot", env=env)
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     st = parse_kprove_stats(pr["stdout"])
                     assert st.get("refuted") == 0 and st.get("error") == 0, f"wt {wi} div failed: {pr['stdout'][-400:]}"
@@ -1219,7 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
             wt = wt_dirs[side][7]
             sg = wt / "aq_pilot/core/src/send_guard.kova"
             sg.write_text(bad_send)
-            env = {**os.environ, "XDG_CACHE_HOME": str(wt_caches[side]["xdg"]), "KPROVE_CACHE_DIR": str(wt_caches[side]["kcache"])}
+            env = {**tool_env, "XDG_CACHE_HOME": str(wt_caches[side]["xdg"]), "KPROVE_CACHE_DIR": str(wt_caches[side]["kcache"])}
             r = run_time_l(
                 [str(kp_bin), "--package", f"--affected={sg}", str(wt / "aq_pilot/core")],
                 env=env,
@@ -1264,8 +1310,8 @@ def main(argv: list[str] | None = None) -> int:
             sd = s4_root / side
             proj = copy_user_proj(sd / "ws", src_repo)
             xdg = make_isolated_xdg(sd)
-            env = {**os.environ, "XDG_CACHE_HOME": str(xdg)}
-            run_time_l(["kova", "build", "--release"], cwd=proj, env=env)
+            env = {**tool_env, "XDG_CACHE_HOME": str(xdg)}
+            run_time_l([kova_bin_path, "build", "--release"], cwd=proj, env=env)
             aq_bin = proj / "kova-out/release/aq_pilot"
             aq_info = inspect_macho_binary(aq_bin)
 
@@ -1276,7 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
             run_time_l([str(kp_bin), "--package", "--no-cache", f"--emit-proof-cert={cert_path}", str(sb_dir)], env=env)
             cert_info = inspect_proof_cert(cert_path, sb_dir)
             r_build = run_time_l(
-                [str(kova_proved_bin), "build", "--release"],
+                [kova_proved_path, "build", "--release"],
                 cwd=sb_dir,
                 env={**env, "KOVA_PROVED_CERT": str(cert_path), "KOVA_PROVED_LOG": "1"},
             )
@@ -1364,15 +1410,7 @@ def main(argv: list[str] | None = None) -> int:
                 "dirty_status_count": snaps["dirty_status_count"],
                 "diff_A_to_B_sha256": snaps["diff_a_to_b_sha256"],
                 "snapshot_provenance": snaps["snapshot_provenance"],
-                "expected_reps": {
-                    "suite0_kprove_cold_build": 5,
-                    "suite1_regular_builds_tests": 5,
-                    "suite2_incremental_verify": 7,
-                    "suite3_parallel_8_worktrees": 3,
-                    "suite4_cold_startup": 15,
-                    "suite4_aq_pilot_full_workload": 5,
-                    "suite4_runtime_benchmarks": 7,
-                },
+                "expected_reps": dict(FULL_EXPECTED_REPS),
                 "kova_version": kova_ver,
                 "kova_bin_path": kova_bin_path,
                 "kova_bin_sha256": kova_bin_sha256,
@@ -1392,6 +1430,7 @@ def main(argv: list[str] | None = None) -> int:
             "suite3_parallel_8_worktrees": suite3,
             "suite4_user_binary_and_runtime": suite4,
         }
+        require_stable_toolchain(tool_ids, tool_env)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"=== COMPLETE: wrote {args.out} ===", flush=True)
