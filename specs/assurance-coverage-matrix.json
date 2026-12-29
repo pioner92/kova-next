@@ -1,0 +1,253 @@
+{
+  "schema": "kova-assurance-coverage-matrix-v1",
+  "version": 1,
+  "description": "Machine-readable mapping from all 7 historical root failure classes across Delta Reviews R1-R6 (68 findings total) to expected properties, independent oracles/models, executable verification commands, and honest scope/limitation boundaries.",
+  "summary": {
+    "review_rounds": [
+      "R1",
+      "R2",
+      "R3",
+      "R4",
+      "R5",
+      "R6"
+    ],
+    "findings_per_round": {
+      "R1": 31,
+      "R2": 10,
+      "R3": 7,
+      "R4": 9,
+      "R5": 5,
+      "R6": 6
+    },
+    "total_historical_findings": 68,
+    "root_class_count": 7,
+    "epistemic_policy": "No guessed coverage percentages. Every class separates formal SMT/Quint proofs from differential, property, mutation, and live integration checks, and explicitly states outside-model boundaries per docs/trust.md."
+  },
+  "root_classes": [
+    {
+      "id": "RC-1",
+      "name": "Verifier Soundness, Float/IR Semantics, Cache Key Completeness & CLI/Test-Gen Fidelity",
+      "historical_findings": [
+        "R1-01",
+        "R1-02",
+        "R1-03",
+        "R1-13",
+        "R1-31",
+        "R3-01",
+        "R3-02",
+        "R3-03",
+        "R4-03",
+        "R5-04",
+        "R6-03",
+        "R6-04"
+      ],
+      "finding_count": 12,
+      "historical_failure_pattern": "Divergence between SMT encodings and native Kova/IEEE-754 semantics (NaN/Inf comparisons, division-by-zero, binary f32/f64 MAX and RN-even overflow thresholds, float array equality), incomplete manual AST/IR dependency traversal missing LHS subscript mutations, incomplete modular cache key preimages, unescaped control bytes or inconsistent --json CLI error output, and non-compiling float lowering in --emit-tests.",
+      "expected_property": "No unsound proof (0 false PROVED verdicts on adversarial corpus), bit-consistent 4-state IEEE-754 float classification and checked narrowing between code, contracts, and native execution, complete canonical VIR/IR dependency closure and modular cache keys, mandatory cert consumption verification, RFC 8259 JSON across all CLI paths, and compiling/passing native differential tests under both --sanitize and --release.",
+      "independent_oracle_or_model": "Dual independent SMT solvers (Z3 5.5.0 + cvc5 1.5.0 aborting on disagreement), independently authored adversarial corpus/bad/ + corpus/good/ manifest suite, live native execution differential oracle (kova test --sanitize vs kova test --release via --emit-tests), and kova_proved cert-v4 consumer verification.",
+      "verification_commands": [
+        "bash kprove/run_corpus.sh --no-cache",
+        "bash kprove/run_diff_test.sh",
+        "bash kprove/test_delta_r1_soundness.sh",
+        "bash kprove/test_delta_r3_r4_soundness.sh",
+        "bash kprove/test_delta_r5_r6.sh",
+        "bash kprove/test_payload_enums.sh",
+        "bash kprove/test_vir6_review.sh"
+      ],
+      "evidence_artifacts": [
+        "docs/trust.md",
+        "kprove-cert-v4"
+      ],
+      "scope_and_limitations": "Proves absence of counterexamples only within the TCB documented in docs/trust.md (64-bit targets, single-threaded functions). Intermediate ULP rounding across chained floating-point operations, subnormal underflow to zero, -0.0 vs +0.0 sign-bit distinction, and compiler MIR/codegen bugs outside tested differential paths remain outside the SMT model. Specification intent still requires human review and mutation checks (kprove --mutate)."
+    },
+    {
+      "id": "RC-2",
+      "name": "Compiler Release-Cache Soundness, ObjC/ld64 Linking & kbind Toolchain Isolation",
+      "historical_findings": [
+        "R1-04",
+        "R1-05",
+        "R1-14",
+        "R2-01",
+        "R2-02",
+        "R4-01",
+        "R4-02",
+        "R5-01",
+        "R6-01"
+      ],
+      "finding_count": 9,
+      "historical_failure_pattern": "Stale no-op release cache hits across C/ObjC include search path differences, negative header lookups, Phase-2 line splicing, or __DATE__/__TIME__/__TIMESTAMP__ macros; overly broad -force_load or global -Wl,-ObjC breaking dead-stripping or .dylib-first ld64 policy across split/joined -L/-Wl,/-Xlinker flags and wrapper CC scripts; incomplete kbind SDK/deployment-target cache keys, pipefail-masked nm checks, or silent fallback when kova_proved is missing.",
+      "expected_property": "Release no-op fast-path fails closed on any C/ObjC header, negative lookup, macro, SDK, flag, or file content/mtime change; static ObjC archive extraction links only ObjC object members without impairing C dead-stripping (150,312 B libaq_bridge.a C binary) or .dylib-first resolution across all linker flag spellings and wrapper CC scripts; kbind fails closed when kova_proved is unavailable and seals SDK/deployment target in cache keys.",
+      "independent_oracle_or_model": "Fresh uncached rebuild comparison oracle (cached binary vs full clean build), Mach-O binary size and symbol inspection (nm / otool / dead-strip byte count), real clang -### wrapper probing (forward and inverse), and isolated negative regression fixtures.",
+      "verification_commands": [
+        "bash kova_fork/test_noop_release_cache.sh",
+        "bash kova_fork/test_objc_frameworks.sh",
+        "bash kova_fork/test_static_dead_strip.sh",
+        "bash kova_fork/test_k6_float_fma.sh",
+        "bash kova_fork/test_r3_r4_fork.sh",
+        "python3 kbind/test_regressions.py"
+      ],
+      "evidence_artifacts": [
+        "kova-noop-rel-v3",
+        "kprove-cert-v4"
+      ],
+      "scope_and_limitations": "Verified exclusively on native macOS aarch64 (Apple Silicon / ld64 / Apple Clang SDK). Non-Apple linkers (lld/GNU ld), cross-compilation targets, exotic compiler wrapper scripts whose -### output hides dynamically computed -L paths, and filesystem tampering between cache check and link remain outside automated coverage."
+    },
+    {
+      "id": "RC-3",
+      "name": "Durable Execution, Queue/Retry State Machine, Crash Recovery & SSE Protocol Ordering",
+      "historical_findings": [
+        "R1-06",
+        "R1-07",
+        "R1-08",
+        "R1-09",
+        "R1-10",
+        "R1-21",
+        "R1-22",
+        "R1-23",
+        "R2-03",
+        "R2-05",
+        "R2-06",
+        "R2-07",
+        "R2-08",
+        "R3-06",
+        "R3-07",
+        "R4-04",
+        "R4-05",
+        "R4-06",
+        "R4-07",
+        "R4-08",
+        "R5-02",
+        "R5-05",
+        "R6-02",
+        "R6-05",
+        "R6-06"
+      ],
+      "finding_count": 25,
+      "historical_failure_pattern": "Non-transactional SQLite v3->v4 migration, split source_id dedup domains, queue starvation on held/paused rows, silent retry of unknown_outcome after crash/SIGKILL, lost or stale monotonic retry timers across restart or 404/409, non-atomic journal events or incomplete queue_failed payloads, out-of-order live SSE frames or silent truncation on >10k event catch-up replay, streaming UTF-8 split corruption, wall-clock vs CLOCK_MONOTONIC confusion on deadlines, and escaped JSON key/newline handling in IPC/CLI.",
+      "expected_property": "All queue/turn/migration mutations commit atomically in SQLite with unified source_id idempotency; durable starting intent precedes fork/exec and crashed/SIGKILL runs transition strictly to unknown_outcome (never silently retried or marked completed); QueueItemStatus.Paused prevents head-of-line starvation with authorized resume; SSE live and chunked catch-up replay preserve strict ascending seq without gaps or duplicates (failing closed with 503 + exact resume_after_seq on incomplete replay); monotonic internal timers map cleanly to Unix epoch wire timestamps; CLI/IPC handles arbitrary streaming UTF-8 and escaped JSON keys.",
+      "independent_oracle_or_model": "Dual-solver Z3+cvc5 SMT proofs on pure state-transition/framing/queue functions (156 functions in aq_engine_slice, 42 in aq_cli), Quint state-machine model checking across specs/aq_report_gate.qnt and specs/aq_engine_queue.qnt (specs/quint-manifest.tsv), and independent Python black-box live daemon fault-injection suites driving real SQLite databases, SIGKILL crash restarts, >10,000-event SSE replays, and Unix socket IPC under both --sanitize and --release.",
+      "verification_commands": [
+        "python3 aq_engine_slice/test_live.py",
+        "python3 aq_cli/test_integration.py",
+        "bash scripts/quint-cached.sh --manifest specs/quint-manifest.tsv",
+        "bash scripts/lang-gate.sh --deep --package aq_engine_slice"
+      ],
+      "evidence_artifacts": [
+        "specs/quint-manifest.tsv",
+        "specs/aq_engine_queue.qnt",
+        "kprove-cert-v4"
+      ],
+      "scope_and_limitations": "SMT proves pure Kova transitions single-threaded; multi-process crash/restart, SQLite I/O fault injection, and HTTP/SSE streaming are verified via deterministic black-box live integration suites rather than exhaustive distributed model checking. Kernel OOM killer behavior, disk-full corruption below SQLite WAL durability guarantees, and hardware power-loss fsync anomalies remain outside model scope."
+    },
+    {
+      "id": "RC-4",
+      "name": "Cross-Language ABI, Canonical Wire-Tag Parity & FFI Boundary Totality",
+      "historical_findings": [
+        "R1-11",
+        "R1-25",
+        "R2-04"
+      ],
+      "finding_count": 3,
+      "historical_failure_pattern": "Ad-hoc numeric wire-tag tables duplicated across batch*.rs and Kova modules causing silent enum discriminant swaps (WakeSource, TicketActivity, ScopeKind Role=3 vs Agent=4, TroubleKind, NeedsWordTag), ABI version drift between Kova bridge/build.rs/lib.rs, FFI signature or arity drift, or O(N^2) escaped JSON key handling at the Rust FFI boundary.",
+      "expected_property": "Single machine-readable specs/abi-manifest.json (`kova-abi-manifest-v1`, ABI v18) matches aq_pilot/core/src/canonical_tags.kova, rust_bridge/kova_ffi/src/bridge.kova, rust_bridge/rust_crate/{build.rs,src/lib.rs}, and aq-core canonical_tags.rs 1-to-1 with zero drift; zero local magic-number tag match tables in aq-core batch*.rs/policy.rs; exact 1-to-1 symbol, C-ABI param-type/arity, and return-type parity across all 448 export c fn / extern \"C\" declarations; zero //@ requires on any export c fn; linear O(N) escaped JSON key decoding.",
+      "independent_oracle_or_model": "Machine-readable specs/abi-manifest.json validated statically across all 5 code surfaces by scripts/check-abi-manifest.py (< 100 ms), adversarial mutation suite scripts/test_check_abi_manifest.py proving fail-closed detection of injected drift, kprove --audit-callers (audit=0), and live compiled Rust <-> Kova differential parity tests (rust_bridge/rust_crate/tests/ffi_parity.rs + aq-core --features kova-bridge).",
+      "verification_commands": [
+        "python3 scripts/check-abi-manifest.py --json",
+        "python3 scripts/check-abi-manifest.py --aq-root <path-to-aq-repo> --json",
+        "python3 scripts/test_check_abi_manifest.py -v",
+        "cargo test --manifest-path rust_bridge/rust_crate/Cargo.toml --release"
+      ],
+      "evidence_artifacts": [
+        "specs/abi-manifest.json",
+        "kova-evidence-v1"
+      ],
+      "scope_and_limitations": "Static manifest validation covers the 5 canonical cross-module enums (WakeSource, TicketActivity, ScopeKind, TroubleKind, NeedsWordTag), all 448 export c fn / extern \"C\" signatures, ABI version constants, zero //@ requires, and absence of local magic-number match tables for guarded enums in batch*.rs/policy.rs. Domain-specific single-module enums not shared across batches rely on Rust ffi_parity.rs and aq-core differential tests rather than abi-manifest.json. C struct ABI layout changes beyond primitive/slice types are not currently used and would require extending the type map."
+    },
+    {
+      "id": "RC-5",
+      "name": "Boundary Input Validation, Parser/Unicode/Graph/Decimal Compatibility Domains",
+      "historical_findings": [
+        "R1-17",
+        "R1-18",
+        "R1-19",
+        "R1-20",
+        "R1-24",
+        "R3-04"
+      ],
+      "finding_count": 6,
+      "historical_failure_pattern": "Boundary edge-case mismatches between Kova verified libraries and authoritative Rust/RFC specifications: decimal_canon exponent/length boundary breaking either idempotence (canon(canon(x)) == Ok(canon(x))) or backward compatibility with legacy AQ main (256 len / +-10,000 exp vs required 272 / +-10,256), non-strict RFC 3629 UTF-8 overlong/surrogate acceptance in json_lex, Unicode 17.0 is_alphanumeric() / White_Space divergence from Rust std::char, and incomplete CSR graph validation (row_ptr monotonicity and col_idx[e] < num_nodes) in dag_guard.",
+      "expected_property": "decimal_canon accepts a strict superset of legacy AQ main (max_lexeme_len=272 >= 256+16, max_exponent=10256 >= 10000+256) matching Rust json_numbers.rs bit-for-bit with strict idempotence; json_lex enforces strict RFC 3629 UTF-8; text_scan matches Rust char::is_alphanumeric() across all 1,112,064 Unicode 17.0 scalar values and Unicode White_Space in URL checks; dag_guard proves CSR invariants including row_ptr[0]==0, row_ptr[n]==col_idx.len(), and forall e: col_idx[e] < num_nodes.",
+      "independent_oracle_or_model": "Dual-solver Z3+cvc5 proofs in libs/{json_guard,text_scan,dag_guard}, static compatibility-floor enforcement in scripts/check-abi-manifest.py (specs/abi-manifest.json decimal_canon bounds across Kova and Rust json_numbers.rs), exhaustive 1,112,064-scalar differential check against Rust std::char::is_alphanumeric in rust_crate/tests/ffi_parity.rs, and Rust reference implementation differential tests in aq-core.",
+      "verification_commands": [
+        "python3 scripts/check-abi-manifest.py --json",
+        "bash scripts/lang-gate.sh --deep --package libs/json_guard",
+        "bash scripts/lang-gate.sh --deep --package libs/dag_guard",
+        "bash scripts/lang-gate.sh --deep --package libs/text_scan",
+        "cargo test --manifest-path rust_bridge/rust_crate/Cargo.toml --release"
+      ],
+      "evidence_artifacts": [
+        "specs/abi-manifest.json",
+        "kova-evidence-v1",
+        "kprove-cert-v4"
+      ],
+      "scope_and_limitations": "Unicode tables are pinned to Unicode 17.0 matching the pinned Rust toolchain; upgrading Rust to a newer Unicode version requires regenerating and re-checking the 1,112,064-scalar parity test. Decimal canonicalization idempotence is enforced statically on domain constants and checked across unit/differential suites, while unbounded arbitrary-length inputs (> 272 bytes) are explicitly rejected by contract."
+    },
+    {
+      "id": "RC-6",
+      "name": "Linear Resource Lifetimes, Multi-Domain Identity Isolation & GPU/UI Geometry Safety",
+      "historical_findings": [
+        "R1-12",
+        "R1-26",
+        "R1-27",
+        "R1-28",
+        "R2-09",
+        "R3-05",
+        "R4-09",
+        "R5-03"
+      ],
+      "finding_count": 8,
+      "historical_failure_pattern": "Cross-ring or cross-domain receipt/token confusion when independent allocators both start at ID 1, wedged slots when abort_frame discarded an unconsumed linear CommandBufferToken on mismatch, premature reset_frame_ring clearing busy in-flight GPU slots instead of refusing with GpuError.RingBusy, missing epoch fencing on slot_arena reset, viewport origin truncation or overflow in metal_ui_slice, unchecked nil Metal encoder/command-buffer failures, and silent fallback on invalid KPROVE override in negative linear test scripts.",
+      "expected_property": "Linear typestate (CommandBufferToken -> RenderPassToken -> CommandBufferToken -> commit | abort) is enforced statically by //@ must_consume; cross-ring abort_frame leaves the wrong ring untouched and returns ownership of the unconsumed token; reset_frame_ring refuses busy rings with GpuError.RingBusy and strictly increments epoch + slot_gens once drained; independent RingIdAllocator.new_unique() and OwnerIdAllocator.new_unique() instances receive process-unique atomic domain_ids so identical ring_id/owner_id handles never cross-accept across domains or epochs; Metal UI projection preserves wide i64 origin subtraction and validates all rendered tiles/gaps/alpha overlaps.",
+      "independent_oracle_or_model": "Dual-solver Z3+cvc5 SMT proofs in libs/gpu_tokens (38 fns / 1,588 VCs), libs/slot_arena (18 fns / 396 VCs), and examples/metal_ui_slice (44 fns), static negative linear-violation suite (libs/gpu_tokens/test_gpu_linear_negatives.sh with R4-09 self-check), independent Python reference oracle driving 4x new_unique() allocators across 4,000 randomized --sanitize/--release transitions (libs/gpu_tokens/test_domain_property.py), and live Apple Silicon offscreen Metal GPU pixel readback.",
+      "verification_commands": [
+        "python3 libs/gpu_tokens/test_domain_property.py --json",
+        "bash libs/gpu_tokens/test_gpu_linear_negatives.sh",
+        "bash scripts/lang-gate.sh --deep --package libs/gpu_tokens",
+        "bash scripts/lang-gate.sh --deep --package libs/slot_arena",
+        "bash examples/metal_ui_slice/run_bench.sh"
+      ],
+      "evidence_artifacts": [
+        "kova-evidence-v1",
+        "kprove-cert-v4"
+      ],
+      "scope_and_limitations": "Randomized property testing exercises finite deterministic traces (default 4 seeds x 500 steps x 2 modes = 4,000 transitions) on single-threaded execution; true multi-threaded concurrent calls to the C11 atomic domain counter (c/gpu_domain_id.c, c/slot_domain_id.c) rely on C11 atomic_compare_exchange_weak review rather than TSan multi-threaded stress testing. Callers constructing FrameRingState.new or SlotTableState.new directly with duplicate manual IDs instead of RingIdAllocator/OwnerIdAllocator remain outside allocator guarantees. Live Metal readback requires Apple Silicon GPU hardware."
+    },
+    {
+      "id": "RC-7",
+      "name": "Evidence Integrity, Benchmark/A-B Auditability & Anti-Self-Confirming Harnesses",
+      "historical_findings": [
+        "R1-15",
+        "R1-16",
+        "R1-29",
+        "R1-30",
+        "R2-10"
+      ],
+      "finding_count": 5,
+      "historical_failure_pattern": "Self-confirming or mutable A/B benchmarks (comparing against dirty working tree instead of immutable git archive snapshots for both Side A and Side B, trusting cached/reported summary statistics instead of recomputing from raw samples, skipping output/certificate SHA-256 verification, conflating warm no-op timings with real byte-edit rebuild timings, or shallow schema validation in --mode all).",
+      "expected_property": "A/B gate scripts snapshot both Side A and Side B cleanly via immutable git archive, resolve default --rev-a/--rev-b prior to validation, recompute summary statistics directly from raw samples, verify real SHA-256 digests of emitted .kproof certificates and Mach-O/__text sections, verify output correctness on every timed run, enforce full worktree/warmup+reps requirements, and separate warm no-op latency from real byte-edit rebuild latency with fresh certificate resealing.",
+      "independent_oracle_or_model": "Fail-closed kova-evidence-v1 schema validator (scripts/evidence_v1.py + scripts/test_evidence_v1.py) rejecting forged summaries, dirty trees without explicit override, missing binary/artifact SHA-256 digests, and zero-case passes; independent Python unittest mutation suite (bench/test_stage6_vir_gates.py) injecting forged summary stats, stale cert SHA-256 hashes, missing worktrees, and mismatched outputs; live post-edit byte-mutation rebuild measurement in aq_engine_slice/test_live.py; and unified gate self-tests (scripts/test_lang_gate.sh).",
+      "verification_commands": [
+        "python3 -m unittest discover -s scripts -p test_evidence_v1.py -v",
+        "python3 -m unittest discover -s bench -p test_stage6_vir_gates.py -v",
+        "bash scripts/test_lang_gate.sh",
+        "python3 aq_engine_slice/test_live.py"
+      ],
+      "evidence_artifacts": [
+        "kova-evidence-v1",
+        "scripts/evidence_v1.py",
+        "bench/results/stage6-vir-ab-full.json"
+      ],
+      "scope_and_limitations": "Audit harnesses validate cryptographic SHA-256 integrity, raw-sample recomputation, and git archive isolation against accidental or script-level drift, not adversarial root-level OS compromise. Wall-clock benchmark numbers remain subject to host thermal throttling and background macOS load and should be compared only across controlled runs on the same machine."
+    }
+  ]
+}

@@ -26,11 +26,12 @@ The goal is not to trade correctness for speed. Fast tests, deterministic replay
 
 Kova already supplies a fast development loop, ownership semantics, C interop, a substantial standard library and deterministic simulation. Kova Next does **not** claim credit for creating those upstream capabilities. The new tools are built on them. UI/framework development and complete AgentsQuarters migration are future work, not features of this preview.
 
-### Three verification tiers
+### Four verification tiers
 
 - **Fast** — affected tests or ordinary Kova tests; does not invoke an SMT solver unless `--with-proof` is requested.
-- **PR** — sanitized tests, package proof with caller auditing, and optional Quint manifest checks.
-- **Deep** — sanitized and release tests, dual-solver proof/certificate generation, proof-aware build and optional native audit; protocol checks where configured.
+- **PR** — sanitized tests, package proof with caller auditing, and optional Quint manifest checks (`--fail-at-end` default ON).
+- **Deep** — sanitized and release tests, dual-solver proof/certificate generation, proof-aware build and optional native audit; protocol checks where configured (`--fail-at-end` default ON).
+- **Assurance (`--assurance`)** — opt-in independent Assurance Layer running all 5 pillars with fail-closed `kova-evidence-v1` validation ([`scripts/evidence_v1.py`](scripts/evidence_v1.py)), zero overhead on default `--fast` or production builds: (1) independent IEEE-754 + `Fraction` + native 3-way numeric differential oracle ([`kprove/assurance_numeric_oracle.py`](kprove/assurance_numeric_oracle.py)), (2) canonical ABI v18 manifest validator ([`specs/abi-manifest.json`](specs/abi-manifest.json), [`scripts/check-abi-manifest.py`](scripts/check-abi-manifest.py)), (3) warm-vs-cold toolchain differential matrix across 10 mutation classes ([`kova_fork/warm_cold_matrix.py`](kova_fork/warm_cold_matrix.py)), (4) Quint queue/SQLite/SSE state-machine model + real SQLite WAL trace replay ([`specs/aq_engine_queue.qnt`](specs/aq_engine_queue.qnt), [`aq_engine_slice/test_quint_replay.py`](aq_engine_slice/test_quint_replay.py)), and (5) multi-domain GPU/slot-arena property oracle + machine-readable coverage matrix ([`libs/gpu_tokens/test_domain_property.py`](libs/gpu_tokens/test_domain_property.py), [`specs/assurance-coverage-matrix.json`](specs/assurance-coverage-matrix.json)).
 
 See [contracts](docs/contracts.md), [trust boundaries](docs/trust.md) and the [engineering reference](README-STACK.md) for precise support and examples. A proof result has a defined scope; unsupported, unknown and refuted are not successful proof results. FFI and compiler/runtime assumptions remain part of the trusted computing base.
 

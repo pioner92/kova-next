@@ -23,8 +23,9 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 ```
 
 - **Tier 0 (`--fast`)** keeps the inner edit-test loop at **0 ms SMT overhead** by default (`kova-tia.py --run` or `kova test`), with opt-in `--with-proof` for warm incremental `kprove --affected`.
-- **Tier 1 (`--pr`)** runs ASan/UBSan sanitized tests, `kprove --package --audit-callers`, and cached Quint manifest checks (`specs/quint-manifest.tsv`).
-- **Tier 2 (`--deep`)** runs sanitized + release tests, dual-solver `kprove --solver=both --emit-proof-cert`, proof-gated `kova_proved build --release` (for packages with `fn main` or `export c`), optional `m3_prof.py audit` zero-allocation verification on the built Mach-O binary/dylib, and Quint manifest verification.
+- **Tier 1 (`--pr`)** runs ASan/UBSan sanitized tests, `kprove --package --audit-callers`, and cached Quint manifest checks (`specs/quint-manifest.tsv`) with `--fail-at-end` enabled by default.
+- **Tier 2 (`--deep`)** runs sanitized + release tests, dual-solver `kprove --solver=both --emit-proof-cert`, proof-gated `kova_proved build --release` (for packages with `fn main` or `export c`), optional `m3_prof.py audit` zero-allocation verification on the built Mach-O binary/dylib, and Quint manifest verification (`--fail-at-end` default ON).
+- **Opt-in Assurance Tier (`--assurance`, `--evidence-out=<path>`)** runs the 5 independent Assurance Layer pillars fail-at-end and validates a canonical `kova-evidence-v1` report (`scripts/evidence_v1.py`): numeric differential oracle (`kprove/assurance_numeric_oracle.py`), ABI v18 manifest validator (`scripts/check-abi-manifest.py` against `specs/abi-manifest.json`), 10-class warm-vs-cold toolchain matrix (`kova_fork/test_warm_cold_matrix.sh`), Quint queue/SQLite/SSE model + live SQLite WAL trace replay (`specs/aq_engine_queue.qnt`, `aq_engine_slice/test_quint_replay.py`), and 4,000-transition multi-domain GPU/slot-arena property oracle (`libs/gpu_tokens/test_domain_property.py`), all documented in `specs/assurance-coverage-matrix.json` with **0% overhead** on `--fast` and **bit-identical** release binaries.
 
 ---
 
@@ -32,7 +33,9 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 
 | Path | Description |
 |---|---|
-| [scripts/lang-gate.sh](scripts/lang-gate.sh) | Unified Tier 0 / Tier 1 / Tier 2 developer & agent verification CLI ([test_lang_gate.sh](scripts/test_lang_gate.sh)) |
+| [scripts/lang-gate.sh](scripts/lang-gate.sh) | Unified Tier 0 / Tier 1 / Tier 2 / `--assurance` developer & agent verification CLI with `--fail-at-end` and opt-in `--evidence-out` ([test_lang_gate.sh](scripts/test_lang_gate.sh)) |
+| [scripts/evidence_v1.py](scripts/evidence_v1.py) | Fail-closed `kova-evidence-v1` schema emitter & validator rejecting forged summaries, dirty trees without `--allow-dirty`, zero-case passes, and missing SHA-256 digests ([test_evidence_v1.py](scripts/test_evidence_v1.py)) |
+| [scripts/check-abi-manifest.py](scripts/check-abi-manifest.py) | Cross-language ABI v18 validator checking `specs/abi-manifest.json` (`58` variants + `4` sentinels, `448/448` FFI exports, `decimal_canon` floor, optional `--aq-root`) in `~70 ms` ([test_check_abi_manifest.py](scripts/test_check_abi_manifest.py)) |
 | [scripts/kova-tia.py](scripts/kova-tia.py) | Conservative Test Impact Analysis (TIA) for Kova packages ([test_kova_tia.sh](scripts/test_kova_tia.sh)) |
 | [scripts/quint-cached.sh](scripts/quint-cached.sh) | Content-addressed Quint model-checking runner with manifest enforcement ([test_quint_cached.sh](scripts/test_quint_cached.sh)) |
 | [kprove/](kprove/) | Formal SMT verifier (`Z3` + `cvc5`, `direct-vir-v8` / `kprove-fn-v9`), VIR dumper, payload `enum`s (incl. scalar struct payloads & `VariantField` mutation), `[N]T` struct arrays, `for x in xs`, `//@ decreases` recursion (incl. LHS subscript traversal), parametric/monomorphized generics (`KovaOpaque`), unified 4-state IEEE-754 `f32`/`f64` (exact `MAX`/RN-even overflow boundaries & division) & float-array verification, linear `must_consume` (incl. loop `break`/`continue`), caller/FFI auditor, mutation testing, property-test generator, and `kprove-cert-v4` emitter |
@@ -45,7 +48,7 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 | [libs/](libs/) | Verified reusable libraries (`libs/civil_time`, `libs/json_guard` w/ `(272, +-10256)` backward-compat idempotent decimal canon, `libs/text_scan` w/ exact Unicode 17.0 `is_alphanumeric`, `libs/http_wire`, `libs/path_guard`, `libs/dag_guard` w/ full canonical CSR & `col_idx` bounds checks, `libs/frame_arena`, `libs/slot_arena` w/ `domain_id` `OwnerIdAllocator` & reset `epoch`, `libs/gpu_tokens` w/ `domain_id` `RingIdAllocator`, busy-ring `RingBusy` reset guard, `(domain_id, ring_id, epoch, gen)` & ownership-returning `?CommandBufferToken` abort — `243/243` Z3+cvc5 proved) + safe native C wrappers (`libs/sqlite` with linear `TxToken`, `libs/yyjson` MIT `0.13.0`) |
 | [examples/metal_ui_slice/](examples/metal_ui_slice/) | Native macOS Metal + AppKit UI vertical slice (`226.4 KiB` binary, `20.65 MiB` RSS, `7.9 ms` warm no-op, `p95=0.401 ms` = `4.8%` of 120 Hz on M3 Max, `44` SMT-proved + `64` certs, captured `(domain_id, owner_id)` handles, wide `i64` large-origin viewport projection, `60/60x2` tile + `15/15x2` gap + alpha + nonzero-origin GPU verification PASS, `3/3` ASan/UBSan/ARC PASS) |
 | [tools/m3_prof/](tools/m3_prof/) | Apple Silicon M3 Max profiler (`m3_prof.py`): `sysctl` topology, `otool -tV` inner-loop profiler, zero-alloc binary audit, and hardware benchmarks |
-| [specs/](specs/) | Tier 2 Quint protocol specs (`aq_report_gate.qnt`) and gate manifest ([quint-manifest.tsv](specs/quint-manifest.tsv)) |
+| [specs/](specs/) | Tier 2 Quint protocol specs (`aq_report_gate.qnt`, `aq_engine_queue.qnt`), gate manifest ([quint-manifest.tsv](specs/quint-manifest.tsv)), canonical ABI v18 manifest ([abi-manifest.json](specs/abi-manifest.json)), and 7-class/68-finding Assurance coverage matrix ([assurance-coverage-matrix.json](specs/assurance-coverage-matrix.json)) |
 | [corpus/](corpus/) | Positive & negative `kprove` verification test corpus (Stages 1–4) |
 | [bench/](bench/) | Benchmarks & CI gates: [worktree_scale.sh](bench/worktree_scale.sh), [aq_hybrid_pilot.sh](bench/aq_hybrid_pilot.sh), [stage6_vir_ab.py](bench/stage6_vir_ab.py), [stage6_vir_full_gate.py](bench/stage6_vir_full_gate.py), and reports under [bench/results/](bench/results/) |
 | [docs/](docs/) | Contract reference ([contracts.md](docs/contracts.md)) and trust/TCB model ([trust.md](docs/trust.md)) |
@@ -70,6 +73,9 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 ./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi \
   --audit-fn aq_bridge_dot_u32_simd \
   --audit-fn aq_bridge_may_report
+
+# Opt-in Assurance Layer (all 5 independent pillars + fail-closed kova-evidence-v1 validation)
+./scripts/lang-gate.sh --assurance --evidence-out=/tmp/assurance_evidence.json
 
 # Inspect planned commands without executing
 ./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi --dry-run
