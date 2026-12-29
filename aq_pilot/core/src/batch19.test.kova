@@ -1,0 +1,534 @@
+import std::testing
+
+test "batch19 part A: effective_settings, redacted, error_log, profile_changes" {
+    // 1. effective_settings.rs
+    testing::expect(effective_settings_memory_mode(0, false, 0) == 1)
+    testing::expect(effective_settings_memory_mode(1, false, 0) == 4)
+    testing::expect(effective_settings_memory_mode(0, true, 2) == 2)
+    testing::expect(effective_settings_memory_mode(2, true, 9) == 4)
+    testing::expect(effective_settings_bool_flag(true, false, false))
+    testing::expect(!effective_settings_bool_flag(true, true, false))
+    testing::expect(!effective_settings_bool_flag(false, false, true))
+    testing::expect(effective_settings_bool_flag(false, true, true))
+    testing::expect(effective_settings_u32_with_default(false, 5, 60) == 60)
+    testing::expect(effective_settings_u32_with_default(true, 0, 60) == 0)
+    testing::expect(effective_settings_switched_off_memory(true, false) == 1)
+    testing::expect(effective_settings_switched_off_memory(true, true) == 255)
+    testing::expect(effective_settings_switched_off_memory(false, false) == 255)
+    testing::expect(effective_settings_steps_first_insert_pos(3, true, 1, false, 4) == 1)
+    testing::expect(effective_settings_steps_first_insert_pos(3, true, 1, true, 4) == B19_USIZE_MAX)
+    testing::expect(effective_settings_steps_first_insert_pos(3, false, 0, false, 4) == 3)
+    testing::expect(
+        effective_settings_steps_first_insert_pos(4, false, 0, false, 4) == B19_USIZE_MAX,
+    )
+    testing::expect(
+        effective_settings_is_for_another_provider(
+            SCOPE_KIND_AGENT,
+            true,
+            "claude".bytes(),
+            true,
+            "codex".bytes(),
+        ),
+    )
+    testing::expect(
+        !effective_settings_is_for_another_provider(
+            SCOPE_KIND_AGENT,
+            true,
+            "claude".bytes(),
+            true,
+            "claude".bytes(),
+        ),
+    )
+    testing::expect(
+        !effective_settings_is_for_another_provider(
+            SCOPE_KIND_PROJECT,
+            true,
+            "claude".bytes(),
+            true,
+            "codex".bytes(),
+        ),
+    )
+
+    // 2. effective_settings_redacted.rs
+    testing::expect(effective_settings_redacted_flag())
+    testing::expect(effective_settings_redacted_count_matches(3, 3, 2, 2))
+    testing::expect(!effective_settings_redacted_count_matches(3, 2, 2, 2))
+    testing::expect(
+        effective_settings_redacted_scope_preserved(
+            SCOPE_KIND_PROJECT,
+            SCOPE_KIND_PROJECT,
+            "proj-1".bytes(),
+            "proj-1".bytes(),
+            true,
+        ),
+    )
+    testing::expect(
+        !effective_settings_redacted_scope_preserved(
+            SCOPE_KIND_PROJECT,
+            SCOPE_KIND_PROJECT,
+            "proj-1".bytes(),
+            "proj-1".bytes(),
+            false,
+        ),
+    )
+    testing::expect(
+        !effective_settings_redacted_scope_preserved(
+            SCOPE_KIND_PROJECT,
+            SCOPE_KIND_AGENT,
+            "proj-1".bytes(),
+            "proj-1".bytes(),
+            true,
+        ),
+    )
+
+    // 3. error_log/text.rs
+    testing::expect(error_log_times_header_mode(1) == 0)
+    testing::expect(error_log_times_header_mode(2) == 1)
+    testing::expect(error_log_times_header_mode(0) == 1)
+    testing::expect(error_log_permission_mode_label_tag(false, 0) == 255)
+    testing::expect(error_log_permission_mode_label_tag(true, 0) == 0)
+    testing::expect(error_log_permission_mode_label_tag(true, 1) == 1)
+    testing::expect(error_log_permission_mode_label_tag(true, 2) == 255)
+    let mask: u8 = error_log_case_optional_mask(true, true, false, true, true)
+    testing::expect(mask == 27)
+    testing::expect(error_log_case_line_count(mask, 3) == 8)
+    testing::expect(error_log_case_line_count(0, 0) == 1)
+
+    // 4. knowledge/profile_changes.rs
+    testing::expect(!profile_changes_validate_nonempty(0))
+    testing::expect(profile_changes_validate_nonempty(2))
+    testing::expect(profile_changes_field_action(false, false) == 0)
+    testing::expect(profile_changes_field_action(true, true) == 1)
+    testing::expect(profile_changes_field_action(true, false) == 2)
+    testing::expect(profile_changes_serialized_is_object(true))
+    testing::expect(!profile_changes_serialized_is_object(false))
+    testing::expect(profile_changes_apply_plan(0, true, true) == 1)
+    testing::expect(profile_changes_apply_plan(1, false, true) == 2)
+    testing::expect(profile_changes_apply_plan(1, true, false) == 3)
+    testing::expect(profile_changes_apply_plan(1, true, true) == 0)
+}
+
+test "batch19 part A: cut_secrets_exprs, cut_secrets_keys, cut_secrets_shell" {
+    // 5. ops/cut_secrets_exprs.rs
+    testing::expect(cut_secrets_exprs_is_string_prefix("r".bytes()))
+    testing::expect(cut_secrets_exprs_is_string_prefix("br".bytes()))
+    testing::expect(cut_secrets_exprs_is_string_prefix("fr".bytes()))
+    testing::expect(!cut_secrets_exprs_is_string_prefix("R".bytes()))
+    testing::expect(!cut_secrets_exprs_is_string_prefix("rf".bytes()))
+    testing::expect(cut_secrets_exprs_is_default_callee("unwrap_or_else".bytes()))
+    testing::expect(cut_secrets_exprs_is_default_callee("GetOrElse".bytes()))
+    testing::expect(cut_secrets_exprs_is_default_callee("SECRETSTRING".bytes()))
+    testing::expect(!cut_secrets_exprs_is_default_callee("println".bytes()))
+    testing::expect(cut_secrets_exprs_is_behind_sign("x || r".bytes(), "r".bytes()))
+    testing::expect(cut_secrets_exprs_is_behind_sign("x or ".bytes(), "".bytes()))
+    testing::expect(!cut_secrets_exprs_is_behind_sign("foo ".bytes(), "".bytes()))
+    testing::expect(cut_secrets_exprs_skip_generics_offset("<Vec<String>>(x)".bytes()) == 13)
+    testing::expect(cut_secrets_exprs_skip_generics_offset("<unclosed\n>(x)".bytes()) == 0)
+    testing::expect(cut_secrets_exprs_is_default_call_open(40, "coalesce".bytes(), false, false))
+    testing::expect(cut_secrets_exprs_is_default_call_open(40, "Custom".bytes(), true, false))
+    testing::expect(cut_secrets_exprs_is_default_call_open(123, "".bytes(), false, true))
+    testing::expect(!cut_secrets_exprs_is_default_call_open(91, "".bytes(), true, true))
+    testing::expect(!cut_secrets_exprs_quote_is_value(true, true, true, 40, 1, false, true))
+    testing::expect(cut_secrets_exprs_quote_is_value(false, true, false, 40, 1, true, false))
+    testing::expect(!cut_secrets_exprs_quote_is_value(false, true, false, 40, 0, true, false))
+    testing::expect(
+        cut_secrets_exprs_qualifies_unassigned(false, false, true, false, false, false, false),
+    )
+    testing::expect(
+        !cut_secrets_exprs_qualifies_unassigned(true, true, true, true, true, true, true),
+    )
+    testing::expect(
+        cut_secrets_exprs_is_multiline_call(
+            "os.getenv".bytes(),
+            "os.getenv(\n  \"DB_PASS\",\n  \"super_secret_val\"\n)".bytes(),
+        ),
+    )
+    testing::expect(
+        !cut_secrets_exprs_is_multiline_call("ab12".bytes(), "ab12(\n  \"x\"\n)".bytes()),
+    )
+
+    // 6. ops/cut_secrets_keys.rs
+    testing::expect(cut_secrets_keys_detect_quote_kind("\"abc\"".bytes()) == 0)
+    testing::expect(cut_secrets_keys_detect_quote_kind("'abc'".bytes()) == 1)
+    testing::expect(cut_secrets_keys_detect_quote_kind("`abc`".bytes()) == 2)
+    testing::expect(cut_secrets_keys_detect_quote_kind("\\\"abc\\\"".bytes()) == 3)
+    testing::expect(cut_secrets_keys_detect_quote_kind("\\'abc\\'".bytes()) == 4)
+    testing::expect(cut_secrets_keys_detect_quote_kind("abc".bytes()) == 255)
+    var bounds: [4]usize = [0, 0, 0, 0]
+    let qk: u8 = cut_secrets_keys_parse_quoted_segment("x = \"hello\"".bytes(), 4, mut bounds[0..])
+    testing::expect(
+        qk == 0 && bounds[0] == 4 && bounds[1] == 11 && bounds[2] == 5 && bounds[3] == 10,
+    )
+    let ek: u8 = cut_secrets_keys_parse_quoted_segment("\\\"ab\\\"".bytes(), 0, mut bounds[0..])
+    testing::expect(ek == 3 && bounds[0] == 0 && bounds[1] == 6 && bounds[2] == 2 && bounds[3] == 4)
+    var conn: [2]usize = [0, 0]
+    testing::expect(
+        cut_secrets_keys_skip_concat_connector("\"a\", b\"c\"".bytes(), 3, mut conn[0..]),
+    )
+    testing::expect(conn[0] == 6 && conn[1] == 1)
+    testing::expect(
+        cut_secrets_keys_has_private_key_header("-----BEGIN RSA PRIVATE KEY-----\n".bytes()),
+    )
+    testing::expect(cut_secrets_keys_has_private_key_header("-----BEGIN PRIVATE KEY-----".bytes()))
+    testing::expect(!cut_secrets_keys_has_private_key_header("-----BEGIN PUBLIC KEY-----".bytes()))
+    testing::expect(
+        !cut_secrets_keys_has_private_key_header("-----BEGIN rsa PRIVATE KEY-----".bytes()),
+    )
+    testing::expect(
+        cut_secrets_keys_contains_private_key_end(
+            "abc\n  -----END EC PRIVATE KEY-----  \n".bytes(),
+        ),
+    )
+    testing::expect(
+        cut_secrets_keys_classify_pem_chunk("MIIEvQIBADAN\n-----END PRIVATE KEY-----".bytes()) == 2,
+    )
+    testing::expect(
+        cut_secrets_keys_classify_pem_chunk("Proc-Type: 4,ENCRYPTED\nMIIEvQIB".bytes()) == 1,
+    )
+    testing::expect(cut_secrets_keys_classify_pem_chunk("not valid pem!".bytes()) == 0)
+    testing::expect(cut_secrets_keys_floor_char_boundary("aé".bytes(), 2) == 1)
+    testing::expect(
+        cut_secrets_keys_should_insert_newline(
+            false,
+            "-----BEGIN KEY-----  ".bytes(),
+            "MIIE".bytes(),
+        ),
+    )
+    testing::expect(!cut_secrets_keys_should_insert_newline(true, "abc\n".bytes(), "def".bytes()))
+
+    // 7. ops/cut_secrets_shell.rs
+    testing::expect(
+        cut_secrets_shell_is_placeholder_decision(
+            true,
+            false,
+            "".bytes(),
+            false,
+            "OTHER_VAR".bytes(),
+        ),
+    )
+    testing::expect(
+        !cut_secrets_shell_is_placeholder_decision(
+            true,
+            false,
+            ":-val".bytes(),
+            false,
+            "OTHER_VAR".bytes(),
+        ),
+    )
+    testing::expect(
+        cut_secrets_shell_find_balanced_end("\${A:-\${B:-fallback}} rest".bytes()) == 20,
+    )
+    testing::expect(cut_secrets_shell_find_balanced_end("\${A:-\n}".bytes()) == 0)
+    testing::expect(cut_secrets_shell_looks_like_new_statement("const foo = 1".bytes()))
+    testing::expect(cut_secrets_shell_looks_like_new_statement("foo = bar".bytes()))
+    testing::expect(!cut_secrets_shell_looks_like_new_statement("foo == bar".bytes()))
+    testing::expect(!cut_secrets_shell_looks_like_new_statement("foo::bar".bytes()))
+    let ml_txt: []u8 = "SECRET =\n  \"val\"".bytes()
+    testing::expect(
+        cut_secrets_shell_multiline_rhs_start(ml_txt, 8, 7, "SECRET".bytes(), false) == 11,
+    )
+    let ml_env: []u8 = "SECRET=\nOTHER=1".bytes()
+    testing::expect(
+        cut_secrets_shell_multiline_rhs_start(ml_env, 7, 6, "SECRET".bytes(), false)
+        == B19_USIZE_MAX,
+    )
+    testing::expect(cut_secrets_shell_starts_with_new_or_await("new SecretBox<str>(\"x\")".bytes()))
+    testing::expect(cut_secrets_shell_starts_with_new_or_await("await fetch() ?? \"x\"".bytes()))
+    testing::expect(!cut_secrets_shell_starts_with_new_or_await("plain text".bytes()))
+    testing::expect(cut_secrets_shell_is_no_space_colon_expr("env||\"secret\"".bytes(), true))
+    testing::expect(!cut_secrets_shell_is_no_space_colon_expr("env||\"secret\"".bytes(), false))
+    testing::expect(
+        cut_secrets_shell_is_conditional_or_multiline_code_expr("a ? \"b\" : \"c\"".bytes()),
+    )
+    testing::expect(
+        cut_secrets_shell_is_conditional_or_multiline_code_expr("x if ok else \"y\"".bytes()),
+    )
+    testing::expect(!cut_secrets_shell_is_conditional_or_multiline_code_expr("hello world".bytes()))
+    testing::expect(
+        cut_secrets_shell_continues_across_newline(0, 120, "foo or".bytes(), "bar".bytes()),
+    )
+    testing::expect(
+        cut_secrets_shell_continues_across_newline(0, 120, "foo".bytes(), "  .bar()".bytes()),
+    )
+    testing::expect(cut_secrets_shell_find_quote_end("abc\\\"def\"x".bytes(), 34, false) == 8)
+    testing::expect(cut_secrets_shell_find_quote_end("abc\\\"x".bytes(), 34, true) == 3)
+}
+
+test "batch19 part A: hidden_values_fields and words" {
+    // 8. ops/hidden_values_fields.rs
+    testing::expect(hidden_fields_split_authority("user:pass@host.test/path?q=1".bytes()) == 19)
+    testing::expect(hidden_fields_split_path_and_query("/v1/items?token=abc#frag".bytes()) == 9)
+    var sp: [2]usize = [0, 0]
+    testing::expect(
+        hidden_fields_strip_header_prefix_span(
+            "  Authorization : Bearer tok123  ".bytes(),
+            "authorization".bytes(),
+            mut sp[0..],
+        ),
+    )
+    testing::expect(sp[0] == 18 && sp[1] == 31)
+    testing::expect(hidden_fields_is_authorization_name("Proxy-Authorization".bytes()))
+    testing::expect(!hidden_fields_is_authorization_name("Content-Type".bytes()))
+    testing::expect(hidden_fields_is_simple_key("db.user_1-a".bytes()))
+    testing::expect(!hidden_fields_is_simple_key("bad key".bytes()))
+    testing::expect(hidden_fields_is_var_placeholder("  \${API_KEY}  ".bytes()))
+    testing::expect(!hidden_fields_is_var_placeholder("\${API_KEY:-literal}".bytes()))
+    testing::expect(hidden_fields_is_var_placeholder("{{secret:prod}}".bytes()))
+    testing::expect(hidden_fields_is_var_placeholder("<token>".bytes()))
+    testing::expect(hidden_fields_is_public_place("https://example.test/a".bytes()))
+    testing::expect(hidden_fields_is_public_place("/opt/ann/config".bytes()))
+    testing::expect(!hidden_fields_is_public_place("sk-secret-token-12345".bytes()))
+    testing::expect(hidden_fields_is_known_auth_scheme("Bearer".bytes()))
+    testing::expect(hidden_fields_is_known_auth_scheme("API-KEY".bytes()))
+    testing::expect(!hidden_fields_is_known_auth_scheme("Digest".bytes()))
+    testing::expect(
+        hidden_fields_auth_value_action(false, false, false, true, 4, false, false, false, false)
+        == 1,
+    )
+    testing::expect(
+        hidden_fields_auth_value_action(false, false, false, false, 16, false, false, false, false)
+        == 2,
+    )
+    testing::expect(
+        hidden_fields_auth_value_action(false, false, false, false, 8, false, false, false, false)
+        == 3,
+    )
+
+    // 9. words.rs
+    testing::expect(words_blocker_kind_said_by_agents(4))
+    testing::expect(!words_blocker_kind_said_by_agents(5))
+    testing::expect(words_idea_state_set_by_hand(2))
+    testing::expect(!words_idea_state_set_by_hand(3))
+    testing::expect(!words_bug_state_settled_as(0))
+    testing::expect(words_bug_state_settled_as(2))
+    testing::expect(words_global_executor_of_agents(0))
+    testing::expect(!words_global_executor_of_agents(1))
+    testing::expect(words_memory_mode_of_agents(4))
+    testing::expect(!words_memory_mode_of_agents(2))
+    testing::expect(words_enum_variant_count(18) == 7)
+    testing::expect(words_enum_variant_count(20) == 0)
+}
+
+test "batch19 part B: teams prompts, handoff, tool_policy/prompt" {
+    // 10. teams/prompts.rs
+    testing::expect(
+        team_prompts_earlier_failure_same_slot(
+            true,
+            "e1".bytes(),
+            true,
+            "e1".bytes(),
+            false,
+            false,
+            1,
+            2,
+        ),
+    )
+    testing::expect(
+        team_prompts_earlier_failure_same_slot(
+            false,
+            "".bytes(),
+            true,
+            "e1".bytes(),
+            true,
+            true,
+            2,
+            2,
+        ),
+    )
+    testing::expect(team_prompts_failure_include_summary(true, false, 6))
+    testing::expect(!team_prompts_failure_include_summary(true, false, 4))
+    testing::expect(team_prompts_recent_notes_skip(15) == 0)
+    testing::expect(team_prompts_recent_notes_skip(25) == 5)
+    testing::expect(team_prompts_note_clip_byte_end("hello".bytes()) == 5)
+    testing::expect(team_prompts_step_state_hint_tag(2, false, 0) == 0)
+    testing::expect(team_prompts_step_state_hint_tag(3, true, 1) == 1)
+    testing::expect(team_prompts_step_state_hint_tag(1, false, 0) == 2)
+    testing::expect(team_prompts_step_state_hint_tag(4, false, 0) == 3)
+    testing::expect(team_prompts_message_kind_tag(true, false) == 0)
+    testing::expect(team_prompts_message_kind_tag(false, true) == 1)
+    testing::expect(team_prompts_message_kind_tag(false, false) == 2)
+    testing::expect(team_prompts_news_kind_tag(4) == 0)
+    testing::expect(team_prompts_news_kind_tag(2) == 1)
+    testing::expect(team_prompts_news_kind_tag(3) == 2)
+    testing::expect(team_prompts_sentence_needs_stop("single line".bytes()))
+    testing::expect(!team_prompts_sentence_needs_stop("line1\nline2".bytes()))
+
+    // 11. teams/prompts_handoff.rs
+    testing::expect(team_handoff_clip_byte_end("short".bytes()) == 5)
+    testing::expect(team_handoff_is_delivered_kind(0))
+    testing::expect(team_handoff_is_delivered_kind(1))
+    testing::expect(!team_handoff_is_delivered_kind(2))
+    testing::expect(!team_handoff_title_is_retry(1))
+    testing::expect(team_handoff_title_is_retry(2))
+    testing::expect(team_handoff_legacy_select_index(1, 7) == 7)
+    testing::expect(team_handoff_legacy_select_index(2, 7) == B19_USIZE_MAX)
+    testing::expect(team_handoff_wake_label_mode(true, false, 1) == 1)
+    testing::expect(team_handoff_wake_label_mode(false, false, 1) == 0)
+    testing::expect(team_handoff_wake_label_mode(false, true, 1) == 2)
+    testing::expect(team_handoff_wake_label_mode(false, true, 2) == 3)
+    testing::expect(team_handoff_history_skip(false, false, 5, true, false))
+    testing::expect(team_handoff_history_skip(false, false, 7, false, true))
+    testing::expect(!team_handoff_history_skip(false, false, 4, true, false))
+    testing::expect(team_handoff_history_suffix_tag(7, true, false, false) == 2)
+    testing::expect(team_handoff_history_suffix_tag(7, false, false, false) == 3)
+    testing::expect(team_handoff_history_suffix_tag(4, true, true, false) == 4)
+    testing::expect(team_handoff_history_suffix_tag(4, true, false, true) == 2)
+
+    // 12. tool_policy/prompt.rs
+    testing::expect(
+        tool_policy_prompt_is_message_required_tool("backlog_submit_for_review".bytes()),
+    )
+    testing::expect(!tool_policy_prompt_is_message_required_tool("app_map".bytes()))
+    testing::expect(tool_policy_prompt_names_header_mode(false, 3, false) == 0)
+    testing::expect(tool_policy_prompt_names_header_mode(true, 0, false) == 1)
+    testing::expect(tool_policy_prompt_names_header_mode(true, 2, true) == 2)
+    testing::expect(tool_policy_prompt_names_header_mode(true, 2, false) == 3)
+    testing::expect(tool_policy_prompt_questions_mode(true, false) == 1)
+    testing::expect(tool_policy_prompt_questions_mode(false, false) == 2)
+    testing::expect(tool_policy_prompt_questions_mode(false, true) == 0)
+    testing::expect(tool_policy_prompt_after_turn_mask(true, true) == 3)
+    testing::expect(tool_policy_prompt_memory_mode_tag(0, 4, true) == 0)
+    testing::expect(tool_policy_prompt_memory_mode_tag(0, 2, true) == 1)
+    testing::expect(tool_policy_prompt_memory_mode_tag(0, 1, true) == 2)
+    testing::expect(tool_policy_prompt_memory_mode_tag(0, 1, false) == 3)
+    testing::expect(tool_policy_prompt_memory_mode_tag(1, 1, true) == 5)
+    testing::expect(tool_policy_prompt_memory_mode_tag(1, 4, true) == 6)
+    testing::expect(tool_policy_prompt_switched_off_included(false, 16, false))
+    testing::expect(!tool_policy_prompt_switched_off_included(false, 11, false))
+    testing::expect(
+        tool_policy_prompt_section_mask(true, true, true, true, true, true, true, true) == 223,
+    )
+}
+
+test "batch19 part B: triggers (admission, edit, eval, recipes, records) and wake_prompts" {
+    // 13. triggers/admission.rs
+    testing::expect(trigger_admission_is_event_kind(2))
+    testing::expect(trigger_admission_is_event_kind(3))
+    testing::expect(trigger_admission_is_event_kind(6))
+    testing::expect(!trigger_admission_is_event_kind(0))
+    var wsp: [2]usize = [0, 0]
+    testing::expect(trigger_admission_webhook_source_span("  github  ".bytes(), mut wsp[0..]))
+    testing::expect(wsp[0] == 2 && wsp[1] == 8)
+    testing::expect(trigger_admission_webhook_label_mode(true, true) == 3)
+    testing::expect(trigger_admission_arrival_label_mode(1) == 1)
+    testing::expect(trigger_admission_agent_closed_parts_mask(true, true) == 3)
+    testing::expect(trigger_admission_source_changed(2, 3, true, true, true))
+    testing::expect(!trigger_admission_source_changed(0, 1, false, false, false))
+
+    // 14. triggers/edit.rs
+    testing::expect(trigger_edit_is_editable_field("conversation_reset_hours".bytes()))
+    testing::expect(!trigger_edit_is_editable_field("revision".bytes()))
+    testing::expect(trigger_edit_is_identity_field("trigger_id".bytes()))
+    testing::expect(trigger_edit_is_other_target_field("board_action".bytes()))
+    var defs: [5]u32 = [0, 0, 0, 0, 0]
+    testing::expect(trigger_edit_new_defaults(false, 2, mut defs[0..]))
+    testing::expect(defs[0] == 1 && defs[1] == 1 && defs[2] == 0 && defs[3] == 24 && defs[4] == 3)
+    testing::expect(trigger_edit_new_defaults(true, 4, mut defs[0..]))
+    testing::expect(defs[0] == 0 && defs[1] == 0 && defs[2] == 1 && defs[3] == 24 && defs[4] == 0)
+    testing::expect(trigger_edit_string_value_action("name".bytes(), true) == 0)
+    testing::expect(trigger_edit_string_value_action("model".bytes(), true) == 1)
+    testing::expect(trigger_edit_post_change_flags(false, true, false, false, false) == 3)
+
+    // 15. triggers/eval.rs
+    var wat: [1]u64 = [0]
+    let qv: u8 = trigger_eval_quota(
+        true,
+        true,
+        1,
+        60,
+        80,
+        true,
+        true,
+        10000000,
+        85.0,
+        1000000,
+        false,
+        0,
+        7000000,
+        mut wat[0..],
+    )
+    testing::expect(qv == 0 && wat[0] == 6400000)
+    testing::expect(
+        trigger_eval_quota(
+            true,
+            true,
+            1,
+            60,
+            80,
+            true,
+            true,
+            10000000,
+            79.9,
+            0,
+            false,
+            0,
+            7000000,
+            mut wat[0..],
+        )
+        == 3,
+    )
+    testing::expect(trigger_eval_missed_schedule(1000, 999, true) == 0)
+    testing::expect(trigger_eval_missed_schedule(1000, 601000, false) == 1)
+    testing::expect(trigger_eval_missed_schedule(1000, 601001, true) == 2)
+    testing::expect(trigger_eval_missed_schedule(1000, 601001, false) == 3)
+    // Overnight window 22:00..06:00 on Monday (bit 1 = 2): Tuesday 02:00 (weekday 2, min 120) matches!
+    testing::expect(trigger_eval_is_within_hhmm(2, "22:00".bytes(), "06:00".bytes(), 2, 120))
+    testing::expect(!trigger_eval_is_within_hhmm(2, "22:00".bytes(), "06:00".bytes(), 2, 400))
+    let outs: [4]u8 = [2, 2, 2, 1]
+    let pfs: [4]bool = [false, false, false, false]
+    testing::expect(trigger_eval_failure_autopause(outs[0..], pfs[0..], 3))
+    testing::expect(!trigger_eval_failure_autopause(outs[0..], pfs[0..], 4))
+    var dt: [2]u64 = [0, 0]
+    testing::expect(trigger_eval_format_downtime(false, 0, mut dt[0..]) == 0)
+    testing::expect(trigger_eval_format_downtime(true, 1800000, mut dt[0..]) == 1 && dt[0] == 30)
+    testing::expect(
+        trigger_eval_format_downtime(true, 5400000, mut dt[0..]) == 2 && dt[0] == 1 && dt[1] == 30,
+    )
+    testing::expect(
+        trigger_eval_format_downtime(true, 180000000, mut dt[0..]) == 3 && dt[0] == 2 && dt[1] == 2,
+    )
+
+    // 16. triggers/recipes.rs
+    testing::expect(trigger_recipes_count() == 12)
+    testing::expect(trigger_recipes_find_index("quota_burn_warning".bytes()) == 9)
+    testing::expect(trigger_recipes_find_index("unknown".bytes()) == 255)
+    var rmeta: [5]u8 = [0, 0, 0, 0, 0]
+    testing::expect(trigger_recipes_meta(7, mut rmeta[0..]))
+    testing::expect(
+        rmeta[0] == 0 && rmeta[1] == 3 && rmeta[2] == 1 && rmeta[3] == 3 && rmeta[4] == 4,
+    )
+    testing::expect(trigger_recipes_is_restricted(5))
+    testing::expect(!trigger_recipes_is_restricted(4))
+    var qparams: [4]u32 = [0, 0, 0, 0]
+    testing::expect(trigger_recipes_quota_params(9, mut qparams[0..]))
+    testing::expect(qparams[0] == 2 && qparams[1] == 1 && qparams[2] == 60 && qparams[3] == 80)
+
+    // 17. triggers/records.rs
+    testing::expect(trigger_records_default_source_revision() == 1)
+    testing::expect(trigger_records_run_outcome_parse("unknown_after_restart".bytes()) == 6)
+    testing::expect(trigger_records_run_outcome_parse("bad".bytes()) == 255)
+    testing::expect(!trigger_records_run_outcome_is_terminal(0))
+    testing::expect(trigger_records_run_outcome_is_terminal(2))
+    testing::expect(trigger_records_event_state_parse("retired".bytes()) == 4)
+    testing::expect(!trigger_records_event_state_is_settled(0))
+    testing::expect(trigger_records_event_state_is_settled(4))
+
+    // 18. wake_prompts.rs
+    testing::expect(wake_prompts_delegation_returned_mode(4, true) == 1)
+    testing::expect(wake_prompts_delegation_returned_mode(5, false) == 2)
+    testing::expect(wake_prompts_delegation_result_mode(5, true, false) == 0)
+    testing::expect(wake_prompts_delegation_result_mode(6, false, false) == 3)
+    testing::expect(wake_prompts_blocker_text_mode(6) == 6)
+    testing::expect(wake_prompts_blocker_text_mode(7) == 255)
+    testing::expect(wake_prompts_answers_header_mode(false, 2, 2, true) == 2)
+    testing::expect(wake_prompts_answer_by_tag(false, false, false, true, 2) == 3)
+    testing::expect(wake_prompts_decision_text_mode(2, 0, 4) == 7)
+    testing::expect(wake_prompts_decision_text_mode(2, 5, 5) == 8)
+    testing::expect(wake_prompts_waiting_letters_mode("/compact".bytes(), 3, true, true) == 0)
+    testing::expect(wake_prompts_waiting_letters_mode("hello".bytes(), 1, true, true) == 6)
+    testing::expect(wake_prompts_waiting_letters_mode("hello".bytes(), 4, false, false) == 7)
+    testing::expect(wake_prompts_unanswered_mail_mode(1) == 0)
+    testing::expect(wake_prompts_unanswered_mail_mode(2) == 4)
+    testing::expect(wake_prompts_unanswered_mail_mode(4) == 4)
+    testing::expect(wake_prompts_unanswered_mail_mode(9) == 255)
+}

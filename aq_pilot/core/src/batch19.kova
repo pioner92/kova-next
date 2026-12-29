@@ -1,0 +1,4226 @@
+//! Verified Batch Kova-19 domain policies (ABI v22 — final 18 logic-bearing `aq-core` modules,
+//! reaching 100.0% logic-bearing `aq-core` domain coverage):
+//!   Part A (1..9):
+//!     1.  `effective_settings.rs` (AG-127, S-41, W-32): `memory_mode` assistant default, bool &
+//!         u32 sourced flag resolution, `switched_off` memory override, `steps_first` insertion
+//!         slot, and `is_for_another_provider` agent-layer filter.
+//!     2.  `effective_settings_redacted.rs` (EN-16, LB-24): display-safe redaction flag invariant,
+//!         bijective env-var cardinality preservation, and scope provenance preservation.
+//!     3.  `error_log/text.rs`: occurrence header mode, `PermissionMode` label tag, optional
+//!         case-section emission mask, and exact rendered case line count.
+//!     4.  `knowledge/profile_changes.rs` (AG-140): non-empty patch check, per-field action
+//!         (`Unknown` / `Remove` / `Insert`), object-root check, and full pre-apply verdict.
+//!     5.  `ops/cut_secrets_exprs.rs` (ER-25): Python/Rust string prefixes, 40-entry ASCII-CI
+//!         default callee catalog, `is_behind_sign` Unicode identifier check, `<...>` generic
+//!         skipper, frame default-call & quote value classifiers, unassigned qualification gate,
+//!         and bounded multiline call detector (`is_multiline_call`).
+//!     6.  `ops/cut_secrets_keys.rs` (ER-25): quote kind detector, bounded 4096-byte UTF-8
+//!         `parse_quoted_segment`, concat connector scanner (`skip_concat_connector`), PEM
+//!         private-key header/end detectors, base64 chunk classifier, UTF-8 `floor_char_boundary`,
+//!         and segment newline-joining predicate.
+//!     7.  `ops/cut_secrets_shell.rs` (ER-25): shell default placeholder decision, balanced
+//!         `${...}` scanner, `multiline_rhs_start`, 18-keyword `looks_like_new_statement`,
+//!         `starts_with_new_or_await` (with `<...>` generics), `is_no_space_colon_expr`,
+//!         `is_conditional_or_multiline_code_expr`, `continues_across_newline`, and
+//!         `find_quote_end`.
+//!     8.  `ops/hidden_values_fields.rs`: URL authority and path/query splitters, ASCII-CI
+//!         header prefix stripper, authorization name & simple key checks, variable placeholder
+//!         & public place predicates, known auth scheme matcher, and `collect_auth_value` action.
+//!     9.  `words.rs` (LB-137, AG-127): agent-facing subset allowlists (`BlockerKind`,
+//!         `IdeaState`, `BugState`, `GlobalExecutorKind`, `MemoryMode`) and exhaustive 20-enum
+//!         catalog variant counts.
+//!   Part B (10..18):
+//!     10. `teams/prompts.rs`: `earlier_failure` slot matcher, failure summary filter, recent
+//!         notes skip (`MAX_STEP_NOTES = 20`), 1000-char UTF-8 note clip end, `step_state_hint`
+//!         classifier, message/news kind tags, and check-output sentence punctuation rule.
+//!     11. `teams/prompts_handoff.rs` (W-7): 4000-char UTF-8 clip end, delivered kind predicate,
+//!         retry-title gate, unambiguous legacy v1 selector, `wake_label_for` mode, and
+//!         `other_results` history skip & suffix classifiers.
+//!     12. `tool_policy/prompt.rs` (LB-123, LB-129): `MESSAGES_ASK_FOR` membership, `tool_names`
+//!         header mode, `questions` mode, `after_the_turn` suffix mask, 8-branch `memory` mode,
+//!         switched-off group filter, and conditional policy-line section bitmask.
+//!     13. `triggers/admission.rs`: event-kind predicate, trimmed webhook source span & label
+//!         mode, arrival & `agent_closed` label classifiers, and incompatible source-change gate.
+//!     14. `triggers/edit.rs`: 29-field `EDITABLE` allowlist, identity & `OTHER_TARGETS` checks,
+//!         `TriggerDefinition::new` defaults, string normalization action, and post-change fixups.
+//!     15. `triggers/eval.rs`: exact at-most-once `evaluate_quota_trigger`, 10-minute grace
+//!         `evaluate_missed_schedule`, daytime/overnight `is_within` (minutes & `HH:MM`),
+//!         consecutive `evaluate_failure_autopause`, and compact `format_downtime` decomposition.
+//!     16. `triggers/recipes.rs`: complete 12-entry built-in trigger recipe catalog lookup,
+//!         metadata tuple, untrusted-input restriction fence, and quota parameter lookup.
+//!     17. `triggers/records.rs` (T-7, E-1): `default_source_revision = 1`, `TriggerRunOutcome`
+//!         parser & terminal predicate, and `TriggerEventState` parser & settled predicate.
+//!     18. `wake_prompts.rs` (D-11): `render_delegation_returned` / `render_delegation_result` /
+//!         `waits_for` classifiers, `render_answers` header & per-answer attribution, 11-way
+//!         `decision_answer_text` mode, `with_waiting_letters` command/notice mode, and
+//!         `render_unanswered_mail` status classifier.
+
+import text_scan
+
+// ── Shared pure constants & helpers (no_alloc, no_panic, pure, zero requires) ────────────────
+
+const B19_USIZE_MAX: usize = 18446744073709551615
+const B19_LONGEST_EXPRESSION: usize = 1000
+const B19_MAX_CONTINUATION_LINES: usize = 8
+const B19_MAX_QUOTED_KEY_SEGMENT_BYTES: usize = 4096
+const B19_MIN_HIDDEN_CHARS: usize = 6
+const B19_MIN_STANDALONE_LITERAL_CHARS: usize = 16
+const B19_MAX_STEP_NOTES: usize = 20
+const B19_MAX_STEP_NOTE_CHARS: usize = 1000
+const B19_MAX_STEP_RESULT_CHARS: usize = 4000
+const B19_DEFAULT_CONVERSATION_RESET_HOURS: u32 = 24
+const B19_DEFAULT_PAUSE_AFTER_FAILURES: u32 = 3
+const B19_MISSED_LATE_GRACE_MS: u64 = 600000
+const B19_TRIGGER_RECIPES_COUNT: usize = 12
+
+struct B19Utf8Char {
+    pub cp: u32,
+    pub width: usize,
+}
+
+struct B19Span {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b19_is_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 65 && b <= 90)
+fn b19_is_upper(b: u8) bool {
+    return b >= 65 && b <= 90
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b19_is_alpha(b: u8) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 9 || b == 10 || b == 12 || b == 13 || b == 32)
+fn b19_is_ascii_ws(b: u8) bool {
+    return b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b19_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 128 && b <= 191)
+fn b19_is_utf8_cont(b: u8) bool {
+    return b >= 128 && b <= 191
+}
+
+/// Exact Unicode 17.0 `White_Space` property matching Rust `char::is_whitespace()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_is_unicode_ws_cp(cp: u32) bool {
+    if cp == 32 || (cp >= 9 && cp <= 13) {
+        return true
+    }
+    if cp == 133 || cp == 160 || cp == 5760 {
+        return true
+    }
+    if cp >= 8192 && cp <= 8202 {
+        return true
+    }
+    return cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+/// Exact IEEE-754 finiteness predicate (`(x - x) == 0.0` iff `x` is neither NaN nor Inf).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> x.is_finite()
+fn b19_f64_is_finite(x: f64) bool {
+    return (x - x) == 0.0
+}
+
+/// Decodes one UTF-8 scalar at `s[pos]`, returning `(cp, width)` (`1..=4`, or `0` if `pos >= s.len()`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures pos >= s.len() ==> result.width == 0
+//@ ensures pos < s.len() ==> (result.width >= 1 && result.width <= 4 && pos + result.width <= s.len())
+fn b19_utf8_decode_at(s: []u8, pos: usize) B19Utf8Char {
+    let n: usize = s.len()
+    if pos >= n {
+        return B19Utf8Char{ cp: 0, width: 0 }
+    }
+    let rem: usize = n - pos
+    let b0: u8 = s[pos]
+    if b0 < 128 {
+        return B19Utf8Char{ cp: u32(b0), width: 1 }
+    }
+    if b0 >= 194 && b0 <= 223 && rem >= 2 && b19_is_utf8_cont(s[pos + 1]) {
+        let cp: u32 = u32(b0 - 192) * 64 + u32(s[pos + 1] - 128)
+        return B19Utf8Char{ cp: cp, width: 2 }
+    }
+    if (
+        b0 >= 224
+        && b0 <= 239
+        && rem >= 3
+        && b19_is_utf8_cont(s[pos + 1])
+        && b19_is_utf8_cont(s[pos + 2])
+    ) {
+        let b1: u8 = s[pos + 1]
+        let ok_b1: bool = (
+            (b0 == 224 && b1 >= 160) || (b0 == 237 && b1 <= 159) || (b0 != 224 && b0 != 237)
+        )
+        if ok_b1 {
+            let cp: u32 = u32(b0 - 224) * 4096 + u32(b1 - 128) * 64 + u32(s[pos + 2] - 128)
+            return B19Utf8Char{ cp: cp, width: 3 }
+        }
+    }
+    if (
+        b0 >= 240
+        && b0 <= 244
+        && rem >= 4
+        && b19_is_utf8_cont(s[pos + 1])
+        && b19_is_utf8_cont(s[pos + 2])
+        && b19_is_utf8_cont(s[pos + 3])
+    ) {
+        let b1: u8 = s[pos + 1]
+        let ok_b1: bool = (
+            (b0 == 240 && b1 >= 144) || (b0 == 244 && b1 <= 143) || (b0 != 240 && b0 != 244)
+        )
+        if ok_b1 {
+            let cp: u32 = (
+                u32(b0 - 240) * 262144
+                + u32(b1 - 128) * 4096
+                + u32(s[pos + 2] - 128) * 64
+                + u32(s[pos + 3] - 128)
+            )
+            return B19Utf8Char{ cp: cp, width: 4 }
+        }
+    }
+    return B19Utf8Char{ cp: 65533, width: 1 }
+}
+
+/// Exact byte equality between slices `a` and `b`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b19_eq_bytes(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= a.len()
+    //@ decreases a.len() - i
+    for i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Exact byte equality between `a[lo..hi]` and `b`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_eq_range(a: []u8, lo: usize, hi: usize, b: []u8) bool {
+    if lo > hi || hi > a.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= len
+    //@ decreases len - i
+    for i < len {
+        if a[lo + i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Exact ASCII case-insensitive equality between `a[lo..hi]` and lowercase `b`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo <= hi && hi <= a.len() && hi - lo != b.len()) ==> !result
+fn b19_eq_range_ci(a: []u8, lo: usize, hi: usize, b: []u8) bool {
+    if lo > hi || hi > a.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= len
+    //@ decreases len - i
+    for i < len {
+        if b19_to_lower(a[lo + i]) != b19_to_lower(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Exact ASCII case-insensitive equality between `a` and `b`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b19_eq_bytes_ci(a: []u8, b: []u8) bool {
+    return b19_eq_range_ci(a, 0, a.len(), b)
+}
+
+/// Returns true iff `s[pos..limit]` starts with `needle`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_starts_with_at(s: []u8, pos: usize, limit: usize, needle: []u8) bool {
+    if pos > limit || limit > s.len() {
+        return false
+    }
+    let rem: usize = limit - pos
+    if rem < needle.len() {
+        return false
+    }
+    return b19_eq_range(s, pos, pos + needle.len(), needle)
+}
+
+/// Returns true iff `s[lo..hi]` ends with `needle`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result ==> (lo <= hi && hi <= s.len() && hi - lo >= needle.len())
+fn b19_ends_with_range(s: []u8, lo: usize, hi: usize, needle: []u8) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len < needle.len() {
+        return false
+    }
+    return b19_eq_range(s, hi - needle.len(), hi, needle)
+}
+
+/// Finds first index `idx` in `[lo..hi)` where `s[idx..hi]` starts with `needle`, or `B19_USIZE_MAX`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == B19_USIZE_MAX || (lo <= result && result <= hi && hi <= s.len())
+fn b19_find_subslice(s: []u8, lo: usize, hi: usize, needle: []u8) usize {
+    if lo > hi || hi > s.len() {
+        return B19_USIZE_MAX
+    }
+    let len: usize = hi - lo
+    if needle.len() == 0 {
+        return lo
+    }
+    if len < needle.len() {
+        return B19_USIZE_MAX
+    }
+    let last_start: usize = hi - needle.len()
+    var i: usize = lo
+    //@ invariant lo <= i && i <= last_start + 1 && last_start + needle.len() == hi
+    //@ decreases (last_start + 1) - i
+    for i <= last_start {
+        if b19_eq_range(s, i, i + needle.len(), needle) {
+            return i
+        }
+        if i == last_start {
+            break
+        }
+        i += 1
+    }
+    return B19_USIZE_MAX
+}
+
+/// Returns true iff `s[lo..hi]` contains byte `b`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_contains_byte_range(s: []u8, lo: usize, hi: usize, b: u8) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        if s[i] == b {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Computes trimmed `[lo, hi)` byte span stripping Unicode `White_Space` from `s[start..end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start <= end && end <= s.len() ==> (start <= result.lo && result.lo <= result.hi && result.hi <= end)
+fn b19_trim_unicode_ws_range(s: []u8, start: usize, end: usize) B19Span {
+    if start >= end || end > s.len() {
+        var safe_pos: usize = s.len()
+        if start <= s.len() {
+            safe_pos = start
+        }
+        return B19Span{ lo: safe_pos, hi: safe_pos }
+    }
+    var lo: usize = start
+    //@ invariant start <= lo && lo <= end
+    //@ decreases end - lo
+    for lo < end {
+        let ch: B19Utf8Char = b19_utf8_decode_at(s, lo)
+        if ch.width == 0 || lo + ch.width > end || !b19_is_unicode_ws_cp(ch.cp) {
+            break
+        }
+        lo += ch.width
+    }
+    var hi: usize = lo
+    var pos: usize = lo
+    //@ invariant lo <= hi && hi <= pos && pos <= end
+    //@ decreases end - pos
+    for pos < end {
+        let ch: B19Utf8Char = b19_utf8_decode_at(s, pos)
+        if ch.width == 0 || pos + ch.width > end {
+            hi = end
+            break
+        }
+        pos += ch.width
+        if !b19_is_unicode_ws_cp(ch.cp) {
+            hi = pos
+        }
+    }
+    return B19Span{ lo: lo, hi: hi }
+}
+
+/// Returns byte end of the first `max_chars` UTF-8 scalars in `s[start..s.len()]` (`first(text, N)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start <= s.len() ==> (start <= result && result <= s.len())
+//@ ensures start > s.len() ==> result == s.len()
+fn b19_take_chars_byte_end(s: []u8, start: usize, max_chars: usize) usize {
+    let n: usize = s.len()
+    if start >= n {
+        return n
+    }
+    var pos: usize = start
+    var count: usize = 0
+    //@ invariant start <= pos && pos <= n
+    //@ decreases n - pos
+    for pos < n && count < max_chars {
+        let ch: B19Utf8Char = b19_utf8_decode_at(s, pos)
+        if ch.width == 0 {
+            break
+        }
+        pos += ch.width
+        count += 1
+    }
+    return pos
+}
+
+/// Returns byte end of the leading identifier (`char::is_alphanumeric() || '_'`) in `s[start..end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start <= end && end <= s.len() ==> (start <= result && result <= end)
+fn b19_leading_ident_end(s: []u8, start: usize, end: usize) usize {
+    if start >= end || end > s.len() {
+        if start <= s.len() {
+            return start
+        }
+        return s.len()
+    }
+    var pos: usize = start
+    //@ invariant start <= pos && pos <= end
+    //@ decreases end - pos
+    for pos < end {
+        let ch: B19Utf8Char = b19_utf8_decode_at(s, pos)
+        if ch.width == 0 || pos + ch.width > end {
+            break
+        }
+        if ch.cp != 95 && !text_scan::is_unicode_alnum_cp(ch.cp) {
+            break
+        }
+        pos += ch.width
+    }
+    return pos
+}
+
+/// Returns byte start of the trailing identifier (`char::is_alphanumeric() || '_'`) in `s[start..end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start <= end && end <= s.len() ==> (start <= result && result <= end)
+fn b19_last_ident_start(s: []u8, start: usize, end: usize) usize {
+    if start >= end || end > s.len() {
+        if end <= s.len() {
+            return end
+        }
+        return s.len()
+    }
+    var word_start: usize = start
+    var pos: usize = start
+    //@ invariant start <= word_start && word_start <= pos && pos <= end
+    //@ decreases end - pos
+    for pos < end {
+        let ch: B19Utf8Char = b19_utf8_decode_at(s, pos)
+        if ch.width == 0 || pos + ch.width > end {
+            word_start = end
+            break
+        }
+        pos += ch.width
+        if ch.cp != 95 && !text_scan::is_unicode_alnum_cp(ch.cp) {
+            word_start = pos
+        }
+    }
+    return word_start
+}
+
+/// Returns byte end of the first line inside `s[start..end]` (excluding trailing `\n` / `\r\n`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start <= end && end <= s.len() ==> (start <= result && result <= end)
+fn b19_first_line_end(s: []u8, start: usize, end: usize) usize {
+    if start >= end || end > s.len() {
+        if start <= s.len() {
+            return start
+        }
+        return s.len()
+    }
+    var i: usize = start
+    //@ invariant start <= i && i <= end
+    //@ decreases end - i
+    for i < end {
+        if s[i] == 10 {
+            if i > start && s[i - 1] == 13 {
+                return i - 1
+            }
+            return i
+        }
+        i += 1
+    }
+    return end
+}
+
+/// Skips balanced `<...>` generics at `s[start..end]`, stopping on `\n`. Returns new offset or `start`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures start <= end && end <= s.len() ==> (start <= result && result <= end)
+//@ ensures (start <= s.len() && (start >= end || end > s.len() || s[start] != 60)) ==> result == start
+fn b19_skip_generics_in_range(s: []u8, start: usize, end: usize) usize {
+    if start >= end || end > s.len() || s[start] != 60 {
+        if start <= s.len() {
+            return start
+        }
+        return s.len()
+    }
+    var depth: usize = 0
+    var i: usize = start
+    //@ invariant start <= i && i <= end
+    //@ decreases end - i
+    for i < end {
+        let b: u8 = s[i]
+        if b == 60 {
+            if depth < B19_USIZE_MAX {
+                depth += 1
+            }
+        } else if b == 62 && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        } else if b == 10 {
+            break
+        }
+        i += 1
+    }
+    return start
+}
+
+/// Exact `find_quote_end` within `s[start..end]`. Returns byte offset relative to `start`, or `B19_USIZE_MAX`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (start >= end || end > s.len() || quote_byte >= 128) ==> result == B19_USIZE_MAX
+//@ ensures result == B19_USIZE_MAX || (start < end && result < end - start)
+fn b19_find_quote_end_range(
+    s: []u8,
+    start: usize,
+    end: usize,
+    quote_byte: u8,
+    is_of_json: bool,
+) usize {
+    if start >= end || end > s.len() || quote_byte >= 128 {
+        return B19_USIZE_MAX
+    }
+    var is_escaped: bool = false
+    var i: usize = start
+    //@ invariant start <= i && i <= end
+    //@ invariant is_escaped ==> i > start
+    //@ decreases end - i
+    for i < end {
+        let b: u8 = s[i]
+        let ends: bool = b == 10 || (b == quote_byte && is_escaped == is_of_json)
+        if ends {
+            if b != quote_byte {
+                return B19_USIZE_MAX
+            }
+            let rel: usize = i - start
+            if is_of_json {
+                if rel == 0 {
+                    return B19_USIZE_MAX
+                }
+                return rel - 1
+            }
+            return rel
+        }
+        is_escaped = !is_escaped && b == 92
+        i += 1
+    }
+    return B19_USIZE_MAX
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 1. effective_settings.rs (AG-127, S-41, W-32)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// AG-127 `EffectiveSettings::memory_mode`:
+///   `agent_kind_tag`: `0=PersonalAssistant` (default `1=Off`), others default `4=Write`.
+///   `MemoryMode` tags: `0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (has_explicit && explicit_mode_tag <= 4) ==> result == explicit_mode_tag
+//@ ensures (!has_explicit || explicit_mode_tag > 4) && agent_kind_tag == 0 ==> result == 1
+//@ ensures (!has_explicit || explicit_mode_tag > 4) && agent_kind_tag != 0 ==> result == 4
+pub fn effective_settings_memory_mode(
+    agent_kind_tag: u8,
+    has_explicit: bool,
+    explicit_mode_tag: u8,
+) u8 {
+    if has_explicit && explicit_mode_tag <= 4 {
+        return explicit_mode_tag
+    }
+    if agent_kind_tag == 0 {
+        return 1
+    }
+    return 4
+}
+
+/// Resolves an optional sourced boolean setting with explicit default (`true` for
+/// `ask_user_enabled`/`wants_coordinator`/`keeps_awake`; `false` for `lets_issuers_answer`/
+/// `restores_commands` and `EffectiveTicketSettings::rules` bool flags).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_sourced ==> result == sourced_value
+//@ ensures !has_sourced ==> result == default_on
+pub fn effective_settings_bool_flag(default_on: bool, has_sourced: bool, sourced_value: bool) bool {
+    if has_sourced {
+        return sourced_value
+    }
+    return default_on
+}
+
+/// S-41 / `EffectiveTicketSettings`: resolves an optional sourced `u32` setting preserving `0`
+/// when explicitly set (e.g. `chained_turns_limit = 0` means no limit; default `60` or `10`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_sourced ==> result == sourced_value
+//@ ensures !has_sourced ==> result == default_value
+pub fn effective_settings_u32_with_default(
+    has_sourced: bool,
+    sourced_value: u32,
+    default_value: u32,
+) u32 {
+    if has_sourced {
+        return sourced_value
+    }
+    return default_value
+}
+
+/// `resolve_settings` `switched_off` rule: returns `1` (`MemoryMode::Off`) iff
+/// `memory_enabled == Some(false)`, otherwise `255` (`None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (has_memory_enabled && !memory_enabled) ==> result == 1
+//@ ensures (!has_memory_enabled || memory_enabled) ==> result == 255
+pub fn effective_settings_switched_off_memory(has_memory_enabled: bool, memory_enabled: bool) u8 {
+    if has_memory_enabled && !memory_enabled {
+        return 1
+    }
+    return 255
+}
+
+/// W-32 `steps_first`: returns insertion index for the split ticket session choice, or
+/// `B19_USIZE_MAX` when no ticket choice should be inserted (either invalid `gives_way_idx`
+/// or the step `own` names its own provider program).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures gives_way_idx >= layer_count ==> result == B19_USIZE_MAX
+//@ ensures (gives_way_idx < layer_count && has_own_idx && own_idx < layer_count && own_names_program) ==> result == B19_USIZE_MAX
+//@ ensures result == B19_USIZE_MAX || result < layer_count
+pub fn effective_settings_steps_first_insert_pos(
+    gives_way_idx: usize,
+    has_own_idx: bool,
+    own_idx: usize,
+    own_names_program: bool,
+    layer_count: usize,
+) usize {
+    if gives_way_idx >= layer_count {
+        return B19_USIZE_MAX
+    }
+    if has_own_idx && own_idx < layer_count {
+        if own_names_program {
+            return B19_USIZE_MAX
+        }
+        return own_idx
+    }
+    return gives_way_idx
+}
+
+/// `is_for_another_provider`: true iff the last layer is an `Agent` scope (`SCOPE_KIND_AGENT == 4`)
+/// whose resolved usual provider and active `runs_on` provider are both present and differ.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures last_scope_kind_tag != SCOPE_KIND_AGENT ==> !result
+//@ ensures (!has_usual_provider || !has_runs_on) ==> !result
+pub fn effective_settings_is_for_another_provider(
+    last_scope_kind_tag: u8,
+    has_usual_provider: bool,
+    usual_provider: []u8,
+    has_runs_on: bool,
+    runs_on: []u8,
+) bool {
+    if last_scope_kind_tag != SCOPE_KIND_AGENT || !has_usual_provider || !has_runs_on {
+        return false
+    }
+    return !b19_eq_bytes(usual_provider, runs_on)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 2. effective_settings_redacted.rs (EN-16, LB-24)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// EN-16 / LB-24: every display-safe `RedactedEnvVar` must carry `redacted == true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == true
+pub fn effective_settings_redacted_flag() bool {
+    return true
+}
+
+/// Projection bijection invariant: `redacted_for_display` preserves exact variable key counts
+/// for both effective `env_vars` and `defaults.env_vars`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (raw_env_count == redacted_env_count && raw_provider_env_count == redacted_provider_env_count)
+pub fn effective_settings_redacted_count_matches(
+    raw_env_count: usize,
+    redacted_env_count: usize,
+    raw_provider_env_count: usize,
+    redacted_provider_env_count: usize,
+) bool {
+    return (
+        raw_env_count == redacted_env_count && raw_provider_env_count == redacted_provider_env_count
+    )
+}
+
+/// Provenance preservation invariant for `RedactedEnvVar::from_sourced`: `redacted_flag` is true,
+/// scope kind is canonical (`<= SCOPE_KIND_MAX_TAG`), and both scope kind and scope id match.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !redacted_flag ==> !result
+//@ ensures raw_scope_tag > SCOPE_KIND_MAX_TAG ==> !result
+//@ ensures raw_scope_tag != redacted_scope_tag ==> !result
+pub fn effective_settings_redacted_scope_preserved(
+    raw_scope_tag: u8,
+    redacted_scope_tag: u8,
+    raw_scope_id: []u8,
+    redacted_scope_id: []u8,
+    redacted_flag: bool,
+) bool {
+    if !redacted_flag || raw_scope_tag > SCOPE_KIND_MAX_TAG || raw_scope_tag != redacted_scope_tag {
+        return false
+    }
+    return b19_eq_bytes(raw_scope_id, redacted_scope_id)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 3. error_log/text.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `error_lines` occurrence count header mode: `0` = `"Met once"` (`times == 1`),
+/// `1` = `"Met {times} times, first ..., last ..."`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures times == 1 ==> result == 0
+//@ ensures times != 1 ==> result == 1
+pub fn error_log_times_header_mode(times: u32) u8 {
+    if times == 1 {
+        return 0
+    }
+    return 1
+}
+
+/// `case_lines` `PermissionMode` label tag: `0` = `"edits only"` (`AcceptEdits=0`),
+/// `1` = `"autonomous"` (`Autonomous=1`), `255` = `None` / invalid.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_mode ==> result == 255
+//@ ensures (has_mode && mode_tag == 0) ==> result == 0
+//@ ensures (has_mode && mode_tag == 1) ==> result == 1
+//@ ensures (has_mode && mode_tag > 1) ==> result == 255
+pub fn error_log_permission_mode_label_tag(has_mode: bool, mode_tag: u8) u8 {
+    if !has_mode {
+        return 255
+    }
+    if mode_tag == 0 {
+        return 0
+    }
+    if mode_tag == 1 {
+        return 1
+    }
+    return 255
+}
+
+/// 5-bit optional section mask for `case_lines`:
+///   bit0=`Agent`, bit1=`Ran with`, bit2=`Conversation`, bit3=`Turn`, bit4=`Exit code`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 31
+pub fn error_log_case_optional_mask(
+    has_agent_name: bool,
+    has_ran_with: bool,
+    has_conversation_id: bool,
+    has_turn_id: bool,
+    has_exit_code: bool,
+) u8 {
+    var mask: u8 = 0
+    if has_agent_name {
+        mask += 1
+    }
+    if has_ran_with {
+        mask += 2
+    }
+    if has_conversation_id {
+        mask += 4
+    }
+    if has_turn_id {
+        mask += 8
+    }
+    if has_exit_code {
+        mask += 16
+    }
+    return mask
+}
+
+/// Exact line count emitted by `case_lines`: 1 timestamp/message line + active optional lines
+/// (bits 0..4 of `optional_mask`) + `stack_len`, saturating on overflow.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1
+pub fn error_log_case_line_count(optional_mask: u8, stack_len: usize) usize {
+    var base: usize = 1
+    if (optional_mask & 1) != 0 {
+        base += 1
+    }
+    if (optional_mask & 2) != 0 {
+        base += 1
+    }
+    if (optional_mask & 4) != 0 {
+        base += 1
+    }
+    if (optional_mask & 8) != 0 {
+        base += 1
+    }
+    if (optional_mask & 16) != 0 {
+        base += 1
+    }
+    if stack_len >= B19_USIZE_MAX - base {
+        return B19_USIZE_MAX
+    }
+    return base + stack_len
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 4. knowledge/profile_changes.rs (AG-140)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// AG-140: at least one setting must be named in a `ProfileChanges` patch.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> change_count > 0
+pub fn profile_changes_validate_nonempty(change_count: usize) bool {
+    return change_count > 0
+}
+
+/// Per-field mutation action in `ProfileChanges::applied_to`:
+///   `0` = `ErrUnknownField`, `1` = `Remove` (JSON `null` resets to wider scope), `2` = `Insert`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !field_exists ==> result == 0
+//@ ensures (field_exists && value_is_null) ==> result == 1
+//@ ensures (field_exists && !value_is_null) ==> result == 2
+pub fn profile_changes_field_action(field_exists: bool, value_is_null: bool) u8 {
+    if !field_exists {
+        return 0
+    }
+    if value_is_null {
+        return 1
+    }
+    return 2
+}
+
+/// Gate requiring `serde_json::to_value(profile)` to produce a JSON object.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == is_json_object
+pub fn profile_changes_serialized_is_object(is_json_object: bool) bool {
+    return is_json_object
+}
+
+/// Full pre-deserialization verdict for `ProfileChanges::applied_to`:
+///   `0=Ok`, `1=ErrEmpty`, `2=ErrUnreadableProfile`, `3=ErrUnknownField`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures change_count == 0 ==> result == 1
+//@ ensures (change_count > 0 && !profile_is_object) ==> result == 2
+//@ ensures (change_count > 0 && profile_is_object && !all_keys_exist) ==> result == 3
+//@ ensures (change_count > 0 && profile_is_object && all_keys_exist) ==> result == 0
+pub fn profile_changes_apply_plan(
+    change_count: usize,
+    profile_is_object: bool,
+    all_keys_exist: bool,
+) u8 {
+    if change_count == 0 {
+        return 1
+    }
+    if !profile_is_object {
+        return 2
+    }
+    if !all_keys_exist {
+        return 3
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 5. ops/cut_secrets_exprs.rs (ER-25)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact `STRING_PREFIXES` (`["b", "br", "c", "f", "fr", "r", "rb", "u"]`, case-sensitive).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (word.len() == 0 || word.len() > 2) ==> !result
+pub fn cut_secrets_exprs_is_string_prefix(word: []u8) bool {
+    if word.len() == 1 {
+        let b: u8 = word[0]
+        return b == 98 || b == 99 || b == 102 || b == 114 || b == 117
+    }
+    if word.len() == 2 {
+        let b0: u8 = word[0]
+        let b1: u8 = word[1]
+        return (b0 == 98 && b1 == 114) || (b0 == 102 && b1 == 114) || (b0 == 114 && b1 == 98)
+    }
+    return false
+}
+
+/// Exact 40-entry ASCII case-insensitive `DEFAULT_CALLEES` catalog in `cut_secrets_exprs.rs`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (word.len() < 2 || word.len() > 18) ==> !result
+pub fn cut_secrets_exprs_is_default_callee(word: []u8) bool {
+    let n: usize = word.len()
+    if n < 2 || n > 18 {
+        return false
+    }
+    if n == 2 {
+        return (
+            b19_eq_bytes_ci(word, "or".bytes())
+            || b19_eq_bytes_ci(word, "ok".bytes())
+            || b19_eq_bytes_ci(word, "of".bytes())
+        )
+    }
+    if n == 3 {
+        return b19_eq_bytes_ci(word, "nvl".bytes()) || b19_eq_bytes_ci(word, "new".bytes())
+    }
+    if n == 4 {
+        return b19_eq_bytes_ci(word, "some".bytes()) || b19_eq_bytes_ci(word, "from".bytes())
+    }
+    if n == 5 {
+        return b19_eq_bytes_ci(word, "token".bytes())
+    }
+    if n == 6 {
+        return (
+            b19_eq_bytes_ci(word, "get_or".bytes())
+            || b19_eq_bytes_ci(word, "orelse".bytes())
+            || b19_eq_bytes_ci(word, "ifnull".bytes())
+            || b19_eq_bytes_ci(word, "useref".bytes())
+            || b19_eq_bytes_ci(word, "secret".bytes())
+            || b19_eq_bytes_ci(word, "apikey".bytes())
+            || b19_eq_bytes_ci(word, "string".bytes())
+            || b19_eq_bytes_ci(word, "buffer".bytes())
+        )
+    }
+    if n == 7 {
+        return (
+            b19_eq_bytes_ci(word, "or_else".bytes())
+            || b19_eq_bytes_ci(word, "default".bytes())
+            || b19_eq_bytes_ci(word, "valueor".bytes())
+            || b19_eq_bytes_ci(word, "usememo".bytes())
+        )
+    }
+    if n == 8 {
+        return (
+            b19_eq_bytes_ci(word, "fallback".bytes())
+            || b19_eq_bytes_ci(word, "coalesce".bytes())
+            || b19_eq_bytes_ci(word, "value_or".bytes())
+            || b19_eq_bytes_ci(word, "usestate".bytes())
+            || b19_eq_bytes_ci(word, "password".bytes())
+        )
+    }
+    if n == 9 {
+        return (
+            b19_eq_bytes_ci(word, "unwrap_or".bytes())
+            || b19_eq_bytes_ci(word, "getorelse".bytes())
+            || b19_eq_bytes_ci(word, "orelseget".bytes())
+            || b19_eq_bytes_ci(word, "secretbox".bytes())
+        )
+    }
+    if n == 10 {
+        return b19_eq_bytes_ci(word, "credential".bytes())
+    }
+    if n == 11 {
+        return (
+            b19_eq_bytes_ci(word, "get_or_else".bytes())
+            || b19_eq_bytes_ci(word, "orelsevalue".bytes())
+            || b19_eq_bytes_ci(word, "withdefault".bytes())
+            || b19_eq_bytes_ci(word, "credentials".bytes())
+            || b19_eq_bytes_ci(word, "secrettoken".bytes())
+        )
+    }
+    if n == 12 {
+        return (
+            b19_eq_bytes_ci(word, "with_default".bytes())
+            || b19_eq_bytes_ci(word, "secretstring".bytes())
+        )
+    }
+    if n == 13 {
+        return b19_eq_bytes_ci(word, "get_or_insert".bytes())
+    }
+    if n == 14 {
+        return b19_eq_bytes_ci(word, "unwrap_or_else".bytes())
+    }
+    if n == 18 {
+        return b19_eq_bytes_ci(word, "get_or_insert_with".bytes())
+    }
+    return false
+}
+
+/// Exact `is_behind_sign(before, prefix)`: strips optional trailing `prefix`, trims trailing
+/// Unicode whitespace, extracts trailing Unicode identifier, and accepts empty/`and`/`else`/`or`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn cut_secrets_exprs_is_behind_sign(before: []u8, prefix: []u8) bool {
+    var end: usize = before.len()
+    if prefix.len() > 0 && b19_ends_with_range(before, 0, end, prefix) {
+        end -= prefix.len()
+    }
+    let trimmed: B19Span = b19_trim_unicode_ws_range(before, 0, end)
+    let word_start: usize = b19_last_ident_start(before, 0, trimmed.hi)
+    let wlen: usize = trimmed.hi - word_start
+    if wlen == 0 {
+        return true
+    }
+    if wlen == 2 {
+        return b19_eq_range(before, word_start, trimmed.hi, "or".bytes())
+    }
+    if wlen == 3 {
+        return b19_eq_range(before, word_start, trimmed.hi, "and".bytes())
+    }
+    if wlen == 4 {
+        return b19_eq_range(before, word_start, trimmed.hi, "else".bytes())
+    }
+    return false
+}
+
+/// Exact `skip_generics(rest)` byte offset into `rest` (`0` if not a closed single-line `<...>`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= rest.len()
+//@ ensures (rest.len() == 0 || rest[0] != 60) ==> result == 0
+pub fn cut_secrets_exprs_skip_generics_offset(rest: []u8) usize {
+    return b19_skip_generics_in_range(rest, 0, rest.len())
+}
+
+/// Exact `Frame.is_default_call` rule when opening `'('` (40), `'['` (91), or `'{'` (123).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (open_char != 40 && open_char != 123) ==> !result
+//@ ensures open_char == 123 ==> result == parent_is_default_call
+pub fn cut_secrets_exprs_is_default_call_open(
+    open_char: u8,
+    callee: []u8,
+    saw_new: bool,
+    parent_is_default_call: bool,
+) bool {
+    if open_char == 40 {
+        return callee.len() == 0 || saw_new || cut_secrets_exprs_is_default_callee(callee)
+    }
+    if open_char == 123 {
+        return parent_is_default_call
+    }
+    return false
+}
+
+/// Exact `is_value` classifier inside `scan_expression_literals`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures compares ==> !result
+//@ ensures (!compares && !has_frame) ==> result == behind_sign
+pub fn cut_secrets_exprs_quote_is_value(
+    compares: bool,
+    has_frame: bool,
+    top_is_default_call: bool,
+    top_open_char: u8,
+    top_arg_index: usize,
+    inside_names_secret_key: bool,
+    behind_sign: bool,
+) bool {
+    if compares {
+        return false
+    }
+    if has_frame {
+        let force_default: bool = top_is_default_call || (top_open_char == 40 && top_arg_index >= 1)
+        return force_default || !inside_names_secret_key
+    }
+    return behind_sign
+}
+
+/// Exact unassigned-expression qualification gate in `without_extended_defaults`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_line_of_env ==> !result
+pub fn cut_secrets_exprs_qualifies_unassigned(
+    starts_redacted: bool,
+    is_one_of_two: bool,
+    is_code_expr: bool,
+    starts_new_or_await: bool,
+    is_no_space_colon: bool,
+    is_cond_or_multiline: bool,
+    is_line_of_env: bool,
+) bool {
+    if is_line_of_env {
+        return false
+    }
+    return (
+        starts_redacted
+        || is_one_of_two
+        || is_code_expr
+        || starts_new_or_await
+        || is_no_space_colon
+        || is_cond_or_multiline
+    )
+}
+
+/// Exact `is_multiline_call(value, rest)`: balanced multiline call head within 1000-char window
+/// and `MAX_CONTINUATION_LINES = 8`, rejecting mixed alphanumeric-digit identifier segments.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (value.len() == 0 || rest.len() == 0) ==> !result
+pub fn cut_secrets_exprs_is_multiline_call(value: []u8, rest: []u8) bool {
+    let vlen: usize = value.len()
+    let rlen: usize = rest.len()
+    if vlen == 0 || rlen == 0 {
+        return false
+    }
+    // 1. Scan leading chain matching `c.is_alphanumeric() || "_$.:&*".contains(c)`
+    //    and reject any non-alnum-delimited segment that has both ASCII digit and ASCII alpha.
+    var chain_end: usize = 0
+    var seg_digit: bool = false
+    var seg_alpha: bool = false
+    //@ invariant chain_end <= vlen
+    //@ decreases vlen - chain_end
+    for chain_end < vlen {
+        let ch: B19Utf8Char = b19_utf8_decode_at(value, chain_end)
+        if ch.width == 0 {
+            break
+        }
+        let is_alnum: bool = text_scan::is_unicode_alnum_cp(ch.cp)
+        let is_chain_punct: bool = (
+            ch.cp == 95 || ch.cp == 36 || ch.cp == 46 || ch.cp == 58 || ch.cp == 38 || ch.cp == 42
+        )
+        if !is_alnum && !is_chain_punct {
+            break
+        }
+        if is_alnum {
+            if ch.cp >= 48 && ch.cp <= 57 {
+                seg_digit = true
+            }
+            if (ch.cp >= 65 && ch.cp <= 90) || (ch.cp >= 97 && ch.cp <= 122) {
+                seg_alpha = true
+            }
+            if seg_digit && seg_alpha {
+                return false
+            }
+        } else {
+            seg_digit = false
+            seg_alpha = false
+        }
+        chain_end += ch.width
+    }
+    if chain_end == 0 || chain_end >= rlen {
+        return false
+    }
+    let after_start: usize = b19_skip_generics_in_range(rest, chain_end, rlen)
+    if after_start >= rlen || rest[after_start] != 40 {
+        return false
+    }
+    let win_end: usize = b19_take_chars_byte_end(rest, after_start, B19_LONGEST_EXPRESSION)
+    var depth: usize = 0
+    var lines: usize = 1
+    var skip_until: usize = after_start
+    var saw_nl: bool = false
+    var pos: usize = after_start
+    //@ invariant after_start <= pos && pos <= win_end && win_end <= rlen
+    //@ decreases win_end - pos
+    for pos < win_end {
+        let ch: B19Utf8Char = b19_utf8_decode_at(rest, pos)
+        if ch.width == 0 || pos + ch.width > win_end {
+            break
+        }
+        let next_pos: usize = pos + ch.width
+        if pos < skip_until {
+            pos = next_pos
+            continue
+        }
+        if ch.cp == 34 || ch.cp == 39 || ch.cp == 96 {
+            let is_json: bool = pos > after_start && rest[pos - 1] == 92
+            let qend: usize = b19_find_quote_end_range(rest, next_pos, win_end, u8(ch.cp), is_json)
+            if qend != B19_USIZE_MAX {
+                var extra: usize = 1
+                if is_json {
+                    extra = 2
+                }
+                if qend <= win_end - next_pos && extra <= win_end - next_pos - qend {
+                    skip_until = next_pos + qend + extra
+                } else {
+                    skip_until = win_end
+                }
+            } else if ch.cp != 39 {
+                return false
+            }
+        } else if ch.cp == 10 {
+            saw_nl = true
+            if lines >= B19_MAX_CONTINUATION_LINES {
+                return false
+            }
+            lines += 1
+        } else if ch.cp == 40 {
+            if depth < B19_USIZE_MAX {
+                depth += 1
+            }
+        } else if ch.cp == 41 && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                if !saw_nl {
+                    return false
+                }
+                if next_pos >= win_end {
+                    return true
+                }
+                let after_ch: B19Utf8Char = b19_utf8_decode_at(rest, next_pos)
+                if after_ch.width == 0 {
+                    return true
+                }
+                return !text_scan::is_unicode_alnum_cp(after_ch.cp)
+            }
+        }
+        pos = next_pos
+    }
+    return false
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 6. ops/cut_secrets_keys.rs (ER-25)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Detects opening quote kind at `rest[0..]`:
+///   `0=Double (")`, `1=Single (')`, `2=Backtick (\`)`, `3=EscapedDouble (\")`,
+///   `4=EscapedSingle (\')`, `255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures rest.len() == 0 ==> result == 255
+//@ ensures result <= 4 || result == 255
+pub fn cut_secrets_keys_detect_quote_kind(rest: []u8) u8 {
+    if rest.len() == 0 {
+        return 255
+    }
+    if rest.len() >= 2 && rest[0] == 92 {
+        if rest[1] == 34 {
+            return 3
+        }
+        if rest[1] == 39 {
+            return 4
+        }
+    }
+    if rest[0] == 34 {
+        return 0
+    }
+    if rest[0] == 39 {
+        return 1
+    }
+    if rest[0] == 96 {
+        return 2
+    }
+    return 255
+}
+
+/// Exact `floor_char_boundary(text, max_bytes)`: largest UTF-8 char boundary `<= min(max_bytes, text.len())`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+//@ ensures result <= max_bytes
+pub fn cut_secrets_keys_floor_char_boundary(text: []u8, max_bytes: usize) usize {
+    var idx: usize = text.len()
+    if max_bytes < idx {
+        idx = max_bytes
+    }
+    //@ invariant idx <= text.len() && idx <= max_bytes
+    //@ decreases idx
+    for idx > 0 && idx < text.len() && b19_is_utf8_cont(text[idx]) {
+        idx -= 1
+    }
+    return idx
+}
+
+/// Exact `parse_quoted_segment(text, start)` bounded to `MAX_QUOTED_KEY_SEGMENT_BYTES = 4096`.
+/// Writes `[start, end, inner_start, inner_end]` into `out_bounds[0..4]` and returns `quote_kind`
+/// (`0..=4`), or `255` on mismatch / invalid bounds.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+//@ ensures (out_bounds.len() < 4 || start >= text.len()) ==> result == 255
+pub fn cut_secrets_keys_parse_quoted_segment(text: []u8, start: usize, out_bounds: mut []usize) u8 {
+    if out_bounds.len() < 4 || start >= text.len() {
+        return 255
+    }
+    let n: usize = text.len()
+    let rem: usize = n - start
+    var kind: u8 = 255
+    var open_len: usize = 1
+    var q: u8 = 34
+    var is_esc_kind: bool = false
+    if rem >= 2 && text[start] == 92 && text[start + 1] == 34 {
+        kind = 3
+        open_len = 2
+        q = 34
+        is_esc_kind = true
+    } else if rem >= 2 && text[start] == 92 && text[start + 1] == 39 {
+        kind = 4
+        open_len = 2
+        q = 39
+        is_esc_kind = true
+    } else if text[start] == 34 {
+        kind = 0
+        open_len = 1
+        q = 34
+    } else if text[start] == 39 {
+        kind = 1
+        open_len = 1
+        q = 39
+    } else if text[start] == 96 {
+        kind = 2
+        open_len = 1
+        q = 96
+    } else {
+        return 255
+    }
+    let body_start: usize = start + open_len
+    let body_len: usize = n - body_start
+    var scan_rel_end: usize = body_len
+    if B19_MAX_QUOTED_KEY_SEGMENT_BYTES < scan_rel_end {
+        scan_rel_end = B19_MAX_QUOTED_KEY_SEGMENT_BYTES
+    }
+    //@ invariant scan_rel_end <= body_len
+    //@ decreases scan_rel_end
+    for (
+        scan_rel_end > 0
+        && scan_rel_end < body_len
+        && b19_is_utf8_cont(text[body_start + scan_rel_end])
+    ) {
+        scan_rel_end -= 1
+    }
+    let scan_end: usize = body_start + scan_rel_end
+    var escaped: bool = false
+    var i: usize = body_start
+    //@ invariant body_start <= i && i <= scan_end && scan_end <= n
+    //@ invariant escaped ==> i > body_start
+    //@ decreases scan_end - i
+    for i < scan_end {
+        let b: u8 = text[i]
+        if b == 10 && kind != 2 {
+            return 255
+        }
+        if b == q && escaped == is_esc_kind {
+            var inner_end: usize = i
+            if is_esc_kind {
+                inner_end = i - 1
+            }
+            out_bounds[0] = start
+            out_bounds[1] = i + 1
+            out_bounds[2] = body_start
+            out_bounds[3] = inner_end
+            return kind
+        }
+        escaped = !escaped && b == 92
+        i += 1
+    }
+    return 255
+}
+
+/// Exact `skip_concat_connector(text, from)`: writes `[next_start, comma_sep (0/1)]` into `out_res`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_res.len() < 2 || from >= text.len()) ==> !result
+pub fn cut_secrets_keys_skip_concat_connector(text: []u8, from: usize, out_res: mut []usize) bool {
+    if out_res.len() < 2 || from >= text.len() {
+        return false
+    }
+    let n: usize = text.len()
+    var i: usize = from
+    var saw_op: bool = false
+    var comma_sep: bool = false
+    var saw_nl: bool = false
+    //@ invariant from <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        if b19_is_ascii_ws(text[i]) {
+            if text[i] == 10 {
+                saw_nl = true
+            }
+            i += 1
+            continue
+        }
+        if n - i >= 2 && text[i] == 92 && text[i + 1] == 10 {
+            saw_nl = true
+            i += 2
+            continue
+        }
+        if !saw_op {
+            let b: u8 = text[i]
+            if b == 43 || b == 38 {
+                saw_op = true
+                i += 1
+                continue
+            }
+            if b == 44 {
+                saw_op = true
+                comma_sep = true
+                i += 1
+                continue
+            }
+            if b == 46 {
+                saw_op = true
+                if n - i >= 2 && text[i + 1] == 46 {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+        }
+        break
+    }
+    if !saw_op && !saw_nl && i == from {
+        return false
+    }
+    if i >= n {
+        return false
+    }
+    // Optional Python/Rust string literal prefix: "br", "rb", "b", "r", "u" before '"' or '\''
+    if (
+        n - i >= 3
+        && ((text[i] == 98 && text[i + 1] == 114) || (text[i] == 114 && text[i + 1] == 98))
+    ) {
+        if text[i + 2] == 34 || text[i + 2] == 39 {
+            i += 2
+        }
+    } else if n - i >= 2 && (text[i] == 98 || text[i] == 114 || text[i] == 117) {
+        if text[i + 1] == 34 || text[i + 1] == 39 {
+            i += 1
+        }
+    }
+    if i >= n {
+        return false
+    }
+    let starts_quote: bool = (
+        text[i] == 34
+        || text[i] == 39
+        || text[i] == 96
+        || (n - i >= 2 && text[i] == 92 && (text[i + 1] == 34 || text[i + 1] == 39))
+    )
+    if !starts_quote {
+        return false
+    }
+    out_res[0] = i
+    if comma_sep {
+        out_res[1] = 1
+    } else {
+        out_res[1] = 0
+    }
+    return true
+}
+
+/// Exact `has_private_key_header(text)`: `"-----BEGIN [UPPER_WORDS ]PRIVATE KEY-----"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() < 27 ==> !result
+pub fn cut_secrets_keys_has_private_key_header(text: []u8) bool {
+    let n: usize = text.len()
+    if n < 27 || !b19_starts_with_at(text, 0, n, "-----BEGIN ".bytes()) {
+        return false
+    }
+    let line_end: usize = b19_first_line_end(text, 11, n)
+    let end_at: usize = b19_find_subslice(text, 11, line_end, "PRIVATE KEY-----".bytes())
+    if end_at == B19_USIZE_MAX {
+        return false
+    }
+    if end_at == 11 {
+        return true
+    }
+    // `kind = text[11..end_at]` must end with `' '` and contain non-empty ASCII-uppercase words.
+    if text[end_at - 1] != 32 {
+        return false
+    }
+    var word_len: usize = 0
+    var i: usize = 11
+    //@ invariant 11 <= i && i <= end_at && end_at <= n
+    //@ decreases end_at - i
+    for i < end_at {
+        let b: u8 = text[i]
+        if b == 32 {
+            if word_len == 0 {
+                return false
+            }
+            word_len = 0
+        } else if b19_is_upper(b) {
+            if word_len < B19_USIZE_MAX {
+                word_len += 1
+            }
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Exact `contains_private_key_end(text)`: any trimmed line starts with `"-----END "` and
+/// ends with `"PRIVATE KEY-----"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() < 25 ==> !result
+pub fn cut_secrets_keys_contains_private_key_end(text: []u8) bool {
+    let n: usize = text.len()
+    if n < 25 {
+        return false
+    }
+    var pos: usize = 0
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        let line_end: usize = b19_first_line_end(text, pos, n)
+        let sp: B19Span = b19_trim_unicode_ws_range(text, pos, line_end)
+        if (
+            sp.hi - sp.lo >= 25
+            && b19_starts_with_at(text, sp.lo, sp.hi, "-----END ".bytes())
+            && b19_ends_with_range(text, sp.lo, sp.hi, "PRIVATE KEY-----".bytes())
+        ) {
+            return true
+        }
+        var next_pos: usize = line_end
+        if next_pos < n && text[next_pos] == 13 {
+            next_pos += 1
+        }
+        if next_pos < n && text[next_pos] == 10 {
+            next_pos += 1
+        }
+        if next_pos <= pos {
+            break
+        }
+        pos = next_pos
+    }
+    return false
+}
+
+/// Exact `classify_pem_chunk(unescaped)`:
+///   `0` = `(false, false)` (invalid PEM line),
+///   `1` = `(true, false)` (valid body, does not end key),
+///   `2` = `(true, true)` (valid and contains `-----END ...PRIVATE KEY-----`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn cut_secrets_keys_classify_pem_chunk(unescaped: []u8) u8 {
+    let n: usize = unescaped.len()
+    var ends_key: bool = false
+    var pos: usize = 0
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        let line_end: usize = b19_first_line_end(unescaped, pos, n)
+        let sp: B19Span = b19_trim_unicode_ws_range(unescaped, pos, line_end)
+        let llen: usize = sp.hi - sp.lo
+        if (
+            llen > 0
+            && !b19_starts_with_at(unescaped, sp.lo, sp.hi, "Proc-Type: ".bytes())
+            && !b19_starts_with_at(unescaped, sp.lo, sp.hi, "DEK-Info: ".bytes())
+        ) {
+            if (
+                llen >= 25
+                && b19_starts_with_at(unescaped, sp.lo, sp.hi, "-----END ".bytes())
+                && b19_ends_with_range(unescaped, sp.lo, sp.hi, "PRIVATE KEY-----".bytes())
+            ) {
+                ends_key = true
+            } else {
+                if llen < 4 {
+                    return 0
+                }
+                var j: usize = sp.lo
+                //@ invariant sp.lo <= j && j <= sp.hi
+                //@ decreases sp.hi - j
+                for j < sp.hi {
+                    let b: u8 = unescaped[j]
+                    let ok: bool = (
+                        b19_is_alpha(b) || b19_is_digit(b) || b == 43 || b == 47 || b == 61
+                    )
+                    if !ok {
+                        return 0
+                    }
+                    j += 1
+                }
+            }
+        }
+        var next_pos: usize = line_end
+        if next_pos < n && unescaped[next_pos] == 13 {
+            next_pos += 1
+        }
+        if next_pos < n && unescaped[next_pos] == 10 {
+            next_pos += 1
+        }
+        if next_pos <= pos {
+            break
+        }
+        pos = next_pos
+    }
+    if ends_key {
+        return 2
+    }
+    return 1
+}
+
+/// Exact newline-joining predicate in `quoted_key_span_at`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn cut_secrets_keys_should_insert_newline(
+    comma_sep: bool,
+    combined: []u8,
+    unescaped: []u8,
+) bool {
+    if combined.len() > 0 && combined[combined.len() - 1] == 10 {
+        return false
+    }
+    if unescaped.len() > 0 && unescaped[0] == 10 {
+        return false
+    }
+    if comma_sep {
+        return true
+    }
+    var cend: usize = combined.len()
+    //@ invariant cend <= combined.len()
+    //@ decreases cend
+    for cend > 0 {
+        let b: u8 = combined[cend - 1]
+        if b != 32 && b != 9 && b != 13 {
+            break
+        }
+        cend -= 1
+    }
+    if b19_ends_with_range(combined, 0, cend, "-----".bytes()) {
+        return true
+    }
+    let usp: B19Span = b19_trim_unicode_ws_range(unescaped, 0, unescaped.len())
+    return b19_starts_with_at(unescaped, usp.lo, unescaped.len(), "-----END ".bytes())
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 7. ops/cut_secrets_shell.rs (ER-25)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact `is_shell_default_placeholder` decision:
+///   true if `!long_enough || is_placeholder` or `(!explicit_op && !tells_secret_name && upper_var_ref)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!long_enough || is_placeholder_val) ==> result
+pub fn cut_secrets_shell_is_placeholder_decision(
+    long_enough: bool,
+    is_placeholder_val: bool,
+    op_rest: []u8,
+    tells_secret_name: bool,
+    trimmed_text: []u8,
+) bool {
+    if !long_enough || is_placeholder_val {
+        return true
+    }
+    let explicit_op: bool = (
+        b19_starts_with_at(op_rest, 0, op_rest.len(), ":-".bytes())
+        || b19_starts_with_at(op_rest, 0, op_rest.len(), ":=".bytes())
+        || b19_starts_with_at(op_rest, 0, op_rest.len(), ":+".bytes())
+    )
+    if explicit_op || tells_secret_name || trimmed_text.len() == 0 {
+        return false
+    }
+    var has_upper: bool = false
+    var i: usize = 0
+    //@ invariant i <= trimmed_text.len()
+    //@ decreases trimmed_text.len() - i
+    for i < trimmed_text.len() {
+        let b: u8 = trimmed_text[i]
+        if b19_is_upper(b) {
+            has_upper = true
+        } else if !b19_is_digit(b) && b != 95 {
+            return false
+        }
+        i += 1
+    }
+    return has_upper
+}
+
+/// Exact `find_balanced_shell_end(window)`: returns end byte index (`1..=window.len()`) when
+/// `${...}` closes before `\n`, or `0` (`None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= window.len()
+//@ ensures window.len() < 3 ==> result == 0
+pub fn cut_secrets_shell_find_balanced_end(window: []u8) usize {
+    let n: usize = window.len()
+    if n < 3 {
+        return 0
+    }
+    var depth: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = window[i]
+        if b == 10 {
+            return 0
+        }
+        if b == 36 && n - i >= 2 && window[i + 1] == 123 {
+            if depth < B19_USIZE_MAX {
+                depth += 1
+            }
+            i += 2
+            continue
+        }
+        if b == 123 && depth > 0 {
+            if depth < B19_USIZE_MAX {
+                depth += 1
+            }
+        } else if b == 125 && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+/// Exact 18-keyword `STATEMENT_STARTERS` lookup for `looks_like_new_statement`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_is_statement_starter(s: []u8, lo: usize, hi: usize) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len == 2 {
+        return b19_eq_range(s, lo, hi, "fn".bytes()) || b19_eq_range(s, lo, hi, "if".bytes())
+    }
+    if len == 3 {
+        return (
+            b19_eq_range(s, lo, hi, "def".bytes())
+            || b19_eq_range(s, lo, hi, "for".bytes())
+            || b19_eq_range(s, lo, hi, "let".bytes())
+            || b19_eq_range(s, lo, hi, "pub".bytes())
+            || b19_eq_range(s, lo, hi, "var".bytes())
+        )
+    }
+    if len == 4 {
+        return (
+            b19_eq_range(s, lo, hi, "enum".bytes())
+            || b19_eq_range(s, lo, hi, "from".bytes())
+            || b19_eq_range(s, lo, hi, "func".bytes())
+            || b19_eq_range(s, lo, hi, "impl".bytes())
+        )
+    }
+    if len == 5 {
+        return (
+            b19_eq_range(s, lo, hi, "class".bytes())
+            || b19_eq_range(s, lo, hi, "const".bytes())
+            || b19_eq_range(s, lo, hi, "match".bytes())
+        )
+    }
+    if len == 6 {
+        return (
+            b19_eq_range(s, lo, hi, "export".bytes())
+            || b19_eq_range(s, lo, hi, "import".bytes())
+            || b19_eq_range(s, lo, hi, "return".bytes())
+        )
+    }
+    if len == 8 {
+        return b19_eq_range(s, lo, hi, "function".bytes())
+    }
+    return false
+}
+
+/// Exact `looks_like_new_statement(line)` on `s[start..end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (start >= end || end > s.len()) ==> !result
+fn b19_looks_like_new_statement_range(s: []u8, start: usize, end: usize) bool {
+    if start >= end || end > s.len() {
+        return false
+    }
+    let wend: usize = b19_leading_ident_end(s, start, end)
+    if wend == start {
+        return false
+    }
+    if b19_is_statement_starter(s, start, wend) && wend < end {
+        let next_ch: B19Utf8Char = b19_utf8_decode_at(s, wend)
+        if next_ch.width > 0 && b19_is_unicode_ws_cp(next_ch.cp) {
+            return true
+        }
+    }
+    var p: usize = wend
+    //@ invariant wend <= p && p <= end
+    //@ decreases end - p
+    for p < end && (s[p] == 32 || s[p] == 9) {
+        p += 1
+    }
+    if p >= end {
+        return false
+    }
+    if s[p] == 61 {
+        let is_eq_or_arrow: bool = p + 1 < end && (s[p + 1] == 61 || s[p + 1] == 62)
+        return !is_eq_or_arrow
+    }
+    if s[p] == 58 {
+        let is_double_colon: bool = p + 1 < end && s[p + 1] == 58
+        return !is_double_colon
+    }
+    return false
+}
+
+/// Exact `looks_like_new_statement(line)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures line.len() == 0 ==> !result
+pub fn cut_secrets_shell_looks_like_new_statement(line: []u8) bool {
+    return b19_looks_like_new_statement_range(line, 0, line.len())
+}
+
+/// Exact `multiline_rhs_start(text, from, sign_at, name)` (`name_has_lowercase` carries Rust
+/// `name.contains(char::is_lowercase)`). Returns `B19_USIZE_MAX` for `None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (from >= text.len() || sign_at > text.len()) ==> result == B19_USIZE_MAX
+//@ ensures result == B19_USIZE_MAX || result < text.len()
+pub fn cut_secrets_shell_multiline_rhs_start(
+    text: []u8,
+    from: usize,
+    sign_at: usize,
+    name: []u8,
+    name_has_lowercase: bool,
+) usize {
+    let n: usize = text.len()
+    if from >= n || sign_at > n {
+        return B19_USIZE_MAX
+    }
+    var offset: usize = from
+    if n - from >= 2 && text[from] == 13 && text[from + 1] == 10 {
+        offset = from + 2
+    } else if text[from] == 10 {
+        offset = from + 1
+    } else {
+        return B19_USIZE_MAX
+    }
+    var attempt: usize = 0
+    //@ invariant attempt <= 2 && from <= offset && offset <= n
+    //@ decreases 2 - attempt
+    for attempt < 2 {
+        var after_indent: usize = offset
+        //@ invariant offset <= after_indent && after_indent <= n
+        //@ decreases n - after_indent
+        for after_indent < n && (text[after_indent] == 32 || text[after_indent] == 9) {
+            after_indent += 1
+        }
+        let indent: usize = after_indent - offset
+        if n - after_indent >= 2 && text[after_indent] == 13 && text[after_indent + 1] == 10 {
+            offset = after_indent + 2
+            attempt += 1
+            continue
+        }
+        if after_indent < n && text[after_indent] == 10 {
+            offset = after_indent + 1
+            attempt += 1
+            continue
+        }
+        if after_indent >= n {
+            return B19_USIZE_MAX
+        }
+        let is_env_like: bool = b19_ends_with_range(text, 0, sign_at, name) && !name_has_lowercase
+        if (
+            (is_env_like && indent == 0)
+            || b19_looks_like_new_statement_range(text, after_indent, n)
+        ) {
+            return B19_USIZE_MAX
+        }
+        return after_indent
+    }
+    return B19_USIZE_MAX
+}
+
+/// Exact `starts_with_constructor_call` on `s[start..end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_starts_with_constructor_call_range(s: []u8, start: usize, end: usize) bool {
+    if start >= end || end > s.len() {
+        return false
+    }
+    var pos: usize = start
+    //@ invariant start <= pos && pos <= end
+    //@ decreases end - pos
+    for pos < end {
+        let ch: B19Utf8Char = b19_utf8_decode_at(s, pos)
+        if ch.width == 0 || pos + ch.width > end {
+            break
+        }
+        let ok: bool = (
+            text_scan::is_unicode_alnum_cp(ch.cp)
+            || ch.cp == 95
+            || ch.cp == 36
+            || ch.cp == 46
+            || ch.cp == 58
+        )
+        if !ok {
+            break
+        }
+        pos += ch.width
+    }
+    if pos == start {
+        return false
+    }
+    var after: usize = b19_skip_generics_in_range(s, pos, end)
+    //@ invariant pos <= after && after <= end
+    //@ decreases end - after
+    for after < end && (s[after] == 32 || s[after] == 9) {
+        after += 1
+    }
+    return after < end && s[after] == 40
+}
+
+/// Exact `starts_with_new_or_await(rest)` within `LONGEST_EXPRESSION = 1000` chars.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures rest.len() < 4 ==> !result
+pub fn cut_secrets_shell_starts_with_new_or_await(rest: []u8) bool {
+    let win_end: usize = b19_take_chars_byte_end(rest, 0, B19_LONGEST_EXPRESSION)
+    var p: usize = 0
+    //@ invariant p <= win_end && win_end <= rest.len()
+    //@ decreases win_end - p
+    for p < win_end && (rest[p] == 32 || rest[p] == 9 || rest[p] == 40 || rest[p] == 33) {
+        p += 1
+    }
+    if win_end - p >= 4 && b19_starts_with_at(rest, p, win_end, "new".bytes()) {
+        if rest[p + 3] == 32 || rest[p + 3] == 9 {
+            var q: usize = p + 3
+            //@ invariant q <= win_end
+            //@ decreases win_end - q
+            for q < win_end && (rest[q] == 32 || rest[q] == 9) {
+                q += 1
+            }
+            return b19_starts_with_constructor_call_range(rest, q, win_end)
+        }
+    }
+    if win_end - p >= 6 && b19_starts_with_at(rest, p, win_end, "await".bytes()) {
+        let next_b: u8 = rest[p + 5]
+        if next_b == 32 || next_b == 9 || next_b == 40 {
+            var q: usize = p + 5
+            //@ invariant q <= win_end
+            //@ decreases win_end - q
+            for q < win_end && (rest[q] == 32 || rest[q] == 9) {
+                q += 1
+            }
+            if win_end - q >= 4 && b19_starts_with_at(rest, q, win_end, "new".bytes()) {
+                if rest[q + 3] == 32 || rest[q + 3] == 9 {
+                    var r: usize = q + 3
+                    //@ invariant r <= win_end
+                    //@ decreases win_end - r
+                    for r < win_end && (rest[r] == 32 || rest[r] == 9) {
+                        r += 1
+                    }
+                    return b19_starts_with_constructor_call_range(rest, r, win_end)
+                }
+            }
+            let line_end: usize = b19_first_line_end(rest, q, win_end)
+            return (
+                b19_contains_byte_range(rest, q, line_end, 40)
+                || b19_contains_byte_range(rest, q, line_end, 63)
+                || b19_find_subslice(rest, q, line_end, "||".bytes()) != B19_USIZE_MAX
+                || b19_find_subslice(rest, q, line_end, "&&".bytes()) != B19_USIZE_MAX
+            )
+        }
+    }
+    return false
+}
+
+/// Exact `is_no_space_colon_expr(rest, is_glued)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !is_glued ==> !result
+pub fn cut_secrets_shell_is_no_space_colon_expr(rest: []u8, is_glued: bool) bool {
+    if !is_glued {
+        return false
+    }
+    let win_end: usize = b19_take_chars_byte_end(rest, 0, B19_LONGEST_EXPRESSION)
+    let line_end: usize = b19_first_line_end(rest, 0, win_end)
+    var saw_op: bool = false
+    var saw_quote: bool = false
+    var i: usize = 0
+    //@ invariant i <= line_end && line_end <= rest.len()
+    //@ decreases line_end - i
+    for i < line_end {
+        let b: u8 = rest[i]
+        if b == 34 || b == 39 || b == 96 {
+            saw_quote = true
+            break
+        }
+        if b == 32 || b == 9 || b == 44 || b == 59 {
+            break
+        }
+        if b == 63 || b == 43 || b == 40 {
+            saw_op = true
+        } else if b == 124 && i + 1 < line_end && rest[i + 1] == 124 {
+            saw_op = true
+            i += 2
+            continue
+        } else if b == 38 && i + 1 < line_end && rest[i + 1] == 38 {
+            saw_op = true
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    return saw_op && saw_quote
+}
+
+/// Exact `is_ternary_q` helper on `s[start..end]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_is_ternary_q_range(s: []u8, start: usize, end: usize) bool {
+    if start >= end || end > s.len() {
+        return false
+    }
+    var p: usize = start
+    //@ invariant start <= p && p <= end
+    //@ decreases end - p
+    for p < end && (s[p] == 32 || s[p] == 9) {
+        p += 1
+    }
+    if end - p >= 2 && s[p] == 13 && s[p + 1] == 10 {
+        p += 2
+        //@ invariant p <= end
+        //@ decreases end - p
+        for p < end && (s[p] == 32 || s[p] == 9) {
+            p += 1
+        }
+    } else if p < end && s[p] == 10 {
+        p += 1
+        //@ invariant p <= end
+        //@ decreases end - p
+        for p < end && (s[p] == 32 || s[p] == 9) {
+            p += 1
+        }
+    }
+    if p >= end {
+        return false
+    }
+    let ch: B19Utf8Char = b19_utf8_decode_at(s, p)
+    if ch.width == 0 || p + ch.width > end {
+        return false
+    }
+    let cp: u32 = ch.cp
+    return (
+        text_scan::is_unicode_alnum_cp(cp)
+        || cp == 34
+        || cp == 39
+        || cp == 96
+        || cp == 92
+        || cp == 40
+        || cp == 91
+        || cp == 123
+        || cp == 33
+        || cp == 95
+        || cp == 36
+    )
+}
+
+/// Internal slice-range version of `continues_across_newline`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures open_depth > 0 ==> result
+fn b19_continues_across_newline_ranges(
+    open_depth: usize,
+    last_non_ws_cp: u32,
+    before_buf: []u8,
+    b_lo: usize,
+    b_hi: usize,
+    after_buf: []u8,
+    a_lo: usize,
+    a_hi: usize,
+) bool {
+    if (
+        open_depth > 0
+        || last_non_ws_cp == 63
+        || last_non_ws_cp == 58
+        || last_non_ws_cp == 43
+        || last_non_ws_cp == 124
+        || last_non_ws_cp == 38
+        || last_non_ws_cp == 61
+        || last_non_ws_cp == 92
+    ) {
+        return true
+    }
+    if b_lo <= b_hi && b_hi <= before_buf.len() {
+        var btrim: usize = b_hi
+        //@ invariant b_lo <= btrim && btrim <= b_hi
+        //@ decreases btrim - b_lo
+        for btrim > b_lo {
+            let b: u8 = before_buf[btrim - 1]
+            if b != 32 && b != 9 && b != 13 {
+                break
+            }
+            btrim -= 1
+        }
+        let wstart: usize = b19_last_ident_start(before_buf, b_lo, btrim)
+        if (
+            b19_eq_range(before_buf, wstart, btrim, "or".bytes())
+            || b19_eq_range(before_buf, wstart, btrim, "and".bytes())
+            || b19_eq_range(before_buf, wstart, btrim, "else".bytes())
+            || b19_eq_range(before_buf, wstart, btrim, "new".bytes())
+            || b19_eq_range(before_buf, wstart, btrim, "await".bytes())
+        ) {
+            return true
+        }
+    }
+    if a_lo >= a_hi || a_hi > after_buf.len() {
+        return false
+    }
+    var indent: usize = 0
+    //@ invariant a_lo + indent <= a_hi
+    //@ decreases a_hi - (a_lo + indent)
+    for a_lo + indent < a_hi && (after_buf[a_lo + indent] == 32 || after_buf[a_lo + indent] == 9) {
+        indent += 1
+    }
+    let next_start: usize = a_lo + indent
+    if next_start >= a_hi {
+        return false
+    }
+    let nb: u8 = after_buf[next_start]
+    if (
+        nb == 46
+        || nb == 63
+        || nb == 58
+        || b19_starts_with_at(after_buf, next_start, a_hi, "||".bytes())
+        || b19_starts_with_at(after_buf, next_start, a_hi, "&&".bytes())
+    ) {
+        return true
+    }
+    if indent > 0 {
+        if nb == 43 {
+            return true
+        }
+        let wend: usize = b19_leading_ident_end(after_buf, next_start, a_hi)
+        let is_kw: bool = (
+            b19_eq_range(after_buf, next_start, wend, "or".bytes())
+            || b19_eq_range(after_buf, next_start, wend, "and".bytes())
+            || b19_eq_range(after_buf, next_start, wend, "else".bytes())
+        )
+        if is_kw && wend < a_hi {
+            let ach: B19Utf8Char = b19_utf8_decode_at(after_buf, wend)
+            if ach.width > 0 && (ach.cp == 40 || b19_is_unicode_ws_cp(ach.cp)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Exact `continues_across_newline(open_depth, last_non_ws, before_nl, after_nl)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures open_depth > 0 ==> result
+pub fn cut_secrets_shell_continues_across_newline(
+    open_depth: usize,
+    last_non_ws_cp: u32,
+    before_nl: []u8,
+    after_nl: []u8,
+) bool {
+    return b19_continues_across_newline_ranges(
+        open_depth,
+        last_non_ws_cp,
+        before_nl,
+        0,
+        before_nl.len(),
+        after_nl,
+        0,
+        after_nl.len(),
+    )
+}
+
+/// Exact `is_conditional_or_multiline_code_expr(rest)` within `LONGEST_EXPRESSION = 1000` chars.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures rest.len() == 0 ==> !result
+pub fn cut_secrets_shell_is_conditional_or_multiline_code_expr(rest: []u8) bool {
+    let win_end: usize = b19_take_chars_byte_end(rest, 0, B19_LONGEST_EXPRESSION)
+    var open: usize = 0
+    var saw_if: bool = false
+    var skip_until: usize = 0
+    var last_non_ws: u32 = 32
+    var last_cp: u32 = 32
+    var pos: usize = 0
+    //@ invariant pos <= win_end && win_end <= rest.len()
+    //@ decreases win_end - pos
+    for pos < win_end {
+        let ch: B19Utf8Char = b19_utf8_decode_at(rest, pos)
+        if ch.width == 0 || pos + ch.width > win_end {
+            break
+        }
+        let next_pos: usize = pos + ch.width
+        if pos < skip_until {
+            pos = next_pos
+            continue
+        }
+        let cp: u32 = ch.cp
+        if cp == 34 || cp == 39 || cp == 96 {
+            let is_json: bool = pos > 0 && rest[pos - 1] == 92
+            let qend: usize = b19_find_quote_end_range(rest, next_pos, win_end, u8(cp), is_json)
+            if qend != B19_USIZE_MAX {
+                var extra: usize = 1
+                if is_json {
+                    extra = 2
+                }
+                if qend <= win_end - next_pos && extra <= win_end - next_pos - qend {
+                    skip_until = next_pos + qend + extra
+                } else {
+                    skip_until = win_end
+                }
+                last_non_ws = cp
+                last_cp = cp
+                pos = next_pos
+                continue
+            }
+            if cp == 39 {
+                pos = next_pos
+                continue
+            }
+            break
+        } else if cp == 47 && next_pos < win_end && rest[next_pos] == 47 {
+            let nl: usize = b19_find_subslice(rest, next_pos, win_end, "\n".bytes())
+            if nl != B19_USIZE_MAX {
+                // Preserves Rust `at + (n + 1)` where `n = nl - next_pos`, landing on `\n` itself.
+                skip_until = nl
+            } else {
+                skip_until = win_end
+            }
+            pos = next_pos
+            continue
+        } else if cp == 35 && b19_is_unicode_ws_cp(last_cp) {
+            let nl: usize = b19_find_subslice(rest, next_pos, win_end, "\n".bytes())
+            if nl != B19_USIZE_MAX {
+                skip_until = nl
+            } else {
+                skip_until = win_end
+            }
+            pos = next_pos
+            continue
+        } else if cp == 10 {
+            return b19_continues_across_newline_ranges(
+                open,
+                last_non_ws,
+                rest,
+                0,
+                pos,
+                rest,
+                next_pos,
+                win_end,
+            )
+        } else if cp == 40 || cp == 91 || cp == 123 {
+            if open < B19_USIZE_MAX {
+                open += 1
+            }
+        } else if cp == 41 || cp == 93 || cp == 125 {
+            if open == 0 {
+                break
+            }
+            open -= 1
+        } else if (cp == 44 || cp == 59) && open == 0 {
+            break
+        } else if (
+            cp == 58
+            && open == 0
+            && text_scan::is_unicode_alnum_cp(last_cp)
+            && next_pos < win_end
+            && rest[next_pos] == 32
+        ) {
+            break
+        } else if cp == 63 {
+            if next_pos < win_end && rest[next_pos] == 63 {
+                return true
+            }
+            if (
+                (next_pos >= win_end || rest[next_pos] != 46)
+                && b19_is_ternary_q_range(rest, next_pos, win_end)
+            ) {
+                return true
+            }
+        } else if cp == 124 && next_pos < win_end && rest[next_pos] == 124 {
+            return true
+        } else if cp == 38 && next_pos < win_end && rest[next_pos] == 38 {
+            return true
+        } else if cp == 43 {
+            var q: usize = next_pos
+            //@ invariant next_pos <= q && q <= win_end
+            //@ decreases win_end - q
+            for q < win_end && (rest[q] == 32 || rest[q] == 9) {
+                q += 1
+            }
+            if q < win_end {
+                let qb: u8 = rest[q]
+                if (
+                    qb == 34
+                    || qb == 39
+                    || qb == 96
+                    || (q + 1 < win_end && qb == 92 && (rest[q + 1] == 34 || rest[q + 1] == 39))
+                ) {
+                    return true
+                }
+            }
+        } else if (
+            open == 0
+            && ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122))
+            && !text_scan::is_unicode_alnum_cp(last_cp)
+            && last_cp != 95
+        ) {
+            let wend: usize = b19_leading_ident_end(rest, pos, win_end)
+            if b19_eq_range(rest, pos, wend, "if".bytes()) {
+                saw_if = true
+            } else if saw_if && b19_eq_range(rest, pos, wend, "else".bytes()) {
+                return true
+            }
+        }
+        if !b19_is_unicode_ws_cp(cp) {
+            last_non_ws = cp
+        }
+        last_cp = cp
+        pos = next_pos
+    }
+    return false
+}
+
+/// Exact `find_quote_end(rest, quote, is_of_json)`. Returns byte offset or `B19_USIZE_MAX` (`None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures rest.len() == 0 ==> result == B19_USIZE_MAX
+//@ ensures result == B19_USIZE_MAX || result < rest.len()
+pub fn cut_secrets_shell_find_quote_end(rest: []u8, quote_byte: u8, is_of_json: bool) usize {
+    return b19_find_quote_end_range(rest, 0, rest.len(), quote_byte, is_of_json)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 8. ops/hidden_values_fields.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact `split_authority(after_scheme)` split index (first `'/'`, `'?'`, `'#'`, or `len`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= after_scheme.len()
+pub fn hidden_fields_split_authority(after_scheme: []u8) usize {
+    var i: usize = 0
+    //@ invariant i <= after_scheme.len()
+    //@ decreases after_scheme.len() - i
+    for i < after_scheme.len() {
+        let b: u8 = after_scheme[i]
+        if b == 47 || b == 63 || b == 35 {
+            return i
+        }
+        i += 1
+    }
+    return after_scheme.len()
+}
+
+/// Exact `split_path_and_query(rest)` split index (first `'?'`, `'#'`, or `len`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= rest.len()
+pub fn hidden_fields_split_path_and_query(rest: []u8) usize {
+    var i: usize = 0
+    //@ invariant i <= rest.len()
+    //@ decreases rest.len() - i
+    for i < rest.len() {
+        let b: u8 = rest[i]
+        if b == 63 || b == 35 {
+            return i
+        }
+        i += 1
+    }
+    return rest.len()
+}
+
+/// Exact `strip_header_prefix(value, header)`: writes trimmed RHS `[lo, hi)` into `out_span[0..2]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_span.len() < 2 || value.len() == 0) ==> !result
+pub fn hidden_fields_strip_header_prefix_span(
+    value: []u8,
+    header: []u8,
+    out_span: mut []usize,
+) bool {
+    if out_span.len() < 2 || value.len() == 0 {
+        return false
+    }
+    let colon: usize = b19_find_subslice(value, 0, value.len(), ":".bytes())
+    if colon == B19_USIZE_MAX {
+        return false
+    }
+    let lhs: B19Span = b19_trim_unicode_ws_range(value, 0, colon)
+    if !b19_eq_range_ci(value, lhs.lo, lhs.hi, header) {
+        return false
+    }
+    let rhs: B19Span = b19_trim_unicode_ws_range(value, colon + 1, value.len())
+    out_span[0] = rhs.lo
+    out_span[1] = rhs.hi
+    return true
+}
+
+/// Exact `is_authorization_name(name)`: ASCII case-insensitive suffix `"authorization"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() < 13 ==> !result
+pub fn hidden_fields_is_authorization_name(name: []u8) bool {
+    let n: usize = name.len()
+    if n < 13 {
+        return false
+    }
+    return b19_eq_range_ci(name, n - 13, n, "authorization".bytes())
+}
+
+/// Exact `is_simple_key(key)`: non-empty, all ASCII alphanumeric or `'_'`, `'-'`, `'.'`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures key.len() == 0 ==> !result
+pub fn hidden_fields_is_simple_key(key: []u8) bool {
+    if key.len() == 0 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= key.len()
+    //@ decreases key.len() - i
+    for i < key.len() {
+        let b: u8 = key[i]
+        if !b19_is_alpha(b) && !b19_is_digit(b) && b != 95 && b != 45 && b != 46 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Exact `is_var_placeholder(value)` after trimming Unicode `White_Space`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures value.len() < 2 ==> !result
+pub fn hidden_fields_is_var_placeholder(value: []u8) bool {
+    let sp: B19Span = b19_trim_unicode_ws_range(value, 0, value.len())
+    let len: usize = sp.hi - sp.lo
+    if len < 2 {
+        return false
+    }
+    if (
+        len >= 3
+        && value[sp.lo] == 36
+        && value[sp.lo + 1] == 123
+        && value[sp.hi - 1] == 125
+        && b19_find_subslice(value, sp.lo, sp.hi, ":-".bytes()) == B19_USIZE_MAX
+        && b19_find_subslice(value, sp.lo, sp.hi, ":=".bytes()) == B19_USIZE_MAX
+    ) {
+        return true
+    }
+    if (
+        len >= 4
+        && b19_starts_with_at(value, sp.lo, sp.hi, "{{".bytes())
+        && b19_ends_with_range(value, sp.lo, sp.hi, "}}".bytes())
+    ) {
+        return true
+    }
+    return value[sp.lo] == 60 && value[sp.hi - 1] == 62
+}
+
+/// Exact `is_public_place(value)` after trimming Unicode `White_Space`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures value.len() == 0 ==> !result
+pub fn hidden_fields_is_public_place(value: []u8) bool {
+    let sp: B19Span = b19_trim_unicode_ws_range(value, 0, value.len())
+    if sp.lo >= sp.hi {
+        return false
+    }
+    if b19_find_subslice(value, sp.lo, sp.hi, "://".bytes()) != B19_USIZE_MAX {
+        return true
+    }
+    return (
+        value[sp.lo] == 47
+        || b19_starts_with_at(value, sp.lo, sp.hi, "~/".bytes())
+        || b19_starts_with_at(value, sp.lo, sp.hi, "./".bytes())
+        || b19_starts_with_at(value, sp.lo, sp.hi, "../".bytes())
+    )
+}
+
+/// Exact ASCII case-insensitive match against `AUTH_SCHEMES`
+/// (`"bearer"`, `"basic"`, `"token"`, `"apikey"`, `"api-key"`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (scheme.len() < 5 || scheme.len() > 7) ==> !result
+pub fn hidden_fields_is_known_auth_scheme(scheme: []u8) bool {
+    if scheme.len() == 5 {
+        return b19_eq_bytes_ci(scheme, "basic".bytes()) || b19_eq_bytes_ci(scheme, "token".bytes())
+    }
+    if scheme.len() == 6 {
+        return (
+            b19_eq_bytes_ci(scheme, "bearer".bytes()) || b19_eq_bytes_ci(scheme, "apikey".bytes())
+        )
+    }
+    if scheme.len() == 7 {
+        return b19_eq_bytes_ci(scheme, "api-key".bytes())
+    }
+    return false
+}
+
+/// Exact `collect_auth_value` branch selector:
+///   `0=Skip`, `1=PlaceholderFlow`, `2=PushBare`, `3=PushSchemeAndBare`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (bare_empty || is_var_ph || is_public) ==> result == 0
+pub fn hidden_fields_auth_value_action(
+    bare_empty: bool,
+    is_var_ph: bool,
+    is_public: bool,
+    has_placeholder: bool,
+    bare_chars: usize,
+    looks_secret: bool,
+    has_whitespace: bool,
+    is_auth_name: bool,
+    sounds_sec: bool,
+) u8 {
+    if bare_empty || is_var_ph || is_public {
+        return 0
+    }
+    if has_placeholder {
+        return 1
+    }
+    if bare_chars >= B19_MIN_STANDALONE_LITERAL_CHARS || looks_secret {
+        return 2
+    }
+    if bare_chars >= B19_MIN_HIDDEN_CHARS && !has_whitespace && !is_auth_name && !sounds_sec {
+        return 3
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 9. words.rs (LB-137, AG-127)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `BlockerKind::SAID_BY_AGENTS`: `0=User, 1=Ticket, 2=Delegation, 3=Agent, 4=External`
+/// (excludes engine-only `5=Letter, 6=Turn`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> blocker_tag <= 4
+pub fn words_blocker_kind_said_by_agents(blocker_tag: u8) bool {
+    return blocker_tag <= 4
+}
+
+/// `IdeaState::SET_BY_HAND`: `0=Open, 1=Later, 2=Dropped` (excludes `3=Ticket`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> idea_state_tag <= 2
+pub fn words_idea_state_set_by_hand(idea_state_tag: u8) bool {
+    return idea_state_tag <= 2
+}
+
+/// `BugState::SETTLED_AS`: `1=Confirmed, 2=Fixed, 3=NotABug` (excludes `0=New`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (bug_state_tag >= 1 && bug_state_tag <= 3)
+pub fn words_bug_state_settled_as(bug_state_tag: u8) bool {
+    return bug_state_tag >= 1 && bug_state_tag <= 3
+}
+
+/// `GlobalExecutorKind::OF_AGENTS`: `0=PersonalAssistant` only (excludes `1=NewChat`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> exec_tag == 0
+pub fn words_global_executor_of_agents(exec_tag: u8) bool {
+    return exec_tag == 0
+}
+
+/// AG-127 `MemoryMode::OF_AGENTS`: `0=Inherit, 1=Off, 3=Read, 4=Write` (excludes `2=Ask`,
+/// which is only for the personal assistant).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (mode_tag == 0 || mode_tag == 1 || mode_tag == 3 || mode_tag == 4)
+pub fn words_memory_mode_of_agents(mode_tag: u8) bool {
+    return mode_tag == 0 || mode_tag == 1 || mode_tag == 3 || mode_tag == 4
+}
+
+/// Authoritative variant counts for all 20 `every!(...)` tool-schema enums in `words.rs`
+/// (`catalog_tag` `0..=19`, `0` if out of range).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures catalog_tag > 19 ==> result == 0
+//@ ensures catalog_tag <= 19 ==> (result >= 2 && result <= 7)
+pub fn words_enum_variant_count(catalog_tag: u8) usize {
+    match catalog_tag {
+        0 => return 4  // TaskPriority
+        1 => return 3  // TaskKind
+        2 => return 3  // TaskLinkKind
+        3 => return 4  // IdeaState
+        4 => return 4  // DelegationOutcome
+        5 => return 4  // LessonCategory
+        6 => return 5  // NoteScopeKind
+        7 => return 4  // LiveStatusTone
+        8 => return 2  // DevCommandKind
+        9 => return 2  // DocumentScopeKind
+        10 => return 2  // TeamMode
+        11 => return 2  // TeamRouting
+        12 => return 5  // TeamNodeKind
+        13 => return 2  // HandoffMode
+        14 => return 3  // LeadAnswers
+        15 => return 2  // RetryTrigger
+        16 => return 2  // EdgeConditionMode
+        17 => return 2  // TriggerScope
+        18 => return 7  // TriggerKind
+        19 => return 2  // BoardAction
+        _ => return 0
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 10. teams/prompts.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `StepBrief::earlier_failure` `same_slot` matcher: compares `entry_id` when both are present,
+/// otherwise `(node_id, branch_name, cycle)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!has_a_entry || !has_b_entry) ==> (result <==> (same_node && same_branch && a_cycle == b_cycle))
+pub fn team_prompts_earlier_failure_same_slot(
+    has_a_entry: bool,
+    a_entry: []u8,
+    has_b_entry: bool,
+    b_entry: []u8,
+    same_node: bool,
+    same_branch: bool,
+    a_cycle: u32,
+    b_cycle: u32,
+) bool {
+    if has_a_entry && has_b_entry {
+        return b19_eq_bytes(a_entry, b_entry)
+    }
+    return same_node && same_branch && a_cycle == b_cycle
+}
+
+/// `failure_of` summary inclusion filter (`StepAttemptState::Completed == 4`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_summary && !summary_equals_attention && attempt_state_tag != 4)
+pub fn team_prompts_failure_include_summary(
+    has_summary: bool,
+    summary_equals_attention: bool,
+    attempt_state_tag: u8,
+) bool {
+    return has_summary && !summary_equals_attention && attempt_state_tag != 4
+}
+
+/// `StepBrief::recent_notes`: exact `notes_len.saturating_sub(MAX_STEP_NOTES)` (`20`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures notes_len <= B19_MAX_STEP_NOTES ==> result == 0
+//@ ensures notes_len > B19_MAX_STEP_NOTES ==> result == notes_len - B19_MAX_STEP_NOTES
+pub fn team_prompts_recent_notes_skip(notes_len: usize) usize {
+    if notes_len <= B19_MAX_STEP_NOTES {
+        return 0
+    }
+    return notes_len - B19_MAX_STEP_NOTES
+}
+
+/// Exact UTF-8 byte end for `note.content.chars().take(MAX_STEP_NOTE_CHARS)` (`1000`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= content.len()
+pub fn team_prompts_note_clip_byte_end(content: []u8) usize {
+    return b19_take_chars_byte_end(content, 0, B19_MAX_STEP_NOTE_CHARS)
+}
+
+/// `step_state_hint` 4-way classifier:
+///   `0=Checking (state==2)`, `1=AwaitingApproval (state==3 && waits_for==1)`,
+///   `2=Running (state==1)`, `3=HandedOver (all others)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures attempt_state_tag == 2 ==> result == 0
+//@ ensures (attempt_state_tag == 3 && has_waits_for && waits_for_tag == 1) ==> result == 1
+//@ ensures attempt_state_tag == 1 ==> result == 2
+pub fn team_prompts_step_state_hint_tag(
+    attempt_state_tag: u8,
+    has_waits_for: bool,
+    waits_for_tag: u8,
+) u8 {
+    if attempt_state_tag == 2 {
+        return 0
+    }
+    if attempt_state_tag == 3 && has_waits_for && waits_for_tag == 1 {
+        return 1
+    }
+    if attempt_state_tag == 1 {
+        return 2
+    }
+    return 3
+}
+
+/// `render_team_message` kind label: `0="Answer"`, `1="Question"`, `2="Message"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures has_reply_to ==> result == 0
+//@ ensures (!has_reply_to && expects_reply) ==> result == 1
+//@ ensures (!has_reply_to && !expects_reply) ==> result == 2
+pub fn team_prompts_message_kind_tag(has_reply_to: bool, expects_reply: bool) u8 {
+    if has_reply_to {
+        return 0
+    }
+    if expects_reply {
+        return 1
+    }
+    return 2
+}
+
+/// `render_team_news` template selector (`TeamRunState`: `4=Completed, 2=AwaitingFinalization`):
+///   `0=Completed`, `1=AwaitingFinalization`, `2=StoppedOrOther`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures run_state_tag == 4 ==> result == 0
+//@ ensures run_state_tag == 2 ==> result == 1
+//@ ensures (run_state_tag != 4 && run_state_tag != 2) ==> result == 2
+pub fn team_prompts_news_kind_tag(run_state_tag: u8) u8 {
+    if run_state_tag == 4 {
+        return 0
+    }
+    if run_state_tag == 2 {
+        return 1
+    }
+    return 2
+}
+
+/// `sentence(words)`: appends `.` iff `words` contains no newline (`'\n'`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn team_prompts_sentence_needs_stop(words: []u8) bool {
+    return !b19_contains_byte_range(words, 0, words.len(), 10)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 11. teams/prompts_handoff.rs (W-7)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact UTF-8 byte end for `clipped(text)` (`MAX_STEP_RESULT_CHARS = 4000`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+pub fn team_handoff_clip_byte_end(text: []u8) usize {
+    return b19_take_chars_byte_end(text, 0, B19_MAX_STEP_RESULT_CHARS)
+}
+
+/// `DeliveryKind` causal delivery filter: `0=Delivered` or `1=SkippedForward`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (delivery_kind_tag == 0 || delivery_kind_tag == 1)
+pub fn team_handoff_is_delivered_kind(delivery_kind_tag: u8) bool {
+    return delivery_kind_tag == 0 || delivery_kind_tag == 1
+}
+
+/// `primary_handoff` title selector: `true` for retry (`cycle > 1`), `false` for initial handoff.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> cycle > 1
+pub fn team_handoff_title_is_retry(cycle: u32) bool {
+    return cycle > 1
+}
+
+/// W-7 legacy v1 unambiguity guard: returns `first_idx` iff `candidate_count == 1`, else `B19_USIZE_MAX`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures candidate_count == 1 ==> result == first_idx
+//@ ensures candidate_count != 1 ==> result == B19_USIZE_MAX
+pub fn team_handoff_legacy_select_index(candidate_count: usize, first_idx: usize) usize {
+    if candidate_count == 1 {
+        return first_idx
+    }
+    return B19_USIZE_MAX
+}
+
+/// `wake_label_for` decision mode:
+///   `0=Plain`, `1=ReturnedBy`, `2=PrimarySentBy`, `3=PrimaryReturned`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures has_returned_by ==> result == 1
+//@ ensures (!has_returned_by && !has_primary) ==> result == 0
+//@ ensures (!has_returned_by && has_primary && cycle > 1) ==> result == 3
+//@ ensures (!has_returned_by && has_primary && cycle <= 1) ==> result == 2
+pub fn team_handoff_wake_label_mode(has_returned_by: bool, has_primary: bool, cycle: u32) u8 {
+    if has_returned_by {
+        return 1
+    }
+    if !has_primary {
+        return 0
+    }
+    if cycle > 1 {
+        return 3
+    }
+    return 2
+}
+
+/// `other_results` section-3 skip predicate (`Skipped=5`, `CancelledNotDelivered=7`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (is_primary || in_contribs) ==> result
+pub fn team_handoff_history_skip(
+    is_primary: bool,
+    in_contribs: bool,
+    other_state_tag: u8,
+    same_node: bool,
+    in_cancelled_branches: bool,
+) bool {
+    if is_primary || in_contribs {
+        return true
+    }
+    if other_state_tag == 5 && same_node {
+        return true
+    }
+    if other_state_tag == 7 && in_cancelled_branches {
+        return true
+    }
+    return false
+}
+
+/// `other_results` section-3 suffix tag:
+///   `0=Empty`, `1=BranchOnly`, `2=BranchCancelled`, `3=NoBranchCancelled`,
+///   `4=BranchEarlierHistory`, `5=NoBranchEarlierHistory`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn team_handoff_history_suffix_tag(
+    other_state_tag: u8,
+    has_branch_name: bool,
+    has_v2_contribs: bool,
+    branch_in_cancelled: bool,
+) u8 {
+    if other_state_tag == 7 {
+        if has_branch_name {
+            return 2
+        }
+        return 3
+    }
+    if other_state_tag == 5 {
+        if has_branch_name {
+            return 1
+        }
+        return 0
+    }
+    if has_v2_contribs {
+        if has_branch_name {
+            return 4
+        }
+        return 5
+    }
+    if !has_branch_name {
+        return 0
+    }
+    if branch_in_cancelled {
+        return 2
+    }
+    return 1
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 12. tool_policy/prompt.rs (LB-123, LB-129)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact `MESSAGES_ASK_FOR` 7-tool set in `tool_policy/prompt.rs`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (name.len() < 11 || name.len() > 25) ==> !result
+pub fn tool_policy_prompt_is_message_required_tool(name: []u8) bool {
+    let n: usize = name.len()
+    if n == 11 {
+        return b19_eq_bytes(name, "backlog_get".bytes())
+    }
+    if n == 12 {
+        return b19_eq_bytes(name, "backlog_move".bytes())
+    }
+    if n == 14 {
+        return b19_eq_bytes(name, "backlog_review".bytes())
+    }
+    if n == 15 {
+        return (
+            b19_eq_bytes(name, "agent_mail_send".bytes())
+            || b19_eq_bytes(name, "agent_mail_read".bytes())
+        )
+    }
+    if n == 17 {
+        return b19_eq_bytes(name, "delegation_update".bytes())
+    }
+    if n == 25 {
+        return b19_eq_bytes(name, "backlog_submit_for_review".bytes())
+    }
+    return false
+}
+
+/// LB-123 `tool_names` header mode:
+///   `0=NoToolsAndInWords`, `1=NoneEnabled`, `2=OmitHeader`, `3=ListTaken`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures !has_enabled ==> result == 0
+//@ ensures (has_enabled && taken_count == 0) ==> result == 1
+//@ ensures (has_enabled && taken_count > 0 && shown) ==> result == 2
+//@ ensures (has_enabled && taken_count > 0 && !shown) ==> result == 3
+pub fn tool_policy_prompt_names_header_mode(has_enabled: bool, taken_count: usize, shown: bool) u8 {
+    if !has_enabled {
+        return 0
+    }
+    if taken_count == 0 {
+        return 1
+    }
+    if shown {
+        return 2
+    }
+    return 3
+}
+
+/// `questions()` line mode: `0=None`, `1=UseAskUser`, `2=SwitchedOff`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures has_ask_user_tool ==> result == 1
+//@ ensures (!has_ask_user_tool && !ask_user_enabled) ==> result == 2
+//@ ensures (!has_ask_user_tool && ask_user_enabled) ==> result == 0
+pub fn tool_policy_prompt_questions_mode(has_ask_user_tool: bool, ask_user_enabled: bool) u8 {
+    if has_ask_user_tool {
+        return 1
+    }
+    if !ask_user_enabled {
+        return 2
+    }
+    return 0
+}
+
+/// `after_the_turn` suffix mask: bit0=`commands_run`, bit1=`trigger_save`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn tool_policy_prompt_after_turn_mask(has_commands_run: bool, has_trigger_save: bool) u8 {
+    var mask: u8 = 0
+    if has_commands_run {
+        mask += 1
+    }
+    if has_trigger_save {
+        mask += 2
+    }
+    return mask
+}
+
+/// Exact 8-way `memory()` branch selector (`AgentKind::PersonalAssistant == 0`;
+/// `MemoryMode`: `0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`):
+///   Assistant: `0=Write`, `1=Ask`, `2=OffWithList`, `3=Off`, `4=WriteDisabled`;
+///   Other:     `5=Off`, `6=Write`, `7=WriteDisabled`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7
+//@ ensures agent_kind_tag == 0 ==> result <= 4
+//@ ensures agent_kind_tag != 0 ==> result >= 5
+pub fn tool_policy_prompt_memory_mode_tag(
+    agent_kind_tag: u8,
+    memory_mode_tag: u8,
+    has_memory_save: bool,
+) u8 {
+    if agent_kind_tag == 0 {
+        if memory_mode_tag == 4 && has_memory_save {
+            return 0
+        }
+        if memory_mode_tag == 2 && has_memory_save {
+            return 1
+        }
+        if memory_mode_tag == 1 {
+            if has_memory_save {
+                return 2
+            }
+            return 3
+        }
+        return 4
+    }
+    if memory_mode_tag == 1 {
+        return 5
+    }
+    if memory_mode_tag == 4 && has_memory_save {
+        return 6
+    }
+    return 7
+}
+
+/// `render_tool_policy` switched-off tool-group list filter (`ToolGroup::WorkspaceEdit == 11`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!allowed && group_tag != 11 && !hidden)
+pub fn tool_policy_prompt_switched_off_included(allowed: bool, group_tag: u8, hidden: bool) bool {
+    return !allowed && group_tag != 11 && !hidden
+}
+
+/// Exact 8-bit conditional line emission bitmask in `render_tool_policy`:
+///   bit0=`SET_UP`, bit1=`APP_MAP`, bit2=`LIVE_STATUS`, bit3=`WORK_TYPE`,
+///   bit4=`OWN_FILES`, bit5=`NO_EDITS`, bit6=`FILE_BUGS` (0 => `PASS_BUGS_ON`),
+///   bit7=`REVIEW_BUGS`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 255
+pub fn tool_policy_prompt_section_mask(
+    has_agents_and_roles_save: bool,
+    has_app_map: bool,
+    has_session_update: bool,
+    names_work_type: bool,
+    may_edit: bool,
+    is_assistant: bool,
+    has_bug_report_file: bool,
+    has_bug_reports_list: bool,
+) u16 {
+    var mask: u16 = 0
+    if has_agents_and_roles_save {
+        mask += 1
+    }
+    if has_app_map {
+        mask += 2
+    }
+    if has_session_update {
+        mask += 4
+        if names_work_type {
+            mask += 8
+        }
+    }
+    if may_edit && is_assistant {
+        mask += 16
+    }
+    if !may_edit {
+        mask += 32
+    }
+    if has_bug_report_file {
+        mask += 64
+    }
+    if has_bug_reports_list {
+        mask += 128
+    }
+    return mask
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 13. triggers/admission.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Event-trigger kinds that produce an `EventSourceSignature`
+/// (`TriggerKind`: `2=Webhook, 3=Arrival, 6=AgentClosed`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 2 || kind_tag == 3 || kind_tag == 6)
+pub fn trigger_admission_is_event_kind(kind_tag: u8) bool {
+    return kind_tag == 2 || kind_tag == 3 || kind_tag == 6
+}
+
+/// Trims Unicode `White_Space` on `raw_source`, writes `[lo, hi)` into `out_span[0..2]`, and
+/// returns `true` iff the trimmed span is non-empty.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_span.len() < 2 ==> !result
+pub fn trigger_admission_webhook_source_span(raw_source: []u8, out_span: mut []usize) bool {
+    if out_span.len() < 2 {
+        return false
+    }
+    let sp: B19Span = b19_trim_unicode_ws_range(raw_source, 0, raw_source.len())
+    out_span[0] = sp.lo
+    out_span[1] = sp.hi
+    return sp.hi > sp.lo
+}
+
+/// `event_source_label` webhook formatting mode:
+///   `0=DefaultNoFilter`, `1=DefaultWithFilter`, `2=NamedNoFilter`, `3=NamedWithFilter`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn trigger_admission_webhook_label_mode(source_nonempty: bool, filter_nonempty: bool) u8 {
+    var mode: u8 = 0
+    if source_nonempty {
+        mode += 2
+    }
+    if filter_nonempty {
+        mode += 1
+    }
+    return mode
+}
+
+/// `event_source_label` arrival formatting mode (`0=None, 1=BacklogColumn, 2=Idea`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn trigger_admission_arrival_label_mode(arrival_tag: u8) u8 {
+    if arrival_tag == 1 {
+        return 1
+    }
+    if arrival_tag == 2 {
+        return 2
+    }
+    return 0
+}
+
+/// `event_source_label` `AgentClosed` parts mask:
+///   `0=any`, `1=roles`, `2=trigger`, `3=roles;trigger`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn trigger_admission_agent_closed_parts_mask(
+    has_nonempty_roles: bool,
+    has_started_by_trigger: bool,
+) u8 {
+    var mask: u8 = 0
+    if has_nonempty_roles {
+        mask += 1
+    }
+    if has_started_by_trigger {
+        mask += 2
+    }
+    return mask
+}
+
+/// `describe_source_change` incompatible-change gate: true iff before and after signatures differ.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!before_has_sig && !after_has_sig) ==> !result
+//@ ensures (before_has_sig != after_has_sig) ==> result
+pub fn trigger_admission_source_changed(
+    before_kind_tag: u8,
+    after_kind_tag: u8,
+    before_has_sig: bool,
+    after_has_sig: bool,
+    sig_payload_equal: bool,
+) bool {
+    if !before_has_sig && !after_has_sig {
+        return false
+    }
+    if before_has_sig != after_has_sig {
+        return true
+    }
+    if before_kind_tag != after_kind_tag {
+        return true
+    }
+    return !sig_payload_equal
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 14. triggers/edit.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact 29-entry `EDITABLE` trigger field allowlist in `triggers/edit.rs`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (field.len() < 4 || field.len() > 24) ==> !result
+pub fn trigger_edit_is_editable_field(field: []u8) bool {
+    let n: usize = field.len()
+    if n == 4 {
+        return b19_eq_bytes(field, "kind".bytes()) || b19_eq_bytes(field, "name".bytes())
+    }
+    if n == 5 {
+        return (
+            b19_eq_bytes(field, "quota".bytes())
+            || b19_eq_bytes(field, "model".bytes())
+            || b19_eq_bytes(field, "scope".bytes())
+        )
+    }
+    if n == 6 {
+        return b19_eq_bytes(field, "prompt".bytes()) || b19_eq_bytes(field, "launch".bytes())
+    }
+    if n == 7 {
+        return (
+            b19_eq_bytes(field, "enabled".bytes())
+            || b19_eq_bytes(field, "webhook".bytes())
+            || b19_eq_bytes(field, "arrival".bytes())
+        )
+    }
+    if n == 8 {
+        return (
+            b19_eq_bytes(field, "provider".bytes())
+            || b19_eq_bytes(field, "schedule".bytes())
+            || b19_eq_bytes(field, "catch_up".bytes())
+        )
+    }
+    if n == 10 {
+        return b19_eq_bytes(field, "trigger_id".bytes())
+    }
+    if n == 11 {
+        return b19_eq_bytes(field, "restriction".bytes())
+    }
+    if n == 12 {
+        return (
+            b19_eq_bytes(field, "board_action".bytes())
+            || b19_eq_bytes(field, "agent_closed".bytes())
+            || b19_eq_bytes(field, "active_hours".bytes())
+        )
+    }
+    if n == 14 {
+        return (
+            b19_eq_bytes(field, "target_role_id".bytes())
+            || b19_eq_bytes(field, "target_team_id".bytes())
+        )
+    }
+    if n == 15 {
+        return (
+            b19_eq_bytes(field, "global_executor".bytes())
+            || b19_eq_bytes(field, "target_agent_id".bytes())
+            || b19_eq_bytes(field, "notify_on_start".bytes())
+        )
+    }
+    if n == 16 {
+        return b19_eq_bytes(field, "reasoning_effort".bytes())
+    }
+    if n == 17 {
+        return b19_eq_bytes(field, "keep_conversation".bytes())
+    }
+    if n == 19 {
+        return b19_eq_bytes(field, "targets_coordinator".bytes())
+    }
+    if n == 20 {
+        return b19_eq_bytes(field, "pause_after_failures".bytes())
+    }
+    if n == 23 {
+        return b19_eq_bytes(field, "auto_close_idle_minutes".bytes())
+    }
+    if n == 24 {
+        return b19_eq_bytes(field, "conversation_reset_hours".bytes())
+    }
+    return false
+}
+
+/// Selector keys skipped during patch application: `"trigger_id"` and `"scope"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn trigger_edit_is_identity_field(field: []u8) bool {
+    return b19_eq_bytes(field, "trigger_id".bytes()) || b19_eq_bytes(field, "scope".bytes())
+}
+
+/// Exact 4-entry `OTHER_TARGETS` set that clears `targets_coordinator` when non-blank.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn trigger_edit_is_other_target_field(field: []u8) bool {
+    return (
+        b19_eq_bytes(field, "target_agent_id".bytes())
+        || b19_eq_bytes(field, "target_role_id".bytes())
+        || b19_eq_bytes(field, "target_team_id".bytes())
+        || b19_eq_bytes(field, "board_action".bytes())
+    )
+}
+
+/// Exact `TriggerDefinition::new` defaults written to `out_defaults[0..5]`:
+///   `[scope_tag (0=Project, 1=Global), restriction_enabled (0/1), keep_conversation (0/1),
+///     conversation_reset_hours (24), pause_after_failures (0 for Manual else 3)]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_defaults.len() < 5 ==> !result
+//@ ensures out_defaults.len() >= 5 ==> result
+pub fn trigger_edit_new_defaults(has_project: bool, kind_tag: u8, out_defaults: mut []u32) bool {
+    if out_defaults.len() < 5 {
+        return false
+    }
+    if has_project {
+        out_defaults[0] = 0
+    } else {
+        out_defaults[0] = 1
+    }
+    if kind_tag == 2 {
+        out_defaults[1] = 1
+    } else {
+        out_defaults[1] = 0
+    }
+    if kind_tag == 0 || kind_tag == 1 || kind_tag == 4 {
+        out_defaults[2] = 1
+    } else {
+        out_defaults[2] = 0
+    }
+    out_defaults[3] = B19_DEFAULT_CONVERSATION_RESET_HOURS
+    if kind_tag == 4 {
+        out_defaults[4] = 0
+    } else {
+        out_defaults[4] = B19_DEFAULT_PAUSE_AFTER_FAILURES
+    }
+    return true
+}
+
+/// String-field normalization in `with_changes`:
+///   `0=KeepTrimmedString` (`name` | `prompt` | non-empty), `1=ClearToNull` (blank non-name/prompt).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+//@ ensures !trimmed_is_empty ==> result == 0
+pub fn trigger_edit_string_value_action(key: []u8, trimmed_is_empty: bool) u8 {
+    if !trimmed_is_empty {
+        return 0
+    }
+    if b19_eq_bytes(key, "name".bytes()) || b19_eq_bytes(key, "prompt".bytes()) {
+        return 0
+    }
+    return 1
+}
+
+/// Post-change fixup bitmask in `with_changes`:
+///   bit0 = enable `restriction.enabled = true`,
+///   bit1 = reset `auto_close_idle_minutes = 0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn trigger_edit_post_change_flags(
+    before_reads_foreign: bool,
+    after_reads_foreign: bool,
+    named_has_restriction: bool,
+    after_has_target_role: bool,
+    named_has_auto_close: bool,
+) u8 {
+    var mask: u8 = 0
+    if after_reads_foreign && !before_reads_foreign && !named_has_restriction {
+        mask += 1
+    }
+    if !after_has_target_role && !named_has_auto_close {
+        mask += 2
+    }
+    return mask
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 15. triggers/eval.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact at-most-once `evaluate_quota_trigger` decision:
+///   `mode_tag`: `0=Reset, 1=BeforeReset`.
+///   Returns: `0=Fire`, `1=AlreadyFired`, `2=NotYetDue`, `3=BelowThreshold`,
+///            `4=NoSignal`, `5=Disabled`.
+///   Writes `window_at_ms` into `out_window_at_ms[0]` when returning `0`, `1`, or `2`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures !enabled ==> result == 5
+//@ ensures (enabled && (!has_quota || !has_window || !has_resets_at || mode_tag > 1)) ==> result == 4
+pub fn trigger_eval_quota(
+    enabled: bool,
+    has_quota: bool,
+    mode_tag: u8,
+    lead_minutes: u32,
+    min_percent: u8,
+    has_window: bool,
+    has_resets_at: bool,
+    resets_at_ms: u64,
+    used_percent: f64,
+    waits_since_ms: u64,
+    has_last_run: bool,
+    last_run_at_ms: u64,
+    now_ms: u64,
+    out_window_at_ms: mut []u64,
+) u8 {
+    if !enabled {
+        return 5
+    }
+    if !has_quota || !has_window || !has_resets_at || mode_tag > 1 {
+        return 4
+    }
+    var window_at_ms: u64 = resets_at_ms
+    if mode_tag == 1 {
+        if min_percent > 0 {
+            if !b19_f64_is_finite(used_percent) {
+                return 4
+            }
+            if used_percent < f64(min_percent) {
+                return 3
+            }
+        }
+        let lead_ms: u64 = u64(lead_minutes) * 60000
+        if resets_at_ms > lead_ms {
+            window_at_ms = resets_at_ms - lead_ms
+        } else {
+            window_at_ms = 0
+        }
+    }
+    if out_window_at_ms.len() >= 1 {
+        out_window_at_ms[0] = window_at_ms
+    }
+    if window_at_ms > now_ms {
+        return 2
+    }
+    if window_at_ms < waits_since_ms {
+        return 1
+    }
+    if has_last_run && last_run_at_ms >= window_at_ms {
+        return 1
+    }
+    return 0
+}
+
+/// Exact `evaluate_missed_schedule` (`MISSED_LATE_GRACE_MS = 600_000`):
+///   `0=NotDueYet`, `1=RunOnTime`, `2=CatchUpRun`, `3=RecordMissed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures now_ms < scheduled_at_ms ==> result == 0
+//@ ensures (now_ms >= scheduled_at_ms && now_ms - scheduled_at_ms <= B19_MISSED_LATE_GRACE_MS) ==> result == 1
+//@ ensures (now_ms >= scheduled_at_ms && now_ms - scheduled_at_ms > B19_MISSED_LATE_GRACE_MS && catch_up) ==> result == 2
+//@ ensures (now_ms >= scheduled_at_ms && now_ms - scheduled_at_ms > B19_MISSED_LATE_GRACE_MS && !catch_up) ==> result == 3
+pub fn trigger_eval_missed_schedule(scheduled_at_ms: u64, now_ms: u64, catch_up: bool) u8 {
+    if now_ms < scheduled_at_ms {
+        return 0
+    }
+    if now_ms - scheduled_at_ms <= B19_MISSED_LATE_GRACE_MS {
+        return 1
+    }
+    if catch_up {
+        return 2
+    }
+    return 3
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b19_day_bit_set(days_mask: u8, day: u8) bool {
+    match day {
+        0 => return (days_mask & 1) != 0
+        1 => return (days_mask & 2) != 0
+        2 => return (days_mask & 4) != 0
+        3 => return (days_mask & 8) != 0
+        4 => return (days_mask & 16) != 0
+        5 => return (days_mask & 32) != 0
+        6 => return (days_mask & 64) != 0
+        _ => return false
+    }
+}
+
+/// Exact `is_within` given pre-parsed `(start_min, end_min)` and 7-bit `days_mask` (`bit d = day d`).
+/// Handles whole-day (`start == end`), daytime (`start < end`), and overnight (`start > end`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn trigger_eval_is_within_minutes(
+    days_mask: u8,
+    start_min: u16,
+    end_min: u16,
+    weekday: u8,
+    minute_of_day: u16,
+) bool {
+    let day: u8 = weekday % 7
+    if start_min == end_min {
+        return b19_day_bit_set(days_mask, day)
+    }
+    if start_min < end_min {
+        return (
+            b19_day_bit_set(days_mask, day) && minute_of_day >= start_min && minute_of_day < end_min
+        )
+    }
+    let prev_day: u8 = (day + 6) % 7
+    return (
+        (minute_of_day >= start_min && b19_day_bit_set(days_mask, day))
+        || (minute_of_day < end_min && b19_day_bit_set(days_mask, prev_day))
+    )
+}
+
+/// Parses strict `HH:MM` (`00:00..=23:59`) into minute-of-day (`0..=1439`), or `65535` on invalid.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result < 1440 || result == 65535
+//@ ensures s.len() != 5 ==> result == 65535
+fn b19_parse_hhmm_u16(s: []u8) u16 {
+    if s.len() != 5 || s[2] != 58 {
+        return 65535
+    }
+    if !b19_is_digit(s[0]) || !b19_is_digit(s[1]) || !b19_is_digit(s[3]) || !b19_is_digit(s[4]) {
+        return 65535
+    }
+    let h: u16 = u16(s[0] - 48) * 10 + u16(s[1] - 48)
+    let m: u16 = u16(s[3] - 48) * 10 + u16(s[4] - 48)
+    if h > 23 || m > 59 {
+        return 65535
+    }
+    return h * 60 + m
+}
+
+/// Exact `is_within` including strict `HH:MM` parsing on both bounds.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (start_hhmm.len() != 5 || end_hhmm.len() != 5) ==> !result
+pub fn trigger_eval_is_within_hhmm(
+    days_mask: u8,
+    start_hhmm: []u8,
+    end_hhmm: []u8,
+    weekday: u8,
+    minute_of_day: u16,
+) bool {
+    let start_min: u16 = b19_parse_hhmm_u16(start_hhmm)
+    let end_min: u16 = b19_parse_hhmm_u16(end_hhmm)
+    if start_min == 65535 || end_min == 65535 {
+        return false
+    }
+    return trigger_eval_is_within_minutes(days_mask, start_min, end_min, weekday, minute_of_day)
+}
+
+/// Exact `evaluate_failure_autopause`: counts leading consecutive `Failed (2)` non-pausing runs.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures threshold == 0 ==> !result
+pub fn trigger_eval_failure_autopause(outcomes: []u8, paused_flags: []bool, threshold: u32) bool {
+    if threshold == 0 {
+        return false
+    }
+    var n: usize = paused_flags.len()
+    if outcomes.len() < n {
+        n = outcomes.len()
+    }
+    var consecutive: u32 = 0
+    var i: usize = 0
+    //@ invariant i <= n && n <= outcomes.len() && n <= paused_flags.len()
+    //@ decreases n - i
+    for i < n {
+        if paused_flags[i] || outcomes[i] != 2 {
+            break
+        }
+        if consecutive < 4294967295 {
+            consecutive += 1
+        }
+        if consecutive >= threshold {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Exact `format_downtime` decomposition:
+///   `0=Unknown` (`!has_ms`),
+///   `1=Minutes` (`out_parts[0] = total_minutes`, `< 60`),
+///   `2=HoursMinutes` (`out_parts[0] = hours`, `out_parts[1] = minutes`, `< 1440`),
+///   `3=DaysHours` (`out_parts[0] = days`, `out_parts[1] = hours`, `>= 1440`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures !has_ms ==> result == 0
+pub fn trigger_eval_format_downtime(has_ms: bool, downtime_ms: u64, out_parts: mut []u64) u8 {
+    if !has_ms {
+        return 0
+    }
+    let total_minutes: u64 = downtime_ms / 60000
+    if total_minutes < 60 {
+        if out_parts.len() >= 1 {
+            out_parts[0] = total_minutes
+        }
+        if out_parts.len() >= 2 {
+            out_parts[1] = 0
+        }
+        return 1
+    }
+    if total_minutes < 1440 {
+        if out_parts.len() >= 1 {
+            out_parts[0] = total_minutes / 60
+        }
+        if out_parts.len() >= 2 {
+            out_parts[1] = total_minutes % 60
+        }
+        return 2
+    }
+    if out_parts.len() >= 1 {
+        out_parts[0] = total_minutes / 1440
+    }
+    if out_parts.len() >= 2 {
+        out_parts[1] = (total_minutes % 1440) / 60
+    }
+    return 3
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 16. triggers/recipes.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Authoritative count of built-in trigger recipes (`12`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == B19_TRIGGER_RECIPES_COUNT
+pub fn trigger_recipes_count() usize {
+    return B19_TRIGGER_RECIPES_COUNT
+}
+
+/// Exact lookup across all 12 built-in trigger recipe IDs (`0..=11`, or `255` if unknown).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 11 || result == 255
+pub fn trigger_recipes_find_index(id: []u8) u8 {
+    if b19_eq_bytes(id, "review_pr".bytes()) {
+        return 0
+    }
+    if b19_eq_bytes(id, "triage_issue".bytes()) {
+        return 1
+    }
+    if b19_eq_bytes(id, "nightly_tests".bytes()) {
+        return 2
+    }
+    if b19_eq_bytes(id, "weekly_deps".bytes()) {
+        return 3
+    }
+    if b19_eq_bytes(id, "ship_changelog".bytes()) {
+        return 4
+    }
+    if b19_eq_bytes(id, "ci_failure_fix".bytes()) {
+        return 5
+    }
+    if b19_eq_bytes(id, "user_feedback".bytes()) {
+        return 6
+    }
+    if b19_eq_bytes(id, "new_idea".bytes()) {
+        return 7
+    }
+    if b19_eq_bytes(id, "quota_resume".bytes()) {
+        return 8
+    }
+    if b19_eq_bytes(id, "quota_burn_warning".bytes()) {
+        return 9
+    }
+    if b19_eq_bytes(id, "morning_brief".bytes()) {
+        return 10
+    }
+    if b19_eq_bytes(id, "weekly_summary".bytes()) {
+        return 11
+    }
+    return 255
+}
+
+/// Exact metadata tuple for built-in trigger recipe `idx` (`0..=11`) written to `out_meta[0..5]`:
+///   `[scope_tag (0=Project, 1=Global), kind_tag (0=Schedule, 1=Quota, 2=Webhook, 3=Arrival),
+///     restricted (0/1), category_tag (0=engineering, 1=devops, 2=feedback, 3=product, 4=quota,
+///     5=assistant), config_shape_tag (0=None, 1=Daily, 2=Weekly, 3=DoneColumn, 4=Idea,
+///     5=QuotaReset5h, 6=QuotaBeforeReset7d)]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (idx > 11 || out_meta.len() < 5) ==> !result
+//@ ensures (idx <= 11 && out_meta.len() >= 5) ==> result
+pub fn trigger_recipes_meta(idx: u8, out_meta: mut []u8) bool {
+    if idx > 11 || out_meta.len() < 5 {
+        return false
+    }
+    match idx {
+        0 => {
+            out_meta[0] = 0
+            out_meta[1] = 2
+            out_meta[2] = 1
+            out_meta[3] = 0
+            out_meta[4] = 0
+        }
+        1 => {
+            out_meta[0] = 0
+            out_meta[1] = 2
+            out_meta[2] = 1
+            out_meta[3] = 0
+            out_meta[4] = 0
+        }
+        2 => {
+            out_meta[0] = 0
+            out_meta[1] = 0
+            out_meta[2] = 0
+            out_meta[3] = 0
+            out_meta[4] = 1
+        }
+        3 => {
+            out_meta[0] = 0
+            out_meta[1] = 0
+            out_meta[2] = 0
+            out_meta[3] = 0
+            out_meta[4] = 2
+        }
+        4 => {
+            out_meta[0] = 0
+            out_meta[1] = 3
+            out_meta[2] = 0
+            out_meta[3] = 0
+            out_meta[4] = 3
+        }
+        5 => {
+            out_meta[0] = 0
+            out_meta[1] = 2
+            out_meta[2] = 1
+            out_meta[3] = 1
+            out_meta[4] = 0
+        }
+        6 => {
+            out_meta[0] = 0
+            out_meta[1] = 2
+            out_meta[2] = 1
+            out_meta[3] = 2
+            out_meta[4] = 0
+        }
+        7 => {
+            out_meta[0] = 0
+            out_meta[1] = 3
+            out_meta[2] = 1
+            out_meta[3] = 3
+            out_meta[4] = 4
+        }
+        8 => {
+            out_meta[0] = 0
+            out_meta[1] = 1
+            out_meta[2] = 0
+            out_meta[3] = 4
+            out_meta[4] = 5
+        }
+        9 => {
+            out_meta[0] = 1
+            out_meta[1] = 1
+            out_meta[2] = 0
+            out_meta[3] = 4
+            out_meta[4] = 6
+        }
+        10 => {
+            out_meta[0] = 1
+            out_meta[1] = 0
+            out_meta[2] = 0
+            out_meta[3] = 5
+            out_meta[4] = 1
+        }
+        _ => {
+            out_meta[0] = 1
+            out_meta[1] = 0
+            out_meta[2] = 0
+            out_meta[3] = 5
+            out_meta[4] = 2
+        }
+    }
+    return true
+}
+
+/// Exact untrusted-input restriction fence for built-in trigger recipes (`0, 1, 5, 6, 7`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (idx == 0 || idx == 1 || idx == 5 || idx == 6 || idx == 7)
+pub fn trigger_recipes_is_restricted(idx: u8) bool {
+    return idx == 0 || idx == 1 || idx == 5 || idx == 6 || idx == 7
+}
+
+/// Exact quota parameters for quota recipes (`idx == 8` or `idx == 9`) written to `out_params[0..4]`:
+///   `[window_kind_tag (0=Session5h, 2=Weekly7d), mode_tag (0=Reset, 1=BeforeReset),
+///     lead_minutes, min_percent]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures ((idx != 8 && idx != 9) || out_params.len() < 4) ==> !result
+//@ ensures ((idx == 8 || idx == 9) && out_params.len() >= 4) ==> result
+pub fn trigger_recipes_quota_params(idx: u8, out_params: mut []u32) bool {
+    if out_params.len() < 4 {
+        return false
+    }
+    if idx == 8 {
+        out_params[0] = 0
+        out_params[1] = 0
+        out_params[2] = 0
+        out_params[3] = 0
+        return true
+    }
+    if idx == 9 {
+        out_params[0] = 2
+        out_params[1] = 1
+        out_params[2] = 60
+        out_params[3] = 80
+        return true
+    }
+    return false
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 17. triggers/records.rs (T-7, E-1)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact `default_source_revision()` value (`1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 1
+pub fn trigger_records_default_source_revision() u32 {
+    return 1
+}
+
+/// Serde `snake_case` parser for `TriggerRunOutcome`:
+///   `0=running, 1=completed, 2=failed, 3=missed, 4=skipped, 5=cancelled,
+///    6=unknown_after_restart, 255=invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+pub fn trigger_records_run_outcome_parse(s: []u8) u8 {
+    if b19_eq_bytes(s, "running".bytes()) {
+        return 0
+    }
+    if b19_eq_bytes(s, "completed".bytes()) {
+        return 1
+    }
+    if b19_eq_bytes(s, "failed".bytes()) {
+        return 2
+    }
+    if b19_eq_bytes(s, "missed".bytes()) {
+        return 3
+    }
+    if b19_eq_bytes(s, "skipped".bytes()) {
+        return 4
+    }
+    if b19_eq_bytes(s, "cancelled".bytes()) {
+        return 5
+    }
+    if b19_eq_bytes(s, "unknown_after_restart".bytes()) {
+        return 6
+    }
+    return 255
+}
+
+/// True iff `TriggerRunOutcome` tag (`0..=6`) is terminal (all states except `0=Running`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (outcome_tag >= 1 && outcome_tag <= 6)
+pub fn trigger_records_run_outcome_is_terminal(outcome_tag: u8) bool {
+    return outcome_tag >= 1 && outcome_tag <= 6
+}
+
+/// Serde `snake_case` parser for `TriggerEventState`:
+///   `0=pending, 1=consumed, 2=merged, 3=dropped, 4=retired, 255=invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+pub fn trigger_records_event_state_parse(s: []u8) u8 {
+    if b19_eq_bytes(s, "pending".bytes()) {
+        return 0
+    }
+    if b19_eq_bytes(s, "consumed".bytes()) {
+        return 1
+    }
+    if b19_eq_bytes(s, "merged".bytes()) {
+        return 2
+    }
+    if b19_eq_bytes(s, "dropped".bytes()) {
+        return 3
+    }
+    if b19_eq_bytes(s, "retired".bytes()) {
+        return 4
+    }
+    return 255
+}
+
+/// True iff `TriggerEventState` tag (`0..=4`) is settled (not `0=Pending`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag >= 1 && state_tag <= 4)
+pub fn trigger_records_event_state_is_settled(state_tag: u8) bool {
+    return state_tag >= 1 && state_tag <= 4
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 18. wake_prompts.rs (D-11)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `render_delegation_returned` lead-in mode (`DelegationState::Blocked == 4`):
+///   `0=BlockedNoSender`, `1=BlockedWithSender`, `2=RejectedNoSender`, `3=RejectedWithSender`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (before_state_tag == 4 && !has_by) ==> result == 0
+//@ ensures (before_state_tag == 4 && has_by) ==> result == 1
+//@ ensures (before_state_tag != 4 && !has_by) ==> result == 2
+//@ ensures (before_state_tag != 4 && has_by) ==> result == 3
+pub fn wake_prompts_delegation_returned_mode(before_state_tag: u8, has_by: bool) u8 {
+    if before_state_tag == 4 {
+        if has_by {
+            return 1
+        }
+        return 0
+    }
+    if has_by {
+        return 3
+    }
+    return 2
+}
+
+/// `render_delegation_result` 5-arm mode (`Blocked=4, Submitted=5, Verified=6, Closed=8`):
+///   `0=SubmittedWithResult`, `1=BlockedWithBlocker`, `2=VerifiedWithResult`,
+///   `3=Closed`, `4=RejectedOrOther`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn wake_prompts_delegation_result_mode(state_tag: u8, has_result: bool, has_blocker: bool) u8 {
+    if state_tag == 5 && has_result {
+        return 0
+    }
+    if state_tag == 4 && has_blocker {
+        return 1
+    }
+    if state_tag == 6 && has_result {
+        return 2
+    }
+    if state_tag == 6 || state_tag == 8 {
+        return 3
+    }
+    return 4
+}
+
+/// `waits_for` blocker phrase selector (`BlockerKind`: `0..=6`, `255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures blocker_kind_tag <= 6 ==> result == blocker_kind_tag
+//@ ensures blocker_kind_tag > 6 ==> result == 255
+pub fn wake_prompts_blocker_text_mode(blocker_kind_tag: u8) u8 {
+    if blocker_kind_tag <= 6 {
+        return blocker_kind_tag
+    }
+    return 255
+}
+
+/// `render_answers` header mode:
+///   `0=FromIssuer`, `1=UserDirect`, `2=AllByLeadRelayed`, `3=UserRelayed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures has_issuer ==> result == 0
+//@ ensures (!has_issuer && !has_relayed_by) ==> result == 1
+pub fn wake_prompts_answers_header_mode(
+    has_issuer: bool,
+    lead_count: usize,
+    total_count: usize,
+    has_relayed_by: bool,
+) u8 {
+    if has_issuer {
+        return 0
+    }
+    if !has_relayed_by {
+        return 1
+    }
+    if lead_count > 0 && lead_count == total_count {
+        return 2
+    }
+    return 3
+}
+
+/// `render_answers` per-question attribution suffix (`DecisionState::Answered == 2`):
+///   `0=None`, `1=FromIssuer`, `2=FromLead`, `3=FromUser`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures answered_by_issuer ==> result == 1
+pub fn wake_prompts_answer_by_tag(
+    answered_by_issuer: bool,
+    by_lead: bool,
+    is_all_by_lead: bool,
+    has_any_issuer: bool,
+    state_tag: u8,
+) u8 {
+    if answered_by_issuer {
+        return 1
+    }
+    if by_lead && !is_all_by_lead {
+        return 2
+    }
+    if has_any_issuer && state_tag == 2 {
+        return 3
+    }
+    return 0
+}
+
+/// Exact 11-way `decision_answer_text` mode:
+///   `state_tag`: `0=Pending, 1=LateAnswerPending, 2=Answered, 3=Declined, 4=Clarify, 5=Withdrawn`;
+///   `approved_action_tag` / `action_tag`: `0=None, 1=StartWork, 2=NewAssistant, 3=AssistantTask,
+///                                          4=Change, 5=Plan`.
+///   Output: `0=Declined, 1=Clarify, 2=Withdrawn, 3=StartWork, 4=NewAssistant, 5=AssistantTask,
+///            6=ChangeApproved, 7=ChangeRejected, 8=PlanApproved, 9=PlanRejected, 10=PlainWords`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 10
+//@ ensures state_tag == 3 ==> result == 0
+//@ ensures state_tag == 4 ==> result == 1
+//@ ensures state_tag == 5 ==> result == 2
+pub fn wake_prompts_decision_text_mode(state_tag: u8, approved_action_tag: u8, action_tag: u8) u8 {
+    if state_tag == 3 {
+        return 0
+    }
+    if state_tag == 4 {
+        return 1
+    }
+    if state_tag == 5 {
+        return 2
+    }
+    if approved_action_tag == 1 {
+        return 3
+    }
+    if approved_action_tag == 2 {
+        return 4
+    }
+    if approved_action_tag == 3 {
+        return 5
+    }
+    if approved_action_tag == 4 {
+        return 6
+    }
+    if action_tag == 4 {
+        return 7
+    }
+    if approved_action_tag == 5 {
+        return 8
+    }
+    if action_tag == 5 {
+        return 9
+    }
+    return 10
+}
+
+/// `with_waiting_letters` mode (uses proved `text_scan::starts_a_command_bytes`):
+///   `0=CommandPassthrough`,
+///   `1=Plain` (`count==0 && !review`), `2=ReviewOnly` (`count==0 && review`),
+///   `3=One`, `4=OneBesides`, `5=OneReview`, `6=OneBesidesReview`,
+///   `7=Many`, `8=ManyBesides`, `9=ManyReview`, `10=ManyBesidesReview`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 10
+pub fn wake_prompts_waiting_letters_mode(
+    prompt: []u8,
+    count: usize,
+    brought: bool,
+    review: bool,
+) u8 {
+    if text_scan::starts_a_command_bytes(prompt) {
+        return 0
+    }
+    if count == 0 {
+        if review {
+            return 2
+        }
+        return 1
+    }
+    var base: u8 = 7
+    if count == 1 {
+        base = 3
+    }
+    if brought {
+        base += 1
+    }
+    if review {
+        base += 2
+    }
+    return base
+}
+
+/// `render_unanswered_mail` status classifier (`MailStatus`: `0=Uncertain, 1=Queued, 2=Read,
+/// `3=Replied, 4=Unanswered, 5=Undelivered`):
+///   `0=Queued`, `1=Uncertain`, `2=Undelivered`, `3=Replied`, `4=ReadOrUnanswered`, `255=Invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+//@ ensures mail_status_tag > 5 ==> result == 255
+pub fn wake_prompts_unanswered_mail_mode(mail_status_tag: u8) u8 {
+    match mail_status_tag {
+        1 => return 0
+        0 => return 1
+        5 => return 2
+        3 => return 3
+        2 => return 4
+        4 => return 4
+        _ => return 255
+    }
+}

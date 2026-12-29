@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 21);
+    assert_eq!(EXPECTED_ABI_VERSION, 22);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3393,7 +3393,7 @@ fn batch18_abi_v21_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 21);
+    assert_eq!(EXPECTED_ABI_VERSION, 22);
 
     // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
 
@@ -3917,4 +3917,549 @@ fn batch18_abi_v21_parity() {
     assert!(!telemetry_stats_nonneg_finite_valid(f64::INFINITY));
     assert_eq!(telemetry_stats_cost_per_shipped(10.0, 4, 2), 2.5);
     assert_eq!(telemetry_stats_cost_per_shipped(10.0, 0, 0), -1.0);
+}
+
+#[test]
+fn batch19_abi_v22_parity() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert_eq!(EXPECTED_ABI_VERSION, 22);
+
+    // ── Part A (1..9) ───────────────────────────────────────────────────────────────────────
+
+    // 1. effective_settings.rs
+    assert_eq!(effective_settings_memory_mode(0, false, 0), 1);
+    assert_eq!(effective_settings_memory_mode(1, false, 0), 4);
+    assert_eq!(effective_settings_memory_mode(0, true, 2), 2);
+    assert_eq!(effective_settings_memory_mode(2, true, 99), 4);
+    assert!(effective_settings_bool_flag(true, false, false));
+    assert!(!effective_settings_bool_flag(true, true, false));
+    assert!(!effective_settings_bool_flag(false, false, true));
+    assert!(effective_settings_bool_flag(false, true, true));
+    assert_eq!(effective_settings_u32_with_default(false, 5, 60), 60);
+    assert_eq!(effective_settings_u32_with_default(true, 0, 60), 0);
+    assert_eq!(effective_settings_switched_off_memory(true, false), 1);
+    assert_eq!(effective_settings_switched_off_memory(true, true), 255);
+    assert_eq!(effective_settings_switched_off_memory(false, false), 255);
+    assert_eq!(
+        effective_settings_steps_first_insert_pos(3, true, 1, false, 4),
+        1
+    );
+    assert_eq!(
+        effective_settings_steps_first_insert_pos(3, true, 1, true, 4),
+        usize::MAX
+    );
+    assert_eq!(
+        effective_settings_steps_first_insert_pos(3, false, 0, false, 4),
+        3
+    );
+    assert_eq!(
+        effective_settings_steps_first_insert_pos(4, false, 0, false, 4),
+        usize::MAX
+    );
+    assert!(effective_settings_is_for_another_provider(
+        4, true, b"claude", true, b"codex"
+    ));
+    assert!(!effective_settings_is_for_another_provider(
+        4, true, b"claude", true, b"claude"
+    ));
+    assert!(!effective_settings_is_for_another_provider(
+        2, true, b"claude", true, b"codex"
+    ));
+
+    // 2. effective_settings_redacted.rs
+    assert!(effective_settings_redacted_flag());
+    assert!(effective_settings_redacted_count_matches(3, 3, 2, 2));
+    assert!(!effective_settings_redacted_count_matches(3, 2, 2, 2));
+    assert!(effective_settings_redacted_scope_preserved(
+        2, 2, b"proj-1", b"proj-1", true
+    ));
+    assert!(!effective_settings_redacted_scope_preserved(
+        2, 2, b"proj-1", b"proj-1", false
+    ));
+    assert!(!effective_settings_redacted_scope_preserved(
+        2, 4, b"proj-1", b"proj-1", true
+    ));
+    assert!(!effective_settings_redacted_scope_preserved(
+        9, 9, b"proj-1", b"proj-1", true
+    ));
+
+    // 3. error_log/text.rs
+    assert_eq!(error_log_times_header_mode(1), 0);
+    assert_eq!(error_log_times_header_mode(2), 1);
+    assert_eq!(error_log_times_header_mode(0), 1);
+    assert_eq!(error_log_permission_mode_label_tag(false, 0), 255);
+    assert_eq!(error_log_permission_mode_label_tag(true, 0), 0);
+    assert_eq!(error_log_permission_mode_label_tag(true, 1), 1);
+    assert_eq!(error_log_permission_mode_label_tag(true, 2), 255);
+    let emask = error_log_case_optional_mask(true, true, false, true, true);
+    assert_eq!(emask, 27);
+    assert_eq!(error_log_case_line_count(emask, 4), 9);
+    assert_eq!(error_log_case_line_count(0, 0), 1);
+
+    // 4. knowledge/profile_changes.rs
+    assert!(!profile_changes_validate_nonempty(0));
+    assert!(profile_changes_validate_nonempty(1));
+    assert_eq!(profile_changes_field_action(false, false), 0);
+    assert_eq!(profile_changes_field_action(true, true), 1);
+    assert_eq!(profile_changes_field_action(true, false), 2);
+    assert!(profile_changes_serialized_is_object(true));
+    assert!(!profile_changes_serialized_is_object(false));
+    assert_eq!(profile_changes_apply_plan(0, true, true), 1);
+    assert_eq!(profile_changes_apply_plan(1, false, true), 2);
+    assert_eq!(profile_changes_apply_plan(1, true, false), 3);
+    assert_eq!(profile_changes_apply_plan(1, true, true), 0);
+
+    // 5. ops/cut_secrets_exprs.rs
+    for pfx in [&b"b"[..], b"br", b"c", b"f", b"fr", b"r", b"rb", b"u"] {
+        assert!(cut_secrets_exprs_is_string_prefix(pfx));
+    }
+    assert!(!cut_secrets_exprs_is_string_prefix(b"R"));
+    assert!(!cut_secrets_exprs_is_string_prefix(b"rf"));
+    assert!(cut_secrets_exprs_is_default_callee(b"unwrap_or_else"));
+    assert!(cut_secrets_exprs_is_default_callee(b"Get_Or_Insert_With"));
+    assert!(cut_secrets_exprs_is_default_callee(b"APIKEY"));
+    assert!(!cut_secrets_exprs_is_default_callee(b"format"));
+    assert!(cut_secrets_exprs_is_behind_sign(b"x || r", b"r"));
+    assert!(cut_secrets_exprs_is_behind_sign(b"x else ", b""));
+    assert!(!cut_secrets_exprs_is_behind_sign(b"fn_name ", b""));
+    assert_eq!(cut_secrets_exprs_skip_generics_offset(b"<Vec<u8>>(x)"), 9);
+    assert_eq!(cut_secrets_exprs_skip_generics_offset(b"<bad\n>(x)"), 0);
+    assert!(cut_secrets_exprs_is_default_call_open(
+        b'(',
+        b"coalesce",
+        false,
+        false
+    ));
+    assert!(cut_secrets_exprs_is_default_call_open(
+        b'(',
+        b"MyClient",
+        true,
+        false
+    ));
+    assert!(cut_secrets_exprs_is_default_call_open(
+        b'{', b"", false, true
+    ));
+    assert!(!cut_secrets_exprs_is_default_call_open(
+        b'[', b"", true, true
+    ));
+    assert!(!cut_secrets_exprs_quote_is_value(
+        true, true, true, b'(', 1, false, true
+    ));
+    assert!(cut_secrets_exprs_quote_is_value(
+        false, true, false, b'(', 1, true, false
+    ));
+    assert!(!cut_secrets_exprs_quote_is_value(
+        false, true, false, b'(', 0, true, false
+    ));
+    assert!(cut_secrets_exprs_qualifies_unassigned(
+        false, false, false, true, false, false, false
+    ));
+    assert!(!cut_secrets_exprs_qualifies_unassigned(
+        true, true, true, true, true, true, true
+    ));
+    assert!(cut_secrets_exprs_is_multiline_call(
+        b"os.getenv",
+        b"os.getenv(\n  \"DB_PASS\",\n  \"super_secret_val\"\n)"
+    ));
+    assert!(!cut_secrets_exprs_is_multiline_call(
+        b"ab12",
+        b"ab12(\n  \"x\"\n)"
+    ));
+
+    // 6. ops/cut_secrets_keys.rs
+    assert_eq!(cut_secrets_keys_detect_quote_kind(b"\"a\""), 0);
+    assert_eq!(cut_secrets_keys_detect_quote_kind(b"'a'"), 1);
+    assert_eq!(cut_secrets_keys_detect_quote_kind(b"`a`"), 2);
+    assert_eq!(cut_secrets_keys_detect_quote_kind(b"\\\"a\\\""), 3);
+    assert_eq!(cut_secrets_keys_detect_quote_kind(b"\\'a\\'"), 4);
+    assert_eq!(cut_secrets_keys_detect_quote_kind(b"plain"), 255);
+    assert_eq!(cut_secrets_keys_floor_char_boundary("aé".as_bytes(), 2), 1);
+    assert_eq!(
+        cut_secrets_keys_parse_quoted_segment(b"x = \"hello\"", 4),
+        Some((0, 4, 11, 5, 10))
+    );
+    assert_eq!(
+        cut_secrets_keys_parse_quoted_segment(b"\\\"ab\\\"", 0),
+        Some((3, 0, 6, 2, 4))
+    );
+    assert_eq!(
+        cut_secrets_keys_skip_concat_connector(b"\"a\", b\"c\"", 3),
+        Some((6, true))
+    );
+    assert_eq!(
+        cut_secrets_keys_skip_concat_connector(b"\"a\" .. \"b\"", 3),
+        Some((7, false))
+    );
+    assert!(cut_secrets_keys_has_private_key_header(
+        b"-----BEGIN RSA PRIVATE KEY-----\n"
+    ));
+    assert!(cut_secrets_keys_has_private_key_header(
+        b"-----BEGIN PRIVATE KEY-----"
+    ));
+    assert!(!cut_secrets_keys_has_private_key_header(
+        b"-----BEGIN PUBLIC KEY-----"
+    ));
+    assert!(!cut_secrets_keys_has_private_key_header(
+        b"-----BEGIN RSA  PRIVATE KEY-----"
+    ));
+    assert!(cut_secrets_keys_contains_private_key_end(
+        b"x\n  -----END EC PRIVATE KEY-----  \n"
+    ));
+    assert_eq!(
+        cut_secrets_keys_classify_pem_chunk(b"MIIEvQIBADAN\n-----END PRIVATE KEY-----"),
+        2
+    );
+    assert_eq!(
+        cut_secrets_keys_classify_pem_chunk(b"Proc-Type: 4,ENCRYPTED\nMIIEvQIB"),
+        1
+    );
+    assert_eq!(cut_secrets_keys_classify_pem_chunk(b"bad line!"), 0);
+    assert!(cut_secrets_keys_should_insert_newline(
+        false,
+        b"-----BEGIN KEY-----  ",
+        b"MIIE"
+    ));
+    assert!(!cut_secrets_keys_should_insert_newline(
+        true, b"abc\n", b"def"
+    ));
+
+    // 7. ops/cut_secrets_shell.rs
+    assert!(cut_secrets_shell_is_placeholder_decision(
+        true,
+        false,
+        b"",
+        false,
+        b"OTHER_VAR"
+    ));
+    assert!(!cut_secrets_shell_is_placeholder_decision(
+        true,
+        false,
+        b":-x",
+        false,
+        b"OTHER_VAR"
+    ));
+    assert_eq!(
+        cut_secrets_shell_find_balanced_end(b"${A:-${B:-fallback}} rest"),
+        20
+    );
+    assert_eq!(cut_secrets_shell_find_balanced_end(b"${A:-\n}"), 0);
+    assert!(cut_secrets_shell_looks_like_new_statement(b"export FOO=1"));
+    assert!(!cut_secrets_shell_looks_like_new_statement(b"foo == bar"));
+    assert!(!cut_secrets_shell_looks_like_new_statement(b"foo::bar"));
+    assert_eq!(
+        cut_secrets_shell_multiline_rhs_start(b"SECRET =\n  \"val\"", 8, 7, b"SECRET", false),
+        11
+    );
+    assert_eq!(
+        cut_secrets_shell_multiline_rhs_start(b"SECRET=\nOTHER=1", 7, 6, b"SECRET", false),
+        usize::MAX
+    );
+    assert!(cut_secrets_shell_starts_with_new_or_await(
+        b"new SecretBox<str>(\"x\")"
+    ));
+    assert!(cut_secrets_shell_starts_with_new_or_await(
+        b"await fetch() ?? \"x\""
+    ));
+    assert!(!cut_secrets_shell_starts_with_new_or_await(b"plain text"));
+    assert!(cut_secrets_shell_is_no_space_colon_expr(
+        b"env||\"secret\"",
+        true
+    ));
+    assert!(!cut_secrets_shell_is_no_space_colon_expr(
+        b"env||\"secret\"",
+        false
+    ));
+    assert!(cut_secrets_shell_continues_across_newline(
+        0,
+        b'x' as u32,
+        b"foo or",
+        b"bar"
+    ));
+    assert!(cut_secrets_shell_continues_across_newline(
+        0,
+        b'x' as u32,
+        b"foo",
+        b"  .bar()"
+    ));
+    assert!(cut_secrets_shell_is_conditional_or_multiline_code_expr(
+        b"a ? \"b\" : \"c\""
+    ));
+    assert!(cut_secrets_shell_is_conditional_or_multiline_code_expr(
+        b"x if ok else \"y\""
+    ));
+    assert!(!cut_secrets_shell_is_conditional_or_multiline_code_expr(
+        b"hello world"
+    ));
+    assert_eq!(
+        cut_secrets_shell_find_quote_end(b"abc\\\"def\"x", b'"', false),
+        8
+    );
+    assert_eq!(cut_secrets_shell_find_quote_end(b"abc\\\"x", b'"', true), 3);
+
+    // 8. ops/hidden_values_fields.rs
+    assert_eq!(
+        hidden_fields_split_authority(b"user:pass@host.test/path?q=1"),
+        19
+    );
+    assert_eq!(
+        hidden_fields_split_path_and_query(b"/v1/items?token=abc#frag"),
+        9
+    );
+    assert_eq!(
+        hidden_fields_strip_header_prefix_span(
+            b"  Authorization : Bearer tok123  ",
+            b"authorization"
+        ),
+        Some((18, 31))
+    );
+    assert!(hidden_fields_is_authorization_name(b"Proxy-Authorization"));
+    assert!(!hidden_fields_is_authorization_name(b"Content-Type"));
+    assert!(hidden_fields_is_simple_key(b"db.user_1-a"));
+    assert!(!hidden_fields_is_simple_key(b"bad key"));
+    assert!(hidden_fields_is_var_placeholder(b"  ${API_KEY}  "));
+    assert!(!hidden_fields_is_var_placeholder(b"${API_KEY:-literal}"));
+    assert!(hidden_fields_is_var_placeholder(b"{{secret:prod}}"));
+    assert!(hidden_fields_is_var_placeholder(b"<token>"));
+    assert!(hidden_fields_is_public_place(b"https://example.test/a"));
+    assert!(hidden_fields_is_public_place(b"/opt/ann/config"));
+    assert!(!hidden_fields_is_public_place(b"sk-secret-token-12345"));
+    assert!(hidden_fields_is_known_auth_scheme(b"Bearer"));
+    assert!(hidden_fields_is_known_auth_scheme(b"API-KEY"));
+    assert!(!hidden_fields_is_known_auth_scheme(b"Digest"));
+    assert_eq!(
+        hidden_fields_auth_value_action(false, false, false, true, 4, false, false, false, false),
+        1
+    );
+    assert_eq!(
+        hidden_fields_auth_value_action(false, false, false, false, 16, false, false, false, false),
+        2
+    );
+    assert_eq!(
+        hidden_fields_auth_value_action(false, false, false, false, 8, false, false, false, false),
+        3
+    );
+    assert_eq!(
+        hidden_fields_auth_value_action(false, true, false, true, 20, true, false, false, false),
+        0
+    );
+
+    // 9. words.rs
+    assert!(words_blocker_kind_said_by_agents(4));
+    assert!(!words_blocker_kind_said_by_agents(5));
+    assert!(words_idea_state_set_by_hand(2));
+    assert!(!words_idea_state_set_by_hand(3));
+    assert!(!words_bug_state_settled_as(0));
+    assert!(words_bug_state_settled_as(3));
+    assert!(words_global_executor_of_agents(0));
+    assert!(!words_global_executor_of_agents(1));
+    assert!(words_memory_mode_of_agents(4));
+    assert!(!words_memory_mode_of_agents(2));
+    assert_eq!(words_enum_variant_count(18), 7);
+    assert_eq!(words_enum_variant_count(20), 0);
+
+    // ── Part B (10..18) ─────────────────────────────────────────────────────────────────────
+
+    // 10. teams/prompts.rs
+    assert!(team_prompts_earlier_failure_same_slot(
+        true, b"e1", true, b"e1", false, false, 1, 2
+    ));
+    assert!(team_prompts_earlier_failure_same_slot(
+        false, b"", true, b"e1", true, true, 2, 2
+    ));
+    assert!(team_prompts_failure_include_summary(true, false, 6));
+    assert!(!team_prompts_failure_include_summary(true, false, 4));
+    assert_eq!(team_prompts_recent_notes_skip(15), 0);
+    assert_eq!(team_prompts_recent_notes_skip(25), 5);
+    assert_eq!(team_prompts_note_clip_byte_end(b"hello"), 5);
+    assert_eq!(team_prompts_step_state_hint_tag(2, false, 0), 0);
+    assert_eq!(team_prompts_step_state_hint_tag(3, true, 1), 1);
+    assert_eq!(team_prompts_step_state_hint_tag(1, false, 0), 2);
+    assert_eq!(team_prompts_step_state_hint_tag(4, false, 0), 3);
+    assert_eq!(team_prompts_message_kind_tag(true, false), 0);
+    assert_eq!(team_prompts_message_kind_tag(false, true), 1);
+    assert_eq!(team_prompts_message_kind_tag(false, false), 2);
+    assert_eq!(team_prompts_news_kind_tag(4), 0);
+    assert_eq!(team_prompts_news_kind_tag(2), 1);
+    assert_eq!(team_prompts_news_kind_tag(3), 2);
+    assert!(team_prompts_sentence_needs_stop(b"single line"));
+    assert!(!team_prompts_sentence_needs_stop(b"line1\nline2"));
+
+    // 11. teams/prompts_handoff.rs
+    assert_eq!(team_handoff_clip_byte_end(b"short"), 5);
+    assert!(team_handoff_is_delivered_kind(0));
+    assert!(team_handoff_is_delivered_kind(1));
+    assert!(!team_handoff_is_delivered_kind(2));
+    assert!(!team_handoff_title_is_retry(1));
+    assert!(team_handoff_title_is_retry(2));
+    assert_eq!(team_handoff_legacy_select_index(1, 7), 7);
+    assert_eq!(team_handoff_legacy_select_index(2, 7), usize::MAX);
+    assert_eq!(team_handoff_wake_label_mode(true, false, 1), 1);
+    assert_eq!(team_handoff_wake_label_mode(false, false, 1), 0);
+    assert_eq!(team_handoff_wake_label_mode(false, true, 1), 2);
+    assert_eq!(team_handoff_wake_label_mode(false, true, 2), 3);
+    assert!(team_handoff_history_skip(false, false, 5, true, false));
+    assert!(team_handoff_history_skip(false, false, 7, false, true));
+    assert!(!team_handoff_history_skip(false, false, 4, true, false));
+    assert_eq!(team_handoff_history_suffix_tag(7, true, false, false), 2);
+    assert_eq!(team_handoff_history_suffix_tag(7, false, false, false), 3);
+    assert_eq!(team_handoff_history_suffix_tag(4, true, true, false), 4);
+    assert_eq!(team_handoff_history_suffix_tag(4, true, false, true), 2);
+
+    // 12. tool_policy/prompt.rs
+    assert!(tool_policy_prompt_is_message_required_tool(
+        b"backlog_submit_for_review"
+    ));
+    assert!(!tool_policy_prompt_is_message_required_tool(b"app_map"));
+    assert_eq!(tool_policy_prompt_names_header_mode(false, 3, false), 0);
+    assert_eq!(tool_policy_prompt_names_header_mode(true, 0, false), 1);
+    assert_eq!(tool_policy_prompt_names_header_mode(true, 2, true), 2);
+    assert_eq!(tool_policy_prompt_names_header_mode(true, 2, false), 3);
+    assert_eq!(tool_policy_prompt_questions_mode(true, false), 1);
+    assert_eq!(tool_policy_prompt_questions_mode(false, false), 2);
+    assert_eq!(tool_policy_prompt_questions_mode(false, true), 0);
+    assert_eq!(tool_policy_prompt_after_turn_mask(true, true), 3);
+    assert_eq!(tool_policy_prompt_memory_mode_tag(0, 4, true), 0);
+    assert_eq!(tool_policy_prompt_memory_mode_tag(0, 2, true), 1);
+    assert_eq!(tool_policy_prompt_memory_mode_tag(0, 1, true), 2);
+    assert_eq!(tool_policy_prompt_memory_mode_tag(0, 1, false), 3);
+    assert_eq!(tool_policy_prompt_memory_mode_tag(1, 1, true), 5);
+    assert_eq!(tool_policy_prompt_memory_mode_tag(1, 4, true), 6);
+    assert!(tool_policy_prompt_switched_off_included(false, 16, false));
+    assert!(!tool_policy_prompt_switched_off_included(false, 11, false));
+    assert_eq!(
+        tool_policy_prompt_section_mask(true, true, true, true, true, true, true, true),
+        223
+    );
+
+    // 13. triggers/admission.rs
+    assert!(trigger_admission_is_event_kind(2));
+    assert!(trigger_admission_is_event_kind(3));
+    assert!(trigger_admission_is_event_kind(6));
+    assert!(!trigger_admission_is_event_kind(0));
+    assert_eq!(
+        trigger_admission_webhook_source_span(b"  github  "),
+        Some((2, 8))
+    );
+    assert_eq!(trigger_admission_webhook_source_span(b"   "), None);
+    assert_eq!(trigger_admission_webhook_label_mode(true, true), 3);
+    assert_eq!(trigger_admission_arrival_label_mode(1), 1);
+    assert_eq!(trigger_admission_agent_closed_parts_mask(true, true), 3);
+    assert!(trigger_admission_source_changed(2, 3, true, true, true));
+    assert!(!trigger_admission_source_changed(0, 1, false, false, false));
+
+    // 14. triggers/edit.rs
+    assert!(trigger_edit_is_editable_field(b"conversation_reset_hours"));
+    assert!(!trigger_edit_is_editable_field(b"revision"));
+    assert!(trigger_edit_is_identity_field(b"trigger_id"));
+    assert!(trigger_edit_is_other_target_field(b"board_action"));
+    assert_eq!(trigger_edit_new_defaults(false, 2), [1, 1, 0, 24, 3]);
+    assert_eq!(trigger_edit_new_defaults(true, 4), [0, 0, 1, 24, 0]);
+    assert_eq!(trigger_edit_string_value_action(b"name", true), 0);
+    assert_eq!(trigger_edit_string_value_action(b"model", true), 1);
+    assert_eq!(
+        trigger_edit_post_change_flags(false, true, false, false, false),
+        3
+    );
+
+    // 15. triggers/eval.rs
+    assert_eq!(
+        trigger_eval_quota(
+            true, true, 1, 60, 80, true, true, 10_000_000, 85.0, 1_000_000, false, 0, 7_000_000
+        ),
+        (0, 6_400_000)
+    );
+    assert_eq!(
+        trigger_eval_quota(
+            true,
+            true,
+            1,
+            60,
+            80,
+            true,
+            true,
+            10_000_000,
+            f64::NAN,
+            0,
+            false,
+            0,
+            7_000_000
+        )
+        .0,
+        4
+    );
+    assert_eq!(trigger_eval_missed_schedule(1000, 999, true), 0);
+    assert_eq!(trigger_eval_missed_schedule(1000, 601_000, false), 1);
+    assert_eq!(trigger_eval_missed_schedule(1000, 601_001, true), 2);
+    assert_eq!(trigger_eval_missed_schedule(1000, 601_001, false), 3);
+    assert!(trigger_eval_is_within_minutes(2, 22 * 60, 6 * 60, 2, 120));
+    assert!(trigger_eval_is_within_hhmm(2, b"22:00", b"06:00", 2, 120));
+    assert!(!trigger_eval_is_within_hhmm(2, b"22:00", b"06:00", 2, 400));
+    assert!(trigger_eval_failure_autopause(
+        &[2, 2, 2, 1],
+        &[false, false, false, false],
+        3
+    ));
+    assert!(!trigger_eval_failure_autopause(
+        &[2, 2, 2, 1],
+        &[false, true, false, false],
+        2
+    ));
+    assert_eq!(trigger_eval_format_downtime(false, 0), (0, 0, 0));
+    assert_eq!(trigger_eval_format_downtime(true, 1_800_000), (1, 30, 0));
+    assert_eq!(trigger_eval_format_downtime(true, 5_400_000), (2, 1, 30));
+    assert_eq!(trigger_eval_format_downtime(true, 180_000_000), (3, 2, 2));
+
+    // 16. triggers/recipes.rs
+    assert_eq!(trigger_recipes_count(), 12);
+    assert_eq!(trigger_recipes_find_index(b"quota_burn_warning"), 9);
+    assert_eq!(trigger_recipes_find_index(b"unknown"), 255);
+    assert_eq!(trigger_recipes_meta(7), Some([0, 3, 1, 3, 4]));
+    assert_eq!(trigger_recipes_meta(12), None);
+    assert!(trigger_recipes_is_restricted(5));
+    assert!(!trigger_recipes_is_restricted(4));
+    assert_eq!(trigger_recipes_quota_params(9), Some([2, 1, 60, 80]));
+    assert_eq!(trigger_recipes_quota_params(0), None);
+
+    // 17. triggers/records.rs
+    assert_eq!(trigger_records_default_source_revision(), 1);
+    assert_eq!(
+        trigger_records_run_outcome_parse(b"unknown_after_restart"),
+        6
+    );
+    assert_eq!(trigger_records_run_outcome_parse(b"bad"), 255);
+    assert!(!trigger_records_run_outcome_is_terminal(0));
+    assert!(trigger_records_run_outcome_is_terminal(2));
+    assert_eq!(trigger_records_event_state_parse(b"retired"), 4);
+    assert!(!trigger_records_event_state_is_settled(0));
+    assert!(trigger_records_event_state_is_settled(4));
+
+    // 18. wake_prompts.rs
+    assert_eq!(wake_prompts_delegation_returned_mode(4, true), 1);
+    assert_eq!(wake_prompts_delegation_returned_mode(5, false), 2);
+    assert_eq!(wake_prompts_delegation_result_mode(5, true, false), 0);
+    assert_eq!(wake_prompts_delegation_result_mode(6, false, false), 3);
+    assert_eq!(wake_prompts_blocker_text_mode(6), 6);
+    assert_eq!(wake_prompts_blocker_text_mode(7), 255);
+    assert_eq!(wake_prompts_answers_header_mode(false, 2, 2, true), 2);
+    assert_eq!(wake_prompts_answer_by_tag(false, false, false, true, 2), 3);
+    assert_eq!(wake_prompts_decision_text_mode(2, 0, 4), 7);
+    assert_eq!(wake_prompts_decision_text_mode(2, 5, 5), 8);
+    assert_eq!(
+        wake_prompts_waiting_letters_mode(b"/compact", 3, true, true),
+        0
+    );
+    assert_eq!(
+        wake_prompts_waiting_letters_mode(b"hello", 1, true, true),
+        6
+    );
+    assert_eq!(
+        wake_prompts_waiting_letters_mode(b"hello", 4, false, false),
+        7
+    );
+    assert_eq!(wake_prompts_unanswered_mail_mode(1), 0);
+    assert_eq!(wake_prompts_unanswered_mail_mode(2), 4);
+    assert_eq!(wake_prompts_unanswered_mail_mode(4), 4);
+    assert_eq!(wake_prompts_unanswered_mail_mode(9), 255);
 }
