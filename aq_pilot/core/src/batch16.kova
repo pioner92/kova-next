@@ -1,0 +1,3609 @@
+//! Verified Batch Kova-16 domain policies (ABI v19 — 25 unmigrated `aq-core` domain files
+//! plus Ticket #143 / AG-144 Coordinator ticket exclusion in `backlog/agent_ticket.rs`,
+//! pushing migrated domain coverage past 60%):
+//!   1.  `backlog/agent_ticket.rs` (Ticket #143 / AG-144): Coordinator/assistant card-ticket
+//!       exclusion (`agent_ticket_kind_allows_card`, `select_agent_ticket_source_for_kind`) and
+//!       `agent_ticket_part`.
+//!   2.  `ids.rs`: 43 prefixed ID kind classifier, RFC 4122 UUID shape validator, and prefixed-UUID check.
+//!   3.  `lifecycle.rs`: `is_at_work`, `has_pending_work`, EN-51 `is_heard_at_work`, client silence,
+//!       grace deadline, stop confirmation, and pure `on_tick` transition evaluator.
+//!   4.  `scopes.rs`: canonical `ScopeKind` parser, `ScopeRef::parse` gate, `ScopeChain::contains`
+//!       entry match, and bounded `MAX_FOLDER_DEPTH = 64` cycle/depth/existence walk.
+//!   5.  `questions.rs`: `DecisionState`/`DecisionKind` parsers, `DecisionReply` state & approve,
+//!       `check_reply`, question batch/spec validators, and ASCII word-boundary quote matcher.
+//!   6.  `delegations/rules.rs`: `side_of` (AG-166), `after`/`after_note` step validation,
+//!       `check_blocker`, `check_result`/`check_delegation_texts` bounds, and `moved` counters.
+//!   7.  `ops/hidden_values.rs`: `MIN_HIDDEN_CHARS = 6`, stream `cut_off`/`covered` transitions,
+//!       and UTF-8 char-boundary suffix-prefix `may_begin_at` overlap scanner.
+//!   8.  `error_log/words.rs`: `is_choice`, `without_said` bucketing, `error_shape` budget/token
+//!       predicates, `shortened` threshold, quote-closer matcher, and home-path guard.
+//!   9.  `telemetry/pricing.rs`: `PricingMatch` parser, saturating token totals, Codex US-6
+//!       normalization, `-YYYYMMDD`/`-YYYY-MM-DD` & effort suffix strippers, and US-11 cost tier.
+//!   10. `telemetry/quota_windows.rs`: window label planner, `is_still_on`, `duration_ms`,
+//!       `window_start_ms`, `claude_family`, US-60 `refusal_model_match_rank`, US-46/US-57
+//!       plan kind rank, and `leading_window`/`weighs_more` priority comparator.
+//!   11. `triggers/schedule.rs`: `local_minute`, saturating `local_ms`, `following_schedule_run` /
+//!       `next_schedule_run` minute arithmetic, weekly/monthly day predicates, and nearest tie-break.
+//!   12. `usage.rs`: `join_tokens` combinator, `context_use` percent, `SessionTotal` named/below
+//!       predicates, `SessionCount` grown slot, charge branch selector, and branch propagation.
+//!   13. `message_files.rs`: picture extension lookup, magic-byte + NUL + strict RFC 3629 UTF-8
+//!       `media_type_of`, Unicode `is_unseen`, plain extension validator, size bucketing, room check.
+//!   14. `bug_reports/text.rs`: singular/plural case count, standing validity, `runs_with` mode,
+//!       and author label kind.
+//!   15. `notices/limits.rs`: US-69 window-id key gate, `ToldLimit::after` reset expiry & fall cap,
+//!       and `passed_limit` highest new threshold selector.
+//!   16. `assistant/mod.rs`: AG-17 `goes_on` day/4h rule, AG-122 `needs_consent`, and
+//!       AG-15/AG-127/AG-225 `check_settings_of_kind`.
+//!   17. `roles/search.rs`: repeated `"role-"` prefix stripper, AG-247 ranking comparator, and
+//!       all-words retention filter.
+//!   18. `ideas/search.rs`: `IdeaFilter::accepts` predicate.
+//!   19. `attention.rs`: A-1..A-10 `is_at_rest`, `bucket`, S-31 `ConversationChoice::opens`,
+//!       AG-82 `run_bucket`, A-5 `refuse_putting_aside`, and AG-151 `refuse_ending`.
+//!   20. `wake_holds.rs`: `yields_to_force`, `needs_person`, E-2 `holds_what_follows`, and
+//!       `evaluate_wake_hold` priority gate.
+//!   21. `telemetry/quota_refusals.rs`: `LAST_RESET` future window check, provider field ms
+//!       resolution, and 1-hour clamped fallback.
+//!   22. `teams/rights.rs`: P-9/P-18/BW-13 `once_over` browser strip and `joined` workspace/browser
+//!       permission overlays.
+//!   23. `leftovers.rs`: AG-295/AG-296 `PermanentAgent::goes_before` tie-breaker.
+//!   24. `send_guard.rs`: `SendLimits::since` and `check_send` verdict evaluator (`usize` safe).
+//!   25. `talk.rs`: AG-312 `ReadFrom::from_str` (`seq` / `seq:chars`) overflow-checked parser.
+//!   26. `triggers/rules.rs`: `parse_hhmm`, CM-64/65/79/80 `webhook_secret_allowed_for_scope`,
+//!       A03/B-6/B-7 `refuse_restricted_non_agent`, T-1 `refuse_run_by_assistant`, and trigger
+//!       limits / webhook / quota range validators.
+
+import civil_time
+
+// ── Shared pure helpers (no_alloc, no_panic, pure, zero requires) ────────────────────────────
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b < 128 || b >= 192)
+fn b16_utf8_is_lead(b: u8) bool {
+    return b < 128 || b >= 192
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b16_is_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+fn b16_is_hex(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b16_is_alnum(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b16_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 32 || (b >= 9 && b <= 13))
+fn b16_is_ascii_ws(b: u8) bool {
+    return b == 32 || (b >= 9 && b <= 13)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b16_eq_bytes(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b16_eq_ascii_ci(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if b16_to_lower(a[i]) != b16_to_lower(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b16_starts_with(s: []u8, p: []u8) bool {
+    let pn: usize = p.len()
+    if s.len() < pn {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if s[i] != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b16_ends_with(s: []u8, p: []u8) bool {
+    let sn: usize = s.len()
+    let pn: usize = p.len()
+    if sn < pn {
+        return false
+    }
+    let off: usize = sn - pn
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if s[off + i] != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a >= b ==> result == a - b
+//@ ensures a < b ==> result == 0
+fn b16_sat_sub_u64(a: u64, b: u64) u64 {
+    if a >= b {
+        return a - b
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a >= b ==> result == a - b
+//@ ensures a < b ==> result == b - a
+fn b16_abs_diff_u64(a: u64, b: u64) u64 {
+    if a >= b {
+        return a - b
+    }
+    return b - a
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures b == 0 ==> result == 0
+fn b16_sat_mul_u64(a: u64, b: u64) u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > u64.MAX / b {
+        return u64.MAX
+    }
+    return a * b
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 1. backlog/agent_ticket.rs (Ticket #143 / AG-144)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Ticket #143 / AG-144: only workers (`2`) and ephemerals (`3`) display a single backlog
+/// ticket on their card / `now.ticket`. Project coordinators (`1`) and personal assistants
+/// (`0`) lead across work rather than holding one ticket ("Whoever leads a project does not do
+/// one piece of work", matching `has_work_type` and `capabilities_for(kind).can_work_on_tickets`).
+/// Invalid `kind_tag > 3` fails closed (`false`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 2 || kind_tag == 3)
+pub fn agent_ticket_kind_allows_card(kind_tag: u8) bool {
+    return kind_tag == 2 || kind_tag == 3
+}
+
+/// Ticket #143 / AG-144 `ticket_of_agent` source selector gated by `AgentKind`:
+///   - `kind_tag`: `0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral`
+///   - returns: `0=None, 1=Taken, 2=Turn, 3=MadeFor`
+/// Excludes `ProjectOrchestrator` and `PersonalAssistant` (plus invalid tags) unconditionally;
+/// delegates workers and ephemerals to `select_agent_ticket_source` unchanged.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures !agent_ticket_kind_allows_card(kind_tag) ==> result == 0
+//@ ensures (agent_ticket_kind_allows_card(kind_tag) && has_unfinished_taken) ==> result == 1
+//@ ensures (agent_ticket_kind_allows_card(kind_tag) && !has_unfinished_taken && has_turn && turn_is_running && turn_has_ticket) ==> result == 2
+//@ ensures (agent_ticket_kind_allows_card(kind_tag) && !has_unfinished_taken && has_turn && !turn_has_ticket) ==> result == 0
+//@ ensures (agent_ticket_kind_allows_card(kind_tag) && !has_unfinished_taken && !has_turn && has_made_for && !made_for_with_another) ==> result == 3
+pub fn select_agent_ticket_source_for_kind(
+    kind_tag: u8,
+    has_unfinished_taken: bool,
+    has_turn: bool,
+    turn_is_running: bool,
+    turn_has_ticket: bool,
+    turn_with_another: bool,
+    has_made_for: bool,
+    made_for_with_another: bool,
+) u8 {
+    if !agent_ticket_kind_allows_card(kind_tag) {
+        return 0
+    }
+    match select_agent_ticket_source(
+        has_unfinished_taken,
+        has_turn,
+        turn_is_running,
+        turn_has_ticket,
+        turn_with_another,
+        has_made_for,
+        made_for_with_another,
+    ) {
+        AgentTicketSource.None => return 0
+        AgentTicketSource.Taken => return 1
+        AgentTicketSource.Turn => return 2
+        AgentTicketSource.MadeFor => return 3
+    }
+}
+
+/// `backlog/agent_ticket.rs::show`: `0 = TicketPart::Work`, `1 = TicketPart::Review`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+//@ ensures result == 1 <==> (in_review && reviewer_matches_principal)
+pub fn agent_ticket_part(in_review: bool, reviewer_matches_principal: bool) u8 {
+    if ticket_is_reviewed_by(in_review, reviewer_matches_principal) {
+        return 1
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 2. ids.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact classifier for all 43 `define_prefixed_id!` types in `crates/core/src/ids.rs`.
+/// Returns `0..=42` in declaration order, or `255` when no known prefix matches.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 42 || result == 255
+//@ ensures id.len() < 3 ==> result == 255
+pub fn ids_prefixed_kind(id: []u8) u8 {
+    if id.len() < 3 {
+        return 255
+    }
+    if b16_starts_with(id, "rst-".bytes()) {
+        return 0
+    }
+    if b16_starts_with(id, "rcv-".bytes()) {
+        return 1
+    }
+    if b16_starts_with(id, "prm-".bytes()) {
+        return 2
+    }
+    if b16_starts_with(id, "skl-".bytes()) {
+        return 3
+    }
+    if b16_starts_with(id, "tkt-".bytes()) {
+        return 4
+    }
+    if b16_starts_with(id, "mem-".bytes()) {
+        return 5
+    }
+    if b16_starts_with(id, "note-".bytes()) {
+        return 6
+    }
+    if b16_starts_with(id, "lsn-".bytes()) {
+        return 7
+    }
+    if b16_starts_with(id, "cmd-".bytes()) {
+        return 8
+    }
+    if b16_starts_with(id, "cfld-".bytes()) {
+        return 9
+    }
+    if b16_starts_with(id, "crun-".bytes()) {
+        return 10
+    }
+    if b16_starts_with(id, "sec-".bytes()) {
+        return 11
+    }
+    if b16_starts_with(id, "doc-".bytes()) {
+        return 12
+    }
+    if b16_starts_with(id, "prp-".bytes()) {
+        return 13
+    }
+    if b16_starts_with(id, "tsk-".bytes()) {
+        return 14
+    }
+    if b16_starts_with(id, "col-".bytes()) {
+        return 15
+    }
+    if b16_starts_with(id, "lnk-".bytes()) {
+        return 16
+    }
+    if b16_starts_with(id, "chk-".bytes()) {
+        return 17
+    }
+    if b16_starts_with(id, "cmt-".bytes()) {
+        return 18
+    }
+    if b16_starts_with(id, "lnl-".bytes()) {
+        return 19
+    }
+    if b16_starts_with(id, "ida-".bytes()) {
+        return 20
+    }
+    if b16_starts_with(id, "tdo-".bytes()) {
+        return 21
+    }
+    if b16_starts_with(id, "wt-".bytes()) {
+        return 22
+    }
+    if b16_starts_with(id, "tm-".bytes()) {
+        return 23
+    }
+    if b16_starts_with(id, "tms-".bytes()) {
+        return 24
+    }
+    if b16_starts_with(id, "tmr-".bytes()) {
+        return 25
+    }
+    if b16_starts_with(id, "tml-".bytes()) {
+        return 26
+    }
+    if b16_starts_with(id, "tsp-".bytes()) {
+        return 27
+    }
+    if b16_starts_with(id, "tmb-".bytes()) {
+        return 28
+    }
+    if b16_starts_with(id, "tme-".bytes()) {
+        return 29
+    }
+    if b16_starts_with(id, "tmc-".bytes()) {
+        return 30
+    }
+    if b16_starts_with(id, "tsa-".bytes()) {
+        return 31
+    }
+    if b16_starts_with(id, "tmn-".bytes()) {
+        return 32
+    }
+    if b16_starts_with(id, "tmm-".bytes()) {
+        return 33
+    }
+    if b16_starts_with(id, "trg-".bytes()) {
+        return 34
+    }
+    if b16_starts_with(id, "tgr-".bytes()) {
+        return 35
+    }
+    if b16_starts_with(id, "tge-".bytes()) {
+        return 36
+    }
+    if b16_starts_with(id, "tgc-".bytes()) {
+        return 37
+    }
+    if b16_starts_with(id, "rat-".bytes()) {
+        return 38
+    }
+    if b16_starts_with(id, "zon-".bytes()) {
+        return 39
+    }
+    if b16_starts_with(id, "agg-".bytes()) {
+        return 40
+    }
+    if b16_starts_with(id, "anm-".bytes()) {
+        return 41
+    }
+    if b16_starts_with(id, "wake-".bytes()) {
+        return 42
+    }
+    return 255
+}
+
+/// Validates canonical 36-byte RFC 4122 hyphenated UUID shape (`8-4-4-4-12` hex).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() != 36 ==> !result
+pub fn ids_is_uuid_shape(s: []u8) bool {
+    if s.len() != 36 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= 36
+    //@ decreases 36 - i
+    for i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if s[i] != 45 {
+                return false
+            }
+        } else if !b16_is_hex(s[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// True iff `id` starts with `prefix` followed by a 36-byte canonical hyphenated UUID.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures id.len() < 36 ==> !result
+pub fn ids_has_prefixed_uuid(id: []u8, prefix: []u8) bool {
+    let pn: usize = prefix.len()
+    if id.len() < 36 || id.len() - 36 != pn {
+        return false
+    }
+    if !b16_starts_with(id, prefix) {
+        return false
+    }
+    return ids_is_uuid_shape(id[pn..<id.len()])
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 3. lifecycle.rs (EN-51)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (active_executions > 0 || queued_tasks > 0 || running_commands > 0)
+pub fn lifecycle_is_at_work(
+    active_executions: usize,
+    queued_tasks: usize,
+    running_commands: usize,
+) bool {
+    return active_executions > 0 || queued_tasks > 0 || running_commands > 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (active_executions > 0 || queued_tasks > 0 || running_commands > 0 || pending_decisions > 0)
+pub fn lifecycle_has_pending_work(
+    active_executions: usize,
+    queued_tasks: usize,
+    running_commands: usize,
+    pending_decisions: usize,
+) bool {
+    return (
+        lifecycle_is_at_work(active_executions, queued_tasks, running_commands)
+        || pending_decisions > 0
+    )
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (active_executions > silent || queued_tasks > epics_in_work || running_commands > 0)
+pub fn lifecycle_is_heard_at_work(
+    active_executions: usize,
+    silent: usize,
+    queued_tasks: usize,
+    epics_in_work: usize,
+    running_commands: usize,
+) bool {
+    return active_executions > silent || queued_tasks > epics_in_work || running_commands > 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures connected ==> result
+//@ ensures (!connected && now_ms <= last_seen_ms) ==> result
+//@ ensures (!connected && now_ms > last_seen_ms) ==> (result <==> (now_ms - last_seen_ms < CLIENT_SILENCE_MS))
+pub fn lifecycle_client_is_alive(connected: bool, now_ms: u64, last_seen_ms: u64) bool {
+    if connected {
+        return true
+    }
+    return b16_sat_sub_u64(now_ms, last_seen_ms) < CLIENT_SILENCE_MS
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= now_ms
+pub fn lifecycle_grace_deadline_ms(now_ms: u64, idle_grace_secs: u64) u64 {
+    let grace_ms: u64 = b16_sat_mul_u64(idle_grace_secs, 1000)
+    return sat_add_u64(now_ms, grace_ms)
+}
+
+/// `phase_tag`: `0=Running, 1=GraceShutdown, 2=Stopping`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (clients_empty && !background_mode && phase_tag == 0)
+pub fn lifecycle_should_start_grace(
+    clients_empty: bool,
+    background_mode: bool,
+    phase_tag: u8,
+) bool {
+    return clients_empty && !background_mode && phase_tag == 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!has_pending_work || confirm_active)
+pub fn lifecycle_request_stop_allowed(has_pending_work: bool, confirm_active: bool) bool {
+    return !has_pending_work || confirm_active
+}
+
+/// Pure single-step evaluator for `LifecycleStateMachine::on_tick`.
+/// `phase_tag`: `0=Running, 1=GraceShutdown, 2=Stopping`.
+/// Writes `out_u8[0] = next_phase (0..=2)`, `out_u8[1] = waiting_action
+/// (0=None, 1=ActiveExecutions, 2=QueuedTasks, 3=RunningCommands, 4=Unchanged)`,
+/// `out_u8[2] = should_exit (0/1)`, `out_u8[3] = has_next_deadline (0/1)`, and
+/// `out_deadline_ms[0] = next_deadline_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (phase_tag > 2 || out_u8.len() < 4 || out_deadline_ms.len() < 1) ==> !result
+//@ ensures (phase_tag <= 2 && out_u8.len() >= 4 && out_deadline_ms.len() >= 1) ==> result
+pub fn lifecycle_tick_eval(
+    phase_tag: u8,
+    clients_empty: bool,
+    background_mode: bool,
+    has_deadline: bool,
+    deadline_ms: u64,
+    now_ms: u64,
+    idle_grace_secs: u64,
+    active_executions: usize,
+    queued_tasks: usize,
+    running_commands: usize,
+    out_u8: mut []u8,
+    out_deadline_ms: mut []u64,
+) bool {
+    if phase_tag > 2 || out_u8.len() < 4 || out_deadline_ms.len() < 1 {
+        return false
+    }
+    var next_phase: u8 = phase_tag
+    var next_has_deadline: bool = has_deadline
+    var next_deadline: u64 = deadline_ms
+    var waiting_action: u8 = 4
+    if lifecycle_should_start_grace(clients_empty, background_mode, next_phase) {
+        next_phase = 1
+        next_has_deadline = true
+        next_deadline = lifecycle_grace_deadline_ms(now_ms, idle_grace_secs)
+        waiting_action = 0
+    }
+    var should_exit: bool = false
+    if next_phase == 1 && next_has_deadline && now_ms >= next_deadline && !background_mode {
+        if active_executions > 0 {
+            waiting_action = 1
+            should_exit = false
+        } else if queued_tasks > 0 {
+            waiting_action = 2
+            should_exit = false
+        } else if running_commands > 0 {
+            waiting_action = 3
+            should_exit = false
+        } else {
+            waiting_action = 0
+            next_phase = 2
+            next_has_deadline = false
+            next_deadline = 0
+            should_exit = true
+        }
+    } else {
+        should_exit = next_phase == 2
+    }
+    out_u8[0] = next_phase
+    out_u8[1] = waiting_action
+    if should_exit {
+        out_u8[2] = 1
+    } else {
+        out_u8[2] = 0
+    }
+    if next_has_deadline {
+        out_u8[3] = 1
+    } else {
+        out_u8[3] = 0
+    }
+    out_deadline_ms[0] = next_deadline
+    return true
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 4. scopes.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B16_MAX_FOLDER_DEPTH: usize = 64
+
+/// Exact parser for `scopes.rs::ScopeKind::from_str_kind` returning canonical `SCOPE_KIND_*`
+/// tags (`canonical_tags.kova`: `0=Global, 1=Folder, 2=Project, 3=Role, 4=Agent, 5=Task`,
+/// `255=None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= SCOPE_KIND_MAX_TAG || result == SCOPE_KIND_NONE
+//@ ensures raw.len() == 0 ==> result == SCOPE_KIND_NONE
+pub fn scope_kind_from_str(raw: []u8) u8 {
+    let n: usize = raw.len()
+    if n == 4 {
+        if b16_eq_bytes(raw, "role".bytes()) {
+            return SCOPE_KIND_ROLE
+        }
+        if b16_eq_bytes(raw, "task".bytes()) {
+            return SCOPE_KIND_TASK
+        }
+        return SCOPE_KIND_NONE
+    }
+    if n == 5 {
+        if b16_eq_bytes(raw, "agent".bytes()) {
+            return SCOPE_KIND_AGENT
+        }
+        return SCOPE_KIND_NONE
+    }
+    if n == 6 {
+        if b16_eq_bytes(raw, "global".bytes()) {
+            return SCOPE_KIND_GLOBAL
+        }
+        if b16_eq_bytes(raw, "folder".bytes()) {
+            return SCOPE_KIND_FOLDER
+        }
+        return SCOPE_KIND_NONE
+    }
+    if n == 7 {
+        if b16_eq_bytes(raw, "project".bytes()) {
+            return SCOPE_KIND_PROJECT
+        }
+        return SCOPE_KIND_NONE
+    }
+    return SCOPE_KIND_NONE
+}
+
+/// `ScopeRef::parse`: Global needs no id; every narrower scope requires a non-empty trimmed id.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > SCOPE_KIND_MAX_TAG ==> !result
+//@ ensures kind_tag == SCOPE_KIND_GLOBAL ==> result
+//@ ensures (kind_tag >= 1 && kind_tag <= SCOPE_KIND_MAX_TAG) ==> (result <==> trimmed_id_len > 0)
+pub fn scope_ref_parse_valid(kind_tag: u8, trimmed_id_len: usize) bool {
+    if kind_tag > SCOPE_KIND_MAX_TAG {
+        return false
+    }
+    return kind_tag == SCOPE_KIND_GLOBAL || trimmed_id_len > 0
+}
+
+/// `ScopeChain::contains` per-entry predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures entry_kind > SCOPE_KIND_MAX_TAG ==> !result
+//@ ensures result <==> (entry_kind <= SCOPE_KIND_MAX_TAG && entry_kind == query_kind && (query_kind == SCOPE_KIND_GLOBAL || ids_equal))
+pub fn scope_chain_entry_matches(entry_kind: u8, query_kind: u8, ids_equal: bool) bool {
+    if entry_kind > SCOPE_KIND_MAX_TAG {
+        return false
+    }
+    return entry_kind == query_kind && (query_kind == SCOPE_KIND_GLOBAL || ids_equal)
+}
+
+/// Single-step verdict matching `scopes.rs::folder_path` error priority:
+///   `0=Ok, 1=Cycle, 2=TooDeep (>= MAX_FOLDER_DEPTH = 64), 3=Missing`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures in_path ==> result == 1
+//@ ensures (!in_path && path_len >= B16_MAX_FOLDER_DEPTH) ==> result == 2
+//@ ensures (!in_path && path_len < B16_MAX_FOLDER_DEPTH && !exists) ==> result == 3
+//@ ensures (!in_path && path_len < B16_MAX_FOLDER_DEPTH && exists) ==> result == 0
+pub fn scope_folder_step_verdict(path_len: usize, in_path: bool, exists: bool) u8 {
+    if in_path {
+        return 1
+    }
+    if path_len >= B16_MAX_FOLDER_DEPTH {
+        return 2
+    }
+    if !exists {
+        return 3
+    }
+    return 0
+}
+
+/// Zero-allocation bounded parent-pointer walk matching `scopes.rs::folder_path`:
+///   `0=Ok, 1=Cycle, 2=TooDeep (> 64 folders), 3=Missing`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn scope_folder_walk_check(
+    start_idx: usize,
+    parent_idx: []usize,
+    has_parent: []bool,
+    node_exists: []bool,
+) u8 {
+    var visited: [64]usize = [64]usize.filled(0)
+    var depth: usize = 0
+    var cur: usize = start_idx
+    var step: usize = 0
+    //@ invariant step <= 65 && depth <= 64 && depth == step
+    //@ decreases 65 - step
+    for step < 65 {
+        var j: usize = 0
+        //@ invariant j <= depth
+        //@ decreases depth - j
+        for j < depth {
+            if visited[j] == cur {
+                return 1
+            }
+            j += 1
+        }
+        if depth == 64 {
+            return 2
+        }
+        if cur >= node_exists.len() || cur >= has_parent.len() || cur >= parent_idx.len() {
+            return 3
+        }
+        if !node_exists[cur] {
+            return 3
+        }
+        visited[depth] = cur
+        depth += 1
+        if !has_parent[cur] {
+            return 0
+        }
+        cur = parent_idx[cur]
+        step += 1
+    }
+    return 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 5. questions.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `DecisionState` tags: `0=Pending, 1=LateAnswerPending, 2=Answered, 3=Declined,
+/// 4=Clarify, 5=Withdrawn, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn decision_state_from_str(s: []u8) u8 {
+    if b16_eq_bytes(s, "pending".bytes()) {
+        return 0
+    }
+    if b16_eq_bytes(s, "late_answer_pending".bytes()) {
+        return 1
+    }
+    if b16_eq_bytes(s, "answered".bytes()) {
+        return 2
+    }
+    if b16_eq_bytes(s, "declined".bytes()) {
+        return 3
+    }
+    if b16_eq_bytes(s, "clarify".bytes()) {
+        return 4
+    }
+    if b16_eq_bytes(s, "withdrawn".bytes()) {
+        return 5
+    }
+    return 255
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 0 || state_tag == 1)
+pub fn decision_state_is_open(state_tag: u8) bool {
+    return state_tag == 0 || state_tag == 1
+}
+
+/// `DecisionKind` tags: `0=AskUser, 1=Approval, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn decision_kind_from_str(s: []u8) u8 {
+    if b16_eq_bytes(s, "ask_user".bytes()) {
+        return 0
+    }
+    if b16_eq_bytes(s, "approval".bytes()) {
+        return 1
+    }
+    return 255
+}
+
+/// `DecisionReply::state`: `reply_tag` (`0=Answer, 1=Decline, 2=Clarify, 3=Withdraw`) ->
+/// `DecisionState` (`2=Answered, 3=Declined, 4=Clarify, 5=Withdrawn`, invalid `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures reply_tag <= 3 ==> result == reply_tag + 2
+//@ ensures reply_tag > 3 ==> result == 255
+pub fn decision_reply_state(reply_tag: u8) u8 {
+    if reply_tag <= 3 {
+        return reply_tag + 2
+    }
+    return 255
+}
+
+/// `DecisionReply::is_yes` / `approves`: `Answer` with single option `"approve"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (reply_tag == 0 && option_count == 1 && first_is_approve)
+pub fn decision_reply_is_approve(reply_tag: u8, option_count: usize, first_is_approve: bool) bool {
+    return reply_tag == 0 && option_count == 1 && first_is_approve
+}
+
+/// Exact error priority of `Decision::check_reply`:
+///   `0=Ok, 1=ApprovalNeedsOption, 2=UnknownOption, 3=SingleOptionOnly,
+///    4=NeedsOptionOrText, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+//@ ensures (kind_tag > 1 || reply_tag > 3) ==> result == 255
+pub fn decision_check_reply(
+    kind_tag: u8,
+    multi_select: bool,
+    reply_tag: u8,
+    option_count: usize,
+    all_options_known: bool,
+    has_text: bool,
+) u8 {
+    if kind_tag > 1 || reply_tag > 3 {
+        return 255
+    }
+    let is_choice: bool = (reply_tag == 0 && option_count > 0) || reply_tag == 3
+    if kind_tag == 1 && !is_choice {
+        return 1
+    }
+    if reply_tag != 0 {
+        return 0
+    }
+    if !all_options_known {
+        return 2
+    }
+    if option_count > 1 && !multi_select {
+        return 3
+    }
+    if option_count == 0 && !has_text {
+        return 4
+    }
+    return 0
+}
+
+/// `MAX_QUESTIONS_AT_ONCE = 4`: accepts `1..=4`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (count >= 1 && count <= 4)
+pub fn question_batch_count_valid(count: usize) bool {
+    return count >= 1 && count <= 4
+}
+
+/// Exact validation priority of `prepare_question`:
+///   `0=Ok, 1=EmptyPrompt, 2=BadOptionCount (must be 0 or 2..=8),
+///    3=MultiSelectNeedsOptions, 4=TooManyRecommended`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures !prompt_nonempty ==> result == 1
+pub fn question_check_spec(
+    prompt_nonempty: bool,
+    option_count: usize,
+    multi_select: bool,
+    recommended_count: usize,
+) u8 {
+    if !prompt_nonempty {
+        return 1
+    }
+    if option_count > 0 && (option_count < 2 || option_count > 8) {
+        return 2
+    }
+    if multi_select && option_count == 0 {
+        return 3
+    }
+    if recommended_count > 1 && !multi_select {
+        return 4
+    }
+    return 0
+}
+
+/// ASCII word-boundary substring locator matching `questions.rs::position_of_words`.
+/// Returns byte offset `< text.len()` when found, or `text.len()` when absent.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+//@ ensures (words.len() == 0 || text.len() < words.len()) ==> result == text.len()
+pub fn question_position_of_words_ascii(text: []u8, words: []u8) usize {
+    let tn: usize = text.len()
+    let wn: usize = words.len()
+    if wn == 0 || tn < wn {
+        return tn
+    }
+    let first_alnum: bool = b16_is_alnum(words[0])
+    let last_alnum: bool = b16_is_alnum(words[wn - 1])
+    let limit: usize = tn - wn
+    var at: usize = 0
+    //@ invariant at <= limit + 1
+    //@ decreases (limit + 1) - at
+    for at <= limit {
+        var matched: bool = true
+        var j: usize = 0
+        //@ invariant j <= wn
+        //@ decreases wn - j
+        for j < wn {
+            if text[at + j] != words[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            var starts_inside: bool = false
+            if at > 0 && first_alnum && b16_is_alnum(text[at - 1]) {
+                starts_inside = true
+            }
+            var ends_inside: bool = false
+            if at + wn < tn && last_alnum && b16_is_alnum(text[at + wn]) {
+                ends_inside = true
+            }
+            if !starts_inside && !ends_inside {
+                return at
+            }
+        }
+        at += 1
+    }
+    return tn
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 6. delegations/rules.rs (AG-166)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `Delegation::side_of`: `0=Delegate, 1=Delegator, 255=None`.
+/// `state_tag`: `0..=8` (`2=Rejected`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 0 || result == 1 || result == 255
+//@ ensures !has_agent ==> result == 1
+pub fn delegation_side_of(has_agent: bool, is_issuer: bool, is_assignee: bool, state_tag: u8) u8 {
+    if !has_agent {
+        return 1
+    }
+    let settles_it: bool = is_issuer && state_tag == 2
+    if is_assignee && !settles_it {
+        return 0
+    }
+    if is_issuer {
+        return 1
+    }
+    return 255
+}
+
+/// Exact error priority of `Delegation::after` + `after_note`:
+///   `0=Ok, 1=NoteTooLong (>2000), 2=PayloadNeedsState, 3=NothingToRecord,
+///    4=NoteOnlyForDelegate, 5=NotWithDelegate, 6=TransitionNotAllowed,
+///    7=StateNeedsNote, 8=BlockedMismatch, 9=SubmittedMismatch, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 9 || result == 255
+//@ ensures (cur_state > 8 || side_tag > 1 || (has_next && next_state > 8)) ==> result == 255
+pub fn delegation_check_step(
+    cur_state: u8,
+    side_tag: u8,
+    note_chars: usize,
+    has_next: bool,
+    next_state: u8,
+    has_note: bool,
+    has_blocked_on: bool,
+    has_result: bool,
+) u8 {
+    if cur_state > 8 || side_tag > 1 || (has_next && next_state > 8) {
+        return 255
+    }
+    if note_chars > 2000 {
+        return 1
+    }
+    if !has_next {
+        if has_blocked_on || has_result {
+            return 2
+        }
+        if !has_note {
+            return 3
+        }
+        if side_tag != 0 {
+            return 4
+        }
+        if !delegation_state_is_with_delegate(cur_state) {
+            return 5
+        }
+        return 0
+    }
+    let mask: u16 = delegation_state_next_mask(cur_state, side_tag)
+    let bit: u16 = u16(1) << u16(next_state)
+    if (mask & bit) == 0 {
+        return 6
+    }
+    if (next_state == 2 || next_state == 7) && !has_note {
+        return 7
+    }
+    if (next_state == 4) != has_blocked_on {
+        return 8
+    }
+    if (next_state == 5) != has_result {
+        return 9
+    }
+    return 0
+}
+
+/// Exact validation priority of `delegations/rules.rs::check_blocker`:
+///   `kind_tag`: `0=User, 1=Ticket, 2=Delegation, 3=Agent, 4=External, 5=Letter, 6=Turn`.
+///   returns: `0=Ok, 1=NoteTooLong, 2=TurnEngineOnly, 3=LetterEngineOnly,
+///             4=ExternalNeedsNote, 5=NeedsRef, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5 || result == 255
+//@ ensures kind_tag > 6 ==> result == 255
+pub fn delegation_check_blocker(kind_tag: u8, has_ref: bool, has_note: bool, note_chars: usize) u8 {
+    if kind_tag > 6 {
+        return 255
+    }
+    if note_chars > 2000 {
+        return 1
+    }
+    if kind_tag == 6 {
+        return 2
+    }
+    if kind_tag == 5 {
+        return 3
+    }
+    if kind_tag == 4 && !has_note {
+        return 4
+    }
+    if (kind_tag == 1 || kind_tag == 2 || kind_tag == 3) && !has_ref {
+        return 5
+    }
+    return 0
+}
+
+/// Exact header validation priority of `delegations/rules.rs::check_result`:
+///   `0=Ok, 1=NeedsOutcome, 2=SummaryEmpty, 3=SummaryTooLong (>20000),
+///    4=TooMuchEvidence (>20), 5=TooManyDecisions (>10)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures !has_outcome ==> result == 1
+pub fn delegation_check_result_meta(
+    has_outcome: bool,
+    summary_blank: bool,
+    summary_chars: usize,
+    evidence_len: usize,
+    decisions_len: usize,
+) u8 {
+    if !has_outcome {
+        return 1
+    }
+    if summary_blank {
+        return 2
+    }
+    if summary_chars > 20000 {
+        return 3
+    }
+    if evidence_len > 20 {
+        return 4
+    }
+    if decisions_len > 10 {
+        return 5
+    }
+    return 0
+}
+
+/// Exact header validation priority of `check_delegation_texts`:
+///   `0=Ok, 1=TitleEmpty, 2=TitleTooLong (>160), 3=BriefEmpty,
+///    4=BriefTooLong (>20000), 5=TooManyCriteria (>10)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures title_blank ==> result == 1
+pub fn delegation_check_texts_meta(
+    title_blank: bool,
+    title_chars: usize,
+    brief_blank: bool,
+    brief_chars: usize,
+    criteria_len: usize,
+) u8 {
+    if title_blank {
+        return 1
+    }
+    if title_chars > 160 {
+        return 2
+    }
+    if brief_blank {
+        return 3
+    }
+    if brief_chars > 20000 {
+        return 4
+    }
+    if criteria_len > 10 {
+        return 5
+    }
+    return 0
+}
+
+/// `Delegation::moved`: increments `attempt_count` (saturating at `u32.MAX`) iff moving
+/// from `Submitted (5)` to `Returned (7)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= attempt_count
+//@ ensures (!has_next || cur_state != 5 || next_state != 7) ==> result == attempt_count
+pub fn delegation_moved_attempt_count(
+    cur_state: u8,
+    has_next: bool,
+    next_state: u8,
+    attempt_count: u32,
+) u32 {
+    if has_next && cur_state == 5 && next_state == 7 {
+        if attempt_count < u32.MAX {
+            return attempt_count + 1
+        }
+        return u32.MAX
+    }
+    return attempt_count
+}
+
+/// `Delegation::moved`: whether the previous `result` is retained when `step` carries none.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_next ==> result
+//@ ensures (has_next && has_step_result) ==> !result
+//@ ensures (has_next && !has_step_result) ==> (result <==> delegation_state_is_final(next_state))
+pub fn delegation_moved_keeps_prev_result(
+    has_step_result: bool,
+    has_next: bool,
+    next_state: u8,
+) bool {
+    if !has_next {
+        return true
+    }
+    if has_step_result {
+        return false
+    }
+    return delegation_state_is_final(next_state)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 7. ops/hidden_values.rs (CM-76..CM-78)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `MIN_HIDDEN_CHARS = 6`: shorter values are not redacted.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> trimmed_chars >= 6
+pub fn hidden_value_min_chars_ok(trimmed_chars: usize) bool {
+    return trimmed_chars >= 6
+}
+
+/// `TextScreen::cut_off`: true iff the held tail was already covered (`""`), else `"[…]"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> covered >= held_len
+pub fn hidden_value_cut_off_is_told(covered: usize, held_len: usize) bool {
+    return covered >= held_len
+}
+
+/// `TextScreen::release`: `at.saturating_sub(end)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures at >= end ==> result == at - end
+//@ ensures at < end ==> result == 0
+pub fn hidden_value_next_covered(at: usize, end: usize) usize {
+    if at >= end {
+        return at - end
+    }
+    return 0
+}
+
+/// Exact single-needle overlap for `HiddenValues::may_begin_at`: earliest UTF-8 char boundary
+/// `at < text.len()` where `text[at..]` is a strict prefix of `needle`, or `text.len()` if none.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+//@ ensures (text.len() == 0 || needle.len() <= 1) ==> result == text.len()
+pub fn hidden_value_may_begin_at_single(text: []u8, needle: []u8) usize {
+    let tn: usize = text.len()
+    let nn: usize = needle.len()
+    if tn == 0 || nn <= 1 {
+        return tn
+    }
+    let max_suffix: usize = nn - 1
+    var first: usize = 0
+    if tn > max_suffix {
+        first = tn - max_suffix
+    }
+    var at: usize = first
+    //@ invariant first <= at && at <= tn
+    //@ decreases tn - at
+    for at < tn {
+        if b16_utf8_is_lead(text[at]) {
+            let rem: usize = tn - at
+            if rem < nn {
+                var matched: bool = true
+                var j: usize = 0
+                //@ invariant j <= rem
+                //@ decreases rem - j
+                for j < rem {
+                    if text[at + j] != needle[j] {
+                        matched = false
+                        break
+                    }
+                    j += 1
+                }
+                if matched {
+                    return at
+                }
+            }
+        }
+        at += 1
+    }
+    return tn
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 8. error_log/words.rs (ER-20, ER-25)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `error_log/words.rs::is_choice`: `len <= 24` and every byte is ASCII lowercase or `_`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures words.len() > 24 ==> !result
+pub fn error_words_is_choice(words: []u8) bool {
+    let n: usize = words.len()
+    if n > 24 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = words[i]
+        if !((b >= 97 && b <= 122) || b == 95) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `without_said` bucketing (`SHORTEST_SAID = 4`, `QUOTE = 32`):
+///   `0=Ignore (<4 or choice), 1=Short (4..32 && !choice), 2=Long (>=32)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures trimmed.len() < 4 ==> result == 0
+//@ ensures trimmed.len() >= 32 ==> result == 2
+pub fn error_words_classify_said(trimmed: []u8) u8 {
+    let n: usize = trimmed.len()
+    if n < 4 {
+        return 0
+    }
+    if n >= 32 {
+        return 2
+    }
+    if error_words_is_choice(trimmed) {
+        return 0
+    }
+    return 1
+}
+
+/// `error_shape` budget (`SHAPE_AT_MOST = 160`): true iff `shape_chars + word_chars < 160`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures word_chars >= 160 ==> !result
+//@ ensures word_chars < 160 ==> (result <==> shape_chars < 160 - word_chars)
+pub fn error_words_shape_fits(shape_chars: usize, word_chars: usize) bool {
+    return word_chars < 160 && shape_chars < 160 - word_chars
+}
+
+/// `shortened`: true iff `text.char_indices().nth(most).is_some()` (`char_count > most`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> char_count > most
+pub fn error_words_shortened_needs_ellipsis(char_count: usize, most: usize) bool {
+    return char_count > most
+}
+
+/// `without_quoted` quote-opener classifier returning closing Unicode scalar (`0` = not opener).
+/// Matches `"` (34), `` ` `` (96), `“` (0x201C -> 0x201D), `«` (0x00AB -> 0x00BB),
+/// and `'` (39, only when `!in_word`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cp == 34 ==> result == 34
+//@ ensures cp == 96 ==> result == 96
+//@ ensures cp == 8220 ==> result == 8221
+//@ ensures cp == 171 ==> result == 187
+//@ ensures (cp == 39 && !in_word) ==> result == 39
+//@ ensures (cp == 39 && in_word) ==> result == 0
+pub fn error_words_quote_closer(cp: u32, in_word: bool) u32 {
+    if cp == 34 || cp == 96 {
+        return cp
+    }
+    if cp == 8220 {
+        return 8221
+    }
+    if cp == 171 {
+        return 187
+    }
+    if cp == 39 && !in_word {
+        return 39
+    }
+    return 0
+}
+
+/// `ErrorCleaner::new`: home path filter (`path.len() > 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> home_len > 1
+pub fn error_words_is_home_usable(home_len: usize) bool {
+    return home_len > 1
+}
+
+/// `error_shape`: per-char `is_of_this_time` predicate (`numeric || / \ ~ …`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_unicode_numeric || (cp >= 48 && cp <= 57) || cp == 47 || cp == 92 || cp == 126 || cp == 8230)
+pub fn error_words_is_of_this_time_cp(cp: u32, is_unicode_numeric: bool) bool {
+    return (
+        is_unicode_numeric
+        || (cp >= 48 && cp <= 57)
+        || cp == 47
+        || cp == 92
+        || cp == 126
+        || cp == 8230
+    )
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 9. telemetry/pricing.rs (US-6, US-11, US-12)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `PricingMatch::from_str_match`: `"exact" -> 0, "unknown" -> 1, else 255`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+//@ ensures s.len() == 0 ==> result == 255
+pub fn pricing_match_from_str(s: []u8) u8 {
+    if b16_eq_bytes(s, "exact".bytes()) {
+        return 0
+    }
+    if b16_eq_bytes(s, "unknown".bytes()) {
+        return 1
+    }
+    return 255
+}
+
+/// `TokenBreakdown::asked_tokens`: saturating `input + cache_read + cache_write`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= input && result >= cache_read && result >= cache_write
+pub fn pricing_asked_tokens(input: u64, cache_read: u64, cache_write: u64) u64 {
+    return sat_add_u64(sat_add_u64(input, cache_read), cache_write)
+}
+
+/// `TokenBreakdown::total_tokens`: saturating sum across all 5 buckets.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= input && result >= output && result >= cache_read && result >= cache_write && result >= reasoning
+pub fn pricing_total_tokens(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+) u64 {
+    let asked: u64 = pricing_asked_tokens(input, cache_read, cache_write)
+    return sat_add_u64(sat_add_u64(asked, output), reasoning)
+}
+
+/// US-6 `TokenBreakdown::normalize_codex_tokens` input slot.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= raw_input
+pub fn pricing_normalize_codex_input(raw_input: u64, cached_input: u64, cache_write: u64) u64 {
+    return b16_sat_sub_u64(b16_sat_sub_u64(raw_input, cached_input), cache_write)
+}
+
+/// US-6 `TokenBreakdown::normalize_codex_tokens` output slot.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= raw_output
+pub fn pricing_normalize_codex_output(raw_output: u64, reasoning_output: u64) u64 {
+    return b16_sat_sub_u64(raw_output, reasoning_output)
+}
+
+/// `pricing.rs::without_day`: returns prefix length after stripping trailing `-dddddddd`
+/// or `-dddd-dd-dd` (checked in that exact order).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= name.len()
+pub fn pricing_strip_day_suffix_len(name: []u8) usize {
+    let n: usize = name.len()
+    if n >= 9 {
+        let s9: usize = n - 9
+        if (
+            name[s9] == 45
+            && b16_is_digit(name[s9 + 1])
+            && b16_is_digit(name[s9 + 2])
+            && b16_is_digit(name[s9 + 3])
+            && b16_is_digit(name[s9 + 4])
+            && b16_is_digit(name[s9 + 5])
+            && b16_is_digit(name[s9 + 6])
+            && b16_is_digit(name[s9 + 7])
+            && b16_is_digit(name[s9 + 8])
+        ) {
+            return s9
+        }
+    }
+    if n >= 11 {
+        let s11: usize = n - 11
+        if (
+            name[s11] == 45
+            && b16_is_digit(name[s11 + 1])
+            && b16_is_digit(name[s11 + 2])
+            && b16_is_digit(name[s11 + 3])
+            && b16_is_digit(name[s11 + 4])
+            && name[s11 + 5] == 45
+            && b16_is_digit(name[s11 + 6])
+            && b16_is_digit(name[s11 + 7])
+            && name[s11 + 8] == 45
+            && b16_is_digit(name[s11 + 9])
+            && b16_is_digit(name[s11 + 10])
+        ) {
+            return s11
+        }
+    }
+    return n
+}
+
+/// `pricing.rs::without_effort`: strips trailing `-minimal`, `-low`, `-medium`, `-high`,
+/// `-xhigh`, or `-max` and returns the prefix length.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= name.len()
+pub fn pricing_strip_effort_suffix_len(name: []u8) usize {
+    let n: usize = name.len()
+    if b16_ends_with(name, "-minimal".bytes()) {
+        return n - 8
+    }
+    if b16_ends_with(name, "-low".bytes()) {
+        return n - 4
+    }
+    if b16_ends_with(name, "-medium".bytes()) {
+        return n - 7
+    }
+    if b16_ends_with(name, "-high".bytes()) {
+        return n - 5
+    }
+    if b16_ends_with(name, "-xhigh".bytes()) {
+        return n - 6
+    }
+    if b16_ends_with(name, "-max".bytes()) {
+        return n - 4
+    }
+    return n
+}
+
+/// US-11 `compute_cost_usd` decision tier:
+///   `0=Reported, 1=Unknown, 2=StandardExact, 3=LongExact, 4=StandardAtLeast`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (has_reported && reported_valid) ==> result == 0
+//@ ensures (!(has_reported && reported_valid) && !has_row) ==> result == 1
+pub fn pricing_compute_tier(
+    has_reported: bool,
+    reported_valid: bool,
+    has_row: bool,
+    has_long: bool,
+    above_tokens: u64,
+    asked_tokens: u64,
+    has_largest: bool,
+    largest_tokens: u64,
+) u8 {
+    if has_reported && reported_valid {
+        return 0
+    }
+    if !has_row {
+        return 1
+    }
+    var eff: u64 = asked_tokens
+    if has_largest && largest_tokens < asked_tokens {
+        eff = largest_tokens
+    }
+    if !has_long || eff <= above_tokens {
+        return 2
+    }
+    if has_largest && largest_tokens == asked_tokens {
+        return 3
+    }
+    return 4
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 10. telemetry/quota_windows.rs (US-44, US-46, US-57, US-60, US-76)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `quota_window_label` classifier:
+///   `0=Monthly, 1=Weekly, 2=NWeeks, 3=Daily, 4=NDays, 5=HourSession, 6=MinuteSession, 255=Err`.
+/// Writes the numeric count into `out_count[0]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_count.len() < 1 ==> result == 255
+//@ ensures out_count.len() >= 1 ==> result <= 6
+pub fn quota_window_label_plan(minutes: u64, out_count: mut []u64) u8 {
+    if out_count.len() < 1 {
+        return 255
+    }
+    if minutes >= MINUTES_FOUR_WEEKS && minutes <= 31 * MINUTES_PER_DAY {
+        out_count[0] = 1
+        return 0
+    }
+    if minutes % MINUTES_PER_WEEK == 0 {
+        let cnt: u64 = minutes / MINUTES_PER_WEEK
+        out_count[0] = cnt
+        if cnt == 1 {
+            return 1
+        }
+        return 2
+    }
+    if minutes % MINUTES_PER_DAY == 0 {
+        let cnt: u64 = minutes / MINUTES_PER_DAY
+        out_count[0] = cnt
+        if cnt == 1 {
+            return 3
+        }
+        return 4
+    }
+    if minutes % MINUTES_PER_HOUR == 0 {
+        out_count[0] = minutes / MINUTES_PER_HOUR
+        return 5
+    }
+    out_count[0] = minutes
+    return 6
+}
+
+/// US-44 `QuotaWindow::is_still_on`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!has_reset || resets_at_ms > now_ms)
+pub fn quota_window_is_still_on(has_reset: bool, resets_at_ms: u64, now_ms: u64) bool {
+    return !has_reset || resets_at_ms > now_ms
+}
+
+/// `QuotaWindow::duration_ms`: exact `minutes * 60_000` (checked) with coarse `window_kind`
+/// fallback (`0=Session5h, 1=Daily, 2=Weekly7d, 3=Monthly`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_ms.len() < 1 ==> !result
+pub fn quota_window_duration_ms(
+    has_minutes: bool,
+    minutes: u64,
+    has_kind: bool,
+    kind_tag: u8,
+    out_ms: mut []u64,
+) bool {
+    if out_ms.len() < 1 {
+        return false
+    }
+    if has_minutes && minutes <= u64.MAX / 60000 {
+        out_ms[0] = minutes * 60000
+        return true
+    }
+    if has_kind {
+        if kind_tag == 0 {
+            out_ms[0] = 18000000
+            return true
+        }
+        if kind_tag == 1 {
+            out_ms[0] = 86400000
+            return true
+        }
+        if kind_tag == 2 {
+            out_ms[0] = 604800000
+            return true
+        }
+        if kind_tag == 3 {
+            out_ms[0] = 2419200000
+            return true
+        }
+    }
+    return false
+}
+
+/// `QuotaWindow::window_start_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_ms.len() < 1 ==> !result
+//@ ensures (out_ms.len() >= 1 && has_start) ==> result
+//@ ensures (out_ms.len() >= 1 && !has_start && !has_dur) ==> !result
+pub fn quota_window_start_ms(
+    has_start: bool,
+    starts_at_ms: u64,
+    has_reset: bool,
+    resets_at_ms: u64,
+    now_ms: u64,
+    has_dur: bool,
+    dur_ms: u64,
+    out_ms: mut []u64,
+) bool {
+    if out_ms.len() < 1 {
+        return false
+    }
+    if has_start {
+        out_ms[0] = starts_at_ms
+        return true
+    }
+    if !has_dur {
+        return false
+    }
+    var anchor: u64 = now_ms
+    if has_reset {
+        anchor = resets_at_ms
+    }
+    out_ms[0] = b16_sat_sub_u64(anchor, dur_ms)
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b16_has_alnum_token_ci(text: []u8, target: []u8) bool {
+    let n: usize = text.len()
+    let tn: usize = target.len()
+    if tn == 0 || n < tn {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if !b16_is_alnum(text[i]) {
+            i += 1
+            continue
+        }
+        let start: usize = i
+        //@ invariant start <= i && i <= n
+        //@ decreases n - i
+        for i < n && b16_is_alnum(text[i]) {
+            i += 1
+        }
+        let tok_len: usize = i - start
+        if tok_len == tn {
+            var matched: bool = true
+            var j: usize = 0
+            //@ invariant j <= tn
+            //@ decreases tn - j
+            for j < tn {
+                if b16_to_lower(text[start + j]) != target[j] {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// `quota_windows.rs::claude_family`: `0=None, 1=Opus, 2=Sonnet, 3=Haiku`.
+/// Priority matches `["opus", "sonnet", "haiku"]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn quota_window_claude_family(text: []u8) u8 {
+    if b16_has_alnum_token_ci(text, "opus".bytes()) {
+        return 1
+    }
+    if b16_has_alnum_token_ci(text, "sonnet".bytes()) {
+        return 2
+    }
+    if b16_has_alnum_token_ci(text, "haiku".bytes()) {
+        return 3
+    }
+    return 0
+}
+
+/// US-60 `QuotaWindow::refusal_model_match_rank`:
+///   `0 = exact model_group_id`, `1 = exact scope`, `2 = Claude family alias`, `255 = None`.
+/// Caller passes `model.trim().as_bytes()` as `needle`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2 || result == 255
+//@ ensures (needle.len() == 0 || (!has_group_id && !has_scope)) ==> result == 255
+pub fn quota_window_refusal_rank(
+    needle: []u8,
+    has_group_id: bool,
+    group_id: []u8,
+    has_scope: bool,
+    scope: []u8,
+    provider: []u8,
+) u8 {
+    if needle.len() == 0 || (!has_group_id && !has_scope) {
+        return 255
+    }
+    if has_group_id && b16_eq_ascii_ci(group_id, needle) {
+        return 0
+    }
+    if has_scope && b16_eq_ascii_ci(scope, needle) {
+        return 1
+    }
+    if b16_eq_ascii_ci(provider, "claude".bytes()) {
+        let fam: u8 = quota_window_claude_family(needle)
+        if fam != 0 {
+            if (
+                (has_group_id && quota_window_claude_family(group_id) == fam)
+                || (has_scope && quota_window_claude_family(scope) == fam)
+            ) {
+                return 2
+            }
+        }
+    }
+    return 255
+}
+
+/// US-46/US-57 `plan_window` kind standing: `Weekly7d(2)->0, Session5h(0)->1, Daily(1)->2,
+/// Monthly(3)->3`, else `255`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+//@ ensures !has_kind ==> result == 255
+pub fn quota_window_plan_kind_rank(has_kind: bool, kind_tag: u8) u8 {
+    if !has_kind {
+        return 255
+    }
+    if kind_tag == 2 {
+        return 0
+    }
+    if kind_tag == 0 {
+        return 1
+    }
+    if kind_tag == 1 {
+        return 2
+    }
+    if kind_tag == 3 {
+        return 3
+    }
+    return 255
+}
+
+/// Unified comparator for `leading_window` (with `a_used_up`/`b_used_up`) and `weighs_more`
+/// (with both `false`). `a_pct_cmp_b`: `<0` if `a < b`, `0` if eq, `>0` if `a > b`.
+/// Returns `-1` (a wins), `0` (tie), `1` (b wins).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -1 && result <= 1
+//@ ensures (a_used_up && !b_used_up) ==> result == -1
+//@ ensures (!a_used_up && b_used_up) ==> result == 1
+pub fn quota_window_compare_priority(
+    a_used_up: bool,
+    a_for_plan: bool,
+    a_pct_cmp_b: i8,
+    a_dur_ms: u64,
+    b_used_up: bool,
+    b_for_plan: bool,
+    b_dur_ms: u64,
+) i8 {
+    if a_used_up && !b_used_up {
+        return -1
+    }
+    if !a_used_up && b_used_up {
+        return 1
+    }
+    if a_for_plan && !b_for_plan {
+        return -1
+    }
+    if !a_for_plan && b_for_plan {
+        return 1
+    }
+    if a_pct_cmp_b > 0 {
+        return -1
+    }
+    if a_pct_cmp_b < 0 {
+        return 1
+    }
+    if a_dur_ms < b_dur_ms {
+        return -1
+    }
+    if a_dur_ms > b_dur_ms {
+        return 1
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 11. triggers/schedule.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `schedule.rs::local_minute`: writes `out_u32[0] = weekday (0..=6)` and
+/// `out_u32[1] = minute_of_day (0..=1439)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_u32.len() < 2 ==> !result
+pub fn schedule_local_minute(now_ms: u64, offset_secs: i64, out_u32: mut []u32) bool {
+    if out_u32.len() < 2 {
+        return false
+    }
+    if offset_secs > 4000000000000000000 || offset_secs < -4000000000000000000 {
+        return false
+    }
+    let utc: i64 = i64(now_ms / 1000)
+    let local: i64 = utc + offset_secs
+    var q: i64 = local / 86400
+    var r: i64 = local % 86400
+    if r < 0 {
+        q -= 1
+        r += 86400
+    }
+    out_u32[0] = u32(civil_time::weekday_from_days(q))
+    out_u32[1] = u32(r / 60)
+    return true
+}
+
+/// `schedule.rs::local_ms`: overflow-free `now_ms.saturating_add_signed(offset_secs * 1000)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn schedule_local_ms(now_ms: u64, offset_secs: i64) u64 {
+    if offset_secs >= 0 {
+        let delta: u64 = b16_sat_mul_u64(u64(offset_secs), 1000)
+        return sat_add_u64(now_ms, delta)
+    }
+    if offset_secs == i64.MIN {
+        return 0
+    }
+    let delta: u64 = b16_sat_mul_u64(u64(-offset_secs), 1000)
+    return b16_sat_sub_u64(now_ms, delta)
+}
+
+/// `following_schedule_run` for `ScheduleFrequency::Minutes { every }, Some(slot)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (every == 0 || out_ms.len() < 1) ==> !result
+pub fn schedule_following_minutes_run(
+    every: u32,
+    slot_ms: u64,
+    now_ms: u64,
+    out_ms: mut []u64,
+) bool {
+    if every == 0 || out_ms.len() < 1 {
+        return false
+    }
+    let every_ms: u64 = u64(every) * 60000
+    let elapsed: u64 = b16_sat_sub_u64(now_ms, slot_ms)
+    let delta: u64 = every_ms - (elapsed % every_ms)
+    if now_ms > u64.MAX - delta {
+        return false
+    }
+    out_ms[0] = now_ms + delta
+    return true
+}
+
+/// `next_schedule_run` for `ScheduleFrequency::Minutes { every }`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (every == 0 || out_ms.len() < 1) ==> !result
+pub fn schedule_next_minutes_run(every: u32, after_ms: u64, out_ms: mut []u64) bool {
+    if every == 0 || out_ms.len() < 1 {
+        return false
+    }
+    let delta: u64 = u64(every) * 60000
+    if after_ms > u64.MAX - delta {
+        return false
+    }
+    out_ms[0] = after_ms + delta
+    return true
+}
+
+/// `runs_on_day` for `ScheduleFrequency::Weekly` (`weekday_mask` bit `0=Sun .. 6=Sat`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn schedule_runs_on_day_weekly(day: i64, weekday_mask: u8) bool {
+    let wd: u8 = civil_time::weekday_from_days(day)
+    return ((weekday_mask >> wd) & 1) != 0
+}
+
+/// `runs_on_day` for `ScheduleFrequency::Monthly`: day 31 clamps to the month's last day.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures day_of_month == 0 ==> !result
+pub fn schedule_runs_on_day_monthly(day: i64, day_of_month: u8) bool {
+    if (
+        day_of_month == 0
+        || day < -civil_time::MAX_SAFE_CALENDAR_DAYS
+        || day > civil_time::MAX_SAFE_CALENDAR_DAYS
+    ) {
+        return false
+    }
+    let date: civil_time::CivilDate = civil_time::civil_from_days(day)
+    let dim: u32 = civil_time::days_in_month(date.year, date.month)
+    var target: u32 = u32(day_of_month)
+    if target > dim {
+        target = dim
+    }
+    return date.day == target
+}
+
+/// `schedule_run_at`: `at_ms - at_ms % 60_000`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= at_ms && result % 60000 == 0
+pub fn schedule_minute_floor_ms(at_ms: u64) u64 {
+    return at_ms - (at_ms % 60000)
+}
+
+/// `schedule_run_at` nearest tie-breaker: returns `true` iff `run_ms` (before `minute_ms`)
+/// replaces `later_ms` (at/after `minute_ms`). Ties pick `run_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_later ==> result
+pub fn schedule_nearest_pick_before(
+    minute_ms: u64,
+    run_ms: u64,
+    has_later: bool,
+    later_ms: u64,
+) bool {
+    if !has_later {
+        return true
+    }
+    if later_ms < minute_ms || run_ms > minute_ms {
+        return false
+    }
+    return !(later_ms - minute_ms < minute_ms - run_ms)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 12. usage.rs (C-1, US-8, US-9)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Single-slot `usage.rs::join_tokens`: `mode 0 = saturating_add`, `mode 1 = max`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (mode > 1 || out_val.len() < 1 || (!a_some && !b_some)) ==> !result
+//@ ensures (mode <= 1 && out_val.len() >= 1 && (a_some || b_some)) ==> result
+pub fn usage_join_opt_u64(
+    mode: u8,
+    a_some: bool,
+    a: u64,
+    b_some: bool,
+    b: u64,
+    out_val: mut []u64,
+) bool {
+    if mode > 1 || out_val.len() < 1 {
+        return false
+    }
+    if a_some && b_some {
+        if mode == 0 {
+            out_val[0] = sat_add_u64(a, b)
+        } else if a >= b {
+            out_val[0] = a
+        } else {
+            out_val[0] = b
+        }
+        return true
+    }
+    if a_some {
+        out_val[0] = a
+        return true
+    }
+    if b_some {
+        out_val[0] = b
+        return true
+    }
+    return false
+}
+
+/// C-1 `UsageStats::context_use` percent: `used_tokens.saturating_mul(100) / window_tokens`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!has_window || window_tokens == 0 || out_pct.len() < 1) ==> !result
+//@ ensures (has_window && window_tokens > 0 && out_pct.len() >= 1) ==> result
+pub fn usage_context_percent(
+    used_tokens: u64,
+    has_window: bool,
+    window_tokens: u64,
+    out_pct: mut []u64,
+) bool {
+    if !has_window || window_tokens == 0 || out_pct.len() < 1 {
+        return false
+    }
+    out_pct[0] = b16_sat_mul_u64(used_tokens, 100) / window_tokens
+    return true
+}
+
+/// `SessionTotal::is_named`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((t0_some && t0 > 0) || (t1_some && t1 > 0) || (t2_some && t2 > 0) || (t3_some && t3 > 0) || (has_cost && cost_pos))
+pub fn usage_session_total_is_named(
+    t0_some: bool,
+    t0: u64,
+    t1_some: bool,
+    t1: u64,
+    t2_some: bool,
+    t2: u64,
+    t3_some: bool,
+    t3: u64,
+    has_cost: bool,
+    cost_pos: bool,
+) bool {
+    return (
+        (t0_some && t0 > 0)
+        || (t1_some && t1 > 0)
+        || (t2_some && t2 > 0)
+        || (t3_some && t3 > 0)
+        || (has_cost && cost_pos)
+    )
+}
+
+/// `SessionTotal::is_below` token-array comparison (up to 4 slots).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn usage_session_total_is_below_tokens(
+    cur_some: []bool,
+    cur: []u64,
+    last_some: []bool,
+    last: []u64,
+) bool {
+    var n: usize = 4
+    if cur_some.len() < n {
+        n = cur_some.len()
+    }
+    if cur.len() < n {
+        n = cur.len()
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if cur_some[i] {
+            var prev: u64 = 0
+            if i < last_some.len() && i < last.len() && last_some[i] {
+                prev = last[i]
+            }
+            if cur[i] < prev {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Single-slot `SessionCount::grown`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_val.len() < 1 || (!last_some && total_named) || !now_some) ==> !result
+//@ ensures (out_val.len() >= 1 && (last_some || !total_named) && now_some) ==> result
+pub fn usage_session_grown_slot(
+    last_some: bool,
+    last: u64,
+    total_named: bool,
+    charged_some: bool,
+    charged: u64,
+    now_some: bool,
+    now: u64,
+    out_val: mut []u64,
+) bool {
+    if out_val.len() < 1 || (!last_some && total_named) || !now_some {
+        return false
+    }
+    var s1: u64 = 0
+    if last_some {
+        s1 = last
+    }
+    var s2: u64 = 0
+    if charged_some {
+        s2 = charged
+    }
+    out_val[0] = b16_sat_sub_u64(b16_sat_sub_u64(now, s1), s2)
+    return true
+}
+
+/// `SessionCount::charge` branch selector:
+///   `0=ReturnOwn, 1=AccumulateAndReturnOwn, 2=AccumulateMissAndReturnOwnAtLeast,
+///    3=ResetAndReturnOwnAtLeast, 4=ComputeDelta`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures !has_session ==> result == 0
+//@ ensures (has_session && !total_is_named && is_told_by_turn) ==> result == 1
+//@ ensures (has_session && !total_is_named && !is_told_by_turn) ==> result == 2
+//@ ensures (has_session && total_is_named && (is_source_behind || is_below)) ==> result == 3
+//@ ensures (has_session && total_is_named && !is_source_behind && !is_below) ==> result == 4
+pub fn usage_session_charge_action(
+    has_session: bool,
+    total_is_named: bool,
+    is_told_by_turn: bool,
+    is_source_behind: bool,
+    is_below: bool,
+) u8 {
+    if !has_session {
+        return 0
+    }
+    if !total_is_named {
+        if is_told_by_turn {
+            return 1
+        }
+        return 2
+    }
+    if is_source_behind || is_below {
+        return 3
+    }
+    return 4
+}
+
+/// `SessionCount::of_branch`: `is_source_behind` propagation.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_behind || is_source_behind)
+pub fn usage_session_branch_source_behind(is_behind: bool, is_source_behind: bool) bool {
+    return is_behind || is_source_behind
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 13. message_files.rs (FL-1..FL-14)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `message_files.rs::picture_extension`: `0=None, 1=png, 2=jpg, 3=gif, 4=webp`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn message_file_picture_ext_tag(media_type: []u8) u8 {
+    if b16_eq_bytes(media_type, "image/png".bytes()) {
+        return 1
+    }
+    if b16_eq_bytes(media_type, "image/jpeg".bytes()) {
+        return 2
+    }
+    if b16_eq_bytes(media_type, "image/gif".bytes()) {
+        return 3
+    }
+    if b16_eq_bytes(media_type, "image/webp".bytes()) {
+        return 4
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b16_is_utf8_cont(b: u8) bool {
+    return b >= 128 && b <= 191
+}
+
+/// Strict RFC 3629 UTF-8 + non-NUL validator (exact match for `!contents.contains(&0) && from_utf8().is_ok()`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b16_is_valid_utf8_no_nul(buf: []u8) bool {
+    let n: usize = buf.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b0: u8 = buf[i]
+        if b0 == 0 {
+            return false
+        }
+        if b0 < 128 {
+            i += 1
+            continue
+        }
+        if b0 >= 194 && b0 <= 223 {
+            if n - i < 2 || !b16_is_utf8_cont(buf[i + 1]) {
+                return false
+            }
+            i += 2
+            continue
+        }
+        if b0 == 224 {
+            if n - i < 3 || buf[i + 1] < 160 || buf[i + 1] > 191 || !b16_is_utf8_cont(buf[i + 2]) {
+                return false
+            }
+            i += 3
+            continue
+        }
+        if (b0 >= 225 && b0 <= 236) || b0 == 238 || b0 == 239 {
+            if n - i < 3 || !b16_is_utf8_cont(buf[i + 1]) || !b16_is_utf8_cont(buf[i + 2]) {
+                return false
+            }
+            i += 3
+            continue
+        }
+        if b0 == 237 {
+            if n - i < 3 || buf[i + 1] < 128 || buf[i + 1] > 159 || !b16_is_utf8_cont(buf[i + 2]) {
+                return false
+            }
+            i += 3
+            continue
+        }
+        if b0 == 240 {
+            if (
+                n - i < 4
+                || buf[i + 1] < 144
+                || buf[i + 1] > 191
+                || !b16_is_utf8_cont(buf[i + 2])
+                || !b16_is_utf8_cont(buf[i + 3])
+            ) {
+                return false
+            }
+            i += 4
+            continue
+        }
+        if b0 >= 241 && b0 <= 243 {
+            if (
+                n - i < 4
+                || !b16_is_utf8_cont(buf[i + 1])
+                || !b16_is_utf8_cont(buf[i + 2])
+                || !b16_is_utf8_cont(buf[i + 3])
+            ) {
+                return false
+            }
+            i += 4
+            continue
+        }
+        if b0 == 244 {
+            if (
+                n - i < 4
+                || buf[i + 1] < 128
+                || buf[i + 1] > 143
+                || !b16_is_utf8_cont(buf[i + 2])
+                || !b16_is_utf8_cont(buf[i + 3])
+            ) {
+                return false
+            }
+            i += 4
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+/// Exact content-sniffing classifier matching `message_files.rs::media_type_of`:
+///   `0=image/png, 1=image/jpeg, 2=image/gif, 3=image/webp, 4=application/pdf,
+///    5=text/plain, 6=application/octet-stream`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+pub fn message_file_media_type_of(contents: []u8) u8 {
+    let n: usize = contents.len()
+    if (
+        n >= 8
+        && contents[0] == 137
+        && contents[1] == 80
+        && contents[2] == 78
+        && contents[3] == 71
+        && contents[4] == 13
+        && contents[5] == 10
+        && contents[6] == 26
+        && contents[7] == 10
+    ) {
+        return 0
+    }
+    if n >= 3 && contents[0] == 255 && contents[1] == 216 && contents[2] == 255 {
+        return 1
+    }
+    if (
+        n >= 6
+        && contents[0] == 71
+        && contents[1] == 73
+        && contents[2] == 70
+        && contents[3] == 56
+        && (contents[4] == 55 || contents[4] == 57)
+        && contents[5] == 97
+    ) {
+        return 2
+    }
+    if (
+        n >= 12
+        && contents[0] == 82
+        && contents[1] == 73
+        && contents[2] == 70
+        && contents[3] == 70
+        && contents[8] == 87
+        && contents[9] == 69
+        && contents[10] == 66
+        && contents[11] == 80
+    ) {
+        return 3
+    }
+    if (
+        n >= 5
+        && contents[0] == 37
+        && contents[1] == 80
+        && contents[2] == 68
+        && contents[3] == 70
+        && contents[4] == 45
+    ) {
+        return 4
+    }
+    if b16_is_valid_utf8_no_nul(contents) {
+        return 5
+    }
+    return 6
+}
+
+/// Exact match of `message_files.rs::is_unseen` (Unicode Cc controls + bidi/invisible).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn message_file_is_unseen_cp(cp: u32) bool {
+    return (
+        cp <= 31
+        || (cp >= 127 && cp <= 159)
+        || cp == 8203
+        || cp == 8206
+        || cp == 8207
+        || cp == 65279
+        || (cp >= 8232 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8303)
+    )
+}
+
+/// `message_files.rs::extension_of` plain-extension guard (`1..=10` ASCII alnum bytes).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (ext.len() == 0 || ext.len() > 10) ==> !result
+pub fn message_file_is_plain_ext(ext: []u8) bool {
+    let n: usize = ext.len()
+    if n == 0 || n > 10 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if !b16_is_alnum(ext[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `message_files.rs::size_text` bucket: `0=B (<1024), 1=KB (<1MiB), 2=MB (>=1MiB), 255=Err`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_val.len() < 1 ==> result == 255
+//@ ensures out_val.len() >= 1 ==> result <= 2
+pub fn message_file_size_bucket(bytes: u64, out_val: mut []u64) u8 {
+    if out_val.len() < 1 {
+        return 255
+    }
+    if bytes < 1024 {
+        out_val[0] = bytes
+        return 0
+    }
+    if bytes < 1048576 {
+        out_val[0] = bytes / 1024
+        return 1
+    }
+    out_val[0] = bytes
+    return 2
+}
+
+/// `message_files.rs::listed`: true iff a rendered file line fits in `room_left`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> line_chars <= room_left
+pub fn message_file_fits_retold_room(line_chars: usize, room_left: usize) bool {
+    return line_chars <= room_left
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 14. bug_reports/text.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `bug_report_text`: `"time"` when `case_count == 1`, else `"times"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> case_count == 1
+pub fn bug_report_cases_is_singular(case_count: usize) bool {
+    return case_count == 1
+}
+
+/// `BugStanding` tag validity (`0=New, 1=Confirmed, 2=InWork, 3=Fixed, 4=NotABug`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> standing_tag <= 4
+pub fn bug_report_standing_tag_valid(standing_tag: u8) bool {
+    return standing_tag <= 4
+}
+
+/// `fact_lines` `runs_with` mode: `0=None, 1=ProviderOnly, 2=ModelOnly, 3=Both`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (!has_provider && !has_model) ==> result == 0
+//@ ensures (has_provider && has_model) ==> result == 3
+pub fn bug_report_runs_with_mode(has_provider: bool, has_model: bool) u8 {
+    if has_provider && has_model {
+        return 3
+    }
+    if has_provider {
+        return 1
+    }
+    if has_model {
+        return 2
+    }
+    return 0
+}
+
+/// `name_of` author classifier: `0=Person, 1=CommandLine, 2=Agent, 255=Invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures author_tag <= 2 ==> result == author_tag
+//@ ensures author_tag > 2 ==> result == 255
+pub fn bug_report_author_kind(author_tag: u8) u8 {
+    if author_tag <= 2 {
+        return author_tag
+    }
+    return 255
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 15. notices/limits.rs (US-69)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B16_SAME_RESET_MS: u64 = 1800000
+
+/// `QuotaWindow::key`: uses stable `window_id` iff present and non-empty.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_window_id && window_id_len > 0)
+pub fn notice_limit_key_uses_window_id(has_window_id: bool, window_id_len: usize) bool {
+    return has_window_id && window_id_len > 0
+}
+
+/// `ToldLimit::after` `is_over` rule (`SAME_RESET_MS = 30 * 60_000`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_then ==> !result
+//@ ensures (has_then && !has_now) ==> (result <==> then_ms <= read_at_ms)
+pub fn notice_limit_is_over(
+    has_then: bool,
+    then_ms: u64,
+    has_now: bool,
+    now_ms: u64,
+    read_at_ms: u64,
+) bool {
+    if !has_then {
+        return false
+    }
+    if has_now {
+        return b16_abs_diff_u64(then_ms, now_ms) > B16_SAME_RESET_MS
+    }
+    return then_ms <= read_at_ms
+}
+
+/// `ToldLimit::after` percent update: keeps `prev_percent` when a reset timestamp exists,
+/// else clamps down to `fall_cap_percent` (`(window.used_percent + 10.0) as u8`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_reset ==> result == prev_percent
+//@ ensures (!has_reset && prev_percent <= fall_cap_percent) ==> result == prev_percent
+//@ ensures (!has_reset && prev_percent > fall_cap_percent) ==> result == fall_cap_percent
+pub fn notice_limit_adjusted_percent(has_reset: bool, prev_percent: u8, fall_cap_percent: u8) u8 {
+    if has_reset || prev_percent <= fall_cap_percent {
+        return prev_percent
+    }
+    return fall_cap_percent
+}
+
+/// `passed_limit_among`: returns highest chosen threshold `p <= used_percent` strictly above
+/// `told_percent` (when `has_told`), or `255` when none applies.
+/// Note: threshold percents are `1..=100` (`255` sentinel is reserved for `None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures chosen.len() == 0 ==> result == 255
+pub fn notice_limit_passed_highest(
+    chosen: []u8,
+    used_percent: f64,
+    has_told: bool,
+    told_percent: u8,
+) u8 {
+    let n: usize = chosen.len()
+    if n == 0 {
+        return 255
+    }
+    var found: bool = false
+    var best: u8 = 0
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let p: u8 = chosen[i]
+        if p < 255 && f64(p) <= used_percent {
+            if !found || p > best {
+                found = true
+                best = p
+            }
+        }
+        i += 1
+    }
+    if !found {
+        return 255
+    }
+    if has_told && best <= told_percent {
+        return 255
+    }
+    return best
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 16. assistant/mod.rs (AG-15, AG-17, AG-122, AG-127, AG-225)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B16_PAUSE_OF_NEW_DAY_MS: u64 = 14400000
+
+/// AG-17 `assistant::goes_on`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_running ==> result
+//@ ensures !has_last_said ==> result
+pub fn assistant_goes_on(
+    has_last_said: bool,
+    last_said_ms: u64,
+    is_running: bool,
+    now_ms: u64,
+    day_start_ms: u64,
+) bool {
+    if is_running || !has_last_said {
+        return true
+    }
+    return (
+        last_said_ms >= day_start_ms
+        || b16_sat_sub_u64(now_ms, last_said_ms) < B16_PAUSE_OF_NEW_DAY_MS
+    )
+}
+
+/// AG-122 `assistant::needs_consent` (`kind_tag: 0=PersonalAssistant`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (kind_tag == 0 && !starts_without_asking)
+pub fn assistant_needs_consent(kind_tag: u8, starts_without_asking: bool) bool {
+    return kind_tag == 0 && !starts_without_asking
+}
+
+/// AG-15/AG-127/AG-225 `assistant::check_settings_of_kind`:
+///   `kind_tag`: `0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral`.
+///   `memory_mode_tag` (`parse_memory_mode`): `0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`.
+///   returns: `0=Ok, 1=StartsWithoutAskingOnlyAssistant, 2=GivesTasksOnlyAssistant,
+///             3=AboutStandingOnlyAssistant, 4=MemoryAskOnlyAssistant,
+///             5=AssistantNoMemoryRead, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5 || result == 255
+//@ ensures (kind_tag > 3 || memory_mode_tag > 4) ==> result == 255
+pub fn assistant_check_settings_of_kind(
+    kind_tag: u8,
+    starts_without_asking: bool,
+    gives_tasks_without_asking: bool,
+    has_about: bool,
+    has_standing: bool,
+    memory_mode_tag: u8,
+) u8 {
+    if kind_tag > 3 || memory_mode_tag > 4 {
+        return 255
+    }
+    let is_assistant: bool = kind_tag == 0
+    if starts_without_asking && !is_assistant {
+        return 1
+    }
+    if gives_tasks_without_asking && !is_assistant {
+        return 2
+    }
+    if (has_about || has_standing) && !is_assistant {
+        return 3
+    }
+    if memory_mode_tag == 2 && !is_assistant {
+        return 4
+    }
+    if memory_mode_tag == 3 && is_assistant {
+        return 5
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 17. roles/search.rs (AG-114, AG-247, AG-249)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Byte offset after repeatedly stripping leading `"role-"` (exact `trim_start_matches("role-")`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= role_id.len()
+pub fn role_search_strip_prefix_offset(role_id: []u8) usize {
+    let n: usize = role_id.len()
+    var off: usize = 0
+    //@ invariant off <= n
+    //@ decreases n - off
+    for n - off >= 5 {
+        if (
+            role_id[off] == 114
+            && role_id[off + 1] == 111
+            && role_id[off + 2] == 108
+            && role_id[off + 3] == 101
+            && role_id[off + 4] == 45
+        ) {
+            off += 5
+        } else {
+            break
+        }
+    }
+    return off
+}
+
+/// AG-247 `search_roles` comparator matching `Reverse((is_name, in_words, is_own, words, words_in_name))`.
+/// Returns `-1` (a before b), `0` (tie), `1` (b before a).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= -1 && result <= 1
+//@ ensures (a_is_name && !b_is_name) ==> result == -1
+//@ ensures (!a_is_name && b_is_name) ==> result == 1
+pub fn role_search_compare_rank(
+    a_is_name: bool,
+    a_in_words: bool,
+    a_is_own: bool,
+    a_words: usize,
+    a_words_in_name: usize,
+    b_is_name: bool,
+    b_in_words: bool,
+    b_is_own: bool,
+    b_words: usize,
+    b_words_in_name: usize,
+) i8 {
+    if a_is_name && !b_is_name {
+        return -1
+    }
+    if !a_is_name && b_is_name {
+        return 1
+    }
+    if a_in_words && !b_in_words {
+        return -1
+    }
+    if !a_in_words && b_in_words {
+        return 1
+    }
+    if a_is_own && !b_is_own {
+        return -1
+    }
+    if !a_is_own && b_is_own {
+        return 1
+    }
+    if a_words > b_words {
+        return -1
+    }
+    if a_words < b_words {
+        return 1
+    }
+    if a_words_in_name > b_words_in_name {
+        return -1
+    }
+    if a_words_in_name < b_words_in_name {
+        return 1
+    }
+    return 0
+}
+
+/// `search_roles` candidate filter after counting matched query words.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (matched_words > 0 && (!any_full_match || matched_words == wanted_len))
+pub fn role_search_retain_candidate(
+    any_full_match: bool,
+    matched_words: usize,
+    wanted_len: usize,
+) bool {
+    return matched_words > 0 && (!any_full_match || matched_words == wanted_len)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 18. ideas/search.rs (V-1)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `IdeaFilter::accepts`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((!has_state_filter || state_matches) && (!has_tag_filter || tag_matches) && (!has_query_filter || query_matches))
+pub fn idea_filter_accepts(
+    has_state_filter: bool,
+    state_matches: bool,
+    has_tag_filter: bool,
+    tag_matches: bool,
+    has_query_filter: bool,
+    query_matches: bool,
+) bool {
+    return (
+        (!has_state_filter || state_matches)
+        && (!has_tag_filter || tag_matches)
+        && (!has_query_filter || query_matches)
+    )
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 19. attention.rs (A-1..A-10, S-31, AG-82, AG-151)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> !(waits_for_person || is_working || waits_for_agent || has_unseen_result || waits_for_verdict)
+pub fn attention_is_at_rest(
+    waits_for_person: bool,
+    is_working: bool,
+    waits_for_agent: bool,
+    has_unseen_result: bool,
+    waits_for_verdict: bool,
+) bool {
+    return (
+        !(
+            waits_for_person
+            || is_working
+            || waits_for_agent
+            || has_unseen_result
+            || waits_for_verdict
+        )
+    )
+}
+
+/// `AttentionBucket` tags: `0=NeedsInput, 1=ToReview, 2=Working, 3=WaitingOnAgent,
+/// 4=Available, 5=Parked, 6=Inactive`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures waits_for_person ==> result == 0
+//@ ensures (!waits_for_person && is_working) ==> result == 2
+//@ ensures (!waits_for_person && !is_working && session_ended) ==> result == 6
+pub fn attention_bucket(
+    waits_for_person: bool,
+    is_working: bool,
+    waits_for_agent: bool,
+    has_unseen_result: bool,
+    waits_for_verdict: bool,
+    is_parked: bool,
+    session_ended: bool,
+    has_worked: bool,
+) u8 {
+    if waits_for_person {
+        return 0
+    }
+    if is_working {
+        return 2
+    }
+    if session_ended {
+        return 6
+    }
+    if is_parked {
+        return 5
+    }
+    if waits_for_agent {
+        return 3
+    }
+    if has_unseen_result {
+        return 1
+    }
+    if waits_for_verdict {
+        return 3
+    }
+    if has_worked {
+        return 4
+    }
+    return 6
+}
+
+/// S-31 `ConversationChoice::opens`: `0=None, 1=AsksIn, 2=CurrentUnseen, 3=FirstUnseen, 4=Current`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures has_asks_in ==> result == 1
+pub fn attention_conversation_opens_slot(
+    has_asks_in: bool,
+    current_is_unseen: bool,
+    has_any_unseen: bool,
+    has_current: bool,
+) u8 {
+    if has_asks_in {
+        return 1
+    }
+    if current_is_unseen {
+        return 2
+    }
+    if has_any_unseen {
+        return 3
+    }
+    if has_current {
+        return 4
+    }
+    return 0
+}
+
+/// AG-82 `attention::run_bucket`: `team_run_state_tag` (`0=Running..6=UnknownAfterRestart`) ->
+/// `AttentionBucket` (`0..=6`, invalid `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+//@ ensures team_run_state_tag > 6 ==> result == 255
+pub fn attention_run_bucket(team_run_state_tag: u8, is_asking: bool, seen: bool) u8 {
+    if team_run_state_tag > 6 {
+        return 255
+    }
+    if team_run_state_tag == 0 {
+        if is_asking {
+            return 0
+        }
+        return 2
+    }
+    if (
+        team_run_state_tag == 1
+        || team_run_state_tag == 2
+        || team_run_state_tag == 3
+        || team_run_state_tag == 6
+    ) {
+        return 0
+    }
+    if team_run_state_tag == 4 && !seen {
+        return 1
+    }
+    return 6
+}
+
+/// A-5 `refuse_putting_aside`: `0=Allowed, 1=Coordinator, 2=HasQuestion, 3=IsWorking,
+/// 4=SessionEnded, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+//@ ensures kind_tag > 3 ==> result == 255
+//@ ensures kind_tag == 1 ==> result == 1
+pub fn attention_refuse_putting_aside(
+    kind_tag: u8,
+    waits_for_person: bool,
+    is_working: bool,
+    session_ended: bool,
+) u8 {
+    if kind_tag > 3 {
+        return 255
+    }
+    if kind_tag == 1 {
+        return 1
+    }
+    if waits_for_person {
+        return 2
+    }
+    if is_working {
+        return 3
+    }
+    if session_ended {
+        return 4
+    }
+    return 0
+}
+
+/// AG-151 `refuse_ending`: `0=Allowed, 1=InTeamRun, 2=NotWorkedYet, 3=AlreadyEnded`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures in_team_run ==> result == 1
+pub fn attention_refuse_ending(in_team_run: bool, has_worked: bool, session_ended: bool) u8 {
+    if in_team_run {
+        return 1
+    }
+    if !has_worked {
+        return 2
+    }
+    if session_ended {
+        return 3
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 20. wake_holds.rs (E-2, S-41)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `WakeHold` tags: `0=ProjectPaused, 1=AssistantOff, 2=AgentBusy, 3=TicketBusy,
+/// 4=FolderInSetup, 5=HandoffInProgress, 6=SessionEnded, 7=LastTurnUnfinished,
+/// 8=StepStopped, 9=ChainLimitReached`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (hold_tag == 6 || hold_tag == 7 || hold_tag == 8)
+pub fn wake_hold_yields_to_force(hold_tag: u8) bool {
+    return hold_tag == 6 || hold_tag == 7 || hold_tag == 8
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (hold_tag == 1 || hold_tag == 6 || hold_tag == 7 || hold_tag == 8 || hold_tag == 9)
+pub fn wake_hold_needs_person(hold_tag: u8) bool {
+    return hold_tag == 1 || hold_tag == 6 || hold_tag == 7 || hold_tag == 8 || hold_tag == 9
+}
+
+/// E-2 `WakeGate::holds_what_follows`: `exec_state_tag` (`0=Starting, 1=Running, 2=Completed,
+/// 3=Cancelled, 4=Failed, 5=UnknownOutcome, 6=RateLimited`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_last_outcome ==> !result
+//@ ensures (has_last_outcome && (exec_state_tag == 2 || exec_state_tag == 6)) ==> !result
+//@ ensures (has_last_outcome && exec_state_tag == 3) ==> (result <==> stopped_by_person)
+pub fn wake_hold_holds_what_follows(
+    has_last_outcome: bool,
+    exec_state_tag: u8,
+    stopped_by_person: bool,
+) bool {
+    if !has_last_outcome {
+        return false
+    }
+    if exec_state_tag == 2 || exec_state_tag == 6 {
+        return false
+    }
+    if exec_state_tag == 3 {
+        return stopped_by_person
+    }
+    return true
+}
+
+/// `evaluate_wake_hold` returning `WakeHold` tag `1..=9`, or `255` (`None` — may start).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (result >= 1 && result <= 9) || result == 255
+//@ ensures assistant_off ==> result == 1
+pub fn wake_hold_evaluate(
+    assistant_off: bool,
+    agent_busy: bool,
+    ticket_busy: bool,
+    folder_in_setup: bool,
+    handoff_hold: bool,
+    session_ended: bool,
+    kept_answers: bool,
+    has_last_outcome: bool,
+    exec_state_tag: u8,
+    stopped_by_person: bool,
+    is_chained_origin: bool,
+    chained_turns: u32,
+    chained_turns_limit: u32,
+    forced: bool,
+) u8 {
+    if assistant_off {
+        return 1
+    }
+    if agent_busy {
+        return 2
+    }
+    if ticket_busy {
+        return 3
+    }
+    if folder_in_setup {
+        return 4
+    }
+    if handoff_hold {
+        return 5
+    }
+    if session_ended && !forced {
+        return 6
+    }
+    if kept_answers && !forced {
+        return 8
+    }
+    if (
+        wake_hold_holds_what_follows(has_last_outcome, exec_state_tag, stopped_by_person) && !forced
+    ) {
+        return 7
+    }
+    if is_chained_origin && chained_turns_limit > 0 && chained_turns >= chained_turns_limit {
+        return 9
+    }
+    return 255
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 21. telemetry/quota_refusals.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B16_QUOTA_REFUSAL_HOUR_MS: u64 = 3600000
+pub const B16_QUOTA_REFUSAL_LAST_RESET: u64 = 8639999999940000
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (at_ms > now_ms && at_ms <= B16_QUOTA_REFUSAL_LAST_RESET)
+pub fn quota_refusal_is_future_valid(at_ms: u64, now_ms: u64) bool {
+    return at_ms > now_ms && at_ms <= B16_QUOTA_REFUSAL_LAST_RESET
+}
+
+/// Resolves `resets_at` (seconds) or `retry_after` (seconds) into epoch ms (`out_ms[0]`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_ms.len() < 1 ==> !result
+pub fn quota_refusal_reset_from_fields(
+    has_resets_at: bool,
+    resets_at_secs: u64,
+    has_retry_after: bool,
+    retry_after_secs: u64,
+    now_ms: u64,
+    out_ms: mut []u64,
+) bool {
+    if out_ms.len() < 1 {
+        return false
+    }
+    if has_resets_at && resets_at_secs <= u64.MAX / 1000 {
+        let cand: u64 = resets_at_secs * 1000
+        if quota_refusal_is_future_valid(cand, now_ms) {
+            out_ms[0] = cand
+            return true
+        }
+    }
+    if has_retry_after && retry_after_secs <= u64.MAX / 1000 {
+        let delay: u64 = retry_after_secs * 1000
+        if now_ms <= u64.MAX - delay {
+            let cand: u64 = now_ms + delay
+            if quota_refusal_is_future_valid(cand, now_ms) {
+                out_ms[0] = cand
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// `now_ms.saturating_add(HOUR).min(LAST_RESET)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= B16_QUOTA_REFUSAL_LAST_RESET
+pub fn quota_refusal_fallback_ms(now_ms: u64) u64 {
+    let sum: u64 = sat_add_u64(now_ms, B16_QUOTA_REFUSAL_HOUR_MS)
+    if sum > B16_QUOTA_REFUSAL_LAST_RESET {
+        return B16_QUOTA_REFUSAL_LAST_RESET
+    }
+    return sum
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 22. teams/rights.rs (P-9, P-18, BW-13)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `StepRights::once_over`: only `Some(false)` (`1`) survives; `None` and `Some(true)` -> `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+//@ ensures result == 1 <==> (has_browser && !browser_open)
+pub fn team_step_rights_browser_once_over(has_browser: bool, browser_open: bool) u8 {
+    if has_browser && !browser_open {
+        return 1
+    }
+    return 0
+}
+
+/// `StepRights::joined` `WorkspaceEdit` overlay (`ToolPermission`: `0=Inherit, 1=Allow,
+/// 2=Deny, 3=LockedDeny`; `255=Unchanged/Absent`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+//@ ensures (read_only && has_own && own_perm_tag == 3) ==> result == 3
+//@ ensures (read_only && (!has_own || own_perm_tag != 3)) ==> result == 2
+pub fn team_step_rights_join_workspace_edit(read_only: bool, has_own: bool, own_perm_tag: u8) u8 {
+    if !read_only {
+        if has_own && own_perm_tag <= 3 {
+            return own_perm_tag
+        }
+        return 255
+    }
+    if has_own && own_perm_tag == 3 {
+        return 3
+    }
+    return 2
+}
+
+/// `StepRights::joined` `Browser` overlay (`0=Inherit, 1=Allow, 2=Deny, 3=LockedDeny, 255=Absent`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+pub fn team_step_rights_join_browser(
+    has_step_browser: bool,
+    step_browser_open: bool,
+    has_own: bool,
+    own_perm_tag: u8,
+) u8 {
+    if !has_step_browser {
+        if has_own && own_perm_tag <= 3 {
+            return own_perm_tag
+        }
+        return 255
+    }
+    var cur: u8 = 0
+    if has_own && own_perm_tag <= 3 {
+        cur = own_perm_tag
+    }
+    if cur == 0 {
+        if step_browser_open {
+            return 1
+        }
+        return 2
+    }
+    return cur
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 23. leftovers.rs (AG-295, AG-296)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `PermanentAgent::goes_before`: `worked_at_ms` descending (`Some` > `None`), then
+/// `(created_at_ms, agent_id)` ascending.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (a_has_worked && !b_has_worked) ==> result
+//@ ensures (!a_has_worked && b_has_worked) ==> !result
+pub fn leftover_agent_goes_before(
+    a_has_worked: bool,
+    a_worked_ms: u64,
+    a_created_ms: u64,
+    b_has_worked: bool,
+    b_worked_ms: u64,
+    b_created_ms: u64,
+    a_id_lt_b_id: bool,
+) bool {
+    if a_has_worked && !b_has_worked {
+        return true
+    }
+    if !a_has_worked && b_has_worked {
+        return false
+    }
+    if a_has_worked && b_has_worked && a_worked_ms != b_worked_ms {
+        return a_worked_ms > b_worked_ms
+    }
+    if a_created_ms != b_created_ms {
+        return a_created_ms < b_created_ms
+    }
+    return a_id_lt_b_id
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 24. send_guard.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `SendLimits::since`: `now_ms.saturating_sub(max(window_ms, repeat_ms))`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= now_ms
+pub fn send_guard_since_ms(window_ms: u64, repeat_ms: u64, now_ms: u64) u64 {
+    var span: u64 = repeat_ms
+    if window_ms > span {
+        span = window_ms
+    }
+    return b16_sat_sub_u64(now_ms, span)
+}
+
+/// `send_guard::check_send` verdict (`usize`-safe):
+///   `0=Allowed, 1=DuplicateMessage, 2=SenderRateLimit, 3=PairRateLimit`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures has_recent_duplicate ==> result == 1
+//@ ensures (!has_recent_duplicate && sender_recent_count >= per_sender) ==> result == 2
+//@ ensures (!has_recent_duplicate && sender_recent_count < per_sender && pair_recent_count >= per_pair) ==> result == 3
+//@ ensures result == 0 <==> (!has_recent_duplicate && sender_recent_count < per_sender && pair_recent_count < per_pair)
+pub fn send_guard_evaluate(
+    has_recent_duplicate: bool,
+    sender_recent_count: usize,
+    per_sender: usize,
+    pair_recent_count: usize,
+    per_pair: usize,
+) u8 {
+    if has_recent_duplicate {
+        return 1
+    }
+    if sender_recent_count >= per_sender {
+        return 2
+    }
+    if pair_recent_count >= per_pair {
+        return 3
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 25. talk.rs (AG-312)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b16_parse_u64_ascii(s: []u8) ?u64 {
+    let n: usize = s.len()
+    if n == 0 {
+        return null
+    }
+    var i: usize = 0
+    if s[0] == 43 {
+        i = 1
+        if i >= n {
+            return null
+        }
+    }
+    var acc: u64 = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = s[i]
+        if !b16_is_digit(b) {
+            return null
+        }
+        let d: u64 = u64(b - 48)
+        if acc > (u64.MAX - d) / 10 {
+            return null
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    return acc
+}
+
+/// AG-312 `ReadFrom::from_str` (`"seq"` or `"seq:chars"`).
+/// Writes `out_seq[0] = seq` and `out_chars[0] = chars`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_seq.len() < 1 || out_chars.len() < 1) ==> !result
+pub fn talk_parse_read_from(text: []u8, out_seq: mut []u64, out_chars: mut []usize) bool {
+    if out_seq.len() < 1 || out_chars.len() < 1 {
+        return false
+    }
+    let n: usize = text.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b16_is_ascii_ws(text[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b16_is_ascii_ws(text[hi - 1]) {
+        hi -= 1
+    }
+    if lo == hi {
+        return false
+    }
+    var colon: usize = hi
+    var k: usize = lo
+    //@ invariant lo <= k && k <= hi && lo <= colon && colon <= hi
+    //@ decreases hi - k
+    for k < hi {
+        if text[k] == 58 {
+            colon = k
+            break
+        }
+        k += 1
+    }
+    let seq_opt: ?u64 = b16_parse_u64_ascii(text[lo..<colon])
+    if seq_opt == null {
+        return false
+    }
+    if colon == hi {
+        out_seq[0] = seq_opt
+        out_chars[0] = 0
+        return true
+    }
+    let chars_opt: ?u64 = b16_parse_u64_ascii(text[(colon + 1)..<hi])
+    if chars_opt == null {
+        return false
+    }
+    if chars_opt > u64(usize.MAX) {
+        return false
+    }
+    out_seq[0] = seq_opt
+    out_chars[0] = usize(chars_opt)
+    return true
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 26. triggers/rules.rs (CM-64/65/79/80, A03, B-6/B-7, T-1, T-27)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `triggers/rules.rs::parse_hhmm`: writes minute of day (`0..=1439`) into `out_minute[0]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_minute.len() < 1 || value.len() != 5) ==> !result
+pub fn trigger_parse_hhmm(value: []u8, out_minute: mut []u32) bool {
+    if out_minute.len() < 1 {
+        return false
+    }
+    let parsed: civil_time::ParsedClockTime = civil_time::parse_hhmm_trimmed(value)
+    if !parsed.ok {
+        return false
+    }
+    out_minute[0] = parsed.hour * 60 + parsed.minute
+    return true
+}
+
+/// CM-64/65/79/80 `webhook_secret_allowed_for_scope`:
+///   `trigger_scope_tag`: `0=Project, 1=Global`
+///   `secret_scope_tag`: `0=Global, 1=Project`
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (trigger_scope_tag > 1 || secret_scope_tag > 1) ==> !result
+//@ ensures (trigger_scope_tag == 1 && has_trigger_project) ==> !result
+//@ ensures (trigger_scope_tag == 0 && !has_trigger_project) ==> !result
+pub fn trigger_webhook_secret_allowed(
+    trigger_scope_tag: u8,
+    has_trigger_project: bool,
+    trigger_project: []u8,
+    secret_scope_tag: u8,
+    has_secret_scope_id: bool,
+    secret_scope_id: []u8,
+) bool {
+    if trigger_scope_tag == 1 && !has_trigger_project {
+        return secret_scope_tag == 0 && !has_secret_scope_id
+    }
+    if trigger_scope_tag == 0 && has_trigger_project {
+        if secret_scope_tag == 0 {
+            return !has_secret_scope_id
+        }
+        if secret_scope_tag == 1 {
+            return has_secret_scope_id && b16_eq_bytes(secret_scope_id, trigger_project)
+        }
+    }
+    return false
+}
+
+/// A03 / B-6 / B-7 `refuse_restricted_non_agent`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (restriction_enabled && !is_for_assistant && (has_target_team || has_board_action))
+pub fn trigger_refuse_restricted_non_agent(
+    restriction_enabled: bool,
+    is_for_assistant: bool,
+    has_target_team: bool,
+    has_board_action: bool,
+) bool {
+    return restriction_enabled && !is_for_assistant && (has_target_team || has_board_action)
+}
+
+/// T-1 `refuse_run_by_assistant`:
+///   `0=Allowed, 1=NoNewChatWithoutAgent, 2=AssistantNoRestriction, 3=AssistantNoModelOverride`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (is_new_chat_exec && is_global_scope) ==> result == 1
+pub fn trigger_refuse_run_by_assistant(
+    is_global_scope: bool,
+    is_new_chat_exec: bool,
+    is_for_assistant: bool,
+    restriction_enabled: bool,
+    has_model_override: bool,
+) u8 {
+    if is_new_chat_exec && is_global_scope {
+        return 1
+    }
+    if !is_for_assistant {
+        return 0
+    }
+    if restriction_enabled {
+        return 2
+    }
+    if has_model_override {
+        return 3
+    }
+    return 0
+}
+
+/// `validate_trigger_definition` + T-27 `validate_auto_close`:
+///   `0=Ok, 1=BadResetHours (1..=168), 2=BadPauseFailures (<=20),
+///    3=BadAutoCloseMinutes (<=10080), 4=AutoCloseNeedsTargetRole`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn trigger_validate_limits_bounds(
+    reset_hours: u32,
+    pause_after_failures: u32,
+    auto_close_idle_minutes: u32,
+    has_target_role: bool,
+) u8 {
+    if reset_hours < 1 || reset_hours > 168 {
+        return 1
+    }
+    if pause_after_failures > 20 {
+        return 2
+    }
+    if auto_close_idle_minutes > 10080 {
+        return 3
+    }
+    if auto_close_idle_minutes > 0 && !has_target_role {
+        return 4
+    }
+    return 0
+}
+
+/// `validate_webhook` numeric bounds: `0=Ok, 1=BadReplayWindow (60..=3600), 2=BadCoalesce (>3600000)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn trigger_validate_webhook_bounds(replay_window_secs: u32, coalesce_ms: u64) u8 {
+    if replay_window_secs < 60 || replay_window_secs > 3600 {
+        return 1
+    }
+    if coalesce_ms > 3600000 {
+        return 2
+    }
+    return 0
+}
+
+/// `validate_quota` bounds: `0=Ok, 1=EmptyProvider, 2=BadLeadMinutes (1..=720), 3=BadMinPercent (>100)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures provider_blank ==> result == 1
+pub fn trigger_validate_quota_bounds(
+    provider_blank: bool,
+    is_before_reset: bool,
+    lead_minutes: u32,
+    min_percent: u8,
+) u8 {
+    if provider_blank {
+        return 1
+    }
+    if is_before_reset && (lead_minutes < 1 || lead_minutes > 720) {
+        return 2
+    }
+    if min_percent > 100 {
+        return 3
+    }
+    return 0
+}

@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 18;
+pub const EXPECTED_ABI_VERSION: u32 = 19;
 
 mod ffi {
     use std::ffi::c_char;
@@ -1794,6 +1794,614 @@ mod ffi {
         pub fn aq_bridge_kept_out_contains_not_kept(value: *const u8, value_len: usize) -> bool;
         pub fn aq_bridge_kept_out_is_variable_field(name: *const u8, name_len: usize) -> bool;
         pub fn aq_bridge_kept_out_server_field_action(name: *const u8, name_len: usize) -> u8;
+
+        // Batch Kova-16 (ABI v19)
+        pub fn aq_bridge_agent_ticket_kind_allows_card(kind_tag: u8) -> bool;
+        pub fn aq_bridge_select_agent_ticket_source_for_kind(
+            kind_tag: u8,
+            has_unfinished_taken: bool,
+            has_turn: bool,
+            turn_is_running: bool,
+            turn_has_ticket: bool,
+            turn_with_another: bool,
+            has_made_for: bool,
+            made_for_with_another: bool,
+        ) -> u8;
+        pub fn aq_bridge_agent_ticket_part(in_review: bool, reviewer_matches_principal: bool)
+            -> u8;
+        pub fn aq_bridge_ids_prefixed_kind(id: *const u8, id_len: usize) -> u8;
+        pub fn aq_bridge_ids_is_uuid_shape(s: *const u8, s_len: usize) -> bool;
+        pub fn aq_bridge_ids_has_prefixed_uuid(
+            id: *const u8,
+            id_len: usize,
+            prefix: *const u8,
+            prefix_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_lifecycle_is_at_work(
+            active_executions: usize,
+            queued_tasks: usize,
+            running_commands: usize,
+        ) -> bool;
+        pub fn aq_bridge_lifecycle_has_pending_work(
+            active_executions: usize,
+            queued_tasks: usize,
+            running_commands: usize,
+            pending_decisions: usize,
+        ) -> bool;
+        pub fn aq_bridge_lifecycle_is_heard_at_work(
+            active_executions: usize,
+            silent: usize,
+            queued_tasks: usize,
+            epics_in_work: usize,
+            running_commands: usize,
+        ) -> bool;
+        pub fn aq_bridge_lifecycle_client_is_alive(
+            connected: bool,
+            now_ms: u64,
+            last_seen_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_lifecycle_grace_deadline_ms(now_ms: u64, idle_grace_secs: u64) -> u64;
+        pub fn aq_bridge_lifecycle_should_start_grace(
+            clients_empty: bool,
+            background_mode: bool,
+            phase_tag: u8,
+        ) -> bool;
+        pub fn aq_bridge_lifecycle_request_stop_allowed(
+            has_pending_work: bool,
+            confirm_active: bool,
+        ) -> bool;
+        pub fn aq_bridge_lifecycle_tick_eval(
+            phase_tag: u8,
+            clients_empty: bool,
+            background_mode: bool,
+            has_deadline: bool,
+            deadline_ms: u64,
+            now_ms: u64,
+            idle_grace_secs: u64,
+            active_executions: usize,
+            queued_tasks: usize,
+            running_commands: usize,
+            out_u8: *mut u8,
+            out_u8_len: usize,
+            out_deadline_ms: *mut u64,
+            out_deadline_ms_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_scope_kind_from_str(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_scope_ref_parse_valid(kind_tag: u8, trimmed_id_len: usize) -> bool;
+        pub fn aq_bridge_scope_chain_entry_matches(
+            entry_kind: u8,
+            query_kind: u8,
+            ids_equal: bool,
+        ) -> bool;
+        pub fn aq_bridge_scope_folder_step_verdict(
+            path_len: usize,
+            in_path: bool,
+            exists: bool,
+        ) -> u8;
+        pub fn aq_bridge_scope_folder_walk_check(
+            start_idx: usize,
+            parent_idx: *const usize,
+            parent_idx_len: usize,
+            has_parent: *const bool,
+            has_parent_len: usize,
+            node_exists: *const bool,
+            node_exists_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_decision_state_from_str(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_decision_state_is_open(state_tag: u8) -> bool;
+        pub fn aq_bridge_decision_kind_from_str(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_decision_reply_state(reply_tag: u8) -> u8;
+        pub fn aq_bridge_decision_reply_is_approve(
+            reply_tag: u8,
+            option_count: usize,
+            first_is_approve: bool,
+        ) -> bool;
+        pub fn aq_bridge_decision_check_reply(
+            kind_tag: u8,
+            multi_select: bool,
+            reply_tag: u8,
+            option_count: usize,
+            all_options_known: bool,
+            has_text: bool,
+        ) -> u8;
+        pub fn aq_bridge_question_batch_count_valid(count: usize) -> bool;
+        pub fn aq_bridge_question_check_spec(
+            prompt_nonempty: bool,
+            option_count: usize,
+            multi_select: bool,
+            recommended_count: usize,
+        ) -> u8;
+        pub fn aq_bridge_question_position_of_words_ascii(
+            text: *const u8,
+            text_len: usize,
+            words: *const u8,
+            words_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_delegation_side_of(
+            has_agent: bool,
+            is_issuer: bool,
+            is_assignee: bool,
+            state_tag: u8,
+        ) -> u8;
+        pub fn aq_bridge_delegation_check_step(
+            cur_state: u8,
+            side_tag: u8,
+            note_chars: usize,
+            has_next: bool,
+            next_state: u8,
+            has_note: bool,
+            has_blocked_on: bool,
+            has_result: bool,
+        ) -> u8;
+        pub fn aq_bridge_delegation_check_blocker(
+            kind_tag: u8,
+            has_ref: bool,
+            has_note: bool,
+            note_chars: usize,
+        ) -> u8;
+        pub fn aq_bridge_delegation_check_result_meta(
+            has_outcome: bool,
+            summary_blank: bool,
+            summary_chars: usize,
+            evidence_len: usize,
+            decisions_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_delegation_check_texts_meta(
+            title_blank: bool,
+            title_chars: usize,
+            brief_blank: bool,
+            brief_chars: usize,
+            criteria_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_delegation_moved_attempt_count(
+            cur_state: u8,
+            has_next: bool,
+            next_state: u8,
+            attempt_count: u32,
+        ) -> u32;
+        pub fn aq_bridge_delegation_moved_keeps_prev_result(
+            has_step_result: bool,
+            has_next: bool,
+            next_state: u8,
+        ) -> bool;
+        pub fn aq_bridge_hidden_value_min_chars_ok(trimmed_chars: usize) -> bool;
+        pub fn aq_bridge_hidden_value_cut_off_is_told(covered: usize, held_len: usize) -> bool;
+        pub fn aq_bridge_hidden_value_next_covered(at: usize, end: usize) -> usize;
+        pub fn aq_bridge_hidden_value_may_begin_at_single(
+            text: *const u8,
+            text_len: usize,
+            needle: *const u8,
+            needle_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_error_words_is_choice(words: *const u8, words_len: usize) -> bool;
+        pub fn aq_bridge_error_words_classify_said(trimmed: *const u8, trimmed_len: usize) -> u8;
+        pub fn aq_bridge_error_words_shape_fits(shape_chars: usize, word_chars: usize) -> bool;
+        pub fn aq_bridge_error_words_shortened_needs_ellipsis(
+            char_count: usize,
+            most: usize,
+        ) -> bool;
+        pub fn aq_bridge_error_words_quote_closer(cp: u32, in_word: bool) -> u32;
+        pub fn aq_bridge_error_words_is_home_usable(home_len: usize) -> bool;
+        pub fn aq_bridge_error_words_is_of_this_time_cp(cp: u32, is_unicode_numeric: bool) -> bool;
+        pub fn aq_bridge_pricing_match_from_str(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_pricing_asked_tokens(input: u64, cache_read: u64, cache_write: u64)
+            -> u64;
+        pub fn aq_bridge_pricing_total_tokens(
+            input: u64,
+            output: u64,
+            cache_read: u64,
+            cache_write: u64,
+            reasoning: u64,
+        ) -> u64;
+        pub fn aq_bridge_pricing_normalize_codex_input(
+            raw_input: u64,
+            cached_input: u64,
+            cache_write: u64,
+        ) -> u64;
+        pub fn aq_bridge_pricing_normalize_codex_output(
+            raw_output: u64,
+            reasoning_output: u64,
+        ) -> u64;
+        pub fn aq_bridge_pricing_strip_day_suffix_len(name: *const u8, name_len: usize) -> usize;
+        pub fn aq_bridge_pricing_strip_effort_suffix_len(name: *const u8, name_len: usize)
+            -> usize;
+        pub fn aq_bridge_pricing_compute_tier(
+            has_reported: bool,
+            reported_valid: bool,
+            has_row: bool,
+            has_long: bool,
+            above_tokens: u64,
+            asked_tokens: u64,
+            has_largest: bool,
+            largest_tokens: u64,
+        ) -> u8;
+        pub fn aq_bridge_quota_window_label_plan(
+            minutes: u64,
+            out_count: *mut u64,
+            out_count_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_quota_window_is_still_on(
+            has_reset: bool,
+            resets_at_ms: u64,
+            now_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_quota_window_duration_ms(
+            has_minutes: bool,
+            minutes: u64,
+            has_kind: bool,
+            kind_tag: u8,
+            out_ms: *mut u64,
+            out_ms_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_quota_window_start_ms(
+            has_start: bool,
+            starts_at_ms: u64,
+            has_reset: bool,
+            resets_at_ms: u64,
+            now_ms: u64,
+            has_dur: bool,
+            dur_ms: u64,
+            out_ms: *mut u64,
+            out_ms_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_quota_window_claude_family(text: *const u8, text_len: usize) -> u8;
+        pub fn aq_bridge_quota_window_refusal_rank(
+            needle: *const u8,
+            needle_len: usize,
+            has_group_id: bool,
+            group_id: *const u8,
+            group_id_len: usize,
+            has_scope: bool,
+            scope: *const u8,
+            scope_len: usize,
+            provider: *const u8,
+            provider_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_quota_window_plan_kind_rank(has_kind: bool, kind_tag: u8) -> u8;
+        pub fn aq_bridge_quota_window_compare_priority(
+            a_used_up: bool,
+            a_for_plan: bool,
+            a_pct_cmp_b: i8,
+            a_dur_ms: u64,
+            b_used_up: bool,
+            b_for_plan: bool,
+            b_dur_ms: u64,
+        ) -> i8;
+        pub fn aq_bridge_schedule_local_minute(
+            now_ms: u64,
+            offset_secs: i64,
+            out_u32: *mut u32,
+            out_u32_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_schedule_local_ms(now_ms: u64, offset_secs: i64) -> u64;
+        pub fn aq_bridge_schedule_following_minutes_run(
+            every: u32,
+            slot_ms: u64,
+            now_ms: u64,
+            out_ms: *mut u64,
+            out_ms_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_schedule_next_minutes_run(
+            every: u32,
+            after_ms: u64,
+            out_ms: *mut u64,
+            out_ms_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_schedule_runs_on_day_weekly(day: i64, weekday_mask: u8) -> bool;
+        pub fn aq_bridge_schedule_runs_on_day_monthly(day: i64, day_of_month: u8) -> bool;
+        pub fn aq_bridge_schedule_minute_floor_ms(at_ms: u64) -> u64;
+        pub fn aq_bridge_schedule_nearest_pick_before(
+            minute_ms: u64,
+            run_ms: u64,
+            has_later: bool,
+            later_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_usage_join_opt_u64(
+            mode: u8,
+            a_some: bool,
+            a: u64,
+            b_some: bool,
+            b: u64,
+            out_val: *mut u64,
+            out_val_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_usage_context_percent(
+            used_tokens: u64,
+            has_window: bool,
+            window_tokens: u64,
+            out_pct: *mut u64,
+            out_pct_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_usage_session_total_is_named(
+            t0_some: bool,
+            t0: u64,
+            t1_some: bool,
+            t1: u64,
+            t2_some: bool,
+            t2: u64,
+            t3_some: bool,
+            t3: u64,
+            has_cost: bool,
+            cost_pos: bool,
+        ) -> bool;
+        pub fn aq_bridge_usage_session_total_is_below_tokens(
+            cur_some: *const bool,
+            cur_some_len: usize,
+            cur: *const u64,
+            cur_len: usize,
+            last_some: *const bool,
+            last_some_len: usize,
+            last: *const u64,
+            last_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_usage_session_grown_slot(
+            last_some: bool,
+            last: u64,
+            total_named: bool,
+            charged_some: bool,
+            charged: u64,
+            now_some: bool,
+            now: u64,
+            out_val: *mut u64,
+            out_val_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_usage_session_charge_action(
+            has_session: bool,
+            total_is_named: bool,
+            is_told_by_turn: bool,
+            is_source_behind: bool,
+            is_below: bool,
+        ) -> u8;
+        pub fn aq_bridge_usage_session_branch_source_behind(
+            is_behind: bool,
+            is_source_behind: bool,
+        ) -> bool;
+        pub fn aq_bridge_message_file_picture_ext_tag(
+            media_type: *const u8,
+            media_type_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_message_file_media_type_of(contents: *const u8, contents_len: usize)
+            -> u8;
+        pub fn aq_bridge_message_file_is_unseen_cp(cp: u32) -> bool;
+        pub fn aq_bridge_message_file_is_plain_ext(ext: *const u8, ext_len: usize) -> bool;
+        pub fn aq_bridge_message_file_size_bucket(
+            bytes: u64,
+            out_val: *mut u64,
+            out_val_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_message_file_fits_retold_room(line_chars: usize, room_left: usize)
+            -> bool;
+        pub fn aq_bridge_bug_report_cases_is_singular(case_count: usize) -> bool;
+        pub fn aq_bridge_bug_report_standing_tag_valid(standing_tag: u8) -> bool;
+        pub fn aq_bridge_bug_report_runs_with_mode(has_provider: bool, has_model: bool) -> u8;
+        pub fn aq_bridge_bug_report_author_kind(author_tag: u8) -> u8;
+        pub fn aq_bridge_notice_limit_key_uses_window_id(
+            has_window_id: bool,
+            window_id_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_notice_limit_is_over(
+            has_then: bool,
+            then_ms: u64,
+            has_now: bool,
+            now_ms: u64,
+            read_at_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_notice_limit_adjusted_percent(
+            has_reset: bool,
+            prev_percent: u8,
+            fall_cap_percent: u8,
+        ) -> u8;
+        pub fn aq_bridge_notice_limit_passed_highest(
+            chosen: *const u8,
+            chosen_len: usize,
+            used_percent: f64,
+            has_told: bool,
+            told_percent: u8,
+        ) -> u8;
+        pub fn aq_bridge_assistant_goes_on(
+            has_last_said: bool,
+            last_said_ms: u64,
+            is_running: bool,
+            now_ms: u64,
+            day_start_ms: u64,
+        ) -> bool;
+        pub fn aq_bridge_assistant_needs_consent(kind_tag: u8, starts_without_asking: bool)
+            -> bool;
+        pub fn aq_bridge_assistant_check_settings_of_kind(
+            kind_tag: u8,
+            starts_without_asking: bool,
+            gives_tasks_without_asking: bool,
+            has_about: bool,
+            has_standing: bool,
+            memory_mode_tag: u8,
+        ) -> u8;
+        pub fn aq_bridge_role_search_strip_prefix_offset(
+            role_id: *const u8,
+            role_id_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_role_search_compare_rank(
+            a_is_name: bool,
+            a_in_words: bool,
+            a_is_own: bool,
+            a_words: usize,
+            a_words_in_name: usize,
+            b_is_name: bool,
+            b_in_words: bool,
+            b_is_own: bool,
+            b_words: usize,
+            b_words_in_name: usize,
+        ) -> i8;
+        pub fn aq_bridge_role_search_retain_candidate(
+            any_full_match: bool,
+            matched_words: usize,
+            wanted_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_idea_filter_accepts(
+            has_state_filter: bool,
+            state_matches: bool,
+            has_tag_filter: bool,
+            tag_matches: bool,
+            has_query_filter: bool,
+            query_matches: bool,
+        ) -> bool;
+        pub fn aq_bridge_attention_is_at_rest(
+            waits_for_person: bool,
+            is_working: bool,
+            waits_for_agent: bool,
+            has_unseen_result: bool,
+            waits_for_verdict: bool,
+        ) -> bool;
+        pub fn aq_bridge_attention_bucket(
+            waits_for_person: bool,
+            is_working: bool,
+            waits_for_agent: bool,
+            has_unseen_result: bool,
+            waits_for_verdict: bool,
+            is_parked: bool,
+            session_ended: bool,
+            has_worked: bool,
+        ) -> u8;
+        pub fn aq_bridge_attention_conversation_opens_slot(
+            has_asks_in: bool,
+            current_is_unseen: bool,
+            has_any_unseen: bool,
+            has_current: bool,
+        ) -> u8;
+        pub fn aq_bridge_attention_run_bucket(
+            team_run_state_tag: u8,
+            is_asking: bool,
+            seen: bool,
+        ) -> u8;
+        pub fn aq_bridge_attention_refuse_putting_aside(
+            kind_tag: u8,
+            waits_for_person: bool,
+            is_working: bool,
+            session_ended: bool,
+        ) -> u8;
+        pub fn aq_bridge_attention_refuse_ending(
+            in_team_run: bool,
+            has_worked: bool,
+            session_ended: bool,
+        ) -> u8;
+        pub fn aq_bridge_wake_hold_yields_to_force(hold_tag: u8) -> bool;
+        pub fn aq_bridge_wake_hold_needs_person(hold_tag: u8) -> bool;
+        pub fn aq_bridge_wake_hold_holds_what_follows(
+            has_last_outcome: bool,
+            exec_state_tag: u8,
+            stopped_by_person: bool,
+        ) -> bool;
+        pub fn aq_bridge_wake_hold_evaluate(
+            assistant_off: bool,
+            agent_busy: bool,
+            ticket_busy: bool,
+            folder_in_setup: bool,
+            handoff_hold: bool,
+            session_ended: bool,
+            kept_answers: bool,
+            has_last_outcome: bool,
+            exec_state_tag: u8,
+            stopped_by_person: bool,
+            is_chained_origin: bool,
+            chained_turns: u32,
+            chained_turns_limit: u32,
+            forced: bool,
+        ) -> u8;
+        pub fn aq_bridge_quota_refusal_is_future_valid(at_ms: u64, now_ms: u64) -> bool;
+        pub fn aq_bridge_quota_refusal_reset_from_fields(
+            has_resets_at: bool,
+            resets_at_secs: u64,
+            has_retry_after: bool,
+            retry_after_secs: u64,
+            now_ms: u64,
+            out_ms: *mut u64,
+            out_ms_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_quota_refusal_fallback_ms(now_ms: u64) -> u64;
+        pub fn aq_bridge_team_step_rights_browser_once_over(
+            has_browser: bool,
+            browser_open: bool,
+        ) -> u8;
+        pub fn aq_bridge_team_step_rights_join_workspace_edit(
+            read_only: bool,
+            has_own: bool,
+            own_perm_tag: u8,
+        ) -> u8;
+        pub fn aq_bridge_team_step_rights_join_browser(
+            has_step_browser: bool,
+            step_browser_open: bool,
+            has_own: bool,
+            own_perm_tag: u8,
+        ) -> u8;
+        pub fn aq_bridge_leftover_agent_goes_before(
+            a_has_worked: bool,
+            a_worked_ms: u64,
+            a_created_ms: u64,
+            b_has_worked: bool,
+            b_worked_ms: u64,
+            b_created_ms: u64,
+            a_id_lt_b_id: bool,
+        ) -> bool;
+        pub fn aq_bridge_send_guard_since_ms(window_ms: u64, repeat_ms: u64, now_ms: u64) -> u64;
+        pub fn aq_bridge_send_guard_evaluate(
+            has_recent_duplicate: bool,
+            sender_recent_count: usize,
+            per_sender: usize,
+            pair_recent_count: usize,
+            per_pair: usize,
+        ) -> u8;
+        pub fn aq_bridge_talk_parse_read_from(
+            text: *const u8,
+            text_len: usize,
+            out_seq: *mut u64,
+            out_seq_len: usize,
+            out_chars: *mut usize,
+            out_chars_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_trigger_parse_hhmm(
+            value: *const u8,
+            value_len: usize,
+            out_minute: *mut u32,
+            out_minute_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_trigger_webhook_secret_allowed(
+            trigger_scope_tag: u8,
+            has_trigger_project: bool,
+            trigger_project: *const u8,
+            trigger_project_len: usize,
+            secret_scope_tag: u8,
+            has_secret_scope_id: bool,
+            secret_scope_id: *const u8,
+            secret_scope_id_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_trigger_refuse_restricted_non_agent(
+            restriction_enabled: bool,
+            is_for_assistant: bool,
+            has_target_team: bool,
+            has_board_action: bool,
+        ) -> bool;
+        pub fn aq_bridge_trigger_refuse_run_by_assistant(
+            is_global_scope: bool,
+            is_new_chat_exec: bool,
+            is_for_assistant: bool,
+            restriction_enabled: bool,
+            has_model_override: bool,
+        ) -> u8;
+        pub fn aq_bridge_trigger_validate_limits_bounds(
+            reset_hours: u32,
+            pause_after_failures: u32,
+            auto_close_idle_minutes: u32,
+            has_target_role: bool,
+        ) -> u8;
+        pub fn aq_bridge_trigger_validate_webhook_bounds(
+            replay_window_secs: u32,
+            coalesce_ms: u64,
+        ) -> u8;
+        pub fn aq_bridge_trigger_validate_quota_bounds(
+            provider_blank: bool,
+            is_before_reset: bool,
+            lead_minutes: u32,
+            min_percent: u8,
+        ) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -8130,4 +8738,1361 @@ pub fn kept_out_is_variable_field(name: &[u8]) -> bool {
 
 pub fn kept_out_server_field_action(name: &[u8]) -> u8 {
     unsafe { ffi::aq_bridge_kept_out_server_field_action(name.as_ptr(), name.len()) }
+}
+
+// ── Batch Kova-16 (ABI v19 — 25 unmigrated aq-core files + Ticket #143 AG-144) ──────────────
+
+/// Ticket #143 / AG-144: true iff `kind` may display a single backlog ticket on its card.
+pub fn agent_ticket_kind_allows_card(kind: AgentKind) -> bool {
+    unsafe { ffi::aq_bridge_agent_ticket_kind_allows_card(kind as u8) }
+}
+
+/// Raw tag entry point for `agent_ticket_kind_allows_card` (invalid tags fail closed to `false`).
+pub fn raw_agent_ticket_kind_allows_card(kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_agent_ticket_kind_allows_card(kind_tag) }
+}
+
+/// Ticket #143 / AG-144: `ticket_of_agent` source selector gated by `AgentKind`.
+/// Excludes `ProjectOrchestrator` and `PersonalAssistant` unconditionally.
+#[allow(clippy::too_many_arguments)]
+pub fn select_agent_ticket_source_for_kind(
+    kind: AgentKind,
+    has_unfinished_taken: bool,
+    has_turn: bool,
+    turn_is_running: bool,
+    turn_has_ticket: bool,
+    turn_with_another: bool,
+    has_made_for: bool,
+    made_for_with_another: bool,
+) -> AgentTicketSource {
+    raw_select_agent_ticket_source_for_kind(
+        kind as u8,
+        has_unfinished_taken,
+        has_turn,
+        turn_is_running,
+        turn_has_ticket,
+        turn_with_another,
+        has_made_for,
+        made_for_with_another,
+    )
+}
+
+/// Raw tag entry point for `select_agent_ticket_source_for_kind`.
+#[allow(clippy::too_many_arguments)]
+pub fn raw_select_agent_ticket_source_for_kind(
+    kind_tag: u8,
+    has_unfinished_taken: bool,
+    has_turn: bool,
+    turn_is_running: bool,
+    turn_has_ticket: bool,
+    turn_with_another: bool,
+    has_made_for: bool,
+    made_for_with_another: bool,
+) -> AgentTicketSource {
+    match unsafe {
+        ffi::aq_bridge_select_agent_ticket_source_for_kind(
+            kind_tag,
+            has_unfinished_taken,
+            has_turn,
+            turn_is_running,
+            turn_has_ticket,
+            turn_with_another,
+            has_made_for,
+            made_for_with_another,
+        )
+    } {
+        1 => AgentTicketSource::Taken,
+        2 => AgentTicketSource::Turn,
+        3 => AgentTicketSource::MadeFor,
+        _ => AgentTicketSource::None,
+    }
+}
+
+pub fn agent_ticket_part(in_review: bool, reviewer_matches_principal: bool) -> u8 {
+    unsafe { ffi::aq_bridge_agent_ticket_part(in_review, reviewer_matches_principal) }
+}
+
+pub fn ids_prefixed_kind(id: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_ids_prefixed_kind(id.as_ptr(), id.len()) }
+}
+
+pub fn ids_is_uuid_shape(s: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_ids_is_uuid_shape(s.as_ptr(), s.len()) }
+}
+
+pub fn ids_has_prefixed_uuid(id: &[u8], prefix: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_ids_has_prefixed_uuid(id.as_ptr(), id.len(), prefix.as_ptr(), prefix.len())
+    }
+}
+
+pub fn lifecycle_is_at_work(
+    active_executions: usize,
+    queued_tasks: usize,
+    running_commands: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_lifecycle_is_at_work(active_executions, queued_tasks, running_commands)
+    }
+}
+
+pub fn lifecycle_has_pending_work(
+    active_executions: usize,
+    queued_tasks: usize,
+    running_commands: usize,
+    pending_decisions: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_lifecycle_has_pending_work(
+            active_executions,
+            queued_tasks,
+            running_commands,
+            pending_decisions,
+        )
+    }
+}
+
+pub fn lifecycle_is_heard_at_work(
+    active_executions: usize,
+    silent: usize,
+    queued_tasks: usize,
+    epics_in_work: usize,
+    running_commands: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_lifecycle_is_heard_at_work(
+            active_executions,
+            silent,
+            queued_tasks,
+            epics_in_work,
+            running_commands,
+        )
+    }
+}
+
+pub fn lifecycle_client_is_alive(connected: bool, now_ms: u64, last_seen_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_lifecycle_client_is_alive(connected, now_ms, last_seen_ms) }
+}
+
+pub fn lifecycle_grace_deadline_ms(now_ms: u64, idle_grace_secs: u64) -> u64 {
+    unsafe { ffi::aq_bridge_lifecycle_grace_deadline_ms(now_ms, idle_grace_secs) }
+}
+
+pub fn lifecycle_should_start_grace(
+    clients_empty: bool,
+    background_mode: bool,
+    phase_tag: u8,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_lifecycle_should_start_grace(clients_empty, background_mode, phase_tag)
+    }
+}
+
+pub fn lifecycle_request_stop_allowed(has_pending_work: bool, confirm_active: bool) -> bool {
+    unsafe { ffi::aq_bridge_lifecycle_request_stop_allowed(has_pending_work, confirm_active) }
+}
+
+/// Evaluates one `LifecycleStateMachine::on_tick` step.
+/// Returns `Some((next_phase, waiting_action, should_exit, next_deadline_ms))` when `phase_tag <= 2`.
+#[allow(clippy::too_many_arguments)]
+pub fn lifecycle_tick_eval(
+    phase_tag: u8,
+    clients_empty: bool,
+    background_mode: bool,
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+    idle_grace_secs: u64,
+    active_executions: usize,
+    queued_tasks: usize,
+    running_commands: usize,
+) -> Option<(u8, u8, bool, Option<u64>)> {
+    let mut out_u8 = [0u8; 4];
+    let mut out_dl = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_lifecycle_tick_eval(
+            phase_tag,
+            clients_empty,
+            background_mode,
+            deadline_ms.is_some(),
+            deadline_ms.unwrap_or(0),
+            now_ms,
+            idle_grace_secs,
+            active_executions,
+            queued_tasks,
+            running_commands,
+            out_u8.as_mut_ptr(),
+            out_u8.len(),
+            out_dl.as_mut_ptr(),
+            out_dl.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    let next_dl = if out_u8[3] != 0 {
+        Some(out_dl[0])
+    } else {
+        None
+    };
+    Some((out_u8[0], out_u8[1], out_u8[2] != 0, next_dl))
+}
+
+pub fn scope_kind_from_str(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_scope_kind_from_str(raw.as_ptr(), raw.len()) }
+}
+
+pub fn scope_ref_parse_valid(kind_tag: u8, trimmed_id_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_scope_ref_parse_valid(kind_tag, trimmed_id_len) }
+}
+
+pub fn scope_chain_entry_matches(entry_kind: u8, query_kind: u8, ids_equal: bool) -> bool {
+    unsafe { ffi::aq_bridge_scope_chain_entry_matches(entry_kind, query_kind, ids_equal) }
+}
+
+pub fn scope_folder_step_verdict(path_len: usize, in_path: bool, exists: bool) -> u8 {
+    unsafe { ffi::aq_bridge_scope_folder_step_verdict(path_len, in_path, exists) }
+}
+
+pub fn scope_folder_walk_check(
+    start_idx: usize,
+    parent_idx: &[usize],
+    has_parent: &[bool],
+    node_exists: &[bool],
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_scope_folder_walk_check(
+            start_idx,
+            parent_idx.as_ptr(),
+            parent_idx.len(),
+            has_parent.as_ptr(),
+            has_parent.len(),
+            node_exists.as_ptr(),
+            node_exists.len(),
+        )
+    }
+}
+
+pub fn decision_state_from_str(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_decision_state_from_str(s.as_ptr(), s.len()) }
+}
+
+pub fn decision_state_is_open(state_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_decision_state_is_open(state_tag) }
+}
+
+pub fn decision_kind_from_str(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_decision_kind_from_str(s.as_ptr(), s.len()) }
+}
+
+pub fn decision_reply_state(reply_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_decision_reply_state(reply_tag) }
+}
+
+pub fn decision_reply_is_approve(
+    reply_tag: u8,
+    option_count: usize,
+    first_is_approve: bool,
+) -> bool {
+    unsafe { ffi::aq_bridge_decision_reply_is_approve(reply_tag, option_count, first_is_approve) }
+}
+
+pub fn decision_check_reply(
+    kind_tag: u8,
+    multi_select: bool,
+    reply_tag: u8,
+    option_count: usize,
+    all_options_known: bool,
+    has_text: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_decision_check_reply(
+            kind_tag,
+            multi_select,
+            reply_tag,
+            option_count,
+            all_options_known,
+            has_text,
+        )
+    }
+}
+
+pub fn question_batch_count_valid(count: usize) -> bool {
+    unsafe { ffi::aq_bridge_question_batch_count_valid(count) }
+}
+
+pub fn question_check_spec(
+    prompt_nonempty: bool,
+    option_count: usize,
+    multi_select: bool,
+    recommended_count: usize,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_question_check_spec(
+            prompt_nonempty,
+            option_count,
+            multi_select,
+            recommended_count,
+        )
+    }
+}
+
+pub fn question_position_of_words_ascii(text: &[u8], words: &[u8]) -> usize {
+    unsafe {
+        ffi::aq_bridge_question_position_of_words_ascii(
+            text.as_ptr(),
+            text.len(),
+            words.as_ptr(),
+            words.len(),
+        )
+    }
+}
+
+pub fn delegation_side_of(
+    has_agent: bool,
+    is_issuer: bool,
+    is_assignee: bool,
+    state_tag: u8,
+) -> u8 {
+    unsafe { ffi::aq_bridge_delegation_side_of(has_agent, is_issuer, is_assignee, state_tag) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn delegation_check_step(
+    cur_state: u8,
+    side_tag: u8,
+    note_chars: usize,
+    has_next: bool,
+    next_state: u8,
+    has_note: bool,
+    has_blocked_on: bool,
+    has_result: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_delegation_check_step(
+            cur_state,
+            side_tag,
+            note_chars,
+            has_next,
+            next_state,
+            has_note,
+            has_blocked_on,
+            has_result,
+        )
+    }
+}
+
+pub fn delegation_check_blocker(
+    kind_tag: u8,
+    has_ref: bool,
+    has_note: bool,
+    note_chars: usize,
+) -> u8 {
+    unsafe { ffi::aq_bridge_delegation_check_blocker(kind_tag, has_ref, has_note, note_chars) }
+}
+
+pub fn delegation_check_result_meta(
+    has_outcome: bool,
+    summary_blank: bool,
+    summary_chars: usize,
+    evidence_len: usize,
+    decisions_len: usize,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_delegation_check_result_meta(
+            has_outcome,
+            summary_blank,
+            summary_chars,
+            evidence_len,
+            decisions_len,
+        )
+    }
+}
+
+pub fn delegation_check_texts_meta(
+    title_blank: bool,
+    title_chars: usize,
+    brief_blank: bool,
+    brief_chars: usize,
+    criteria_len: usize,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_delegation_check_texts_meta(
+            title_blank,
+            title_chars,
+            brief_blank,
+            brief_chars,
+            criteria_len,
+        )
+    }
+}
+
+pub fn delegation_moved_attempt_count(
+    cur_state: u8,
+    has_next: bool,
+    next_state: u8,
+    attempt_count: u32,
+) -> u32 {
+    unsafe {
+        ffi::aq_bridge_delegation_moved_attempt_count(
+            cur_state,
+            has_next,
+            next_state,
+            attempt_count,
+        )
+    }
+}
+
+pub fn delegation_moved_keeps_prev_result(
+    has_step_result: bool,
+    has_next: bool,
+    next_state: u8,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_delegation_moved_keeps_prev_result(has_step_result, has_next, next_state)
+    }
+}
+
+pub fn hidden_value_min_chars_ok(trimmed_chars: usize) -> bool {
+    unsafe { ffi::aq_bridge_hidden_value_min_chars_ok(trimmed_chars) }
+}
+
+pub fn hidden_value_cut_off_is_told(covered: usize, held_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_hidden_value_cut_off_is_told(covered, held_len) }
+}
+
+pub fn hidden_value_next_covered(at: usize, end: usize) -> usize {
+    unsafe { ffi::aq_bridge_hidden_value_next_covered(at, end) }
+}
+
+pub fn hidden_value_may_begin_at_single(text: &[u8], needle: &[u8]) -> usize {
+    unsafe {
+        ffi::aq_bridge_hidden_value_may_begin_at_single(
+            text.as_ptr(),
+            text.len(),
+            needle.as_ptr(),
+            needle.len(),
+        )
+    }
+}
+
+pub fn error_words_is_choice(words: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_error_words_is_choice(words.as_ptr(), words.len()) }
+}
+
+pub fn error_words_classify_said(trimmed: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_error_words_classify_said(trimmed.as_ptr(), trimmed.len()) }
+}
+
+pub fn error_words_shape_fits(shape_chars: usize, word_chars: usize) -> bool {
+    unsafe { ffi::aq_bridge_error_words_shape_fits(shape_chars, word_chars) }
+}
+
+pub fn error_words_shortened_needs_ellipsis(char_count: usize, most: usize) -> bool {
+    unsafe { ffi::aq_bridge_error_words_shortened_needs_ellipsis(char_count, most) }
+}
+
+pub fn error_words_quote_closer(cp: u32, in_word: bool) -> u32 {
+    unsafe { ffi::aq_bridge_error_words_quote_closer(cp, in_word) }
+}
+
+pub fn error_words_is_home_usable(home_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_error_words_is_home_usable(home_len) }
+}
+
+pub fn error_words_is_of_this_time_cp(cp: u32, is_unicode_numeric: bool) -> bool {
+    unsafe { ffi::aq_bridge_error_words_is_of_this_time_cp(cp, is_unicode_numeric) }
+}
+
+pub fn pricing_match_from_str(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_pricing_match_from_str(s.as_ptr(), s.len()) }
+}
+
+pub fn pricing_asked_tokens(input: u64, cache_read: u64, cache_write: u64) -> u64 {
+    unsafe { ffi::aq_bridge_pricing_asked_tokens(input, cache_read, cache_write) }
+}
+
+pub fn pricing_total_tokens(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+) -> u64 {
+    unsafe {
+        ffi::aq_bridge_pricing_total_tokens(input, output, cache_read, cache_write, reasoning)
+    }
+}
+
+pub fn pricing_normalize_codex_input(raw_input: u64, cached_input: u64, cache_write: u64) -> u64 {
+    unsafe { ffi::aq_bridge_pricing_normalize_codex_input(raw_input, cached_input, cache_write) }
+}
+
+pub fn pricing_normalize_codex_output(raw_output: u64, reasoning_output: u64) -> u64 {
+    unsafe { ffi::aq_bridge_pricing_normalize_codex_output(raw_output, reasoning_output) }
+}
+
+pub fn pricing_strip_day_suffix_len(name: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_pricing_strip_day_suffix_len(name.as_ptr(), name.len()) }
+}
+
+pub fn pricing_strip_effort_suffix_len(name: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_pricing_strip_effort_suffix_len(name.as_ptr(), name.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pricing_compute_tier(
+    has_reported: bool,
+    reported_valid: bool,
+    has_row: bool,
+    has_long: bool,
+    above_tokens: u64,
+    asked_tokens: u64,
+    has_largest: bool,
+    largest_tokens: u64,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_pricing_compute_tier(
+            has_reported,
+            reported_valid,
+            has_row,
+            has_long,
+            above_tokens,
+            asked_tokens,
+            has_largest,
+            largest_tokens,
+        )
+    }
+}
+
+/// `quota_window_label` planner returning `(kind_tag, count)`.
+pub fn quota_window_label_plan(minutes: u64) -> (u8, u64) {
+    let mut out = [0u64; 1];
+    let tag =
+        unsafe { ffi::aq_bridge_quota_window_label_plan(minutes, out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn quota_window_is_still_on(has_reset: bool, resets_at_ms: u64, now_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_quota_window_is_still_on(has_reset, resets_at_ms, now_ms) }
+}
+
+/// `QuotaWindow::duration_ms` with checked minute conversion and `window_kind` fallback.
+pub fn quota_window_duration_ms(minutes: Option<u64>, kind_tag: Option<u8>) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_quota_window_duration_ms(
+            minutes.is_some(),
+            minutes.unwrap_or(0),
+            kind_tag.is_some(),
+            kind_tag.unwrap_or(255),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+/// `QuotaWindow::window_start_ms`.
+pub fn quota_window_start_ms(
+    starts_at_ms: Option<u64>,
+    resets_at_ms: Option<u64>,
+    now_ms: u64,
+    dur_ms: Option<u64>,
+) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_quota_window_start_ms(
+            starts_at_ms.is_some(),
+            starts_at_ms.unwrap_or(0),
+            resets_at_ms.is_some(),
+            resets_at_ms.unwrap_or(0),
+            now_ms,
+            dur_ms.is_some(),
+            dur_ms.unwrap_or(0),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+pub fn quota_window_claude_family(text: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_quota_window_claude_family(text.as_ptr(), text.len()) }
+}
+
+pub fn quota_window_refusal_rank(
+    needle: &[u8],
+    has_group_id: bool,
+    group_id: &[u8],
+    has_scope: bool,
+    scope: &[u8],
+    provider: &[u8],
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_quota_window_refusal_rank(
+            needle.as_ptr(),
+            needle.len(),
+            has_group_id,
+            group_id.as_ptr(),
+            group_id.len(),
+            has_scope,
+            scope.as_ptr(),
+            scope.len(),
+            provider.as_ptr(),
+            provider.len(),
+        )
+    }
+}
+
+pub fn quota_window_plan_kind_rank(has_kind: bool, kind_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_quota_window_plan_kind_rank(has_kind, kind_tag) }
+}
+
+pub fn quota_window_compare_priority(
+    a_used_up: bool,
+    a_for_plan: bool,
+    a_pct_cmp_b: i8,
+    a_dur_ms: u64,
+    b_used_up: bool,
+    b_for_plan: bool,
+    b_dur_ms: u64,
+) -> i8 {
+    unsafe {
+        ffi::aq_bridge_quota_window_compare_priority(
+            a_used_up,
+            a_for_plan,
+            a_pct_cmp_b,
+            a_dur_ms,
+            b_used_up,
+            b_for_plan,
+            b_dur_ms,
+        )
+    }
+}
+
+/// `triggers/schedule.rs::local_minute`: returns `Some((weekday 0..=6, minute_of_day 0..=1439))`.
+pub fn schedule_local_minute(now_ms: u64, offset_secs: i64) -> Option<(u8, u16)> {
+    let mut out = [0u32; 2];
+    let ok = unsafe {
+        ffi::aq_bridge_schedule_local_minute(now_ms, offset_secs, out.as_mut_ptr(), out.len())
+    };
+    ok.then_some((out[0] as u8, out[1] as u16))
+}
+
+pub fn schedule_local_ms(now_ms: u64, offset_secs: i64) -> u64 {
+    unsafe { ffi::aq_bridge_schedule_local_ms(now_ms, offset_secs) }
+}
+
+/// `following_schedule_run` for `ScheduleFrequency::Minutes`.
+pub fn schedule_following_minutes_run(every: u32, slot_ms: u64, now_ms: u64) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_schedule_following_minutes_run(
+            every,
+            slot_ms,
+            now_ms,
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+/// `next_schedule_run` for `ScheduleFrequency::Minutes`.
+pub fn schedule_next_minutes_run(every: u32, after_ms: u64) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_schedule_next_minutes_run(every, after_ms, out.as_mut_ptr(), out.len())
+    };
+    ok.then_some(out[0])
+}
+
+pub fn schedule_runs_on_day_weekly(day: i64, weekday_mask: u8) -> bool {
+    unsafe { ffi::aq_bridge_schedule_runs_on_day_weekly(day, weekday_mask) }
+}
+
+pub fn schedule_runs_on_day_monthly(day: i64, day_of_month: u8) -> bool {
+    unsafe { ffi::aq_bridge_schedule_runs_on_day_monthly(day, day_of_month) }
+}
+
+pub fn schedule_minute_floor_ms(at_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_schedule_minute_floor_ms(at_ms) }
+}
+
+pub fn schedule_nearest_pick_before(
+    minute_ms: u64,
+    run_ms: u64,
+    has_later: bool,
+    later_ms: u64,
+) -> bool {
+    unsafe { ffi::aq_bridge_schedule_nearest_pick_before(minute_ms, run_ms, has_later, later_ms) }
+}
+
+/// Single-slot `usage.rs::join_tokens` (`mode 0 = saturating_add`, `mode 1 = max`).
+pub fn usage_join_opt_u64(mode: u8, a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_usage_join_opt_u64(
+            mode,
+            a.is_some(),
+            a.unwrap_or(0),
+            b.is_some(),
+            b.unwrap_or(0),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+/// C-1 `UsageStats::context_use` percent.
+pub fn usage_context_percent(used_tokens: u64, window_tokens: Option<u64>) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_usage_context_percent(
+            used_tokens,
+            window_tokens.is_some(),
+            window_tokens.unwrap_or(0),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn usage_session_total_is_named(
+    t0_some: bool,
+    t0: u64,
+    t1_some: bool,
+    t1: u64,
+    t2_some: bool,
+    t2: u64,
+    t3_some: bool,
+    t3: u64,
+    has_cost: bool,
+    cost_pos: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_usage_session_total_is_named(
+            t0_some, t0, t1_some, t1, t2_some, t2, t3_some, t3, has_cost, cost_pos,
+        )
+    }
+}
+
+pub fn usage_session_total_is_below_tokens(
+    cur_some: &[bool],
+    cur: &[u64],
+    last_some: &[bool],
+    last: &[u64],
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_usage_session_total_is_below_tokens(
+            cur_some.as_ptr(),
+            cur_some.len(),
+            cur.as_ptr(),
+            cur.len(),
+            last_some.as_ptr(),
+            last_some.len(),
+            last.as_ptr(),
+            last.len(),
+        )
+    }
+}
+
+/// Single-slot `SessionCount::grown`.
+pub fn usage_session_grown_slot(
+    last: Option<u64>,
+    total_named: bool,
+    charged: Option<u64>,
+    now: Option<u64>,
+) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_usage_session_grown_slot(
+            last.is_some(),
+            last.unwrap_or(0),
+            total_named,
+            charged.is_some(),
+            charged.unwrap_or(0),
+            now.is_some(),
+            now.unwrap_or(0),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+pub fn usage_session_charge_action(
+    has_session: bool,
+    total_is_named: bool,
+    is_told_by_turn: bool,
+    is_source_behind: bool,
+    is_below: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_usage_session_charge_action(
+            has_session,
+            total_is_named,
+            is_told_by_turn,
+            is_source_behind,
+            is_below,
+        )
+    }
+}
+
+pub fn usage_session_branch_source_behind(is_behind: bool, is_source_behind: bool) -> bool {
+    unsafe { ffi::aq_bridge_usage_session_branch_source_behind(is_behind, is_source_behind) }
+}
+
+pub fn message_file_picture_ext_tag(media_type: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_message_file_picture_ext_tag(media_type.as_ptr(), media_type.len()) }
+}
+
+pub fn message_file_media_type_of(contents: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_message_file_media_type_of(contents.as_ptr(), contents.len()) }
+}
+
+pub fn message_file_is_unseen_cp(cp: u32) -> bool {
+    unsafe { ffi::aq_bridge_message_file_is_unseen_cp(cp) }
+}
+
+pub fn message_file_is_plain_ext(ext: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_message_file_is_plain_ext(ext.as_ptr(), ext.len()) }
+}
+
+/// `message_files.rs::size_text` bucket: `(0=B, 1=KB, 2=MB)` and unit value.
+pub fn message_file_size_bucket(bytes: u64) -> (u8, u64) {
+    let mut out = [0u64; 1];
+    let tag =
+        unsafe { ffi::aq_bridge_message_file_size_bucket(bytes, out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn message_file_fits_retold_room(line_chars: usize, room_left: usize) -> bool {
+    unsafe { ffi::aq_bridge_message_file_fits_retold_room(line_chars, room_left) }
+}
+
+pub fn bug_report_cases_is_singular(case_count: usize) -> bool {
+    unsafe { ffi::aq_bridge_bug_report_cases_is_singular(case_count) }
+}
+
+pub fn bug_report_standing_tag_valid(standing_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_bug_report_standing_tag_valid(standing_tag) }
+}
+
+pub fn bug_report_runs_with_mode(has_provider: bool, has_model: bool) -> u8 {
+    unsafe { ffi::aq_bridge_bug_report_runs_with_mode(has_provider, has_model) }
+}
+
+pub fn bug_report_author_kind(author_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_bug_report_author_kind(author_tag) }
+}
+
+pub fn notice_limit_key_uses_window_id(has_window_id: bool, window_id_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_notice_limit_key_uses_window_id(has_window_id, window_id_len) }
+}
+
+pub fn notice_limit_is_over(
+    has_then: bool,
+    then_ms: u64,
+    has_now: bool,
+    now_ms: u64,
+    read_at_ms: u64,
+) -> bool {
+    unsafe { ffi::aq_bridge_notice_limit_is_over(has_then, then_ms, has_now, now_ms, read_at_ms) }
+}
+
+pub fn notice_limit_adjusted_percent(
+    has_reset: bool,
+    prev_percent: u8,
+    fall_cap_percent: u8,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_notice_limit_adjusted_percent(has_reset, prev_percent, fall_cap_percent)
+    }
+}
+
+pub fn notice_limit_passed_highest(
+    chosen: &[u8],
+    used_percent: f64,
+    has_told: bool,
+    told_percent: u8,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_notice_limit_passed_highest(
+            chosen.as_ptr(),
+            chosen.len(),
+            used_percent,
+            has_told,
+            told_percent,
+        )
+    }
+}
+
+pub fn assistant_goes_on(
+    has_last_said: bool,
+    last_said_ms: u64,
+    is_running: bool,
+    now_ms: u64,
+    day_start_ms: u64,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_assistant_goes_on(
+            has_last_said,
+            last_said_ms,
+            is_running,
+            now_ms,
+            day_start_ms,
+        )
+    }
+}
+
+pub fn assistant_needs_consent(kind_tag: u8, starts_without_asking: bool) -> bool {
+    unsafe { ffi::aq_bridge_assistant_needs_consent(kind_tag, starts_without_asking) }
+}
+
+pub fn assistant_check_settings_of_kind(
+    kind_tag: u8,
+    starts_without_asking: bool,
+    gives_tasks_without_asking: bool,
+    has_about: bool,
+    has_standing: bool,
+    memory_mode_tag: u8,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_assistant_check_settings_of_kind(
+            kind_tag,
+            starts_without_asking,
+            gives_tasks_without_asking,
+            has_about,
+            has_standing,
+            memory_mode_tag,
+        )
+    }
+}
+
+pub fn role_search_strip_prefix_offset(role_id: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_role_search_strip_prefix_offset(role_id.as_ptr(), role_id.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn role_search_compare_rank(
+    a_is_name: bool,
+    a_in_words: bool,
+    a_is_own: bool,
+    a_words: usize,
+    a_words_in_name: usize,
+    b_is_name: bool,
+    b_in_words: bool,
+    b_is_own: bool,
+    b_words: usize,
+    b_words_in_name: usize,
+) -> i8 {
+    unsafe {
+        ffi::aq_bridge_role_search_compare_rank(
+            a_is_name,
+            a_in_words,
+            a_is_own,
+            a_words,
+            a_words_in_name,
+            b_is_name,
+            b_in_words,
+            b_is_own,
+            b_words,
+            b_words_in_name,
+        )
+    }
+}
+
+pub fn role_search_retain_candidate(
+    any_full_match: bool,
+    matched_words: usize,
+    wanted_len: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_role_search_retain_candidate(any_full_match, matched_words, wanted_len)
+    }
+}
+
+pub fn idea_filter_accepts(
+    has_state_filter: bool,
+    state_matches: bool,
+    has_tag_filter: bool,
+    tag_matches: bool,
+    has_query_filter: bool,
+    query_matches: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_idea_filter_accepts(
+            has_state_filter,
+            state_matches,
+            has_tag_filter,
+            tag_matches,
+            has_query_filter,
+            query_matches,
+        )
+    }
+}
+
+pub fn attention_is_at_rest(
+    waits_for_person: bool,
+    is_working: bool,
+    waits_for_agent: bool,
+    has_unseen_result: bool,
+    waits_for_verdict: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_attention_is_at_rest(
+            waits_for_person,
+            is_working,
+            waits_for_agent,
+            has_unseen_result,
+            waits_for_verdict,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attention_bucket(
+    waits_for_person: bool,
+    is_working: bool,
+    waits_for_agent: bool,
+    has_unseen_result: bool,
+    waits_for_verdict: bool,
+    is_parked: bool,
+    session_ended: bool,
+    has_worked: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_attention_bucket(
+            waits_for_person,
+            is_working,
+            waits_for_agent,
+            has_unseen_result,
+            waits_for_verdict,
+            is_parked,
+            session_ended,
+            has_worked,
+        )
+    }
+}
+
+pub fn attention_conversation_opens_slot(
+    has_asks_in: bool,
+    current_is_unseen: bool,
+    has_any_unseen: bool,
+    has_current: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_attention_conversation_opens_slot(
+            has_asks_in,
+            current_is_unseen,
+            has_any_unseen,
+            has_current,
+        )
+    }
+}
+
+pub fn attention_run_bucket(team_run_state_tag: u8, is_asking: bool, seen: bool) -> u8 {
+    unsafe { ffi::aq_bridge_attention_run_bucket(team_run_state_tag, is_asking, seen) }
+}
+
+pub fn attention_refuse_putting_aside(
+    kind_tag: u8,
+    waits_for_person: bool,
+    is_working: bool,
+    session_ended: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_attention_refuse_putting_aside(
+            kind_tag,
+            waits_for_person,
+            is_working,
+            session_ended,
+        )
+    }
+}
+
+pub fn attention_refuse_ending(in_team_run: bool, has_worked: bool, session_ended: bool) -> u8 {
+    unsafe { ffi::aq_bridge_attention_refuse_ending(in_team_run, has_worked, session_ended) }
+}
+
+pub fn wake_hold_yields_to_force(hold_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_wake_hold_yields_to_force(hold_tag) }
+}
+
+pub fn wake_hold_needs_person(hold_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_wake_hold_needs_person(hold_tag) }
+}
+
+pub fn wake_hold_holds_what_follows(
+    has_last_outcome: bool,
+    exec_state_tag: u8,
+    stopped_by_person: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_wake_hold_holds_what_follows(
+            has_last_outcome,
+            exec_state_tag,
+            stopped_by_person,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wake_hold_evaluate(
+    assistant_off: bool,
+    agent_busy: bool,
+    ticket_busy: bool,
+    folder_in_setup: bool,
+    handoff_hold: bool,
+    session_ended: bool,
+    kept_answers: bool,
+    has_last_outcome: bool,
+    exec_state_tag: u8,
+    stopped_by_person: bool,
+    is_chained_origin: bool,
+    chained_turns: u32,
+    chained_turns_limit: u32,
+    forced: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_wake_hold_evaluate(
+            assistant_off,
+            agent_busy,
+            ticket_busy,
+            folder_in_setup,
+            handoff_hold,
+            session_ended,
+            kept_answers,
+            has_last_outcome,
+            exec_state_tag,
+            stopped_by_person,
+            is_chained_origin,
+            chained_turns,
+            chained_turns_limit,
+            forced,
+        )
+    }
+}
+
+pub fn quota_refusal_is_future_valid(at_ms: u64, now_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_quota_refusal_is_future_valid(at_ms, now_ms) }
+}
+
+/// `QuotaRefusal::reset_ms` provider-field resolution (`resets_at` / `retry_after` seconds).
+pub fn quota_refusal_reset_from_fields(
+    resets_at_secs: Option<u64>,
+    retry_after_secs: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_quota_refusal_reset_from_fields(
+            resets_at_secs.is_some(),
+            resets_at_secs.unwrap_or(0),
+            retry_after_secs.is_some(),
+            retry_after_secs.unwrap_or(0),
+            now_ms,
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    ok.then_some(out[0])
+}
+
+pub fn quota_refusal_fallback_ms(now_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_quota_refusal_fallback_ms(now_ms) }
+}
+
+pub fn team_step_rights_browser_once_over(has_browser: bool, browser_open: bool) -> u8 {
+    unsafe { ffi::aq_bridge_team_step_rights_browser_once_over(has_browser, browser_open) }
+}
+
+pub fn team_step_rights_join_workspace_edit(
+    read_only: bool,
+    has_own: bool,
+    own_perm_tag: u8,
+) -> u8 {
+    unsafe { ffi::aq_bridge_team_step_rights_join_workspace_edit(read_only, has_own, own_perm_tag) }
+}
+
+pub fn team_step_rights_join_browser(
+    has_step_browser: bool,
+    step_browser_open: bool,
+    has_own: bool,
+    own_perm_tag: u8,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_team_step_rights_join_browser(
+            has_step_browser,
+            step_browser_open,
+            has_own,
+            own_perm_tag,
+        )
+    }
+}
+
+pub fn leftover_agent_goes_before(
+    a_has_worked: bool,
+    a_worked_ms: u64,
+    a_created_ms: u64,
+    b_has_worked: bool,
+    b_worked_ms: u64,
+    b_created_ms: u64,
+    a_id_lt_b_id: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_leftover_agent_goes_before(
+            a_has_worked,
+            a_worked_ms,
+            a_created_ms,
+            b_has_worked,
+            b_worked_ms,
+            b_created_ms,
+            a_id_lt_b_id,
+        )
+    }
+}
+
+pub fn send_guard_since_ms(window_ms: u64, repeat_ms: u64, now_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_send_guard_since_ms(window_ms, repeat_ms, now_ms) }
+}
+
+pub fn send_guard_evaluate(
+    has_recent_duplicate: bool,
+    sender_recent_count: usize,
+    per_sender: usize,
+    pair_recent_count: usize,
+    per_pair: usize,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_send_guard_evaluate(
+            has_recent_duplicate,
+            sender_recent_count,
+            per_sender,
+            pair_recent_count,
+            per_pair,
+        )
+    }
+}
+
+/// AG-312 `talk.rs::ReadFrom::from_str` (`"seq"` or `"seq:chars"`).
+pub fn talk_parse_read_from(text: &[u8]) -> Option<(u64, usize)> {
+    let mut seq = [0u64; 1];
+    let mut chars = [0usize; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_talk_parse_read_from(
+            text.as_ptr(),
+            text.len(),
+            seq.as_mut_ptr(),
+            seq.len(),
+            chars.as_mut_ptr(),
+            chars.len(),
+        )
+    };
+    ok.then_some((seq[0], chars[0]))
+}
+
+/// `triggers/rules.rs::parse_hhmm`: returns minute of day (`0..=1439`).
+pub fn trigger_parse_hhmm(value: &[u8]) -> Option<u16> {
+    let mut out = [0u32; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_trigger_parse_hhmm(value.as_ptr(), value.len(), out.as_mut_ptr(), out.len())
+    };
+    ok.then_some(out[0] as u16)
+}
+
+pub fn trigger_webhook_secret_allowed(
+    trigger_scope_tag: u8,
+    has_trigger_project: bool,
+    trigger_project: &[u8],
+    secret_scope_tag: u8,
+    has_secret_scope_id: bool,
+    secret_scope_id: &[u8],
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_trigger_webhook_secret_allowed(
+            trigger_scope_tag,
+            has_trigger_project,
+            trigger_project.as_ptr(),
+            trigger_project.len(),
+            secret_scope_tag,
+            has_secret_scope_id,
+            secret_scope_id.as_ptr(),
+            secret_scope_id.len(),
+        )
+    }
+}
+
+pub fn trigger_refuse_restricted_non_agent(
+    restriction_enabled: bool,
+    is_for_assistant: bool,
+    has_target_team: bool,
+    has_board_action: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_trigger_refuse_restricted_non_agent(
+            restriction_enabled,
+            is_for_assistant,
+            has_target_team,
+            has_board_action,
+        )
+    }
+}
+
+pub fn trigger_refuse_run_by_assistant(
+    is_global_scope: bool,
+    is_new_chat_exec: bool,
+    is_for_assistant: bool,
+    restriction_enabled: bool,
+    has_model_override: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_trigger_refuse_run_by_assistant(
+            is_global_scope,
+            is_new_chat_exec,
+            is_for_assistant,
+            restriction_enabled,
+            has_model_override,
+        )
+    }
+}
+
+pub fn trigger_validate_limits_bounds(
+    reset_hours: u32,
+    pause_after_failures: u32,
+    auto_close_idle_minutes: u32,
+    has_target_role: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_trigger_validate_limits_bounds(
+            reset_hours,
+            pause_after_failures,
+            auto_close_idle_minutes,
+            has_target_role,
+        )
+    }
+}
+
+pub fn trigger_validate_webhook_bounds(replay_window_secs: u32, coalesce_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_trigger_validate_webhook_bounds(replay_window_secs, coalesce_ms) }
+}
+
+pub fn trigger_validate_quota_bounds(
+    provider_blank: bool,
+    is_before_reset: bool,
+    lead_minutes: u32,
+    min_percent: u8,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_trigger_validate_quota_bounds(
+            provider_blank,
+            is_before_reset,
+            lead_minutes,
+            min_percent,
+        )
+    }
 }
