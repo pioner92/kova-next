@@ -1,0 +1,29 @@
+//! Process-unique monotonic atomic domain ID generator for `RingIdAllocator`.
+//!
+//! Isolates the C11 atomic counter (`c/gpu_domain_id.c`) behind an explicit `//@ effects c`
+//! boundary so `RingIdAllocator.with_domain(domain_id)` and all frame-ring and linear-token
+//! operations remain strictly `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, and `audit=0`.
+
+import c
+
+/// Atomically allocates the next strictly increasing non-zero process-unique domain ID.
+/// Returns `0` only if the 64-bit domain counter is exhausted (never wraps around).
+//@ effects c
+#c(never_blocks)
+pub fn next_process_domain_id() u64 {
+    return c::aq_gpu_tokens_next_domain_id()
+}
+
+/// Constructs a fresh `RingIdAllocator` bound to a process-unique atomic non-zero `domain_id`.
+///
+/// Two independent calls to `RingIdAllocator.new_unique()` in the same process ALWAYS receive
+/// strictly distinct `domain_id` values and can NEVER produce colliding `(domain_id, ring_id)`
+/// ring identities.
+//@ effects c
+pub fn RingIdAllocator.new_unique() RingIdAllocator!GpuError {
+    let domain_id: u64 = next_process_domain_id()
+    if domain_id == 0 {
+        return GpuError.IdExhausted
+    }
+    return try RingIdAllocator.with_domain(domain_id)
+}

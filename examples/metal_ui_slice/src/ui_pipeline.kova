@@ -778,22 +778,24 @@ pub fn verify_viewport_origin_invariance(
     )
 }
 
-/// Initializes a deterministic 64-widget SoA UI scene backed by epoch+owner-tracked `slot_arena`.
+/// Initializes a deterministic 64-widget SoA UI scene backed by domain+owner+epoch-tracked `slot_arena`.
 ///
-/// Captures the actual `SlotHandle.owner_id` alongside `(index, gen, epoch)` for every widget so
-/// later churn and staging calls verify true cross-table ownership instead of reconstructing it.
-/// Returns the number of allocated live widgets (`64` when all SoA slices have length `64`).
+/// Captures the actual `SlotHandle.(domain_id, owner_id, index, gen, epoch)` for every widget so
+/// later churn and staging calls verify true cross-domain and cross-table ownership instead of
+/// reconstructing it. Returns the number of allocated live widgets (`64` when all SoA slices
+/// have length `64`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
-//@ ensures handle_owner_id.len() == old(handle_owner_id.len()) && handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len()) && handle_epoch.len() == old(handle_epoch.len())
+//@ ensures handle_domain_id.len() == old(handle_domain_id.len()) && handle_owner_id.len() == old(handle_owner_id.len()) && handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len()) && handle_epoch.len() == old(handle_epoch.len())
 //@ ensures result <= MAX_WIDGETS
 pub fn init_ui_scene(
     table_state: mut slot_arena::SlotTableState,
     gens: mut []u32,
     occupied: mut []bool,
     next_free: mut []u32,
+    handle_domain_id: mut []u64,
     handle_owner_id: mut []u64,
     handle_idx: mut []u32,
     handle_gen: mut []u32,
@@ -811,6 +813,7 @@ pub fn init_ui_scene(
         || n > MAX_WIDGETS
         || occupied.len() != n
         || next_free.len() != n
+        || handle_domain_id.len() != n
         || handle_owner_id.len() != n
         || handle_idx.len() != n
         || handle_gen.len() != n
@@ -833,7 +836,7 @@ pub fn init_ui_scene(
     var i: usize = 0
     //@ invariant i <= n && created <= i && n <= MAX_WIDGETS
     //@ invariant gens.len() == n && occupied.len() == n && next_free.len() == n
-    //@ invariant handle_owner_id.len() == n && handle_idx.len() == n && handle_gen.len() == n && handle_epoch.len() == n
+    //@ invariant handle_domain_id.len() == n && handle_owner_id.len() == n && handle_idx.len() == n && handle_gen.len() == n && handle_epoch.len() == n
     //@ invariant xs.len() == n && ys.len() == n && ws.len() == n && hs.len() == n
     //@ invariant colors.len() == n && flags.len() == n
     //@ decreases n - i
@@ -847,6 +850,7 @@ pub fn init_ui_scene(
         if slot >= n {
             break
         }
+        handle_domain_id[created] = h.domain_id
         handle_owner_id[created] = h.owner_id
         handle_idx[created] = h.index
         handle_gen[created] = h.gen
@@ -906,22 +910,23 @@ pub fn init_ui_scene(
     return created
 }
 
-/// Exercises ABA-safe widget churn: frees `handle_pos` using its captured `(owner_id, epoch,
-/// index, gen)` handle (never reconstructing `owner_id` from `table_state`), verifies the stale
-/// handle is rejected by `table_state.slot_lookup_index`, reallocates with bumped generation,
-/// and updates handle metadata. Rejects mismatched-owner handles cleanly without mutating the
-/// destination table.
+/// Exercises ABA-safe widget churn: frees `handle_pos` using its captured `(domain_id, owner_id,
+/// epoch, index, gen)` handle (never reconstructing identity from `table_state`), verifies the
+/// stale handle is rejected by `table_state.slot_lookup_index`, reallocates with bumped generation,
+/// and updates handle metadata. Rejects mismatched-domain or mismatched-owner handles cleanly
+/// without mutating the destination table.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
-//@ ensures handle_owner_id.len() == old(handle_owner_id.len()) && handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len()) && handle_epoch.len() == old(handle_epoch.len())
-//@ ensures (handle_pos < old(handle_owner_id.len()) && old(handle_owner_id[handle_pos]) != old(table_state.owner_id)) ==> (!result && table_state.owner_id == old(table_state.owner_id) && table_state.epoch == old(table_state.epoch) && table_state.free_head == old(table_state.free_head) && table_state.live_count == old(table_state.live_count) && (forall k in 0..<gens.len(): gens[k] == old(gens[k])) && (forall k in 0..<occupied.len(): occupied[k] == old(occupied[k])) && (forall k in 0..<next_free.len(): next_free[k] == old(next_free[k])))
+//@ ensures handle_domain_id.len() == old(handle_domain_id.len()) && handle_owner_id.len() == old(handle_owner_id.len()) && handle_idx.len() == old(handle_idx.len()) && handle_gen.len() == old(handle_gen.len()) && handle_epoch.len() == old(handle_epoch.len())
+//@ ensures (handle_pos < old(handle_domain_id.len()) && handle_pos < old(handle_owner_id.len()) && (old(handle_domain_id[handle_pos]) != old(table_state.domain_id) || old(handle_owner_id[handle_pos]) != old(table_state.owner_id))) ==> (!result && table_state.domain_id == old(table_state.domain_id) && table_state.owner_id == old(table_state.owner_id) && table_state.epoch == old(table_state.epoch) && table_state.free_head == old(table_state.free_head) && table_state.live_count == old(table_state.live_count) && (forall k in 0..<gens.len(): gens[k] == old(gens[k])) && (forall k in 0..<occupied.len(): occupied[k] == old(occupied[k])) && (forall k in 0..<next_free.len(): next_free[k] == old(next_free[k])))
 pub fn churn_widget_slot(
     table_state: mut slot_arena::SlotTableState,
     gens: mut []u32,
     occupied: mut []bool,
     next_free: mut []u32,
+    handle_domain_id: mut []u64,
     handle_owner_id: mut []u64,
     handle_idx: mut []u32,
     handle_gen: mut []u32,
@@ -929,7 +934,8 @@ pub fn churn_widget_slot(
     handle_pos: usize,
 ) bool {
     if (
-        handle_pos >= handle_owner_id.len()
+        handle_pos >= handle_domain_id.len()
+        || handle_pos >= handle_owner_id.len()
         || handle_pos >= handle_idx.len()
         || handle_pos >= handle_gen.len()
         || handle_pos >= handle_epoch.len()
@@ -937,6 +943,7 @@ pub fn churn_widget_slot(
         return false
     }
     let old_h = slot_arena::SlotHandle{
+        domain_id: handle_domain_id[handle_pos],
         owner_id: handle_owner_id[handle_pos],
         epoch: handle_epoch[handle_pos],
         index: handle_idx[handle_pos],
@@ -958,6 +965,7 @@ pub fn churn_widget_slot(
     if table_state.slot_lookup_index(gens, occupied, old_h) != null {
         return false
     }
+    handle_domain_id[handle_pos] = new_h.domain_id
     handle_owner_id[handle_pos] = new_h.owner_id
     handle_idx[handle_pos] = new_h.index
     handle_gen[handle_pos] = new_h.gen
@@ -996,21 +1004,22 @@ pub struct StagedFrame implements std::Equality {
 
 /// Runs the full verified per-frame UI layout, wide `i64` viewport-local translation + clipping,
 /// integral pixel viewport validation, `FrameArena` checkpoint/rewind + 256B-aligned staging,
-/// captured `SlotHandle.owner_id` cross-table enforcement, and `GpuBufferHandle` scoped uniform
-/// upload check.
+/// captured `SlotHandle.(domain_id, owner_id)` cross-domain/cross-table enforcement, and
+/// `GpuBufferHandle` scoped uniform upload check.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures staging_buf.len() == old(staging_buf.len())
 //@ ensures (viewport.w <= 0 || viewport.h <= 0 || viewport.w % SUBPX_SCALE != 0 || viewport.h % SUBPX_SCALE != 0) ==> !result.ok
 //@ ensures result.ok ==> (result.uniform_offset % ALIGN_METAL_256 == 0 && result.quad_offset % ALIGN_METAL_256 == 0 && result.bytes_used <= staging_buf.len() && result.quad_count <= MAX_WIDGETS)
-//@ ensures result.ok ==> (forall k in 0..<widget_count: (k < MAX_WIDGETS && k < gens.len() && k < handle_idx.len() && k < handle_owner_id.len()) ==> handle_owner_id[k] == table_state.owner_id)
+//@ ensures result.ok ==> (forall k in 0..<widget_count: (k < MAX_WIDGETS && k < gens.len() && k < handle_idx.len() && k < handle_domain_id.len() && k < handle_owner_id.len()) ==> (handle_domain_id[k] == table_state.domain_id && handle_owner_id[k] == table_state.owner_id))
 pub fn stage_ui_frame(
     arena: mut frame_arena::FrameArena,
     staging_buf: mut []u8,
     table_state: slot_arena::SlotTableState,
     gens: []u32,
     occupied: []bool,
+    handle_domain_id: []u64,
     handle_owner_id: []u64,
     handle_idx: []u32,
     handle_gen: []u32,
@@ -1044,6 +1053,7 @@ pub fn stage_ui_frame(
         || hs.len() != n
         || colors.len() != n
         || flags.len() != n
+        || handle_domain_id.len() < widget_count
         || handle_owner_id.len() < widget_count
         || handle_idx.len() < widget_count
         || handle_gen.len() < widget_count
@@ -1102,14 +1112,14 @@ pub fn stage_ui_frame(
         return empty_fail
     }
 
-    // 4. Traverse SoA widget slots, enforce captured `(owner_id, epoch, index, gen)` ownership,
-    //    translate to viewport-local `i64` coordinates before clipping, and pack quads.
+    // 4. Traverse SoA widget slots, enforce captured `(domain_id, owner_id, epoch, index, gen)`
+    //    ownership, translate to viewport-local `i64` coordinates before clipping, and pack quads.
     let anim_subpx: i32 = i32((frame_seq % 16) * 4)
     var emitted: usize = 0
     var i: usize = 0
     //@ invariant i <= count && emitted <= i && count <= MAX_WIDGETS && count <= n
-    //@ invariant count <= widget_count && count <= handle_owner_id.len() && count <= handle_idx.len()
-    //@ invariant forall k in 0..<i: handle_owner_id[k] == table_state.owner_id
+    //@ invariant count <= widget_count && count <= handle_domain_id.len() && count <= handle_owner_id.len() && count <= handle_idx.len()
+    //@ invariant forall k in 0..<i: handle_domain_id[k] == table_state.domain_id && handle_owner_id[k] == table_state.owner_id
     //@ invariant staging_buf.len() == old(staging_buf.len())
     //@ invariant q_span.start <= staging_buf.len() && q_span.len <= staging_buf.len() - q_span.start
     //@ invariant q_span.len == count * QUAD_STRIDE_BYTES
@@ -1117,21 +1127,29 @@ pub fn stage_ui_frame(
     //@ invariant u_span.start % ALIGN_METAL_256 == 0 && q_span.start % ALIGN_METAL_256 == 0
     //@ decreases count - i
     for i < count {
+        let h_dom_opt: ?u64 = slice_at(handle_domain_id, i)
         let h_own_opt: ?u64 = slice_at(handle_owner_id, i)
         let h_idx_opt: ?u32 = slice_at(handle_idx, i)
         let h_gen_opt: ?u32 = slice_at(handle_gen, i)
         let h_ep_opt: ?u64 = slice_at(handle_epoch, i)
-        if h_own_opt == null || h_idx_opt == null || h_gen_opt == null || h_ep_opt == null {
+        if (
+            h_dom_opt == null
+            || h_own_opt == null
+            || h_idx_opt == null
+            || h_gen_opt == null
+            || h_ep_opt == null
+        ) {
             return empty_fail
         }
         let h = slot_arena::SlotHandle{
+            domain_id: handle_domain_id[i],
             owner_id: handle_owner_id[i],
             epoch: handle_epoch[i],
             index: handle_idx[i],
             gen: handle_gen[i],
         }
         let slot_opt: ?usize = table_state.slot_lookup_index(gens, occupied, h)
-        if h.owner_id != table_state.owner_id {
+        if h.domain_id != table_state.domain_id || h.owner_id != table_state.owner_id {
             return empty_fail
         }
         if slot_opt != null {
@@ -1241,8 +1259,8 @@ pub fn stage_ui_frame(
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures ring.ring_id == old(ring.ring_id) && ring.epoch == old(ring.epoch)
-//@ ensures result.error == null ==> (result.ring_id == ring.ring_id && result.epoch == ring.epoch && result.slot < MAX_IN_FLIGHT && result.gen == ring.slot_gens[result.slot] && result.gen > 0 && result.draw_calls == 1 && !abort_before_commit && quad_count > 0)
+//@ ensures ring.domain_id == old(ring.domain_id) && ring.ring_id == old(ring.ring_id) && ring.epoch == old(ring.epoch)
+//@ ensures result.error == null ==> (result.domain_id == ring.domain_id && result.ring_id == ring.ring_id && result.epoch == ring.epoch && result.slot < MAX_IN_FLIGHT && result.gen == ring.slot_gens[result.slot] && result.gen > 0 && result.draw_calls == 1 && !abort_before_commit && quad_count > 0)
 //@ ensures (abort_before_commit || quad_count == 0) ==> (result.error != null && (forall i in 0..<MAX_IN_FLIGHT: ring.busy[i] == old(ring.busy[i])))
 pub fn submit_command_buffer(
     ring: mut gpu_tokens::FrameRingState,

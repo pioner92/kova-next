@@ -54,179 +54,155 @@ fn escape_kova_string_lit(s: String) String {
     return escaped
 }
 
-fn (a: Carena).cexpr_to_kova_scoped(
-    id: usize,
+enum FloatExprKind implements std::Equality {
+    NotFloat,
+    Untyped,
+    F32,
+    F64,
+}
+
+struct KovaEmitCtx {
     use_result_ident: String,
     struct_fields: Set<String>,
     struct_prefix: ?String,
-) ?String {
+    int_types: Map<String, IntKind>,
+    float_vars: Map<String, FloatKind>,
+    float_fields: Map<String, FloatKind>,
+    float_fns: Map<String, FloatKind>,
+    struct_types: Map<String, String>,
+}
+
+fn float_kind_to_expr_kind(fk: ?FloatKind) FloatExprKind {
+    if fk == FloatKind.F32 {
+        return FloatExprKind.F32
+    }
+    if fk == FloatKind.F64 {
+        return FloatExprKind.F64
+    }
+    return FloatExprKind.NotFloat
+}
+
+fn (a: Carena).is_null_lit(id: usize) bool {
+    match a.nodes[id] {
+        Cexpr.NullLit => return true
+        _ => return false
+    }
+}
+
+fn (a: Carena).expr_struct_type(id: usize, ctx: KovaEmitCtx) ?String {
     let node: Cexpr = a.nodes[id]
     match node {
-        Cexpr.IntLit => return node.text.clone()
-        Cexpr.FloatLit => return node.text.clone()
-        Cexpr.BoolLit => {
-            if node.value {
-                return "true"
+        Cexpr.Result => {
+            let st: ?String = ctx.struct_types.get(ctx.use_result_ident)
+            if st != null {
+                return st.clone()
             }
-            return "false"
+            return null
         }
-        Cexpr.StrLit => return escape_kova_string_lit(node.value)
-        Cexpr.NullLit => return "null"
-        Cexpr.Result => return use_result_ident.clone()
         Cexpr.Ident => {
-            if struct_prefix != null && struct_fields.contains(node.name) {
-                return "${struct_prefix}.${node.name}"
+            let st: ?String = ctx.struct_types.get(node.name)
+            if st != null {
+                return st.clone()
             }
-            return node.name.clone()
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn (a: Carena).expr_float_kind(id: usize, ctx: KovaEmitCtx) FloatExprKind {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.FloatLit => return FloatExprKind.Untyped
+        Cexpr.Result => return float_kind_to_expr_kind(ctx.float_vars.get(ctx.use_result_ident))
+        Cexpr.Ident => {
+            if ctx.struct_prefix != null && ctx.struct_fields.contains(node.name) {
+                let st: ?String = ctx.struct_types.get(ctx.struct_prefix)
+                if st != null {
+                    return float_kind_to_expr_kind(ctx.float_fields.get("${st}.${node.name}"))
+                }
+            }
+            return float_kind_to_expr_kind(ctx.float_vars.get(node.name))
         }
         Cexpr.TypeBound => {
-            if node.is_max {
-                return "${node.type_name}.MAX"
+            if node.type_name == "f32" {
+                return FloatExprKind.F32
             }
-            return "${node.type_name}.MIN"
-        }
-        Cexpr.Old => return null
-        Cexpr.Quant => return null
-        Cexpr.Len => {
-            let t: ?String = a.cexpr_to_kova_scoped(
-                node.target,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            if t == null {
-                return null
+            if node.type_name == "f64" {
+                return FloatExprKind.F64
             }
-            return "${t}.len()"
+            return FloatExprKind.NotFloat
         }
         Cexpr.Field => {
-            let t: ?String = a.cexpr_to_kova_scoped(
-                node.target,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            if t == null {
-                return null
-            }
-            return "${t}.${node.field}"
-        }
-        Cexpr.Index => {
-            let t: ?String = a.cexpr_to_kova_scoped(
-                node.target,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            let i: ?String = a.cexpr_to_kova_scoped(
-                node.index,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            if t == null || i == null {
-                return null
-            }
-            return "${t}[${i}]"
-        }
-        Cexpr.FnCall => {
-            var out: String = "${node.name}("
-            for k in 0..<node.arg_count {
-                if k > 0 {
-                    out->append(", ")
+            let tnode: Cexpr = a.nodes[node.target]
+            match tnode {
+                Cexpr.Ident => {
+                    let shadowed: bool = (
+                        ctx.struct_prefix != null && ctx.struct_fields.contains(tnode.name)
+                    )
+                    if !shadowed {
+                        if tnode.name == "f64" {
+                            return FloatExprKind.F64
+                        }
+                        if tnode.name == "f32" {
+                            return FloatExprKind.F32
+                        }
+                    }
                 }
-                let av: ?String = a.cexpr_to_kova_scoped(
-                    a.arg_pool[node.arg_start + k],
-                    use_result_ident,
-                    struct_fields,
-                    struct_prefix,
-                )
-                if av == null {
-                    return null
-                }
-                out->append(av)
+                _ => {}
             }
-            out->append(")")
-            return out
+            let st: ?String = a.expr_struct_type(node.target, ctx)
+            if st != null {
+                return float_kind_to_expr_kind(ctx.float_fields.get("${st}.${node.field}"))
+            }
+            return FloatExprKind.NotFloat
         }
+        Cexpr.FnCall => return float_kind_to_expr_kind(ctx.float_fns.get(node.name))
         Cexpr.MethodCall => {
-            let t: ?String = a.cexpr_to_kova_scoped(
-                node.target,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            if t == null {
-                return null
+            if (
+                node.method == "is_finite"
+                || node.method == "is_nan"
+                || node.method == "is_infinite"
+            ) {
+                return FloatExprKind.NotFloat
             }
-            var out: String = "${t}.${node.method}("
-            for k in 0..<node.arg_count {
-                if k > 0 {
-                    out->append(", ")
-                }
-                let av: ?String = a.cexpr_to_kova_scoped(
-                    a.arg_pool[node.arg_start + k],
-                    use_result_ident,
-                    struct_fields,
-                    struct_prefix,
+            let st: ?String = a.expr_struct_type(node.target, ctx)
+            if st != null {
+                let mk: FloatExprKind = float_kind_to_expr_kind(
+                    ctx.float_fns.get("${st}.${node.method}"),
                 )
-                if av == null {
-                    return null
+                if mk != FloatExprKind.NotFloat {
+                    return mk
                 }
-                out->append(av)
             }
-            out->append(")")
-            return out
+            return FloatExprKind.NotFloat
         }
         Cexpr.Unary => {
-            let inner: ?String = a.cexpr_to_kova_scoped(
-                node.operand,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            if inner == null {
-                return null
+            if node.op == CunOp.Neg {
+                return a.expr_float_kind(node.operand, ctx)
             }
-            match node.op {
-                CunOp.Not => return "(!(${inner}))"
-                CunOp.Neg => return "(-(${inner}))"
-            }
+            return FloatExprKind.NotFloat
         }
         Cexpr.Binary => {
-            let l: ?String = a.cexpr_to_kova_scoped(
-                node.lhs,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            let r: ?String = a.cexpr_to_kova_scoped(
-                node.rhs,
-                use_result_ident,
-                struct_fields,
-                struct_prefix,
-            )
-            if l == null || r == null {
-                return null
-            }
             match node.op {
-                CbinOp.Iff => return "((${l}) == (${r}))"
-                CbinOp.Imp => return "(!(${l}) || (${r}))"
-                CbinOp.Or => return "((${l}) || (${r}))"
-                CbinOp.And => return "((${l}) && (${r}))"
-                CbinOp.Eq => return "((${l}) == (${r}))"
-                CbinOp.Ne => return "((${l}) != (${r}))"
-                CbinOp.Lt => return "((${l}) < (${r}))"
-                CbinOp.Le => return "((${l}) <= (${r}))"
-                CbinOp.Gt => return "((${l}) > (${r}))"
-                CbinOp.Ge => return "((${l}) >= (${r}))"
-                CbinOp.Add => return "((${l}) + (${r}))"
-                CbinOp.Sub => return "((${l}) - (${r}))"
-                CbinOp.Mul => return "((${l}) * (${r}))"
-                CbinOp.Div => return "((${l}) / (${r}))"
-                CbinOp.Rem => return "((${l}) % (${r}))"
+                CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
+                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx)
+                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx)
+                    if lk == FloatExprKind.NotFloat && rk == FloatExprKind.NotFloat {
+                        return FloatExprKind.NotFloat
+                    }
+                    if lk == FloatExprKind.F64 || rk == FloatExprKind.F64 {
+                        return FloatExprKind.F64
+                    }
+                    if lk == FloatExprKind.F32 || rk == FloatExprKind.F32 {
+                        return FloatExprKind.F32
+                    }
+                    return FloatExprKind.Untyped
+                }
+                _ => return FloatExprKind.NotFloat
             }
         }
+        _ => return FloatExprKind.NotFloat
     }
 }
 
@@ -577,36 +553,210 @@ fn (a: Carena).collect_req_int_literals(id: usize, out: mut List<u64>, seen: mut
     }
 }
 
-fn (a: Carena).cexpr_to_kova_typed(
-    id: usize,
-    use_result_ident: String,
-    struct_fields: Set<String>,
-    struct_prefix: ?String,
-    int_types: Map<String, IntKind>,
-) ?String {
+// R6-03: Unified contract-to-Kova translator supporting exact float constants (`kova_const_expr`),
+// float predicates (`math::is_finite`/`is_nan`/`is_inf`), float comparisons (`kprove_f*`),
+// and R4-016 `i64`-widened integer math while failing closed (`null`) on unsupported constructs.
+fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
     let node: Cexpr = a.nodes[id]
     match node {
+        Cexpr.IntLit => return node.text.clone()
+        Cexpr.FloatLit => return node.text.clone()
+        Cexpr.BoolLit => {
+            if node.value {
+                return "true"
+            }
+            return "false"
+        }
+        Cexpr.StrLit => return escape_kova_string_lit(node.value)
+        Cexpr.NullLit => return "null"
+        Cexpr.Result => return ctx.use_result_ident.clone()
+        Cexpr.Ident => {
+            if ctx.struct_prefix != null && ctx.struct_fields.contains(node.name) {
+                return "${ctx.struct_prefix}.${node.name}"
+            }
+            return node.name.clone()
+        }
+        Cexpr.TypeBound => {
+            if node.type_name == "f64" {
+                if node.is_max {
+                    return FloatKind.F64.kova_const_expr("MAX")
+                }
+                return FloatKind.F64.kova_const_expr("MIN")
+            }
+            if node.type_name == "f32" {
+                if node.is_max {
+                    return FloatKind.F32.kova_const_expr("MAX")
+                }
+                return FloatKind.F32.kova_const_expr("MIN")
+            }
+            if IntKind.from_name(node.type_name) == null {
+                return null
+            }
+            if node.is_max {
+                return "${node.type_name}.MAX"
+            }
+            return "${node.type_name}.MIN"
+        }
+        Cexpr.Old => return null
+        Cexpr.Quant => return null
+        Cexpr.Len => {
+            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
+            if t == null {
+                return null
+            }
+            return "${t}.len()"
+        }
+        Cexpr.Field => {
+            let tnode: Cexpr = a.nodes[node.target]
+            match tnode {
+                Cexpr.Ident => {
+                    let shadowed: bool = (
+                        ctx.struct_prefix != null && ctx.struct_fields.contains(tnode.name)
+                    )
+                    if !shadowed {
+                        if tnode.name == "f64" {
+                            return FloatKind.F64.kova_const_expr(node.field)
+                        }
+                        if tnode.name == "f32" {
+                            return FloatKind.F32.kova_const_expr(node.field)
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if a.expr_float_kind(node.target, ctx) != FloatExprKind.NotFloat {
+                return null
+            }
+            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
+            if t == null {
+                return null
+            }
+            return "${t}.${node.field}"
+        }
+        Cexpr.Index => {
+            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
+            let i: ?String = a.cexpr_to_kova_typed(node.index, ctx)
+            if t == null || i == null {
+                return null
+            }
+            return "${t}[${i}]"
+        }
+        Cexpr.FnCall => {
+            var out: String = "${node.name}("
+            for k in 0..<node.arg_count {
+                if k > 0 {
+                    out->append(", ")
+                }
+                let av: ?String = a.cexpr_to_kova_typed(a.arg_pool[node.arg_start + k], ctx)
+                if av == null {
+                    return null
+                }
+                out->append(av)
+            }
+            out->append(")")
+            return out
+        }
+        Cexpr.MethodCall => {
+            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
+            if t == null {
+                return null
+            }
+            if a.expr_float_kind(node.target, ctx) != FloatExprKind.NotFloat {
+                if node.arg_count == 0 {
+                    if node.method == "is_finite" {
+                        return "math::is_finite(${t})"
+                    }
+                    if node.method == "is_nan" {
+                        return "math::is_nan(${t})"
+                    }
+                    if node.method == "is_infinite" {
+                        return "math::is_inf(${t})"
+                    }
+                }
+                return null
+            }
+            var out: String = "${t}.${node.method}("
+            for k in 0..<node.arg_count {
+                if k > 0 {
+                    out->append(", ")
+                }
+                let av: ?String = a.cexpr_to_kova_typed(a.arg_pool[node.arg_start + k], ctx)
+                if av == null {
+                    return null
+                }
+                out->append(av)
+            }
+            out->append(")")
+            return out
+        }
+        Cexpr.Unary => {
+            let inner: ?String = a.cexpr_to_kova_typed(node.operand, ctx)
+            if inner == null {
+                return null
+            }
+            match node.op {
+                CunOp.Not => return "(!(${inner}))"
+                CunOp.Neg => return "(-(${inner}))"
+            }
+        }
         Cexpr.Binary => {
             match node.op {
                 CbinOp.Eq, CbinOp.Ne, CbinOp.Lt, CbinOp.Le, CbinOp.Gt, CbinOp.Ge => {
+                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx)
+                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx)
+                    let is_null_cmp: bool = a.is_null_lit(node.lhs) || a.is_null_lit(node.rhs)
+                    if (
+                        !is_null_cmp
+                        && (lk != FloatExprKind.NotFloat || rk != FloatExprKind.NotFloat)
+                    ) {
+                        let l_raw: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
+                        let r_raw: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
+                        if l_raw == null || r_raw == null {
+                            return null
+                        }
+                        var l: String = own l_raw
+                        var r: String = own r_raw
+                        if lk == FloatExprKind.F32 && rk == FloatExprKind.F64 {
+                            l = "f64(${l})"
+                        } else if lk == FloatExprKind.F64 && rk == FloatExprKind.F32 {
+                            r = "f64(${r})"
+                        }
+                        match node.op {
+                            CbinOp.Eq => return "kprove_feq(${l}, ${r})"
+                            CbinOp.Ne => return "kprove_fne(${l}, ${r})"
+                            CbinOp.Lt => return "kprove_flt(${l}, ${r})"
+                            CbinOp.Le => return "kprove_fle(${l}, ${r})"
+                            CbinOp.Gt => return "kprove_fgt(${l}, ${r})"
+                            CbinOp.Ge => return "kprove_fge(${l}, ${r})"
+                            _ => return null
+                        }
+                    }
                     if a.expr_has_math_op(node.lhs) || a.expr_has_math_op(node.rhs) {
                         if (
-                            !a.expr_math_widening_safe(node.lhs, int_types, use_result_ident)
-                            || !a.expr_math_widening_safe(node.rhs, int_types, use_result_ident)
+                            !a.expr_math_widening_safe(
+                                node.lhs,
+                                ctx.int_types,
+                                ctx.use_result_ident,
+                            )
+                            || !a.expr_math_widening_safe(
+                                node.rhs,
+                                ctx.int_types,
+                                ctx.use_result_ident,
+                            )
                         ) {
                             return null
                         }
                         let wl: ?String = a.cexpr_to_kova_i64(
                             node.lhs,
-                            use_result_ident,
-                            struct_fields,
-                            struct_prefix,
+                            ctx.use_result_ident,
+                            ctx.struct_fields,
+                            ctx.struct_prefix,
                         )
                         let wr: ?String = a.cexpr_to_kova_i64(
                             node.rhs,
-                            use_result_ident,
-                            struct_fields,
-                            struct_prefix,
+                            ctx.use_result_ident,
+                            ctx.struct_fields,
+                            ctx.struct_prefix,
                         )
                         if wl == null || wr == null {
                             return null
@@ -621,22 +771,24 @@ fn (a: Carena).cexpr_to_kova_typed(
                             _ => return null
                         }
                     }
+                    let l: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
+                    let r: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
+                    if l == null || r == null {
+                        return null
+                    }
+                    match node.op {
+                        CbinOp.Eq => return "((${l}) == (${r}))"
+                        CbinOp.Ne => return "((${l}) != (${r}))"
+                        CbinOp.Lt => return "((${l}) < (${r}))"
+                        CbinOp.Le => return "((${l}) <= (${r}))"
+                        CbinOp.Gt => return "((${l}) > (${r}))"
+                        CbinOp.Ge => return "((${l}) >= (${r}))"
+                        _ => return null
+                    }
                 }
                 CbinOp.And, CbinOp.Or, CbinOp.Imp, CbinOp.Iff => {
-                    let l: ?String = a.cexpr_to_kova_typed(
-                        node.lhs,
-                        use_result_ident,
-                        struct_fields,
-                        struct_prefix,
-                        int_types,
-                    )
-                    let r: ?String = a.cexpr_to_kova_typed(
-                        node.rhs,
-                        use_result_ident,
-                        struct_fields,
-                        struct_prefix,
-                        int_types,
-                    )
+                    let l: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
+                    let r: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
                     if l == null || r == null {
                         return null
                     }
@@ -649,31 +801,44 @@ fn (a: Carena).cexpr_to_kova_typed(
                     }
                 }
                 CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
-                    if !a.expr_math_widening_safe(id, int_types, use_result_ident) {
+                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx)
+                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx)
+                    if lk != FloatExprKind.NotFloat || rk != FloatExprKind.NotFloat {
+                        if node.op == CbinOp.Rem {
+                            return null
+                        }
+                        if (
+                            (lk == FloatExprKind.F32 && rk == FloatExprKind.F64)
+                            || (lk == FloatExprKind.F64 && rk == FloatExprKind.F32)
+                        ) {
+                            return null
+                        }
+                        let l: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
+                        let r: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
+                        if l == null || r == null {
+                            return null
+                        }
+                        match node.op {
+                            CbinOp.Add => return "((${l}) + (${r}))"
+                            CbinOp.Sub => return "((${l}) - (${r}))"
+                            CbinOp.Mul => return "((${l}) * (${r}))"
+                            CbinOp.Div => return "((${l}) / (${r}))"
+                            _ => return null
+                        }
+                    }
+                    if !a.expr_math_widening_safe(id, ctx.int_types, ctx.use_result_ident) {
                         return null
                     }
-                    return a.cexpr_to_kova_i64(id, use_result_ident, struct_fields, struct_prefix)
+                    return a.cexpr_to_kova_i64(
+                        id,
+                        ctx.use_result_ident,
+                        ctx.struct_fields,
+                        ctx.struct_prefix,
+                    )
                 }
             }
         }
-        Cexpr.Unary => {
-            if node.op == CunOp.Not {
-                let inner: ?String = a.cexpr_to_kova_typed(
-                    node.operand,
-                    use_result_ident,
-                    struct_fields,
-                    struct_prefix,
-                    int_types,
-                )
-                if inner == null {
-                    return null
-                }
-                return "(!(${inner}))"
-            }
-        }
-        _ => {}
     }
-    return a.cexpr_to_kova_scoped(id, use_result_ident, struct_fields, struct_prefix)
 }
 
 fn (unit: LoadedUnit).collect_param_enums(
@@ -769,6 +934,12 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
                 IntKind.Isize => return "isize(i64(${idx_var} % 201) - 100)"
             }
         }
+        Ktype.Float => {
+            match pty.kind {
+                FloatKind.F64 => return "kprove_sample_f64(${idx_var})"
+                FloatKind.F32 => return "kprove_sample_f32(${idx_var})"
+            }
+        }
         Ktype.Enum => {
             if pty.has_payloads {
                 return null
@@ -819,6 +990,7 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
 fn (k: Ktype).kova_type_spelling() ?String {
     match k {
         Ktype.Int => return k.kind.name()
+        Ktype.Float => return k.kind.name()
         Ktype.Bool => return "bool"
         Ktype.Str => return "String"
         Ktype.Enum => return k.name.clone()
@@ -846,7 +1018,7 @@ fn (k: Ktype).kova_type_spelling() ?String {
 
 fn (k: Ktype).can_format_cex() bool {
     match k {
-        Ktype.Int, Ktype.Bool, Ktype.Str => return true
+        Ktype.Int, Ktype.Float, Ktype.Bool, Ktype.Str => return true
         _ => return false
     }
 }
@@ -875,152 +1047,230 @@ fn (k: Ktype).is_signed_int() bool {
     }
 }
 
+fn (k: Ktype).is_shrinkable() bool {
+    if k.is_unsigned_int() || k.is_signed_int() {
+        return true
+    }
+    match k {
+        Ktype.Str, Ktype.Optional, Ktype.Slice => return true
+        _ => return false
+    }
+}
+
+fn (k: Ktype).is_attached_receiver() bool {
+    match k {
+        Ktype.Struct, Ktype.Enum => return true
+        _ => return false
+    }
+}
+
 pub fn (unit: LoadedUnit).emit_differential_tests(
     bound: BoundContracts,
     out_path: String,
     seed: u64,
     io: std::Io,
 ) EmitTestsReport!std::IoError {
-    var out = ""
-    out->append(
-        "// Auto-generated by `kprove --emit-tests` (seed=${seed}) with native shrinking & deterministic replay.\n",
-    )
-    out->append("import std::testing\n\n")
-    out->append("const KPROVE_SEED: u64 = ${seed}\n\n")
-    out->append("fn kprove_rng(state: mut u64) u64 {\n")
-    out->append("    var x: u64 = state\n")
-    out->append("    x ^= x << 13\n")
-    out->append("    x ^= x >> 7\n")
-    out->append("    x ^= x << 17\n")
-    out->append("    state.* = x\n")
-    out->append("    return x\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_usize_hint(r: u64, hints: []usize) usize {\n")
-    out->append("    if hints.len() > 0 && (r % 2) == 0 {\n")
-    out->append("        return hints[usize(r / 2) % hints.len()]\n")
-    out->append("    }\n")
-    out->append("    let bucket: u64 = (r / 2) % 4\n")
-    out->append("    if bucket == 0 { return usize(r % 16) }\n")
-    out->append("    if bucket == 1 { return usize(r % 256) }\n")
-    out->append("    if bucket == 2 { return usize(r % 65536) }\n")
-    out->append("    return usize(r % 1000000)\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_u32(r: u64) u32 {\n")
-    out->append("    let m: u64 = r % 8\n")
-    out->append("    if m == 0 { return 0 }\n")
-    out->append("    if m == 1 { return 1 }\n")
-    out->append("    if m == 2 { return 7 }\n")
-    out->append("    if m == 3 { return 100 }\n")
-    out->append("    if m == 4 { return 1000 }\n")
-    out->append("    if m == 5 { return 477218588 }\n")
-    out->append("    if m == 6 { return u32.MAX - 1 }\n")
-    out->append("    return u32.wrap(r)\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_u64(r: u64) u64 {\n")
-    out->append("    let m: u64 = r % 6\n")
-    out->append("    if m == 0 { return 0 }\n")
-    out->append("    if m == 1 { return 1 }\n")
-    out->append("    if m == 2 { return 42 }\n")
-    out->append("    if m == 3 { return 10000 }\n")
-    out->append("    if m == 4 { return u64.MAX - 1 }\n")
-    out->append("    return r\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_i32(r: u64) i32 {\n")
-    out->append("    let m: u64 = r % 8\n")
-    out->append("    if m == 0 { return 0 }\n")
-    out->append("    if m == 1 { return 1 }\n")
-    out->append("    if m == 2 { return -1 }\n")
-    out->append("    if m == 3 { return 42 }\n")
-    out->append("    if m == 4 { return -42 }\n")
-    out->append("    if m == 5 { return i32.MAX }\n")
-    out->append("    if m == 6 { return i32.MIN + 1 }\n")
-    out->append("    return i32.wrap(r)\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_i64(r: u64) i64 {\n")
-    out->append("    let m: u64 = r % 6\n")
-    out->append("    if m == 0 { return 0 }\n")
-    out->append("    if m == 1 { return 1 }\n")
-    out->append("    if m == 2 { return -1 }\n")
-    out->append("    if m == 3 { return 1000 }\n")
-    out->append("    if m == 4 { return -1000 }\n")
-    out->append("    return i64.wrap(r)\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_str(r: u64) String {\n")
-    out->append("    let m: u64 = r % 4\n")
-    out->append("    if m == 0 { return \"\" }\n")
-    out->append("    if m == 1 { return \"agent-a\" }\n")
-    out->append("    if m == 2 { return \"agent-b\" }\n")
-    out->append("    return \"agent-c\"\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_opt_str(r: u64) ?String {\n")
-    out->append("    let m: u64 = r % 5\n")
-    out->append("    if m == 0 { return null }\n")
-    out->append("    if m == 1 { return \"\" }\n")
-    out->append("    if m == 2 { return \"agent-a\" }\n")
-    out->append("    if m == 3 { return \"agent-b\" }\n")
-    out->append("    return \"agent-c\"\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_opt_usize(r: u64) ?usize {\n")
-    out->append("    if (r % 3) == 0 { return null }\n")
-    out->append("    return usize(r % 16)\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_opt_bool(r: u64) ?bool {\n")
-    out->append("    let m: u64 = r % 3\n")
-    out->append("    if m == 0 { return null }\n")
-    out->append("    return m == 1\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_opt_u64(r: u64) ?u64 {\n")
-    out->append("    if (r % 3) == 0 { return null }\n")
-    out->append("    return kprove_sample_u64(r / 3)\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_opt_u32(r: u64) ?u32 {\n")
-    out->append("    if (r % 3) == 0 { return null }\n")
-    out->append("    return kprove_sample_u32(r / 3)\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_u8_list(r: u64) List<u8> {\n")
-    out->append("    let m: u64 = r % 5\n")
-    out->append("    if m == 0 { return List<u8>.new() }\n")
-    out->append("    if m == 1 { return List<u8>.from([48, 49, 50]) }\n")
-    out->append(
+    var helpers = ""
+    helpers->append("const KPROVE_SEED: u64 = ${seed}\n\n")
+    helpers->append("fn kprove_rng(state: mut u64) u64 {\n")
+    helpers->append("    var x: u64 = state\n")
+    helpers->append("    x ^= x << 13\n")
+    helpers->append("    x ^= x >> 7\n")
+    helpers->append("    x ^= x << 17\n")
+    helpers->append("    state.* = x\n")
+    helpers->append("    return x\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_usize_hint(r: u64, hints: []usize) usize {\n")
+    helpers->append("    if hints.len() > 0 && (r % 2) == 0 {\n")
+    helpers->append("        return hints[usize(r / 2) % hints.len()]\n")
+    helpers->append("    }\n")
+    helpers->append("    let bucket: u64 = (r / 2) % 4\n")
+    helpers->append("    if bucket == 0 { return usize(r % 16) }\n")
+    helpers->append("    if bucket == 1 { return usize(r % 256) }\n")
+    helpers->append("    if bucket == 2 { return usize(r % 65536) }\n")
+    helpers->append("    return usize(r % 1000000)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_u32(r: u64) u32 {\n")
+    helpers->append("    let m: u64 = r % 8\n")
+    helpers->append("    if m == 0 { return 0 }\n")
+    helpers->append("    if m == 1 { return 1 }\n")
+    helpers->append("    if m == 2 { return 7 }\n")
+    helpers->append("    if m == 3 { return 100 }\n")
+    helpers->append("    if m == 4 { return 1000 }\n")
+    helpers->append("    if m == 5 { return 477218588 }\n")
+    helpers->append("    if m == 6 { return u32.MAX - 1 }\n")
+    helpers->append("    return u32.wrap(r)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_u64(r: u64) u64 {\n")
+    helpers->append("    let m: u64 = r % 6\n")
+    helpers->append("    if m == 0 { return 0 }\n")
+    helpers->append("    if m == 1 { return 1 }\n")
+    helpers->append("    if m == 2 { return 42 }\n")
+    helpers->append("    if m == 3 { return 10000 }\n")
+    helpers->append("    if m == 4 { return u64.MAX - 1 }\n")
+    helpers->append("    return r\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_i32(r: u64) i32 {\n")
+    helpers->append("    let m: u64 = r % 8\n")
+    helpers->append("    if m == 0 { return 0 }\n")
+    helpers->append("    if m == 1 { return 1 }\n")
+    helpers->append("    if m == 2 { return -1 }\n")
+    helpers->append("    if m == 3 { return 42 }\n")
+    helpers->append("    if m == 4 { return -42 }\n")
+    helpers->append("    if m == 5 { return i32.MAX }\n")
+    helpers->append("    if m == 6 { return i32.MIN + 1 }\n")
+    helpers->append("    return i32.wrap(r)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_i64(r: u64) i64 {\n")
+    helpers->append("    let m: u64 = r % 6\n")
+    helpers->append("    if m == 0 { return 0 }\n")
+    helpers->append("    if m == 1 { return 1 }\n")
+    helpers->append("    if m == 2 { return -1 }\n")
+    helpers->append("    if m == 3 { return 1000 }\n")
+    helpers->append("    if m == 4 { return -1000 }\n")
+    helpers->append("    return i64.wrap(r)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_f64(r: u64) f64 {\n")
+    helpers->append("    let m: u64 = r % 16\n")
+    helpers->append("    if m == 0 { return 0.0 }\n")
+    helpers->append("    if m == 1 { return 1.0 }\n")
+    helpers->append("    if m == 2 { return -1.0 }\n")
+    helpers->append("    if m == 3 { return 0.5 }\n")
+    helpers->append("    if m == 4 { return 42.0 }\n")
+    helpers->append("    if m == 5 { return -42.0 }\n")
+    helpers->append("    if m == 6 { return f64.MAX }\n")
+    helpers->append("    if m == 7 { return -f64.MAX }\n")
+    helpers->append("    if m == 8 { return f64.from_bits(0x0010000000000000) }\n")
+    helpers->append("    if m == 9 { return f64.EPSILON }\n")
+    helpers->append("    if m == 10 { return f64.INF }\n")
+    helpers->append("    if m == 11 { return -f64.INF }\n")
+    helpers->append("    if m == 12 { return f64.NAN }\n")
+    helpers->append("    if m == 13 { return f64.from_bits(0x8000000000000000) }\n")
+    helpers->append("    if m == 14 { return 1000.5 }\n")
+    helpers->append("    return -1000.5\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_f32(r: u64) f32 {\n")
+    helpers->append("    let m: u64 = r % 16\n")
+    helpers->append("    if m == 0 { return 0.0 }\n")
+    helpers->append("    if m == 1 { return 1.0 }\n")
+    helpers->append("    if m == 2 { return -1.0 }\n")
+    helpers->append("    if m == 3 { return 0.5 }\n")
+    helpers->append("    if m == 4 { return 42.0 }\n")
+    helpers->append("    if m == 5 { return -42.0 }\n")
+    helpers->append("    if m == 6 { return f32.MAX }\n")
+    helpers->append("    if m == 7 { return -f32.MAX }\n")
+    helpers->append("    if m == 8 { return f32.from_bits(0x00800000) }\n")
+    helpers->append("    if m == 9 { return f32.EPSILON }\n")
+    helpers->append("    if m == 10 { return f32.INF }\n")
+    helpers->append("    if m == 11 { return -f32.INF }\n")
+    helpers->append("    if m == 12 { return f32.NAN }\n")
+    helpers->append("    if m == 13 { return f32.from_bits(0x80000000) }\n")
+    helpers->append("    if m == 14 { return 1000.5 }\n")
+    helpers->append("    return -1000.5\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_str(r: u64) String {\n")
+    helpers->append("    let m: u64 = r % 4\n")
+    helpers->append("    if m == 0 { return \"\" }\n")
+    helpers->append("    if m == 1 { return \"agent-a\" }\n")
+    helpers->append("    if m == 2 { return \"agent-b\" }\n")
+    helpers->append("    return \"agent-c\"\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_opt_str(r: u64) ?String {\n")
+    helpers->append("    let m: u64 = r % 5\n")
+    helpers->append("    if m == 0 { return null }\n")
+    helpers->append("    if m == 1 { return \"\" }\n")
+    helpers->append("    if m == 2 { return \"agent-a\" }\n")
+    helpers->append("    if m == 3 { return \"agent-b\" }\n")
+    helpers->append("    return \"agent-c\"\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_opt_usize(r: u64) ?usize {\n")
+    helpers->append("    if (r % 3) == 0 { return null }\n")
+    helpers->append("    return usize(r % 16)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_opt_bool(r: u64) ?bool {\n")
+    helpers->append("    let m: u64 = r % 3\n")
+    helpers->append("    if m == 0 { return null }\n")
+    helpers->append("    return m == 1\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_opt_u64(r: u64) ?u64 {\n")
+    helpers->append("    if (r % 3) == 0 { return null }\n")
+    helpers->append("    return kprove_sample_u64(r / 3)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_opt_u32(r: u64) ?u32 {\n")
+    helpers->append("    if (r % 3) == 0 { return null }\n")
+    helpers->append("    return kprove_sample_u32(r / 3)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_u8_list(r: u64) List<u8> {\n")
+    helpers->append("    let m: u64 = r % 5\n")
+    helpers->append("    if m == 0 { return List<u8>.new() }\n")
+    helpers->append("    if m == 1 { return List<u8>.from([48, 49, 50]) }\n")
+    helpers->append(
         "    if m == 2 { return List<u8>.from([57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57]) }\n",
     )
-    out->append("    if m == 3 { return List<u8>.from([34, 97, 98, 34, 58, 49, 50, 51]) }\n")
-    out->append("    return List<u8>.from([0, 1, 2, 3, 255])\n")
-    out->append("}\n\n")
-    out->append("fn kprove_sample_u32_list(r: u64) List<u32> {\n")
-    out->append("    let m: u64 = r % 4\n")
-    out->append("    if m == 0 { return List<u32>.new() }\n")
-    out->append("    if m == 1 { return List<u32>.from([1, 2, 3, 4]) }\n")
-    out->append("    if m == 2 { return List<u32>.from([0, 10, 20, 30, 40]) }\n")
-    out->append("    return List<u32>.from([u32.MAX, 1, 2, 3])\n")
-    out->append("}\n\n")
-    out->append("test \"kprove_diff_generators_sanity\" {\n")
-    out->append("    var s: u64 = 1\n")
-    out->append("    let r: u64 = kprove_rng(mut s)\n")
-    out->append("    var mix: u64 = u64(kprove_sample_u32(r)) +% kprove_sample_u64(r)\n")
-    out->append("    mix +%= u64.wrap(kprove_sample_i32(r)) +% u64.wrap(kprove_sample_i64(r))\n")
-    out->append("    mix +%= u64(kprove_sample_str(r).len())\n")
-    out->append("    let f: ?String = kprove_sample_opt_str(r)\n")
-    out->append("    if f != null {\n        mix +%= u64(f.len())\n    }\n")
-    out->append("    let g: ?usize = kprove_sample_opt_usize(r)\n")
-    out->append("    if g != null {\n        mix +%= u64(g)\n    }\n")
-    out->append("    let ob: ?bool = kprove_sample_opt_bool(r)\n")
-    out->append("    if ob != null && ob {\n        mix +%= 1\n    }\n")
-    out->append("    let o64: ?u64 = kprove_sample_opt_u64(r)\n")
-    out->append("    if o64 != null {\n        mix +%= o64\n    }\n")
-    out->append("    let o32: ?u32 = kprove_sample_opt_u32(r)\n")
-    out->append("    if o32 != null {\n        mix +%= u64(o32)\n    }\n")
-    out->append(
+    helpers->append("    if m == 3 { return List<u8>.from([34, 97, 98, 34, 58, 49, 50, 51]) }\n")
+    helpers->append("    return List<u8>.from([0, 1, 2, 3, 255])\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_u32_list(r: u64) List<u32> {\n")
+    helpers->append("    let m: u64 = r % 4\n")
+    helpers->append("    if m == 0 { return List<u32>.new() }\n")
+    helpers->append("    if m == 1 { return List<u32>.from([1, 2, 3, 4]) }\n")
+    helpers->append("    if m == 2 { return List<u32>.from([0, 10, 20, 30, 40]) }\n")
+    helpers->append("    return List<u32>.from([u32.MAX, 1, 2, 3])\n")
+    helpers->append("}\n\n")
+    helpers->append("test \"kprove_diff_generators_sanity\" {\n")
+    helpers->append("    var s: u64 = 1\n")
+    helpers->append("    let r: u64 = kprove_rng(mut s)\n")
+    helpers->append("    var mix: u64 = u64(kprove_sample_u32(r)) +% kprove_sample_u64(r)\n")
+    helpers->append(
+        "    mix +%= u64.wrap(kprove_sample_i32(r)) +% u64.wrap(kprove_sample_i64(r))\n",
+    )
+    helpers->append(
+        "    mix +%= f64.to_bits(kprove_sample_f64(r)) +% u64(f32.to_bits(kprove_sample_f32(r)))\n",
+    )
+    helpers->append("    mix +%= u64(kprove_sample_str(r).len())\n")
+    helpers->append("    let f: ?String = kprove_sample_opt_str(r)\n")
+    helpers->append("    if f != null {\n        mix +%= u64(f.len())\n    }\n")
+    helpers->append("    let g: ?usize = kprove_sample_opt_usize(r)\n")
+    helpers->append("    if g != null {\n        mix +%= u64(g)\n    }\n")
+    helpers->append("    let ob: ?bool = kprove_sample_opt_bool(r)\n")
+    helpers->append("    if ob != null && ob {\n        mix +%= 1\n    }\n")
+    helpers->append("    let o64: ?u64 = kprove_sample_opt_u64(r)\n")
+    helpers->append("    if o64 != null {\n        mix +%= o64\n    }\n")
+    helpers->append("    let o32: ?u32 = kprove_sample_opt_u32(r)\n")
+    helpers->append("    if o32 != null {\n        mix +%= u64(o32)\n    }\n")
+    helpers->append(
         "    mix +%= u64(kprove_sample_u8_list(r).len()) +% u64(kprove_sample_u32_list(r).len())\n",
     )
-    out->append("    var h0 = List<usize>.new()\n")
-    out->append("    h0->push(usize(1))\n")
-    out->append("    mix +%= u64(kprove_sample_usize_hint(r, h0[0..]))\n")
-    out->append("    testing::expect(s != 0 || mix == 0)\n")
-    out->append("}\n\n")
+    helpers->append("    var h0 = List<usize>.new()\n")
+    helpers->append("    h0->push(usize(1))\n")
+    helpers->append("    mix +%= u64(kprove_sample_usize_hint(r, h0[0..]))\n")
+    helpers->append("    testing::expect(s != 0 || mix == 0)\n")
+    helpers->append("}\n\n")
 
     var rep = EmitTestsReport{ .. }
+    var out = ""
     let all_fns: []checked::Function = unit.module.function_rows()
+    var unit_float_fns = Map<String, FloatKind>.new()
+    for uf in all_fns {
+        if uf.in_std || uf.generic || uf.ret == null {
+            continue
+        }
+        let uret: Ktype = unit.classify_type(uf.ret)
+        match uret {
+            Ktype.Float => {
+                let uname: String = String.over(unit.module.text(uf.name)).clone()
+                if uf.owner != null {
+                    let uow: String = short_type_name(
+                        String.over(unit.module.text(uf.owner)).clone(),
+                    )
+                    unit_float_fns->put("${uow}.${uname}", uret.kind)
+                } else {
+                    unit_float_fns->put(own uname, uret.kind)
+                }
+            }
+            _ => {}
+        }
+    }
     for row_idx, f in all_fns {
         if f.in_std || f.loc == null || f.generic {
             continue
@@ -1066,8 +1316,26 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         var param_names = List<String>.new()
         var param_types = List<Ktype>.new()
         var int_types = Map<String, IntKind>.new()
+        var float_vars = Map<String, FloatKind>.new()
+        var float_fields = Map<String, FloatKind>.new()
+        var struct_types = Map<String, String>.new()
         match ret_ty {
             Ktype.Int => int_types->put("__res", ret_ty.kind)
+            Ktype.Float => float_vars->put("__res", ret_ty.kind)
+            Ktype.Struct => {
+                struct_types->put("__res", ret_ty.name.clone())
+                let rfinfos: ?List<StructFieldInfo> = unit.struct_fields(ret_ty.type_raw)
+                if rfinfos != null {
+                    for rfi in rfinfos {
+                        match rfi.ty {
+                            Ktype.Float => {
+                                float_fields->put("${ret_ty.name}.${rfi.name}", rfi.ty.kind)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         var enum_decls = Map<u64, List<String>>.new()
@@ -1096,6 +1364,8 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                         uses_usize_param = true
                     }
                 }
+                Ktype.Float => float_vars->put(pname.clone(), pty.kind)
+                Ktype.Struct => struct_types->put(pname.clone(), pty.name.clone())
                 _ => {}
             }
             unit.collect_param_enums(pty, mut enum_decls, mut enum_names)
@@ -1115,6 +1385,9 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                                     if fi.ty.kind == IntKind.Usize {
                                         uses_usize_param = true
                                     }
+                                }
+                                Ktype.Float => {
+                                    float_fields->put("${pty.name}.${fi.name}", fi.ty.kind)
                                 }
                                 Ktype.Optional => {
                                     match fi.ty.inner {
@@ -1159,14 +1432,18 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                                 fset->add(fi.name.clone())
                             }
                         }
+                        let inv_ctx = KovaEmitCtx{
+                            use_result_ident: "__res",
+                            struct_fields: own fset,
+                            struct_prefix: param_names[pi].clone(),
+                            int_types: int_types.clone(),
+                            float_vars: float_vars.clone(),
+                            float_fields: float_fields.clone(),
+                            float_fns: unit_float_fns.clone(),
+                            struct_types: struct_types.clone(),
+                        }
                         for inv in sc.invariants {
-                            let ki: ?String = bound.arena.cexpr_to_kova_typed(
-                                inv.expr,
-                                "__res",
-                                fset,
-                                param_names[pi],
-                                int_types,
-                            )
+                            let ki: ?String = bound.arena.cexpr_to_kova_typed(inv.expr, inv_ctx)
                             if ki == null {
                                 req_ok = false
                                 break
@@ -1181,16 +1458,20 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 break
             }
         }
+        let fn_ctx = KovaEmitCtx{
+            use_result_ident: "__res",
+            struct_fields: Set<String>.new(),
+            struct_prefix: null,
+            int_types: own int_types,
+            float_vars: own float_vars,
+            float_fields: own float_fields,
+            float_fns: unit_float_fns.clone(),
+            struct_types: own struct_types,
+        }
         if fcs != null && req_ok {
             for rq in fcs.requires {
                 bound.arena.collect_req_int_literals(rq.expr, mut req_hints, mut seen_hints)
-                let kr: ?String = bound.arena.cexpr_to_kova_typed(
-                    rq.expr,
-                    "__res",
-                    Set<String>.new(),
-                    null,
-                    int_types,
-                )
+                let kr: ?String = bound.arena.cexpr_to_kova_typed(rq.expr, fn_ctx)
                 if kr == null {
                     req_ok = false
                     break
@@ -1217,13 +1498,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 ens_untranslated = fcs.ensures.len()
             } else {
                 for en in fcs.ensures {
-                    let ke: ?String = bound.arena.cexpr_to_kova_typed(
-                        en.expr,
-                        "__res",
-                        Set<String>.new(),
-                        null,
-                        int_types,
-                    )
+                    let ke: ?String = bound.arena.cexpr_to_kova_typed(en.expr, fn_ctx)
                     if ke == null {
                         ens_untranslated += 1
                     } else {
@@ -1288,16 +1563,30 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         let needs_res: bool = (
             ret_ty != Ktype.Void && (ens_uses_res || (fcs != null && fcs.equivalent != null))
         )
+        let eval_as_method: bool = param_types.len() > 0 && param_types[0].is_attached_receiver()
         var fn_sig = ""
-        for pi in 0..<param_names.len() {
-            if pi > 0 {
+        let sig_start: usize
+        if eval_as_method {
+            sig_start = 1
+        } else {
+            sig_start = 0
+        }
+        for pi in sig_start..<param_names.len() {
+            if pi > sig_start {
                 fn_sig->append(", ")
             }
             let tsp: String = param_types[pi].kova_type_spelling() ?? "u64"
             fn_sig->append("${param_names[pi]}: ${tsp}")
         }
         // Returns 0 = requires false (skipped), 1 = property holds, 2 = property FAILED!
-        out->append("fn kprove_prop_eval_${test_idx}(${fn_sig}) u8 {\n")
+        if eval_as_method {
+            let tsp0: String = param_types[0].kova_type_spelling() ?? "u64"
+            out->append(
+                "fn (${param_names[0]}: ${tsp0}).kprove_prop_eval_${test_idx}(${fn_sig}) u8 {\n",
+            )
+        } else {
+            out->append("fn kprove_prop_eval_${test_idx}(${fn_sig}) u8 {\n")
+        }
         for rq in req_exprs {
             out->append("    if !(${rq}) {\n        return 0\n    }\n")
         }
@@ -1396,13 +1685,19 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             if tsp != null && smp != null {
                 match pty {
                     Ktype.Slice => out->append("        var __buf_${param_names[pi]} = ${smp}\n")
-                    _ => out->append("        var __v_${param_names[pi]}: ${tsp} = ${smp}\n")
+                    _ => {
+                        if pty.is_shrinkable() {
+                            out->append("        var __v_${param_names[pi]}: ${tsp} = ${smp}\n")
+                        } else {
+                            out->append("        let __v_${param_names[pi]}: ${tsp} = ${smp}\n")
+                        }
+                    }
                 }
             }
         }
         var call_args = ""
-        for pi in 0..<param_names.len() {
-            if pi > 0 {
+        for pi in sig_start..<param_names.len() {
+            if pi > sig_start {
                 call_args->append(", ")
             }
             match param_types[pi] {
@@ -1410,20 +1705,21 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 _ => call_args->append("__v_${param_names[pi]}")
             }
         }
-        out->append("        let __ev: u8 = kprove_prop_eval_${test_idx}(${call_args})\n")
+        let eval_call: String
+        if eval_as_method {
+            eval_call = "__v_${param_names[0]}.kprove_prop_eval_${test_idx}(${call_args})"
+        } else {
+            eval_call = "kprove_prop_eval_${test_idx}(${call_args})"
+        }
+        out->append("        let __ev: u8 = ${eval_call}\n")
         out->append("        if __ev == 0 {\n            continue\n        }\n")
         out->append("        if __ev == 2 {\n")
         // Deterministic native shrinking loop (Stage 5B): shrink every integer, string,
         // optional, and slice parameter toward minimal counterexample!
         var has_shrinkable: bool = false
         for pi in 0..<param_names.len() {
-            let pty: Ktype = param_types[pi]
-            if pty.is_unsigned_int() || pty.is_signed_int() {
+            if param_types[pi].is_shrinkable() {
                 has_shrinkable = true
-            }
-            match pty {
-                Ktype.Str, Ktype.Optional, Ktype.Slice => has_shrinkable = true
-                _ => {}
             }
         }
         if has_shrinkable {
@@ -1446,9 +1742,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                     )
                     out->append("                        if __cand < __v_${pn} {\n")
                     out->append("                            __v_${pn} = __cand\n")
-                    out->append(
-                        "                            if kprove_prop_eval_${test_idx}(${call_args}) == 2 {\n",
-                    )
+                    out->append("                            if ${eval_call} == 2 {\n")
                     out->append("                                __shrink_steps += 1\n")
                     out->append("                                __shrunk_round = true\n")
                     out->append("                                break\n")
@@ -1475,9 +1769,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                     )
                     out->append("                        if __cand != __v_${pn} {\n")
                     out->append("                            __v_${pn} = __cand\n")
-                    out->append(
-                        "                            if kprove_prop_eval_${test_idx}(${call_args}) == 2 {\n",
-                    )
+                    out->append("                            if ${eval_call} == 2 {\n")
                     out->append("                                __shrink_steps += 1\n")
                     out->append("                                __shrunk_round = true\n")
                     out->append("                                break\n")
@@ -1494,9 +1786,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                                 "                    let __orig_${pn}: String = __v_${pn}.clone()\n",
                             )
                             out->append("                    __v_${pn} = \"\"\n")
-                            out->append(
-                                "                    if kprove_prop_eval_${test_idx}(${call_args}) == 2 {\n",
-                            )
+                            out->append("                    if ${eval_call} == 2 {\n")
                             out->append("                        __shrink_steps += 1\n")
                             out->append("                        __shrunk_round = true\n")
                             out->append("                    } else {\n")
@@ -1504,7 +1794,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                                 "                        __v_${pn} = __orig_${pn}[0..<(__orig_${pn}.len() / 2)].clone()\n",
                             )
                             out->append(
-                                "                        if __v_${pn}.len() < __orig_${pn}.len() && kprove_prop_eval_${test_idx}(${call_args}) == 2 {\n",
+                                "                        if __v_${pn}.len() < __orig_${pn}.len() && ${eval_call} == 2 {\n",
                             )
                             out->append("                            __shrink_steps += 1\n")
                             out->append("                            __shrunk_round = true\n")
@@ -1522,9 +1812,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                                 "                    let __orig_${pn}: ${tsp} = __v_${pn}.clone()\n",
                             )
                             out->append("                    __v_${pn} = null\n")
-                            out->append(
-                                "                    if kprove_prop_eval_${test_idx}(${call_args}) == 2 {\n",
-                            )
+                            out->append("                    if ${eval_call} == 2 {\n")
                             out->append("                        __shrink_steps += 1\n")
                             out->append("                        __shrunk_round = true\n")
                             out->append("                    } else {\n")
@@ -1535,9 +1823,7 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                         Ktype.Slice => {
                             out->append("                if __buf_${pn}.len() > 0 {\n")
                             out->append("                    let __saved_el = __buf_${pn}->pop()\n")
-                            out->append(
-                                "                    if kprove_prop_eval_${test_idx}(${call_args}) == 2 {\n",
-                            )
+                            out->append("                    if ${eval_call} == 2 {\n")
                             out->append("                        __shrink_steps += 1\n")
                             out->append("                        __shrunk_round = true\n")
                             out->append("                    } else if __saved_el != null {\n")
@@ -1583,8 +1869,51 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         out->append("}\n\n")
     }
 
+    let uses_math: bool = out.contains("math::")
+    let uses_feq: bool = out.contains("kprove_feq(")
+    let uses_fne: bool = out.contains("kprove_fne(")
+    let uses_flt: bool = out.contains("kprove_flt(")
+    let uses_fle: bool = out.contains("kprove_fle(")
+    let uses_fgt: bool = out.contains("kprove_fgt(")
+    let uses_fge: bool = out.contains("kprove_fge(")
+    let uses_float_cmp: bool = uses_feq || uses_fne || uses_flt || uses_fle || uses_fgt || uses_fge
+    var final_out = ""
+    final_out->append(
+        "// Auto-generated by `kprove --emit-tests` (seed=${seed}) with native shrinking & deterministic replay.\n",
+    )
+    if uses_float_cmp {
+        final_out->append("import std\n")
+    }
+    if uses_math {
+        final_out->append("import std::math\n")
+    }
+    final_out->append("import std::testing\n\n")
+    if uses_feq {
+        final_out->append("fn kprove_feq<T: std::Float>(a: T, b: T) bool { return a == b }\n")
+    }
+    if uses_fne {
+        final_out->append("fn kprove_fne<T: std::Float>(a: T, b: T) bool { return a != b }\n")
+    }
+    if uses_flt {
+        final_out->append("fn kprove_flt<T: std::Float>(a: T, b: T) bool { return a < b }\n")
+    }
+    if uses_fle {
+        final_out->append("fn kprove_fle<T: std::Float>(a: T, b: T) bool { return a <= b }\n")
+    }
+    if uses_fgt {
+        final_out->append("fn kprove_fgt<T: std::Float>(a: T, b: T) bool { return a > b }\n")
+    }
+    if uses_fge {
+        final_out->append("fn kprove_fge<T: std::Float>(a: T, b: T) bool { return a >= b }\n")
+    }
+    if uses_float_cmp {
+        final_out->append("\n")
+    }
+    final_out->append(helpers)
+    final_out->append(out)
+
     var draft: fs::Draft = try fs::Draft.open(out_path, io)
-    try draft->write(out.bytes(), io)
+    try draft->write(final_out.bytes(), io)
     try (own draft).finish(io)
     return rep
 }

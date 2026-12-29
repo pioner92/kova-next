@@ -89,14 +89,27 @@ pub struct QueueCancelResult {
     pub event: ?JournalEventRow,
 }
 
+pub struct QueueResumeResult {
+    pub resumed_count: u64,
+    pub items: List<QueueItemRow>,
+    pub events: List<JournalEventRow>,
+}
+
 pub struct TurnStartPrepared {
     pub execution: ExecutionRow,
     pub turn: TurnRow,
 }
 
+struct TurnMarkRunningTxResult {
+    event: JournalEventRow,
+    queue_item: ?QueueItemRow,
+}
+
 pub struct TurnEventBundle {
     pub turn: TurnRow,
+    pub queue_item: ?QueueItemRow,
     pub event: JournalEventRow,
+    pub paused_events: List<JournalEventRow>,
 }
 
 //@ effects c
@@ -172,32 +185,52 @@ pub fn (q: QueueItemRow).format_queue_item_json() String {
     return out
 }
 
+/// Formats the complete queue-event JSON payload (`queue_failed`, `queue_retry_scheduled`,
+/// `queue_paused`, `queue_resumed`), preserving 100% of `QueueItemRow` fields plus `queue_id`,
+/// retry metadata, and optional transition `reason` (R6-02 / R6-06).
 //@ effects c
-pub fn (q: QueueItemRow).format_queue_retry_event_json() String {
+pub fn (q: QueueItemRow).format_queue_event_json(reason: ?String) String {
     var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
     if w.error != null {
         return "{}"
     }
-    w->set_str("queue_id", q.id)
     w->set_str("id", q.id)
+    w->set_str("queue_id", q.id)
     w->set_u64("seq", q.seq)
     w->set_str("agent_id", q.agent_id)
     w->set_str("source_id", q.source_id)
+    w->set_str("text", q.text)
+    w->set_str("delivery", q.delivery)
+    w->set_u64("priority", u64(q.priority))
     w->set_str("status", q.status)
-    w->set_u64("retry_count", u64(q.retry_count))
-    w->set_u64("retry_after_ms", q.retry_after_ms)
-    w->set_str("last_error", q.last_error)
+    w->set_opt_str("turn_id", q.turn_id)
     w->set_u64("created_at_ms", q.created_at_ms)
+    if q.started_at_ms == null {
+        w->set_null("started_at_ms")
+    } else {
+        w->set_u64("started_at_ms", q.started_at_ms)
+    }
     if q.finished_at_ms == null {
         w->set_null("finished_at_ms")
     } else {
         w->set_u64("finished_at_ms", q.finished_at_ms)
+    }
+    w->set_u64("retry_count", u64(q.retry_count))
+    w->set_u64("retry_after_ms", q.retry_after_ms)
+    w->set_str("last_error", q.last_error)
+    if reason != null {
+        w->set_str("reason", reason)
     }
     let out: String!yyjson::JsonError = w.to_string()
     if out.error != null {
         return "{}"
     }
     return out
+}
+
+//@ effects c
+pub fn (q: QueueItemRow).format_queue_retry_event_json() String {
+    return q.format_queue_event_json(null)
 }
 
 //@ effects c
@@ -996,6 +1029,228 @@ pub fn (s: mut EngineStore)->cancel_agent_queue_item(
     return res
 }
 
+/// Transitions eligible `'queued'` rows for `agent_id` to `'paused'` and atomically appends a
+/// `queue_paused` `journal_events` row (with full `QueueItemRow` metadata + `reason`) for each
+/// row inside the caller's active `TxToken` (R6-06).
+//@ effects c
+fn (s: mut EngineStore)->pause_agent_queued_items_in_tx(
+    agent_id: String,
+    only_retry_zero: bool,
+    reason: String,
+    now_ms: u64,
+) List<JournalEventRow>!StoreError {
+    let sql: String
+    if only_retry_zero {
+        sql = "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms, retry_count, retry_after_ms, last_error FROM agent_queue WHERE agent_id = ?1 AND status = 'queued' AND retry_count = 0 ORDER BY seq ASC"
+    } else {
+        sql = "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms, retry_count, retry_after_ms, last_error FROM agent_queue WHERE agent_id = ?1 AND status = 'queued' ORDER BY seq ASC"
+    }
+    var sel: sqlite::Stmt = try s->prep(sql)
+    try bind_text(mut sel, 1, agent_id)
+    var rows: List<QueueItemRow> = List<QueueItemRow>.new()
+    for {
+        let st_s: sqlite::StepStatus = try step_stmt(mut sel)
+        if st_s != sqlite::StepStatus.Row {
+            break
+        }
+        rows->push(read_queue_item_row(mut sel))
+    }
+
+    var events: List<JournalEventRow> = List<JournalEventRow>.new()
+    var i: usize = 0
+    for i < rows.len() {
+        let qid: String = rows[i].id.clone()
+        var ust: sqlite::Stmt = try s->prep(
+            "UPDATE agent_queue SET status = 'paused', retry_after_ms = 0 WHERE id = ?1 AND status = 'queued'",
+        )
+        try bind_text(mut ust, 1, qid)
+        try step_stmt(mut ust)
+        if s.db->changes() == 1 {
+            let upd_opt: ?QueueItemRow = try s->get_queue_item_in_tx(qid)
+            if upd_opt != null {
+                let upd: QueueItemRow = own upd_opt
+                let payload_json: String = upd.format_queue_event_json(reason.clone())
+                let ev_seq: u64 = try s->append_journal_in_tx("queue_paused", payload_json, now_ms)
+                events->push(
+                    JournalEventRow{
+                        seq: ev_seq,
+                        event_type: "queue_paused",
+                        payload_json: own payload_json,
+                        created_at_ms: now_ms,
+                    },
+                )
+            }
+        }
+        i += 1
+    }
+    return events
+}
+
+/// Checks whether `agent_id` has an unrecovered non-clean terminal turn (e.g. `unknown_outcome`,
+/// `failed`, `budget_exceeded`, `timed_out`, `cancelled`) or an orphaned `unknown_outcome` queue
+/// row without a subsequent clean `completed` turn/item (used during pre-`paused` upgrade, R4-04).
+//@ effects c
+fn (s: mut EngineStore)->agent_has_unrecovered_failure_in_tx(agent_id: String) bool!StoreError {
+    var latest_completed_ts: i64 = -1
+    var tst: sqlite::Stmt = try s->prep(
+        "SELECT state, COALESCE(finished_at_ms, started_at_ms) FROM turns WHERE agent_id = ?1 AND state NOT IN ('queued', 'starting', 'running') ORDER BY COALESCE(finished_at_ms, started_at_ms) DESC, rowid DESC LIMIT 1",
+    )
+    try bind_text(mut tst, 1, agent_id)
+    if try step_stmt(mut tst) == sqlite::StepStatus.Row {
+        let st_str: String = tst->col_text(0)
+        let ts_val: i64 = tst->col_i64(1)
+        let parsed_ts: ?TurnState = parse_turn_state(st_str.bytes())
+        if parsed_ts == null || !parsed_ts.should_auto_drain_queue_after_turn() {
+            return true
+        }
+        latest_completed_ts = ts_val
+    }
+
+    var uost: sqlite::Stmt = try s->prep(
+        "SELECT COALESCE(finished_at_ms, created_at_ms) FROM agent_queue WHERE agent_id = ?1 AND status = 'unknown_outcome' ORDER BY COALESCE(finished_at_ms, created_at_ms) DESC, seq DESC LIMIT 1",
+    )
+    try bind_text(mut uost, 1, agent_id)
+    if try step_stmt(mut uost) == sqlite::StepStatus.Row {
+        let uo_ts: i64 = uost->col_i64(0)
+        var max_ok_ts: i64 = latest_completed_ts
+        var qok: sqlite::Stmt = try s->prep(
+            "SELECT COALESCE(finished_at_ms, created_at_ms) FROM agent_queue WHERE agent_id = ?1 AND status = 'completed' ORDER BY COALESCE(finished_at_ms, created_at_ms) DESC, seq DESC LIMIT 1",
+        )
+        try bind_text(mut qok, 1, agent_id)
+        if try step_stmt(mut qok) == sqlite::StepStatus.Row {
+            let qok_ts: i64 = qok->col_i64(0)
+            if qok_ts > max_ok_ts {
+                max_ok_ts = qok_ts
+            }
+        }
+        if max_ok_ts < 0 || uo_ts >= max_ok_ts {
+            return true
+        }
+    }
+    return false
+}
+
+/// One-time migration for pre-`paused` SQLite profiles (R4-04 + R6-06): transitions older `'queued'`
+/// items (`retry_count == 0`) held behind an unresolved `unknown_outcome` / unrecovered failed turn
+/// to `'paused'` and appends atomic `queue_paused` journal events in the caller's `TxToken`.
+//@ effects c
+fn (s: mut EngineStore)->migrate_legacy_held_queue_items_in_tx(now_ms: u64) u64!StoreError {
+    var asel: sqlite::Stmt = try s->prep(
+        "SELECT DISTINCT agent_id FROM agent_queue WHERE status = 'queued' AND retry_count = 0 ORDER BY agent_id ASC",
+    )
+    var aids: List<String> = List<String>.new()
+    for {
+        let st_s: sqlite::StepStatus = try step_stmt(mut asel)
+        if st_s != sqlite::StepStatus.Row {
+            break
+        }
+        aids->push(asel->col_text(0))
+    }
+
+    var total: u64 = 0
+    var i: usize = 0
+    for i < aids.len() {
+        let aid: String = aids[i]
+        let has_fail: bool = try s->agent_has_unrecovered_failure_in_tx(aid)
+        if should_migrate_legacy_queued_to_paused(has_fail, QueueItemStatus.Queued, 0) {
+            let pevs: List<JournalEventRow> = try s->pause_agent_queued_items_in_tx(
+                aid,
+                true,
+                "migration_held_behind_failure",
+                now_ms,
+            )
+            total += u64(pevs.len())
+        }
+        i += 1
+    }
+    return total
+}
+
+//@ effects c
+fn (s: mut EngineStore)->resume_agent_paused_queue_tx(
+    agent_id: String,
+    now_ms: u64,
+) QueueResumeResult!StoreError {
+    var sel: sqlite::Stmt = try s->prep(
+        "SELECT id, seq, agent_id, source_id, text, delivery, priority, status, turn_id, cmd_override, cwd_override, budget_override, timeout_override, created_at_ms, started_at_ms, finished_at_ms, retry_count, retry_after_ms, last_error FROM agent_queue WHERE agent_id = ?1 AND status = 'paused' ORDER BY seq ASC",
+    )
+    try bind_text(mut sel, 1, agent_id)
+    var rows: List<QueueItemRow> = List<QueueItemRow>.new()
+    for {
+        let st_s: sqlite::StepStatus = try step_stmt(mut sel)
+        if st_s != sqlite::StepStatus.Row {
+            break
+        }
+        rows->push(read_queue_item_row(mut sel))
+    }
+
+    var resumed_items: List<QueueItemRow> = List<QueueItemRow>.new()
+    var resumed_events: List<JournalEventRow> = List<JournalEventRow>.new()
+    var i: usize = 0
+    for i < rows.len() {
+        let parsed_st: ?QueueItemStatus = parse_queue_status(rows[i].status.bytes())
+        if parsed_st != null && parsed_st.can_resume_paused_item() {
+            let qid: String = rows[i].id.clone()
+            var ust: sqlite::Stmt = try s->prep(
+                "UPDATE agent_queue SET status = 'queued', retry_count = 0, retry_after_ms = 0, last_error = '' WHERE id = ?1 AND agent_id = ?2 AND status = 'paused'",
+            )
+            try bind_text(mut ust, 1, qid)
+            try bind_text(mut ust, 2, agent_id)
+            try step_stmt(mut ust)
+            if s.db->changes() == 1 {
+                let upd_opt: ?QueueItemRow = try s->get_queue_item_in_tx(qid)
+                if upd_opt != null {
+                    let upd: QueueItemRow = own upd_opt
+                    let payload_json: String = upd.format_queue_event_json(null)
+                    let ev_seq: u64 = try s->append_journal_in_tx(
+                        "queue_resumed",
+                        payload_json,
+                        now_ms,
+                    )
+                    resumed_items->push(own upd)
+                    resumed_events->push(
+                        JournalEventRow{
+                            seq: ev_seq,
+                            event_type: "queue_resumed",
+                            payload_json: own payload_json,
+                            created_at_ms: now_ms,
+                        },
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+
+    return QueueResumeResult{
+        resumed_count: u64(resumed_items.len()),
+        items: own resumed_items,
+        events: own resumed_events,
+    }
+}
+
+/// Atomically transitions all `'paused'` items for `agent_id` back to `'queued'` (`retry_count = 0`,
+/// `retry_after_ms = 0`, `last_error = ''`) and appends an atomic `queue_resumed` `journal_events`
+/// row for each resumed item inside ONE linear `TxToken` (R6-05). Idempotent when 0 items are paused.
+//@ effects c
+pub fn (s: mut EngineStore)->resume_agent_paused_queue_items(
+    agent_id: String,
+    now_ms: u64,
+) QueueResumeResult!StoreError {
+    let tx: sqlite::TxToken = try s->begin_tx()
+    let res: QueueResumeResult!StoreError = s->resume_agent_paused_queue_tx(agent_id, now_ms)
+    if res.error != null {
+        let rb: !sqlite::SqlError = s.db->rollback_tx(tx)
+        if rb.error != null {}
+        return res.error
+    }
+    let com: !sqlite::SqlError = s.db->commit_tx(tx)
+    if com.error != null {
+        return map_sql_err(com.error)
+    }
+    return res
+}
+
 // --- Streaming Turns & Turn Events Persistence ---
 
 //@ effects c
@@ -1329,10 +1584,11 @@ fn (s: mut EngineStore)->mark_turn_running_tx(
     exec_id: String,
     turn_id: String,
     agent_id: String,
+    queue_item_id: ?String,
     pid: u32,
     payload_json: String,
     now_ms: u64,
-) JournalEventRow!StoreError {
+) TurnMarkRunningTxResult!StoreError {
     var est: sqlite::Stmt = try s->prep(
         "UPDATE executions SET pid = ?1, state = 'running' WHERE id = ?2",
     )
@@ -1348,7 +1604,18 @@ fn (s: mut EngineStore)->mark_turn_running_tx(
     try bind_text(mut ast, 1, agent_id)
     try step_stmt(mut ast)
 
-    return try s->append_turn_event_in_tx(turn_id, "turn_started", payload_json, now_ms)
+    var qitem_opt: ?QueueItemRow = null
+    if queue_item_id != null {
+        qitem_opt = try s->get_queue_item_in_tx(queue_item_id)
+    }
+
+    let ev: JournalEventRow = try s->append_turn_event_in_tx(
+        turn_id,
+        "turn_started",
+        payload_json,
+        now_ms,
+    )
+    return TurnMarkRunningTxResult{ event: own ev, queue_item: own qitem_opt }
 }
 
 //@ effects c
@@ -1381,10 +1648,11 @@ pub fn (s: mut EngineStore)->mark_turn_running(
     }
     let payload_json: String = running.format_turn_json()
     let tx: sqlite::TxToken = try s->begin_tx()
-    let ev_res: JournalEventRow!StoreError = s->mark_turn_running_tx(
+    let ev_res: TurnMarkRunningTxResult!StoreError = s->mark_turn_running_tx(
         running.execution_id,
         running.id,
         running.agent_id,
+        running.queue_item_id,
         pid,
         payload_json,
         now_ms,
@@ -1398,7 +1666,12 @@ pub fn (s: mut EngineStore)->mark_turn_running(
     if com.error != null {
         return map_sql_err(com.error)
     }
-    return TurnEventBundle{ turn: own running, event: own ev_res }
+    return TurnEventBundle{
+        turn: own running,
+        queue_item: own ev_res.queue_item,
+        event: own ev_res.event,
+        paused_events: List<JournalEventRow>.new(),
+    }
 }
 
 //@ effects c
@@ -1409,19 +1682,22 @@ fn (s: mut EngineStore)->abort_failed_turn_spawn_tx(
     agent_id: String,
 ) !StoreError {
     try s->revoke_token_tx(exec_id)
-    var dt: sqlite::Stmt = try s->prep("DELETE FROM turns WHERE id = ?1")
+    var dt: sqlite::Stmt = try s->prep("DELETE FROM turns WHERE id = ?1 AND state = 'starting'")
     try bind_text(mut dt, 1, turn_id)
     try step_stmt(mut dt)
 
-    var de: sqlite::Stmt = try s->prep("DELETE FROM executions WHERE id = ?1")
+    var de: sqlite::Stmt = try s->prep(
+        "DELETE FROM executions WHERE id = ?1 AND state = 'starting'",
+    )
     try bind_text(mut de, 1, exec_id)
     try step_stmt(mut de)
 
     if queue_item_id != null {
         var rq: sqlite::Stmt = try s->prep(
-            "UPDATE agent_queue SET status = 'queued', turn_id = NULL, started_at_ms = NULL WHERE id = ?1",
+            "UPDATE agent_queue SET status = 'queued', turn_id = NULL, started_at_ms = NULL WHERE id = ?1 AND status = 'running' AND turn_id = ?2",
         )
         try bind_text(mut rq, 1, queue_item_id)
+        try bind_text(mut rq, 2, turn_id)
         try step_stmt(mut rq)
     }
 
@@ -1807,12 +2083,14 @@ fn (s: mut EngineStore)->finish_turn_and_exec_tx(
         let prev_payload: String = existing.format_turn_json()
         return TurnEventBundle{
             turn: own existing,
+            queue_item: null,
             event: JournalEventRow{
                 seq: 0,
                 event_type: "turn_finished",
                 payload_json: own prev_payload,
                 created_at_ms: finished_at_ms,
             },
+            paused_events: List<JournalEventRow>.new(),
         }
     }
 
@@ -1854,17 +2132,6 @@ fn (s: mut EngineStore)->finish_turn_and_exec_tx(
         try step_stmt(mut qst)
     }
 
-    // Explicitly transition any remaining queued items for this agent to 'paused' whenever a turn
-    // ends non-cleanly (unknown_outcome/failed/budget_exceeded/timed_out/cancelled) so paused
-    // items are never mixed into runnable 'queued' rows (R4-04).
-    if !final_turn_state.should_auto_drain_queue_after_turn() {
-        var pqst: sqlite::Stmt = try s->prep(
-            "UPDATE agent_queue SET status = 'paused', retry_after_ms = 0 WHERE agent_id = ?1 AND status = 'queued'",
-        )
-        try bind_text(mut pqst, 1, agent_id)
-        try step_stmt(mut pqst)
-    }
-
     var ast: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'idle' WHERE id = ?1")
     try bind_text(mut ast, 1, agent_id)
     try step_stmt(mut ast)
@@ -1881,7 +2148,26 @@ fn (s: mut EngineStore)->finish_turn_and_exec_tx(
         payload_json,
         finished_at_ms,
     )
-    return TurnEventBundle{ turn: own trow, event: own ev }
+
+    // Explicitly transition any remaining queued items for this agent to 'paused' whenever a turn
+    // ends non-cleanly (unknown_outcome/failed/budget_exceeded/timed_out/cancelled), appending
+    // atomic `queue_paused` journal events in the SAME `TxToken` (R4-04 + R6-06).
+    var paused_evs: List<JournalEventRow> = List<JournalEventRow>.new()
+    if !final_turn_state.should_auto_drain_queue_after_turn() {
+        paused_evs = try s->pause_agent_queued_items_in_tx(
+            agent_id,
+            false,
+            "turn_${turn_state_str}",
+            finished_at_ms,
+        )
+    }
+
+    return TurnEventBundle{
+        turn: own trow,
+        queue_item: null,
+        event: own ev,
+        paused_events: own paused_evs,
+    }
 }
 
 //@ effects c
@@ -2033,15 +2319,28 @@ fn (s: mut EngineStore)->reconcile_interrupted_turns_and_queue_in_tx(now_ms: u64
     try step_stmt(mut qfix)
 
     // Explicitly transition remaining 'queued' rows behind any crash-reconciled agent to 'paused'
-    // so crash-paused items are NEVER mixed into runnable 'queued' rows (R4-04).
+    // and atomically append `queue_paused` journal events in the SAME `TxToken` (R4-04 + R6-06).
     var pi: usize = 0
     for pi < paused_agent_list.len() {
-        var pfix: sqlite::Stmt = try s->prep(
-            "UPDATE agent_queue SET status = 'paused', retry_after_ms = 0 WHERE agent_id = ?1 AND status = 'queued'",
+        let pevs: List<JournalEventRow> = try s->pause_agent_queued_items_in_tx(
+            paused_agent_list[pi],
+            false,
+            "startup_crash_reconciliation",
+            now_ms,
         )
-        try bind_text(mut pfix, 1, paused_agent_list[pi])
-        try step_stmt(mut pfix)
+        if pevs.len() > 0 {}
         pi += 1
+    }
+
+    // Also run pre-`paused` legacy held-item migration if the database has not been migrated yet
+    // (covers transferred pre-`paused` profiles or tests invoking startup reconciliation directly, R4-04).
+    let has_paused_mig: bool = try s->has_schema_meta_flag_in_tx("queue_paused_v1_migrated")
+    if !has_paused_mig {
+        let mig_p: u64 = try s->migrate_legacy_held_queue_items_in_tx(now_ms)
+        if mig_p > 0 {}
+        try s->exec_sql(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('queue_paused_v1_migrated', '1');",
+        )
     }
 
     var afix: sqlite::Stmt = try s->prep("UPDATE agents SET state = 'idle' WHERE state = 'running'")

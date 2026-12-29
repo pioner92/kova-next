@@ -729,6 +729,35 @@ pub fn (status: QueueItemStatus).can_retry_not_started_spawn() bool {
     return status == QueueItemStatus.Queued
 }
 
+/// Only explicitly crash/failure-`Paused` items are eligible for operator `POST .../queue/resume`
+/// transition back to runnable `Queued` (R6-05). `UnknownOutcome` and terminal states are NEVER resumed.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> status == QueueItemStatus.Paused
+//@ ensures status == QueueItemStatus.UnknownOutcome ==> !result
+//@ ensures status.is_queue_terminal() ==> !result
+pub fn (status: QueueItemStatus).can_resume_paused_item() bool {
+    return status == QueueItemStatus.Paused
+}
+
+/// Decides whether a pre-`paused` legacy `'queued'` row should be migrated to `'paused'` on
+/// startup upgrade (R4-04): iff the agent has an unrecovered failed/unknown_outcome turn and
+/// the row is `'queued'` with `retry_count == 0` (held behind that failure, not an active retry).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_unrecovered_failure && status == QueueItemStatus.Queued && retry_count == 0)
+//@ ensures !has_unrecovered_failure ==> !result
+//@ ensures retry_count > 0 ==> !result
+pub fn should_migrate_legacy_queued_to_paused(
+    has_unrecovered_failure: bool,
+    status: QueueItemStatus,
+    retry_count: u32,
+) bool {
+    return has_unrecovered_failure && status == QueueItemStatus.Queued && retry_count == 0
+}
+
 /// Only a confirmed pre-exec failure (`DefinitePreExecFailure`) may enter the retry/fail path.
 /// Post-launch uncertain outcomes (`UncertainPostLaunchOutcome`) and `Started` NEVER retry (R4-07).
 //@ no_alloc

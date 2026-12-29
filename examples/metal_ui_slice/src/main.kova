@@ -233,7 +233,12 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     let gpu_name: String = ctx.device_name(mut max_ws)
 
     // SoA 64-widget scene tables (zero per-frame heap allocation).
-    var owner_alloc: slot_arena::OwnerIdAllocator = slot_arena::OwnerIdAllocator.new()
+    let owner_alloc_res: slot_arena::OwnerIdAllocator!slot_arena::SlotError = slot_arena::OwnerIdAllocator.new_unique()
+    if owner_alloc_res.error != null {
+        try stdout::print("ERROR: failed to allocate process-unique OwnerIdAllocator domain\n", io)
+        return 1
+    }
+    var owner_alloc: slot_arena::OwnerIdAllocator = owner_alloc_res
     let table_res: slot_arena::SlotTableState!slot_arena::SlotError = owner_alloc->alloc_table_state()
     if table_res.error != null {
         try stdout::print("ERROR: failed to allocate unique SlotTableState owner_id\n", io)
@@ -243,6 +248,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     var gens: [64]u32 = [64]u32.filled(0)
     var occupied: [64]bool = [64]bool.filled(false)
     var next_free: [64]u32 = [64]u32.filled(0)
+    var handle_domain_id: [64]u64 = [64]u64.filled(0)
     var handle_owner_id: [64]u64 = [64]u64.filled(0)
     var handle_idx: [64]u32 = [64]u32.filled(0)
     var handle_gen: [64]u32 = [64]u32.filled(0)
@@ -260,6 +266,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         mut gens[0..],
         mut occupied[0..],
         mut next_free[0..],
+        mut handle_domain_id[0..],
         mut handle_owner_id[0..],
         mut handle_idx[0..],
         mut handle_gen[0..],
@@ -281,7 +288,12 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
 
     var arena: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
     var staging_buf: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
-    var ring_alloc: gpu_tokens::RingIdAllocator = gpu_tokens::RingIdAllocator.new()
+    let ring_alloc_res: gpu_tokens::RingIdAllocator!gpu_tokens::GpuError = gpu_tokens::RingIdAllocator.new_unique()
+    if ring_alloc_res.error != null {
+        try stdout::print("ERROR: failed to allocate process-unique RingIdAllocator domain\n", io)
+        return 1
+    }
+    var ring_alloc: gpu_tokens::RingIdAllocator = ring_alloc_res
     let ring_res: gpu_tokens::FrameRingState!gpu_tokens::GpuError = ring_alloc->alloc_frame_ring()
     if ring_res.error != null {
         try stdout::print("ERROR: failed to allocate unique FrameRingState ring_id\n", io)
@@ -289,6 +301,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
     }
     var ring: gpu_tokens::FrameRingState = ring_res
     let empty_receipt = gpu_tokens::FrameCompletionReceipt{
+        domain_id: 0,
         ring_id: 0,
         epoch: 0,
         frame_seq: 0,
@@ -332,6 +345,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             table_state,
             gens[0..],
             occupied[0..],
+            handle_domain_id[0..],
             handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
@@ -413,6 +427,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
                 mut gens[0..],
                 mut occupied[0..],
                 mut next_free[0..],
+                mut handle_domain_id[0..],
                 mut handle_owner_id[0..],
                 mut handle_idx[0..],
                 mut handle_gen[0..],
@@ -445,6 +460,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
             table_state,
             gens[0..],
             occupied[0..],
+            handle_domain_id[0..],
             handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
@@ -530,6 +546,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -593,6 +610,7 @@ fn main(args: []String, io: std::Io) u8!std::IoError {
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],

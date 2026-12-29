@@ -1,0 +1,29 @@
+//! Process-unique monotonic atomic domain ID generator for `OwnerIdAllocator`.
+//!
+//! Isolates the C11 atomic counter (`c/slot_domain_id.c`) behind an explicit `//@ effects c`
+//! boundary so `OwnerIdAllocator.with_domain(domain_id)` and all slot-table operations remain
+//! strictly `//@ no_alloc`, `//@ no_panic`, `//@ effects pure`, and `audit=0`.
+
+import c
+
+/// Atomically allocates the next strictly increasing non-zero process-unique domain ID.
+/// Returns `0` only if the 64-bit domain counter is exhausted (never wraps around).
+//@ effects c
+#c(never_blocks)
+pub fn next_process_domain_id() u64 {
+    return c::aq_slot_arena_next_domain_id()
+}
+
+/// Constructs a fresh `OwnerIdAllocator` bound to a process-unique atomic non-zero `domain_id`.
+///
+/// Two independent calls to `OwnerIdAllocator.new_unique()` in the same process ALWAYS receive
+/// strictly distinct `domain_id` values and can NEVER produce colliding `(domain_id, owner_id)`
+/// table identities.
+//@ effects c
+pub fn OwnerIdAllocator.new_unique() OwnerIdAllocator!SlotError {
+    let domain_id: u64 = next_process_domain_id()
+    if domain_id == 0 {
+        return SlotError.IdExhausted
+    }
+    return try OwnerIdAllocator.with_domain(domain_id)
+}

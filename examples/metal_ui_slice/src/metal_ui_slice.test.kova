@@ -96,13 +96,18 @@ test "pure UI pipeline: generics, pragmatic f32/f64 helpers, and CLI parsers" {
     testing::expect(count_occupied_widgets(occ_none[0..]) == 0)
 }
 
-test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross-table owner enforcement, fractional viewport rejection, and linear gpu_tokens" {
-    var owner_alloc: slot_arena::OwnerIdAllocator = slot_arena::OwnerIdAllocator.new()
+test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross-domain/cross-table owner enforcement, fractional viewport rejection, and linear gpu_tokens" {
+    var owner_alloc: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()
     var table_state: slot_arena::SlotTableState = try owner_alloc->alloc_table_state()
-    testing::expect(table_state.owner_id == 1)
+    testing::expect(
+        table_state.domain_id == owner_alloc.domain_id
+        && table_state.domain_id > 0
+        && table_state.owner_id == 1,
+    )
     var gens: [64]u32 = [64]u32.filled(0)
     var occupied: [64]bool = [64]bool.filled(false)
     var next_free: [64]u32 = [64]u32.filled(0)
+    var handle_domain_id: [64]u64 = [64]u64.filled(0)
     var handle_owner_id: [64]u64 = [64]u64.filled(0)
     var handle_idx: [64]u32 = [64]u32.filled(0)
     var handle_gen: [64]u32 = [64]u32.filled(0)
@@ -119,6 +124,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         mut gens[0..],
         mut occupied[0..],
         mut next_free[0..],
+        mut handle_domain_id[0..],
         mut handle_owner_id[0..],
         mut handle_idx[0..],
         mut handle_gen[0..],
@@ -135,13 +141,15 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         && table_state.live_count == 64
         && table_state.free_head == SLOT_NONE
         && table_state.epoch == 1
+        && handle_domain_id[0] == table_state.domain_id
+        && handle_domain_id[63] == table_state.domain_id
         && handle_owner_id[0] == 1
         && handle_owner_id[63] == 1,
     )
     testing::expect(count_occupied_widgets(occupied[0..]) == 64)
     testing::expect(all_widget_flags_valid(flags[0..]))
 
-    // ABA-safe slot churn bumps generation from 1 -> 2 and preserves live_count == 64 and owner_id == 1.
+    // ABA-safe slot churn bumps generation from 1 -> 2 and preserves live_count == 64 and (domain_id, owner_id).
     let gen_before: u32 = handle_gen[63]
     testing::expect(
         churn_widget_slot(
@@ -149,6 +157,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
             mut gens[0..],
             mut occupied[0..],
             mut next_free[0..],
+            mut handle_domain_id[0..],
             mut handle_owner_id[0..],
             mut handle_idx[0..],
             mut handle_gen[0..],
@@ -157,16 +166,27 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         ),
     )
     testing::expect(
-        handle_gen[63] != gen_before && handle_owner_id[63] == 1 && table_state.live_count == 64,
+        handle_gen[63] != gen_before
+        && handle_domain_id[63] == table_state.domain_id
+        && handle_owner_id[63] == 1
+        && table_state.live_count == 64,
     )
 
-    // Preexisting P1 residual regression test: two distinct SlotTableState instances (owner_id = 1 vs 2).
-    // Staging and churning against Table 2 with Table 1's captured handles MUST reject AND never mutate Table 2!
-    var table2: slot_arena::SlotTableState = try owner_alloc->alloc_table_state()
-    testing::expect(table2.owner_id == 2)
+    // R1-12 cross-domain regression test: a SECOND independent OwnerIdAllocator.new_unique() produces
+    // owner_id == 1 in a distinct domain_id! Staging and churning against Table 2 with Table 1's
+    // captured handles MUST reject AND never mutate Table 2!
+    var owner_alloc2: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()
+    testing::expect(owner_alloc2.domain_id > owner_alloc.domain_id)
+    var table2: slot_arena::SlotTableState = try owner_alloc2->alloc_table_state()
+    testing::expect(
+        table2.owner_id == 1
+        && table2.domain_id == owner_alloc2.domain_id
+        && table2.domain_id != table_state.domain_id,
+    )
     var gens2: [64]u32 = [64]u32.filled(0)
     var occ2: [64]bool = [64]bool.filled(false)
     var nxt2: [64]u32 = [64]u32.filled(0)
+    var h2_dom: [64]u64 = [64]u64.filled(0)
     var h2_own: [64]u64 = [64]u64.filled(0)
     var h2_idx: [64]u32 = [64]u32.filled(0)
     var h2_gen: [64]u32 = [64]u32.filled(0)
@@ -182,6 +202,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         mut gens2[0..],
         mut occ2[0..],
         mut nxt2[0..],
+        mut h2_dom[0..],
         mut h2_own[0..],
         mut h2_idx[0..],
         mut h2_gen[0..],
@@ -193,19 +214,26 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         mut colors2[0..],
         mut flags2[0..],
     )
-    testing::expect(count2 == 64 && table2.owner_id == 2 && table2.epoch == 1 && h2_own[0] == 2)
+    testing::expect(
+        count2 == 64
+        && table2.owner_id == 1
+        && table2.epoch == 1
+        && h2_dom[0] == table2.domain_id
+        && h2_own[0] == 1,
+    )
     let t2_gen0_before: u32 = gens2[0]
     let t2_occ0_before: bool = occ2[0]
     let t2_nxt0_before: u32 = nxt2[0]
     let t2_state_before: slot_arena::SlotTableState = table2
 
-    // Passing Table 1's handles into Table 2's churn_widget_slot MUST fail and leave Table 2 untouched!
+    // Passing Table 1's handles (same owner_id=1, different domain_id!) into Table 2's churn MUST fail!
     testing::expect(
         !churn_widget_slot(
             mut table2,
             mut gens2[0..],
             mut occ2[0..],
             mut nxt2[0..],
+            mut handle_domain_id[0..],
             mut handle_owner_id[0..],
             mut handle_idx[0..],
             mut handle_gen[0..],
@@ -235,6 +263,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         table2,
         gens2[0..],
         occ2[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -254,14 +283,15 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         table2 == t2_state_before && gens2[0] == t2_gen0_before && occ2[0] == t2_occ0_before,
     )
 
-    // Even a SINGLE mismatched-owner handle (index 7 swapped to owner_id = 1) MUST be rejected!
-    h2_own[7] = 1
+    // Even a SINGLE mismatched-domain handle (index 7 swapped to Table 1's domain_id) MUST be rejected!
+    h2_dom[7] = table_state.domain_id
     let cross_staged_one: StagedFrame = stage_ui_frame(
         mut cross_arena,
         mut cross_buf,
         table2,
         gens2[0..],
         occ2[0..],
+        h2_dom[0..],
         h2_own[0..],
         h2_idx[0..],
         h2_gen[0..],
@@ -328,6 +358,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -356,6 +387,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -393,6 +425,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
             table_state,
             gens[0..],
             occupied[0..],
+            handle_domain_id[0..],
             handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
@@ -415,6 +448,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
             table_state,
             gens[0..],
             occupied[0..],
+            handle_domain_id[0..],
             handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
@@ -437,6 +471,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
             table_state,
             gens[0..],
             occupied[0..],
+            handle_domain_id[0..],
             handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
@@ -460,6 +495,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -500,6 +536,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -527,6 +564,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -548,23 +586,33 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
         bi15 += 1
     }
 
-    // Linear gpu_tokens happy path, abort path (slot conservation), and cross-ring rejection.
-    var ring_alloc: gpu_tokens::RingIdAllocator = gpu_tokens::RingIdAllocator.new()
+    // Linear gpu_tokens happy path, abort path (slot conservation), and cross-domain rejection
+    // across TWO independent RingIdAllocator.new_unique() instances (both yielding ring_id == 1!).
+    var ring_alloc: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()
+    var ring_alloc_other: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()
+    testing::expect(ring_alloc_other.domain_id > ring_alloc.domain_id)
     var ring: gpu_tokens::FrameRingState = try ring_alloc->alloc_frame_ring()
-    var ring_other: gpu_tokens::FrameRingState = try ring_alloc->alloc_frame_ring()
+    var ring_other: gpu_tokens::FrameRingState = try ring_alloc_other->alloc_frame_ring()
+    testing::expect(
+        ring.ring_id == 1 && ring_other.ring_id == 1 && ring.domain_id != ring_other.domain_id,
+    )
     let r0: gpu_tokens::FrameCompletionReceipt = try submit_command_buffer(
         mut ring,
         staged_ok.quad_count,
         false,
     )
     testing::expect(
-        r0.ring_id == ring.ring_id
+        r0.domain_id == ring.domain_id
+        && r0.ring_id == ring.ring_id
         && r0.epoch == 1
         && r0.slot == 0
         && r0.gen == 1
         && r0.draw_calls == 1
         && ring.in_flight_count() == 1,
     )
+
+    // R5-03: reset_frame_ring refuses busy ring with RingBusy!
+    testing::expect(ring->reset_frame_ring().error == gpu_tokens::GpuError.RingBusy)
 
     let abort_res: gpu_tokens::FrameCompletionReceipt!gpu_tokens::GpuError = submit_command_buffer(
         mut ring,
@@ -574,7 +622,7 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
     testing::expect(abort_res.error == gpu_tokens::GpuError.EncodingFailed)
     testing::expect(ring.in_flight_count() == 1 && ring.is_slot_busy(0) && !ring.is_slot_busy(1))
 
-    // Cross-ring receipt cannot release ring's slot 0.
+    // Cross-domain receipt (same ring_id=1, epoch=1, slot=0, gen=1, different domain_id!) cannot release ring's slot 0.
     let r_other: gpu_tokens::FrameCompletionReceipt = try submit_command_buffer(
         mut ring_other,
         staged_ok.quad_count,
@@ -586,6 +634,9 @@ test "pure UI pipeline: R1-27 large viewport origin invariance, slot_arena cross
     try ring->complete_frame(r0)
     try ring_other->complete_frame(r_other)
     testing::expect(ring.in_flight_count() == 0 && ring_other.in_flight_count() == 0)
+    // Once drained, reset_frame_ring succeeds and still fences r0!
+    try ring->reset_frame_ring()
+    testing::expect(ring.epoch == 2)
 }
 
 test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation phases, R1-27 nonzero viewport origin, and R1-28 failure guards" {
@@ -600,11 +651,12 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
     let gpu_name: String = ctx.device_name(mut max_ws)
     testing::expect(gpu_name.len() > 0 && max_ws > 0)
 
-    var owner_alloc: slot_arena::OwnerIdAllocator = slot_arena::OwnerIdAllocator.new()
+    var owner_alloc: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()
     var table_state: slot_arena::SlotTableState = try owner_alloc->alloc_table_state()
     var gens: [64]u32 = [64]u32.filled(0)
     var occupied: [64]bool = [64]bool.filled(false)
     var next_free: [64]u32 = [64]u32.filled(0)
+    var handle_domain_id: [64]u64 = [64]u64.filled(0)
     var handle_owner_id: [64]u64 = [64]u64.filled(0)
     var handle_idx: [64]u32 = [64]u32.filled(0)
     var handle_gen: [64]u32 = [64]u32.filled(0)
@@ -621,6 +673,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         mut gens[0..],
         mut occupied[0..],
         mut next_free[0..],
+        mut handle_domain_id[0..],
         mut handle_owner_id[0..],
         mut handle_idx[0..],
         mut handle_gen[0..],
@@ -636,9 +689,10 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
 
     var arena: frame_arena::FrameArena = frame_arena::FrameArena.new(FRAME_ARENA_CAPACITY)
     var staging: List<u8> = List<u8>.filled(FRAME_ARENA_CAPACITY, 0)
-    var ring_alloc: gpu_tokens::RingIdAllocator = gpu_tokens::RingIdAllocator.new()
+    var ring_alloc: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()
     var ring: gpu_tokens::FrameRingState = try ring_alloc->alloc_frame_ring()
     let empty_rec = gpu_tokens::FrameCompletionReceipt{
+        domain_id: 0,
         ring_id: 0,
         epoch: 0,
         frame_seq: 0,
@@ -670,6 +724,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
             table_state,
             gens[0..],
             occupied[0..],
+            handle_domain_id[0..],
             handle_owner_id[0..],
             handle_idx[0..],
             handle_gen[0..],
@@ -720,6 +775,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -782,6 +838,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -831,6 +888,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -876,6 +934,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],
@@ -916,6 +975,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
 
     // R2-09 negative sensitivity check: dropping a single dashboard tile (widget 33 = tile 30) MUST fail verification!
     let drop_h = slot_arena::SlotHandle{
+        domain_id: handle_domain_id[33],
         owner_id: handle_owner_id[33],
         epoch: handle_epoch[33],
         index: handle_idx[33],
@@ -930,6 +990,7 @@ test "live headless Metal GPU: 60-tile R2-09 grid, alpha overlaps, animation pha
         table_state,
         gens[0..],
         occupied[0..],
+        handle_domain_id[0..],
         handle_owner_id[0..],
         handle_idx[0..],
         handle_gen[0..],

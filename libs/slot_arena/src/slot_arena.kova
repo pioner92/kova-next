@@ -3,55 +3,71 @@
 //!
 //! Parallel flat slices (`gens: []u32`, `occupied: []bool`, `next_free: []u32`) keep hot handle
 //! lookups dense in Apple Silicon cache lines without loading freelist links, while `SlotTableState`
-//! binds every handle to `(owner_id, epoch, index, gen)`.
+//! binds every handle to `(domain_id, owner_id, epoch, index, gen)`.
 //!
 //! Lifetime uniqueness contract:
-//! - Callers MUST obtain every `SlotTableState`'s `owner_id` from `OwnerIdAllocator.alloc_table_id()`
-//!   (or `OwnerIdAllocator.alloc_table_state()`), which is dual-solver proved to issue strictly
-//!   increasing unique non-zero 64-bit IDs across lifetimes. Never reuse an `owner_id` when
-//!   constructing a new `SlotTableState`.
+//! - Callers MUST obtain every `SlotTableState`'s `(domain_id, owner_id)` from an `OwnerIdAllocator`
+//!   constructed via `OwnerIdAllocator.new_unique()` (process-unique atomic monotonic `domain_id`)
+//!   or `OwnerIdAllocator.with_domain(domain_id)` (explicit non-zero domain ID), which is
+//!   dual-solver proved to issue strictly increasing unique non-zero 64-bit IDs within its domain.
 //! - To reinitialize an existing table safely, call `reset_slot_table()`, which monotonically
 //!   increments `state.epoch` (refusing wrap-around at `u64.MAX`) and advances every slot's
 //!   generation via `next_slot_gen` without ever resetting `epoch` or `gens` to zero.
 //!
-//! Every public function is total (zero `//@ requires`, `audit=0`), zero-allocation, panic-free,
-//! and dual-solver proved under Z3+cvc5.
+//! Every public pure function is total (zero `//@ requires`, `audit=0`), zero-allocation,
+//! panic-free, and dual-solver proved under Z3+cvc5.
 
 import std
 
 /// Sentinel slot index indicating an empty freelist or absent link (`u32.MAX`).
 pub const SLOT_NONE: u32 = 4294967295
 
-/// Errors returned by `OwnerIdAllocator` when the 64-bit owner ID space is exhausted.
+/// Errors returned by `OwnerIdAllocator` when the domain ID is invalid or the 64-bit owner ID space is exhausted.
 pub enum SlotError implements std::Error, std::Equality {
     IdExhausted,
+    InvalidDomain,
 }
 
-/// Pure monotonic allocator issuing strictly increasing unique non-zero `owner_id` values
-/// across `SlotTableState` lifetimes.
+/// Pure domain-scoped monotonic allocator issuing strictly increasing unique non-zero `owner_id`
+/// values bound to a non-zero `domain_id` across `SlotTableState` lifetimes.
 pub struct OwnerIdAllocator implements std::Equality {
+    pub domain_id: u64,
     pub next_id: u64,
 }
 
-/// Constructs a fresh `OwnerIdAllocator` starting at `next_id = 1` (never issuing `0`).
+/// Constructs a fresh pure `OwnerIdAllocator` bound to an explicit non-zero `domain_id`,
+/// starting at `next_id = 1` (never issuing `0`).
+///
+/// Returns `SlotError.InvalidDomain` if `domain_id == 0`. For automatic process-unique domains
+/// across independent allocator instances, call `OwnerIdAllocator.new_unique()`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result.next_id == 1
-pub fn OwnerIdAllocator.new() OwnerIdAllocator {
-    return OwnerIdAllocator{ next_id: 1 }
+//@ ensures domain_id == 0 ==> result.error == SlotError.InvalidDomain
+//@ ensures domain_id > 0 ==> (result.error == null && result.domain_id == domain_id && result.next_id == 1)
+pub fn OwnerIdAllocator.with_domain(domain_id: u64) OwnerIdAllocator!SlotError {
+    if domain_id == 0 {
+        return SlotError.InvalidDomain
+    }
+    return OwnerIdAllocator{ domain_id: domain_id, next_id: 1 }
 }
 
-/// Allocates the next strictly increasing unique non-zero table `owner_id`.
+/// Allocates the next strictly increasing unique non-zero table `owner_id` in `alloc.domain_id`.
 ///
-/// Returns `SlotError.IdExhausted` without mutating `alloc` if `alloc.next_id == 0`
+/// Returns `SlotError.InvalidDomain` without mutating `alloc` if `alloc.domain_id == 0`,
+/// or `SlotError.IdExhausted` without mutating `alloc` if `alloc.next_id == 0`
 /// or `alloc.next_id == u64.MAX` (refusing wrap-around).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX) ==> (result.error == SlotError.IdExhausted && alloc.next_id == old(alloc.next_id))
-//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result == old(alloc.next_id) && result > 0 && result < u64.MAX && alloc.next_id == old(alloc.next_id) + 1 && alloc.next_id > result)
+//@ ensures alloc.domain_id == old(alloc.domain_id)
+//@ ensures old(alloc.domain_id) == 0 ==> (result.error == SlotError.InvalidDomain && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX)) ==> (result.error == SlotError.IdExhausted && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result == old(alloc.next_id) && result > 0 && result < u64.MAX && alloc.next_id == old(alloc.next_id) + 1 && alloc.next_id > result)
 pub fn (alloc: mut OwnerIdAllocator)->alloc_table_id() u64!SlotError {
+    if alloc.domain_id == 0 {
+        return SlotError.InvalidDomain
+    }
     if alloc.next_id == 0 || alloc.next_id == u64.MAX {
         return SlotError.IdExhausted
     }
@@ -60,15 +76,17 @@ pub fn (alloc: mut OwnerIdAllocator)->alloc_table_id() u64!SlotError {
     return id
 }
 
-/// Allocates a fresh uninitialized `SlotTableState` bound to a unique monotonic non-zero `owner_id`.
+/// Allocates a fresh uninitialized `SlotTableState` bound to `(alloc.domain_id, unique monotonic owner_id)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX) ==> (result.error == SlotError.IdExhausted && alloc.next_id == old(alloc.next_id))
-//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result.owner_id == old(alloc.next_id) && result.owner_id > 0 && result.epoch == 0 && result.free_head == SLOT_NONE && result.live_count == 0 && alloc.next_id == old(alloc.next_id) + 1)
+//@ ensures alloc.domain_id == old(alloc.domain_id)
+//@ ensures old(alloc.domain_id) == 0 ==> (result.error == SlotError.InvalidDomain && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX)) ==> (result.error == SlotError.IdExhausted && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result.domain_id == old(alloc.domain_id) && result.domain_id > 0 && result.owner_id == old(alloc.next_id) && result.owner_id > 0 && result.epoch == 0 && result.free_head == SLOT_NONE && result.live_count == 0 && alloc.next_id == old(alloc.next_id) + 1)
 pub fn (alloc: mut OwnerIdAllocator)->alloc_table_state() SlotTableState!SlotError {
     let id: u64 = try alloc->alloc_table_id()
-    return SlotTableState.new(id)
+    return SlotTableState.new(alloc.domain_id, id)
 }
 
 /// Machine-checked monotonicity proof: two consecutive `alloc_table_id()` calls from a valid
@@ -76,7 +94,7 @@ pub fn (alloc: mut OwnerIdAllocator)->alloc_table_state() SlotTableState!SlotErr
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX - 1) ==> result
+//@ ensures (old(alloc.domain_id) > 0 && old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX - 1) ==> result
 pub fn (alloc: mut OwnerIdAllocator)->verify_owner_id_monotonic() bool {
     let id1_res: u64!SlotError = alloc->alloc_table_id()
     if id1_res.error != null {
@@ -89,9 +107,10 @@ pub fn (alloc: mut OwnerIdAllocator)->verify_owner_id_monotonic() bool {
     return id1_res > 0 && id2_res > id1_res
 }
 
-/// ABA-safe, reset-safe, cross-table-safe generational handle referencing one slot in a flat
-/// slot table bound to `(owner_id, epoch)`.
+/// ABA-safe, reset-safe, cross-domain-safe, cross-table-safe generational handle referencing
+/// one slot in a flat slot table bound to `(domain_id, owner_id, epoch)`.
 pub struct SlotHandle implements std::Equality {
+    pub domain_id: u64,
     pub owner_id: u64,
     pub epoch: u64,
     pub index: u32,
@@ -100,17 +119,20 @@ pub struct SlotHandle implements std::Equality {
 
 /// Scalar bookkeeping state for one flat SoA slot table instance.
 ///
-/// `epoch == 0` denotes an uninitialized table; each successful `init_slot_table` /
-/// `reset_slot_table` increments `epoch` strictly by `1`.
+/// Every table is uniquely identified by non-zero `(domain_id, owner_id)`. `epoch == 0`
+/// denotes an uninitialized table; each successful `init_slot_table` / `reset_slot_table`
+/// increments `epoch` strictly by `1`.
 pub struct SlotTableState implements std::Equality {
+    pub domain_id: u64,
     pub owner_id: u64,
     pub epoch: u64,
     pub free_head: u32,
     pub live_count: usize,
 }
 
-/// Materialized metadata snapshot for a single slot table entry bound to `(owner_id, epoch)`.
+/// Materialized metadata snapshot for a single slot table entry bound to `(domain_id, owner_id, epoch)`.
 pub struct SlotMeta implements std::Equality {
+    pub domain_id: u64,
     pub owner_id: u64,
     pub epoch: u64,
     pub gen: u32,
@@ -118,18 +140,23 @@ pub struct SlotMeta implements std::Equality {
     pub next_free: u32,
 }
 
-/// Constructs an uninitialized `SlotTableState` bound to `owner_id` (`epoch == 0`).
+/// Constructs an uninitialized `SlotTableState` bound to `(domain_id, owner_id)` (`epoch == 0`).
 ///
-/// Uniqueness contract: `owner_id` MUST be a unique lifetime ID supplied by
-/// `OwnerIdAllocator.alloc_table_id()` (prefer `alloc->alloc_table_state()`). Reusing an
-/// `owner_id` across two `SlotTableState` lifetimes would reset `epoch` back to `0`; to clear an
-/// existing table safely while preserving handle invalidation, call `reset_slot_table()` instead.
+/// Uniqueness contract: `(domain_id, owner_id)` MUST be a unique lifetime identity supplied by
+/// `OwnerIdAllocator` (`new_unique()` or `with_domain(domain_id)` followed by `alloc_table_state()`).
+/// Tables with `domain_id == 0` or `owner_id == 0` are inert and refuse init, alloc, lookup, and free.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result.owner_id == owner_id && result.epoch == 0 && result.free_head == SLOT_NONE && result.live_count == 0
-pub fn SlotTableState.new(owner_id: u64) SlotTableState {
-    return SlotTableState{ owner_id: owner_id, epoch: 0, free_head: SLOT_NONE, live_count: 0 }
+//@ ensures result.domain_id == domain_id && result.owner_id == owner_id && result.epoch == 0 && result.free_head == SLOT_NONE && result.live_count == 0
+pub fn SlotTableState.new(domain_id: u64, owner_id: u64) SlotTableState {
+    return SlotTableState{
+        domain_id: domain_id,
+        owner_id: owner_id,
+        epoch: 0,
+        free_head: SLOT_NONE,
+        live_count: 0,
+    }
 }
 
 /// Advances a slot generation counter, wrapping past `0` to `1` so live generations are
@@ -149,15 +176,18 @@ pub fn next_slot_gen(gen: u32) u32 {
 }
 
 /// Returns `true` iff a materialized `SlotMeta` entry is live and matches `h`'s
-/// `(owner_id, epoch, gen)` with a non-zero initialized epoch.
+/// `(domain_id, owner_id, epoch, gen)` with non-zero `(domain_id, owner_id, epoch)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (m.epoch > 0 && m.owner_id == h.owner_id && m.epoch == h.epoch && m.occupied && m.gen == h.gen)
-//@ ensures (m.epoch == 0 || m.owner_id != h.owner_id || m.epoch != h.epoch) ==> !result
+//@ ensures result <==> (m.domain_id > 0 && m.owner_id > 0 && m.epoch > 0 && m.domain_id == h.domain_id && m.owner_id == h.owner_id && m.epoch == h.epoch && m.occupied && m.gen == h.gen)
+//@ ensures (m.domain_id == 0 || m.owner_id == 0 || m.epoch == 0 || m.domain_id != h.domain_id || m.owner_id != h.owner_id || m.epoch != h.epoch) ==> !result
 pub fn (m: SlotMeta).matches_handle(h: SlotHandle) bool {
     return (
-        m.epoch > 0
+        m.domain_id > 0
+        && m.owner_id > 0
+        && m.epoch > 0
+        && m.domain_id == h.domain_id
         && m.owner_id == h.owner_id
         && m.epoch == h.epoch
         && m.occupied
@@ -170,7 +200,7 @@ pub fn (m: SlotMeta).matches_handle(h: SlotHandle) bool {
 //@ no_panic
 //@ effects pure
 //@ ensures (index >= gens.len() || index >= occupied.len() || index >= next_free.len()) ==> result == null
-//@ ensures (index < gens.len() && index < occupied.len() && index < next_free.len()) ==> (result != null && result.owner_id == state.owner_id && result.epoch == state.epoch && result.gen == gens[index] && result.occupied == occupied[index] && result.next_free == next_free[index])
+//@ ensures (index < gens.len() && index < occupied.len() && index < next_free.len()) ==> (result != null && result.domain_id == state.domain_id && result.owner_id == state.owner_id && result.epoch == state.epoch && result.gen == gens[index] && result.occupied == occupied[index] && result.next_free == next_free[index])
 pub fn (state: SlotTableState).slot_meta_at(
     gens: []u32,
     occupied: []bool,
@@ -181,6 +211,7 @@ pub fn (state: SlotTableState).slot_meta_at(
         return null
     }
     return SlotMeta{
+        domain_id: state.domain_id,
         owner_id: state.owner_id,
         epoch: state.epoch,
         gen: gens[index],
@@ -190,15 +221,22 @@ pub fn (state: SlotTableState).slot_meta_at(
 }
 
 /// Returns `true` iff `h` points to an in-bounds, currently occupied slot whose
-/// `(owner_id, epoch, gen)` all match `state` and `gens[h.index]` (ABA-safe and reset-safe).
+/// `(domain_id, owner_id, epoch, gen)` all match non-zero `state` and `gens[h.index]`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (state.epoch > 0 && h.owner_id == state.owner_id && h.epoch == state.epoch && h.index < gens.len() && h.index < occupied.len() && occupied[h.index] && gens[h.index] == h.gen)
-//@ ensures (state.epoch == 0 || h.owner_id != state.owner_id || h.epoch != state.epoch) ==> !result
+//@ ensures result <==> (state.domain_id > 0 && state.owner_id > 0 && state.epoch > 0 && h.domain_id == state.domain_id && h.owner_id == state.owner_id && h.epoch == state.epoch && h.index < gens.len() && h.index < occupied.len() && occupied[h.index] && gens[h.index] == h.gen)
+//@ ensures (state.domain_id == 0 || state.owner_id == 0 || state.epoch == 0 || h.domain_id != state.domain_id || h.owner_id != state.owner_id || h.epoch != state.epoch) ==> !result
 //@ ensures result ==> (h.index < gens.len() && h.index < occupied.len())
 pub fn (h: SlotHandle).is_valid_in(state: SlotTableState, gens: []u32, occupied: []bool) bool {
-    if state.epoch == 0 || h.owner_id != state.owner_id || h.epoch != state.epoch {
+    if (
+        state.domain_id == 0
+        || state.owner_id == 0
+        || state.epoch == 0
+        || h.domain_id != state.domain_id
+        || h.owner_id != state.owner_id
+        || h.epoch != state.epoch
+    ) {
         return false
     }
     let idx: usize = usize(h.index)
@@ -208,12 +246,12 @@ pub fn (h: SlotHandle).is_valid_in(state: SlotTableState, gens: []u32, occupied:
     return occupied[idx] && gens[idx] == h.gen
 }
 
-/// Alias for `is_valid_in`: checks whether `h` is currently live in this table epoch.
+/// Alias for `is_valid_in`: checks whether `h` is currently live in this table domain and epoch.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (state.epoch > 0 && h.owner_id == state.owner_id && h.epoch == state.epoch && h.index < gens.len() && h.index < occupied.len() && occupied[h.index] && gens[h.index] == h.gen)
-//@ ensures (state.epoch == 0 || h.owner_id != state.owner_id || h.epoch != state.epoch) ==> !result
+//@ ensures result <==> (state.domain_id > 0 && state.owner_id > 0 && state.epoch > 0 && h.domain_id == state.domain_id && h.owner_id == state.owner_id && h.epoch == state.epoch && h.index < gens.len() && h.index < occupied.len() && occupied[h.index] && gens[h.index] == h.gen)
+//@ ensures (state.domain_id == 0 || state.owner_id == 0 || state.epoch == 0 || h.domain_id != state.domain_id || h.owner_id != state.owner_id || h.epoch != state.epoch) ==> !result
 pub fn (h: SlotHandle).is_alive(state: SlotTableState, gens: []u32, occupied: []bool) bool {
     return h.is_valid_in(state, gens, occupied)
 }
@@ -223,16 +261,16 @@ pub fn (h: SlotHandle).is_alive(state: SlotTableState, gens: []u32, occupied: []
 /// incrementing `state.epoch` by `1` without ever resetting `epoch` or `gens` to zero so every
 /// handle issued before this init/reset is permanently invalidated.
 ///
-/// Returns `0` (`state.free_head`) on success, or `SLOT_NONE` if slices are empty, length-
-/// mismatched, exceed `SLOT_NONE` addressable slots, or `state.epoch == u64.MAX` (refusing
-/// epoch wrap-around).
+/// Returns `0` (`state.free_head`) on success, or `SLOT_NONE` if `state.domain_id == 0`,
+/// `state.owner_id == 0`, slices are empty, length-mismatched, exceed `SLOT_NONE` addressable
+/// slots, or `state.epoch == u64.MAX` (refusing epoch wrap-around).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
-//@ ensures state.owner_id == old(state.owner_id)
-//@ ensures (gens.len() == 0 || gens.len() != occupied.len() || gens.len() != next_free.len() || gens.len() > SLOT_NONE || old(state.epoch) == u64.MAX) ==> (result == SLOT_NONE && state.epoch == old(state.epoch) && state.free_head == old(state.free_head) && state.live_count == old(state.live_count))
-//@ ensures (gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX) ==> (result == 0 && state.free_head == 0 && state.live_count == 0 && state.epoch == old(state.epoch) + 1 && state.epoch > 0 && state.epoch > old(state.epoch))
+//@ ensures state.domain_id == old(state.domain_id) && state.owner_id == old(state.owner_id)
+//@ ensures (old(state.domain_id) == 0 || old(state.owner_id) == 0 || gens.len() == 0 || gens.len() != occupied.len() || gens.len() != next_free.len() || gens.len() > SLOT_NONE || old(state.epoch) == u64.MAX) ==> (result == SLOT_NONE && state.epoch == old(state.epoch) && state.free_head == old(state.free_head) && state.live_count == old(state.live_count))
+//@ ensures (old(state.domain_id) > 0 && old(state.owner_id) > 0 && gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX) ==> (result == 0 && state.free_head == 0 && state.live_count == 0 && state.epoch == old(state.epoch) + 1 && state.epoch > 0 && state.epoch > old(state.epoch))
 //@ ensures result == 0 ==> (forall k in 0..<gens.len(): gens[k] >= 1 && gens[k] != old(gens[k]) && (old(gens[k]) == 0 ==> gens[k] == 1) && !occupied[k])
 //@ ensures result == 0 ==> (forall k in 0..<gens.len() - 1: next_free[k] == k + 1)
 //@ ensures result == 0 ==> next_free[gens.len() - 1] == SLOT_NONE
@@ -243,7 +281,9 @@ pub fn (state: mut SlotTableState)->init_slot_table(
 ) u32 {
     let n: usize = gens.len()
     if (
-        n == 0
+        state.domain_id == 0
+        || state.owner_id == 0
+        || n == 0
         || n != occupied.len()
         || n != next_free.len()
         || n > usize(SLOT_NONE)
@@ -281,9 +321,9 @@ pub fn (state: mut SlotTableState)->init_slot_table(
 //@ no_panic
 //@ effects pure
 //@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
-//@ ensures state.owner_id == old(state.owner_id)
-//@ ensures (gens.len() == 0 || gens.len() != occupied.len() || gens.len() != next_free.len() || gens.len() > SLOT_NONE || old(state.epoch) == u64.MAX) ==> (result == SLOT_NONE && state.epoch == old(state.epoch) && state.free_head == old(state.free_head) && state.live_count == old(state.live_count))
-//@ ensures (gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX) ==> (result == 0 && state.free_head == 0 && state.live_count == 0 && state.epoch == old(state.epoch) + 1 && state.epoch > 0 && state.epoch > old(state.epoch))
+//@ ensures state.domain_id == old(state.domain_id) && state.owner_id == old(state.owner_id)
+//@ ensures (old(state.domain_id) == 0 || old(state.owner_id) == 0 || gens.len() == 0 || gens.len() != occupied.len() || gens.len() != next_free.len() || gens.len() > SLOT_NONE || old(state.epoch) == u64.MAX) ==> (result == SLOT_NONE && state.epoch == old(state.epoch) && state.free_head == old(state.free_head) && state.live_count == old(state.live_count))
+//@ ensures (old(state.domain_id) > 0 && old(state.owner_id) > 0 && gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX) ==> (result == 0 && state.free_head == 0 && state.live_count == 0 && state.epoch == old(state.epoch) + 1 && state.epoch > 0 && state.epoch > old(state.epoch))
 //@ ensures result == 0 ==> (forall k in 0..<gens.len(): gens[k] >= 1 && gens[k] != old(gens[k]) && (old(gens[k]) == 0 ==> gens[k] == 1) && !occupied[k])
 //@ ensures result == 0 ==> (forall k in 0..<gens.len() - 1: next_free[k] == k + 1)
 //@ ensures result == 0 ==> next_free[gens.len() - 1] == SLOT_NONE
@@ -295,23 +335,23 @@ pub fn (state: mut SlotTableState)->reset_slot_table(
     return state->init_slot_table(mut gens, mut occupied, mut next_free)
 }
 
-/// Allocates one slot from `state.free_head` if initialized (`state.epoch > 0`), valid (`< len`),
-/// and unoccupied, marking it occupied, advancing `state.free_head`, saturating-incrementing
-/// `state.live_count`, and returning its epoch-bound `SlotHandle`.
+/// Allocates one slot from `state.free_head` if valid (`domain_id > 0 && owner_id > 0 && epoch > 0`),
+/// in bounds (`< len`), and unoccupied, marking it occupied, advancing `state.free_head`,
+/// saturating-incrementing `state.live_count`, and returning its domain+epoch-bound `SlotHandle`.
 ///
-/// Returns `null` leaving all state untouched if uninitialized, full, empty, mismatched, or
+/// Returns `null` leaving all state untouched if uninitialized, inert, full, empty, mismatched, or
 /// `state.free_head` is invalid or already occupied.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures occupied.len() == old(occupied.len())
-//@ ensures state.owner_id == old(state.owner_id) && state.epoch == old(state.epoch)
+//@ ensures state.domain_id == old(state.domain_id) && state.owner_id == old(state.owner_id) && state.epoch == old(state.epoch)
 //@ ensures result == null ==> (state.free_head == old(state.free_head) && state.live_count == old(state.live_count) && (forall k in 0..<occupied.len(): occupied[k] == old(occupied[k])))
-//@ ensures result != null ==> (state.epoch > 0 && result.owner_id == state.owner_id && result.epoch == state.epoch && result.index == old(state.free_head) && result.index < gens.len() && result.index < occupied.len() && result.gen == gens[result.index] && !old(occupied[state.free_head]) && occupied[result.index] && state.free_head == next_free[result.index])
+//@ ensures result != null ==> (state.domain_id > 0 && state.owner_id > 0 && state.epoch > 0 && result.domain_id == state.domain_id && result.owner_id == state.owner_id && result.epoch == state.epoch && result.index == old(state.free_head) && result.index < gens.len() && result.index < occupied.len() && result.gen == gens[result.index] && !old(occupied[state.free_head]) && occupied[result.index] && state.free_head == next_free[result.index])
 //@ ensures result != null ==> (forall k in 0..<occupied.len(): k == result.index || occupied[k] == old(occupied[k]))
 //@ ensures (result != null && old(state.live_count) < usize.MAX) ==> state.live_count == old(state.live_count) + 1
 //@ ensures (result != null && old(state.live_count) == usize.MAX) ==> state.live_count == usize.MAX
-//@ ensures (old(state.epoch) > 0 && gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.free_head) != SLOT_NONE && old(state.free_head) < gens.len() && !old(occupied[state.free_head])) ==> result != null
+//@ ensures (old(state.domain_id) > 0 && old(state.owner_id) > 0 && old(state.epoch) > 0 && gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.free_head) != SLOT_NONE && old(state.free_head) < gens.len() && !old(occupied[state.free_head])) ==> result != null
 pub fn (state: mut SlotTableState)->slot_alloc(
     gens: []u32,
     occupied: mut []bool,
@@ -319,7 +359,9 @@ pub fn (state: mut SlotTableState)->slot_alloc(
 ) ?SlotHandle {
     let n: usize = gens.len()
     if (
-        state.epoch == 0
+        state.domain_id == 0
+        || state.owner_id == 0
+        || state.epoch == 0
         || n == 0
         || n != occupied.len()
         || n != next_free.len()
@@ -342,20 +384,27 @@ pub fn (state: mut SlotTableState)->slot_alloc(
     if state.live_count < usize.MAX {
         state.live_count = state.live_count + 1
     }
-    return SlotHandle{ owner_id: state.owner_id, epoch: state.epoch, index: head_u32, gen: g }
+    return SlotHandle{
+        domain_id: state.domain_id,
+        owner_id: state.owner_id,
+        epoch: state.epoch,
+        index: head_u32,
+        gen: g,
+    }
 }
 
-/// Frees the slot referenced by `h` iff the table is initialized, `h.owner_id == state.owner_id`,
-/// `h.epoch == state.epoch`, `h` is in-bounds, currently occupied, and matches `gens[h.index]`.
+/// Frees the slot referenced by `h` iff the table is initialized with non-zero `(domain_id, owner_id)`,
+/// `h.domain_id == state.domain_id`, `h.owner_id == state.owner_id`, `h.epoch == state.epoch`,
+/// `h` is in-bounds, currently occupied, and matches `gens[h.index]`.
 ///
-/// Rejects prior-epoch handles, cross-table handles, stale generations, double-frees, and
-/// out-of-bounds handles cleanly (`false`) without mutating any state.
+/// Rejects cross-domain handles, cross-table handles, prior-epoch handles, stale generations,
+/// double-frees, and out-of-bounds handles cleanly (`false`) without mutating any state.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures gens.len() == old(gens.len()) && occupied.len() == old(occupied.len()) && next_free.len() == old(next_free.len())
-//@ ensures state.owner_id == old(state.owner_id) && state.epoch == old(state.epoch)
-//@ ensures result <==> (old(state.epoch) > 0 && h.owner_id == old(state.owner_id) && h.epoch == old(state.epoch) && gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && h.index < gens.len() && old(occupied[h.index]) && old(gens[h.index]) == h.gen)
+//@ ensures state.domain_id == old(state.domain_id) && state.owner_id == old(state.owner_id) && state.epoch == old(state.epoch)
+//@ ensures result <==> (old(state.domain_id) > 0 && old(state.owner_id) > 0 && old(state.epoch) > 0 && h.domain_id == old(state.domain_id) && h.owner_id == old(state.owner_id) && h.epoch == old(state.epoch) && gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && h.index < gens.len() && old(occupied[h.index]) && old(gens[h.index]) == h.gen)
 //@ ensures !result ==> (state.free_head == old(state.free_head) && state.live_count == old(state.live_count) && (forall k in 0..<gens.len(): gens[k] == old(gens[k])) && (forall k in 0..<occupied.len(): occupied[k] == old(occupied[k])) && (forall k in 0..<next_free.len(): next_free[k] == old(next_free[k])))
 //@ ensures result ==> (h.index < gens.len() && !occupied[h.index] && gens[h.index] >= 1 && gens[h.index] != h.gen && next_free[h.index] == old(state.free_head) && state.free_head == h.index)
 //@ ensures result ==> (forall k in 0..<gens.len(): k == h.index || (gens[k] == old(gens[k]) && occupied[k] == old(occupied[k]) && next_free[k] == old(next_free[k])))
@@ -369,7 +418,10 @@ pub fn (state: mut SlotTableState)->slot_free(
 ) bool {
     let n: usize = gens.len()
     if (
-        state.epoch == 0
+        state.domain_id == 0
+        || state.owner_id == 0
+        || state.epoch == 0
+        || h.domain_id != state.domain_id
         || h.owner_id != state.owner_id
         || h.epoch != state.epoch
         || n == 0
@@ -400,8 +452,8 @@ pub fn (state: mut SlotTableState)->slot_free(
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result != null ==> (state.epoch > 0 && h.owner_id == state.owner_id && h.epoch == state.epoch && result == h.index && result < gens.len() && result < occupied.len() && occupied[result] && gens[result] == h.gen)
-//@ ensures result == null <==> (state.epoch == 0 || h.owner_id != state.owner_id || h.epoch != state.epoch || h.index >= gens.len() || h.index >= occupied.len() || !occupied[h.index] || gens[h.index] != h.gen)
+//@ ensures result != null ==> (state.domain_id > 0 && state.owner_id > 0 && state.epoch > 0 && h.domain_id == state.domain_id && h.owner_id == state.owner_id && h.epoch == state.epoch && result == h.index && result < gens.len() && result < occupied.len() && occupied[result] && gens[result] == h.gen)
+//@ ensures result == null <==> (state.domain_id == 0 || state.owner_id == 0 || state.epoch == 0 || h.domain_id != state.domain_id || h.owner_id != state.owner_id || h.epoch != state.epoch || h.index >= gens.len() || h.index >= occupied.len() || !occupied[h.index] || gens[h.index] != h.gen)
 pub fn (state: SlotTableState).slot_lookup_index(
     gens: []u32,
     occupied: []bool,
@@ -418,7 +470,7 @@ pub fn (state: SlotTableState).slot_lookup_index(
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX && prior_h.epoch <= old(state.epoch)) ==> result
+//@ ensures (old(state.domain_id) > 0 && old(state.owner_id) > 0 && gens.len() > 0 && gens.len() == occupied.len() && gens.len() == next_free.len() && gens.len() <= SLOT_NONE && old(state.epoch) < u64.MAX && prior_h.epoch <= old(state.epoch)) ==> result
 pub fn (state: mut SlotTableState)->verify_prior_epoch_rejected_after_reset(
     gens: mut []u32,
     occupied: mut []bool,
@@ -441,4 +493,66 @@ pub fn (state: mut SlotTableState)->verify_prior_epoch_rejected_after_reset(
     let lookup_res: ?usize = state.slot_lookup_index(gens, occupied, prior_h)
     let free_res: bool = state->slot_free(mut gens, mut occupied, mut next_free, prior_h)
     return !still_alive && lookup_res == null && !free_res
+}
+
+/// Machine-checked R1-12 cross-domain isolation proof: tables allocated from two independent
+/// `OwnerIdAllocator` instances with distinct non-zero `domain_id`s (even when both start at
+/// `next_id == 1` and yield identical `owner_id == 1`, `epoch == 1`, `index == 0`, `gen == 1`)
+/// NEVER accept each other's handles on `is_valid_in`, `slot_lookup_index`, or `slot_free`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (old(alloc_a.domain_id) > 0 && old(alloc_b.domain_id) > 0 && old(alloc_a.domain_id) != old(alloc_b.domain_id) && old(alloc_a.next_id) > 0 && old(alloc_a.next_id) < u64.MAX && old(alloc_b.next_id) > 0 && old(alloc_b.next_id) < u64.MAX && g_a.len() > 0 && g_a.len() == o_a.len() && g_a.len() == n_a.len() && g_a.len() <= SLOT_NONE && g_b.len() > 0 && g_b.len() == o_b.len() && g_b.len() == n_b.len() && g_b.len() <= SLOT_NONE) ==> result
+pub fn (alloc_a: mut OwnerIdAllocator)->verify_cross_domain_tables_isolated(
+    alloc_b: mut OwnerIdAllocator,
+    g_a: mut []u32,
+    o_a: mut []bool,
+    n_a: mut []u32,
+    g_b: mut []u32,
+    o_b: mut []bool,
+    n_b: mut []u32,
+) bool {
+    if alloc_a.domain_id == 0 || alloc_b.domain_id == 0 || alloc_a.domain_id == alloc_b.domain_id {
+        return false
+    }
+    let st_a_res: SlotTableState!SlotError = alloc_a->alloc_table_state()
+    let st_b_res: SlotTableState!SlotError = alloc_b->alloc_table_state()
+    if st_a_res.error != null || st_b_res.error != null {
+        return false
+    }
+    var st_a: SlotTableState = st_a_res
+    var st_b: SlotTableState = st_b_res
+
+    let head_a: u32 = st_a->init_slot_table(mut g_a, mut o_a, mut n_a)
+    let head_b: u32 = st_b->init_slot_table(mut g_b, mut o_b, mut n_b)
+    if head_a == SLOT_NONE || head_b == SLOT_NONE {
+        return false
+    }
+
+    let ha_opt: ?SlotHandle = st_a->slot_alloc(g_a, mut o_a, n_a)
+    let hb_opt: ?SlotHandle = st_b->slot_alloc(g_b, mut o_b, n_b)
+    if ha_opt == null || hb_opt == null {
+        return false
+    }
+    let ha: SlotHandle = ha_opt
+    let hb: SlotHandle = hb_opt
+
+    let a_in_b: bool = ha.is_valid_in(st_b, g_b, o_b)
+    let b_in_a: bool = hb.is_valid_in(st_a, g_a, o_a)
+    let look_a_in_b: ?usize = st_b.slot_lookup_index(g_b, o_b, ha)
+    let look_b_in_a: ?usize = st_a.slot_lookup_index(g_a, o_a, hb)
+    let free_a_in_b: bool = st_b->slot_free(mut g_b, mut o_b, mut n_b, ha)
+    let free_b_in_a: bool = st_a->slot_free(mut g_a, mut o_a, mut n_a, hb)
+    return (
+        !a_in_b
+        && !b_in_a
+        && look_a_in_b == null
+        && look_b_in_a == null
+        && !free_a_in_b
+        && !free_b_in_a
+        && ha.is_valid_in(st_a, g_a, o_a)
+        && hb.is_valid_in(st_b, g_b, o_b)
+        && st_a.live_count == 1
+        && st_b.live_count == 1
+    )
 }

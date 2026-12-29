@@ -46,7 +46,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 KBIND = ROOT / "kbind.py"
 KPROVE = Path(os.environ.get("KPROVE_BIN", "/Users/alex/Documents/lang/kprove/kova-out/release/kprove"))
-KOVA_PROVED = Path("/Users/alex/Documents/lang/kova_fork/src_work/kova-out/release/kova_proved")
+KOVA_PROVED = Path(
+    os.environ.get(
+        "KOVA_PROVED_BIN",
+        str(ROOT.parent / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
+    )
+)
+
+
+def require_kova_proved() -> Path:
+    if not (KOVA_PROVED.is_file() and os.access(KOVA_PROVED, os.X_OK)):
+        raise AssertionError(
+            f"Expected executable kova_proved compiler at {KOVA_PROVED} "
+            "(set KOVA_PROVED_BIN or run kova_fork/build_fork.sh first)"
+        )
+    return KOVA_PROVED
 
 
 def run_cmd(
@@ -3236,9 +3250,9 @@ int64_t kbind_objc_scale(int64_t x) {
 
         # Restore to Foundation-only and verify end-to-end execution with kova_proved
         run_kbind(kbind_args)
-        if KOVA_PROVED.is_file():
-            (pkg_dir / "src" / "objc_api.test.kova").write_text(
-                """import std::testing
+        kova_proved = require_kova_proved()
+        (pkg_dir / "src" / "objc_api.test.kova").write_text(
+            """import std::testing
 
 test "kbind --objc-src + --framework Foundation executes ARC code cleanly" {
     let msg: String = try format_ns_greeting("M3 Max")
@@ -3246,12 +3260,12 @@ test "kbind --objc-src + --framework Foundation executes ARC code cleanly" {
     testing::expect(try objc_scaled(4) == 100)
 }
 """,
-                encoding="utf-8",
-            )
-            run_cmd([str(KOVA_PROVED), "check"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
-            run_cmd([str(KOVA_PROVED), "test"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
-            run_cmd([str(KOVA_PROVED), "test", "--sanitize"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=True))
-            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
+            encoding="utf-8",
+        )
+        run_cmd([str(kova_proved), "check"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
+        run_cmd([str(kova_proved), "test"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
+        run_cmd([str(kova_proved), "test", "--sanitize"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=True))
+        run_cmd([str(kova_proved), "test", "--release"], cwd=pkg_dir, env=kova_env(pkg_dir, sanitize=False))
 
         # 6. Unsafe framework names MUST be rejected with exit 2
         for bad_fw in ("-Wl,--evil", "../foo", "Metal.framework", "Foundation Core", "", "Core-Graphics"):
@@ -3379,18 +3393,18 @@ int32_t kbind_r105_objc_min_ver(void) {
         assert "cached " in r2.stdout and "libdep_tgt_cpp_bridge.a" in r2.stdout, r2.stdout
 
         # Verify compiled archive at 14.0 returns 140000 for BOTH C++ and ObjC
-        if KOVA_PROVED.is_file():
-            (pkg_warm / "src" / "dep_tgt.test.kova").write_text(
-                """import std::testing
+        kova_proved = require_kova_proved()
+        (pkg_warm / "src" / "dep_tgt.test.kova").write_text(
+            """import std::testing
 
 test "R1-05 deployment target 14.0" {
     testing::expect(try cpp_min_macos_ver() == 140000)
     testing::expect(try objc_min_macos_ver() == 140000)
 }
 """,
-                encoding="utf-8",
-            )
-            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_warm, env=kova_env(pkg_warm, sanitize=False))
+            encoding="utf-8",
+        )
+        run_cmd([str(kova_proved), "test", "--release"], cwd=pkg_warm, env=kova_env(pkg_warm, sanitize=False))
 
         # 2. Switch MACOSX_DEPLOYMENT_TARGET 14.0 -> 15.0 in SAME pkg_warm!
         #    MUST invalidate cache and recompile BOTH C++ and ObjC objects to match fresh 15.0 build.
@@ -3407,18 +3421,17 @@ test "R1-05 deployment target 14.0" {
         assert warm_a_sha15 == clean_a_sha15, "Warm-invalidated 15.0 archive differs from fresh 15.0 archive!"
 
         # Verify runtime output at 15.0 returns 150000 for BOTH C++ and ObjC
-        if KOVA_PROVED.is_file():
-            (pkg_warm / "src" / "dep_tgt.test.kova").write_text(
-                """import std::testing
+        (pkg_warm / "src" / "dep_tgt.test.kova").write_text(
+            """import std::testing
 
 test "R1-05 deployment target 15.0" {
     testing::expect(try cpp_min_macos_ver() == 150000)
     testing::expect(try objc_min_macos_ver() == 150000)
 }
 """,
-                encoding="utf-8",
-            )
-            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_warm, env=kova_env(pkg_warm, sanitize=False))
+            encoding="utf-8",
+        )
+        run_cmd([str(kova_proved), "test", "--release"], cwd=pkg_warm, env=kova_env(pkg_warm, sanitize=False))
 
         # 3. Switch back 15.0 -> 14.0 -> MUST invalidate and match fresh 14.0 archive bit-for-bit!
         r4 = run_kbind(make_args(pkg_warm), env=env_14)
@@ -3543,25 +3556,25 @@ char *kbind_r202_run_category(const char *s, size_t len) {
         assert 'objc_libs = ["cat_api_cpp_bridge"]' in toml_flag, f"Expected objc_libs with --objc-categories:\n{toml_flag}"
 
         # 3. End-to-end execution in debug, sanitize, AND release builds + verify dead-stripping!
-        if KOVA_PROVED.is_file():
-            (pkg_auto / "src" / "cat_api.test.kova").write_text(
-                """import std::testing
+        kova_proved = require_kova_proved()
+        (pkg_auto / "src" / "cat_api.test.kova").write_text(
+            """import std::testing
 
 test "R2-02 Objective-C category in separate .m TU inside static .a executes cleanly" {
     let out: String = try apply_objc_category("Antigravity")
     testing::expect(out == "KBIND_CAT<Antigravity>")
 }
 """,
-                encoding="utf-8",
-            )
-            run_cmd([str(KOVA_PROVED), "check"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
-            run_cmd([str(KOVA_PROVED), "test"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
-            run_cmd([str(KOVA_PROVED), "test", "--sanitize"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=True))
-            run_cmd([str(KOVA_PROVED), "test", "--release"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+            encoding="utf-8",
+        )
+        run_cmd([str(kova_proved), "check"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+        run_cmd([str(kova_proved), "test"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+        run_cmd([str(kova_proved), "test", "--sanitize"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=True))
+        run_cmd([str(kova_proved), "test", "--release"], cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
 
-            # Build standalone debug & release executables and verify category runs + dead fns stripped
-            (pkg_auto / "src" / "main.kova").write_text(
-                r"""import std
+        # Build standalone debug & release executables and verify category runs + dead fns stripped
+        (pkg_auto / "src" / "main.kova").write_text(
+            r"""import std
 import std::stdout
 
 fn main(io: std::Io) !std::IoError {
@@ -3573,21 +3586,21 @@ fn main(io: std::Io) !std::IoError {
     try stdout::print("${out}\n", io)
 }
 """,
-                encoding="utf-8",
-            )
-            for mode in ("debug", "release"):
-                out_dir = base / f"bin_{mode}"
-                out_dir.mkdir()
-                bcmd = [str(KOVA_PROVED), "build", "--no-cache", f"--out-dir={out_dir}"]
-                if mode == "release":
-                    bcmd.insert(2, "--release")
-                run_cmd(bcmd, cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
-                exe = out_dir / "cat_api"
-                got = run_cmd([str(exe)]).stdout.strip()
-                assert got == "KBIND_CAT<ReleaseCheck>", f"[{mode}] unexpected output: {got!r}"
-                nm_out = run_cmd(["nm", str(exe)]).stdout
-                assert "kbind_r202_dead_in_cat_tu" not in nm_out, f"[{mode}] dead ObjC TU fn not stripped!"
-                assert "kbind_r202_dead_cpp_tu" not in nm_out, f"[{mode}] dead C++ TU fn not stripped!"
+            encoding="utf-8",
+        )
+        for mode in ("debug", "release"):
+            out_dir = base / f"bin_{mode}"
+            out_dir.mkdir()
+            bcmd = [str(kova_proved), "build", "--no-cache", f"--out-dir={out_dir}"]
+            if mode == "release":
+                bcmd.insert(2, "--release")
+            run_cmd(bcmd, cwd=pkg_auto, env=kova_env(pkg_auto, sanitize=False))
+            exe = out_dir / "cat_api"
+            got = run_cmd([str(exe)]).stdout.strip()
+            assert got == "KBIND_CAT<ReleaseCheck>", f"[{mode}] unexpected output: {got!r}"
+            nm_out = run_cmd(["nm", str(exe)]).stdout
+            assert "kbind_r202_dead_in_cat_tu" not in nm_out, f"[{mode}] dead ObjC TU fn not stripped!"
+            assert "kbind_r202_dead_cpp_tu" not in nm_out, f"[{mode}] dead C++ TU fn not stripped!"
 
 
 def test_r4_01_mixed_objc_archive_skips_unused_dup_c_tu() -> None:
@@ -3711,6 +3724,35 @@ int32_t kbind_r402_val(void) { return 200; }
             ]
         )
 
+        # Build an unrelated archive containing an unused ObjC member with a colliding symbol
+        # (R5-01): scoped extraction on `objc_libs` MUST NOT touch this unrelated archive!
+        (base / "r501_used.c").write_text(
+            "#include <stdint.h>\nint32_t kbind_r501_used(void) { return 77; }\n",
+            encoding="utf-8",
+        )
+        (base / "r501_unused_objc_dup.m").write_text(
+            """#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface KbindR501UnusedCls : NSObject @end
+@implementation KbindR501UnusedCls @end
+@interface NSString (KbindR501UnusedCat)
+- (int32_t)kbind_r501_unused_cat;
+@end
+@implementation NSString (KbindR501UnusedCat)
+- (int32_t)kbind_r501_unused_cat { return 501; }
+@end
+int32_t kbind_r501_other_dup_sym(void) { return 9999; }
+""",
+            encoding="utf-8",
+        )
+        run_cmd(["clang", "-O2", "-c", str(base / "r501_used.c"), "-o", str(base / "r501_used.o")])
+        run_cmd(["clang", "-O2", "-fobjc-arc", "-c", str(base / "r501_unused_objc_dup.m"), "-o", str(base / "r501_unused_objc_dup.o")])
+        run_cmd([
+            "libtool", "-static", "-D",
+            "-o", str(choose_dir / "libkbind_r501_other.a"),
+            str(base / "r501_used.o"), str(base / "r501_unused_objc_dup.o"),
+        ])
+
         kbind_args = [
             "--header", str(src_dir / "mixed_api.hpp"),
             "--name", "mixed_api",
@@ -3720,6 +3762,7 @@ int32_t kbind_r402_val(void) { return 200; }
             "--objc-src", str(src_dir / "cat_ext.m"),
             "--objc-src", str(src_dir / "cat_caller.m"),
             "--link-lib", "kbind_r402_choose",
+            "--link-lib", "kbind_r501_other",
             "--framework", "Foundation",
             "--strict",
             "--build",
@@ -3728,32 +3771,48 @@ int32_t kbind_r402_val(void) { return 200; }
         toml_text = (pkg_dir / "kova.toml").read_text(encoding="utf-8")
         assert 'objc_libs = ["mixed_api_cpp_bridge"]' in toml_text, toml_text
 
-        if KOVA_PROVED.is_file():
-            # Add a local C file defining the conflicting symbol `kbind_r401_dup_sym` -> 1234
-            # and calling `kbind_r402_val` (expecting 200 from .dylib, NOT 100 from .a).
-            (pkg_dir / "local_dup.c").write_text(
-                """#include <stdint.h>
+        kova_proved = require_kova_proved()
+        # Add a local C file defining conflicting symbols `kbind_r401_dup_sym` -> 1234 and
+        # `kbind_r501_other_dup_sym` -> 5678, and calling `kbind_r402_val` (200 from .dylib)
+        # + `kbind_r501_used` (77 from unrelated archive without pulling its unused ObjC TU).
+        (pkg_dir / "local_dup.c").write_text(
+            """#include <stdint.h>
 int32_t kbind_r401_dup_sym(void) { return 1234; }
+int32_t kbind_r501_other_dup_sym(void) { return 5678; }
 """,
-                encoding="utf-8",
-            )
-            ch_orig = (pkg_dir / "c.h").read_text(encoding="utf-8")
-            (pkg_dir / "c.h").write_text(
-                ch_orig + "\nint32_t kbind_r401_dup_sym(void);\nint32_t kbind_r402_val(void);\n",
-                encoding="utf-8",
-            )
-            (pkg_dir / "kova.toml").write_text(
-                toml_text + 'sources = ["local_dup.c"]\n',
-                encoding="utf-8",
-            )
-            (pkg_dir / "src" / "main.kova").write_text(
-                r"""import c
+            encoding="utf-8",
+        )
+        ch_orig = (pkg_dir / "c.h").read_text(encoding="utf-8")
+        (pkg_dir / "c.h").write_text(
+            ch_orig
+            + "\nint32_t kbind_r401_dup_sym(void);\n"
+            + "int32_t kbind_r501_other_dup_sym(void);\n"
+            + "int32_t kbind_r501_used(void);\n"
+            + "int32_t kbind_r402_val(void);\n",
+            encoding="utf-8",
+        )
+        (pkg_dir / "kova.toml").write_text(
+            toml_text + 'sources = ["local_dup.c"]\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / "src" / "main.kova").write_text(
+            r"""import c
 import std
 import std::stdout
 
 #c(never_blocks)
 fn call_dup() i32 {
     return c::kbind_r401_dup_sym()
+}
+
+#c(never_blocks)
+fn call_other_dup() i32 {
+    return c::kbind_r501_other_dup_sym()
+}
+
+#c(never_blocks)
+fn call_other_used() i32 {
+    return c::kbind_r501_used()
 }
 
 #c(never_blocks)
@@ -3773,23 +3832,25 @@ fn main(io: std::Io) !std::IoError {
         return
     }
     let d: i32 = call_dup()
+    let od: i32 = call_other_dup()
+    let ou: i32 = call_other_used()
     let ch: i32 = call_choose()
-    try stdout::print("${cat}:${used}:${d}:${ch}\n", io)
+    try stdout::print("${cat}:${used}:${d}:${od}:${ou}:${ch}\n", io)
 }
 """,
-                encoding="utf-8",
-            )
-            env = kova_env(pkg_dir, sanitize=False)
-            env["LIBRARY_PATH"] = f"{pkg_dir / 'lib'}:{choose_dir}"
-            for mode in ("debug", "release"):
-                out_dir = base / f"out_{mode}"
-                out_dir.mkdir()
-                cmd = [str(KOVA_PROVED), "build", "--no-cache", f"--out-dir={out_dir}"]
-                if mode == "release":
-                    cmd.insert(2, "--release")
-                run_cmd(cmd, cwd=pkg_dir, env=env)
-                got = run_cmd([str(out_dir / "mixed_api")]).stdout.strip()
-                assert got == "KBIND_R401<CleanLink>:42:1234:200", f"[{mode}] got {got!r}"
+            encoding="utf-8",
+        )
+        env = kova_env(pkg_dir, sanitize=False)
+        env["LIBRARY_PATH"] = f"{pkg_dir / 'lib'}:{choose_dir}"
+        for mode in ("debug", "release"):
+            out_dir = base / f"out_{mode}"
+            out_dir.mkdir()
+            cmd = [str(kova_proved), "build", "--no-cache", f"--out-dir={out_dir}"]
+            if mode == "release":
+                cmd.insert(2, "--release")
+            run_cmd(cmd, cwd=pkg_dir, env=env)
+            got = run_cmd([str(out_dir / "mixed_api")]).stdout.strip()
+            assert got == "KBIND_R401<CleanLink>:42:1234:5678:77:200", f"[{mode}] got {got!r}"
 
 
 TESTS = [

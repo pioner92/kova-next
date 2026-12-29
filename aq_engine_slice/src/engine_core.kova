@@ -19,6 +19,7 @@ pub const MAX_OUTPUT_PREVIEW_BYTES: usize = 16384
 pub const MAX_CONCURRENT_EXECS: usize = 16
 pub const SSE_REPLAY_PAGE_SIZE: u64 = 100
 pub const SSE_REPLAY_MAX_PAGES: u64 = 1000
+pub const MAX_SSE_REPLAY_LIMIT: u64 = 10000
 
 pub enum HttpMethod implements std::Equality {
     Get,
@@ -44,6 +45,7 @@ pub enum HttpRoute implements std::Equality {
     V1ExecutionDetail,
     V1ExecutionCancel,
     V1AgentQueue,
+    V1AgentQueueResume,
     V1AgentQueueItem,
     V1AgentTurns,
     V1TurnDetail,
@@ -102,11 +104,21 @@ pub struct SseQuerySpec implements std::Equality {
     pub has_after_seq: bool,
     pub after_seq: u64,
     pub count: u64,
+    pub has_limit: bool,
+    pub limit: u64,
 }
 
 pub enum SseReplayHandoffVerdict implements std::Equality {
     AllowLiveHandoff,
     AllowSnapshotClose,
+    AbortReadError,
+    AbortIncompleteReplay,
+}
+
+pub enum SseReplayModeVerdict implements std::Equality {
+    AllowLiveHandoff,
+    AllowSnapshotClose,
+    AllowPaginatedChunkClose,
     AbortReadError,
     AbortIncompleteReplay,
 }
@@ -601,8 +613,8 @@ pub fn extract_execution_id_span(path: []u8) Span {
     return none
 }
 
-/// Extracts `<id>` from `/v1/agents/<id>/queue`, `/v1/agents/<id>/queue/<qid>`, or
-/// `/v1/agents/<id>/turns` (ignoring any `?query` suffix).
+/// Extracts `<id>` from `/v1/agents/<id>/queue`, `/v1/agents/<id>/queue/resume`,
+/// `/v1/agents/<id>/queue/<qid>`, or `/v1/agents/<id>/turns` (ignoring any `?query` suffix).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -630,6 +642,9 @@ pub fn extract_agent_subroute_id_span(path: []u8) Span {
     if eq_exact_range(path, id_end, plen, "/queue".bytes()) {
         return Span{ found: true, lo: 11, hi: id_end }
     }
+    if eq_exact_range(path, id_end, plen, "/queue/resume".bytes()) {
+        return Span{ found: true, lo: 11, hi: id_end }
+    }
     if eq_exact_range(path, id_end, plen, "/turns".bytes()) {
         return Span{ found: true, lo: 11, hi: id_end }
     }
@@ -642,7 +657,7 @@ pub fn extract_agent_subroute_id_span(path: []u8) Span {
     return none
 }
 
-/// Extracts `<qid>` from `/v1/agents/<id>/queue/<qid>` (ignoring any `?query` suffix).
+/// Extracts `<qid>` from `/v1/agents/<id>/queue/<qid>` (excluding `/queue/resume`, ignoring any `?query` suffix).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
@@ -653,6 +668,9 @@ pub fn extract_agent_queue_item_id_span(path: []u8) Span {
     let plen: usize = strip_query_len(path)
     let id_sp: Span = extract_agent_subroute_id_span(path)
     if !id_sp.found || id_sp.hi >= plen {
+        return none
+    }
+    if eq_exact_range(path, id_sp.hi, plen, "/queue/resume".bytes()) {
         return none
     }
     if !starts_with_range(path, id_sp.hi, plen, "/queue/".bytes()) {
@@ -724,6 +742,9 @@ pub fn classify_http_route(path: []u8) HttpRoute {
             if eq_exact_range(path, id_sp.hi, plen, "/queue".bytes()) {
                 return HttpRoute.V1AgentQueue
             }
+            if eq_exact_range(path, id_sp.hi, plen, "/queue/resume".bytes()) {
+                return HttpRoute.V1AgentQueueResume
+            }
             if eq_exact_range(path, id_sp.hi, plen, "/turns".bytes()) {
                 return HttpRoute.V1AgentTurns
             }
@@ -784,6 +805,8 @@ pub fn classify_http_route(path: []u8) HttpRoute {
 //@ ensures (route == HttpRoute.V1ExecutionDetail && method != HttpMethod.Get) ==> result == 405
 //@ ensures (route == HttpRoute.V1ExecutionCancel && method != HttpMethod.Post) ==> result == 405
 //@ ensures (route == HttpRoute.V1AgentQueue && (method == HttpMethod.Get || method == HttpMethod.Post)) ==> result == 200
+//@ ensures (route == HttpRoute.V1AgentQueueResume && method == HttpMethod.Post) ==> result == 200
+//@ ensures (route == HttpRoute.V1AgentQueueResume && method != HttpMethod.Post) ==> result == 405
 //@ ensures (route == HttpRoute.V1AgentQueueItem && method != HttpMethod.Delete) ==> result == 405
 //@ ensures (route == HttpRoute.V1AgentTurns && (method == HttpMethod.Get || method == HttpMethod.Post)) ==> result == 200
 //@ ensures (route == HttpRoute.V1TurnDetail && method != HttpMethod.Get) ==> result == 405
@@ -862,6 +885,12 @@ pub fn (route: HttpRoute).check_route_method(method: HttpMethod) u16 {
             }
             return 405
         }
+        HttpRoute.V1AgentQueueResume => {
+            if method == HttpMethod.Post {
+                return 200
+            }
+            return 405
+        }
         HttpRoute.V1AgentQueueItem => {
             if method == HttpMethod.Delete {
                 return 200
@@ -935,17 +964,19 @@ pub fn find_query_param_span(target: []u8, key: []u8) Span {
     return none
 }
 
-/// Parses SSE streaming query parameters (`live=1`, `stream=1`, `once=1`, `count=N`, `after_seq=N`).
+/// Parses SSE streaming query parameters (`live=1`, `stream=1`, `once=1`, `count=N`, `after_seq=N`, `limit=M`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
 //@ ensures result.count >= 1 && result.count <= 16
+//@ ensures result.has_limit ==> (result.limit >= 1 && result.limit <= 10000)
 pub fn parse_sse_query_bytes(target: []u8) SseQuerySpec {
     let live_sp: Span = find_query_param_span(target, "live".bytes())
     let stream_sp: Span = find_query_param_span(target, "stream".bytes())
     let once_sp: Span = find_query_param_span(target, "once".bytes())
     let count_sp: Span = find_query_param_span(target, "count".bytes())
     let after_sp: Span = find_query_param_span(target, "after_seq".bytes())
+    let limit_sp: Span = find_query_param_span(target, "limit".bytes())
 
     let has_live_on: bool = (
         (live_sp.found && eq_exact_range(target, live_sp.lo, live_sp.hi, "1".bytes()))
@@ -965,10 +996,20 @@ pub fn parse_sse_query_bytes(target: []u8) SseQuerySpec {
         }
     }
 
+    var has_limit: bool = false
+    var limit: u64 = 0
+    if limit_sp.found {
+        let parsed_l: ?u64 = parse_u64_strict(target[limit_sp.lo..<limit_sp.hi])
+        if parsed_l != null {
+            has_limit = true
+            limit = clamp_sse_replay_limit(parsed_l)
+        }
+    }
+
     var is_live: bool = true
     if has_live_on {
         is_live = true
-    } else if has_once_or_off || count_sp.found {
+    } else if has_once_or_off || count_sp.found || has_limit {
         is_live = false
     }
 
@@ -987,6 +1028,8 @@ pub fn parse_sse_query_bytes(target: []u8) SseQuerySpec {
         has_after_seq: has_after_seq,
         after_seq: after_seq,
         count: count,
+        has_limit: has_limit,
+        limit: limit,
     }
 }
 
@@ -1814,6 +1857,21 @@ pub fn clamp_sse_count(requested: u64) u64 {
     return requested
 }
 
+/// Clamps requested SSE paginated replay `?limit=N` into `[1, 10000]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= 10000
+pub fn clamp_sse_replay_limit(requested: u64) u64 {
+    if requested == 0 {
+        return 1
+    }
+    if requested > MAX_SSE_REPLAY_LIMIT {
+        return MAX_SSE_REPLAY_LIMIT
+    }
+    return requested
+}
+
 /// Validates project creation inputs (`name` + `workspace_rel_path` via `path_guard`).
 //@ no_alloc
 //@ no_panic
@@ -2099,6 +2157,80 @@ pub fn decide_sse_replay_handoff(
         return SseReplayHandoffVerdict.AllowLiveHandoff
     }
     return SseReplayHandoffVerdict.AllowSnapshotClose
+}
+
+/// Computes the authoritative `resume_after_seq` for an SSE replay response (R1-10):
+/// - When events were actually emitted into the response body (`events_emitted_in_body`),
+///   returns `last_emitted_seq` (never receding below `after_seq`).
+/// - When the response is an error (such as `503 replay_incomplete`) that delivered ZERO events
+///   in the HTTP response body (`!events_emitted_in_body`), MUST return `after_seq` (NEVER an
+///   undelivered internal DB cursor!).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !events_emitted_in_body ==> result == after_seq
+//@ ensures (events_emitted_in_body && last_emitted_seq >= after_seq) ==> result == last_emitted_seq
+//@ ensures (events_emitted_in_body && last_emitted_seq < after_seq) ==> result == after_seq
+//@ ensures !events_emitted_in_body ==> result <= after_seq
+pub fn compute_sse_resume_after_seq(
+    after_seq: u64,
+    last_emitted_seq: u64,
+    events_emitted_in_body: bool,
+) u64 {
+    if !events_emitted_in_body {
+        return after_seq
+    }
+    if last_emitted_seq < after_seq {
+        return after_seq
+    }
+    return last_emitted_seq
+}
+
+/// Formally verified SSE replay mode & handoff gate supporting paginated catch-up chunks (R1-10):
+/// - Any SQLite read error aborts (`AbortReadError`) and NEVER subscribes live.
+/// - Incomplete replay (`has_after && cursor_seq < hi_seq`):
+///   - In live mode (`is_live`): aborts with `AbortIncompleteReplay` (`503`, `resume_after_seq == after_seq`).
+///     NEVER registers a live subscriber with a sequence gap!
+///   - In non-live paginated catch-up mode (`!is_live`) when >= 1 event was emitted
+///     (`last_emitted_seq > after_seq`): returns `AllowPaginatedChunkClose` (`200 text/event-stream`,
+///     `Connection: close`) delivering events up to `last_emitted_seq` so clients catch up cleanly.
+///   - In non-live mode when 0 events were emitted (`last_emitted_seq <= after_seq`): aborts with
+///     `AbortIncompleteReplay` (`503`, `resume_after_seq == after_seq`) to avoid empty loops.
+/// - Complete replay (`!has_after || cursor_seq >= hi_seq`):
+///   - `AllowLiveHandoff` iff `is_live`, else `AllowSnapshotClose`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures read_error ==> result == SseReplayModeVerdict.AbortReadError
+//@ ensures (!read_error && has_after && cursor_seq < hi_seq && is_live) ==> result == SseReplayModeVerdict.AbortIncompleteReplay
+//@ ensures (!read_error && has_after && cursor_seq < hi_seq && !is_live && last_emitted_seq > after_seq) ==> result == SseReplayModeVerdict.AllowPaginatedChunkClose
+//@ ensures (!read_error && has_after && cursor_seq < hi_seq && !is_live && last_emitted_seq <= after_seq) ==> result == SseReplayModeVerdict.AbortIncompleteReplay
+//@ ensures (!read_error && (!has_after || cursor_seq >= hi_seq) && is_live) ==> result == SseReplayModeVerdict.AllowLiveHandoff
+//@ ensures (!read_error && (!has_after || cursor_seq >= hi_seq) && !is_live) ==> result == SseReplayModeVerdict.AllowSnapshotClose
+//@ ensures result == SseReplayModeVerdict.AllowLiveHandoff ==> (!read_error && is_live && (!has_after || cursor_seq >= hi_seq))
+//@ ensures result == SseReplayModeVerdict.AllowPaginatedChunkClose ==> (!read_error && !is_live && has_after && last_emitted_seq > after_seq && cursor_seq < hi_seq)
+pub fn decide_sse_replay_mode(
+    read_error: bool,
+    has_after: bool,
+    after_seq: u64,
+    last_emitted_seq: u64,
+    cursor_seq: u64,
+    hi_seq: u64,
+    is_live: bool,
+) SseReplayModeVerdict {
+    if read_error {
+        return SseReplayModeVerdict.AbortReadError
+    }
+    if has_after && cursor_seq < hi_seq {
+        if !is_live && last_emitted_seq > after_seq {
+            return SseReplayModeVerdict.AllowPaginatedChunkClose
+        }
+        return SseReplayModeVerdict.AbortIncompleteReplay
+    }
+    if is_live {
+        return SseReplayModeVerdict.AllowLiveHandoff
+    }
+    return SseReplayModeVerdict.AllowSnapshotClose
 }
 
 /// Translates an internal `CLOCK_MONOTONIC` grace deadline to a wall-clock Unix epoch

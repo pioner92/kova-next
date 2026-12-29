@@ -26,7 +26,11 @@ struct StartedTurnOutcome {
     err_code: String,
     err_message: String,
     turn: ?TurnRow,
-    event: ?JournalEventRow,
+    queue_item: ?QueueItemRow,
+    events: List<JournalEventRow>,
+    compensate_pending: bool,
+    prepared_exec_id: String,
+    prepared_turn_id: String,
 }
 
 struct QueueStartAttemptResult {
@@ -34,7 +38,12 @@ struct QueueStartAttemptResult {
     failed_permanently: bool,
     turn: ?TurnRow,
     updated_item: ?QueueItemRow,
-    event: ?JournalEventRow,
+    events: List<JournalEventRow>,
+}
+
+struct QueueDrainOutcome {
+    events: List<JournalEventRow>,
+    updated_item: ?QueueItemRow,
 }
 
 //@ effects c
@@ -69,19 +78,6 @@ fn append_bounded_turn_text(prev: String, delta: String) String {
     }
     var out: String = prev.clone()
     out->append(String.over(d_bs[0..<cut]))
-    return out
-}
-
-//@ effects c
-fn concat_opt_sse_frames(a: ?String, b: ?String) ?String {
-    if a == null {
-        return b.clone()
-    }
-    if b == null {
-        return a.clone()
-    }
-    var out: String = a.clone()
-    out->append(b)
     return out
 }
 
@@ -290,6 +286,9 @@ fn parse_provider_args_json(body: String) ParsedProviderArgs {
 
 //@ effects c
 pub fn (rt: EngineRuntime).agent_has_active_turn(agent_id: String) bool {
+    if rt.agent_has_pending_pre_exec_compensate(agent_id) {
+        return true
+    }
     var i: usize = 0
     for i < rt.active_procs.len() {
         if rt.active_procs[i].is_turn && rt.active_procs[i].agent_id == agent_id {
@@ -317,6 +316,30 @@ pub fn (rt: EngineRuntime).active_exec_id_for_agent(agent_id: String) ?String {
 }
 
 //@ effects c
+fn make_pre_exec_turn_fail(
+    http_status: u16,
+    err_code: String,
+    err_message: String,
+    compensate_pending: bool,
+    prepared_exec_id: String,
+    prepared_turn_id: String,
+) StartedTurnOutcome {
+    return StartedTurnOutcome{
+        kind: SpawnAttemptKind.DefinitePreExecFailure,
+        ok: false,
+        http_status: http_status,
+        err_code: err_code.clone(),
+        err_message: err_message.clone(),
+        turn: null,
+        queue_item: null,
+        events: List<JournalEventRow>.new(),
+        compensate_pending: compensate_pending,
+        prepared_exec_id: prepared_exec_id.clone(),
+        prepared_turn_id: prepared_turn_id.clone(),
+    }
+}
+
+//@ effects c
 fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     agent: AgentRow,
     prompt: String,
@@ -333,15 +356,14 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     srv: mut NetServer,
 ) StartedTurnOutcome {
     if rt.agent_has_active_turn(agent.id) {
-        return StartedTurnOutcome{
-            kind: SpawnAttemptKind.DefinitePreExecFailure,
-            ok: false,
-            http_status: 409,
-            err_code: "agent_busy",
-            err_message: "agent already has an active running turn",
-            turn: null,
-            event: null,
-        }
+        return make_pre_exec_turn_fail(
+            409,
+            "agent_busy",
+            "agent already has an active running turn",
+            false,
+            "",
+            "",
+        )
     }
 
     let v: ExecValidateVerdict = validate_exec_spawn_inputs(
@@ -350,54 +372,36 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
         timeout_ms,
     )
     if v != ExecValidateVerdict.Ok {
-        return StartedTurnOutcome{
-            kind: SpawnAttemptKind.DefinitePreExecFailure,
-            ok: false,
-            http_status: 400,
-            err_code: "invalid_input",
-            err_message: v.exec_validate_error_message(),
-            turn: null,
-            event: null,
-        }
+        return make_pre_exec_turn_fail(
+            400,
+            "invalid_input",
+            v.exec_validate_error_message(),
+            false,
+            "",
+            "",
+        )
     }
 
     if rt.active_procs.len() >= MAX_CONCURRENT_EXECS {
-        return StartedTurnOutcome{
-            kind: SpawnAttemptKind.DefinitePreExecFailure,
-            ok: false,
-            http_status: 429,
-            err_code: "too_many_executions",
-            err_message: "maximum concurrent supervised executions reached",
-            turn: null,
-            event: null,
-        }
+        return make_pre_exec_turn_fail(
+            429,
+            "too_many_executions",
+            "maximum concurrent supervised executions reached",
+            false,
+            "",
+            "",
+        )
     }
 
     // Mint per-execution MCP bearer token (ONLY SHA-256 stored in SQLite; plaintext env-only).
     let rhex: ?String = net_random_hex(32)
     if rhex == null {
-        return StartedTurnOutcome{
-            kind: SpawnAttemptKind.DefinitePreExecFailure,
-            ok: false,
-            http_status: 500,
-            err_code: "internal",
-            err_message: "CSPRNG failure",
-            turn: null,
-            event: null,
-        }
+        return make_pre_exec_turn_fail(500, "internal", "CSPRNG failure", false, "", "")
     }
     let token_plain: String = "aqmcp_${rhex}"
     let sha_opt: ?String = net_sha256_hex(token_plain)
     if sha_opt == null {
-        return StartedTurnOutcome{
-            kind: SpawnAttemptKind.DefinitePreExecFailure,
-            ok: false,
-            http_status: 500,
-            err_code: "internal",
-            err_message: "SHA-256 failure",
-            turn: null,
-            event: null,
-        }
+        return make_pre_exec_turn_fail(500, "internal", "SHA-256 failure", false, "", "")
     }
     let token_sha256: String = own sha_opt
 
@@ -420,25 +424,23 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     )
     if prep_res.error != null {
         if prep_res.error == StoreError.Constraint {
-            return StartedTurnOutcome{
-                kind: SpawnAttemptKind.DefinitePreExecFailure,
-                ok: false,
-                http_status: 409,
-                err_code: "conflict",
-                err_message: "turn or queue item state conflict",
-                turn: null,
-                event: null,
-            }
+            return make_pre_exec_turn_fail(
+                409,
+                "conflict",
+                "turn or queue item state conflict",
+                false,
+                "",
+                "",
+            )
         }
-        return StartedTurnOutcome{
-            kind: SpawnAttemptKind.DefinitePreExecFailure,
-            ok: false,
-            http_status: 500,
-            err_code: "store_error",
-            err_message: "failed to prepare streaming turn",
-            turn: null,
-            event: null,
-        }
+        return make_pre_exec_turn_fail(
+            500,
+            "store_error",
+            "failed to prepare streaming turn",
+            false,
+            "",
+            "",
+        )
     }
     let prepared: TurnStartPrepared = own prep_res
 
@@ -463,62 +465,82 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             queue_item_id,
             agent.id,
         )
-        if ab.error != null {}
+        var comp_pending: bool = false
+        if ab.error != null {
+            // Confirmed pre-exec refusal (pid == 0) whose compensating SQLite rollback failed
+            // transiently (R1-07): track PendingPreExecCompensate to block new work on this agent
+            // and retry compensation on every poll() tick until committed cleanly!
+            comp_pending = true
+            rt->upsert_pending_pre_exec_compensate(
+                PendingPreExecCompensate{
+                    is_turn: true,
+                    exec_id: prepared.execution.id.clone(),
+                    turn_id: prepared.turn.id.clone(),
+                    queue_item_id: queue_item_id.clone(),
+                    agent_id: agent.id.clone(),
+                    has_queue_followup: false,
+                    retry_count: 0,
+                    retry_after_wall_ms: 0,
+                    retry_after_mono_ms: 0,
+                    last_error: "",
+                    is_terminal_fail: false,
+                    failed_at_ms: 0,
+                    persist_attempts: 1,
+                },
+            )
+        }
+        let peid: String = prepared.execution.id.clone()
+        let ptid: String = prepared.turn.id.clone()
         match spawn_res.error {
             ProcSpawnError.TableFull => {
-                return StartedTurnOutcome{
-                    kind: SpawnAttemptKind.DefinitePreExecFailure,
-                    ok: false,
-                    http_status: 429,
-                    err_code: "too_many_executions",
-                    err_message: "maximum concurrent supervised executions reached",
-                    turn: null,
-                    event: null,
-                }
+                return make_pre_exec_turn_fail(
+                    429,
+                    "too_many_executions",
+                    "maximum concurrent supervised executions reached",
+                    comp_pending,
+                    peid,
+                    ptid,
+                )
             }
             ProcSpawnError.InvalidCwd => {
-                return StartedTurnOutcome{
-                    kind: SpawnAttemptKind.DefinitePreExecFailure,
-                    ok: false,
-                    http_status: 400,
-                    err_code: "invalid_cwd",
-                    err_message: "cwd_rel does not exist or escapes workspace root",
-                    turn: null,
-                    event: null,
-                }
+                return make_pre_exec_turn_fail(
+                    400,
+                    "invalid_cwd",
+                    "cwd_rel does not exist or escapes workspace root",
+                    comp_pending,
+                    peid,
+                    ptid,
+                )
             }
             ProcSpawnError.InvalidInput => {
-                return StartedTurnOutcome{
-                    kind: SpawnAttemptKind.DefinitePreExecFailure,
-                    ok: false,
-                    http_status: 400,
-                    err_code: "invalid_input",
-                    err_message: "invalid provider command or args",
-                    turn: null,
-                    event: null,
-                }
+                return make_pre_exec_turn_fail(
+                    400,
+                    "invalid_input",
+                    "invalid provider command or args",
+                    comp_pending,
+                    peid,
+                    ptid,
+                )
             }
             ProcSpawnError.SupervisorUnavailable => {
-                return StartedTurnOutcome{
-                    kind: SpawnAttemptKind.DefinitePreExecFailure,
-                    ok: false,
-                    http_status: 503,
-                    err_code: "supervisor_unavailable",
-                    err_message: "subprocess supervisor is not attached",
-                    turn: null,
-                    event: null,
-                }
+                return make_pre_exec_turn_fail(
+                    503,
+                    "supervisor_unavailable",
+                    "subprocess supervisor is not attached",
+                    comp_pending,
+                    peid,
+                    ptid,
+                )
             }
             ProcSpawnError.SystemError => {
-                return StartedTurnOutcome{
-                    kind: SpawnAttemptKind.DefinitePreExecFailure,
-                    ok: false,
-                    http_status: 500,
-                    err_code: "spawn_failed",
-                    err_message: "failed to spawn provider process",
-                    turn: null,
-                    event: null,
-                }
+                return make_pre_exec_turn_fail(
+                    500,
+                    "spawn_failed",
+                    "failed to spawn provider process",
+                    comp_pending,
+                    peid,
+                    ptid,
+                )
             }
         }
     }
@@ -547,9 +569,16 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             "",
             rt.wall_now_ms(),
         )
-        var uo_ev: ?JournalEventRow = null
-        if uo.error == null && uo.event.seq > 0 {
-            uo_ev = own uo.event
+        var uo_evs: List<JournalEventRow> = List<JournalEventRow>.new()
+        if uo.error == null {
+            if uo.event.seq > 0 {
+                uo_evs->push(uo.event.clone_journal_event())
+            }
+            var pi: usize = 0
+            for pi < uo.paused_events.len() {
+                uo_evs->push(uo.paused_events[pi].clone_journal_event())
+                pi += 1
+            }
         }
         return StartedTurnOutcome{
             kind: SpawnAttemptKind.UncertainPostLaunchOutcome,
@@ -558,7 +587,11 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             err_code: "unknown_outcome",
             err_message: "failed to mark turn running after process launch",
             turn: null,
-            event: own uo_ev,
+            queue_item: null,
+            events: own uo_evs,
+            compensate_pending: false,
+            prepared_exec_id: "",
+            prepared_turn_id: "",
         }
     }
     let started: TurnEventBundle = own started_res
@@ -604,6 +637,10 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
     rt.active_executions = u64(rt.active_procs.len())
     rt->sync_lifecycle_work_counts()
 
+    var evs: List<JournalEventRow> = List<JournalEventRow>.new()
+    if started.event.seq > 0 {
+        evs->push(started.event.clone_journal_event())
+    }
     return StartedTurnOutcome{
         kind: SpawnAttemptKind.Started,
         ok: true,
@@ -611,7 +648,11 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
         err_code: "",
         err_message: "",
         turn: own started.turn,
-        event: own started.event,
+        queue_item: own started.queue_item,
+        events: own evs,
+        compensate_pending: false,
+        prepared_exec_id: "",
+        prepared_turn_id: "",
     }
 }
 
@@ -993,6 +1034,144 @@ pub fn (rt: mut EngineRuntime)->hydrate_persisted_queue_retry_deadlines() {
     }
 }
 
+/// Retries compensating SQLite rollbacks for confirmed pre-exec spawn refusals whose
+/// `abort_failed_turn_spawn` / `abort_failed_spawn` transaction failed transiently (R1-07).
+/// Once committed, applies any attached queue retry/fail transition cleanly and broadcasts events.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->tick_pending_pre_exec_compensates(srv: mut NetServer) {
+    if rt.pending_pre_exec_compensates.len() == 0 {
+        return
+    }
+    var remaining: List<PendingPreExecCompensate> = List<PendingPreExecCompensate>.new()
+    var broadcast_evs: List<JournalEventRow> = List<JournalEventRow>.new()
+    var i: usize = 0
+    for i < rt.pending_pre_exec_compensates.len() {
+        let p: PendingPreExecCompensate = rt.pending_pre_exec_compensates[i]
+        let is_turn_p: bool = p.is_turn
+        let exec_id_p: String = p.exec_id.clone()
+        let turn_id_p: String = p.turn_id.clone()
+        let qid_p: ?String = p.queue_item_id.clone()
+        let aid_p: String = p.agent_id.clone()
+        let has_fu_p: bool = p.has_queue_followup
+        let rc_p: u32 = p.retry_count
+        let rwall_p: u64 = p.retry_after_wall_ms
+        let rmono_p: u64 = p.retry_after_mono_ms
+        let err_p: String = p.last_error.clone()
+        let is_term_p: bool = p.is_terminal_fail
+        let failed_at_p: u64 = p.failed_at_ms
+        let attempts_p: u32 = p.persist_attempts
+
+        var ab_err: ?StoreError = null
+        if is_turn_p {
+            let ab: !StoreError = rt.store->abort_failed_turn_spawn(
+                exec_id_p,
+                turn_id_p,
+                qid_p,
+                aid_p,
+            )
+            ab_err = ab.error
+        } else {
+            let ab: !StoreError = rt.store->abort_failed_spawn(exec_id_p)
+            ab_err = ab.error
+        }
+
+        if ab_err != null {
+            remaining->push(
+                PendingPreExecCompensate{
+                    is_turn: is_turn_p,
+                    exec_id: own exec_id_p,
+                    turn_id: own turn_id_p,
+                    queue_item_id: own qid_p,
+                    agent_id: own aid_p,
+                    has_queue_followup: has_fu_p,
+                    retry_count: rc_p,
+                    retry_after_wall_ms: rwall_p,
+                    retry_after_mono_ms: rmono_p,
+                    last_error: own err_p,
+                    is_terminal_fail: is_term_p,
+                    failed_at_ms: failed_at_p,
+                    persist_attempts: attempts_p + 1,
+                },
+            )
+        } else {
+            // Compensation committed! Apply any deferred queue retry/fail update now that the
+            // queue item is cleanly back in `'queued'`.
+            if is_turn_p && has_fu_p && qid_p != null {
+                let qid_s: String = own qid_p
+                if is_term_p {
+                    let fres: QueueFailResult!StoreError = rt.store->fail_queued_item_not_started(
+                        qid_s,
+                        rc_p,
+                        err_p,
+                        failed_at_p,
+                    )
+                    if fres.error == null {
+                        rt->clear_queue_retry_mono_deadline(qid_s)
+                        rt->clear_pending_retry_persist(qid_s)
+                        if fres.event != null {
+                            broadcast_evs->push(fres.event.clone_journal_event())
+                        }
+                    } else if fres.error == StoreError.Sql {
+                        rt->upsert_pending_retry_persist(
+                            PendingQueueRetryPersist{
+                                queue_item_id: qid_s.clone(),
+                                agent_id: aid_p.clone(),
+                                retry_count: rc_p,
+                                retry_after_wall_ms: 0,
+                                retry_after_mono_ms: 0,
+                                last_error: err_p.clone(),
+                                is_terminal_fail: true,
+                                failed_at_ms: failed_at_p,
+                                persist_attempts: 1,
+                            },
+                        )
+                    } else {
+                        rt->clear_queue_retry_mono_deadline(qid_s)
+                        rt->clear_pending_retry_persist(qid_s)
+                    }
+                } else {
+                    let rec: QueueRetryResult!StoreError = rt.store->record_queue_spawn_retry(
+                        qid_s,
+                        rc_p,
+                        rwall_p,
+                        err_p,
+                        rt.wall_now_ms(),
+                    )
+                    if rec.error == null {
+                        rt->clear_pending_retry_persist(qid_s)
+                        rt->set_queue_retry_mono_deadline(qid_s, rmono_p)
+                        broadcast_evs->push(rec.event.clone_journal_event())
+                    } else if rec.error == StoreError.Sql {
+                        rt->upsert_pending_retry_persist(
+                            PendingQueueRetryPersist{
+                                queue_item_id: qid_s.clone(),
+                                agent_id: aid_p.clone(),
+                                retry_count: rc_p,
+                                retry_after_wall_ms: rwall_p,
+                                retry_after_mono_ms: rmono_p,
+                                last_error: err_p.clone(),
+                                is_terminal_fail: false,
+                                failed_at_ms: 0,
+                                persist_attempts: 1,
+                            },
+                        )
+                        rt->set_queue_retry_mono_deadline(qid_s, rmono_p)
+                    } else {
+                        rt->clear_queue_retry_mono_deadline(qid_s)
+                        rt->clear_pending_retry_persist(qid_s)
+                    }
+                }
+            }
+            rt->sync_lifecycle_work_counts()
+        }
+        i += 1
+    }
+    rt.pending_pre_exec_compensates = own remaining
+    if broadcast_evs.len() > 0 {
+        rt->broadcast_events_ordered(broadcast_evs, mut srv)
+    }
+}
+
 /// Retries durable SQLite persistence for any queue retry/fail updates that previously hit a
 /// transient SQLite write error (e.g. SQLITE_BUSY, R1-07).
 //@ effects c
@@ -1090,7 +1269,10 @@ pub fn (rt: mut EngineRuntime)->prune_stale_queue_retry_deadlines() {
     for i < rt.queue_retry_deadlines.len() {
         let qid: String = rt.queue_retry_deadlines[i].queue_item_id.clone()
         let dl: u64 = rt.queue_retry_deadlines[i].retry_after_mono_ms
-        var keep: bool = rt.has_pending_retry_persist_for(qid)
+        var keep: bool = (
+            rt.has_pending_retry_persist_for(qid)
+            || rt.has_pending_pre_exec_compensate_for_queue(qid)
+        )
         if !keep {
             let row_res: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(qid)
             if row_res.error != null {
@@ -1124,7 +1306,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
         failed_permanently: false,
         turn: null,
         updated_item: null,
-        event: null,
+        events: List<JournalEventRow>.new(),
     }
     if rt.agent_has_active_turn(agent.id) || rt.has_pending_retry_persist_for(item.id) {
         return none
@@ -1195,17 +1377,14 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
         SpawnAttemptKind.Started => {
             rt->clear_queue_retry_mono_deadline(item.id)
             rt->clear_pending_retry_persist(item.id)
-            var persisted_item: ?QueueItemRow = null
-            let prow_res: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(item.id)
-            if prow_res.error == null && prow_res != null {
-                persisted_item = own prow_res
-            }
+            // Use the authoritative committed QueueItemRow returned directly from the commit
+            // transaction (R4-06), avoiding any fallible post-commit reread!
             return QueueStartAttemptResult{
                 started: true,
                 failed_permanently: false,
                 turn: own started.turn,
-                updated_item: own persisted_item,
-                event: own started.event,
+                updated_item: own started.queue_item,
+                events: own started.events,
             }
         }
         SpawnAttemptKind.UncertainPostLaunchOutcome => {
@@ -1223,7 +1402,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
                 failed_permanently: false,
                 turn: null,
                 updated_item: own db_item,
-                event: own started.event,
+                events: own started.events,
             }
         }
         SpawnAttemptKind.DefinitePreExecFailure => {}
@@ -1244,6 +1423,43 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
         QUEUE_RETRY_BASE_MS,
         QUEUE_RETRY_MAX_MS,
     )
+
+    // If compensating SQLite rollback failed transiently after confirmed pre-exec refusal (R1-07),
+    // attach the retry/fail follow-up to PendingPreExecCompensate so poll() commits rollback FIRST
+    // and then persists the queue retry/fail update cleanly without hitting status='running'!
+    if started.compensate_pending {
+        let now_w: u64 = rt.wall_now_ms()
+        let now_m: u64 = rt.mono_now_ms()
+        match dec.action {
+            QueueSpawnFailAction.RetryWithBackoff => {
+                let rwall: u64 = now_w + dec.backoff_ms
+                let rmono: u64 = now_m + dec.backoff_ms
+                rt->attach_queue_followup_to_pre_exec_compensate(
+                    started.prepared_exec_id,
+                    dec.next_retry_count,
+                    rwall,
+                    rmono,
+                    started.err_message,
+                    false,
+                    0,
+                )
+                rt->set_queue_retry_mono_deadline(item.id, rmono)
+            }
+            QueueSpawnFailAction.FailExhausted, QueueSpawnFailAction.FailPermanent => {
+                rt->attach_queue_followup_to_pre_exec_compensate(
+                    started.prepared_exec_id,
+                    dec.next_retry_count,
+                    0,
+                    0,
+                    started.err_message,
+                    true,
+                    now_w,
+                )
+            }
+        }
+        return none
+    }
+
     match dec.action {
         QueueSpawnFailAction.RetryWithBackoff => {
             let rec: QueueRetryResult!StoreError = rt->schedule_queue_retry(
@@ -1254,12 +1470,14 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
                 started.err_message,
             )
             if rec.error == null {
+                var revs: List<JournalEventRow> = List<JournalEventRow>.new()
+                revs->push(rec.event.clone_journal_event())
                 return QueueStartAttemptResult{
                     started: false,
                     failed_permanently: false,
                     turn: null,
                     updated_item: own rec.item,
-                    event: own rec.event,
+                    events: own revs,
                 }
             }
             return none
@@ -1276,12 +1494,16 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
                 rt->clear_queue_retry_mono_deadline(item.id)
                 rt->clear_pending_retry_persist(item.id)
                 rt->sync_lifecycle_work_counts()
+                var fevs: List<JournalEventRow> = List<JournalEventRow>.new()
+                if fres.event != null {
+                    fevs->push(fres.event.clone_journal_event())
+                }
                 return QueueStartAttemptResult{
                     started: false,
                     failed_permanently: true,
                     turn: null,
                     updated_item: own fres.item,
-                    event: own fres.event,
+                    events: own fevs,
                 }
             }
             if fres.error == StoreError.Sql {
@@ -1307,48 +1529,60 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
     }
 }
 
-/// Automatically claims and starts the next runnable `'queued'` item in `agent_queue` for an idle
-/// agent (respecting steer priority, FIFO order, bounded monotonic retry backoff, pending-persist
-/// settlement, and `aq_core::RunSpend` gate; strictly skips `'paused'` items, R4-04/R4-08/R1-07).
+/// Attempts to claim and start the next runnable `'queued'` item for an idle agent WITHOUT
+/// broadcasting SSE directly, returning all committed `JournalEventRow`s so HTTP handlers can
+/// emit every event from the request in strict ascending `seq` order (R5-02).
 //@ effects c
-pub fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mut NetServer) {
+fn (rt: mut EngineRuntime)->try_drain_next_queued_turn_events(
+    agent_id: String,
+    srv: mut NetServer,
+) QueueDrainOutcome {
+    let empty = QueueDrainOutcome{ events: List<JournalEventRow>.new(), updated_item: null }
     if rt.agent_has_active_turn(agent_id) {
-        return
+        return empty
     }
     let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
     if ag_res.error != null || ag_res == null {
-        return
+        return empty
     }
     let agent: AgentRow = own ag_res
 
     let next_res: ?QueueItemRow!StoreError = rt.store->next_runnable_queue_item(agent_id)
     if next_res.error != null || next_res == null {
-        return
+        return empty
     }
     let item: QueueItemRow = own next_res
     if rt.has_pending_retry_persist_for(item.id) {
-        return
+        return empty
     }
 
     let mono_dl: u64 = rt->resolve_queue_retry_mono_deadline(item)
     if !is_queue_item_ready_to_retry(mono_dl, rt.mono_now_ms()) {
-        return
+        return empty
     }
 
     let att: QueueStartAttemptResult = rt->attempt_start_queued_item(agent, item, mut srv)
-    if att.event != null {
-        rt->broadcast_event_if_valid(att.event, mut srv)
+    return QueueDrainOutcome{ events: own att.events, updated_item: own att.updated_item }
+}
+
+/// Automatically claims and starts the next runnable `'queued'` item in `agent_queue` for an idle
+/// agent and broadcasts any committed events in strict ascending `seq` order (R5-02/R4-04/R4-08/R1-07).
+//@ effects c
+pub fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv: mut NetServer) {
+    let out: QueueDrainOutcome = rt->try_drain_next_queued_turn_events(agent_id, mut srv)
+    if out.events.len() > 0 {
+        rt->broadcast_events_ordered(out.events, mut srv)
     }
 }
 
 /// Periodic `poll()`-loop tick that:
-/// 1. Flushes any pending retry/fail SQLite metadata persists (R1-07).
-/// 2. Prunes stale in-memory retry deadlines for cancelled/paused/terminal rows (R3-06).
-/// 3. Drives every idle agent with runnable `'queued'` work (starting unscheduled heads immediately
-///    and evaluating due retries on `CLOCK_MONOTONIC` without starving behind unscheduled heads,
-///    while crash-paused `'paused'` items and `unknown_outcome` rows are NEVER auto-started, R4-04).
+/// 1. Retries any pending pre-exec compensating rollbacks (R1-07).
+/// 2. Flushes any pending retry/fail SQLite metadata persists (R1-07).
+/// 3. Prunes stale in-memory retry deadlines for cancelled/paused/terminal rows (R3-06).
+/// 4. Drives every idle agent with runnable `'queued'` work (strictly skipping `'paused'` items, R4-04).
 //@ effects c
 pub fn (rt: mut EngineRuntime)->tick_agent_queues(srv: mut NetServer) {
+    rt->tick_pending_pre_exec_compensates(mut srv)
     rt->tick_pending_retry_persists(mut srv)
     rt->prune_stale_queue_retry_deadlines()
 
@@ -1454,6 +1688,26 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_get(agent_id: String) Http
     return http_outcome(
         build_http_json_response(200, "{\"ok\":true,\"agent_id\":${aq},\"items\":${arr}}", null),
     )
+}
+
+/// Resolves the authoritative committed `QueueItemRow` for a started turn response (R4-06).
+/// Returns the row committed directly inside `mark_turn_running_tx` when available; if a fallback
+/// DB lookup is ever needed and fails, returns an explicit `StoreError` instead of fabricating
+/// a stale `'queued'` snapshot!
+//@ effects c
+pub fn resolve_started_queue_item_for_response(
+    committed_item: own ?QueueItemRow,
+    store: mut EngineStore,
+    qid: String,
+) QueueItemRow!StoreError {
+    if committed_item != null {
+        return committed_item
+    }
+    let db_q: ?QueueItemRow = try store->get_queue_item_by_id(qid)
+    if db_q == null {
+        return StoreError.NotFound
+    }
+    return db_q
 }
 
 //@ effects c
@@ -1689,11 +1943,11 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
     }
     let item: QueueItemRow = own enq.item
 
-    var sse_frames: ?String = null
+    var all_events: List<JournalEventRow> = List<JournalEventRow>.new()
     var seq_out: u64 = 0
     if enq.event != null {
         seq_out = enq.event.seq
-        sse_frames = enq.event.format_sse_event_frame()
+        all_events->push(enq.event.clone_journal_event())
     }
 
     // Check immediate auto-start if agent is idle and configured with a provider command.
@@ -1719,7 +1973,8 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
     var out_item: QueueItemRow = own item
     if deliv_act == QueueDeliveryAction.StartImmediate {
         // Strictly honor FIFO + steer priority (R4-04): only start `out_item` immediately when it
-        // IS the runnable head; otherwise try draining the older runnable head cleanly first!
+        // IS the runnable head; otherwise drain the older runnable head cleanly while collecting
+        // ALL committed events in strict ascending `seq` order (R5-02)!
         let head_res: ?QueueItemRow!StoreError = rt.store->next_runnable_queue_item(agent.id)
         let is_head: bool = head_res.error == null && head_res != null && head_res.id == out_item.id
         if is_head {
@@ -1728,27 +1983,36 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
                 out_item,
                 mut srv,
             )
-            if att.event != null {
-                seq_out = att.event.seq
-                sse_frames = concat_opt_sse_frames(sse_frames, att.event.format_sse_event_frame())
+            var aei: usize = 0
+            for aei < att.events.len() {
+                if att.events[aei].seq > seq_out {
+                    seq_out = att.events[aei].seq
+                }
+                all_events->push(att.events[aei].clone_journal_event())
+                aei += 1
             }
             if att.started && att.turn != null {
                 let st_turn: TurnRow = own att.turn
-                // Construct HTTP response strictly from the persisted SQLite row (R4-06).
-                let running_item: QueueItemRow
-                if att.updated_item != null {
-                    running_item = own att.updated_item
-                } else {
-                    let db_q: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(out_item.id)
-                    if db_q.error == null && db_q != null {
-                        running_item = own db_q
-                    } else {
-                        running_item = own out_item
-                    }
-                }
-                let ij: String = running_item.format_queue_item_json()
+                let sse_frames: ?String = format_events_sse_frames_ordered(all_events)
                 let tid_q: String = json_quote(st_turn.id)
                 let eid_q: String = json_quote(st_turn.execution_id)
+                // Resolve authoritative committed DB row (NEVER fabricate stale 'queued', R4-06).
+                let resolved_q: QueueItemRow!StoreError = resolve_started_queue_item_for_response(
+                    own att.updated_item,
+                    mut rt.store,
+                    out_item.id,
+                )
+                if resolved_q.error != null {
+                    let err_body: String = "{\"ok\":false,\"code\":\"post_commit_read_failed\",\"started\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"seq\":${seq_out},\"message\":\"turn started but failed to read authoritative committed queue item\"}"
+                    return HttpDispatchOutcome{
+                        response: build_http_json_response(500, err_body, null),
+                        is_sse_stream: false,
+                        broadcast_sse_frame: own sse_frames,
+                        sse_cursor_seq: 0,
+                    }
+                }
+                let running_item: QueueItemRow = own resolved_q
+                let ij: String = running_item.format_queue_item_json()
                 let resp: String = build_http_json_response(
                     200,
                     "{\"ok\":true,\"deduplicated\":false,\"started\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"item\":${ij},\"seq\":${seq_out}}",
@@ -1765,15 +2029,142 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
                 out_item = own att.updated_item
             }
         } else {
-            rt->try_drain_next_queued_turn(agent.id, mut srv)
+            let drain: QueueDrainOutcome = rt->try_drain_next_queued_turn_events(agent.id, mut srv)
+            var dei: usize = 0
+            for dei < drain.events.len() {
+                all_events->push(drain.events[dei].clone_journal_event())
+                dei += 1
+            }
         }
     }
 
     rt->sync_lifecycle_work_counts()
+    let sse_frames: ?String = format_events_sse_frames_ordered(all_events)
     let ij: String = out_item.format_queue_item_json()
     let resp: String = build_http_json_response(
         200,
         "{\"ok\":true,\"deduplicated\":false,\"started\":false,\"turn_id\":null,\"execution_id\":null,\"item\":${ij},\"seq\":${seq_out}}",
+        null,
+    )
+    return HttpDispatchOutcome{
+        response: own resp,
+        is_sse_stream: false,
+        broadcast_sse_frame: own sse_frames,
+        sse_cursor_seq: 0,
+    }
+}
+
+/// Explicit authorized recovery route `POST /v1/agents/{id}/queue/resume` (R6-05):
+/// transitions `'paused'` items back to `'queued'`, appends atomic `queue_resumed` journal events,
+/// triggers drain if the agent is idle, and broadcasts all events in strict ascending `seq` order.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_resume_post(
+    agent_id: String,
+    body: String,
+    hdr_actor_kind: ?String,
+    hdr_actor_project: ?String,
+    hdr_actor_archived: bool,
+    srv: mut NetServer,
+) HttpDispatchOutcome {
+    let ag_res: ?AgentRow!StoreError = rt.store->get_agent_by_id(agent_id)
+    if ag_res.error != null {
+        return http_outcome(build_http_error_json(500, "store_error", "failed to lookup agent"))
+    }
+    if ag_res == null {
+        return http_outcome(build_http_error_json(404, "not_found", "agent not found"))
+    }
+    let agent: AgentRow = own ag_res
+
+    var doc_opt: ?yyjson::JsonDoc = null
+    let trimmed_body: String = body.trim().clone()
+    if trimmed_body.len() > 0 {
+        let doc_res: yyjson::JsonDoc!yyjson::JsonError = yyjson::JsonDoc.parse(trimmed_body)
+        if doc_res.error != null {
+            return http_outcome(
+                build_http_error_json(400, "invalid_json", "request body must be a JSON object"),
+            )
+        }
+        doc_opt = own doc_res
+    }
+
+    let actor: ActorContext = resolve_actor_context(
+        hdr_actor_kind,
+        hdr_actor_project,
+        hdr_actor_archived,
+        doc_opt,
+    )
+    let auth_dec: aq_core::AuthDecision = authorize_turn_or_queue_op(
+        actor.has_explicit_actor,
+        actor.actor_kind,
+        actor.actor_project,
+        actor.actor_archived,
+        agent.project_id.clone(),
+        aq_core::AgentAction.DelegateTask,
+    )
+    if !auth_dec.allowed {
+        return http_outcome(
+            build_http_error_json(403, "forbidden", auth_deny_reason_message(auth_dec.code)),
+        )
+    }
+
+    let rres: QueueResumeResult!StoreError = rt.store->resume_agent_paused_queue_items(
+        agent.id,
+        rt.wall_now_ms(),
+    )
+    if rres.error != null {
+        return http_outcome(
+            build_http_error_json(500, "store_error", "failed to resume paused queue items"),
+        )
+    }
+    var resumed: QueueResumeResult = own rres
+
+    var all_events: List<JournalEventRow> = List<JournalEventRow>.new()
+    var seq_out: u64 = 0
+    var ri: usize = 0
+    for ri < resumed.items.len() {
+        rt->clear_queue_retry_mono_deadline(resumed.items[ri].id)
+        rt->clear_pending_retry_persist(resumed.items[ri].id)
+        ri += 1
+    }
+    var ei: usize = 0
+    for ei < resumed.events.len() {
+        if resumed.events[ei].seq > seq_out {
+            seq_out = resumed.events[ei].seq
+        }
+        all_events->push(resumed.events[ei].clone_journal_event())
+        ei += 1
+    }
+
+    if resumed.resumed_count > 0 && !rt.agent_has_active_turn(agent.id) {
+        let drain: QueueDrainOutcome = rt->try_drain_next_queued_turn_events(agent.id, mut srv)
+        var di: usize = 0
+        for di < drain.events.len() {
+            if drain.events[di].seq > seq_out {
+                seq_out = drain.events[di].seq
+            }
+            all_events->push(drain.events[di].clone_journal_event())
+            di += 1
+        }
+        if drain.updated_item != null {
+            let upd: QueueItemRow = own drain.updated_item
+            var ui: usize = 0
+            for ui < resumed.items.len() {
+                if resumed.items[ui].id == upd.id {
+                    resumed.items[ui] = own upd
+                    break
+                }
+                ui += 1
+            }
+        }
+    }
+
+    rt->sync_lifecycle_work_counts()
+    let sse_frames: ?String = format_events_sse_frames_ordered(all_events)
+    let arr: String = format_queue_items_array_json(resumed.items)
+    let aq: String = json_quote(agent.id)
+    let resp: String = build_http_json_response(
+        200,
+        "{\"ok\":true,\"agent_id\":${aq},\"resumed\":${resumed.resumed_count},\"items\":${arr},\"seq\":${seq_out}}",
         null,
     )
     return HttpDispatchOutcome{
@@ -1833,9 +2224,9 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
     }
     let cancel: QueueCancelResult = own cres
     let http_status: u16 = cancel.verdict.queue_cancel_http_status()
+    // R5-05: On NotFound (404), Conflict (409), or any error, leave ALL in-memory retry timers and
+    // pending persistence records 100% untouched (another agent may own `qid`!).
     if cancel.verdict == QueueCancelVerdict.DenyNotFound {
-        rt->clear_queue_retry_mono_deadline(qid)
-        rt->clear_pending_retry_persist(qid)
         return http_outcome(build_http_error_json(http_status, "not_found", "queue item not found"))
     }
     if cancel.verdict == QueueCancelVerdict.DenyAlreadyRunning {
@@ -1848,8 +2239,6 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_delete(
         )
     }
     if cancel.verdict == QueueCancelVerdict.DenyAlreadyTerminal {
-        rt->clear_queue_retry_mono_deadline(qid)
-        rt->clear_pending_retry_persist(qid)
         return http_outcome(
             build_http_error_json(
                 http_status,
@@ -2093,20 +2482,30 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
         null,
         mut srv,
     )
+    let frame: ?String = format_events_sse_frames_ordered(started.events)
     if !started.ok || started.turn == null {
-        return http_outcome(
-            build_http_error_json(started.http_status, started.err_code, started.err_message),
-        )
+        return HttpDispatchOutcome{
+            response: build_http_error_json(
+                started.http_status,
+                started.err_code,
+                started.err_message,
+            ),
+            is_sse_stream: false,
+            broadcast_sse_frame: own frame,
+            sse_cursor_seq: 0,
+        }
     }
     let st_turn: TurnRow = own started.turn
     let tj: String = st_turn.format_turn_json()
     let tid_q: String = json_quote(st_turn.id)
     let eid_q: String = json_quote(st_turn.execution_id)
     var seq: u64 = 0
-    var frame: ?String = null
-    if started.event != null {
-        seq = started.event.seq
-        frame = started.event.format_sse_event_frame()
+    var sei: usize = 0
+    for sei < started.events.len() {
+        if started.events[sei].seq > seq {
+            seq = started.events[sei].seq
+        }
+        sei += 1
     }
     let resp: String = build_http_json_response(
         200,

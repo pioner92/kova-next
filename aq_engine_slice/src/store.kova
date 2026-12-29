@@ -407,6 +407,17 @@ fn (s: mut EngineStore)->read_table_columns_in_tx(pragma_sql: String) Set<String
 }
 
 //@ effects c
+fn (s: mut EngineStore)->has_schema_meta_flag_in_tx(key: String) bool!StoreError {
+    var st: sqlite::Stmt = try s->prep("SELECT value FROM schema_meta WHERE key = ?1")
+    try bind_text(mut st, 1, key)
+    let status: sqlite::StepStatus = try step_stmt(mut st)
+    if status != sqlite::StepStatus.Row {
+        return false
+    }
+    return st->col_text(0) == "1"
+}
+
+//@ effects c
 fn (s: mut EngineStore)->read_schema_version_in_tx() u64!StoreError {
     var st: sqlite::Stmt = try s->prep("SELECT value FROM schema_meta WHERE key = 'schema_version'")
     let status: sqlite::StepStatus = try step_stmt(mut st)
@@ -620,6 +631,18 @@ fn (s: mut EngineStore)->migrate_tx() !StoreError {
     try s->exec_sql(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '4');",
     )
+
+    // 7. Existing pre-`paused` profile migration (R4-04 + R6-06): transition any older `'queued'`
+    //    items (`retry_count == 0`) held behind an unrecovered failed/unknown_outcome turn to
+    //    `'paused'` with atomic `queue_paused` journal events in this transaction.
+    let has_paused_mig: bool = try s->has_schema_meta_flag_in_tx("queue_paused_v1_migrated")
+    if !has_paused_mig {
+        let migrated_p: u64 = try s->migrate_legacy_held_queue_items_in_tx(net_now_ms())
+        if migrated_p > 0 {}
+        try s->exec_sql(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('queue_paused_v1_migrated', '1');",
+        )
+    }
 }
 
 //@ effects c
@@ -1789,7 +1812,9 @@ pub fn (s: mut EngineStore)->mark_execution_running(
 //@ effects c
 fn (s: mut EngineStore)->abort_failed_spawn_tx(exec_id: String) !StoreError {
     try s->revoke_token_tx(exec_id)
-    var st: sqlite::Stmt = try s->prep("DELETE FROM executions WHERE id = ?1")
+    var st: sqlite::Stmt = try s->prep(
+        "DELETE FROM executions WHERE id = ?1 AND state = 'starting'",
+    )
     try bind_text(mut st, 1, exec_id)
     try step_stmt(mut st)
 }

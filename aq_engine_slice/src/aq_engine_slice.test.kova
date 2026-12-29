@@ -315,6 +315,7 @@ test "in-memory SQLite store, bootstrap/cookie auth, projects/agents FK, and liv
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -481,6 +482,7 @@ test "in-memory MCP anti-spoofing, tasks CSRF, path_guard, dag_guard, and contro
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -801,6 +803,7 @@ test "in-memory SQLite execution crash reconciliation, token revocation, and HTT
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -979,6 +982,7 @@ test "R1-10 & R1-21 SSE empty snapshot id=0 and multi-page (>250 events) exact r
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: null,
         clock_mono_override_ms: null,
         store: own store,
@@ -1116,6 +1120,7 @@ test "R2-07 control.sock status matches HTTP /v1/status across lifecycle and que
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: 1700000001000,
         clock_mono_override_ms: 5000,
         store: own store,
@@ -1263,6 +1268,7 @@ test "R2-08 CLOCK_MONOTONIC execution timeouts & grace deadlines ignore wall-clo
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: 1700000000000,
         clock_mono_override_ms: 10000,
         store: own store,
@@ -1374,6 +1380,7 @@ test "R3-07 internal monotonic grace_deadline_mono_ms exports as wall-clock Unix
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: 1767000000000,
         clock_mono_override_ms: 50000,
         store: own store,
@@ -1453,6 +1460,7 @@ test "R1-10 partial SSE replay read error and page cap abort fail-closed without
         active_procs: List<ActiveExec>.new(),
         queue_retry_deadlines: List<QueueRetryDeadline>.new(),
         pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
         clock_wall_override_ms: 1700000000000,
         clock_mono_override_ms: 1000,
         store: own store,
@@ -1474,7 +1482,8 @@ test "R1-10 partial SSE replay read error and page cap abort fail-closed without
     testing::expect(cap_out.sse_cursor_seq == 0)
     testing::expect(cap_out.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
     testing::expect(cap_out.response.contains("\"code\":\"replay_incomplete\""))
-    testing::expect(cap_out.response.contains("\"resume_after_seq\":2"))
+    testing::expect(cap_out.response.contains("\"resume_after_seq\":0"))
+    testing::expect(cap_out.response.contains("\"last_delivered_seq\":0"))
     testing::expect(cap_out.response.contains("\"hi_seq\":5"))
 
     // 2. Simulate SQLite replay read failure with hi_seq = 2:
@@ -1501,6 +1510,177 @@ test "R1-10 partial SSE replay read error and page cap abort fail-closed without
     testing::expect(wm_out.sse_cursor_seq == 0)
     testing::expect(wm_out.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
     testing::expect(wm_out.response.contains("\"code\":\"replay_unavailable\""))
+
+    try rt.store->close()
+}
+
+test "R1-10 partial 503 never advances resume_after_seq and paginated catch-up delivers 1..N with zero gaps across >10000 events" {
+    // 1. Pure verified contract checks
+    testing::expect(compute_sse_resume_after_seq(0, 2, false) == 0)
+    testing::expect(compute_sse_resume_after_seq(7, 99, false) == 7)
+    testing::expect(compute_sse_resume_after_seq(7, 12, true) == 12)
+    testing::expect(compute_sse_resume_after_seq(7, 5, true) == 7)
+    testing::expect(
+        decide_sse_replay_mode(false, true, 0, 2, 2, 5, true)
+        == SseReplayModeVerdict.AbortIncompleteReplay,
+    )
+    testing::expect(
+        decide_sse_replay_mode(false, true, 0, 2, 2, 5, false)
+        == SseReplayModeVerdict.AllowPaginatedChunkClose,
+    )
+    testing::expect(
+        decide_sse_replay_mode(false, true, 0, 0, 0, 5, false)
+        == SseReplayModeVerdict.AbortIncompleteReplay,
+    )
+    testing::expect(
+        decide_sse_replay_mode(false, true, 0, 5, 5, 5, false)
+        == SseReplayModeVerdict.AllowSnapshotClose,
+    )
+    let q_lim: SseQuerySpec = parse_sse_query_bytes("/v1/events?after_seq=10&limit=500".bytes())
+    testing::expect(!q_lim.is_live && q_lim.has_after_seq && q_lim.after_seq == 10)
+    testing::expect(q_lim.has_limit && q_lim.limit == 500)
+
+    let store: EngineStore = try EngineStore.open_memory()
+    var rt = EngineRuntime{
+        profile: "unit-r110-pag",
+        instance_id: "inst-r110-pag",
+        pid: 4250,
+        started_at_ms: 1700000000000,
+        bound_port: 49985,
+        http_addr: "127.0.0.1:49985",
+        control_socket: "/tmp/unit_r110_pag/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(1000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
+        clock_wall_override_ms: 1700000000000,
+        clock_mono_override_ms: 1000,
+        store: own store,
+    }
+
+    // 2. Insert 7 durable events and verify:
+    //    (a) live 503 with after_seq=2 returns resume_after_seq=2 (NEVER 4!) and 0 SSE events in body.
+    //    (b) paginated non-live catch-up (page_size=2, max_pages=1) delivers 1..7 with 0 gaps & 0 dups!
+    var k: u64 = 1
+    for k <= 7 {
+        try rt.store->create_task("Pag-${k}", ".", 1, null, null, 1000 + k)
+        k += 1
+    }
+    let live_cap: HttpDispatchOutcome = rt->handle_v1_events_with_limits(
+        "/v1/events?live=1&after_seq=2",
+        null,
+        2,
+        1,
+    )
+    testing::expect(!live_cap.is_sse_stream)
+    testing::expect(live_cap.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(live_cap.response.contains("\"resume_after_seq\":2"))
+    testing::expect(live_cap.response.contains("\"last_delivered_seq\":2"))
+    testing::expect(!live_cap.response.contains("id: 3\n"))
+
+    var seen_cursor: u64 = 0
+    var chunks: u64 = 0
+    var total_events: u64 = 0
+    for seen_cursor < 7 && chunks < 10 {
+        let ch: HttpDispatchOutcome = rt->handle_v1_events_with_limits(
+            "/v1/events?once=1&after_seq=${seen_cursor}",
+            null,
+            2,
+            1,
+        )
+        testing::expect(!ch.is_sse_stream)
+        testing::expect(ch.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        let expected_hi: u64
+        if seen_cursor + 2 <= 7 {
+            expected_hi = seen_cursor + 2
+        } else {
+            expected_hi = 7
+        }
+        var s: u64 = seen_cursor + 1
+        for s <= expected_hi {
+            testing::expect(ch.response.contains("id: ${s}\nevent: task_created\n"))
+            total_events += 1
+            s += 1
+        }
+        if expected_hi < 7 {
+            testing::expect(ch.response.contains("X-AQ-Replay-Incomplete: true\r\n"))
+            testing::expect(ch.response.contains("X-AQ-Last-Delivered-Seq: ${expected_hi}\r\n"))
+            testing::expect(
+                ch.response.contains("\"last_delivered_seq\":${expected_hi},\"hi_seq\":7"),
+            )
+            // Next seq must NOT appear in this chunk
+            testing::expect(!ch.response.contains("id: ${expected_hi + 1}\n"))
+        } else {
+            testing::expect(!ch.response.contains("X-AQ-Replay-Incomplete:"))
+            testing::expect(ch.response.contains("X-AQ-Last-Delivered-Seq: 7\r\n"))
+            testing::expect(ch.response.contains("event: status\n"))
+        }
+        seen_cursor = expected_hi
+        chunks += 1
+    }
+    testing::expect(seen_cursor == 7 && total_events == 7 && chunks == 4)
+
+    // 3. Large backlog (>10,000 events): bulk-insert up to seq = 10050 and catch up via
+    //    GET /v1/events?after_seq=<cursor>&limit=2500 with 0 skipped records and 0 duplicates!
+    let bulk_tx: sqlite::TxToken = try rt.store.db->begin_tx()
+    var ins: sqlite::Stmt = try rt.store.db->prepare(
+        "INSERT INTO journal_events(event_type, payload_json, created_at_ms) VALUES ('task_created', ?1, ?2)",
+    )
+    var b: u64 = 8
+    for b <= 10050 {
+        try ins->reset()
+        try ins->bind_text(1, "{\"id\":\"bulk-${b}\"}")
+        try ins->bind_i64(2, i64(2000 + b))
+        try ins->step()
+        b += 1
+    }
+    try rt.store.db->commit_tx(bulk_tx)
+    testing::expect(try rt.store->latest_journal_seq() == 10050)
+
+    var big_cur: u64 = 0
+    var big_chunks: u64 = 0
+    for big_cur < 10050 && big_chunks < 10 {
+        let out: HttpDispatchOutcome = rt->dispatch_http_raw(
+            "GET /v1/events?after_seq=${big_cur}&limit=2500 HTTP/1.1\r\nHost: 127.0.0.1:49985\r\n\r\n",
+        )
+        testing::expect(!out.is_sse_stream)
+        testing::expect(out.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        let next_cur: u64
+        if big_cur + 2500 <= 10050 {
+            next_cur = big_cur + 2500
+        } else {
+            next_cur = 10050
+        }
+        // Boundary checks: first event in chunk, last event in chunk, no duplicate prior event, no overshoot!
+        testing::expect(out.response.contains("id: ${big_cur + 1}\nevent: task_created\n"))
+        testing::expect(out.response.contains("id: ${next_cur}\nevent: task_created\n"))
+        if big_cur > 0 {
+            testing::expect(!out.response.contains("id: ${big_cur}\n"))
+        }
+        testing::expect(out.response.contains("X-AQ-Last-Delivered-Seq: ${next_cur}\r\n"))
+        if next_cur < 10050 {
+            testing::expect(out.response.contains("X-AQ-Replay-Incomplete: true\r\n"))
+            testing::expect(!out.response.contains("id: ${next_cur + 1}\n"))
+        } else {
+            testing::expect(!out.response.contains("X-AQ-Replay-Incomplete:"))
+            testing::expect(out.response.contains("event: status\n"))
+        }
+        big_cur = next_cur
+        big_chunks += 1
+    }
+    testing::expect(big_cur == 10050 && big_chunks == 5)
+
+    // After catching up to 10050, live upgrade ?live=1&after_seq=10050 succeeds immediately!
+    let live_ok: HttpDispatchOutcome = rt->dispatch_http_raw(
+        "GET /v1/events?live=1&after_seq=10050 HTTP/1.1\r\nHost: 127.0.0.1:49985\r\n\r\n",
+    )
+    testing::expect(live_ok.is_sse_stream && live_ok.sse_cursor_seq == 10050)
 
     try rt.store->close()
 }

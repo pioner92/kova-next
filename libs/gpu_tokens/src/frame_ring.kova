@@ -2,16 +2,18 @@
 //! and Metal constant-buffer alignment/bounds arithmetic.
 //!
 //! Lifetime uniqueness & monotonic reset contract:
-//! - Callers MUST obtain every `FrameRingState`'s `ring_id` from `RingIdAllocator.alloc_ring_id()`
-//!   (or `RingIdAllocator.alloc_frame_ring()`), which is dual-solver proved to issue strictly
-//!   increasing unique non-zero 64-bit IDs across lifetimes. Never reuse a `ring_id` when
-//!   constructing a new `FrameRingState`.
-//! - Each `FrameRingState` tracks `(ring_id, epoch, slot_gens: [3]u64)`. Calling `reset_frame_ring()`
-//!   strictly increments `epoch` and every slot's generation floor `slot_gens[i]` without ever
-//!   resetting them to `0`, so all receipts and tokens from prior lifetimes or epochs stay
-//!   permanently rejected.
+//! - Callers MUST obtain every `FrameRingState`'s `(domain_id, ring_id)` from a `RingIdAllocator`
+//!   constructed via `RingIdAllocator.new_unique()` (process-unique atomic monotonic `domain_id`)
+//!   or `RingIdAllocator.with_domain(domain_id)` (explicit non-zero domain ID), which is
+//!   dual-solver proved to issue strictly increasing unique non-zero 64-bit IDs within its domain.
+//! - Each `FrameRingState` tracks `(domain_id, ring_id, epoch, slot_gens: [3]u64)`.
+//!   Calling `reset_frame_ring()` REFUSES reset with `GpuError.RingBusy` whenever any slot is
+//!   still in flight (`busy[0] || busy[1] || busy[2]`), leaving all state untouched so active
+//!   GPU buffers are never reused prematurely. Once all slots are drained, `reset_frame_ring()`
+//!   strictly increments `epoch` and every `slot_gens[i]` monotonically so prior-epoch receipts
+//!   and tokens remain permanently rejected.
 //!
-//! All public functions are total (zero `//@ requires`, `audit=0`), zero-allocation,
+//! All public pure functions are total (zero `//@ requires`, `audit=0`), zero-allocation,
 //! panic-free, and dual-solver proved by Z3 + cvc5 via `kprove`.
 
 import std
@@ -22,31 +24,46 @@ pub const MAX_IN_FLIGHT: usize = 3
 /// Metal constant-buffer offset/stride alignment in bytes on Apple Silicon.
 pub const METAL_BUFFER_ALIGN: usize = 256
 
-/// Pure monotonic allocator issuing strictly increasing unique non-zero `ring_id` values
-/// across `FrameRingState` lifetimes.
+/// Pure domain-scoped monotonic allocator issuing strictly increasing unique non-zero `ring_id`
+/// values bound to a non-zero `domain_id` across `FrameRingState` lifetimes.
 pub struct RingIdAllocator implements std::Equality {
+    pub domain_id: u64,
     pub next_id: u64,
 }
 
-/// Constructs a fresh `RingIdAllocator` starting at `next_id = 1` (never issuing `0`).
+/// Constructs a fresh pure `RingIdAllocator` bound to an explicit non-zero `domain_id`,
+/// starting at `next_id = 1` (never issuing `0`).
+///
+/// Returns `GpuError.InvalidToken` if `domain_id == 0`. For automatic process-unique domains
+/// across independent allocator instances, call `RingIdAllocator.new_unique()`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result.next_id == 1
-pub fn RingIdAllocator.new() RingIdAllocator {
-    return RingIdAllocator{ next_id: 1 }
+//@ ensures domain_id == 0 ==> result.error == GpuError.InvalidToken
+//@ ensures domain_id > 0 ==> (result.error == null && result.domain_id == domain_id && result.next_id == 1)
+pub fn RingIdAllocator.with_domain(domain_id: u64) RingIdAllocator!GpuError {
+    if domain_id == 0 {
+        return GpuError.InvalidToken
+    }
+    return RingIdAllocator{ domain_id: domain_id, next_id: 1 }
 }
 
-/// Allocates the next strictly increasing unique non-zero `ring_id`.
+/// Allocates the next strictly increasing unique non-zero `ring_id` in `alloc.domain_id`.
 ///
-/// Returns `GpuError.IdExhausted` without mutating `alloc` if `alloc.next_id == 0`
+/// Returns `GpuError.InvalidToken` without mutating `alloc` if `alloc.domain_id == 0`,
+/// or `GpuError.IdExhausted` without mutating `alloc` if `alloc.next_id == 0`
 /// or `alloc.next_id == u64.MAX` (refusing wrap-around).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX) ==> (result.error == GpuError.IdExhausted && alloc.next_id == old(alloc.next_id))
-//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result == old(alloc.next_id) && result > 0 && result < u64.MAX && alloc.next_id == old(alloc.next_id) + 1 && alloc.next_id > result)
+//@ ensures alloc.domain_id == old(alloc.domain_id)
+//@ ensures old(alloc.domain_id) == 0 ==> (result.error == GpuError.InvalidToken && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX)) ==> (result.error == GpuError.IdExhausted && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result == old(alloc.next_id) && result > 0 && result < u64.MAX && alloc.next_id == old(alloc.next_id) + 1 && alloc.next_id > result)
 pub fn (alloc: mut RingIdAllocator)->alloc_ring_id() u64!GpuError {
+    if alloc.domain_id == 0 {
+        return GpuError.InvalidToken
+    }
     if alloc.next_id == 0 || alloc.next_id == u64.MAX {
         return GpuError.IdExhausted
     }
@@ -55,15 +72,17 @@ pub fn (alloc: mut RingIdAllocator)->alloc_ring_id() u64!GpuError {
     return id
 }
 
-/// Allocates a fresh idle `FrameRingState` bound to a unique monotonic non-zero `ring_id`.
+/// Allocates a fresh idle `FrameRingState` bound to `(alloc.domain_id, unique monotonic ring_id)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX) ==> (result.error == GpuError.IdExhausted && alloc.next_id == old(alloc.next_id))
-//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result.ring_id == old(alloc.next_id) && result.ring_id > 0 && result.epoch == 1 && result.next_slot == 0 && result.frame_seq == 0 && alloc.next_id == old(alloc.next_id) + 1 && (forall i in 0..<MAX_IN_FLIGHT: !result.busy[i] && result.slot_gens[i] == 0))
+//@ ensures alloc.domain_id == old(alloc.domain_id)
+//@ ensures old(alloc.domain_id) == 0 ==> (result.error == GpuError.InvalidToken && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && (old(alloc.next_id) == 0 || old(alloc.next_id) == u64.MAX)) ==> (result.error == GpuError.IdExhausted && alloc.next_id == old(alloc.next_id))
+//@ ensures (old(alloc.domain_id) > 0 && old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX) ==> (result.error == null && result.domain_id == old(alloc.domain_id) && result.domain_id > 0 && result.ring_id == old(alloc.next_id) && result.ring_id > 0 && result.epoch == 1 && result.next_slot == 0 && result.frame_seq == 0 && alloc.next_id == old(alloc.next_id) + 1 && (forall i in 0..<MAX_IN_FLIGHT: !result.busy[i] && result.slot_gens[i] == 0))
 pub fn (alloc: mut RingIdAllocator)->alloc_frame_ring() FrameRingState!GpuError {
     let id: u64 = try alloc->alloc_ring_id()
-    return FrameRingState.new(id)
+    return FrameRingState.new(alloc.domain_id, id)
 }
 
 /// Machine-checked monotonicity proof: two consecutive `alloc_ring_id()` calls from a valid
@@ -71,7 +90,7 @@ pub fn (alloc: mut RingIdAllocator)->alloc_frame_ring() FrameRingState!GpuError 
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX - 1) ==> result
+//@ ensures (old(alloc.domain_id) > 0 && old(alloc.next_id) > 0 && old(alloc.next_id) < u64.MAX - 1) ==> result
 pub fn (alloc: mut RingIdAllocator)->verify_ring_id_monotonic() bool {
     let id1_res: u64!GpuError = alloc->alloc_ring_id()
     if id1_res.error != null {
@@ -86,9 +105,11 @@ pub fn (alloc: mut RingIdAllocator)->verify_ring_id_monotonic() bool {
 
 /// Pure triple-buffered frame-ring occupancy state backed by fixed-size `[3]bool` and `[3]u64`.
 ///
-/// `epoch` starts at `1` and strictly increases on every `reset_frame_ring()`, while every
-/// `slot_gens[i]` strictly increases on both acquisition and reset (never resetting to `0`).
+/// Every ring is uniquely identified by non-zero `(domain_id, ring_id)`. `epoch` starts at `1`
+/// and strictly increases on every drained `reset_frame_ring()`, while every `slot_gens[i]`
+/// strictly increases on both acquisition and reset (never resetting to `0`).
 pub struct FrameRingState {
+    pub domain_id: u64,
     pub ring_id: u64,
     pub epoch: u64,
     pub busy: [3]bool,
@@ -97,8 +118,9 @@ pub struct FrameRingState {
     pub frame_seq: u64,
 }
 
-/// Slot acquisition ticket binding `(ring_id, epoch, slot, gen, frame_seq)` to one in-flight frame.
+/// Slot acquisition ticket binding `(domain_id, ring_id, epoch, slot, gen, frame_seq)` to one in-flight frame.
 pub struct AcquiredSlot implements std::Equality {
+    pub domain_id: u64,
     pub ring_id: u64,
     pub epoch: u64,
     pub slot: usize,
@@ -106,20 +128,22 @@ pub struct AcquiredSlot implements std::Equality {
     pub frame_seq: u64,
 }
 
-/// Constructs an idle triple-buffered frame ring bound to `ring_id` at `epoch = 1` with all three slots free.
+/// Constructs an idle triple-buffered frame ring bound to `(domain_id, ring_id)` at `epoch = 1`
+/// with all three slots free.
 ///
-/// Uniqueness contract: `ring_id` MUST be a unique lifetime ID obtained from
-/// `RingIdAllocator.alloc_ring_id()` (prefer `alloc->alloc_frame_ring()`). Never reuse a prior
-/// `ring_id` on a newly constructed `FrameRingState`; to reinitialize an existing ring safely,
-/// call `reset_frame_ring()`.
+/// Uniqueness contract: `(domain_id, ring_id)` MUST be a unique lifetime identity obtained from
+/// `RingIdAllocator` (`new_unique()` or `with_domain(domain_id)` followed by `alloc_frame_ring()`).
+/// Rings with `domain_id == 0` or `ring_id == 0` are inert and refuse acquisition, completion,
+/// and reset.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result.ring_id == ring_id && result.epoch == 1
+//@ ensures result.domain_id == domain_id && result.ring_id == ring_id && result.epoch == 1
 //@ ensures forall i in 0..<MAX_IN_FLIGHT: !result.busy[i] && result.slot_gens[i] == 0
 //@ ensures result.next_slot == 0 && result.frame_seq == 0
-pub fn FrameRingState.new(ring_id: u64) FrameRingState {
+pub fn FrameRingState.new(domain_id: u64, ring_id: u64) FrameRingState {
     return FrameRingState{
+        domain_id: domain_id,
         ring_id: ring_id,
         epoch: 1,
         busy: [3]bool.filled(false),
@@ -129,21 +153,29 @@ pub fn FrameRingState.new(ring_id: u64) FrameRingState {
     }
 }
 
-/// Resets an existing `FrameRingState` without ever resetting `epoch` or `slot_gens` to `0`:
-/// strictly increments `r.epoch` and every `r.slot_gens[i]` by `1`, marks all slots free,
-/// resets `next_slot = 0`, and preserves `ring_id` and `frame_seq`.
-///
-/// Returns `GpuError.IdExhausted` without mutating `r` if `r.epoch == 0`, `r.epoch == u64.MAX`,
-/// or any `r.slot_gens[i] == u64.MAX`.
+/// Resets a completely drained `FrameRingState` without ever resetting `epoch` or `slot_gens`
+/// to `0` or reusing an in-flight GPU slot:
+/// - If ANY slot is busy (`r.busy[0] || r.busy[1] || r.busy[2]`), returns `GpuError.RingBusy`
+///   and leaves `r` completely untouched.
+/// - Otherwise, if `r.domain_id == 0`, `r.ring_id == 0`, `r.epoch == 0`, `r.epoch == u64.MAX`,
+///   or any `r.slot_gens[i] == u64.MAX`, returns `GpuError.IdExhausted` leaving `r` untouched.
+/// - Otherwise (all slots drained and counters below `u64.MAX`), strictly increments `r.epoch`
+///   and every `r.slot_gens[i]` by `1`, sets `next_slot = 0`, and preserves `(domain_id, ring_id, frame_seq)`.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures r.ring_id == old(r.ring_id) && r.frame_seq == old(r.frame_seq)
-//@ ensures (old(r.epoch) == 0 || old(r.epoch) == u64.MAX || old(r.slot_gens[0]) == u64.MAX || old(r.slot_gens[1]) == u64.MAX || old(r.slot_gens[2]) == u64.MAX) ==> (result.error == GpuError.IdExhausted && r.epoch == old(r.epoch) && r.next_slot == old(r.next_slot) && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i])))
-//@ ensures (old(r.epoch) > 0 && old(r.epoch) < u64.MAX && old(r.slot_gens[0]) < u64.MAX && old(r.slot_gens[1]) < u64.MAX && old(r.slot_gens[2]) < u64.MAX) ==> (result.error == null && r.epoch == old(r.epoch) + 1 && r.epoch > old(r.epoch) && r.next_slot == 0 && (forall i in 0..<MAX_IN_FLIGHT: !r.busy[i] && r.slot_gens[i] == old(r.slot_gens[i]) + 1 && r.slot_gens[i] > old(r.slot_gens[i]) && r.slot_gens[i] > 0))
+//@ ensures r.domain_id == old(r.domain_id) && r.ring_id == old(r.ring_id) && r.frame_seq == old(r.frame_seq)
+//@ ensures (old(r.busy[0]) || old(r.busy[1]) || old(r.busy[2])) ==> (result.error == GpuError.RingBusy && r.epoch == old(r.epoch) && r.next_slot == old(r.next_slot) && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i])))
+//@ ensures (!old(r.busy[0]) && !old(r.busy[1]) && !old(r.busy[2]) && (old(r.domain_id) == 0 || old(r.ring_id) == 0 || old(r.epoch) == 0 || old(r.epoch) == u64.MAX || old(r.slot_gens[0]) == u64.MAX || old(r.slot_gens[1]) == u64.MAX || old(r.slot_gens[2]) == u64.MAX)) ==> (result.error == GpuError.IdExhausted && r.epoch == old(r.epoch) && r.next_slot == old(r.next_slot) && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i])))
+//@ ensures (!old(r.busy[0]) && !old(r.busy[1]) && !old(r.busy[2]) && old(r.domain_id) > 0 && old(r.ring_id) > 0 && old(r.epoch) > 0 && old(r.epoch) < u64.MAX && old(r.slot_gens[0]) < u64.MAX && old(r.slot_gens[1]) < u64.MAX && old(r.slot_gens[2]) < u64.MAX) ==> (result.error == null && r.epoch == old(r.epoch) + 1 && r.epoch > old(r.epoch) && r.next_slot == 0 && (forall i in 0..<MAX_IN_FLIGHT: !r.busy[i] && r.slot_gens[i] == old(r.slot_gens[i]) + 1 && r.slot_gens[i] > old(r.slot_gens[i]) && r.slot_gens[i] > 0))
 pub fn (r: mut FrameRingState)->reset_frame_ring() !GpuError {
+    if r.busy[0] || r.busy[1] || r.busy[2] {
+        return GpuError.RingBusy
+    }
     if (
-        r.epoch == 0
+        r.domain_id == 0
+        || r.ring_id == 0
+        || r.epoch == 0
         || r.epoch == u64.MAX
         || r.slot_gens[0] == u64.MAX
         || r.slot_gens[1] == u64.MAX
@@ -152,9 +184,6 @@ pub fn (r: mut FrameRingState)->reset_frame_ring() !GpuError {
         return GpuError.IdExhausted
     }
     r.epoch = r.epoch + 1
-    r.busy[0] = false
-    r.busy[1] = false
-    r.busy[2] = false
     r.slot_gens[0] = r.slot_gens[0] + 1
     r.slot_gens[1] = r.slot_gens[1] + 1
     r.slot_gens[2] = r.slot_gens[2] + 1
@@ -194,12 +223,15 @@ pub fn (r: FrameRingState).slot_generation(slot: usize) u64 {
 //@ ensures result <= MAX_IN_FLIGHT
 //@ ensures (forall i in 0..<MAX_IN_FLIGHT: !r.busy[i]) ==> result == 0
 //@ ensures (forall i in 0..<MAX_IN_FLIGHT: r.busy[i]) ==> result == MAX_IN_FLIGHT
+//@ ensures (result == 0) <==> (!r.busy[0] && !r.busy[1] && !r.busy[2])
+//@ ensures (result > 0) <==> (r.busy[0] || r.busy[1] || r.busy[2])
 pub fn (r: FrameRingState).in_flight_count() usize {
     var count: usize = 0
     //@ invariant 0 <= i && i <= MAX_IN_FLIGHT
     //@ invariant count <= i
     //@ invariant (forall k in 0..<i: !r.busy[k]) ==> count == 0
     //@ invariant (forall k in 0..<i: r.busy[k]) ==> count == i
+    //@ invariant (count == 0) <==> (forall k in 0..<i: !r.busy[k])
     for i, occupied in r.busy {
         if occupied && i < MAX_IN_FLIGHT {
             count += 1
@@ -222,24 +254,30 @@ pub fn (r: FrameRingState).can_write_slot(slot: usize) bool {
     return !r.busy[slot]
 }
 
-/// Acquires the next triple-buffer slot iff `r.epoch > 0`, the head slot is currently free,
-/// and its generation has not reached `u64.MAX`.
+/// Acquires the next triple-buffer slot iff `r.domain_id > 0`, `r.ring_id > 0`, `r.epoch > 0`,
+/// the head slot is currently free, and its generation has not reached `u64.MAX`.
 ///
 /// Marks the slot busy, strictly increments `slot_gens[slot]`, advances
 /// `next_slot = (slot + 1) % 3`, saturating-increments `frame_seq`, and returns an
-/// `AcquiredSlot` carrying `(ring_id, epoch, slot, gen, frame_seq)`. Returns `null` without
-/// mutating state if `r.epoch == 0`, the head slot is busy, or its generation counter is exhausted.
+/// `AcquiredSlot` carrying `(domain_id, ring_id, epoch, slot, gen, frame_seq)`. Returns `null`
+/// without mutating state if identity/epoch is zero, the head slot is busy, or its generation is exhausted.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures r.ring_id == old(r.ring_id) && r.epoch == old(r.epoch)
-//@ ensures result != null ==> (r.epoch > 0 && result.ring_id == r.ring_id && result.epoch == r.epoch && result.slot == old(r.next_slot) % MAX_IN_FLIGHT && result.slot < MAX_IN_FLIGHT && result.gen == r.slot_gens[result.slot] && result.gen == old(r.slot_gens)[result.slot] + 1 && result.gen > 0 && result.frame_seq == r.frame_seq && r.next_slot < MAX_IN_FLIGHT && r.frame_seq >= old(r.frame_seq))
+//@ ensures r.domain_id == old(r.domain_id) && r.ring_id == old(r.ring_id) && r.epoch == old(r.epoch)
+//@ ensures result != null ==> (r.domain_id > 0 && r.ring_id > 0 && r.epoch > 0 && result.domain_id == r.domain_id && result.ring_id == r.ring_id && result.epoch == r.epoch && result.slot == old(r.next_slot) % MAX_IN_FLIGHT && result.slot < MAX_IN_FLIGHT && result.gen == r.slot_gens[result.slot] && result.gen == old(r.slot_gens)[result.slot] + 1 && result.gen > 0 && result.frame_seq == r.frame_seq && r.next_slot == (result.slot + 1) % MAX_IN_FLIGHT && r.next_slot < MAX_IN_FLIGHT && r.frame_seq >= old(r.frame_seq))
 //@ ensures result != null ==> (!old(r.busy)[result.slot] && r.busy[result.slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != result.slot ==> (r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i])))))
-//@ ensures (old(r.epoch) > 0 && !old(r.busy[r.next_slot % MAX_IN_FLIGHT]) && old(r.slot_gens[r.next_slot % MAX_IN_FLIGHT]) < u64.MAX) ==> result != null
+//@ ensures (old(r.domain_id) > 0 && old(r.ring_id) > 0 && old(r.epoch) > 0 && !old(r.busy[r.next_slot % MAX_IN_FLIGHT]) && old(r.slot_gens[r.next_slot % MAX_IN_FLIGHT]) < u64.MAX) ==> result != null
 //@ ensures result == null ==> ((forall i in 0..<MAX_IN_FLIGHT: (r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i]))) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq))
 pub fn (r: mut FrameRingState)->acquire_frame_slot() ?AcquiredSlot {
     let slot: usize = r.next_slot % MAX_IN_FLIGHT
-    if r.epoch == 0 || r.busy[slot] || r.slot_gens[slot] == u64.MAX {
+    if (
+        r.domain_id == 0
+        || r.ring_id == 0
+        || r.epoch == 0
+        || r.busy[slot]
+        || r.slot_gens[slot] == u64.MAX
+    ) {
         return null
     }
     let next_gen: u64 = r.slot_gens[slot] + 1
@@ -250,6 +288,7 @@ pub fn (r: mut FrameRingState)->acquire_frame_slot() ?AcquiredSlot {
         r.frame_seq += 1
     }
     return AcquiredSlot{
+        domain_id: r.domain_id,
         ring_id: r.ring_id,
         epoch: r.epoch,
         slot: slot,
@@ -258,28 +297,39 @@ pub fn (r: mut FrameRingState)->acquire_frame_slot() ?AcquiredSlot {
     }
 }
 
-/// Releases an in-flight frame slot iff `ring_id == r.ring_id`, `r.epoch > 0 && epoch == r.epoch`,
+/// Releases an in-flight frame slot iff `r.domain_id > 0 && domain_id == r.domain_id`,
+/// `r.ring_id > 0 && ring_id == r.ring_id`, `r.epoch > 0 && epoch == r.epoch`,
 /// `slot < 3`, the slot is currently busy, and `gen > 0 && gen == r.slot_gens[slot]`.
 ///
-/// Rejects cross-ring releases (`ring_id != r.ring_id`), prior-epoch releases (`epoch != r.epoch`),
-/// stale/zero generations (`gen != r.slot_gens[slot]`), out-of-range indices, and double-complete
-/// attempts cleanly (`false`) while leaving `r.busy` and all other ring state completely unchanged.
+/// Rejects cross-domain releases (`domain_id != r.domain_id`), cross-ring releases
+/// (`ring_id != r.ring_id`), prior-epoch releases (`epoch != r.epoch`), stale/zero generations
+/// (`gen != r.slot_gens[slot]`), out-of-range indices, and double-complete attempts cleanly
+/// (`false`) while leaving `r.busy` and all other ring state completely unchanged.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures result <==> (ring_id == old(r.ring_id) && old(r.epoch) > 0 && epoch == old(r.epoch) && slot < MAX_IN_FLIGHT && old(r.busy[slot]) && gen > 0 && old(r.slot_gens[slot]) == gen)
+//@ ensures result <==> (old(r.domain_id) > 0 && domain_id == old(r.domain_id) && old(r.ring_id) > 0 && ring_id == old(r.ring_id) && old(r.epoch) > 0 && epoch == old(r.epoch) && slot < MAX_IN_FLIGHT && old(r.busy[slot]) && gen > 0 && old(r.slot_gens[slot]) == gen)
 //@ ensures !result ==> (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i]))
-//@ ensures (ring_id != old(r.ring_id) || old(r.epoch) == 0 || epoch != old(r.epoch) || slot >= MAX_IN_FLIGHT || gen == 0 || (slot < MAX_IN_FLIGHT && gen != old(r.slot_gens[slot]))) ==> (!result && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i])))
+//@ ensures (old(r.domain_id) == 0 || domain_id != old(r.domain_id) || old(r.ring_id) == 0 || ring_id != old(r.ring_id) || old(r.epoch) == 0 || epoch != old(r.epoch) || slot >= MAX_IN_FLIGHT || gen == 0 || (slot < MAX_IN_FLIGHT && gen != old(r.slot_gens[slot]))) ==> (!result && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i])))
 //@ ensures result ==> (slot < MAX_IN_FLIGHT && !r.busy[slot] && (forall i in 0..<MAX_IN_FLIGHT: (i != slot ==> r.busy[i] == old(r.busy[i]))))
 //@ ensures forall i in 0..<MAX_IN_FLIGHT: r.slot_gens[i] == old(r.slot_gens[i])
-//@ ensures r.ring_id == old(r.ring_id) && r.epoch == old(r.epoch) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq)
+//@ ensures r.domain_id == old(r.domain_id) && r.ring_id == old(r.ring_id) && r.epoch == old(r.epoch) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq)
 pub fn (r: mut FrameRingState)->complete_frame_slot(
+    domain_id: u64,
     ring_id: u64,
     epoch: u64,
     slot: usize,
     gen: u64,
 ) bool {
-    if ring_id != r.ring_id || r.epoch == 0 || epoch != r.epoch || slot >= MAX_IN_FLIGHT {
+    if (
+        r.domain_id == 0
+        || domain_id != r.domain_id
+        || r.ring_id == 0
+        || ring_id != r.ring_id
+        || r.epoch == 0
+        || epoch != r.epoch
+        || slot >= MAX_IN_FLIGHT
+    ) {
         return false
     }
     if !r.busy[slot] || gen == 0 || r.slot_gens[slot] != gen {
@@ -289,13 +339,62 @@ pub fn (r: mut FrameRingState)->complete_frame_slot(
     return true
 }
 
-/// Machine-checked reset invalidation proof: calling `reset_frame_ring()` and reacquiring slot 0
+/// Machine-checked R5-03 safety proof: `reset_frame_ring()` ALWAYS fails with `GpuError.RingBusy`
+/// and leaves all ring fields completely untouched whenever any slot is busy in flight.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (old(r.busy[0]) || old(r.busy[1]) || old(r.busy[2])) ==> (result && r.domain_id == old(r.domain_id) && r.ring_id == old(r.ring_id) && r.epoch == old(r.epoch) && r.next_slot == old(r.next_slot) && r.frame_seq == old(r.frame_seq) && (forall i in 0..<MAX_IN_FLIGHT: r.busy[i] == old(r.busy[i]) && r.slot_gens[i] == old(r.slot_gens[i])))
+pub fn (r: mut FrameRingState)->verify_reset_refuses_busy_ring() bool {
+    let res: !GpuError = r->reset_frame_ring()
+    return res.error == GpuError.RingBusy && r.in_flight_count() > 0
+}
+
+/// Machine-checked R5-03 end-to-end proof: acquiring a slot makes `reset_frame_ring()` fail with
+/// `GpuError.RingBusy` (never releasing or reusing the in-flight slot), and once all slots are
+/// drained, `reset_frame_ring()` succeeds while permanently rejecting the drained prior-epoch ticket.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!old(r.busy[0]) && !old(r.busy[1]) && !old(r.busy[2]) && old(r.domain_id) > 0 && old(r.ring_id) > 0 && old(r.epoch) > 0 && old(r.epoch) < u64.MAX && old(r.slot_gens[0]) < u64.MAX - 2 && old(r.slot_gens[1]) < u64.MAX - 2 && old(r.slot_gens[2]) < u64.MAX - 2) ==> result
+pub fn (r: mut FrameRingState)->verify_reset_busy_then_drain_fences_prior_slot() bool {
+    let acq_opt: ?AcquiredSlot = r->acquire_frame_slot()
+    if acq_opt == null {
+        return false
+    }
+    let acq: AcquiredSlot = acq_opt
+    let busy_reset: !GpuError = r->reset_frame_ring()
+    if busy_reset.error != GpuError.RingBusy || r.can_write_slot(acq.slot) || r.epoch != acq.epoch {
+        return false
+    }
+    if !r->complete_frame_slot(acq.domain_id, acq.ring_id, acq.epoch, acq.slot, acq.gen) {
+        return false
+    }
+    if r.in_flight_count() != 0 {
+        return false
+    }
+    let drained_reset: !GpuError = r->reset_frame_ring()
+    if drained_reset.error != null || r.epoch != acq.epoch + 1 {
+        return false
+    }
+    let fresh_opt: ?AcquiredSlot = r->acquire_frame_slot()
+    if fresh_opt == null {
+        return false
+    }
+    let stale_rejected: bool = (
+        !r->complete_frame_slot(acq.domain_id, acq.ring_id, acq.epoch, acq.slot, acq.gen)
+    )
+    return stale_rejected && r.busy[0]
+}
+
+/// Machine-checked reset invalidation proof: resetting a drained ring and reacquiring slot 0
 /// NEVER re-accepts any prior ticket with `prior_epoch <= old(r.epoch)` or stale generation.
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures (old(r.epoch) > 0 && old(r.epoch) < u64.MAX && old(r.slot_gens[0]) < u64.MAX - 1 && old(r.slot_gens[1]) < u64.MAX && old(r.slot_gens[2]) < u64.MAX && prior_epoch <= old(r.epoch)) ==> result
+//@ ensures (!old(r.busy[0]) && !old(r.busy[1]) && !old(r.busy[2]) && old(r.domain_id) > 0 && old(r.ring_id) > 0 && old(r.epoch) > 0 && old(r.epoch) < u64.MAX && old(r.slot_gens[0]) < u64.MAX - 1 && old(r.slot_gens[1]) < u64.MAX && old(r.slot_gens[2]) < u64.MAX && prior_epoch <= old(r.epoch)) ==> result
 pub fn (r: mut FrameRingState)->verify_prior_slot_rejected_after_reset(
+    prior_domain_id: u64,
     prior_ring_id: u64,
     prior_epoch: u64,
     prior_slot: usize,
@@ -313,7 +412,9 @@ pub fn (r: mut FrameRingState)->verify_prior_slot_rejected_after_reset(
     if fresh_opt == null {
         return false
     }
-    let rejected: bool = !r->complete_frame_slot(prior_ring_id, prior_epoch, prior_slot, prior_gen)
+    let rejected: bool = (
+        !r->complete_frame_slot(prior_domain_id, prior_ring_id, prior_epoch, prior_slot, prior_gen)
+    )
     return rejected && r.busy[0]
 }
 

@@ -1013,6 +1013,12 @@ def main() -> int:
                     and json.loads(e["data"]).get("id") == crash_turn_id,
                     timeout_s=5.0,
                 )
+                _, paused_c = collect_sse_until(
+                    sse_c,
+                    lambda e: e["event"] == "queue_paused"
+                    and json.loads(e["data"]).get("source_id") == "crash-2",
+                    timeout_s=5.0,
+                )
             finally:
                 sse_c.close()
 
@@ -1028,16 +1034,22 @@ def main() -> int:
             sc_q_after, _, b_q_after = raw_http_request(port, "GET", f"/v1/agents/{crash_agent_id}/queue")
             q_after_items = json.loads(b_q_after.decode("utf-8"))["items"]
             q_by_src = {it["source_id"]: it for it in q_after_items}
+            paused_c_data = json.loads(paused_c["data"]) if paused_c is not None else {}
             check(
-                "5. Abrupt SIGKILL -> turn=unknown_outcome (NEVER completed), MCP token 403, queue item 1=unknown_outcome & item 2 explicitly paused",
+                "5. Abrupt SIGKILL -> turn=unknown_outcome (NEVER completed), MCP token 403, queue item 1=unknown_outcome & item 2 explicitly paused + live queue_paused event",
                 fin_c is not None
+                and paused_c is not None
+                and int(paused_c["id"]) == int(fin_c["id"]) + 1
+                and paused_c_data.get("status") == "paused"
+                and paused_c_data.get("reason") == "turn_unknown_outcome"
+                and paused_c_data.get("text") == "must stay paused"
                 and det_c["turn"]["state"] == "unknown_outcome"
                 and sc_post_mcp == 403
                 and sc_q_after == 200
                 and q_by_src["crash-1"]["status"] == "unknown_outcome"
                 and q_by_src["crash-2"]["status"] == "paused"
                 and count_zombies(proc.pid) == 0,
-                f"turn={det_c['turn']['state']} mcp={sc_post_mcp} q={q_by_src}",
+                f"turn={det_c['turn']['state']} mcp={sc_post_mcp} paused_ev={paused_c} q={q_by_src}",
             )
             # Clean up paused crash-2 item so pending queue count returns to 0 before stop checks
             sc_del_c2, _, _ = raw_http_request(
@@ -1813,6 +1825,112 @@ sys.stdout.flush()
             finally:
                 sse_mp.close()
 
+            # 11g. R1-10 partial: paginated catch-up GET /v1/events?after_seq=N&limit=50 across >250
+            #      events delivers 100% of events 1..latest_seq with 0 skipped records & 0 duplicates!
+            target_hi = json.loads(raw_http_request(port4, "GET", "/v1/status")[2].decode("utf-8"))["latest_seq"]
+            pag_cursor = 0
+            pag_ids: list[int] = []
+            pag_chunks = 0
+            while pag_cursor < target_hi and pag_chunks < 30:
+                sc_pg, hdrs_pg, body_pg = raw_http_request(
+                    port4, "GET", f"/v1/events?after_seq={pag_cursor}&limit=50"
+                )
+                assert sc_pg == 200
+                chunk_txt = body_pg.decode("utf-8")
+                chunk_ids: list[int] = []
+                for block in chunk_txt.split("\n\n"):
+                    bid = None
+                    bev = None
+                    for ln in block.splitlines():
+                        if ln.startswith("id: "):
+                            bid = int(ln[4:].strip())
+                        elif ln.startswith("event: "):
+                            bev = ln[7:].strip()
+                    if bid is not None and bev not in ("status", "replay_chunk"):
+                        chunk_ids.append(bid)
+                pag_ids.extend(chunk_ids)
+                last_deliv = int(hdrs_pg.get("x-aq-last-delivered-seq", "0"))
+                assert chunk_ids and last_deliv == chunk_ids[-1], (last_deliv, chunk_ids[:3], chunk_ids[-3:])
+                pag_cursor = last_deliv
+                pag_chunks += 1
+                if hdrs_pg.get("x-aq-replay-incomplete") != "true":
+                    break
+            check(
+                "11g. R1-10 partial paginated catch-up (?after_seq&limit=50) delivers 1..hi_seq with 0 gaps & 0 dups",
+                pag_ids == list(range(1, target_hi + 1)) and pag_chunks >= 5,
+                f"got={len(pag_ids)} expected={target_hi} chunks={pag_chunks}",
+            )
+
+            # 11h. R5-02 live local-socket SSE ordering: POST /queue draining idle agent delivers
+            #      BOTH queue_enqueued (seq=N) AND turn_started (seq=N+1) in exact journal order,
+            #      matching ?once=1&after_seq reconnect!
+            sc_ag502, _, b_ag502 = raw_http_request(
+                port4,
+                "POST",
+                "/v1/agents",
+                headers=xrw,
+                body=json.dumps(
+                    {
+                        "project_id": "proj-v3-live",
+                        "name": "R502 SSE Bot",
+                        "kind": "worker",
+                        "provider_cmd": f"{sys.executable} mock_fast_ok.py",
+                        "provider_cwd_rel": "work",
+                    }
+                ).encode("utf-8"),
+            )
+            ag502_id = json.loads(b_ag502.decode("utf-8"))["agent"]["id"]
+            assert sc_ag502 == 200
+            base_seq_502 = json.loads(raw_http_request(port4, "GET", "/v1/status")[2].decode("utf-8"))["latest_seq"]
+            sse_502 = LiveSseSubscriber(port4, "/v1/events?live=1")
+            sse_502.start()
+            _ = sse_502.next_event(timeout=3.0)
+            try:
+                sc_q502, _, b_q502 = raw_http_request(
+                    port4,
+                    "POST",
+                    f"/v1/agents/{ag502_id}/queue",
+                    headers=xrw,
+                    body=json.dumps({"text": "r502 live sse order", "source_id": "live-r502-1"}).encode("utf-8"),
+                )
+                j_q502 = json.loads(b_q502.decode("utf-8"))
+                assert sc_q502 == 200 and j_q502.get("started") is True
+                t502_id = j_q502["turn_id"]
+                evs_502, fin_502 = collect_sse_until(
+                    sse_502,
+                    lambda e: e["event"] == "turn_finished"
+                    and json.loads(e["data"]).get("id") == t502_id,
+                    timeout_s=5.0,
+                )
+                assert fin_502 is not None
+            finally:
+                sse_502.close()
+            live_pairs_502 = [(int(e["id"]), e["event"]) for e in evs_502 if e["id"] is not None]
+            sc_rep502, _, b_rep502 = raw_http_request(
+                port4, "GET", f"/v1/events?once=1&after_seq={base_seq_502}"
+            )
+            assert sc_rep502 == 200
+            replay_pairs_502: list[tuple[int, str]] = []
+            for block in b_rep502.decode("utf-8").split("\n\n"):
+                bid = None
+                bev = None
+                for ln in block.splitlines():
+                    if ln.startswith("id: "):
+                        bid = int(ln[4:].strip())
+                    elif ln.startswith("event: "):
+                        bev = ln[7:].strip()
+                if bid is not None and bev not in (None, "status"):
+                    replay_pairs_502.append((bid, bev))
+            check(
+                "11h. R5-02 live SSE delivers queue_enqueued (seq=N) BEFORE turn_started (seq=N+1), matching ?after_seq",
+                len(live_pairs_502) >= 2
+                and live_pairs_502[0][1] == "queue_enqueued"
+                and live_pairs_502[1][1] == "turn_started"
+                and live_pairs_502[1][0] == live_pairs_502[0][0] + 1
+                and live_pairs_502 == replay_pairs_502,
+                f"live={live_pairs_502} replay={replay_pairs_502}",
+            )
+
             proc4.send_signal(signal.SIGTERM)
             _, err4 = proc4.communicate(timeout=5)
             assert proc4.returncode == 0 and "ERROR: LeakSanitizer" not in err4, err4
@@ -1820,6 +1938,161 @@ sys.stdout.flush()
             if proc4.poll() is None:
                 proc4.kill()
                 proc4.wait(timeout=5)
+
+    # --- Test 12: R4-04 partial + R6-06 + R6-05 live transferred pre-`paused` DB migration,
+    #     durable queue_paused, restart persistence, auth/CSRF gates, and POST /queue/resume ---
+    with tempfile.TemporaryDirectory(prefix="aq_live_r5r6_mig_") as td_mig:
+        mig_dir = Path(td_mig)
+        mig_work = mig_dir / "work"
+        mig_work.mkdir(parents=True, exist_ok=True)
+        mig_db = mig_dir / "state.db"
+        mig_fast = mig_work / "mock_fast_ok.py"
+        mig_fast.write_text(
+            """import json, sys
+sys.stdout.write(json.dumps({"type": "assistant_delta", "text": "resumed-ok"}) + "\\n")
+sys.stdout.write(json.dumps({"type": "result", "outcome": "completed", "summary": "resumed-done"}) + "\\n")
+sys.stdout.flush()
+""",
+            encoding="utf-8",
+        )
+        # Pre-`paused` transferred SQLite DB (schema_version='4', NO queue_paused_v1_migrated flag):
+        # agent has an unrecovered unknown_outcome turn and a held 'queued' (retry_count=0) item!
+        mconn = sqlite3.connect(str(mig_db))
+        mconn.executescript(
+            f"""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta(key, value) VALUES ('schema_version', '4');
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_rel_path TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'idle', provider_cmd TEXT NOT NULL DEFAULT '', provider_cwd_rel TEXT NOT NULL DEFAULT '.', budget_cents INTEGER NOT NULL DEFAULT 0, timeout_ms INTEGER NOT NULL DEFAULT 30000, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE turns (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT NOT NULL, execution_id TEXT NOT NULL, queue_item_id TEXT, source_id TEXT, prompt TEXT NOT NULL, command_redacted TEXT NOT NULL, cwd_rel TEXT NOT NULL, state TEXT NOT NULL, assistant_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_cents INTEGER NOT NULL DEFAULT 0, spend_units INTEGER NOT NULL DEFAULT 0, spend_partial INTEGER NOT NULL DEFAULT 0, budget_cents INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER);
+            CREATE TABLE agent_queue (id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, agent_id TEXT NOT NULL REFERENCES agents(id), source_id TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, turn_id TEXT, cmd_override TEXT NOT NULL DEFAULT '', cwd_override TEXT NOT NULL DEFAULT '', budget_override INTEGER NOT NULL DEFAULT 0, timeout_override INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, started_at_ms INTEGER, finished_at_ms INTEGER, retry_count INTEGER NOT NULL DEFAULT 0, retry_after_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', UNIQUE(agent_id, source_id));
+            CREATE TABLE journal_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+            INSERT INTO projects VALUES ('proj-mig', 'Migrated Proj', '.', 1700000000000);
+            INSERT INTO agents VALUES ('ag-mig', 'proj-mig', 'Migrated Agent', 'worker', 'idle', '{sys.executable} mock_fast_ok.py', 'work', 0, 30000, 1700000000001);
+            INSERT INTO turns VALUES ('turn-mig-uo', 'ag-mig', 'proj-mig', 'exec-mig-1', 'q-mig-1', 'mig-1', 'crashed before upgrade', 'echo', 'work', 'unknown_outcome', '', '', 0, 0, 0, 0, 0, 0, 1700000000100, 1700000000200);
+            INSERT INTO agent_queue VALUES ('q-mig-1', 1, 'ag-mig', 'mig-1', 'crashed before upgrade', 'queue', 0, 'unknown_outcome', 'turn-mig-uo', '', '', 0, 0, 1700000000090, 1700000000100, 1700000000200, 0, 0, '');
+            INSERT INTO agent_queue VALUES ('q-mig-held', 2, 'ag-mig', 'mig-held', 'held behind crash', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1700000000150, NULL, NULL, 0, 0, '');
+            """
+        )
+        mconn.commit()
+        mconn.close()
+
+        proc5 = start_daemon(engine_bin, mig_dir, profile_name="live-mig-r404")
+        try:
+            port5 = wait_for_ready(mig_dir, proc5)
+            sock5 = mig_dir / "control.sock"
+            # Wait >150ms across multiple poll() ticks: held item MUST migrate to 'paused' & NEVER auto-run!
+            time.sleep(0.2)
+            sc_qm, _, b_qm = raw_http_request(port5, "GET", "/v1/agents/ag-mig/queue")
+            qm_items = {it["id"]: it for it in json.loads(b_qm.decode("utf-8"))["items"]}
+            sc_ev_m, _, b_ev_m = raw_http_request(port5, "GET", "/v1/events?once=1&after_seq=0")
+            ev_m_txt = b_ev_m.decode("utf-8")
+            check(
+                "12a. R4-04 partial + R6-06 transferred pre-paused DB migrates held item to paused with durable queue_paused event (never auto-runs)",
+                sc_qm == 200
+                and qm_items["q-mig-held"]["status"] == "paused"
+                and sc_ev_m == 200
+                and "event: queue_paused\n" in ev_m_txt
+                and '"queue_id":"q-mig-held"' in ev_m_txt
+                and '"reason":"migration_held_behind_failure"' in ev_m_txt,
+                f"items={qm_items} ev={ev_m_txt!r}",
+            )
+
+            # Mint bootstrap -> cookie + CSRF for authorized POST /v1/agents/ag-mig/queue/resume
+            boot5 = unix_control_rpc(sock5, {"op": "mint_bootstrap", "ttl_secs": 60})
+            sc_ex5, hdrs_ex5, b_ex5 = raw_http_request(
+                port5,
+                "POST",
+                "/v1/auth/exchange",
+                headers=xrw,
+                body=json.dumps({"code": boot5["bootstrap_code"]}).encode("utf-8"),
+            )
+            assert sc_ex5 == 200
+            csrf5 = json.loads(b_ex5.decode("utf-8"))["csrf_token"]
+            cookie5 = hdrs_ex5["set-cookie"].split(";", 1)[0]
+
+            # Guard checks: cookie without X-AQ-CSRF -> 403; worker actor -> 403; GET -> 405
+            sc_r_nocsrf, _, _ = raw_http_request(
+                port5,
+                "POST",
+                "/v1/agents/ag-mig/queue/resume",
+                headers={**xrw, "Cookie": cookie5},
+            )
+            sc_r_worker, _, _ = raw_http_request(
+                port5,
+                "POST",
+                "/v1/agents/ag-mig/queue/resume",
+                headers={"Cookie": cookie5, "X-AQ-CSRF": csrf5, "X-AQ-Actor-Kind": "worker"},
+            )
+            sc_r_get, _, _ = raw_http_request(
+                port5,
+                "GET",
+                "/v1/agents/ag-mig/queue/resume",
+                headers={"Cookie": cookie5},
+            )
+
+            # Subscribe live SSE, then invoke authorized POST /v1/agents/ag-mig/queue/resume!
+            sse_res5 = LiveSseSubscriber(port5, "/v1/events?live=1")
+            sse_res5.start()
+            _ = sse_res5.next_event(timeout=3.0)
+            try:
+                sc_r_ok, _, b_r_ok = raw_http_request(
+                    port5,
+                    "POST",
+                    "/v1/agents/ag-mig/queue/resume",
+                    headers={
+                        "Cookie": cookie5,
+                        "X-AQ-CSRF": csrf5,
+                        "X-AQ-Actor-Kind": "project_orchestrator",
+                        "X-AQ-Actor-Project": "proj-mig",
+                    },
+                )
+                j_r_ok = json.loads(b_r_ok.decode("utf-8"))
+                evs_r5, fin_r5 = collect_sse_until(
+                    sse_res5,
+                    lambda e: e["event"] == "turn_finished",
+                    timeout_s=5.0,
+                )
+                assert fin_r5 is not None
+            finally:
+                sse_res5.close()
+
+            r5_pairs = [(int(e["id"]), e["event"]) for e in evs_r5 if e["id"] is not None]
+            # Repeat resume -> idempotent resumed: 0
+            sc_r_idem, _, b_r_idem = raw_http_request(
+                port5,
+                "POST",
+                "/v1/agents/ag-mig/queue/resume",
+                headers={"Cookie": cookie5, "X-AQ-CSRF": csrf5},
+            )
+            j_r_idem = json.loads(b_r_idem.decode("utf-8"))
+            _, _, b_qm2 = raw_http_request(port5, "GET", "/v1/agents/ag-mig/queue")
+            qm_items2 = {it["id"]: it for it in json.loads(b_qm2.decode("utf-8"))["items"]}
+            check(
+                "12b. R6-05 authorized POST /queue/resume enforces CSRF/authority, emits queue_resumed -> turn_started in order, drains to completed, and is idempotent",
+                sc_r_nocsrf == 403
+                and sc_r_worker == 403
+                and sc_r_get == 405
+                and sc_r_ok == 200
+                and j_r_ok.get("resumed") == 1
+                and len(r5_pairs) >= 2
+                and r5_pairs[0][1] == "queue_resumed"
+                and r5_pairs[1][1] == "turn_started"
+                and r5_pairs[1][0] == r5_pairs[0][0] + 1
+                and qm_items2["q-mig-held"]["status"] == "completed"
+                and sc_r_idem == 200
+                and j_r_idem.get("resumed") == 0,
+                f"guards=({sc_r_nocsrf},{sc_r_worker},{sc_r_get}) ok={j_r_ok} sse={r5_pairs} q2={qm_items2} idem={j_r_idem}",
+            )
+
+            proc5.send_signal(signal.SIGTERM)
+            _, err5 = proc5.communicate(timeout=5)
+            assert proc5.returncode == 0 and "ERROR: LeakSanitizer" not in err5, err5
+        finally:
+            if proc5.poll() is None:
+                proc5.kill()
+                proc5.wait(timeout=5)
 
     file_size = engine_bin.stat().st_size
     size_out = subprocess.check_output(["size", str(engine_bin)], text=True).strip()

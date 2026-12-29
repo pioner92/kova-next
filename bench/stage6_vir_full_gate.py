@@ -1170,6 +1170,9 @@ def main(argv: list[str] | None = None) -> int:
 
         def agg_waves(waves: list[dict[str, Any]]) -> dict[str, Any]:
             return {
+                "worker_count": N_WT,
+                "workers": [f"wt_{wi}" for wi in range(N_WT)],
+                "worker_latencies_per_wave": [w["worker_latencies"] for w in waves],
                 "total_wall_ms": summarize([w["total_wall_ms"] for w in waves]),
                 "worker_p50_ms": summarize([w["worker_p50_ms"] for w in waves]),
                 "worker_p95_ms": summarize([w["worker_p95_ms"] for w in waves]),
@@ -1181,6 +1184,8 @@ def main(argv: list[str] | None = None) -> int:
 
         suite3 = {
             "n_worktrees": N_WT,
+            "worker_count": N_WT,
+            "workers": [f"wt_{wi}" for wi in range(N_WT)],
             "cold_8wt": {"A": agg_waves(s3_cold["A"]), "B": agg_waves(s3_cold["B"]), "wall_delta_pct": pct_delta(statistics.median([w["total_wall_ms"] for w in s3_cold["B"]]), statistics.median([w["total_wall_ms"] for w in s3_cold["A"]]))},
             "warm_8wt": {"A": agg_waves(s3_warm["A"]), "B": agg_waves(s3_warm["B"]), "wall_delta_pct": pct_delta(statistics.median([w["total_wall_ms"] for w in s3_warm["B"]]), statistics.median([w["total_wall_ms"] for w in s3_warm["A"]]))},
             "divergent_8wt": {"A": agg_waves(s3_div["A"]), "B": agg_waves(s3_div["B"]), "wall_delta_pct": pct_delta(statistics.median([w["total_wall_ms"] for w in s3_div["B"]]), statistics.median([w["total_wall_ms"] for w in s3_div["A"]]))},

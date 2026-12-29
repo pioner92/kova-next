@@ -768,4 +768,395 @@ EOF
 done
 echo "PASS: R4-02 native macOS ld64 .dylib-first resolution preserved across all search modes"
 
+echo "=== 11. R5-01: Unrelated archive with unused ObjC member + colliding symbol never triggers duplicate symbol ==="
+R501_DIR="${TMPD}/r501_scoped"
+R501_LIB_DIR="${R501_DIR}/lib"
+mkdir -p "${R501_DIR}/src" "${R501_LIB_DIR}"
+
+cat > "${R501_DIR}/cat_impl.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR501Cat)
+- (int32_t)kova_r501_cat_val;
+@end
+@implementation NSString (KovaR501Cat)
+- (int32_t)kova_r501_cat_val { return 17; }
+@end
+EOF
+
+cat > "${R501_DIR}/cat_caller.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR501Cat)
+- (int32_t)kova_r501_cat_val;
+@end
+int32_t kova_r501_call_cat(void) {
+    @autoreleasepool {
+        NSString *s = @"r501";
+        if ([s respondsToSelector:@selector(kova_r501_cat_val)]) {
+            return [s kova_r501_cat_val];
+        }
+        return 10;
+    }
+}
+EOF
+
+cat > "${R501_DIR}/other_used.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r501_other_used(void) { return 33; }
+EOF
+
+cat > "${R501_DIR}/other_unused_cls_dup.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface KovaR501UnusedCls : NSObject @end
+@implementation KovaR501UnusedCls @end
+int32_t kova_r501_dup_cls(void) { return 9991; }
+EOF
+
+cat > "${R501_DIR}/other_unused_cat_dup.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR501UnusedOtherCat)
+- (int32_t)kova_r501_unused_other_cat;
+@end
+@implementation NSString (KovaR501UnusedOtherCat)
+- (int32_t)kova_r501_unused_other_cat { return 9992; }
+@end
+int32_t kova_r501_dup_cat(void) { return 9992; }
+EOF
+
+clang -O2 -fobjc-arc -c "${R501_DIR}/cat_impl.m" -o "${R501_DIR}/cat_impl.o"
+clang -O2 -fobjc-arc -c "${R501_DIR}/cat_caller.m" -o "${R501_DIR}/cat_caller.o"
+clang -O2 -c "${R501_DIR}/other_used.c" -o "${R501_DIR}/other_used.o"
+clang -O2 -fobjc-arc -c "${R501_DIR}/other_unused_cls_dup.m" -o "${R501_DIR}/other_unused_cls_dup.o"
+clang -O2 -fobjc-arc -c "${R501_DIR}/other_unused_cat_dup.m" -o "${R501_DIR}/other_unused_cat_dup.o"
+
+libtool -static -D -o "${R501_LIB_DIR}/libkova_r501_cat.a" \
+  "${R501_DIR}/cat_impl.o" "${R501_DIR}/cat_caller.o"
+libtool -static -D -o "${R501_LIB_DIR}/libkova_r501_other_cls.a" \
+  "${R501_DIR}/other_used.o" "${R501_DIR}/other_unused_cls_dup.o"
+libtool -static -D -o "${R501_LIB_DIR}/libkova_r501_other_cat.a" \
+  "${R501_DIR}/other_unused_cat_dup.o"
+
+cat > "${R501_DIR}/local_dups.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r501_dup_cls(void) { return 111; }
+int32_t kova_r501_dup_cat(void) { return 222; }
+EOF
+
+cat > "${R501_DIR}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r501_call_cat(void);
+int32_t kova_r501_other_used(void);
+int32_t kova_r501_dup_cls(void);
+int32_t kova_r501_dup_cat(void);
+EOF
+
+cat > "${R501_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn call_cat() i32 {
+    return c::kova_r501_call_cat()
+}
+
+#c(never_blocks)
+fn call_rest() i32 {
+    return c::kova_r501_other_used() + c::kova_r501_dup_cls() + c::kova_r501_dup_cat()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let a: i32 = call_cat()
+    let b: i32 = call_rest()
+    try stdout::print("${a}:${b}\n", io)
+}
+EOF
+
+# 11a. Explicit objc_libs = ["kova_r501_cat"] + unrelated archives with unused ObjC class & category dups
+cat > "${R501_DIR}/kova.toml" <<'EOF'
+name = "r501_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dups.c"]
+libs = ["kova_r501_cat", "kova_r501_other_cls", "kova_r501_other_cat"]
+objc_libs = ["kova_r501_cat"]
+frameworks = ["Foundation"]
+EOF
+
+for mode in debug release; do
+  OUT_11A="${TMPD}/out_r501_11a_${mode}"
+  if [[ "$mode" == "release" ]]; then
+    (cd "${R501_DIR}" && LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+      "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_11A}")
+  else
+    (cd "${R501_DIR}" && LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+      "$KOVA_PROVED" build --no-cache --out-dir="${OUT_11A}")
+  fi
+  GOT_11A="$("${OUT_11A}/r501_app")"
+  if [[ "$GOT_11A" != "17:366" ]]; then
+    echo "FAIL [R5-01 11a ${mode}]: expected '17:366', got '${GOT_11A}'" >&2
+    exit 1
+  fi
+done
+
+# 11b. Auto mode (no objc_libs) + unrelated archive with unused ObjC class dup (and extra CC archive with category dup)
+cat > "${R501_DIR}/kova.toml" <<'EOF'
+name = "r501_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dups.c"]
+libs = ["kova_r501_cat", "kova_r501_other_cls"]
+frameworks = ["Foundation"]
+EOF
+OUT_11B="${TMPD}/out_r501_11b"
+(cd "${R501_DIR}" && CC="clang ${R501_LIB_DIR}/libkova_r501_other_cat.a" \
+  LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_11B}")
+GOT_11B="$("${OUT_11B}/r501_app")"
+if [[ "$GOT_11B" != "17:366" ]]; then
+  echo "FAIL [R5-01 11b]: expected '17:366', got '${GOT_11B}'" >&2
+  exit 1
+fi
+echo "PASS: R5-01 scoped ObjC extraction never pulls unused ObjC members from unrelated archives"
+
+echo "=== 12. R6-01: Split and joined forwarded linker args preserve ObjC category retention ==="
+R601_DIR="${TMPD}/r601_split_args"
+R601_A_DIR="${R601_DIR}/lib_a"
+R601_DYLIB_DIR="${R601_DIR}/lib_dylib"
+mkdir -p "${R601_DIR}/src" "${R601_A_DIR}" "${R601_DYLIB_DIR}"
+
+cat > "${R601_DIR}/r601_cat.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR601Cat)
+- (int32_t)kova_r601_cat_val;
+@end
+@implementation NSString (KovaR601Cat)
+- (int32_t)kova_r601_cat_val { return 17; }
+@end
+EOF
+
+cat > "${R601_DIR}/r601_static.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR601Cat)
+- (int32_t)kova_r601_cat_val;
+@end
+int32_t kova_r601_eval(void) {
+    @autoreleasepool {
+        NSString *s = @"r601";
+        if ([s respondsToSelector:@selector(kova_r601_cat_val)]) {
+            return [s kova_r601_cat_val];
+        }
+        return 10;
+    }
+}
+EOF
+
+cat > "${R601_DIR}/r601_dylib.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+int32_t kova_r601_eval(void) { return 200; }
+EOF
+
+clang -O2 -fobjc-arc -c "${R601_DIR}/r601_cat.m" -o "${R601_DIR}/r601_cat.o"
+clang -O2 -fobjc-arc -c "${R601_DIR}/r601_static.m" -o "${R601_DIR}/r601_static.o"
+libtool -static -D -o "${R601_A_DIR}/libkova_r601.a" "${R601_DIR}/r601_cat.o" "${R601_DIR}/r601_static.o"
+clang -O2 -fobjc-arc -dynamiclib -framework Foundation \
+  -install_name "${R601_DYLIB_DIR}/libkova_r601.dylib" \
+  "${R601_DIR}/r601_dylib.m" -o "${R601_DYLIB_DIR}/libkova_r601.dylib"
+
+cat > "${R601_DIR}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r601_eval(void);
+EOF
+
+cat > "${R601_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn eval_r601() i32 {
+    return c::kova_r601_eval()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = eval_r601()
+    try stdout::print("${v}\n", io)
+}
+EOF
+
+for cfg in libs objc_libs; do
+  if [[ "$cfg" == "objc_libs" ]]; then
+    cat > "${R601_DIR}/kova.toml" <<'EOF'
+name = "r601_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r601"]
+objc_libs = ["kova_r601"]
+frameworks = ["Foundation"]
+EOF
+  else
+    cat > "${R601_DIR}/kova.toml" <<'EOF'
+name = "r601_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r601"]
+frameworks = ["Foundation"]
+EOF
+  fi
+
+  # Both joined and split forms placing lib_a ahead of lib_dylib -> MUST return 17 (NOT 10, NOT 200)
+  for form_idx in 1 2 3 4 5 6 7 8; do
+    case "$form_idx" in
+      1) CC_CMD="clang -Wl,-L${R601_A_DIR} -Wl,-L${R601_DYLIB_DIR}" ;;
+      2) CC_CMD="clang -Wl,-L,${R601_A_DIR} -Wl,-L,${R601_DYLIB_DIR}" ;;
+      3) CC_CMD="clang -Wl,-L -Wl,${R601_A_DIR} -Wl,-L -Wl,${R601_DYLIB_DIR}" ;;
+      4) CC_CMD="clang -Xlinker -L -Xlinker ${R601_A_DIR} -Xlinker -L -Xlinker ${R601_DYLIB_DIR}" ;;
+      5) CC_CMD="clang -Xlinker -L${R601_A_DIR} -Xlinker -L${R601_DYLIB_DIR}" ;;
+      6) CC_CMD="clang -Wl,-L -Xlinker ${R601_A_DIR} -Xlinker -L -Wl,${R601_DYLIB_DIR}" ;;
+      7) CC_CMD="clang -L ${R601_A_DIR} -L ${R601_DYLIB_DIR}" ;;
+      8) CC_CMD="clang -L${R601_A_DIR} -Wl,-L,${R601_DYLIB_DIR}" ;;
+    esac
+    OUT_R6="${TMPD}/out_r601_${cfg}_${form_idx}"
+    (cd "${R601_DIR}" && CC="${CC_CMD}" LIBRARY_PATH="" XDG_CACHE_HOME="${CACHE_DIR}" \
+      "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R6}")
+    GOT_R6="$("${OUT_R6}/r601_app")"
+    if [[ "$GOT_R6" != "17" ]]; then
+      echo "FAIL [R6-01 ${cfg} form=${form_idx} CC='${CC_CMD}']: expected 17, got '${GOT_R6}'" >&2
+      exit 1
+    fi
+  done
+
+  # Split -Xlinker -L + -Xlinker -search_dylibs_first -> MUST select dylib (200)
+  OUT_R6_DF="${TMPD}/out_r601_${cfg}_df"
+  (cd "${R601_DIR}" && CC="clang -Xlinker -L -Xlinker ${R601_A_DIR} -Xlinker -L -Xlinker ${R601_DYLIB_DIR} -Xlinker -search_dylibs_first" \
+    LIBRARY_PATH="" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R6_DF}")
+  GOT_R6_DF="$("${OUT_R6_DF}/r601_app")"
+  if [[ "$GOT_R6_DF" != "200" ]]; then
+    echo "FAIL [R6-01 ${cfg} search_dylibs_first]: expected 200, got '${GOT_R6_DF}'" >&2
+    exit 1
+  fi
+done
+echo "PASS: R6-01 all joined and split forwarded linker flag forms retain ObjC categories and honor search order"
+
+echo "=== 13. R4-02 partial: Wrapper CC forward AND inverse search path order + R5-01 isolation ==="
+CC_WRAP_FWD="${R601_DIR}/cc_wrap_fwd.sh"
+cat > "${CC_WRAP_FWD}" <<EOF
+#!/usr/bin/env bash
+exec clang -L"${R601_DYLIB_DIR}" "\$@"
+EOF
+chmod +x "${CC_WRAP_FWD}"
+
+CC_WRAP_INV="${R601_DIR}/cc_wrap_inv.sh"
+cat > "${CC_WRAP_INV}" <<EOF
+#!/usr/bin/env bash
+exec clang -L"${R601_A_DIR}" "\$@"
+EOF
+chmod +x "${CC_WRAP_INV}"
+
+for cfg in libs objc_libs; do
+  if [[ "$cfg" == "objc_libs" ]]; then
+    cat > "${R601_DIR}/kova.toml" <<'EOF'
+name = "r601_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r601"]
+objc_libs = ["kova_r601"]
+frameworks = ["Foundation"]
+EOF
+  else
+    cat > "${R601_DIR}/kova.toml" <<'EOF'
+name = "r601_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r601"]
+frameworks = ["Foundation"]
+EOF
+  fi
+
+  # 13a. Forward wrapper injecting -L dir_dylib ahead of LIBRARY_PATH=dir_a -> MUST pick dylib (200)
+  OUT_13A="${TMPD}/out_r402_wrap_fwd_${cfg}"
+  (cd "${R601_DIR}" && CC="${CC_WRAP_FWD}" LIBRARY_PATH="${R601_A_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_13A}")
+  GOT_13A="$("${OUT_13A}/r601_app")"
+  if [[ "$GOT_13A" != "200" ]]; then
+    echo "FAIL [R4-02 wrap-fwd ${cfg}]: expected 200, got '${GOT_13A}'" >&2
+    exit 1
+  fi
+
+  # 13b. Inverse wrapper injecting -L dir_a ahead of LIBRARY_PATH=dir_dylib -> MUST pick .a AND retain category (17)
+  OUT_13B="${TMPD}/out_r402_wrap_inv_${cfg}"
+  (cd "${R601_DIR}" && CC="${CC_WRAP_INV}" LIBRARY_PATH="${R601_DYLIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_13B}")
+  GOT_13B="$("${OUT_13B}/r601_app")"
+  if [[ "$GOT_13B" != "17" ]]; then
+    echo "FAIL [R4-02 wrap-inv ${cfg}]: expected 17 (category retained), got '${GOT_13B}'" >&2
+    exit 1
+  fi
+done
+
+# 13c. Inverse wrapper + unrelated colliding ObjC archive (R4-02 + R5-01 combined!)
+R13C_DIR="${TMPD}/r402_inv_r501"
+mkdir -p "${R13C_DIR}/src"
+cp "${R501_DIR}/local_dups.c" "${R13C_DIR}/local_dups.c"
+cat > "${R13C_DIR}/kova.toml" <<'EOF'
+name = "r13c_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dups.c"]
+libs = ["kova_r601", "kova_r501_other_cls", "kova_r501_other_cat"]
+objc_libs = ["kova_r601"]
+frameworks = ["Foundation"]
+EOF
+cat > "${R13C_DIR}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r601_eval(void);
+int32_t kova_r501_other_used(void);
+int32_t kova_r501_dup_cls(void);
+int32_t kova_r501_dup_cat(void);
+EOF
+cat > "${R13C_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn run_eval() i32 {
+    return c::kova_r601_eval()
+}
+
+#c(never_blocks)
+fn run_rest() i32 {
+    return c::kova_r501_other_used() + c::kova_r501_dup_cls() + c::kova_r501_dup_cat()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let a: i32 = run_eval()
+    let b: i32 = run_rest()
+    try stdout::print("${a}:${b}\n", io)
+}
+EOF
+OUT_13C="${TMPD}/out_r402_inv_r501"
+(cd "${R13C_DIR}" && CC="${CC_WRAP_INV}" LIBRARY_PATH="${R601_DYLIB_DIR}:${R501_LIB_DIR}" \
+  XDG_CACHE_HOME="${CACHE_DIR}" "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_13C}")
+GOT_13C="$("${OUT_13C}/r13c_app")"
+if [[ "$GOT_13C" != "17:366" ]]; then
+  echo "FAIL [R4-02+R5-01 13c]: expected '17:366', got '${GOT_13C}'" >&2
+  exit 1
+fi
+echo "PASS: R4-02 forward & inverse wrapper CC preserve exact selection, category retention, and R5-01 isolation"
+
 echo "=== ALL OBJECTIVE-C & APPLE FRAMEWORKS TESTS PASSED ==="

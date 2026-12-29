@@ -27,6 +27,22 @@ pub struct PendingQueueRetryPersist {
     pub persist_attempts: u32,
 }
 
+pub struct PendingPreExecCompensate {
+    pub is_turn: bool,
+    pub exec_id: String,
+    pub turn_id: String,
+    pub queue_item_id: ?String,
+    pub agent_id: String,
+    pub has_queue_followup: bool,
+    pub retry_count: u32,
+    pub retry_after_wall_ms: u64,
+    pub retry_after_mono_ms: u64,
+    pub last_error: String,
+    pub is_terminal_fail: bool,
+    pub failed_at_ms: u64,
+    pub persist_attempts: u32,
+}
+
 pub struct ActiveExec {
     pub handle_id: u64,
     pub exec_id: String,
@@ -115,6 +131,7 @@ pub struct EngineRuntime {
     pub active_procs: List<ActiveExec>,
     pub queue_retry_deadlines: List<QueueRetryDeadline>,
     pub pending_retry_persists: List<PendingQueueRetryPersist>,
+    pub pending_pre_exec_compensates: List<PendingPreExecCompensate>,
     pub clock_wall_override_ms: ?u64,
     pub clock_mono_override_ms: ?u64,
     pub store: EngineStore,
@@ -258,6 +275,95 @@ pub fn (rt: mut EngineRuntime)->clear_pending_retry_persist(qid: String) {
         i += 1
     }
     rt.pending_retry_persists = own next
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).has_pending_pre_exec_compensates() bool {
+    return rt.pending_pre_exec_compensates.len() > 0
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).agent_has_pending_pre_exec_compensate(agent_id: String) bool {
+    var i: usize = 0
+    for i < rt.pending_pre_exec_compensates.len() {
+        if (
+            rt.pending_pre_exec_compensates[i].is_turn
+            && rt.pending_pre_exec_compensates[i].agent_id == agent_id
+        ) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+//@ effects c
+pub fn (rt: EngineRuntime).has_pending_pre_exec_compensate_for_queue(qid: String) bool {
+    var i: usize = 0
+    for i < rt.pending_pre_exec_compensates.len() {
+        let cur_qid: ?String = rt.pending_pre_exec_compensates[i].queue_item_id.clone()
+        if cur_qid != null && cur_qid == qid {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->upsert_pending_pre_exec_compensate(
+    entry: PendingPreExecCompensate,
+) {
+    let copy = PendingPreExecCompensate{
+        is_turn: entry.is_turn,
+        exec_id: entry.exec_id.clone(),
+        turn_id: entry.turn_id.clone(),
+        queue_item_id: entry.queue_item_id.clone(),
+        agent_id: entry.agent_id.clone(),
+        has_queue_followup: entry.has_queue_followup,
+        retry_count: entry.retry_count,
+        retry_after_wall_ms: entry.retry_after_wall_ms,
+        retry_after_mono_ms: entry.retry_after_mono_ms,
+        last_error: entry.last_error.clone(),
+        is_terminal_fail: entry.is_terminal_fail,
+        failed_at_ms: entry.failed_at_ms,
+        persist_attempts: entry.persist_attempts,
+    }
+    var i: usize = 0
+    for i < rt.pending_pre_exec_compensates.len() {
+        if rt.pending_pre_exec_compensates[i].exec_id == copy.exec_id {
+            rt.pending_pre_exec_compensates[i] = own copy
+            return
+        }
+        i += 1
+    }
+    rt.pending_pre_exec_compensates->push(own copy)
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->attach_queue_followup_to_pre_exec_compensate(
+    exec_id: String,
+    retry_count: u32,
+    retry_after_wall_ms: u64,
+    retry_after_mono_ms: u64,
+    last_error: String,
+    is_terminal_fail: bool,
+    failed_at_ms: u64,
+) {
+    var i: usize = 0
+    for i < rt.pending_pre_exec_compensates.len() {
+        if rt.pending_pre_exec_compensates[i].exec_id == exec_id {
+            rt.pending_pre_exec_compensates[i].has_queue_followup = true
+            rt.pending_pre_exec_compensates[i].retry_count = retry_count
+            rt.pending_pre_exec_compensates[i].retry_after_wall_ms = retry_after_wall_ms
+            rt.pending_pre_exec_compensates[i].retry_after_mono_ms = retry_after_mono_ms
+            rt.pending_pre_exec_compensates[i].last_error = last_error.clone()
+            rt.pending_pre_exec_compensates[i].is_terminal_fail = is_terminal_fail
+            rt.pending_pre_exec_compensates[i].failed_at_ms = failed_at_ms
+            return
+        }
+        i += 1
+    }
 }
 
 /// Unified optional `timeout_ms` parser distinguishing missing (uses default) from invalid type
@@ -459,6 +565,84 @@ pub fn (ev: JournalEventRow).format_sse_event_frame() ?String {
         return null
     }
     return "${id_line}\n${ev_line}\n${data_line}\n\n"
+}
+
+//@ effects c
+fn (ev: JournalEventRow).clone_journal_event() JournalEventRow {
+    return JournalEventRow{
+        seq: ev.seq,
+        event_type: ev.event_type.clone(),
+        payload_json: ev.payload_json.clone(),
+        created_at_ms: ev.created_at_ms,
+    }
+}
+
+/// Formats a batch of committed `JournalEventRow`s into concatenated SSE frames strictly ordered
+/// by ascending `seq` (skipping `seq == 0` synthetic entries and duplicate `seq`s, R5-02).
+//@ effects c
+pub fn format_events_sse_frames_ordered(events: List<JournalEventRow>) ?String {
+    let n: usize = events.len()
+    if n == 0 {
+        return null
+    }
+    var order: List<usize> = List<usize>.new()
+    var i: usize = 0
+    for i < n {
+        if events[i].seq > 0 {
+            order->push(i)
+        }
+        i += 1
+    }
+    let m: usize = order.len()
+    if m == 0 {
+        return null
+    }
+    var a: usize = 1
+    for a < m {
+        let key_idx: usize = order[a]
+        let key_seq: u64 = events[key_idx].seq
+        var b: usize = a
+        for b > 0 && events[order[b - 1]].seq > key_seq {
+            order[b] = order[b - 1]
+            b -= 1
+        }
+        order[b] = key_idx
+        a += 1
+    }
+    var out: ?String = null
+    var last_seq: u64 = 0
+    var k: usize = 0
+    for k < m {
+        let idx: usize = order[k]
+        let ev_seq: u64 = events[idx].seq
+        if ev_seq > last_seq {
+            let f: ?String = events[idx].format_sse_event_frame()
+            if f != null {
+                if out == null {
+                    out = own f
+                } else {
+                    var combined: String = out.clone()
+                    combined->append(f)
+                    out = own combined
+                }
+                last_seq = ev_seq
+            }
+        }
+        k += 1
+    }
+    return out
+}
+
+//@ effects c
+pub fn (rt: mut EngineRuntime)->broadcast_events_ordered(
+    events: List<JournalEventRow>,
+    srv: mut NetServer,
+) {
+    let frames_opt: ?String = format_events_sse_frames_ordered(events)
+    if frames_opt != null {
+        srv->sse_broadcast(frames_opt)
+        rt->sync_lifecycle_clients(srv.sse_client_count(), rt.mono_now_ms())
+    }
 }
 
 //@ effects c
@@ -823,6 +1007,8 @@ pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
     }
 
     var cursor: u64 = after_seq
+    var last_emitted_seq: u64 = after_seq
+    var emitted_count: u64 = 0
     var read_error: bool = false
     var replayed_any: bool = false
 
@@ -830,10 +1016,23 @@ pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
         // Multi-page paginated replay up to hi_seq with strictly monotonic cursor (R1-10).
         var pages: u64 = 0
         for pages < max_pages && cursor < hi_seq {
+            if q.has_limit && emitted_count >= q.limit {
+                break
+            }
+            var req_lim: u64 = page_size
+            if q.has_limit {
+                let rem: u64 = q.limit - emitted_count
+                if rem < req_lim {
+                    req_lim = rem
+                }
+            }
+            if req_lim == 0 {
+                break
+            }
             let batch: List<JournalEventRow>!StoreError = rt.store->list_journal_events_range(
                 cursor,
                 hi_seq,
-                page_size,
+                req_lim,
             )
             if batch.error != null {
                 read_error = true
@@ -850,6 +1049,8 @@ pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
                     if fopt != null {
                         body->append(fopt)
                         replayed_any = true
+                        last_emitted_seq = batch[bi].seq
+                        emitted_count += 1
                     }
                     cursor = batch[bi].seq
                     advanced = true
@@ -863,16 +1064,23 @@ pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
         }
     }
 
-    // Formally verified handoff gate (R1-10): NEVER subscribe live on read error or gap (cursor < hi_seq)!
-    let handoff: SseReplayHandoffVerdict = decide_sse_replay_handoff(
+    // Formally verified handoff & paginated catch-up gate (R1-10):
+    // - NEVER subscribe live on read error or gap (cursor < hi_seq)!
+    // - On 503 replay_incomplete (0 events delivered in body), resume_after_seq MUST equal
+    //   `after_seq` (NEVER an undelivered DB scan cursor!).
+    // - In non-live paginated catch-up mode (`?once=1` or `?limit=M`), deliver the emitted chunk
+    //   with `X-AQ-Last-Delivered-Seq` so clients can catch up arbitrarily large backlogs with 0 gaps!
+    let mode_v: SseReplayModeVerdict = decide_sse_replay_mode(
         read_error,
         has_after,
+        after_seq,
+        last_emitted_seq,
         cursor,
         hi_seq,
         q.is_live,
     )
-    match handoff {
-        SseReplayHandoffVerdict.AbortReadError => {
+    match mode_v {
+        SseReplayModeVerdict.AbortReadError => {
             return http_outcome(
                 build_http_error_json(
                     503,
@@ -881,11 +1089,31 @@ pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
                 ),
             )
         }
-        SseReplayHandoffVerdict.AbortIncompleteReplay => {
-            let err_body: String = "{\"ok\":false,\"code\":\"replay_incomplete\",\"retryable\":true,\"resume_after_seq\":${cursor},\"hi_seq\":${hi_seq},\"message\":\"SSE replay reached safety page bound before catching up; reconnect with after_seq\"}"
+        SseReplayModeVerdict.AbortIncompleteReplay => {
+            let safe_resume: u64 = compute_sse_resume_after_seq(after_seq, last_emitted_seq, false)
+            let err_body: String = "{\"ok\":false,\"code\":\"replay_incomplete\",\"retryable\":true,\"resume_after_seq\":${safe_resume},\"last_delivered_seq\":${safe_resume},\"hi_seq\":${hi_seq},\"message\":\"SSE live replay reached safety page bound before catching up; use paginated replay (?once=1&after_seq=...&limit=...) then reconnect\"}"
             return http_outcome(build_http_json_response(503, err_body, "Retry-After: 1"))
         }
-        SseReplayHandoffVerdict.AllowLiveHandoff, SseReplayHandoffVerdict.AllowSnapshotClose => {}
+        SseReplayModeVerdict.AllowPaginatedChunkClose => {
+            let delivered_seq: u64 = compute_sse_resume_after_seq(after_seq, last_emitted_seq, true)
+            let chunk_ev: String = "event: replay_chunk"
+            let chunk_data: String = "data: {\"incomplete\":true,\"last_delivered_seq\":${delivered_seq},\"hi_seq\":${hi_seq}}"
+            if (
+                validate_sse_wire_line(chunk_ev.bytes())
+                && validate_sse_wire_line(chunk_data.bytes())
+            ) {
+                body->append("${chunk_ev}\n${chunk_data}\n\n")
+            }
+            var resp_chunk: String = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-AQ-Last-Delivered-Seq: ${delivered_seq}\r\nX-AQ-Hi-Seq: ${hi_seq}\r\nX-AQ-Replay-Incomplete: true\r\nConnection: close\r\n\r\n"
+            resp_chunk->append(body)
+            return HttpDispatchOutcome{
+                response: own resp_chunk,
+                is_sse_stream: false,
+                broadcast_sse_frame: null,
+                sse_cursor_seq: 0,
+            }
+        }
+        SseReplayModeVerdict.AllowLiveHandoff, SseReplayModeVerdict.AllowSnapshotClose => {}
     }
 
     let snap_id: u64 = sse_snapshot_event_id(hi_seq)
@@ -912,7 +1140,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
                 body->append("${id_line}\n${ev_line}\n${data_line}\n\n")
             }
         }
-    } else if handoff == SseReplayHandoffVerdict.AllowLiveHandoff {
+    } else if mode_v == SseReplayModeVerdict.AllowLiveHandoff {
         let id_line: String = "id: ${snap_id}"
         let ev_line: String = "event: status"
         let data_line: String = "data: ${snap}"
@@ -941,14 +1169,19 @@ pub fn (rt: mut EngineRuntime)->handle_v1_events_with_limits(
         }
     }
 
-    let is_live_out: bool = handoff == SseReplayHandoffVerdict.AllowLiveHandoff
+    let is_live_out: bool = mode_v == SseReplayModeVerdict.AllowLiveHandoff
     let conn_hdr: String
     if is_live_out {
         conn_hdr = "keep-alive"
     } else {
         conn_hdr = "close"
     }
-    var resp: String = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: ${conn_hdr}\r\n\r\n"
+    var resp: String = ""
+    if !is_live_out && has_after {
+        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-AQ-Last-Delivered-Seq: ${snap_id}\r\nX-AQ-Hi-Seq: ${hi_seq}\r\nConnection: ${conn_hdr}\r\n\r\n"
+    } else {
+        resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: ${conn_hdr}\r\n\r\n"
+    }
     resp->append(body)
     return HttpDispatchOutcome{
         response: own resp,
@@ -1569,7 +1802,27 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
     )
     if spawn_res.error != null {
         let ab: !StoreError = rt.store->abort_failed_spawn(prepared.id)
-        if ab.error != null {}
+        if ab.error != null {
+            // Confirmed pre-exec refusal whose compensating SQLite rollback failed transiently (R1-07):
+            // enqueue a pending compensation entry so poll() retries cleanup without stranding rows!
+            rt->upsert_pending_pre_exec_compensate(
+                PendingPreExecCompensate{
+                    is_turn: false,
+                    exec_id: prepared.id.clone(),
+                    turn_id: "",
+                    queue_item_id: null,
+                    agent_id: agent_id.clone(),
+                    has_queue_followup: false,
+                    retry_count: 0,
+                    retry_after_wall_ms: 0,
+                    retry_after_mono_ms: 0,
+                    last_error: "",
+                    is_terminal_fail: false,
+                    failed_at_ms: 0,
+                    persist_attempts: 1,
+                },
+            )
+        }
         match spawn_res.error {
             ProcSpawnError.TableFull => {
                 return http_outcome(
@@ -1632,10 +1885,15 @@ fn (rt: mut EngineRuntime)->handle_v1_executions_post(
             "",
             rt.wall_now_ms(),
         )
-        if uo.error != null {}
-        return http_outcome(
-            build_http_error_json(500, "store_error", "failed to mark execution running"),
+        let err_resp: String = build_http_error_json(
+            500,
+            "store_error",
+            "failed to mark execution running",
         )
+        if uo.error == null && uo.event.seq > 0 {
+            return http_outcome_with_event(err_resp, uo.event)
+        }
+        return http_outcome(err_resp)
     }
     let started: ExecutionEventResult = own started_res
 
@@ -1822,9 +2080,16 @@ pub fn (rt: mut EngineRuntime)->try_persist_pending_finalization_at(
             rt->prune_stale_queue_retry_deadlines()
         }
         rt->sync_lifecycle_work_counts()
+        var fin_evs: List<JournalEventRow> = List<JournalEventRow>.new()
         if fin_res.event.seq > 0 {
-            rt->broadcast_event_if_valid(fin_res.event, mut srv)
+            fin_evs->push(fin_res.event.clone_journal_event())
         }
+        var pei: usize = 0
+        for pei < fin_res.paused_events.len() {
+            fin_evs->push(fin_res.paused_events[pei].clone_journal_event())
+            pei += 1
+        }
+        rt->broadcast_events_ordered(fin_evs, mut srv)
         if final_turn_state.should_auto_drain_queue_after_turn() {
             rt->try_drain_next_queued_turn(agent_id, mut srv)
         }
@@ -1976,6 +2241,7 @@ pub fn (rt: mut EngineRuntime)->tick_execution_timeouts(srv: mut NetServer) {
 /// Any already-exited pending-finalization entry preserves its true terminal outcome (R1-08).
 //@ effects c
 pub fn (rt: mut EngineRuntime)->shutdown_active_executions(srv: mut NetServer) {
+    rt->tick_pending_pre_exec_compensates(mut srv)
     if rt.active_procs.len() == 0 {
         return
     }
@@ -2779,6 +3045,32 @@ pub fn (rt: mut EngineRuntime)->dispatch_http_with_server(
                 actor_arch_sp.found && is_truthy_header_val(bs[actor_arch_sp.lo..<actor_arch_sp.hi])
             )
             return rt->handle_v1_agent_queue_post(
+                agent_id,
+                body_str,
+                ak_opt,
+                ap_opt,
+                a_arch,
+                mut srv,
+            )
+        }
+        HttpRoute.V1AgentQueueResume => {
+            let id_sp: Span = extract_agent_subroute_id_span(path_slice)
+            if !id_sp.found {
+                return http_outcome(build_http_error_json(404, "not_found", "Agent not found"))
+            }
+            let agent_id: String = String.over(path_slice[id_sp.lo..<id_sp.hi]).clone()
+            var ak_opt: ?String = null
+            if actor_kind_sp.found && actor_kind_sp.lo < actor_kind_sp.hi {
+                ak_opt = String.over(bs[actor_kind_sp.lo..<actor_kind_sp.hi]).clone()
+            }
+            var ap_opt: ?String = null
+            if actor_proj_sp.found && actor_proj_sp.lo < actor_proj_sp.hi {
+                ap_opt = String.over(bs[actor_proj_sp.lo..<actor_proj_sp.hi]).clone()
+            }
+            let a_arch: bool = (
+                actor_arch_sp.found && is_truthy_header_val(bs[actor_arch_sp.lo..<actor_arch_sp.hi])
+            )
+            return rt->handle_v1_agent_queue_resume_post(
                 agent_id,
                 body_str,
                 ak_opt,
