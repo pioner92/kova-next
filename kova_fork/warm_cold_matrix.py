@@ -38,6 +38,16 @@ from typing import Any, Callable
 
 SCHEMA_VERSION = "kova-evidence-v1"
 BUILD_RECEIPT_SCHEMA = "kova-proved-build-receipt-v1"
+HOST_REQUIRED_TOOLS = ("clang", "libtool", "nm", "python")
+# M09 uses kbind's clang++ and xcrun; ar is its conditional archive fallback.
+# Capture optional PATH candidates without claiming that every one was invoked.
+HOST_OPTIONAL_TOOLS = ("clang++", "xcrun", "ar", "git", "bash")
+HOST_TOOLS_SCOPE = (
+    "Hashes of available PATH-resolved entrypoint files and the Python interpreter, "
+    "not an invocation trace. macOS entrypoints may be dispatch stubs; the dispatched "
+    "tools, implicit SDK, headers, linker and other transitive inputs are not hashed. "
+    "Null optional entries mean no PATH candidate was found."
+)
 NOOP_STAMP_SCHEMA = "kova-noop-rel-v3"
 NOOP_CACHE_SUBDIR = Path("kova") / "noop-rel-v3"
 DEFAULT_NOOP_MAX_MS = 1000.0
@@ -2923,17 +2933,35 @@ def repo_compiler_inputs_digest(repo: Path) -> str:
     return digest_paths(repo, inputs)
 
 
-def host_tools_identity() -> dict[str, dict[str, str]]:
+def host_tools_identity() -> dict[str, dict[str, str] | None]:
     tools = {}
-    for name in ("clang", "libtool", "nm"):
-        found = shutil.which(name)
+    for name in HOST_REQUIRED_TOOLS + HOST_OPTIONAL_TOOLS:
+        found = sys.executable if name == "python" else shutil.which(name)
         if not found:
-            raise MatrixCheckError(f"required host tool unavailable: {name}")
+            if name in HOST_REQUIRED_TOOLS:
+                raise MatrixCheckError(f"required host tool unavailable: {name}")
+            tools[name] = None
+            continue
         path = Path(found).resolve(strict=True)
         tools[name] = {"path": str(path), "sha256": sha256_file(path)}
-    python = Path(sys.executable).resolve(strict=True)
-    tools["python"] = {"path": str(python), "sha256": sha256_file(python)}
     return tools
+
+
+def validate_host_tools_identity(identity: dict[str, Any], *, require_m09: bool = False) -> None:
+    tools = identity.get("host_tools")
+    if identity.get("host_tools_scope") != HOST_TOOLS_SCOPE or not isinstance(tools, dict):
+        raise MatrixCheckError("host tool identity lacks entrypoint-only scope")
+    if set(tools) != set(HOST_REQUIRED_TOOLS + HOST_OPTIONAL_TOOLS):
+        raise MatrixCheckError("host tool identity inventory mismatch")
+    required = set(HOST_REQUIRED_TOOLS)
+    if require_m09:
+        required.update(("clang++", "xcrun"))
+    for name, tool in tools.items():
+        if tool is None and name not in required:
+            continue
+        if (not isinstance(tool, dict) or not valid_sha256(tool.get("sha256"))
+                or not isinstance(tool.get("path"), str) or not Path(tool["path"]).is_absolute()):
+            raise MatrixCheckError(f"host tool identity missing or invalid: {name}")
 
 
 def capture_matrix_identity(script: Path, harness: MatrixHarness) -> dict[str, Any]:
@@ -2947,6 +2975,7 @@ def capture_matrix_identity(script: Path, harness: MatrixHarness) -> dict[str, A
         "compiler": executable_identity(harness.kova_proved),
         "kbind": {"path": str(harness.kbind), "sha256": sha256_file(harness.kbind)},
         "host_tools": host_tools_identity(),
+        "host_tools_scope": HOST_TOOLS_SCOPE,
     }
 
 
@@ -2975,6 +3004,7 @@ def load_build_receipt(path: Path, identity: dict[str, Any]) -> dict[str, Any]:
         or not isinstance(before.get("host_tools"), dict)
     ):
         raise MatrixCheckError("compiler build receipt is missing successful build/input evidence")
+    validate_host_tools_identity(before)
     for label in ("compiler_source", "bootstrap"):
         obj = before[label]
         digest = obj.get("sha256")
@@ -3037,9 +3067,11 @@ def produce_build_receipt(args: argparse.Namespace, repo: Path) -> int:
             "compiler_source": tree_identity(source),
             "bootstrap": executable_identity(bootstrap),
             "host_tools": host_tools_identity(),
+            "host_tools_scope": HOST_TOOLS_SCOPE,
         }
 
     before = build_inputs()
+    validate_host_tools_identity(before)
     work.mkdir(parents=False)
     env = {
         **os.environ,
@@ -3262,6 +3294,10 @@ def main(argv: list[str]) -> int:
     total_ms = round((time.perf_counter() - t_all) * 1000.0, 3)
     provenance_error = None
     try:
+        validate_host_tools_identity(before, require_m09=any(
+            c["id"] == "M09_kbind_deployment_target_and_objc_categories" and c["status"] == "pass"
+            for c in case_reports
+        ))
         after = capture_matrix_identity(script_path, harness)
         if after != before:
             provenance_error = "matrix input/tool identity changed during the run"
@@ -3299,6 +3335,8 @@ def main(argv: list[str]) -> int:
         "kbind": str(harness.kbind),
     }
     for name, tool in before["host_tools"].items():
+        if tool is None:
+            continue
         tool_paths[name] = tool["path"]
         tool_digests[name] = tool["sha256"]
         tool_versions[name] = clang_ver if name == "clang" else (

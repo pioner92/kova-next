@@ -497,8 +497,9 @@ ACTIVE_STATES = {"starting", "running"}
 TERMINAL_TURN_STATES = set(TURN_QUEUE_STATUS) - ACTIVE_STATES
 QUEUE_IMMUTABLE_FIELDS = ("id", "agent_id", "source_id", "seq", "text", "delivery", "priority", "created_at_ms")
 TURN_IMMUTABLE_FIELDS = ("id", "agent_id", "source_id", "queue_item_id", "project_id", "execution_id", "prompt", "command_redacted", "cwd_rel", "started_at_ms")
+TURN_TERMINAL_FIELDS = ("assistant_text", "summary", "input_tokens", "output_tokens", "cost_cents", "spend_units", "spend_partial", "budget_cents")
 QUEUE_EVENT_FIELDS = EXPECTED_QUEUE_EVENT_16_FIELDS - {"queue_id"}
-TURN_EVENT_FIELDS = frozenset(TURN_IMMUTABLE_FIELDS) | {"state", "assistant_text", "summary", "input_tokens", "output_tokens", "cost_cents", "spend_units", "spend_partial", "budget_cents", "finished_at_ms"}
+TURN_EVENT_FIELDS = frozenset(TURN_IMMUTABLE_FIELDS + TURN_TERMINAL_FIELDS) | {"state", "finished_at_ms"}
 
 
 def parse_json_record(text: str, where: str) -> dict[str, Any]:
@@ -659,6 +660,20 @@ def check_all_quint_invariants(
             else:
                 assert pl["state"] in TERMINAL_TURN_STATES and pl["state"] == t["state"], f"{et} terminal state mismatch for {tid}"
                 assert pl["finished_at_ms"] == t["finished_at_ms"], f"{et} timestamp mismatch for {tid}"
+                # The finish snapshot is serialized from the terminal row, in
+                # the same transaction. Unlike turn_started (which predates
+                # assistant output and usage), its mutable fields must agree
+                # with the settled SQLite row. Legacy fixture IDs may lack a
+                # finish event entirely, but a present finish is never exempt.
+                for k in TURN_TERMINAL_FIELDS:
+                    expected = t[k]
+                    if k == "spend_partial":
+                        # SQLite INTEGER storage, canonical JSON boolean.
+                        assert type(expected) in (int, bool) and expected in (0, 1), f"{et} {tid} invalid stored {k}: {expected!r}"
+                        expected = bool(expected)
+                    assert type(pl[k]) is type(expected) and pl[k] == expected, (
+                        f"{et} {tid} terminal {k} mismatch: {pl[k]!r} != {expected!r}"
+                    )
             turn_event_seqs.setdefault((tid, et), []).append(seq)
             if t["queue_item_id"] is not None:
                 item_event_seqs.setdefault((t["queue_item_id"], et), []).append(seq)
@@ -674,7 +689,12 @@ def check_all_quint_invariants(
             assert seq in j_by_seq, f"live SSE seq {seq} absent from SQLite journal"
             et, pl = j_by_seq[seq]
             assert ev["event"] == et, f"live SSE seq {seq} type mismatch"
-            assert parse_json_record(ev["data"], f"SSE seq={seq}") == pl, f"live SSE seq {seq} payload mismatch"
+            observed = parse_json_record(ev["data"], f"SSE seq={seq}")
+            assert observed == pl, f"live SSE seq {seq} payload mismatch"
+            if et == "turn_finished":
+                # Dict equality alone equates JSON true with 1 and integer
+                # 12 with 12.0; preserve the verified terminal wire types.
+                assert all(type(observed[k]) is type(pl[k]) for k in TURN_TERMINAL_FIELDS), f"live SSE seq {seq} terminal payload type mismatch"
         if require_sse_caught_up:
             assert len(ids) == len(j_rows) - sse_base_seq, f"SSE lagging behind journal: {len(ids)} vs {len(j_rows) - sse_base_seq}"
 

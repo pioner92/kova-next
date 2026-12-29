@@ -215,6 +215,51 @@ class FailureOracleTests(unittest.TestCase):
         self.assertEqual(self.tracker.validations, [])
 
 
+def fixture_host_tools(root: Path):
+    return {
+        name: {"path": str(root / name), "sha256": "a" * 64}
+        for name in matrix.HOST_REQUIRED_TOOLS + matrix.HOST_OPTIONAL_TOOLS
+    }
+
+
+class HostToolIdentityTests(unittest.TestCase):
+    def test_direct_entrypoints_and_absent_optional_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            available = set(matrix.HOST_REQUIRED_TOOLS) | {"clang++", "xcrun"}
+            for name in available:
+                matrix.write_executable(root / name, name)
+            with patch.object(matrix.shutil, "which", side_effect=lambda n: str(root / n) if n in available else None), \
+                 patch.object(matrix.sys, "executable", str(root / "python")):
+                captured = matrix.host_tools_identity()
+                for name in available:
+                    self.assertEqual(captured[name], {"path": str((root / name).resolve()),
+                                                       "sha256": matrix.sha256_file(root / name)})
+                for name in ("ar", "git", "bash"):
+                    self.assertIsNone(captured[name])
+                matrix.validate_host_tools_identity({"host_tools_scope": matrix.HOST_TOOLS_SCOPE,
+                                                     "host_tools": captured}, require_m09=True)
+                matrix.write_executable(root / "clang++", "new clang++ entrypoint")
+                self.assertNotEqual(captured["clang++"], matrix.host_tools_identity()["clang++"])
+
+    def test_m09_requires_available_clang_cpp_and_xcrun(self):
+        tools = fixture_host_tools(Path("/test"))
+        for name in ("clang++", "xcrun"):
+            with self.subTest(name=name):
+                identity = {"host_tools_scope": matrix.HOST_TOOLS_SCOPE, "host_tools": {**tools, name: None}}
+                matrix.validate_host_tools_identity(identity)
+                with self.assertRaisesRegex(matrix.MatrixCheckError, f"identity missing or invalid: {name}"):
+                    matrix.validate_host_tools_identity(identity, require_m09=True)
+
+    def test_incomplete_inventory_or_missing_scope_fails(self):
+        tools = fixture_host_tools(Path("/test"))
+        with self.assertRaisesRegex(matrix.MatrixCheckError, "entrypoint-only scope"):
+            matrix.validate_host_tools_identity({"host_tools": tools})
+        del tools["ar"]
+        with self.assertRaisesRegex(matrix.MatrixCheckError, "inventory mismatch"):
+            matrix.validate_host_tools_identity({"host_tools_scope": matrix.HOST_TOOLS_SCOPE, "host_tools": tools})
+
+
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -251,7 +296,7 @@ class ReceiptTests(unittest.TestCase):
         # The producer's plumbing is exercised with a mock build; no native
         # compilation or actual source linkage is claimed by this unit test.
         with patch.object(matrix, "collect_git_state", return_value=(self.sha, False)), \
-             patch.object(matrix, "host_tools_identity", return_value={"test": {"path": "test", "sha256": "a" * 64}}), \
+             patch.object(matrix, "host_tools_identity", return_value=fixture_host_tools(self.root)), \
              patch.object(matrix.subprocess, "run", side_effect=self.fake_build), \
              patch.dict(os.environ, {"KOVA_BIN": str(self.bootstrap)}), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -267,6 +312,16 @@ class ReceiptTests(unittest.TestCase):
         receipt = matrix.load_build_receipt(self.receipt, identity)
         self.assertEqual(receipt["compiler"], identity["compiler"])
         self.assertEqual(receipt["inputs_before"], receipt["inputs_after"])
+        self.assertEqual(receipt["inputs_before"]["host_tools_scope"], matrix.HOST_TOOLS_SCOPE)
+
+    def test_build_receipt_without_direct_host_tool_inventory_rejected(self):
+        identity = self.produce_fixture()
+        receipt = json.loads(self.receipt.read_text())
+        for key in ("inputs_before", "inputs_after"):
+            del receipt[key]["host_tools"]["xcrun"]
+        self.receipt.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(matrix.MatrixCheckError, "host tool identity inventory mismatch"):
+            matrix.load_build_receipt(self.receipt, identity)
 
     def test_changed_source_commit_or_bytes_rejected(self):
         identity = self.produce_fixture()
@@ -308,7 +363,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_failed_build_produces_no_receipt(self):
         with patch.object(matrix, "collect_git_state", return_value=(self.sha, False)), \
-             patch.object(matrix, "host_tools_identity", return_value={}), \
+             patch.object(matrix, "host_tools_identity", return_value=fixture_host_tools(self.root)), \
              patch.object(matrix.subprocess, "run", return_value=subprocess.CompletedProcess([], 3)), \
              patch.dict(os.environ, {"KOVA_BIN": str(self.bootstrap)}):
             with self.assertRaisesRegex(matrix.MatrixCheckError, "fork build failed"):

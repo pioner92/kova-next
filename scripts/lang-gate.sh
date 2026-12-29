@@ -607,41 +607,113 @@ def validate_child_receipt(evidence, step, result, input_identity, abi_scope, aq
     return doc, validation.errors
 
 
-def run_assurance_step(cmd, cwd, env, timeout_seconds):
-    """Opt-in bounded child execution, terminating only our own process group."""
-    import signal
-    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, errors="replace",
-                            start_new_session=True)
+def assurance_step_metrics(evidence, step, result, input_identity, abi_scope, aq_rev, quint_manifest, no_cache):
+    """Resolve required evidence before reporting an Assurance step's verdict."""
+    st, r, sname = step, result, step["name"]
+    metrics = parse_step_metrics(st, r["status"], r["rc"], r["stdout"], r["stderr"], Path(quint_manifest), 0)
+    child_doc = None
+    if st.get("receipt_path"):
+        child_doc, child_errors = validate_child_receipt(evidence, st, r, input_identity, abi_scope, aq_rev)
+        metrics["diagnostics"].extend(child_errors)
+        if child_errors:
+            metrics["status_override"] = "fail"
+        if child_doc is not None:
+            if r["status"] == "pass":
+                context_errors = evidence.validate_child_cache_policy(sname, child_doc, no_cache)
+                reference = input_identity.get("reference")
+                if sname == "abi_manifest" and abi_scope == "cross_repo" and isinstance(reference, dict):
+                    child_ref = child_doc.get("reference")
+                    if not isinstance(child_ref, dict) or child_ref.get("path") != reference.get("path"):
+                        context_errors.append("ABI receipt reference path differs from selected reference")
+                if context_errors:
+                    metrics["diagnostics"].extend(context_errors)
+                    metrics["status_override"] = "fail"
+            rows = child_doc.get("checks")
+            if isinstance(rows, list) and all(isinstance(row, dict) and type(row.get("expected_cases")) is int and type(row.get("actual_cases")) is int for row in rows):
+                metrics["expected_cases"] = sum(row["expected_cases"] for row in rows)
+                metrics["actual_cases"] = sum(row["actual_cases"] for row in rows)
+            if sname in evidence.CHILD_FIXED_COUNTS:
+                metrics["expected_cases"] = sum(evidence.CHILD_FIXED_COUNTS[sname].values())
+            # Human summaries are not the machine evidence; keep the
+            # canonical child record and its independently verifiable hash.
+            metrics["raw_samples"] = None
+            metrics["summary"] = None
+            try:
+                metrics["artifact_sha_override"] = evidence.receipt_digest(child_doc)
+            except (ValueError, UnicodeError) as exc:
+                metrics["status_override"] = "fail"
+                metrics["diagnostics"].append(f"invalid child receipt serialization: {exc}")
+                child_doc = None
+            metrics["requires_artifact_override"] = True
+        elif r["status"] == "pass":
+            metrics["status_override"] = "fail"
+    if st.get("kind") == "quint_manifest" and no_cache and re.search(r"^QUINT CACHED \[", r["stdout"], re.MULTILINE):
+        metrics["status_override"] = "fail"
+        metrics["diagnostics"].append("Quint reported a cached model run despite --no-cache")
+    return metrics, child_doc
 
-    def stop_group():
-        for sig, grace in ((signal.SIGTERM, 3), (signal.SIGKILL, 3)):
+
+def run_assurance_step(cmd, cwd, env, timeout_seconds):
+    """Bound the owned subprocess group; reserve its leader PID until cleanup."""
+    import signal
+    # Files avoid a surviving child's pipe preventing completion. waitid without
+    # reaping keeps the process-group identifier tied to our own child until all
+    # signals have been delivered, even if the script exits after an inner timeout.
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=output, stderr=errors,
+                                start_new_session=True)
+
+        def exited():
+            return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+        def wait_until(deadline):
+            while not exited():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(remaining, 0.02))
+            return True
+
+        def signal_group(sig):
             try:
                 os.killpg(proc.pid, sig)
             except ProcessLookupError:
                 pass
-            try:
-                return proc.communicate(timeout=grace)
-            except subprocess.TimeoutExpired:
-                continue
-        # A detached descendant may retain a pipe; never wait without a bound.
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                stream.close()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=3)
-        return "", ""
+            except PermissionError:
+                # Darwin may return EPERM for a group containing only the
+                # dead (unreaped) leader. A live owned leader must remain
+                # signalable; do not treat inability to stop it as success.
+                if not exited():
+                    raise
 
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        def stop_group(already_exited):
+            signal_group(signal.SIGTERM)
+            if not already_exited:
+                # Give the child a bounded chance to clean its own nested sessions.
+                wait_until(time.monotonic() + 3)
+            else:
+                time.sleep(0.05)
+            # Even a child that already exited can leave same-group descendants.
+            # The unreaped session leader prevents accidental PID/PGID reuse here.
+            signal_group(signal.SIGKILL)
+            proc.wait(timeout=3)
+
+        try:
+            completed = wait_until(time.monotonic() + timeout_seconds)
+        except BaseException:
+            stop_group(False)
+            raise
+        try:
+            stop_group(completed)
+        except subprocess.TimeoutExpired:
+            completed = False
+        output.seek(0)
+        errors.seek(0)
+        stdout = output.read().decode("utf-8", errors="replace")
+        stderr = errors.read().decode("utf-8", errors="replace")
+        if not completed:
+            return 124, stdout, stderr + f"\nassurance step exceeded {timeout_seconds}s timeout; owned process group terminated\n", True
         return proc.returncode, stdout, stderr, False
-    except subprocess.TimeoutExpired:
-        stdout, stderr = stop_group()
-        return 124, stdout, stderr + f"\nassurance step exceeded {timeout_seconds}s timeout; owned process group terminated\n", True
-    except BaseException:
-        stop_group()
-        raise
 
 
 def main() -> None:
@@ -1076,6 +1148,7 @@ def main() -> None:
         t_total_start = evidence_start if evidence_start is not None else time.monotonic()
         step_results: list[dict] = []
         step_status_by_name: dict[str, str] = {}
+        assurance_observations: dict[str, tuple[dict, dict | None]] = {}
         failed_steps: list[str] = []
         last_proved_stdout = ""
         audited_macho_path: Path | None = None
@@ -1233,6 +1306,19 @@ def main() -> None:
             }
             if timed_out:
                 rec["timed_out"] = True
+            if tier == "assurance":
+                metrics, child_doc = assurance_step_metrics(evidence_v1, st, rec, input_identity, abi_scope, cfg["aq_rev"], quint_manifest, cfg["no_cache"])
+                assurance_observations[st["name"]] = (metrics, child_doc)
+                if status not in ("infrastructure_error", "skipped"):
+                    status = metrics["status_override"] or status
+                    if status == "pass" and (metrics["expected_cases"] <= 0 or metrics["actual_cases"] < metrics["expected_cases"]):
+                        status = "fail"
+                        metrics["diagnostics"].append("required evidence case count is incomplete")
+                if status != "pass" and rc == 0:
+                    rc = 5
+                if metrics["diagnostics"]:
+                    stderr_s += "\n" + "\n".join(metrics["diagnostics"]) + "\n"
+                rec.update(status=status, rc=rc, stderr=stderr_s)
             step_results.append(rec)
             step_status_by_name[st["name"]] = status
 
@@ -1309,31 +1395,8 @@ def main() -> None:
                     len(cfg["audit_fns"]),
                 )
                 child_doc = None
-                if st.get("receipt_path"):
-                    child_doc, child_errors = validate_child_receipt(evidence_v1, st, r, input_identity, abi_scope, cfg["aq_rev"])
-                    metrics["diagnostics"].extend(child_errors)
-                    if child_errors:
-                        metrics["status_override"] = "fail"
-                    if child_doc is not None:
-                        rows = child_doc.get("checks")
-                        if isinstance(rows, list) and all(isinstance(row, dict) and type(row.get("expected_cases")) is int and type(row.get("actual_cases")) is int for row in rows):
-                            metrics["expected_cases"] = sum(row["expected_cases"] for row in rows)
-                            metrics["actual_cases"] = sum(row["actual_cases"] for row in rows)
-                        if sname in evidence_v1.CHILD_FIXED_COUNTS:
-                            metrics["expected_cases"] = sum(evidence_v1.CHILD_FIXED_COUNTS[sname].values())
-                        # Human summaries are not the machine evidence; keep the
-                        # canonical child record and its independently verifiable hash.
-                        metrics["raw_samples"] = None
-                        metrics["summary"] = None
-                        try:
-                            metrics["artifact_sha_override"] = evidence_v1.receipt_digest(child_doc)
-                        except (ValueError, UnicodeError) as exc:
-                            metrics["status_override"] = "fail"
-                            metrics["diagnostics"].append(f"invalid child receipt serialization: {exc}")
-                            child_doc = None
-                        metrics["requires_artifact_override"] = True
-                    elif r["status"] == "pass":
-                        metrics["status_override"] = "fail"
+                if sname in assurance_observations:
+                    metrics, child_doc = assurance_observations[sname]
                 eff_status = r["status"] if r["status"] in ("infrastructure_error", "skipped") else metrics["status_override"] or r["status"]
                 if eff_status == "pass" and (metrics["expected_cases"] <= 0 or metrics["actual_cases"] < metrics["expected_cases"]):
                     metrics["diagnostics"].append("required evidence case count is incomplete")
@@ -1406,12 +1469,6 @@ def main() -> None:
                         "count_scope": "completed manifest entries (not trace/sample counts)",
                         "simulation_budget_scope": "configured maxima; actual observed samples/trace lengths not reported by this runner"}
                     check["requires_artifact"] = True
-                    if cfg["no_cache"] and cached_runs:
-                        check["status"] = r["status"] = "fail"
-                        check["diagnostics"].append("Quint reported a cached model run despite --no-cache")
-                        overall_rc = overall_rc or 5
-                        if sname not in failed_steps:
-                            failed_steps.append(sname)
                 evidence_checks.append(check)
 
             evidence_doc = evidence_v1.build_evidence(

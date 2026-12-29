@@ -48,7 +48,7 @@ ev_path = Path(sys.argv[1])
 kova_path = Path(sys.argv[2])
 doc = json.loads(ev_path.read_text(encoding="utf-8"))
 sys.path.insert(0, str(Path(sys.argv[3]).resolve().parent))
-from warm_cold_matrix import sha256_file, validate_case_report
+from warm_cold_matrix import sha256_file, validate_case_report, validate_host_tools_identity
 
 def require(condition, message):
     if not condition:
@@ -65,6 +65,17 @@ provenance = doc.get("tool_provenance") or {}
 before = provenance.get("identity_before") or {}
 require(provenance.get("identities_match") is True and before == provenance.get("identity_after"),
         "matrix input/tool provenance changed")
+validate_host_tools_identity(before, require_m09=True)
+for name, tool in before["host_tools"].items():
+    paths = doc.get("tool_paths", {})
+    digests = doc.get("tool_digests", {})
+    versions = doc.get("tool_versions", {})
+    if tool is None:
+        require(name not in paths and name not in digests and name not in versions,
+                f"absent host tool {name} has a reported identity")
+    else:
+        require(paths.get(name) == tool["path"] and digests.get(name) == tool["sha256"],
+                f"host tool {name} differs from captured provenance")
 require(before.get("compiler", {}).get("sha256") == got_sha
         and before.get("compiler", {}).get("path") == str(kova_path.resolve()),
         "selected compiler differs from captured provenance")
@@ -72,6 +83,8 @@ scope = provenance.get("scope")
 require(scope in ("external-tool", "snapshot-bound"), "unknown compiler provenance scope")
 require((scope == "snapshot-bound") == isinstance(provenance.get("build_receipt"), dict),
         "snapshot-bound scope requires a matching build receipt")
+if scope == "snapshot-bound":
+    validate_host_tools_identity(provenance["build_receipt"].get("inputs_before", {}))
 
 summary = doc.get("summary", {})
 for key, expected in (("total", 10), ("executed", 10), ("passed", 10), ("failed", 0)):

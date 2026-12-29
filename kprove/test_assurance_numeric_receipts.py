@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
+import time
 import unittest
 from unittest.mock import patch
 
@@ -114,6 +116,84 @@ class NumericAssuranceTests(unittest.TestCase):
         self.assertEqual(failure["status"], "INFRASTRUCTURE_ERROR")
         self.assertEqual((failure["expected_cases"], failure["actual_cases"]), (5, 0))
         self.assertEqual(success["status"], "PASS")
+
+    def test_positive_emit_inventory_is_independent_of_generated_names(self):
+        expected = oracle.R6_03_EXPECTED_TEST_NAMES
+        self.assertEqual(len(expected), 14)
+        self.assertEqual(set(expected), {"kprove_diff_generators_sanity", "kprove_diff_float_const_ordering",
+            "kprove_diff_id_finite_f32", "kprove_diff_id_finite_f64", *(
+                f"kprove_diff_ret_{typ}_{op}" for typ in ("f32", "f64")
+                for op in ("max", "min", "inf", "neg_inf", "nan")
+            )})
+        renamed = expected[:-1] + ["unrelated_passing_test"]
+        duplicate = expected[:-1] + expected[:1]
+        self.assertTrue(oracle.exact_test_inventory(expected, expected))
+        self.assertFalse(oracle.exact_test_inventory(renamed, expected))
+        self.assertFalse(oracle.exact_test_inventory(duplicate, expected))
+        # Even if the runner really executes a same-size, renamed inventory, that
+        # does not satisfy the independent expectation from the source functions.
+        output = "\n".join(f'pass src/test.kova "{name}"' for name in renamed)
+        self.assertFalse(oracle.kova_fresh_inventory_ok(oracle.kova_test_execution(output), expected))
+
+    def test_owned_descendants_are_cleaned_on_success_timeout_and_outer_term(self):
+        # The harmless descendant writes a marker only after receiving a file
+        # handshake. It also exits independently after two seconds, even if a test
+        # fails; no process outside this fixture is signalled.
+        descendant = (
+            "from pathlib import Path; import sys,time\n"
+            "root=Path(sys.argv[1]); (root/'ready').touch(); end=time.monotonic()+2\n"
+            "while time.monotonic()<end:\n"
+            " if (root/'trigger').exists(): (root/'survived').touch(); break\n"
+            " time.sleep(.01)\n"
+        )
+        parent = (
+            "from pathlib import Path; import sys,subprocess,time\n"
+            "root=Path(sys.argv[2]); subprocess.Popen([sys.executable,'-c',sys.argv[1],str(root)], "
+            "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+            "end=time.monotonic()+2\n"
+            "while not (root/'ready').exists() and time.monotonic()<end: time.sleep(.01)\n"
+            "if sys.argv[3]=='wait': time.sleep(2)\n"
+        )
+        def check_cleanup(root):
+            self.assertTrue((root / "ready").is_file(), "descendant actually started")
+            (root / "trigger").touch()
+            time.sleep(.2)
+            self.assertFalse((root / "survived").exists(), "owned descendant survived command")
+
+        for label, wait, timeout, expected_rc in (("normal", "exit", 2.0, 0), ("timeout", "wait", 0.5, 124)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cmd = [sys.executable, "-c", parent, descendant, td, wait]
+                rc, _, err, _ = oracle.run_cmd(cmd, timeout=timeout)
+                self.assertEqual(rc, expected_rc, err)
+                check_cleanup(root)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cmd = [sys.executable, "-c", parent, descendant, td, "wait"]
+            wrapper = (
+                "import assurance_numeric_oracle as o, signal, sys, json\n"
+                "signal.signal(signal.SIGTERM,o.cancel_owned_commands)\n"
+                "print(json.dumps(o.run_cmd(sys.argv[1:],timeout=3)))\n"
+            )
+            with subprocess.Popen([sys.executable, "-c", wrapper, *cmd], cwd=Path(__file__).parent,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    deadline = time.monotonic() + 2
+                    while not (root / "ready").exists() and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertTrue((root / "ready").is_file())
+                    proc.terminate()  # only this test's wrapper receives the outer signal
+                    out, err = proc.communicate(timeout=3)
+                    self.assertEqual(proc.returncode, 0, err)
+                    rc, _, reason, _ = json.loads(out)
+                    self.assertEqual(rc, 124)
+                    self.assertIn("Cancelled", reason)
+                    check_cleanup(root)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=3)
 
     def test_historical_math_observations_require_registered_cases(self):
         commit = "0cecc36e62b7f8123d49083ae846e4c4cec24e39"

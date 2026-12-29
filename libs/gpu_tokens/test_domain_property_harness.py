@@ -6,7 +6,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import test_domain_property as prop
@@ -44,6 +49,116 @@ class DomainPropertyHarnessTests(unittest.TestCase):
         self.assertIsNone(prop.parse_kova_test_counts('4 tests: 2 passed, 1 failed\n'))
         self.assertIsNone(prop.parse_kova_test_counts('4 tests: 4 passed, 0 failed, 5 cached\n'))
         self.assertIsNone(prop.parse_kova_test_counts('4 tests: 4 passed, 0 failed\n4 tests: 4 passed, 0 failed\n'))
+
+    @staticmethod
+    def _fake_kova(root: Path) -> Path:
+        """Benign local process fixture, intentionally not a Kova compiler."""
+        late = root / "late"
+        started = root / "started"
+        release = root / "release"
+        kova = root / "fake_kova"
+        child = (
+            f"from pathlib import Path; import time; Path({str(started)!r}).touch(); "
+            f"time.sleep(2); Path({str(late)!r}).touch()"
+        )
+        kova.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "if '--version' in sys.argv:\n"
+            "    print('fixture')\n"
+            "elif '--sanitize' in sys.argv:\n"
+            f"    child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            "    print('1 test: 1 passed, 0 failed', flush=True)\n"
+            "    child.wait()\n"
+            "elif '--release' in sys.argv:\n"
+            f"    Path({str(release)!r}).touch()\n"
+            "    print('1 test: 1 passed, 0 failed')\n",
+            encoding="utf-8",
+        )
+        kova.chmod(0o700)
+        return kova
+
+    @staticmethod
+    def _run_fixture(root: Path, kova: Path) -> tuple[int, dict]:
+        captured = io.StringIO()
+        receipt = root / "receipt.json"
+        with contextlib.redirect_stdout(captured):
+            rc = prop.main(["--seeds", "101", "--steps", "20", "--no-cache", "--mode-timeout", "1",
+                            "--kova", str(kova), "--json", "--evidence-out", str(receipt)])
+        doc = json.loads(captured.getvalue())
+        assert doc == json.loads(receipt.read_text())
+        return rc, doc
+
+    def test_mode_timeout_is_structured_continues_release_and_stops_owned_children(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kova = self._fake_kova(root)
+            rc, receipt = self._run_fixture(root, kova)
+            self.assertNotEqual(rc, 0)
+            self.assertTrue((root / "started").exists())
+            self.assertTrue((root / "release").exists())
+            sanitize, release = receipt["checks"]
+            self.assertEqual(sanitize["execution_status"], "timed_out")
+            self.assertEqual(sanitize["tests_unreported"], 1)
+            self.assertEqual(sanitize["tests_passed"], 0)  # partial pass line is not evidence
+            self.assertEqual(sanitize["unvalidated_cases"], 40)
+            self.assertEqual(sanitize["actual_cases"], 0)
+            self.assertEqual(release["actual_cases"], 40)
+            self.assertEqual(receipt["errors"][0]["code"], "PROPERTY_TEST_TIMEOUT")
+            self.assertEqual(receipt["summary"]["validated_oracle_steps"], 40)
+            self.assertEqual(receipt["summary"]["unvalidated_oracle_steps"], 40)
+            time.sleep(1.2)
+            self.assertFalse((root / "late").exists())
+
+    def test_outer_term_cleans_nested_owned_group_without_launching_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kova = self._fake_kova(root)
+            proc = subprocess.Popen(
+                [sys.executable, prop.__file__, "--seeds", "101", "--steps", "20", "--mode-timeout", "10",
+                 "--kova", str(kova), "--json"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not (root / "started").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((root / "started").exists())
+                proc.terminate()  # models the gate's TERM delivered to this child
+                _, stderr = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 143, stderr)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    proc.communicate(timeout=3)
+            time.sleep(2.1)
+            self.assertFalse((root / "late").exists())
+            self.assertFalse((root / "release").exists())
+
+    def test_spawn_error_is_structured_and_continues_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kova = self._fake_kova(root)
+            real_popen = subprocess.Popen
+
+            def fail_sanitize(cmd, *args, **kwargs):
+                if "--sanitize" in cmd:
+                    raise OSError("fixture spawn failure")
+                return real_popen(cmd, *args, **kwargs)
+
+            with mock.patch.object(prop.subprocess, "Popen", side_effect=fail_sanitize):
+                rc, receipt = self._run_fixture(root, kova)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse((root / "started").exists())
+            self.assertTrue((root / "release").exists())
+            sanitize, release = receipt["checks"]
+            self.assertEqual(sanitize["execution_status"], "not_started")
+            self.assertEqual(sanitize["tests_unreported"], 1)
+            self.assertEqual(sanitize["unvalidated_cases"], 40)
+            self.assertEqual(sanitize["actual_cases"], 0)
+            self.assertEqual(release["actual_cases"], 40)
+            self.assertEqual(receipt["errors"][0]["code"], "PROPERTY_TEST_EXECUTION_ERROR")
 
     @staticmethod
     def _run_native() -> tuple[int, dict]:

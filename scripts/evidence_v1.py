@@ -780,6 +780,26 @@ def has_required_queue_model(rows: Any, queue_path: str | None = None) -> bool:
     return False
 
 
+def validate_child_cache_policy(name: str, child: dict, no_cache: bool) -> list[str]:
+    errors: list[str] = []
+    child_rows = child.get("checks", [])
+    if name == "domain_property":
+        if child.get("cache_policy") != ("no_cache" if no_cache else "default"):
+            errors.append("domain property receipt does not match requested compilation cache policy")
+        if isinstance(child_rows, list):
+            for mode_row in child_rows:
+                if not isinstance(mode_row, dict):
+                    continue
+                fresh, cached = mode_row.get("fresh_cases"), mode_row.get("cached_cases")
+                if not _is_strict_int(fresh) or not _is_strict_int(cached) or fresh + cached != mode_row.get("actual_cases") or (no_cache and cached):
+                    errors.append("domain property fresh/cache coverage counts mismatch")
+    elif name == "warm_cold_matrix" and child.get("cache_policy") != "deliberate-warm-and-no-cache-comparison":
+        errors.append("matrix receipt does not identify deliberate warm vs no-cache comparison")
+    elif name == "assurance_numeric_oracle" and child.get("cache_policy") != "always-fresh-native-and-solver":
+        errors.append("numeric receipt does not identify its always-fresh native/solver policy")
+    return errors
+
+
 def _validate_gate_context(doc: dict, checks_by_id: dict, require_complete: bool) -> list[str]:
     errors: list[str] = []
     identity = doc.get("input_identity")
@@ -849,21 +869,7 @@ def _validate_gate_context(doc: dict, checks_by_id: dict, require_complete: bool
             cache_policy = doc.get("cache_policy")
             child_rows = child.get("checks", [])
             if isinstance(cache_policy, dict):
-                no_cache = cache_policy.get("no_cache_requested") is True
-                if name == "domain_property":
-                    if child.get("cache_policy") != ("no_cache" if no_cache else "default"):
-                        errors.append("domain property receipt does not match requested compilation cache policy")
-                    if isinstance(child_rows, list):
-                        for mode_row in child_rows:
-                            if not isinstance(mode_row, dict):
-                                continue
-                            fresh, cached = mode_row.get("fresh_cases"), mode_row.get("cached_cases")
-                            if not _is_strict_int(fresh) or not _is_strict_int(cached) or fresh + cached != mode_row.get("actual_cases") or (no_cache and cached):
-                                errors.append("domain property fresh/cache coverage counts mismatch")
-                elif name == "warm_cold_matrix" and child.get("cache_policy") != "deliberate-warm-and-no-cache-comparison":
-                    errors.append("matrix receipt does not identify deliberate warm vs no-cache comparison")
-                elif name == "assurance_numeric_oracle" and child.get("cache_policy") != "always-fresh-native-and-solver":
-                    errors.append("numeric receipt does not identify its always-fresh native/solver policy")
+                errors.extend(validate_child_cache_policy(name, child, cache_policy.get("no_cache_requested") is True))
             if isinstance(child_rows, list) and all(isinstance(r, dict) and _is_strict_int(r.get("expected_cases")) and _is_strict_int(r.get("actual_cases")) for r in child_rows):
                 if sum(r["expected_cases"] for r in child_rows) != row.get("expected_cases") or sum(r["actual_cases"] for r in child_rows) != row.get("actual_cases"):
                     errors.append(f"{name}: aggregate counts do not match validated child rows")
@@ -1327,6 +1333,10 @@ def _cmd_emit(args: argparse.Namespace) -> int:
     required_checks: list[str] = []
     checks: list[dict[str, Any]] = []
     merge_context: dict[str, Any] | None = None
+    context_fields = ("source_receipt", "input_identity", "assurance_profile", "abi_scope",
+                      "runner_scope", "aq_reference_rev", "cache_policy", "tool_paths")
+    merged_verdicts: list[str] = []
+    merged_validation_errors: list[str] = []
 
     for merge_path in args.merge or []:
         try:
@@ -1347,7 +1357,7 @@ def _cmd_emit(args: argparse.Namespace) -> int:
                       "source_digest": merged_source_digest, "target": merged_target}
         incompatible = [k for k, v in identities.items() if v is not None and src.get(k) != v]
         if merge_context is not None:
-            incompatible.extend(k for k in ("source_receipt", "input_identity", "assurance_profile", "abi_scope", "runner_scope") if merge_context.get(k) != src.get(k))
+            incompatible.extend(k for k in context_fields if merge_context.get(k) != src.get(k))
         for field, prior in (("tool_versions", tool_versions), ("tool_digests", tool_digests)):
             incompatible.extend(f"{field}.{k}" for k, v in src[field].items() if k in prior and prior[k] != v)
         if incompatible:
@@ -1355,6 +1365,13 @@ def _cmd_emit(args: argparse.Namespace) -> int:
             return 2
         if merge_context is None:
             merge_context = src
+        merged_verdicts.append(src["overall_status"])
+        if "validation_errors" in src:
+            diagnostics = src["validation_errors"]
+            if not isinstance(diagnostics, list) or not all(isinstance(d, str) for d in diagnostics):
+                sys.stderr.write(f"ERROR: invalid evidence validation diagnostics in {merge_path}\n")
+                return 2
+            merged_validation_errors.extend(d for d in diagnostics if d not in merged_validation_errors)
         if merged_mode is None and isinstance(src.get("mode"), str):
             merged_mode = src["mode"]
         if merged_git_sha is None and isinstance(src.get("git_sha"), str):
@@ -1469,15 +1486,22 @@ def _cmd_emit(args: argparse.Namespace) -> int:
     )
 
     if merge_context is not None:
-        for key in ("source_receipt", "input_identity", "assurance_profile", "abi_scope", "runner_scope"):
+        for key in context_fields:
             if key in merge_context:
                 doc[key] = merge_context[key]
+        # A combined receipt cannot silently promote a failed/incomplete run.
+        if merged_validation_errors or "fail" in merged_verdicts:
+            doc["overall_status"] = "fail"
+        elif "incomplete" in merged_verdicts and doc["overall_status"] == "pass":
+            doc["overall_status"] = "incomplete"
+        if merged_validation_errors:
+            doc["validation_errors"] = merged_validation_errors
     rc = 0
     if args.validate:
         res = validate_evidence(doc, expected_sha=args.expected_sha, allow_dirty=args.allow_dirty)
         if not res.ok:
             doc["overall_status"] = "fail"
-            doc["validation_errors"] = res.errors
+            doc["validation_errors"] = list(dict.fromkeys([*merged_validation_errors, *res.errors]))
             sys.stderr.write(f"EVIDENCE INVALID: {len(res.errors)} error(s)\n")
             for err in res.errors:
                 sys.stderr.write(f"  - {err}\n")

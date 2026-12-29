@@ -384,6 +384,8 @@ class TestEvidenceV1HelpersAndCLI(unittest.TestCase):
                 ("git_sha", SHA40_B), ("source_digest", SHA64_4),
                 ("dirty", True), ("target", "linux-x86_64"),
                 ("tool_digests", {**b["tool_digests"], "kova": SHA64_4}),
+                ("cache_policy", {"no_cache_requested": True}),
+                ("aq_reference_rev", SHA40_B),
             ):
                 incompatible = copy.deepcopy(b)
                 incompatible[field] = update
@@ -391,6 +393,22 @@ class TestEvidenceV1HelpersAndCLI(unittest.TestCase):
                 result = subprocess.run(cli, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0, field)
                 self.assertIn("incompatible evidence merge context", result.stderr)
+
+    def test_merge_retains_failed_diagnostics_and_verdict(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ev-merge-failed-") as td:
+            record = make_valid_evidence()
+            record.update(overall_status="fail", validation_errors=["fixture input validation failed"])
+            path = Path(td) / "failed.json"
+            path.write_text(json.dumps(record))
+            args = [sys.executable, str(SCRIPTS_DIR / "evidence_v1.py"), "emit", "--merge", str(path)]
+            result = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), record)
+            result = subprocess.run([*args, "--validate"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            merged = json.loads(result.stdout)
+            self.assertEqual(merged["overall_status"], "fail")
+            self.assertIn(record["validation_errors"][0], merged["validation_errors"])
 
     def test_cli_validate_and_emit_merge_roundtrip(self) -> None:
         ev_cli = str(SCRIPTS_DIR / "evidence_v1.py")

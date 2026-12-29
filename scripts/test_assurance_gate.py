@@ -48,6 +48,13 @@ if name == 'assurance_numeric_oracle' and mode == 'missing-receipt':
 if name == 'assurance_numeric_oracle' and mode == 'ordinary-failure':
     print('fixture failed', file=sys.stderr)
     sys.exit(1)
+if name == 'assurance_numeric_oracle' and mode == 'inner-timeout':
+    import subprocess
+    marker = os.environ['FIXTURE_CHILD_PID_FILE']
+    subprocess.Popen([sys.executable, '-c', 'import time, pathlib, sys; time.sleep(1.5); pathlib.Path(sys.argv[1]).write_text("survived")', marker],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print('fixture inner timeout', file=sys.stderr)
+    sys.exit(124)
 if name == 'assurance_numeric_oracle' and mode == 'timeout':
     # Child and grandchild share the gate-owned process group. If cleanup is
     # missing the grandchild could keep stdout/stderr open after parent exit.
@@ -130,6 +137,7 @@ class TestAssuranceGate(unittest.TestCase):
         (self.root / "specs/aq_engine_queue.qnt").write_text("// hermetic model runner fixture\n")
         (self.root / "specs/quint-manifest.tsv").write_text("aq_engine_queue.qnt\tall_invariants\t" + ",".join(sorted(ev.QUEUE_MODEL_TESTS)) + "\t2000\t25\n")
         self.env = os.environ.copy()
+        self.env["FIXTURE_CHILD_PID_FILE"] = str(self.tmp / "child.pid")
         self.env["PATH"] = str(self.root / "tools") + os.pathsep + self.env.get("PATH", "")
         for name in ("kova", "kprove", "kova_proved", "quint", "z3", "cvc5", "clang", "libtool", "nm", "aq_engine_slice", "other-kova"):
             tool = self.root / "tools" / name
@@ -183,6 +191,27 @@ class TestAssuranceGate(unittest.TestCase):
             self.assertEqual(doc["overall_status"], "fail")
             self.assertFalse(ev.validate_evidence(doc).ok)
 
+    def test_missing_receipt_fails_before_fail_fast_decision(self):
+        result, gate, doc = self.run_gate("missing-receipt", extra=["--fail-fast"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([r["name"] for r in gate["steps"]], ["quint_manifest", "assurance_numeric_oracle"])
+        step = gate["steps"][-1]
+        self.assertEqual(step["status"], "fail")
+        self.assertNotEqual(step["rc"], 0)
+        self.assertIn("missing/invalid required child evidence", step["stderr"])
+        self.assertEqual(doc["overall_status"], "fail")
+        self.assertEqual(next(r for r in doc["checks"] if r["id"] == "domain_property")["status"], "skipped")
+
+    def test_inner_timeout_cleans_owned_group_after_child_exits(self):
+        import time
+        result, gate, doc = self.run_gate("inner-timeout")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(gate["steps"]), 6)
+        self.assertIn("assurance_numeric_oracle", gate["failed_steps"])
+        # The child would have written a marker if it weren't terminated.
+        time.sleep(1.6)
+        self.assertFalse((self.tmp / "child.pid").exists(), "owned fixture process survived inner timeout")
+
     def test_timeout_keeps_independent_checks_running(self):
         result, gate, doc = self.run_gate("timeout", extra=["--assurance-timeout", "1"])
         self.assertNotEqual(result.returncode, 0)
@@ -203,6 +232,11 @@ class TestAssuranceGate(unittest.TestCase):
         self.assertEqual(gate["evidence"]["overall_status"], "fail")
         self.assertTrue(doc["validation_errors"])
         self.assertEqual(doc, gate["evidence"])
+        merged = subprocess.run([sys.executable, str(SCRIPTS / "evidence_v1.py"), "emit", "--merge", str(self.tmp / "result.json"), "--validate"], text=True, capture_output=True)
+        self.assertNotEqual(merged.returncode, 0)
+        record = json.loads(merged.stdout)
+        self.assertEqual(record["overall_status"], "fail")
+        self.assertTrue(set(doc["validation_errors"]) <= set(record["validation_errors"]))
 
     def test_no_cache_policy_is_forwarded_and_cached_model_run_rejected(self):
         good, gate, doc = self.run_gate(extra=["--no-cache"])
@@ -215,6 +249,10 @@ class TestAssuranceGate(unittest.TestCase):
         row = next(r for r in doc["checks"] if r["id"] == "quint_manifest")
         self.assertEqual(row["status"], "fail")
         self.assertEqual(row["model_receipt"]["cached_runs"], 1)
+        bad, gate, doc = self.run_gate("cached-model", extra=["--no-cache", "--fail-fast"])
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual([r["name"] for r in gate["steps"]], ["quint_manifest"])
+        self.assertEqual(gate["steps"][0]["status"], "fail")
 
     def test_selected_tool_mismatch_is_not_assurance_success(self):
         result, gate, doc = self.run_gate("different-compiler")
@@ -236,11 +274,14 @@ class TestAssuranceGate(unittest.TestCase):
         self.git_commit(aq)
         sha, dirty = ev.collect_git_metadata(aq)
         self.assertFalse(dirty)
-        result, gate, doc = self.run_gate(extra=["--aq-root", str(aq), "--aq-rev", sha])
+        result, gate, doc = self.run_gate(extra=["--aq-root", str(aq), "--aq-rev", sha, "--no-cache"])
         self.assertEqual(result.returncode, 0, gate.get("evidence_validation_error"))
         self.assertEqual(doc["abi_scope"], "cross_repo")
         self.assertEqual(doc["aq_reference_rev"], sha)
         self.assertTrue(ev.validate_evidence(doc).ok)
+        merged = subprocess.run([sys.executable, str(SCRIPTS / "evidence_v1.py"), "emit", "--merge", str(self.tmp / "result.json"), "--validate"], text=True, capture_output=True)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+        self.assertEqual(json.loads(merged.stdout), doc)
 
 
 if __name__ == "__main__":

@@ -36,8 +36,12 @@ def snapshot():
 def completed():
     snap = snapshot()
     snap["queue"][0].update(status="completed", finished_at_ms=3)
-    snap["turns"][0].update(state="completed", finished_at_ms=3)
-    snap["journal"].append(journal(3, "turn_finished", snap["turns"][0]))
+    # Mutable output/usage changed AFTER the historical turn_started snapshot.
+    # SQLite stores a Boolean as INTEGER; the journal wire representation is bool.
+    snap["turns"][0].update(state="completed", finished_at_ms=3, assistant_text="result text",
+                            summary="finished work", input_tokens=12, output_tokens=7, cost_cents=1,
+                            spend_units=123, spend_partial=1, budget_cents=100)
+    snap["journal"].append(journal(3, "turn_finished", dict(snap["turns"][0], spend_partial=True)))
     return snap
 
 
@@ -49,6 +53,35 @@ class CheckerTests(unittest.TestCase):
     def test_running_and_completed_consistent_snapshots(self):
         for snap in (snapshot(), completed()):
             replay.check_all_quint_invariants(snap, events(snap), require_sse_caught_up=True)
+
+    def test_terminal_payload_matches_all_mutable_fields(self):
+        # A self-consistent corrupted journal + SSE stream must still disagree
+        # with the actual persisted terminal result, not pass as equivalent.
+        bad_values = {"assistant_text": "wrong text", "summary": "wrong summary",
+                      "input_tokens": 13, "output_tokens": 8, "cost_cents": 2,
+                      "spend_units": 124, "spend_partial": False, "budget_cents": 101}
+        for field, value in bad_values.items():
+            with self.subTest(field=field):
+                snap = completed()
+                row = snap["journal"][-1]
+                row["payload_json"] = json.dumps(dict(json.loads(row["payload_json"]), **{field: value}))
+                with self.assertRaisesRegex(AssertionError, f"terminal {field} mismatch"):
+                    replay.check_all_quint_invariants(snap, events(snap), require_sse_caught_up=True)
+
+    def test_terminal_payload_preserves_wire_types(self):
+        # Python equates True/1 and 12.0/12. Those are different JSON wire types.
+        for field, value in (("spend_partial", 1), ("cost_cents", True), ("input_tokens", 12.0)):
+            with self.subTest(field=field):
+                snap = completed()
+                row = snap["journal"][-1]
+                row["payload_json"] = json.dumps(dict(json.loads(row["payload_json"]), **{field: value}))
+                with self.assertRaisesRegex(AssertionError, f"terminal {field} mismatch"):
+                    replay.check_all_quint_invariants(snap)
+                snap = completed()
+                sse = events(snap)
+                sse[-1]["data"] = json.dumps(dict(json.loads(sse[-1]["data"]), **{field: value}))
+                with self.assertRaisesRegex(AssertionError, "terminal payload type mismatch"):
+                    replay.check_all_quint_invariants(snap, sse, require_sse_caught_up=True)
 
     def test_linked_lifecycle_inconsistent(self):
         snap = snapshot()
@@ -112,6 +145,18 @@ class CheckerTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             replay.check_all_quint_invariants(snap, legacy_terminal_turn_ids=frozenset({"different-id"}))
         replay.check_all_quint_invariants(snap, legacy_terminal_turn_ids=frozenset({"t1"}))
+
+    def test_present_legacy_terminal_event_is_not_exempt_from_parity(self):
+        snap = completed()
+        row = snap["journal"][-1]
+        payload = json.loads(row["payload_json"])
+        row["payload_json"] = json.dumps(dict(payload, summary="wrong summary"))
+        with self.assertRaisesRegex(AssertionError, "terminal summary mismatch"):
+            replay.check_all_quint_invariants(snap, legacy_terminal_turn_ids=frozenset({"t1"}))
+        del payload["summary"]
+        row["payload_json"] = json.dumps(payload)
+        with self.assertRaisesRegex(AssertionError, "missing fields.*summary"):
+            replay.check_all_quint_invariants(snap, legacy_terminal_turn_ids=frozenset({"t1"}))
 
     def test_snapshot_uses_one_read_transaction(self):
         with tempfile.TemporaryDirectory() as tmp:

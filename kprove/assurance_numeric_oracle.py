@@ -44,10 +44,12 @@ import platform
 import random
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Optional
 
@@ -633,6 +635,49 @@ def compute_kprove_source_digest(kprove_root: Path, oracle_script: Path) -> str:
     return h.hexdigest()
 
 
+# Every command owns a fresh POSIX process group. A tiny local supervisor keeps
+# its group leader alive until cleanup (macOS can reject signals to a zombie-only
+# group). The actual tool receives its original argv, not shell interpolation.
+_command_supervisor = """
+import pathlib, subprocess, sys
+try:
+    rc = subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL)
+except OSError as exc:
+    print(f'{type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+    rc = 127
+pathlib.Path(sys.argv[1]).write_text(f'{rc}\\n', encoding='ascii')
+sys.stdin.buffer.read(1)
+"""
+_owned_group_lock = threading.RLock()
+_owned_groups: set[int] = set()
+_stopped_owned_groups: set[int] = set()
+_commands_cancelled = False
+
+
+def kill_owned_group(pid: int) -> Optional[str]:
+    if pid in _stopped_owned_groups:
+        return None  # do not re-signal a group already killed by our handler
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        return f"owned process-group cleanup failed: {exc}"
+    _stopped_owned_groups.add(pid)
+    return None
+
+
+def cancel_owned_commands(_signum: int, _frame: Any) -> None:
+    # The outer assurance runner gives its children a cooperative SIGTERM grace
+    # period. Our nested sessions are invisible to its group kill, so terminate
+    # only registered groups here and prevent any further launches.
+    global _commands_cancelled
+    _commands_cancelled = True
+    with _owned_group_lock:
+        for pid in _owned_groups:
+            kill_owned_group(pid)
+
+
 def run_cmd(
     cmd: list[str],
     *,
@@ -641,22 +686,73 @@ def run_cmd(
     env: Optional[dict[str, str]] = None,
 ) -> tuple[int, str, str, int]:
     t0 = time.monotonic()
+
+    def failure(rc: int, reason: str) -> tuple[int, str, str, int]:
+        # Never interpret partial output after a failed launch/timeout as a result.
+        return rc, "", reason, int((time.monotonic() - t0) * 1000)
+
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd) if cwd else None,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        # A partial output after a failed launch/timeout is not a result.
-        # Preserve structured failure and continue the independent checks.
-        rc = 124 if isinstance(exc, subprocess.TimeoutExpired) else 127
-        return rc, "", f"{type(exc).__name__}: {exc}", int((time.monotonic() - t0) * 1000)
-    dt_ms = int((time.monotonic() - t0) * 1000)
-    return proc.returncode, proc.stdout, proc.stderr, dt_ms
+        # File-backed capture avoids hanging on pipes retained by descendants.
+        with tempfile.TemporaryDirectory(prefix="kprove_oracle_command_") as td, \
+                tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            receipt = Path(td) / "exit-code"
+            with _owned_group_lock:
+                if _commands_cancelled:
+                    return failure(124, "Cancelled by enclosing assurance run")
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _command_supervisor, str(receipt), *cmd],
+                    cwd=str(cwd) if cwd else None, env=env, stdin=subprocess.PIPE,
+                    stdout=stdout, stderr=stderr, start_new_session=True,
+                )
+                _owned_groups.add(proc.pid)
+                # A main-thread signal may have arrived during Popen itself.
+                if _commands_cancelled:
+                    kill_owned_group(proc.pid)
+            failure_reason = None
+            cleanup_error = None
+            command_rc = None
+            try:
+                while True:
+                    if _commands_cancelled:
+                        failure_reason = "Cancelled by enclosing assurance run"
+                        break
+                    if receipt.is_file():
+                        raw = receipt.read_text(encoding="ascii")
+                        if re.fullmatch(r"-?\d+\n", raw):
+                            command_rc = int(raw)
+                            break
+                    # Inspect but do not reap the leader before group cleanup.
+                    if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                        failure_reason = "Command supervisor exited before reporting a complete result"
+                        break
+                    remaining = timeout - (time.monotonic() - t0)
+                    if remaining <= 0:
+                        failure_reason = f"TimeoutExpired: {cmd[0]} exceeded {timeout:g}s"
+                        break
+                    time.sleep(min(0.01, remaining))
+            finally:
+                # Includes successful tool exit: test-owned background children
+                # must not survive the command or its enclosing assurance step.
+                with _owned_group_lock:
+                    cleanup_error = kill_owned_group(proc.pid)
+                    _owned_groups.discard(proc.pid)
+                    _stopped_owned_groups.discard(proc.pid)
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    cleanup_error = "TimeoutExpired waiting for owned command cleanup"
+            if cleanup_error:
+                return failure(124, cleanup_error)
+            if failure_reason or _commands_cancelled or command_rc is None:
+                return failure(124, failure_reason or "Cancelled by enclosing assurance run")
+            stdout.seek(0)
+            stderr.seek(0)
+            return (command_rc, stdout.read().decode("utf-8", errors="replace"),
+                    stderr.read().decode("utf-8", errors="replace"), int((time.monotonic() - t0) * 1000))
+    except OSError as exc:
+        return failure(127, f"{type(exc).__name__}: {exc}")
 
 
 def is_infrastructure_rc(rc: int) -> bool:
@@ -698,14 +794,20 @@ def kova_test_execution(output: str) -> dict[str, Any]:
     }
 
 
+def exact_test_inventory(observed: list[str], expected_names: list[str]) -> bool:
+    return (
+        len(observed) == len(set(observed)) == len(expected_names)
+        and len(set(expected_names)) == len(expected_names)
+        and set(observed) == set(expected_names)
+    )
+
+
 def kova_fresh_inventory_ok(execution: dict[str, Any], expected_names: list[str]) -> bool:
     observed = execution["observed_names"]
     return (
         execution["cached"] == 0 and execution["fresh_failed"] == 0
         and execution["fresh_passed"] == len(expected_names)
-        and len(observed) == len(set(observed)) == len(expected_names)
-        and len(set(expected_names)) == len(expected_names)
-        and set(observed) == set(expected_names)
+        and exact_test_inventory(observed, expected_names)
     )
 
 
@@ -2900,6 +3002,11 @@ pub fn id_finite_f32(x: f32) f32 {
 }
 """
 R6_03_EXPECTED_FN_COUNT = 13
+# Expected names come from the hand-authored input, never from emitted output.
+R6_03_FUNCTION_NAMES = re.findall(r"^pub fn (\w+)\(", R6_03_FLOAT_CONTRACTS, re.MULTILINE)
+R6_03_EXPECTED_TEST_NAMES = ["kprove_diff_generators_sanity"] + [
+    f"kprove_diff_{name}" for name in R6_03_FUNCTION_NAMES
+]
 # Native Kova 0.3.1 does not expose these verifier contract constants
 # under these spellings. The historical emitter bug wrote them into tests.
 R6_03_BAD_NATIVE_TOKEN = re.compile(r"\bf(?:32|64)\.(?:MIN_POSITIVE|NEG_INF|MIN)\b")
@@ -2996,7 +3103,7 @@ def run_emit_tests_leg(
         try:
             smt_json = json.loads(smt_out.strip())
             smt_proved_n = int(smt_json.get("summary", {}).get("smt_proved", 0))
-            expected_functions = set(re.findall(r"^pub fn (\w+)\(", R6_03_FLOAT_CONTRACTS, re.MULTILINE))
+            expected_functions = set(R6_03_FUNCTION_NAMES)
             smt_rows, smt_group_errors = parse_smt_group_receipt(smt_rc, smt_out, smt_err, expected_functions)
             smt_ok = (
                 smt_rc == 0 and smt_proved_n == R6_03_EXPECTED_FN_COUNT
@@ -3066,6 +3173,9 @@ def run_emit_tests_leg(
             generated_source = out_test_path.read_text(encoding="utf-8")
             generated_test_names = re.findall(r'^test "([^"\n]+)"', generated_source, re.MULTILINE)
             invalid_native_tokens = set(R6_03_BAD_NATIVE_TOKEN.findall(generated_source))
+            if not exact_test_inventory(generated_test_names, R6_03_EXPECTED_TEST_NAMES):
+                emit_ok = False
+                emit_detail += "; emitted test names differ from source inventory"
             if invalid_native_tokens:
                 emit_ok = False
                 emit_detail += "; unsupported native float constants in generated source: " + ", ".join(sorted(invalid_native_tokens))
@@ -3114,8 +3224,9 @@ def run_emit_tests_leg(
                 and p_n is not None
                 and p_n == expected_min_tests
                 and f_n == 0
-                and len(generated_test_names) == expected_min_tests
-                and kova_fresh_inventory_ok(execution_by_mode[mode], generated_test_names)
+                and len(R6_03_EXPECTED_TEST_NAMES) == expected_min_tests
+                and exact_test_inventory(generated_test_names, R6_03_EXPECTED_TEST_NAMES)
+                and kova_fresh_inventory_ok(execution_by_mode[mode], R6_03_EXPECTED_TEST_NAMES)
             )
             historical_r6_03_diagnostics[mode] = r6_03_native_compile_diagnostics(
                 rc, comb, out_test_path.name, invalid_native_tokens
@@ -3149,6 +3260,8 @@ def run_emit_tests_leg(
         "sanitize_passed": san_passed,
         "release_passed": rel_passed,
         "generated_sha256": generated_sha256,
+        "expected_generated_test_names": R6_03_EXPECTED_TEST_NAMES,
+        "generated_test_names": generated_test_names,
         "native_execution": execution_by_mode,
         "invalid_native_tokens": sorted(invalid_native_tokens),
         "emitter_inventory": emitter_inventory,
@@ -4009,4 +4122,6 @@ def _finalize_output(
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, cancel_owned_commands)
+    signal.signal(signal.SIGINT, cancel_owned_commands)
     raise SystemExit(main(sys.argv[1:]))
