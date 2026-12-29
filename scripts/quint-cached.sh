@@ -9,7 +9,7 @@
 #     [--test=<NAME>...] [--test-match=<REGEX>] [--backend=...] [--n-threads=...] <spec.qnt>
 set -euo pipefail
 
-CACHE_SCHEMA="quint-cache-v3"
+CACHE_SCHEMA="quint-cache-v4"
 NO_CACHE=0
 MAX_SAMPLES="2000"
 MAX_STEPS="20"
@@ -444,6 +444,44 @@ if [[ -z "$QUINT_VERSION" ]]; then
   QUINT_VERSION="unknown"
 fi
 
+# Quint 0.35.0's Rust runner starts each selected test independently with the
+# same explicit seed and sample budget. Its TypeScript runner shares an RNG
+# across selected tests instead. Batch only the audited Rust dispatch; retain
+# separate exact-match invocations for TypeScript and unknown versions/backends.
+BATCH_NAMED_TESTS=0
+if [[ "$QUINT_VERSION" == "0.35.0" && ( -z "$BACKEND" || "$BACKEND" == rust ) ]]; then
+  BATCH_NAMED_TESTS=1
+fi
+
+# Validate the complete inventory before any cache lookup, including duplicate
+# requested names on the separate-test fallback. Generate the literal selectors
+# in a single process even when dispatching separate tests.
+NAMED_TEST_MATCHES=""
+if (( ${#TESTS[@]} > 0 )); then
+  NAMED_TEST_MATCHES="$(python3 - "$BATCH_NAMED_TESTS" "${TESTS[@]}" <<'PYREGEX'
+import re, sys
+batch = sys.argv[1] == "1"
+names = sys.argv[2:]
+if not names or not all(names) or len(set(names)) != len(names):
+    print("ERROR: duplicate or empty named-test inventory", file=sys.stderr)
+    sys.exit(2)
+# Named tests are identifiers, not multiline expressions. Reject line breaks
+# before the legacy newline-delimited cache-key input is constructed.
+if any("\n" in name or "\r" in name for name in names):
+    print("ERROR: named test must be a single line", file=sys.stderr)
+    sys.exit(2)
+# The explicit anchors and escaped literals are important: --match otherwise
+# accepts arbitrary regexes and may accidentally select a different test.
+escaped = [re.escape(name) for name in names]
+if batch and len(escaped) > 1:
+    print("^(?:" + "|".join(escaped) + ")$")
+else:
+    for name in escaped:
+        print("^" + name + "$")
+PYREGEX
+)" || exit $?
+fi
+
 now_ms() {
   python3 -c 'import time; print(int(time.monotonic() * 1000))'
 }
@@ -457,7 +495,7 @@ if (( ${#TESTS[@]} > 0 )); then
   TESTS_JOINED="$(printf '%s\n' "${TESTS[@]}")"
 fi
 
-# Compute content-addressed SHA-256 (quint-cache-v3) over schema, quint version,
+# Compute content-addressed SHA-256 (quint-cache-v4) over schema, quint version,
 # explicit & effective main module identity (R3-011), subcommands, flags, effective seed (R4-019),
 # invariants, named tests, spec bytes, and all recursively resolved imported `.qnt` files using
 # Quint's exact `.qnt` import resolution rule (R3-012).
@@ -921,10 +959,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-escape_regex() {
-  python3 -c 'import re, sys; print(re.escape(sys.argv[1]))' "$1"
-}
-
 verify_run_output() {
   local log_path="$1"
   local label="$2"
@@ -961,12 +995,13 @@ PY
 verify_test_json() {
   local json_path="$1"
   local log_path="$2"
-  local expected_name="$3"
-  local quint_rc="$4"
-  python3 - "$json_path" "$log_path" "$expected_name" "$quint_rc" <<'PY'
+  local quint_rc="$3"
+  shift 3
+  python3 - "$json_path" "$log_path" "$quint_rc" "$@" <<'PY'
 import json, pathlib, re, sys
 
-json_path, log_path, expected_name, rc_s = sys.argv[1:5]
+json_path, log_path, rc_s = sys.argv[1:4]
+expected_names = sys.argv[4:]
 quint_rc = int(rc_s)
 raw_log = pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace") if pathlib.Path(log_path).exists() else ""
 clean_log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw_log)
@@ -993,16 +1028,20 @@ if not isinstance(data, dict) or data.get("stage") != "testing":
     print(f"ERROR: missing or invalid quint test result JSON (expected stage='testing')", file=sys.stderr)
     sys.exit(1)
 
-passed = data.get("passed") or []
-failed = data.get("failed") or []
-ignored = data.get("ignored") or []
+passed = data.get("passed")
+failed = data.get("failed")
+ignored = data.get("ignored")
 
-if not isinstance(passed, list) or not isinstance(failed, list) or not isinstance(ignored, list):
+if not all(isinstance(items, list) and all(isinstance(name, str) and name for name in items)
+           for items in (passed, failed, ignored)):
     print("ERROR: malformed passed/failed/ignored lists in quint test JSON", file=sys.stderr)
     sys.exit(1)
 
 if len(failed) > 0:
     print(f"ERROR: quint test reported failed test(s): {failed}", file=sys.stderr)
+    sys.exit(1)
+if "errors" in data and data["errors"] != []:
+    print(f"ERROR: quint test reported errors: {data['errors']}", file=sys.stderr)
     sys.exit(1)
 
 # R3-023: Never accept or cache ignored/skipped tests as gate passes.
@@ -1014,11 +1053,29 @@ if len(passed) < 1:
     print("ERROR: quint test executed zero passing tests (refusing to pass or cache)", file=sys.stderr)
     sys.exit(1)
 
-if expected_name:
-    if passed != [expected_name]:
-        print(f"ERROR: expected exact test '{expected_name}' to execute and pass, got passed={passed}", file=sys.stderr)
-        sys.exit(1)
+if len(set(passed)) != len(passed):
+    print(f"ERROR: duplicate passing test names in quint test JSON: {passed}", file=sys.stderr)
+    sys.exit(1)
+
+if expected_names and (len(passed) != len(expected_names) or set(passed) != set(expected_names)):
+    print(f"ERROR: expected exact tests {expected_names} to execute and pass, got passed={passed}", file=sys.stderr)
+    sys.exit(1)
 PY
+}
+
+# Use one isolated result/log per invocation, preserving the existing failure
+# diagnostics and never producing a success receipt from a partial inventory.
+run_test_step() {
+  local match="$1"
+  shift
+  local step_log step_json step_rc
+  step_idx=$((step_idx + 1))
+  step_log="$STEP_DIR/test_${step_idx}.log"
+  step_json="$STEP_DIR/test_${step_idx}.json"
+  "$QUINT_BIN" test "${TEST_ARGS[@]}" "--match=${match}" "--out=${step_json}" "$SPEC_FILE" >"$step_log" 2>&1
+  step_rc=$?
+  cat "$step_log"
+  verify_test_json "$step_json" "$step_log" "$step_rc" "$@"
 }
 
 run_quint_once() {
@@ -1053,25 +1110,24 @@ run_quint_once() {
       verify_run_output "$step_log" "allow-no-invariant" || exit 1
     fi
     if (( ${#TESTS[@]} > 0 )); then
-      for tst in "${TESTS[@]}"; do
-        step_idx=$((step_idx + 1))
-        step_log="$STEP_DIR/test_${step_idx}.log"
-        step_json="$STEP_DIR/test_${step_idx}.json"
-        tst_re="$(escape_regex "$tst")"
-        "$QUINT_BIN" test "${TEST_ARGS[@]}" "--match=^${tst_re}$" "--out=${step_json}" "$SPEC_FILE" >"$step_log" 2>&1
-        step_rc=$?
-        cat "$step_log"
-        verify_test_json "$step_json" "$step_log" "$tst" "$step_rc" || exit $?
-      done
+      if [[ "$BATCH_NAMED_TESTS" -eq 1 ]]; then
+        run_test_step "$NAMED_TEST_MATCHES" "${TESTS[@]}" || exit $?
+      else
+        declare -a named_regexes=()
+        while IFS= read -r tst_re; do
+          named_regexes+=("$tst_re")
+        done <<< "$NAMED_TEST_MATCHES"
+        if [[ "${#named_regexes[@]}" -ne "${#TESTS[@]}" ]]; then
+          echo "ERROR: incomplete named-test dispatch" >&2
+          exit 1
+        fi
+        for ((named_index=0; named_index<${#TESTS[@]}; named_index++)); do
+          run_test_step "${named_regexes[$named_index]}" "${TESTS[$named_index]}" || exit $?
+        done
+      fi
     fi
     if [[ -n "$TEST_MATCH" ]]; then
-      step_idx=$((step_idx + 1))
-      step_log="$STEP_DIR/test_match_${step_idx}.log"
-      step_json="$STEP_DIR/test_match_${step_idx}.json"
-      "$QUINT_BIN" test "${TEST_ARGS[@]}" "--match=${TEST_MATCH}" "--out=${step_json}" "$SPEC_FILE" >"$step_log" 2>&1
-      step_rc=$?
-      cat "$step_log"
-      verify_test_json "$step_json" "$step_log" "" "$step_rc" || exit $?
+      run_test_step "$TEST_MATCH" || exit $?
     fi
   ) >"$OUT_LOG" 2>&1
   rc=$?
