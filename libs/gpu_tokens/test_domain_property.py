@@ -2,15 +2,18 @@
 """Randomized multi-domain property test for libs/gpu_tokens and libs/slot_arena.
 
 Generates an isolated Kova test package in mktemp -d importing both `gpu_tokens`
-and `slot_arena`, explicitly mixes explicit manual domains (`with_domain(1)`,
-`with_domain(2)`) with 4 independent automatic `new_unique()` instances (12 rings
-across 6 disjoint domains + 12 slot tables across 6 disjoint domains) across
-deterministic randomized operation traces, verifies 0 domain_id collisions and
-100% cross-domain handle/receipt rejection between explicit and automatic
-allocators, checks EVERY step against an independent Python reference oracle, and
-runs the compiled harness under BOTH `kova test --sanitize` and `kova test --release`.
+and `slot_arena`, mixing two explicit manual domains (`with_domain(1)`,
+`with_domain(2)`) with four automatic `new_unique()` instances per library.
+The 12 rings and 12 slot tables execute deterministic randomized operation traces;
+within each library, the harness checks pairwise namespace disjointness and sampled
+cross-domain rejection, comparing every transition against an independent Python
+reference oracle under both `kova test --sanitize` and `kova test --release`.
 
-Supports --seeds, --steps, --json, and --evidence-out=<path> (`kova-evidence-v1`).
+Scope: sequential CPU-model transitions. Concurrent allocation, duplicate manual
+IDs, direct state constructors, cross-library ID uniqueness and live GPU execution
+are not covered by this harness.
+
+Supports --seeds, --steps, --mode-timeout, --json, and --evidence-out=<path> (`kova-evidence-v1`).
 """
 
 from __future__ import annotations
@@ -20,11 +23,13 @@ import dataclasses
 import datetime
 import hashlib
 import json
+import math
 import os
 import platform
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,6 +42,7 @@ SCHEMA_EVIDENCE = "kova-evidence-v1"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 DEFAULT_SEEDS = [101, 2026, 4242, 99991]
 DEFAULT_STEPS_PER_DOMAIN = 250  # 250 GPU steps + 250 slot_arena steps = 500 steps/seed
+DEFAULT_MODE_TIMEOUT = 120.0
 NUM_EXPLICIT_ALLOCATORS = 2  # with_domain(1), with_domain(2)
 NUM_AUTO_ALLOCATORS = 4  # 4x new_unique()
 NUM_ALLOCATORS = NUM_EXPLICIT_ALLOCATORS + NUM_AUTO_ALLOCATORS  # 6 disjoint domains (2 explicit + 4 auto)
@@ -85,6 +91,13 @@ def pack_slot_gens(gens: list[int]) -> int:
         val += g * mult
         mult *= 1000
     return val
+
+
+def pack_slot_links(links: list[int]) -> int:
+    """Lossless packing: six radix-7 digits, with 6 representing SLOT_NONE."""
+    if len(links) != SLOT_CAP or any(link != SLOT_NONE and not 0 <= link < SLOT_CAP for link in links):
+        raise ValueError(f"invalid slot oracle links: {links!r}")
+    return sum((SLOT_CAP if link == SLOT_NONE else link) * (SLOT_CAP + 1) ** i for i, link in enumerate(links))
 
 
 @dataclasses.dataclass
@@ -765,6 +778,7 @@ def generate_slot_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], di
                 "exp_free_head": tbl.free_head,
                 "exp_occ_mask": tbl.occ_mask(),
                 "exp_gen_packed": tbl.gen_packed(),
+                "exp_next_packed": pack_slot_links(tbl.next_free),
             }
         )
 
@@ -854,6 +868,22 @@ def emit_kova_harness(
         "        + u64(gens[4]) * 1000000000000",
         "        + u64(gens[5]) * 1000000000000000",
         "    )",
+        "}",
+        "",
+        "fn expect_slot_links(links: []u32, expected: u64) {",
+        "    var remaining: u64 = expected",
+        "    var i: usize = 0",
+        "    for i < 6 {",
+        "        let digit: u32 = u32(remaining % 7)",
+        "        if digit == 6 {",
+        "            testing::expect(links[i] == 4294967295)",
+        "        } else {",
+        "            testing::expect(links[i] == digit)",
+        "        }",
+        "        remaining = remaining / 7",
+        "        i += 1",
+        "    }",
+        "    testing::expect(remaining == 0)",
         "}",
         "",
         "fn run_gpu_property(",
@@ -1111,6 +1141,7 @@ def emit_kova_harness(
         "    exp_free_head: []u32,",
         "    exp_occ_mask: []u8,",
         "    exp_gen_packed: []u64,",
+        "    exp_next_packed: []u64,",
         ") !slot_arena::SlotError {",
         "    // R1-12 namespace boundary guards: explicit with_domain accepts only [1 ..< AUTO_DOMAIN_BIT].",
         "    testing::expect(slot_arena::AUTO_DOMAIN_BIT == 9223372036854775808)",
@@ -1176,6 +1207,7 @@ def emit_kova_harness(
         "        let head: u32 = tables[ti]->init_slot_table(mut gens[lo..<hi], mut occ[lo..<hi], mut nxt[lo..<hi])",
         "        testing::expect(head == 0 && tables[ti].epoch == 1 && tables[ti].live_count == 0)",
         "        testing::expect(tables[ti].domain_id == sdoms[ti / 2] && tables[ti].owner_id == expected_owner_ids[ti])",
+        f"        expect_slot_links(nxt[lo..<hi], {pack_slot_links([1, 2, 3, 4, 5, SLOT_NONE])})",
         "        ti += 1",
         "    }",
         "",
@@ -1246,6 +1278,7 @@ def emit_kova_harness(
         "        testing::expect(tables[t].free_head == exp_free_head[step])",
         "        testing::expect(slot_occ_mask(occ[lo..<hi]) == exp_occ_mask[step])",
         "        testing::expect(pack_six_gens(gens[lo..<hi]) == exp_gen_packed[step])",
+        "        expect_slot_links(nxt[lo..<hi], exp_next_packed[step])",
         "        step += 1",
         "    }",
         "}",
@@ -1306,6 +1339,7 @@ def emit_kova_harness(
         lines.append(fmt_kova_array("s_exp_fh", "u32", [s["exp_free_head"] for s in slot_trace]))
         lines.append(fmt_kova_array("s_exp_occ", "u8", [s["exp_occ_mask"] for s in slot_trace]))
         lines.append(fmt_kova_array("s_exp_gpk", "u64", [s["exp_gen_packed"] for s in slot_trace]))
+        lines.append(fmt_kova_array("s_exp_npk", "u64", [s["exp_next_packed"] for s in slot_trace]))
         lines.extend(
             [
                 "    try run_slot_property(",
@@ -1320,6 +1354,7 @@ def emit_kova_harness(
                 "        s_exp_fh[0..],",
                 "        s_exp_occ[0..],",
                 "        s_exp_gpk[0..],",
+                "        s_exp_npk[0..],",
                 "    )",
                 "}",
                 "",
@@ -1411,13 +1446,15 @@ def compute_libs_source_digest(dirs: list[Path]) -> str:
     return h.hexdigest()
 
 
-def probe_tool_metadata(kova_bin: str) -> tuple[dict[str, str], dict[str, str], str]:
+def probe_tool_metadata(kova_bin: str) -> tuple[dict[str, str], dict[str, str], dict[str, str], str]:
     versions: dict[str, str] = {}
     digests: dict[str, str] = {}
+    paths: dict[str, str] = {}
     kp = Path(kova_bin)
     real_kp = kp.resolve()
     kova_sha = sha256_file(real_kp)
     digests["kova"] = kova_sha
+    paths["kova"] = str(real_kp)
     kova_ver = f"kova-sha256:{kova_sha[:12]}"
     try:
         proc = subprocess.run(
@@ -1442,7 +1479,8 @@ def probe_tool_metadata(kova_bin: str) -> tuple[dict[str, str], dict[str, str], 
     if py_path.is_file():
         digests["python3"] = sha256_file(py_path)
         versions["python3"] = f"Python {platform.python_version()}"
-    return versions, digests, kova_sha
+        paths["python3"] = str(py_path)
+    return versions, digests, paths, kova_sha
 
 
 def write_evidence_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -1452,11 +1490,93 @@ def write_evidence_atomic(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def parse_kova_test_counts(output: str) -> tuple[int, int]:
-    m = re.search(r"(\d+)\s+tests?:\s+(\d+)\s+passed,\s+(\d+)\s+failed", output)
-    if not m:
-        return 0, 0
-    return int(m.group(2)), int(m.group(3))
+def parse_kova_test_counts(output: str) -> tuple[int, int, int, int] | None:
+    # Kova reports cached successful tests in the same pass count. Require
+    # exactly one anchored summary and preserve the cached/fresh distinction.
+    matches = re.findall(r"^(\d+) tests?: (\d+) passed, (\d+) failed(?:, (\d+) cached)?\s*$", output, re.M)
+    if len(matches) != 1:
+        return None
+    total, passed, failed, cached = (int(value or 0) for value in matches[0])
+    if passed + failed != total or cached > passed:
+        return None
+    return total, passed, failed, cached
+
+
+def run_test_mode(cmd: list[str], cwd: Path, timeout: float) -> tuple[int, str, str, str]:
+    """Bound one mode to an owned process group, including on outer-gate cancellation."""
+    proc: subprocess.Popen[str] | None = None
+    interrupted: int | None = None
+    stopping = False
+
+    def on_interrupt(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = signum
+        # If interrupted during Popen, defer until the group ID is available.
+        if proc is not None and not stopping:
+            raise SystemExit(128 + signum)
+
+    def as_text(value: str | bytes | None) -> str:
+        return value.decode(errors="replace") if isinstance(value, bytes) else (value or "")
+
+    def stop_owned_group() -> tuple[str, str]:
+        nonlocal stopping
+        stopping = True
+        assert proc is not None
+        # No poll/wait before signalling: a live/unreaped group leader reserves
+        # its process ID. Never signal an already reaped or unrelated group.
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            return proc.communicate(timeout=1)
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            # Never wait without a bound, including on a broken/retained pipe.
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            stdout = as_text(getattr(exc, "stdout", None))
+            stderr = as_text(getattr(exc, "stderr", None))
+            return stdout, stderr + "\n" + str(exc)
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        for sig in handlers:
+            signal.signal(sig, on_interrupt)
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted)
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, errors="replace", start_new_session=True)
+            if interrupted is not None:
+                raise SystemExit(128 + interrupted)
+            stdout, stderr = proc.communicate(timeout=timeout)
+            result = (proc.returncode, stdout, stderr, "completed")
+        except subprocess.TimeoutExpired:
+            stdout, stderr = stop_owned_group()
+            result = (124, stdout, stderr, "timed_out")
+        except OSError as exc:
+            stdout, stderr = stop_owned_group() if proc is not None else ("", "")
+            result = (127, stdout, stderr + "\n" + str(exc), "process_error" if proc is not None else "not_started")
+        except BaseException:
+            if proc is not None:
+                stop_owned_group()
+            raise
+    finally:
+        for sig, old_handler in handlers.items():
+            signal.signal(sig, old_handler)
+    if interrupted is not None:
+        # Outer cancellation is not a local failure: stop launching work.
+        raise SystemExit(128 + interrupted)
+    return result
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1486,6 +1606,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable kova-evidence-v1 JSON report to stdout",
     )
+    p.add_argument("--no-cache", action="store_true", help="Force both Kova test modes to execute without cached test results")
+    p.add_argument("--mode-timeout", type=float, default=DEFAULT_MODE_TIMEOUT,
+                   help="Timeout in seconds for each test mode independently (default: 120)")
     p.add_argument(
         "--evidence-out",
         type=Path,
@@ -1497,13 +1620,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.mode_timeout) or not 0 < args.mode_timeout <= 86400:
+        parser.error("--mode-timeout must be a finite number in (0, 86400] seconds")
 
     gpu_lib_dir = Path(__file__).resolve().parent
     lang_root = gpu_lib_dir.parent.parent
     slot_lib_dir = lang_root / "libs" / "slot_arena"
 
-    kova_bin = args.kova or os.environ.get("KOVA_BIN") or shutil.which("kova") or ""
+    selected_kova = args.kova or os.environ.get("KOVA_BIN") or shutil.which("kova") or ""
+    kova_bin = os.path.abspath(shutil.which(selected_kova) or selected_kova) if selected_kova else ""
     if not kova_bin or not os.access(kova_bin, os.X_OK):
         msg = f"kova executable not found or not executable: {kova_bin!r}"
         if args.json:
@@ -1534,13 +1661,14 @@ def main(argv: list[str] | None = None) -> int:
 
     harness_code = emit_kova_harness(seed_traces)
     harness_sha256 = hashlib.sha256(harness_code.encode("utf-8")).hexdigest()
-    tool_versions, tool_digests, kova_sha256 = probe_tool_metadata(kova_bin)
+    tool_versions, tool_digests, tool_paths, kova_sha256 = probe_tool_metadata(kova_bin)
     git_sha, dirty = collect_git_metadata(lang_root)
     source_digest = compute_libs_source_digest([gpu_lib_dir, slot_lib_dir])
 
     mode_runs: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     expected_steps_per_mode = len(seeds) * args.steps * 2
+    cache_policy = "no_cache" if args.no_cache else "default"
     required_checks = ["domain_property_sanitize", "domain_property_release"]
 
     with tempfile.TemporaryDirectory(prefix="kova_domain_prop.") as td:
@@ -1560,36 +1688,55 @@ def main(argv: list[str] | None = None) -> int:
 
         for mode_name, flag in (("sanitize", "--sanitize"), ("release", "--release")):
             mt0 = time.perf_counter()
-            proc = subprocess.run(
-                [kova_bin, "test", flag],
-                cwd=pkg_dir,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            cmd = [kova_bin, "test", flag] + (["--no-cache"] if args.no_cache else [])
+            rc, stdout, stderr, execution_status = run_test_mode(cmd, pkg_dir, args.mode_timeout)
             mdt = round((time.perf_counter() - mt0) * 1000.0, 2)
-            combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-            passed_cnt, failed_cnt = parse_kova_test_counts(combined)
-            mode_ok = proc.returncode == 0 and passed_cnt == len(seeds) and failed_cnt == 0
+            combined = (stdout or "") + ("\n" + stderr if stderr else "")
+            # A partial summary on timeout or I/O failure is not completion
+            # evidence, even if it happens to contain all passing tests.
+            counts = parse_kova_test_counts(combined) if execution_status == "completed" else None
+            total_cnt, passed_cnt, failed_cnt, cached_cnt = counts or (0, 0, 0, 0)
+            mode_ok = (
+                counts is not None and rc == 0
+                and total_cnt == passed_cnt == len(seeds) and failed_cnt == 0
+                and (not args.no_cache or cached_cnt == 0)
+            )
             cid = f"domain_property_{mode_name}"
             diags: list[str] = []
-            if not mode_ok:
+            error_code = "PROPERTY_TEST_FAILED"
+            if execution_status == "timed_out":
+                error_code = "PROPERTY_TEST_TIMEOUT"
+                diags.append(f"kova test {flag} exceeded {args.mode_timeout:g}s timeout; owned group terminated")
+            elif execution_status != "completed":
+                error_code = "PROPERTY_TEST_EXECUTION_ERROR"
+                diags.append(f"kova test {flag} {execution_status}: {stderr.strip()}")
+            elif not mode_ok:
                 diags.append(
-                    f"kova test {flag} failed (rc={proc.returncode}, passed={passed_cnt}/{len(seeds)})"
+                    f"kova test {flag} failed (rc={rc}, summary={counts}, expected={len(seeds)}, cache_policy={cache_policy})"
                 )
             mode_runs.append(
                 {
                     "id": cid,
                     "mode": mode_name,
                     "flag": flag,
+                    "cmd": cmd,
+                    "cache_policy": cache_policy,
                     "status": "pass" if mode_ok else "fail",
                     "ok": mode_ok,
-                    "exit_code": proc.returncode,
+                    "exit_code": rc,
+                    "execution_status": execution_status,
+                    "timeout_seconds": args.mode_timeout,
                     "tests_passed": passed_cnt,
                     "tests_failed": failed_cnt,
+                    "tests_cached": cached_cnt,
+                    "tests_fresh": passed_cnt - cached_cnt,
+                    "tests_unreported": max(0, len(seeds) - total_cnt),
                     "expected_tests": len(seeds),
                     "expected_cases": expected_steps_per_mode,
                     "actual_cases": expected_steps_per_mode if mode_ok else 0,
+                    "unvalidated_cases": 0 if mode_ok else expected_steps_per_mode,
+                    "fresh_cases": (passed_cnt - cached_cnt) * args.steps * 2 if mode_ok else 0,
+                    "cached_cases": cached_cnt * args.steps * 2 if mode_ok else 0,
                     "oracle": "independent-python-reference-oracle (gpu_tokens + slot_arena)",
                     "requires_binary": True,
                     "requires_artifact": True,
@@ -1603,7 +1750,7 @@ def main(argv: list[str] | None = None) -> int:
                 errors.append(
                     {
                         "surface": cid,
-                        "code": "PROPERTY_TEST_FAILED",
+                        "code": error_code,
                         "message": diags[0],
                         "output_tail": combined[-2000:],
                     }
@@ -1624,6 +1771,8 @@ def main(argv: list[str] | None = None) -> int:
         "target": detect_target(),
         "tool_versions": tool_versions,
         "tool_digests": tool_digests,
+        "tool_paths": tool_paths,
+        "cache_policy": cache_policy,
         "required_checks": required_checks,
         "checks": mode_runs,
         "overall_status": overall_status,
@@ -1639,6 +1788,7 @@ def main(argv: list[str] | None = None) -> int:
             "kova_bin": kova_bin,
             "seeds": seeds,
             "steps_per_domain_per_seed": args.steps,
+            "mode_timeout_seconds": args.mode_timeout,
             "harness_sha256": harness_sha256,
         },
         "summary": {
@@ -1650,14 +1800,28 @@ def main(argv: list[str] | None = None) -> int:
             "owner_allocators_per_seed": NUM_ALLOCATORS,
             "slot_tables_per_seed": NUM_TABLES,
             "auto_domain_bit": AUTO_DOMAIN_BIT,
-            "domain_id_collisions": 0,
-            "gpu_steps_per_mode": total_gpu_steps,
-            "slot_steps_per_mode": total_slot_steps,
-            "total_oracle_checked_steps": (total_gpu_steps + total_slot_steps) * len(mode_runs),
+            # Pairwise collision assertions run inside each seed/mode, not as a
+            # separate statistical measurement. No complete observation on failure.
+            "domain_id_collisions": 0 if ok else None,
+            "planned_gpu_steps_per_mode": total_gpu_steps,
+            "planned_slot_steps_per_mode": total_slot_steps,
+            "planned_total_oracle_steps": (total_gpu_steps + total_slot_steps) * len(required_checks),
+            "validated_oracle_steps": sum(r["actual_cases"] for r in mode_runs),
+            "unvalidated_oracle_steps": sum(r["unvalidated_cases"] for r in mode_runs),
+            "total_oracle_checked_steps": sum(r["fresh_cases"] for r in mode_runs),
+            "cached_oracle_steps": sum(r["cached_cases"] for r in mode_runs),
             "modes_passed": sum(1 for r in mode_runs if r["ok"]),
             "modes_total": len(mode_runs),
+            "operation_breakdown_scope": "planned_trace_per_mode",
             "gpu_op_breakdown": agg_gpu_stats,
             "slot_op_breakdown": agg_slot_stats,
+        },
+        "scope": {
+            "allocation": "mixed_explicit_automatic",
+            "domain_id_uniqueness": "per_library_sampled_allocators",
+            "execution": "sequential_cpu_model",
+            "not_checked": ["concurrent_allocator_calls", "duplicate_explicit_manual_ids", "direct_state_constructors",
+                            "cross_library_domain_id_uniqueness", "live_gpu"],
         },
         "errors": errors,
     }
@@ -1672,7 +1836,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"{status_word} [domain-property]: {len(seeds)} seeds x "
             f"({args.steps} gpu + {args.steps} slot) steps across 2 modes "
-            f"({evidence['summary']['total_oracle_checked_steps']} oracle-checked transitions, "
+            f"({evidence['summary']['total_oracle_checked_steps']} fresh oracle-checked transitions, "
+            f"{evidence['summary']['cached_oracle_steps']} cached transitions, "
             f"{elapsed_ms:.1f} ms)"
         )
         for run in mode_runs:

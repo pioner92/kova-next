@@ -15,11 +15,9 @@ Three-way conformance verification (in isolated auto-cleaned temp dirs):
      oracle-validated true properties (must be PROVED) AND oracle-witnessed false properties
      (concrete counterexamples verified by Python oracle first; must be REFUTED, never PROVED)
      spanning R1-01, R1-03, R3-01, R3-02, R4-03, R6-03 constants, and checked integers.
-  3. kprove --emit-tests Conformance (R6-03, R7-05, R8-06): emits property tests for all
-     scalar float constants (MAX, MIN, MIN_POSITIVE, EPSILON, INF, NEG_INF, NAN) and
-     predicates (.is_finite(), .is_nan(), .is_infinite()), optional/nullable `?f64`/`?f32`
-     equality & predicates (R7-05 / R6-03 partial), and hygienic collision-free float helper
-     emission (R8-06), asserts 0 silent drops, and runs generated .test.kova under BOTH
+  3. kprove --emit-tests Conformance (R6-03, R7-05, R8-06): checks scalar and optional
+     IEEE float contracts, hygienic collision-free float helpers, exact emitted source-function
+     inventory, and a negative property witness. All generated tests run fresh under BOTH
      `kova test --sanitize` AND `kova test --release`.
 
 Optional `--verify-historical` mode builds archived historical revisions (e.g. 0cecc36 and
@@ -46,10 +44,12 @@ import platform
 import random
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Optional
 
@@ -539,8 +539,10 @@ def checked_int_op(spec: IntSpec, op: str, a: int, b: Optional[int] = None) -> t
     if op == "%":
         if b == 0:
             return (False, None, "rem-zero")
-        if spec.signed and a == spec.min_val and b == -1:
-            return (False, None, "rem-overflow")
+        # Kova 0.3.1 computes the exact signed remainder, not a checked
+        # quotient followed by subtraction. MIN % -1 is zero and fits even
+        # where MIN / -1 would overflow (pinned checker/fold.kova:202-207,
+        # core/scalar.kova:262-266). The same distinction is tested natively.
         return (True, trunc_rem(a, b), "ok")
     if op == "+%":
         return (True, spec.wrap(a + b), "ok")
@@ -633,6 +635,49 @@ def compute_kprove_source_digest(kprove_root: Path, oracle_script: Path) -> str:
     return h.hexdigest()
 
 
+# Every command owns a fresh POSIX process group. A tiny local supervisor keeps
+# its group leader alive until cleanup (macOS can reject signals to a zombie-only
+# group). The actual tool receives its original argv, not shell interpolation.
+_command_supervisor = """
+import pathlib, subprocess, sys
+try:
+    rc = subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL)
+except OSError as exc:
+    print(f'{type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+    rc = 127
+pathlib.Path(sys.argv[1]).write_text(f'{rc}\\n', encoding='ascii')
+sys.stdin.buffer.read(1)
+"""
+_owned_group_lock = threading.RLock()
+_owned_groups: set[int] = set()
+_stopped_owned_groups: set[int] = set()
+_commands_cancelled = False
+
+
+def kill_owned_group(pid: int) -> Optional[str]:
+    if pid in _stopped_owned_groups:
+        return None  # do not re-signal a group already killed by our handler
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        return f"owned process-group cleanup failed: {exc}"
+    _stopped_owned_groups.add(pid)
+    return None
+
+
+def cancel_owned_commands(_signum: int, _frame: Any) -> None:
+    # The outer assurance runner gives its children a cooperative SIGTERM grace
+    # period. Our nested sessions are invisible to its group kill, so terminate
+    # only registered groups here and prevent any further launches.
+    global _commands_cancelled
+    _commands_cancelled = True
+    with _owned_group_lock:
+        for pid in _owned_groups:
+            kill_owned_group(pid)
+
+
 def run_cmd(
     cmd: list[str],
     *,
@@ -641,16 +686,93 @@ def run_cmd(
     env: Optional[dict[str, str]] = None,
 ) -> tuple[int, str, str, int]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    dt_ms = int((time.monotonic() - t0) * 1000)
-    return proc.returncode, proc.stdout, proc.stderr, dt_ms
+
+    def failure(rc: int, reason: str) -> tuple[int, str, str, int]:
+        # Never interpret partial output after a failed launch/timeout as a result.
+        return rc, "", reason, int((time.monotonic() - t0) * 1000)
+
+    try:
+        # File-backed capture avoids hanging on pipes retained by descendants.
+        with tempfile.TemporaryDirectory(prefix="kprove_oracle_command_") as td, \
+                tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            receipt = Path(td) / "exit-code"
+            with _owned_group_lock:
+                if _commands_cancelled:
+                    return failure(124, "Cancelled by enclosing assurance run")
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _command_supervisor, str(receipt), *cmd],
+                    cwd=str(cwd) if cwd else None, env=env, stdin=subprocess.PIPE,
+                    stdout=stdout, stderr=stderr, start_new_session=True,
+                )
+                _owned_groups.add(proc.pid)
+                # A main-thread signal may have arrived during Popen itself.
+                if _commands_cancelled:
+                    kill_owned_group(proc.pid)
+            failure_reason = None
+            cleanup_error = None
+            command_rc = None
+            try:
+                while True:
+                    if _commands_cancelled:
+                        failure_reason = "Cancelled by enclosing assurance run"
+                        break
+                    if receipt.is_file():
+                        raw = receipt.read_text(encoding="ascii")
+                        if re.fullmatch(r"-?\d+\n", raw):
+                            command_rc = int(raw)
+                            break
+                    # Inspect but do not reap the leader before group cleanup.
+                    if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                        failure_reason = "Command supervisor exited before reporting a complete result"
+                        break
+                    remaining = timeout - (time.monotonic() - t0)
+                    if remaining <= 0:
+                        failure_reason = f"TimeoutExpired: {cmd[0]} exceeded {timeout:g}s"
+                        break
+                    time.sleep(min(0.01, remaining))
+            finally:
+                # Includes successful tool exit: test-owned background children
+                # must not survive the command or its enclosing assurance step.
+                with _owned_group_lock:
+                    cleanup_error = kill_owned_group(proc.pid)
+                    _owned_groups.discard(proc.pid)
+                    _stopped_owned_groups.discard(proc.pid)
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    cleanup_error = "TimeoutExpired waiting for owned command cleanup"
+            if cleanup_error:
+                return failure(124, cleanup_error)
+            if failure_reason or _commands_cancelled or command_rc is None:
+                return failure(124, failure_reason or "Cancelled by enclosing assurance run")
+            stdout.seek(0)
+            stderr.seek(0)
+            return (command_rc, stdout.read().decode("utf-8", errors="replace"),
+                    stderr.read().decode("utf-8", errors="replace"), int((time.monotonic() - t0) * 1000))
+    except OSError as exc:
+        return failure(127, f"{type(exc).__name__}: {exc}")
+
+
+def is_infrastructure_rc(rc: int) -> bool:
+    return rc in (124, 127) or rc < 0
+
+
+def summarize_case_execution(cases: list[OracleCaseResult], expected_cases: int) -> dict[str, Any]:
+    passed = sum(c.status == "PASS" for c in cases)
+    infrastructure = sum(c.status == "INFRASTRUCTURE_ERROR" for c in cases)
+    actual = len(cases) - infrastructure
+    return {
+        "status": "INFRASTRUCTURE_ERROR" if infrastructure else (
+            "PASS" if passed == expected_cases == actual else "FAIL"
+        ),
+        "expected_cases": expected_cases,
+        "actual_cases": actual,
+        "passed_cases": passed,
+        "failed_cases": actual - passed,
+        "infrastructure_error_count": infrastructure,
+    }
 
 
 def parse_kova_test_counts(output: str) -> tuple[Optional[int], Optional[int]]:
@@ -658,6 +780,35 @@ def parse_kova_test_counts(output: str) -> tuple[Optional[int], Optional[int]]:
     if not m:
         return None, None
     return int(m.group(1)), int(m.group(2))
+
+
+def kova_test_execution(output: str) -> dict[str, Any]:
+    """Record actual named test-runner observations, separating cached passes."""
+    rows = re.findall(r'^(pass|cached|FAIL)\s+.+? "([^"\n]+)"\s*$', output, re.MULTILINE)
+    return {
+        "fresh_passed": sum(status == "pass" for status, _ in rows),
+        "fresh_failed": sum(status == "FAIL" for status, _ in rows),
+        "cached": sum(status == "cached" for status, _ in rows),
+        "observed_names": [name for _, name in rows],
+        "test_results": [{"name": name, "status": status} for status, name in rows],
+    }
+
+
+def exact_test_inventory(observed: list[str], expected_names: list[str]) -> bool:
+    return (
+        len(observed) == len(set(observed)) == len(expected_names)
+        and len(set(expected_names)) == len(expected_names)
+        and set(observed) == set(expected_names)
+    )
+
+
+def kova_fresh_inventory_ok(execution: dict[str, Any], expected_names: list[str]) -> bool:
+    observed = execution["observed_names"]
+    return (
+        execution["cached"] == 0 and execution["fresh_failed"] == 0
+        and execution["fresh_passed"] == len(expected_names)
+        and exact_test_inventory(observed, expected_names)
+    )
 
 
 # ==============================================================================
@@ -803,7 +954,7 @@ def run_oracle_self_check() -> tuple[list[OracleCaseResult], dict[str, Any]]:
         and checked_int_op(INT_SPECS["i8"], "-", -128, 1) == (False, None, "overflow")
         and checked_int_op(INT_SPECS["u8"], "-", 0, 1) == (False, None, "overflow")
         and checked_int_op(INT_SPECS["i64"], "/", -(1 << 63), -1) == (False, None, "div-overflow")
-        and checked_int_op(INT_SPECS["i64"], "%", -(1 << 63), -1) == (False, None, "rem-overflow")
+        and checked_int_op(INT_SPECS["i64"], "%", -(1 << 63), -1) == (True, 0, "ok")
         and checked_int_op(INT_SPECS["i64"], "/", -7, 2) == (True, -3, "ok")
         and checked_int_op(INT_SPECS["i64"], "%", -7, 2) == (True, -1, "ok")
         and checked_int_op(INT_SPECS["i64"], "/", 7, -2) == (True, -3, "ok")
@@ -1315,7 +1466,64 @@ def build_native_kova_harness(
     lines.append("")
     test_specs.append({"id": "native:exact_integer_boundaries_and_ops", "tag": "INT-BOUND"})
 
+    # Expected failures are independent named Kova panic tests, not inferred from
+    # the verifier or folded into successful-operation expectations. A matching
+    # panic prefix is required in both builds; any other panic/return fails.
+    for tag, tname, op, a, b in NATIVE_INTEGER_TRAP_CASES:
+        spec = INT_SPECS[tname]
+        ok, _, reason = checked_int_op(spec, op, a, b)
+        if ok:
+            raise ValueError(f"native trap fixture {tag} is valid in the independent oracle")
+        message = "division by zero" if reason in ("div-zero", "rem-zero") else "integer overflow"
+        fn = f"trap_{tag}"
+        args = f"a: {tname}" if b is None else f"a: {tname}, b: {tname}"
+        expr = "-a" if op == "neg" else f"a {op} b"
+        values = kova_int_literal(spec, a)
+        if b is not None:
+            values += f", {kova_int_literal(spec, b)}"
+        lines.extend([
+            f"fn {fn}({args}) {tname} {{ return {expr} }}",
+            f'test "oracle_trap_{tag}" panics "{message}" {{',
+            f"    {fn}({values})",
+            "}",
+            "",
+        ])
+        test_specs.append({"id": f"native:trap_{tag}", "tag": "INT-BOUND", "expected_panic": message})
+
+    for tag, bits in NATIVE_NARROW_TRAP_CASES:
+        if not kova_f64_to_f32_panics(decode_ieee(BINARY64, bits)):
+            raise ValueError(f"native narrowing trap fixture {tag} is valid in the independent oracle")
+        message = "conversion out of range"
+        lines.extend([
+            f'test "oracle_trap_{tag}" panics "{message}" {{',
+            f"    op_narrow32(f64.from_bits(0x{bits:016X}))",
+            "}",
+            "",
+        ])
+        test_specs.append({"id": f"native:trap_{tag}", "tag": "R4-03", "expected_panic": message})
+
     return "\n".join(lines), test_specs, total_assertions
+
+
+# Fixed failure-probe inventory. Keep the successful counterparts in Test 6
+# and Test 4 above. Separate named tests ensure a first panic never masks a
+# subsequent case, and the runner matches the expected diagnostic prefix.
+NATIVE_INTEGER_TRAP_CASES: tuple[tuple[str, str, str, int, Optional[int]], ...] = (
+    ("i8_add_overflow", "i8", "+", 127, 1),
+    ("u8_sub_underflow", "u8", "-", 0, 1),
+    ("i32_neg_min", "i32", "neg", -(1 << 31), None),
+    ("i64_add_overflow", "i64", "+", (1 << 63) - 1, 1),
+    ("i64_div_min_neg1", "i64", "/", -(1 << 63), -1),
+    ("i64_rem_zero", "i64", "%", -(1 << 63), 0),
+    ("u64_mul_overflow", "u64", "*", (1 << 64) - 1, 2),
+    ("i16_div_zero", "i16", "/", 1, 0),
+    ("u64_div_zero", "u64", "/", 1, 0),
+    ("u64_rem_zero", "u64", "%", 1, 0),
+)
+NATIVE_NARROW_TRAP_CASES: tuple[tuple[str, int], ...] = (
+    ("f64_to_f32_pos_threshold", F32_OVF_THRESH_F64_BITS),
+    ("f64_to_f32_neg_threshold", F32_NEG_OVF_THRESH_F64_BITS),
+)
 
 
 def run_native_kova_leg(
@@ -1325,7 +1533,11 @@ def run_native_kova_leg(
 ) -> tuple[list[OracleCaseResult], dict[str, Any]]:
     t0 = time.monotonic()
     src, test_specs, total_assertions = build_native_kova_harness(seed, inject_mismatch=inject_mismatch)
-    expected_test_count = len(test_specs)
+    expected_test_count = 6 + len(NATIVE_INTEGER_TRAP_CASES) + len(NATIVE_NARROW_TRAP_CASES)
+    panic_ids = [sp["id"] for sp in test_specs if "expected_panic" in sp]
+    expected_names = re.findall(r'^test "([^"\n]+)"', src, re.MULTILINE)
+    if len(test_specs) != expected_test_count or len(set(expected_names)) != expected_test_count or len(expected_names) != expected_test_count or len(set(panic_ids)) != expected_test_count - 6:
+        raise ValueError("native harness does not match the fixed test inventory")
     cases: list[OracleCaseResult] = []
 
     with tempfile.TemporaryDirectory(prefix="kprove_oracle_native_") as td:
@@ -1334,13 +1546,14 @@ def run_native_kova_leg(
         (root / "kova.toml").write_text('name = "oracle_native_diff"\nversion = "0.1.0"\n', encoding="utf-8")
         (root / "src" / "oracle_native.test.kova").write_text(src, encoding="utf-8")
 
-        san_rc, san_out, san_err, san_ms = run_cmd([kova_bin, "test", "--sanitize"], cwd=root, timeout=120.0)
-        rel_rc, rel_out, rel_err, rel_ms = run_cmd([kova_bin, "test", "--release"], cwd=root, timeout=120.0)
+        san_rc, san_out, san_err, san_ms = run_cmd([kova_bin, "test", "--sanitize", "--no-cache"], cwd=root, timeout=120.0)
+        rel_rc, rel_out, rel_err, rel_ms = run_cmd([kova_bin, "test", "--release", "--no-cache"], cwd=root, timeout=120.0)
 
     san_comb = san_out + "\n" + san_err
     rel_comb = rel_out + "\n" + rel_err
     san_passed, san_failed = parse_kova_test_counts(san_comb)
     rel_passed, rel_failed = parse_kova_test_counts(rel_comb)
+    execution_by_mode = {"sanitize": kova_test_execution(san_out), "release": kova_test_execution(rel_out)}
 
     for mode, rc, comb, passed_n, failed_n, dur_ms in (
         ("sanitize", san_rc, san_comb, san_passed, san_failed, san_ms),
@@ -1350,6 +1563,7 @@ def run_native_kova_leg(
             rc == 0
             and passed_n == expected_test_count
             and failed_n == 0
+            and kova_fresh_inventory_ok(execution_by_mode[mode], expected_names)
         )
         cases.append(
             OracleCaseResult(
@@ -1357,14 +1571,16 @@ def run_native_kova_leg(
                 leg="native_kova",
                 defect_tag="IEEE-754",
                 kind="native_differential",
-                expected=f"rc=0, {expected_test_count}/{expected_test_count} passed ({total_assertions} oracle assertions)",
+                expected=f"rc=0, {expected_test_count}/{expected_test_count} passed ({total_assertions} oracle assertions, {len(panic_ids)} named panic probes)",
                 actual=f"rc={rc}, passed={passed_n}, failed={failed_n}",
-                status="PASS" if ok else "FAIL",
+                status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(rc) else ("PASS" if ok else "FAIL"),
                 oracle_witness={
                     "mode": mode,
                     "seed": seed,
                     "expected_tests": expected_test_count,
                     "bit_assertions": total_assertions,
+                    "expected_panic_tests": panic_ids,
+                    "execution": execution_by_mode[mode],
                     "duration_ms": dur_ms,
                 },
                 detail="" if ok else comb.strip()[-600:],
@@ -1372,20 +1588,18 @@ def run_native_kova_leg(
         )
 
     dt_ms = int((time.monotonic() - t0) * 1000)
-    passed = sum(1 for c in cases if c.status == "PASS")
-    failed = len(cases) - passed
     summary = {
-        "status": "PASS" if failed == 0 else "FAIL",
+        **summarize_case_execution(cases, 2),
         "sanitize_rc": san_rc,
         "release_rc": rel_rc,
         "sanitize_passed": san_passed,
         "release_passed": rel_passed,
         "expected_kova_tests": expected_test_count,
+        "native_execution": execution_by_mode,
+        "expected_panic_tests": panic_ids,
+        "expected_panic_test_count": len(panic_ids),
+        "native_harness_sha256": hashlib.sha256(src.encode("utf-8")).hexdigest(),
         "bit_assertions_total": total_assertions,
-        "expected_cases": len(cases),
-        "actual_cases": len(cases),
-        "passed_cases": passed,
-        "failed_cases": failed,
         "duration_ms": dt_ms,
     }
     return cases, summary
@@ -2254,6 +2468,7 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
                 "    return a + b\n"
                 "}\n"
             ),
+            expected_vc_kind="overflow",
         ),
         SmtPropertySpec(
             case_id="smt:INT-BOUND:bad_u8_sub_underflow",
@@ -2268,6 +2483,7 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
                 "    return a - b\n"
                 "}\n"
             ),
+            expected_vc_kind="overflow",
         ),
         SmtPropertySpec(
             case_id="smt:INT-BOUND:bad_i32_neg_min",
@@ -2282,6 +2498,7 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
                 "    return -x\n"
                 "}\n"
             ),
+            expected_vc_kind="overflow",
         ),
         SmtPropertySpec(
             case_id="smt:INT-BOUND:bad_i64_add_overflow",
@@ -2297,6 +2514,7 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
                 "    return a + b\n"
                 "}\n"
             ),
+            expected_vc_kind="overflow",
         ),
         SmtPropertySpec(
             case_id="smt:INT-BOUND:bad_i64_div_min_neg1",
@@ -2312,18 +2530,22 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
                 "    return a / b\n"
                 "}\n"
             ),
+            expected_vc_kind="div-overflow",
         ),
         SmtPropertySpec(
-            case_id="smt:INT-BOUND:bad_i64_rem_min_neg1",
-            fn_name="int_bad_i64_rem_min_neg1",
+            case_id="smt:INT-BOUND:ok_i64_rem_min_neg1",
+            fn_name="int_ok_i64_rem_min_neg1",
             group="checked_integers",
             defect_tag="INT-BOUND",
-            expected_status="refuted",
-            verify_oracle=lambda: _witness_int_trap("i64", "%", -(1 << 63), -1),
+            expected_status="proved",
+            verify_oracle=_witness_true(
+                "i64.MIN % -1 is exact zero, not division overflow",
+                lambda: checked_int_op(INT_SPECS["i64"], "%", -(1 << 63), -1) == (True, 0, "ok"),
+            ),
             kova_code=(
-                "//@ requires b != 0\n"
-                "//@ ensures true\n"
-                "pub fn int_bad_i64_rem_min_neg1(a: i64, b: i64) i64 {\n"
+                "//@ requires a == i64.MIN && b == -1\n"
+                "//@ ensures result == 0\n"
+                "pub fn int_ok_i64_rem_min_neg1(a: i64, b: i64) i64 {\n"
                 "    return a % b\n"
                 "}\n"
             ),
@@ -2342,6 +2564,7 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
                 "    return a * b\n"
                 "}\n"
             ),
+            expected_vc_kind="overflow",
         ),
         SmtPropertySpec(
             case_id="smt:INT-BOUND:bad_i16_div_zero",
@@ -2356,6 +2579,37 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
                 "    return a / b\n"
                 "}\n"
             ),
+            expected_vc_kind="div-zero",
+        ),
+        SmtPropertySpec(
+            case_id="smt:INT-BOUND:bad_u64_div_zero",
+            fn_name="int_bad_u64_div_zero",
+            group="checked_integers",
+            defect_tag="INT-BOUND",
+            expected_status="refuted",
+            verify_oracle=lambda: _witness_int_trap("u64", "/", 1, 0),
+            kova_code=(
+                "//@ ensures true\n"
+                "pub fn int_bad_u64_div_zero(a: u64, b: u64) u64 {\n"
+                "    return a / b\n"
+                "}\n"
+            ),
+            expected_vc_kind="div-zero",
+        ),
+        SmtPropertySpec(
+            case_id="smt:INT-BOUND:bad_u64_rem_zero",
+            fn_name="int_bad_u64_rem_zero",
+            group="checked_integers",
+            defect_tag="INT-BOUND",
+            expected_status="refuted",
+            verify_oracle=lambda: _witness_int_trap("u64", "%", 1, 0),
+            kova_code=(
+                "//@ ensures true\n"
+                "pub fn int_bad_u64_rem_zero(a: u64, b: u64) u64 {\n"
+                "    return a % b\n"
+                "}\n"
+            ),
+            expected_vc_kind="div-zero",
         ),
         SmtPropertySpec(
             case_id="smt:INT-BOUND:ok_i8_add_guarded",
@@ -2469,6 +2723,72 @@ def build_smt_property_suite() -> tuple[dict[str, str], list[SmtPropertySpec]]:
     return group_files, specs
 
 
+def parse_smt_group_receipt(
+    rc: int, raw: str, stderr: str, expected_names: set[str]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Validate a real grouped verifier receipt, not just selected verdict labels."""
+    rows: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return rows, [f"invalid/missing verifier JSON (rc={rc}): {exc}; {stderr.strip()[:300]}"]
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        return rows, [f"unexpected verifier schema (rc={rc})"]
+    if payload.get("mode") != "verify" or payload.get("exit_code") != rc or rc not in (0, 1, 2, 3, 4):
+        errors.append(f"unexpected process/JSON result code: rc={rc}, exit_code={payload.get('exit_code')}")
+    if payload.get("status") == "error":
+        errors.append(f"verifier error: {payload.get('error', '')}")
+    counts = dict.fromkeys(("smt_proved", "static_only", "refuted", "unknown", "unsupported", "error"), 0)
+    for item in payload["results"]:
+        if not isinstance(item, dict) or not isinstance(item.get("function"), str):
+            errors.append(f"unexpected non-function verifier result: {item}")
+            continue
+        fn_name = item["function"]
+        if fn_name in rows:
+            errors.append(f"duplicate verifier result for {fn_name}")
+            continue
+        rows[fn_name] = item
+        status = item.get("status")
+        bucket = ("smt_proved" if item.get("vc_kind") == "ok" else "static_only") if status == "proved" else status
+        if not isinstance(bucket, str) or bucket not in counts:
+            errors.append(f"unexpected result status for {fn_name}: {status}")
+        else:
+            counts[bucket] += 1
+        if item.get("cache_hits") != 0:
+            errors.append(f"nonzero/missing VC cache count for --no-cache fixture {fn_name}")
+    if set(rows) != expected_names:
+        errors.append(f"function inventory differs: missing={sorted(expected_names - set(rows))}, extra={sorted(set(rows) - expected_names)}")
+    summary = payload.get("summary")
+    stats = payload.get("stats")
+    if not isinstance(summary, dict) or not isinstance(stats, dict):
+        errors.append("missing verifier summary or runtime statistics")
+    else:
+        if summary.get("solver") != "both":
+            errors.append("expected both SMT solvers")
+        for name, count in counts.items():
+            if summary.get(name) != count:
+                errors.append(f"verifier summary differs for {name}: {summary.get(name)} vs {count}")
+        if summary.get("cache_hits") != 0 or stats.get("vc_cache_hits") != 0 or stats.get("fn_cache_hits") != 0 or stats.get("affected_skipped") != 0:
+            errors.append("--no-cache, full-function execution not confirmed by verifier summary")
+        if counts["smt_proved"] or counts["refuted"]:
+            solver_runs = stats.get("solver_runs")
+            if type(solver_runs) is not int or solver_runs <= 0:
+                errors.append("verifier did not report actual solver execution")
+    expected_rc = 4 if counts["error"] else (1 if counts["refuted"] else (2 if counts["unknown"] else (3 if counts["unsupported"] else 0)))
+    if rc != expected_rc:
+        errors.append(f"process exit {rc} disagrees with observed verdict classes ({expected_rc})")
+    # A historically unsupported contract expression can produce a coherent
+    # semantic contract-error in a named row. It is still a failed case, not an
+    # expected false-proof witness. Solver/transport errors are distinct.
+    if counts["unknown"] or any(
+        item.get("status") == "error" and item.get("vc_kind") != "contract-error"
+        for item in rows.values()
+    ):
+        errors.append("verifier reported solver/infrastructure failure; not a defect witness")
+    return rows, errors
+
+
 def run_kprove_smt_leg(
     kprove_bin: Path,
     timeout_sec: int,
@@ -2509,27 +2829,32 @@ def run_kprove_smt_leg(
                 gname, rc, out, err = fut.result()
                 group_outputs[gname] = (rc, out, err)
 
-    # Parse per-function verdicts from each group's JSON
+    # Bind per-function verdicts to a coherent process/summary/fixture receipt.
     parsed_verdicts: dict[tuple[str, str], dict[str, Any]] = {}
-    group_errors: dict[str, str] = {}
+    group_errors: dict[str, list[str]] = {}
+    unavailable_groups: set[str] = set()
+    group_reports: dict[str, dict[str, Any]] = {}
     for gname, (rc, out, err) in group_outputs.items():
-        text = out.strip()
-        if not text:
-            group_errors[gname] = f"empty stdout (rc={rc}): {err.strip()[:300]}"
-            continue
+        if is_infrastructure_rc(rc):
+            unavailable_groups.add(gname)
+        expected_names = {sp.fn_name for sp in specs if sp.group == gname}
+        rows, errors = parse_smt_group_receipt(rc, out, err, expected_names)
         try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as exc:
-            group_errors[gname] = f"invalid JSON (rc={rc}): {exc}; raw={text[:300]}"
-            continue
-        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
-            group_errors[gname] = f"unexpected JSON schema (rc={rc}): {text[:300]}"
-            continue
-        for item in payload["results"]:
-            if isinstance(item, dict) and isinstance(item.get("function"), str):
-                parsed_verdicts[(gname, item["function"])] = item
-            elif isinstance(item, dict) and item.get("status") == "error":
-                group_errors[gname] = str(item.get("detail", "binding/load error"))
+            payload = json.loads(out)
+            stats = payload.get("stats", {}) if isinstance(payload, dict) else {}
+            if not isinstance(stats, dict):
+                stats = {}
+        except json.JSONDecodeError:
+            stats = {}
+        group_reports[gname] = {
+            "process_rc": rc, "expected_functions": len(expected_names), "reported_functions": len(rows),
+            "solver_runs": stats.get("solver_runs"), "fn_cache_hits": stats.get("fn_cache_hits"),
+            "vc_cache_hits": stats.get("vc_cache_hits"),
+        }
+        if errors:
+            group_errors[gname] = errors
+        for fn_name, item in rows.items():
+            parsed_verdicts[(gname, fn_name)] = item
 
     cases: list[OracleCaseResult] = []
     false_proofs: list[dict[str, Any]] = []
@@ -2542,15 +2867,19 @@ def run_kprove_smt_leg(
         vc_kind = ""
         if item is None:
             actual_status = "missing_or_error"
-            detail = group_errors.get(sp.group, f"function {sp.fn_name} absent from kprove JSON results")
+            detail = f"function {sp.fn_name} absent from kprove JSON results"
         else:
             actual_status = str(item.get("status", "unknown")).lower()
             vc_kind = str(item.get("vc_kind", ""))
             detail = f"vc_kind={vc_kind} detail={item.get('detail', '')}".strip()
 
         is_false_proof = (sp.expected_status == "refuted" and actual_status == "proved")
-        vc_kind_ok = (sp.expected_vc_kind is None) or (vc_kind == sp.expected_vc_kind)
-        ok = (actual_status == expected_status) and vc_kind_ok
+        required_kind = sp.expected_vc_kind or ("ok" if sp.expected_status == "proved" else None)
+        vc_kind_ok = required_kind is None or vc_kind == required_kind
+        receipt_valid = sp.group not in group_errors
+        if not receipt_valid:
+            detail += "; invalid group receipt: " + "; ".join(group_errors[sp.group])
+        ok = (actual_status == expected_status) and vc_kind_ok and receipt_valid
         expected_label = (
             f"{expected_status.upper()}[{sp.expected_vc_kind}]"
             if sp.expected_vc_kind is not None
@@ -2575,26 +2904,26 @@ def run_kprove_smt_leg(
                 kind="true_property" if sp.expected_status == "proved" else "false_property",
                 expected=expected_label,
                 actual=actual_label,
-                status="PASS" if ok else "FAIL",
-                oracle_witness=witnesses[sp.case_id],
+                status="INFRASTRUCTURE_ERROR" if sp.group in unavailable_groups else ("PASS" if ok else "FAIL"),
+                oracle_witness={**witnesses[sp.case_id], "group_receipt_valid": receipt_valid},
                 soundness_false_proof=is_false_proof,
                 detail=detail,
             )
         )
 
     dt_ms = int((time.monotonic() - t0) * 1000)
-    passed = sum(1 for c in cases if c.status == "PASS")
-    failed = len(cases) - passed
     summary = {
-        "status": "PASS" if failed == 0 else "FAIL",
+        **summarize_case_execution(cases, 57),
         "solver": "both",
         "no_cache": True,
-        "expected_cases": len(cases),
-        "actual_cases": len(cases),
-        "passed_cases": passed,
-        "failed_cases": failed,
         "false_proof_count": len(false_proofs),
         "false_proofs": false_proofs,
+        "group_receipt_errors": group_errors,
+        "group_execution": group_reports,
+        "smt_fixture_sha256s": {
+            name: hashlib.sha256(source.encode("utf-8")).hexdigest()
+            for name, source in group_files.items()
+        },
         "duration_ms": dt_ms,
     }
     return cases, summary
@@ -2673,6 +3002,57 @@ pub fn id_finite_f32(x: f32) f32 {
 }
 """
 R6_03_EXPECTED_FN_COUNT = 13
+# Expected names come from the hand-authored input, never from emitted output.
+R6_03_FUNCTION_NAMES = re.findall(r"^pub fn (\w+)\(", R6_03_FLOAT_CONTRACTS, re.MULTILINE)
+R6_03_EXPECTED_TEST_NAMES = ["kprove_diff_generators_sanity"] + [
+    f"kprove_diff_{name}" for name in R6_03_FUNCTION_NAMES
+]
+# Native Kova 0.3.1 does not expose these verifier contract constants
+# under these spellings. The historical emitter bug wrote them into tests.
+R6_03_BAD_NATIVE_TOKEN = re.compile(r"\bf(?:32|64)\.(?:MIN_POSITIVE|NEG_INF|MIN)\b")
+
+
+def historical_emit_inventory(raw: str) -> Optional[dict[str, int]]:
+    """Recognize the archived emitter's pre-JSON success receipt for attribution only."""
+    m = re.search(
+        r"^EMITTED (\d+) differential property tests to .* \(seed=\d+ assertions=(\d+) untranslated=(\d+) skipped_fns=(\d+)\)$",
+        raw.strip(),
+        re.MULTILINE,
+    )
+    if m is None:
+        return None
+    keys = ("generated", "translated_assertions", "untranslated_assertions", "skipped_fns")
+    return dict(zip(keys, map(int, m.groups())))
+
+
+def r6_03_native_compile_diagnostics(
+    rc: int, output: str, generated_basename: str, invalid_tokens: set[str]
+) -> list[str]:
+    """Attribute only a real generated-source float-constant diagnostic, not any failure."""
+    if rc <= 0 or rc >= 124 or not invalid_tokens or parse_kova_test_counts(output)[0] is not None:
+        return []
+    # Match the generated file's own diagnostic block. Generic startup, solver,
+    # unrelated source, and runtime failures are not historical R6-03 evidence.
+    loc = re.compile(re.escape(generated_basename) + r":\d+:\d+")
+    lines = output.splitlines()
+    diagnostics: list[str] = []
+    for i, line in enumerate(lines):
+        if not loc.search(line):
+            continue
+        block = [line]
+        for following in lines[i + 1:i + 8]:
+            if re.search(r"\.kova:\d+:\d+", following):
+                break
+            block.append(following)
+        text = "\n".join(block)
+        if (
+            any(token in text for token in invalid_tokens)
+            and re.search(r"error\[(?:not-a-value|type-constant|unknown-name|unknown-member)\]", line)
+            and re.search(r"(?:constant of a float type|is not built|no constant|no .*member)", text, re.IGNORECASE)
+        ):
+            diagnostics.append(text.strip())
+    return diagnostics
+
 
 R7_05_OPT_FLOAT_CONTRACTS = """\
 //@ ensures result == null || result == f64.MAX
@@ -2797,303 +3177,524 @@ def run_emit_tests_leg(
     seed: int,
     timeout_sec: int,
     inject_mismatch: Optional[str] = None,
+    *,
+    src_code: str = R6_03_FLOAT_CONTRACTS,
+    expected_fn_count: int = R6_03_EXPECTED_FN_COUNT,
+    defect_tag: str = "R6-03",
+    file_stem: str = "float_consts",
+    run_smt: bool = True,
+    witness_meta: Optional[dict[str, Any]] = None,
+    extra_code_check: Optional[Callable[[str], tuple[bool, str]]] = None,
 ) -> tuple[list[OracleCaseResult], dict[str, Any]]:
     t0 = time.monotonic()
     cases: list[OracleCaseResult] = []
+
+    expected_functions = re.findall(r"^pub fn (\w+)\(", src_code, re.MULTILINE)
+    if len(expected_functions) != expected_fn_count or len(set(expected_functions)) != expected_fn_count:
+        raise ValueError(f"{defect_tag} source-function inventory differs from fixed count {expected_fn_count}")
+    expected_test_names = ["kprove_diff_generators_sanity"] + [f"kprove_diff_{name}" for name in expected_functions]
+    case_prefix = f"emit_tests:{defect_tag}"
+    witness_meta = witness_meta or {"constants": ["MAX", "MIN", "MIN_POSITIVE", "EPSILON", "INF", "NEG_INF", "NAN"]}
 
     # Oracle independently verifies the mathematical ordering in R6_03_FLOAT_CONTRACTS
     assert Fraction(0) < decode_ieee(BINARY64, F64_MIN_POSITIVE_BITS).exact < decode_ieee(BINARY64, F64_EPSILON_BITS).exact < Fraction(1)
     assert Fraction(0) < decode_ieee(BINARY32, F32_MIN_POSITIVE_BITS).exact < decode_ieee(BINARY32, F32_EPSILON_BITS).exact < Fraction(1)
 
-    # Oracle independently verifies optional IEEE-754 equality & predicate semantics (R7-05 / R6-03)
-    f64_max_v = decode_ieee(BINARY64, F64_MAX_BITS)
-    f64_nan_v = decode_ieee(BINARY64, F64_QNAN_BITS)
-    f64_inf_v = decode_ieee(BINARY64, F64_INF_BITS)
-    assert _ieee_opt_eq(None, None) is True
-    assert _ieee_opt_eq(None, f64_max_v) is False
-    assert _ieee_opt_eq(f64_max_v, f64_max_v) is True
-    assert _ieee_opt_eq(f64_nan_v, f64_nan_v) is False
-    assert _ieee_opt_ne(f64_nan_v, f64_nan_v) is True
-    assert _ieee_opt_ne(None, None) is False
-    assert f64_max_v.is_finite and f64_nan_v.is_nan and f64_inf_v.is_infinite
+    emit_rc = -1
+    generated = 0
+    translated = 0
+    untranslated = -1
+    skipped_fns = -1
+    san_rc = -1
+    rel_rc = -1
+    san_passed: Optional[int] = None
+    rel_passed: Optional[int] = None
+    smt_rc = -1 if run_smt else None
+    generated_sha256: Optional[str] = None
+    invalid_native_tokens: set[str] = set()
+    emitter_inventory: Optional[dict[str, int]] = None
+    historical_r6_03_diagnostics: dict[str, list[str]] = {}
+    generated_test_names: list[str] = []
+    execution_by_mode: dict[str, dict[str, Any]] = {}
 
-    def _run_emit_subsuite(
-        *,
-        pkg_name: str,
-        file_stem: str,
-        src_code: str,
-        expected_fn_count: int,
-        case_prefix: str,
-        defect_tag: str,
-        run_smt: bool,
-        witness_meta: dict[str, Any],
-        extra_code_check: Optional[Callable[[str], tuple[bool, str]]] = None,
-        allow_inject: bool = False,
-    ) -> tuple[list[OracleCaseResult], dict[str, Any]]:
-        sub_cases: list[OracleCaseResult] = []
-        s_smt_rc = 0
-        s_emit_rc = -1
-        s_generated = 0
-        s_translated = 0
-        s_untranslated = -1
-        s_skipped = -1
-        s_san_rc = -1
-        s_rel_rc = -1
-        s_san_passed: Optional[int] = None
-        s_rel_passed: Optional[int] = None
+    with tempfile.TemporaryDirectory(prefix=f"kprove_oracle_emit_{file_stem}_") as td:
+        root = Path(td)
+        (root / "src").mkdir()
+        (root / "kova.toml").write_text(f'name = "oracle_emit_{file_stem}"\nversion = "0.1.0"\n', encoding="utf-8")
+        src_path = root / "src" / f"{file_stem}.kova"
+        out_test_path = root / "src" / f"{file_stem}_prop.test.kova"
+        src_path.write_text(src_code, encoding="utf-8")
 
-        with tempfile.TemporaryDirectory(prefix=f"kprove_oracle_{pkg_name}_") as td:
-            root = Path(td)
-            (root / "src").mkdir()
-            (root / "kova.toml").write_text(f'name = "{pkg_name}"\nversion = "0.1.0"\n', encoding="utf-8")
-            src_path = root / "src" / f"{file_stem}.kova"
-            out_test_path = root / "src" / f"{file_stem}_prop.test.kova"
-            src_path.write_text(src_code, encoding="utf-8")
-
-            if run_smt:
-                s_smt_rc, smt_out, smt_err, _ = run_cmd(
-                    [str(kprove_bin), "--json", "--solver=both", "--no-cache", f"--timeout={timeout_sec}", str(src_path)],
-                    timeout=max(30.0, float(timeout_sec) * 6.0),
-                )
-                smt_proved_n = 0
-                smt_ok = False
-                try:
-                    smt_json = json.loads(smt_out.strip())
-                    smt_proved_n = int(smt_json.get("summary", {}).get("smt_proved", 0))
-                    smt_ok = (s_smt_rc == 0 and smt_proved_n == expected_fn_count)
-                except Exception:
-                    smt_ok = False
-                sub_cases.append(
-                    OracleCaseResult(
-                        id=f"{case_prefix}:smt_proved",
-                        leg="emit_tests",
-                        defect_tag=defect_tag,
-                        kind="true_property",
-                        expected=f"PROVED ({expected_fn_count}/{expected_fn_count})",
-                        actual=f"rc={s_smt_rc}, smt_proved={smt_proved_n}",
-                        status="PASS" if smt_ok else "FAIL",
-                        oracle_witness=witness_meta,
-                        detail="" if smt_ok else (smt_out + smt_err).strip()[:400],
-                    )
-                )
-
-            s_emit_rc, emit_out, emit_err, _ = run_cmd(
-                [
-                    str(kprove_bin),
-                    "--json",
-                    f"--emit-tests={out_test_path}",
-                    f"--seed={seed}",
-                    str(src_path),
-                ],
-                timeout=30.0,
+        if run_smt:
+            # Sub-check 1: SMT verify the full R6-03 float-constant contract suite under Z3 + cvc5
+            smt_rc, smt_out, smt_err, _ = run_cmd(
+                [str(kprove_bin), "--json", "--solver=both", "--no-cache", f"--timeout={timeout_sec}", str(src_path)],
+                timeout=max(30.0, float(timeout_sec) * 6.0),
             )
-            emit_ok = False
-            emit_detail = ""
+            smt_proved_n = 0
+            smt_ok = False
             try:
-                ej = json.loads(emit_out.strip())
-                s_generated = int(ej.get("generated", 0))
-                s_translated = int(ej.get("translated_assertions", 0))
-                s_untranslated = int(ej.get("untranslated_assertions", -1))
-                s_skipped = int(ej.get("skipped_fns", -1))
-                emit_ok = (
-                    s_emit_rc == 0
-                    and ej.get("status") == "ok"
-                    and s_generated == expected_fn_count
-                    and s_untranslated == 0
-                    and s_skipped == 0
-                    and out_test_path.exists()
-                    and out_test_path.stat().st_size > 0
+                smt_json = json.loads(smt_out.strip())
+                smt_proved_n = int(smt_json.get("summary", {}).get("smt_proved", 0))
+                smt_rows, smt_group_errors = parse_smt_group_receipt(smt_rc, smt_out, smt_err, set(expected_functions))
+                smt_ok = (
+                    smt_rc == 0 and smt_proved_n == expected_fn_count
+                    and len(expected_functions) == expected_fn_count and not smt_group_errors
+                    and all(row.get("status") == "proved" and row.get("vc_kind") == "ok" for row in smt_rows.values())
                 )
-                emit_detail = (
-                    f"generated={s_generated} translated={s_translated} "
-                    f"untranslated={s_untranslated} skipped={s_skipped}"
-                )
-                if emit_ok and extra_code_check is not None:
-                    code_ok, code_note = extra_code_check(out_test_path.read_text(encoding="utf-8"))
-                    if not code_ok:
-                        emit_ok = False
-                        emit_detail = f"{emit_detail}; {code_note}"
-            except Exception as exc:
-                emit_detail = f"non-json or error (rc={s_emit_rc}): {exc}; raw={(emit_out + emit_err).strip()[:300]}"
-                emit_ok = False
+            except Exception:
+                smt_ok = False
 
-            if allow_inject and inject_mismatch == "emit_tests":
-                emit_ok = False
-                emit_detail = "injected emit_tests mismatch"
-
-            sub_cases.append(
+            cases.append(
                 OracleCaseResult(
-                    id=f"{case_prefix}:zero_silent_drops",
+                    id=f"{case_prefix}:smt_full_float_constants" if defect_tag == "R6-03" else f"{case_prefix}:smt_proved",
+                    leg="emit_tests",
+                    defect_tag=defect_tag,
+                    kind="true_property",
+                    expected=f"PROVED ({expected_fn_count}/{expected_fn_count})",
+                    actual=f"rc={smt_rc}, smt_proved={smt_proved_n}",
+                    status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(smt_rc) else ("PASS" if smt_ok else "FAIL"),
+                    oracle_witness=witness_meta,
+                    detail="" if smt_ok else (smt_out + smt_err).strip()[:400],
+                )
+            )
+
+        # Sub-check 2: Run --emit-tests and assert 0 silent drops
+        emit_rc, emit_out, emit_err, _ = run_cmd(
+            [
+                str(kprove_bin),
+                "--json",
+                f"--emit-tests={out_test_path}",
+                f"--seed={seed}",
+                str(src_path),
+            ],
+            timeout=30.0,
+        )
+        emit_ok = False
+        emit_detail = ""
+        try:
+            ej = json.loads(emit_out.strip())
+            generated = int(ej.get("generated", 0))
+            translated = int(ej.get("translated_assertions", 0))
+            untranslated = int(ej.get("untranslated_assertions", -1))
+            skipped_fns = int(ej.get("skipped_fns", -1))
+            emit_ok = (
+                emit_rc == 0
+                and ej.get("mode") == "emit_tests" and ej.get("status") == "ok"
+                and ej.get("exit_code") == emit_rc
+                and all(type(ej.get(key)) is int for key in ("generated", "translated_assertions", "untranslated_assertions", "skipped_fns"))
+                and generated == expected_fn_count
+                and translated == expected_fn_count
+                and untranslated == 0
+                and skipped_fns == 0
+                and out_test_path.exists()
+                and out_test_path.stat().st_size > 0
+            )
+            emitter_inventory = {
+                "generated": generated, "translated_assertions": translated,
+                "untranslated_assertions": untranslated, "skipped_fns": skipped_fns,
+            }
+            emit_detail = f"generated={generated} translated={translated} untranslated={untranslated} skipped={skipped_fns}"
+        except Exception as exc:
+            # Older kprove versions printed plain text instead of JSON for --emit-tests
+            emit_detail = f"non-json or error (rc={emit_rc}): {exc}; raw={(emit_out + emit_err).strip()[:300]}"
+            emit_ok = False
+            emitter_inventory = historical_emit_inventory(emit_out)
+
+        if out_test_path.is_file() and out_test_path.stat().st_size > 0:
+            generated_sha256 = sha256_file(out_test_path)
+            generated_source = out_test_path.read_text(encoding="utf-8")
+            generated_test_names = re.findall(r'^test "([^"\n]+)"', generated_source, re.MULTILINE)
+            invalid_native_tokens = set(R6_03_BAD_NATIVE_TOKEN.findall(generated_source))
+            if not exact_test_inventory(generated_test_names, expected_test_names):
+                emit_ok = False
+                emit_detail += "; emitted test names differ from source inventory"
+            if extra_code_check is not None:
+                code_ok, code_note = extra_code_check(generated_source)
+                if not code_ok:
+                    emit_ok = False
+                    emit_detail += "; " + code_note
+            if invalid_native_tokens:
+                emit_ok = False
+                emit_detail += "; unsupported native float constants in generated source: " + ", ".join(sorted(invalid_native_tokens))
+
+        if inject_mismatch == "emit_tests":
+            emit_ok = False
+            emit_detail = "injected emit_tests mismatch"
+
+        cases.append(
+            OracleCaseResult(
+                id=f"{case_prefix}:zero_silent_drops",
+                leg="emit_tests",
+                defect_tag=defect_tag,
+                kind="emit_tests",
+                expected=f"rc=0, generated=translated={expected_fn_count}, untranslated=0, skipped_fns=0, valid native constant spellings",
+                actual=f"rc={emit_rc}, generated={generated}, untranslated={untranslated}, skipped_fns={skipped_fns}",
+                status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(emit_rc) else ("PASS" if emit_ok else "FAIL"),
+                oracle_witness={"seed": seed, "expected_fn_count": expected_fn_count, "generated_sha256": generated_sha256, "invalid_native_tokens": sorted(invalid_native_tokens), **witness_meta},
+                detail=emit_detail,
+            )
+        )
+
+        # Sub-check 3 & 4: Compile & execute generated .test.kova under --sanitize AND --release
+        expected_min_tests = expected_fn_count + 1  # +1 for the built-in sampler sanity test
+        if out_test_path.exists() and out_test_path.stat().st_size > 0:
+            san_rc, san_out, san_err, _ = run_cmd([kova_bin, "test", "--sanitize", "--no-cache"], cwd=root, timeout=120.0)
+            rel_rc, rel_out, rel_err, _ = run_cmd([kova_bin, "test", "--release", "--no-cache"], cwd=root, timeout=120.0)
+            san_comb = san_out + "\n" + san_err
+            rel_comb = rel_out + "\n" + rel_err
+            san_passed, san_failed = parse_kova_test_counts(san_comb)
+            rel_passed, rel_failed = parse_kova_test_counts(rel_comb)
+            execution_by_mode = {"sanitize": kova_test_execution(san_out), "release": kova_test_execution(rel_out)}
+        else:
+            san_comb = "generated .test.kova missing"
+            rel_comb = "generated .test.kova missing"
+            san_failed = None
+            rel_failed = None
+            execution_by_mode = {"sanitize": kova_test_execution(""), "release": kova_test_execution("")}
+
+        for mode, rc, comb, p_n, f_n in (
+            ("sanitize", san_rc, san_comb, san_passed, san_failed),
+            ("release", rel_rc, rel_comb, rel_passed, rel_failed),
+        ):
+            ok = (
+                rc == 0
+                and p_n is not None
+                and p_n == expected_min_tests
+                and f_n == 0
+                and len(expected_test_names) == expected_min_tests
+                and exact_test_inventory(generated_test_names, expected_test_names)
+                and kova_fresh_inventory_ok(execution_by_mode[mode], expected_test_names)
+            )
+            historical_r6_03_diagnostics[mode] = r6_03_native_compile_diagnostics(
+                rc, comb, out_test_path.name, invalid_native_tokens
+            )
+            cases.append(
+                OracleCaseResult(
+                    id=f"{case_prefix}:kova_test_{mode}",
                     leg="emit_tests",
                     defect_tag=defect_tag,
                     kind="emit_tests",
-                    expected=f"rc=0, generated={expected_fn_count}, untranslated=0, skipped_fns=0",
-                    actual=f"rc={s_emit_rc}, generated={s_generated}, untranslated={s_untranslated}, skipped_fns={s_skipped}",
-                    status="PASS" if emit_ok else "FAIL",
-                    oracle_witness={"seed": seed, "expected_fn_count": expected_fn_count, **witness_meta},
-                    detail=emit_detail,
+                    expected=f"rc=0, {expected_min_tests} passed, 0 failed",
+                    actual=f"rc={rc}, passed={p_n}, failed={f_n}",
+                    status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(rc) else ("PASS" if ok else "FAIL"),
+                    oracle_witness={"mode": mode, "expected_min_tests": expected_min_tests, "execution": execution_by_mode[mode]},
+                    detail="" if ok else comb.strip()[-500:],
                 )
             )
 
-            expected_min_tests = expected_fn_count + 1
-            if out_test_path.exists() and out_test_path.stat().st_size > 0:
-                s_san_rc, san_out, san_err, _ = run_cmd([kova_bin, "test", "--sanitize"], cwd=root, timeout=120.0)
-                s_rel_rc, rel_out, rel_err, _ = run_cmd([kova_bin, "test", "--release"], cwd=root, timeout=120.0)
-                san_comb = san_out + "\n" + san_err
-                rel_comb = rel_out + "\n" + rel_err
-                s_san_passed, san_failed = parse_kova_test_counts(san_comb)
-                s_rel_passed, rel_failed = parse_kova_test_counts(rel_comb)
-            else:
-                san_comb = "generated .test.kova missing"
-                rel_comb = "generated .test.kova missing"
-                san_failed = None
-                rel_failed = None
-
-            for mode, rc, comb, p_n, f_n in (
-                ("sanitize", s_san_rc, san_comb, s_san_passed, san_failed),
-                ("release", s_rel_rc, rel_comb, s_rel_passed, rel_failed),
-            ):
-                ok = rc == 0 and p_n is not None and p_n >= expected_min_tests and f_n == 0
-                sub_cases.append(
-                    OracleCaseResult(
-                        id=f"{case_prefix}:kova_test_{mode}",
-                        leg="emit_tests",
-                        defect_tag=defect_tag,
-                        kind="emit_tests",
-                        expected=f"rc=0, >={expected_min_tests} passed, 0 failed",
-                        actual=f"rc={rc}, passed={p_n}, failed={f_n}",
-                        status="PASS" if ok else "FAIL",
-                        oracle_witness={"mode": mode, "expected_min_tests": expected_min_tests},
-                        detail="" if ok else comb.strip()[-500:],
-                    )
-                )
-
-        sub_sum = {
-            "smt_rc": s_smt_rc,
-            "emit_rc": s_emit_rc,
-            "generated": s_generated,
-            "translated_assertions": s_translated,
-            "untranslated_assertions": s_untranslated,
-            "skipped_fns": s_skipped,
-            "sanitize_rc": s_san_rc,
-            "release_rc": s_rel_rc,
-            "sanitize_passed": s_san_passed,
-            "release_passed": s_rel_passed,
-        }
-        return sub_cases, sub_sum
-
-    def _check_r7_05_code(code: str) -> tuple[bool, str]:
-        for bad_tok in (".is_finite(", ".is_nan(", ".is_infinite("):
-            if bad_tok in code:
-                return False, f"raw float method {bad_tok} leaked in optional-float generated test"
-        for req_tok in ("__kprove_gen_opt_feq", "__kprove_gen_opt_is_finite", "__kprove_gen_opt_is_nan", "__kprove_gen_opt_is_inf"):
-            if req_tok not in code:
-                return False, f"missing expected optional-float helper {req_tok}"
-        return True, "ok"
-
-    def _check_r8_06_code(code: str) -> tuple[bool, str]:
-        if "fn kprove_feq<" in code:
-            return False, "legacy non-hygienic helper kprove_feq collided with user function"
-        if "fn __kprove_gen_feq_1<" not in code:
-            return False, "expected collision-avoiding suffixed helper __kprove_gen_feq_1"
-        return True, "ok"
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        fut_r6 = pool.submit(
-            _run_emit_subsuite,
-            pkg_name="oracle_emit_r6_03",
-            file_stem="float_consts",
-            src_code=R6_03_FLOAT_CONTRACTS,
-            expected_fn_count=R6_03_EXPECTED_FN_COUNT,
-            case_prefix="emit_tests:R6-03",
-            defect_tag="R6-03",
-            run_smt=True,
-            witness_meta={"constants": ["MAX", "MIN", "MIN_POSITIVE", "EPSILON", "INF", "NEG_INF", "NAN"]},
-            allow_inject=True,
-        )
-        fut_r7 = pool.submit(
-            _run_emit_subsuite,
-            pkg_name="oracle_emit_r7_05",
-            file_stem="opt_floats",
-            src_code=R7_05_OPT_FLOAT_CONTRACTS,
-            expected_fn_count=R7_05_EXPECTED_FN_COUNT,
-            case_prefix="emit_tests:R7-05",
-            defect_tag="R7-05",
-            run_smt=True,
-            witness_meta={
-                "opt_null_eq_null": True,
-                "opt_null_eq_max": False,
-                "opt_nan_eq_nan": False,
-                "opt_nan_ne_nan": True,
-                "predicates": ["is_finite", "is_nan", "is_infinite"],
-            },
-            extra_code_check=_check_r7_05_code,
-        )
-        fut_r8 = pool.submit(
-            _run_emit_subsuite,
-            pkg_name="oracle_emit_r8_06",
-            file_stem="hygienic_helpers",
-            src_code=R8_06_HYGIENIC_CONTRACTS,
-            expected_fn_count=R8_06_EXPECTED_FN_COUNT,
-            case_prefix="emit_tests:R8-06",
-            defect_tag="R8-06",
-            run_smt=False,
-            witness_meta={"colliding_user_fns": ["kprove_feq", "kprove_fne", "__kprove_gen_feq"]},
-            extra_code_check=_check_r8_06_code,
-        )
-        c_r6, sum_r6 = fut_r6.result()
-        c_r7, sum_r7 = fut_r7.result()
-        c_r8, sum_r8 = fut_r8.result()
-
-    cases.extend(c_r6)
-    cases.extend(c_r7)
-    cases.extend(c_r8)
-
     dt_ms = int((time.monotonic() - t0) * 1000)
-    passed = sum(1 for c in cases if c.status == "PASS")
-    failed = len(cases) - passed
-    all_subs = (sum_r6, sum_r7, sum_r8)
-    smt_rc = 0 if (sum_r6["smt_rc"] == 0 and sum_r7["smt_rc"] == 0) else max(sum_r6["smt_rc"], sum_r7["smt_rc"])
-    emit_rc = 0 if all(s["emit_rc"] == 0 for s in all_subs) else max(s["emit_rc"] for s in all_subs)
-    san_rc = 0 if all(s["sanitize_rc"] == 0 for s in all_subs) else max(s["sanitize_rc"] for s in all_subs)
-    rel_rc = 0 if all(s["release_rc"] == 0 for s in all_subs) else max(s["release_rc"] for s in all_subs)
-    untranslated = sum(max(0, s["untranslated_assertions"]) for s in all_subs) if all(s["untranslated_assertions"] >= 0 for s in all_subs) else -1
-    skipped_fns = sum(max(0, s["skipped_fns"]) for s in all_subs) if all(s["skipped_fns"] >= 0 for s in all_subs) else -1
     summary = {
-        "status": "PASS" if failed == 0 else "FAIL",
+        **summarize_case_execution(cases, 4 if run_smt else 3),
         "smt_rc": smt_rc,
+        "smt_required": run_smt,
+        "emit_source_sha256": hashlib.sha256(src_code.encode("utf-8")).hexdigest(),
         "emit_rc": emit_rc,
-        "generated": sum(s["generated"] for s in all_subs),
-        "translated_assertions": sum(s["translated_assertions"] for s in all_subs),
+        "generated": generated,
+        "translated_assertions": translated,
         "untranslated_assertions": untranslated,
         "skipped_fns": skipped_fns,
         "sanitize_rc": san_rc,
         "release_rc": rel_rc,
-        "sanitize_passed": sum(s["sanitize_passed"] or 0 for s in all_subs),
-        "release_passed": sum(s["release_passed"] or 0 for s in all_subs),
-        "subsuites": {
-            "r6_03_scalar_floats": sum_r6,
-            "r7_05_opt_floats": sum_r7,
-            "r8_06_hygienic_helpers": sum_r8,
-        },
-        "expected_cases": len(cases),
-        "actual_cases": len(cases),
-        "passed_cases": passed,
-        "failed_cases": failed,
+        "sanitize_passed": san_passed,
+        "release_passed": rel_passed,
+        "generated_sha256": generated_sha256,
+        "expected_generated_test_names": expected_test_names,
+        "generated_test_names": generated_test_names,
+        "native_execution": execution_by_mode,
+        "invalid_native_tokens": sorted(invalid_native_tokens),
+        "emitter_inventory": emitter_inventory,
+        "r6_03_native_compile_diagnostics": historical_r6_03_diagnostics,
         "duration_ms": dt_ms,
     }
     return cases, summary
+
+
+NEGATIVE_EMIT_SOURCE = """\
+//@ ensures result == 2.0
+pub fn oracle_wrong_constant() f64 {
+    return 1.0
+}
+"""
+NEGATIVE_EMIT_NAMES = {"kprove_diff_generators_sanity", "kprove_diff_oracle_wrong_constant"}
+
+
+def run_negative_emit_tests_leg(
+    kprove_bin: Path, kova_bin: str, seed: int
+) -> tuple[list[OracleCaseResult], dict[str, Any]]:
+    """A deterministic wrong mathematical postcondition must actually fail natively."""
+    t0 = time.monotonic()
+    result = decode_ieee(BINARY64, 0x3FF0000000000000)
+    expected = decode_ieee(BINARY64, 0x4000000000000000)
+    if ieee_cmp(result, expected, "=="):
+        raise ValueError("negative emitted-test fixture must be false in the independent oracle")
+    witness = {"result_bits": result.hex_bits(), "contract_rhs_bits": expected.hex_bits(), "seed": seed, "admissible": True}
+    cases: list[OracleCaseResult] = []
+    generated_sha256: Optional[str] = None
+    executions: dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="kprove_oracle_emit_negative_") as td:
+        root = Path(td)
+        (root / "src").mkdir()
+        (root / "kova.toml").write_text('name = "oracle_emit_negative"\nversion = "0.1.0"\n', encoding="utf-8")
+        src_path = root / "src" / "negative.kova"
+        test_path = root / "src" / "negative_prop.test.kova"
+        src_path.write_text(NEGATIVE_EMIT_SOURCE, encoding="utf-8")
+        emit_rc, raw, err, _ = run_cmd([
+            str(kprove_bin), "--json", f"--emit-tests={test_path}", f"--seed={seed}", str(src_path)
+        ], timeout=30.0)
+        names: list[str] = []
+        if test_path.is_file():
+            generated_sha256 = sha256_file(test_path)
+            names = re.findall(r'^test "([^"\n]+)"', test_path.read_text(encoding="utf-8"), re.MULTILINE)
+        try:
+            receipt = json.loads(raw)
+            inventory = {key: receipt.get(key) for key in ("generated", "translated_assertions", "untranslated_assertions", "skipped_fns")}
+            emitted_ok = (
+                receipt.get("mode") == "emit_tests" and receipt.get("status") == "ok"
+                and receipt.get("exit_code") == emit_rc == 0
+                and all(type(value) is int for value in inventory.values())
+                and inventory == {"generated": 1, "translated_assertions": 1, "untranslated_assertions": 0, "skipped_fns": 0}
+                and len(names) == len(NEGATIVE_EMIT_NAMES) and set(names) == NEGATIVE_EMIT_NAMES
+            )
+        except (json.JSONDecodeError, AttributeError):
+            inventory = {}
+            emitted_ok = False
+        cases.append(OracleCaseResult(
+            id="emit_tests:negative:one_translated_assertion", leg="emit_tests", defect_tag="AS-23",
+            kind="negative_property", expected="one translated assertion and exact two-test inventory",
+            actual=f"rc={emit_rc}, inventory={inventory}, tests={names}",
+            status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(emit_rc) else ("PASS" if emitted_ok else "FAIL"),
+            oracle_witness={**witness, "generated_sha256": generated_sha256},
+            detail="" if emitted_ok else (raw + err).strip()[-500:],
+        ))
+        for mode in ("sanitize", "release"):
+            if test_path.is_file():
+                rc, out, err, _ = run_cmd([kova_bin, "test", f"--{mode}", "--no-cache"], cwd=root, timeout=120.0)
+            else:
+                rc, out, err = -1, "", "negative generated test missing"
+            execution = kova_test_execution(out)
+            executions[mode] = {"rc": rc, **execution}
+            passed, failed = parse_kova_test_counts(out + "\n" + err)
+            status_by_test = {row["name"]: row["status"] for row in execution["test_results"]}
+            ok = (
+                rc == 1 and (passed, failed) == (1, 1) and execution["cached"] == 0
+                and len(execution["test_results"]) == 2
+                and status_by_test == {
+                    "kprove_diff_generators_sanity": "pass",
+                    "kprove_diff_oracle_wrong_constant": "FAIL",
+                }
+                and "panic: PROPERTY FAILED in oracle_wrong_constant " in out + "\n" + err
+            )
+            cases.append(OracleCaseResult(
+                id=f"emit_tests:negative:property_fails_{mode}", leg="emit_tests", defect_tag="AS-23",
+                kind="negative_property", expected="runtime property failure in named test, sampler passes",
+                actual=f"rc={rc}, passed={passed}, failed={failed}, outcomes={status_by_test}",
+                status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(rc) else ("PASS" if ok else "FAIL"),
+                oracle_witness={**witness, "execution": execution},
+                detail="" if ok else (out + err).strip()[-600:],
+            ))
+    return cases, {
+        **summarize_case_execution(cases, 3),
+        "source_sha256": hashlib.sha256(NEGATIVE_EMIT_SOURCE.encode("utf-8")).hexdigest(),
+        "generated_sha256": generated_sha256,
+        "emitted_inventory": inventory,
+        "native_execution": executions,
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def _check_r7_05_code(code: str) -> tuple[bool, str]:
+    for bad_tok in (".is_finite(", ".is_nan(", ".is_infinite("):
+        if bad_tok in code:
+            return False, f"raw float method {bad_tok} leaked in optional-float generated test"
+    for req_tok in ("__kprove_gen_opt_feq", "__kprove_gen_opt_is_finite", "__kprove_gen_opt_is_nan", "__kprove_gen_opt_is_inf"):
+        if req_tok not in code:
+            return False, f"missing expected optional-float helper {req_tok}"
+    return True, "ok"
+
+def _check_r8_06_code(code: str) -> tuple[bool, str]:
+    if "fn kprove_feq<" in code:
+        return False, "legacy non-hygienic helper kprove_feq collided with user function"
+    if "fn __kprove_gen_feq_1<" not in code:
+        return False, "expected collision-avoiding suffixed helper __kprove_gen_feq_1"
+    return True, "ok"
+
+
+def run_emit_tests_conformance_leg(
+    kprove_bin: Path, kova_bin: str, seed: int, timeout_sec: int, inject_mismatch: Optional[str]
+) -> tuple[list[OracleCaseResult], dict[str, Any]]:
+    # Keep historical replay on the four R6 observations only. Current assurance
+    # requires three positive subsuites plus the negative assertion-enforcement suite.
+    t0 = time.monotonic()
+    def run_r7():
+        f64_max = decode_ieee(BINARY64, F64_MAX_BITS)
+        f64_nan = decode_ieee(BINARY64, F64_QNAN_BITS)
+        f64_inf = decode_ieee(BINARY64, F64_INF_BITS)
+        assert _ieee_opt_eq(None, None) and not _ieee_opt_eq(None, f64_max)
+        assert _ieee_opt_eq(f64_max, f64_max) and not _ieee_opt_eq(f64_nan, f64_nan)
+        assert _ieee_opt_ne(f64_nan, f64_nan) and not _ieee_opt_ne(None, None)
+        assert f64_max.is_finite and f64_nan.is_nan and f64_inf.is_infinite
+        return run_emit_tests_leg(
+            kprove_bin, kova_bin, seed, timeout_sec,
+            src_code=R7_05_OPT_FLOAT_CONTRACTS, expected_fn_count=R7_05_EXPECTED_FN_COUNT,
+            defect_tag="R7-05", file_stem="opt_floats",
+            witness_meta={"opt_null_eq_null": True, "opt_null_eq_max": False,
+                          "opt_nan_eq_nan": False, "opt_nan_ne_nan": True,
+                          "predicates": ["is_finite", "is_nan", "is_infinite"]},
+            extra_code_check=_check_r7_05_code,
+        )
+
+    def run_r8():
+        return run_emit_tests_leg(
+            kprove_bin, kova_bin, seed, timeout_sec,
+            src_code=R8_06_HYGIENIC_CONTRACTS, expected_fn_count=R8_06_EXPECTED_FN_COUNT,
+            defect_tag="R8-06", file_stem="hygienic_helpers", run_smt=False,
+            witness_meta={"colliding_user_fns": ["kprove_feq", "kprove_fne", "__kprove_gen_feq"]},
+            extra_code_check=_check_r8_06_code,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            "r6_03_scalar_floats": pool.submit(run_independent_leg, "emit_tests_r6", 4, run_emit_tests_leg, kprove_bin, kova_bin, seed, timeout_sec, inject_mismatch),
+            "r7_05_opt_floats": pool.submit(run_independent_leg, "emit_tests_r7", 4, run_r7),
+            "r8_06_hygienic_helpers": pool.submit(run_independent_leg, "emit_tests_r8", 3, run_r8),
+            "negative_property": pool.submit(run_independent_leg, "emit_tests_negative", 3, run_negative_emit_tests_leg, kprove_bin, kova_bin, seed),
+        }
+        results = {name: fut.result() for name, fut in futures.items()}
+
+    cases = [case for result, _ in results.values() for case in result]
+    summaries = {name: summary for name, (_, summary) in results.items()}
+    negative = summaries.pop("negative_property")
+    all_summaries = [*summaries.values(), negative]
+    counts = {
+        name: sum(summary[name] for summary in all_summaries)
+        for name in ("expected_cases", "actual_cases", "passed_cases", "failed_cases", "infrastructure_error_count")
+    }
+    status = "INFRASTRUCTURE_ERROR" if counts["infrastructure_error_count"] else (
+        "PASS" if all(summary["status"] == "PASS" for summary in all_summaries) else "FAIL"
+    )
+
+    def total(field):
+        values = [summary.get(field) for summary in summaries.values()]
+        return sum(values) if all(type(value) is int and value >= 0 for value in values) else -1
+
+    def combined_rc(field):
+        values = [summary.get(field, -1) for summary in summaries.values()]
+        return next((value for value in values if value not in (0, None)), 0)
+
+    return cases, {
+        **counts, "status": status,
+        "smt_rc": combined_rc("smt_rc"), "emit_rc": combined_rc("emit_rc"),
+        "sanitize_rc": combined_rc("sanitize_rc"), "release_rc": combined_rc("release_rc"),
+        "generated": total("generated"), "translated_assertions": total("translated_assertions"),
+        "untranslated_assertions": total("untranslated_assertions"), "skipped_fns": total("skipped_fns"),
+        "sanitize_passed": total("sanitize_passed"), "release_passed": total("release_passed"),
+        "subsuites": summaries, "negative_property": negative,
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+    }
 
 
 # ==============================================================================
 # 7. Historical Archived-Revision Catch Verification (--verify-historical)
 # ==============================================================================
 
-HISTORICAL_EXPECTED_DEFECTS: dict[str, list[str]] = {
-    "0cecc36": ["R1-01", "R1-03"],
-    "567e93a": ["R3-01", "R3-02", "R4-03"],
-    "1007c95": ["R6-03"],
+# Every historical baseline names an exact commit and a fixed set of concrete
+# observations known to exercise its defect. A red unrelated case is not evidence.
+# For a multi-case family, require at least one of its listed false proofs.
+HISTORICAL_EXPECTED_DEFECTS: dict[str, dict[str, tuple[str, ...]]] = {
+    "0cecc36e62b7f8123d49083ae846e4c4cec24e39": {
+        "R1-01": (
+            "smt:R1-01:bad_gt_implies_finite", "smt:R1-01:bad_impl_gt_finite",
+            "smt:R1-01:bad_lt_implies_finite", "smt:R1-01:bad_eq_self_implies_finite",
+        ),
+        "R1-03": (
+            "smt:R1-03:bad_standalone_farr_refl", "smt:R1-03:bad_struct_farr_refl",
+            "smt:R1-03:bad_enum_farr_refl",
+        ),
+    },
+    "567e93a3fbd14755aa3525c96c0dc6cab3fb3780": {
+        "R3-01": (
+            "smt:R3-01:bad_pinf_div_pos_is_nan", "smt:R3-01:bad_pinf_div_neg_is_pinf",
+            "smt:R3-01:bad_div0_forced_pinf", "smt:R3-01:bad_f64_max_add_finite",
+            "smt:R3-01:bad_f32_max_mul_2_finite",
+        ),
+        "R3-02": (
+            "smt:R3-02:bad_eq_f64_max_lt", "smt:R3-02:bad_eq_f64_max_body_lt",
+            "smt:R3-02:bad_finite_lt_f64_max", "smt:R3-02:bad_finite_gt_neg_f64_max",
+            "smt:R3-02:bad_finite_lt_f32_max",
+        ),
+        "R4-03": (
+            "smt:R4-03:bad_cast_mid_is_inf", "smt:R4-03:bad_cast_at_pos_thresh_panics",
+            "smt:R4-03:bad_cast_at_neg_thresh_panics", "smt:R4-03:bad_f32_max_plus_1e30_is_inf",
+            "smt:R4-03:bad_f32_max_plus_1_is_inf", "smt:R4-03:bad_f64_max_plus_1_is_inf",
+        ),
+    },
+    # This is specifically a generated-source compiler rejection; not an SMT
+    # failure, non-JSON response from the historical CLI, or generic native error.
+    "1007c954cec41a5157da4313d3b70823753205d4": {
+        "R6-03": ("emit_tests:R6-03:kova_test_sanitize", "emit_tests:R6-03:kova_test_release"),
+    },
 }
+
+
+def classify_historical_observations(
+    full_sha: str,
+    smt_cases: list[OracleCaseResult],
+    smt_summary: dict[str, Any],
+    emit_cases: list[OracleCaseResult],
+    emit_summary: dict[str, Any],
+) -> dict[str, Any]:
+    expected = HISTORICAL_EXPECTED_DEFECTS.get(full_sha)
+    if not expected:
+        return {"caught": False, "expected_defect_tags": [], "caught_defect_tags": [],
+                "observations": {}, "error": "no registered historical expectation for this exact revision"}
+    observations: dict[str, list[str]] = {}
+    for tag, case_ids in expected.items():
+        if tag == "R6-03":
+            native_diags = emit_summary.get("r6_03_native_compile_diagnostics", {})
+            inventory = emit_summary.get("emitter_inventory")
+            # Accept the archived plaintext emitter metadata only as a historical
+            # observation. Both actual generated-source native diagnostics must
+            # independently match the old bug after a real archived partial emit.
+            if (
+                emit_summary.get("smt_rc") == 0
+                # Observed on exact 1007c95 (the archived emitter's known partial
+                # conversion): seven generated/translated, six skipped and
+                # six untranslated, exit 3. Merely returning 3 is not a catch.
+                and emit_summary.get("emit_rc") == 3
+                and inventory == {
+                    "generated": 7, "translated_assertions": 7,
+                    "untranslated_assertions": 6, "skipped_fns": 6,
+                }
+                and emit_summary.get("generated_sha256")
+                and emit_summary.get("invalid_native_tokens")
+                and isinstance(native_diags, dict)
+                and all(native_diags.get(mode) for mode in ("sanitize", "release"))
+                and all(any(c.id == cid and c.status == "FAIL" for c in emit_cases) for cid in case_ids)
+            ):
+                observations[tag] = list(case_ids)
+            else:
+                observations[tag] = []
+        else:
+            observations[tag] = [
+                c.id for c in smt_cases
+                if c.id in case_ids and c.defect_tag == tag and c.status == "FAIL"
+                and c.soundness_false_proof and (c.actual == "PROVED" or c.actual.startswith("PROVED["))
+                and c.oracle_witness.get("group_receipt_valid") is True
+            ]
+    # Group receipt/infrastructure errors cannot stand in for mathematical
+    # disagreement. Keep unrelated unsupported old capabilities visible as
+    # ordinary historical failures; a valid, concrete witness is required for
+    # every expected family independently.
+    infrastructure = smt_summary.get("group_receipt_errors", {})
+    caught_tags = [tag for tag, observed in observations.items() if observed]
+    return {
+        "caught": bool(expected) and len(caught_tags) == len(expected) and not infrastructure,
+        "expected_defect_tags": sorted(expected),
+        "caught_defect_tags": sorted(caught_tags),
+        "observations": observations,
+        "infrastructure_errors": infrastructure,
+    }
 
 
 def _find_cread_dir(repo_root: Path) -> Optional[Path]:
@@ -3134,7 +3735,12 @@ def run_historical_revision_check(
             "error": f"cannot resolve git commit {rev}: {sha_err.strip()}",
         }
     full_sha = sha_out.strip()
-    expected_tags = HISTORICAL_EXPECTED_DEFECTS.get(rev, HISTORICAL_EXPECTED_DEFECTS.get(full_sha[:7], []))
+    if full_sha not in HISTORICAL_EXPECTED_DEFECTS:
+        return {
+            "commit": rev, "full_sha": full_sha, "caught": False, "status": "FAIL",
+            "expected_defect_tags": [], "caught_defect_tags": [],
+            "error": "no registered historical expectation for this exact revision",
+        }
 
     with tempfile.TemporaryDirectory(prefix=f"kprove_hist_{rev}_") as td:
         tmp = Path(td)
@@ -3153,6 +3759,7 @@ def run_historical_revision_check(
                 "status": "FAIL",
                 "error": f"git archive failed: {err_arch.strip()}",
             }
+        archive_sha256 = sha256_file(tar_path)
         rc_tar, _, err_tar, _ = run_cmd(["tar", "-xf", str(tar_path), "-C", str(tmp)], timeout=30.0)
         if rc_tar != 0:
             return {
@@ -3166,7 +3773,7 @@ def run_historical_revision_check(
         kprove_dir = tmp / "kprove"
         build_env = _build_env_with_cread(repo_root)
         rc_build, out_build, err_build, _ = run_cmd(
-            [kova_bin, "build", "--release"],
+            [str(resolved_executable(kova_bin) or kova_bin), "build", "--release", "--no-cache"],
             cwd=kprove_dir,
             timeout=180.0,
             env=build_env,
@@ -3192,28 +3799,21 @@ def run_historical_revision_check(
     all_cases = smt_cases + emit_cases
     failed_cases = [c for c in all_cases if c.status != "PASS"]
     false_proofs = [c for c in all_cases if c.soundness_false_proof]
-    caught_tags = sorted({c.defect_tag for c in failed_cases})
+    observed_failure_tags = sorted({c.defect_tag for c in failed_cases})
     false_proof_tags = sorted({c.defect_tag for c in false_proofs})
-
-    # For revisions with expected soundness defects (R1-01/R1-03 on 0cecc36, R3-01/R3-02/R4-03 on 567e93a),
-    # verify EVERY expected tag was caught as an actual failure (and for SMT tags, as a false proof!).
-    smt_expected = [t for t in expected_tags if t != "R6-03"]
-    all_expected_caught = (
-        len(failed_cases) > 0
-        and all(t in caught_tags for t in expected_tags)
-        and all(t in false_proof_tags for t in smt_expected)
-    )
+    classification = classify_historical_observations(full_sha, smt_cases, smt_sum, emit_cases, emit_sum)
 
     return {
         "commit": rev,
         "full_sha": full_sha,
         "kprove_binary_sha256": bin_sha256,
+        "kprove_source_archive_sha256": archive_sha256,
+        "source_build_scope": "Historical kprove subtree only, built with current selected Kova and available local dependencies/solvers; not historical whole-toolchain build.",
         "build_ms": build_ms,
         "verify_ms": verify_ms,
         "overall_status": "FAIL" if failed_cases else "PASS",
-        "caught": all_expected_caught,
-        "expected_defect_tags": expected_tags,
-        "caught_defect_tags": caught_tags,
+        **classification,
+        "observed_failure_tags": observed_failure_tags,
         "false_proof_defect_tags": false_proof_tags,
         "false_proof_count": len(false_proofs),
         "false_proofs": [
@@ -3261,16 +3861,97 @@ def detect_tool_version(binary: str, args: list[str]) -> Optional[str]:
         return None
 
 
+def resolved_executable(selection: str | Path | None) -> Optional[Path]:
+    if not selection:
+        return None
+    found = shutil.which(os.fspath(selection))
+    if found is None:
+        return None
+    try:
+        resolved = Path(found).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return resolved if resolved.is_file() and os.access(resolved, os.X_OK) else None
+
+
+def resolve_numeric_tools(kova: str, kprove: str | Path) -> tuple[dict[str, Path], list[str]]:
+    selections: dict[str, str | Path] = {"kova": kova, "kprove": kprove, "z3": "z3", "cvc5": "cvc5"}
+    resolved: dict[str, Path] = {}
+    errors: list[str] = []
+    for key, selected in selections.items():
+        executable = resolved_executable(selected)
+        if executable is None:
+            errors.append(f"missing required tool(s): {key} ({selected})")
+        else:
+            resolved[key] = executable
+    # kprove currently invokes these command names on PATH, not the override
+    # variables. Reject disagreement rather than mislabeling the actual solvers.
+    for name in ("z3", "cvc5"):
+        configured = os.environ.get(f"{name.upper()}_BIN")
+        if configured and resolved_executable(configured) != resolved.get(name):
+            errors.append(f"{name.upper()}_BIN does not identify the {name} executable on PATH used by kprove")
+    return resolved, errors
+
+
+def hash_numeric_tools(paths: dict[str, Path]) -> tuple[dict[str, str], list[str]]:
+    digests: dict[str, str] = {}
+    errors: list[str] = []
+    for key, path in paths.items():
+        try:
+            digests[key] = sha256_file(path)
+        except OSError as exc:
+            errors.append(f"cannot hash selected {key}: {exc}")
+    return digests, errors
+
+
+def git_context(repo_root: Path) -> tuple[str, bool, list[str]]:
+    rc_sha, sha_out, _, _ = run_cmd(["git", "-C", str(repo_root), "rev-parse", "HEAD"])
+    rc_st, st_out, _, _ = run_cmd(["git", "-C", str(repo_root), "status", "--porcelain"])
+    sha = sha_out.strip().lower()
+    if rc_sha != 0 or re.fullmatch(r"[0-9a-f]{40}", sha) is None or rc_st != 0:
+        return "0" * 40, True, ["cannot establish Git revision and dirty status for numeric assurance"]
+    return sha, bool(st_out.strip()), []
+
+
+def run_independent_leg(
+    leg: str, expected_cases: int, fn: Callable[..., tuple[list[OracleCaseResult], dict[str, Any]]], *args: Any
+) -> tuple[list[OracleCaseResult], dict[str, Any]]:
+    t0 = time.monotonic()
+    try:
+        cases, summary = fn(*args)
+        if summary.get("expected_cases") != expected_cases:
+            raise ValueError(f"{leg} inventory differs from fixed count {expected_cases}")
+        return cases, summary
+    except Exception as exc:
+        diagnostic = OracleCaseResult(
+            id=f"{leg}:infrastructure_error", leg=leg, defect_tag="INFRASTRUCTURE",
+            kind="infrastructure", expected=f"{expected_cases} cases", actual=type(exc).__name__,
+            status="INFRASTRUCTURE_ERROR", oracle_witness={"expected_cases": expected_cases},
+            detail=str(exc),
+        )
+        return [diagnostic], {
+            "status": "INFRASTRUCTURE_ERROR", "expected_cases": expected_cases,
+            "actual_cases": 0, "passed_cases": 0, "failed_cases": 0,
+            "infrastructure_error_count": 1,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+
+def check_status(summary: dict[str, Any]) -> str:
+    return {"PASS": "pass", "FAIL": "fail", "INFRASTRUCTURE_ERROR": "infrastructure_error"}[summary["status"]]
+
+
 def main(argv: list[str]) -> int:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
-    default_kprove = Path(os.environ.get("KPROVE", str(script_dir / "kova-out" / "release" / "kprove")))
+    default_kprove = os.environ.get("KPROVE_BIN") or os.environ.get("KPROVE") or str(script_dir / "kova-out" / "release" / "kprove")
+    default_kova = os.environ.get("KOVA_BIN") or "kova"
 
     parser = argparse.ArgumentParser(
         description="Assurance Layer Pillar 2: Independent Numeric Differential Conformance Oracle for kprove",
     )
-    parser.add_argument("--kprove", type=Path, default=default_kprove, help="Path to kprove binary")
-    parser.add_argument("--kova", type=str, default=shutil.which("kova") or "", help="Path to kova binary")
+    parser.add_argument("--kprove", default=default_kprove, help="Path to kprove binary (default: KPROVE_BIN, KPROVE, repo binary)")
+    parser.add_argument("--kova", default=default_kova, help="Path to kova binary (default: KOVA_BIN, PATH)")
     parser.add_argument("--seed", type=int, default=20261229, help="Deterministic seed for numeric corpus & --emit-tests")
     parser.add_argument("--timeout", type=int, default=10, help="Per-VC SMT solver timeout in seconds")
     parser.add_argument("--json", action="store_true", dest="emit_json", help="Emit kova-evidence-v1 JSON to stdout")
@@ -3283,8 +3964,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--historical-commits",
         type=str,
-        default="0cecc36,567e93a",
-        help="Comma-separated git commits to verify under --verify-historical (default: 0cecc36,567e93a)",
+        default="0cecc36,567e93a,1007c95",
+        help="Comma-separated registered git commits under --verify-historical (default: 0cecc36,567e93a,1007c95)",
     )
     parser.add_argument(
         "--inject-mismatch",
@@ -3295,26 +3976,20 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     t_start = time.monotonic()
+    if not __debug__:
+        print("numeric assurance requires Python assertions; run without -O/PYTHONOPTIMIZE", file=sys.stderr)
+        return 2
 
-    # Fail-closed prerequisite checks
-    missing_tools: list[str] = []
-    if not args.kova or not shutil.which(args.kova):
-        missing_tools.append("kova")
-    if not args.kprove.is_file() or not os.access(args.kprove, os.X_OK):
-        missing_tools.append(f"kprove({args.kprove})")
-    z3_bin = shutil.which("z3")
-    cvc5_bin = shutil.which("cvc5")
-    if not z3_bin:
-        missing_tools.append("z3")
-    if not cvc5_bin:
-        missing_tools.append("cvc5")
-
-    rc_sha, sha_out, _, _ = run_cmd(["git", "-C", str(repo_root), "rev-parse", "HEAD"])
-    git_sha = sha_out.strip().lower() if rc_sha == 0 else ("0" * 40)
-    rc_st, st_out, _, _ = run_cmd(["git", "-C", str(repo_root), "status", "--porcelain"])
-    git_dirty = bool(st_out.strip()) if rc_st == 0 else True
+    # Resolve exact selected binaries before entering any temporary cwd.
+    # Record their actual paths/hash bytes before and after the checks.
+    tool_paths, missing_tools = resolve_numeric_tools(args.kova, args.kprove)
+    tool_digests, digest_errors = hash_numeric_tools(tool_paths)
+    missing_tools.extend(digest_errors)
+    git_sha, git_dirty, git_errors = git_context(repo_root)
+    missing_tools.extend(git_errors)
     source_digest = compute_kprove_source_digest(script_dir, Path(__file__).resolve())
     target_tag = detect_target()
+    tool_source_scope = "Selected local executable bytes and resolved paths; no claim that prebuilt binaries were compiled from the reported source revision."
 
     required_checks = [
         "oracle_self_check",
@@ -3325,32 +4000,16 @@ def main(argv: list[str]) -> int:
     if args.verify_historical:
         required_checks.append("historical_catch_verification")
 
-    kova_resolved = shutil.which(args.kova) if args.kova else None
+    kova_sha256 = tool_digests.get("kova")
+    kprove_sha256 = tool_digests.get("kprove")
     tool_versions: dict[str, str] = {}
-    tool_digests: dict[str, str] = {}
-    if kova_resolved and Path(kova_resolved).is_file():
-        kova_sha256 = sha256_file(Path(kova_resolved))
-        tool_digests["kova"] = kova_sha256
-        tool_versions["kova"] = detect_tool_version(kova_resolved, ["--version"]) or f"kova-sha256:{kova_sha256[:12]}"
-    else:
-        kova_sha256 = None
-    if args.kprove.is_file() and os.access(args.kprove, os.X_OK):
-        kprove_sha256 = sha256_file(args.kprove)
-        tool_digests["kprove"] = kprove_sha256
-        tool_versions["kprove"] = f"kprove-sha256:{kprove_sha256[:12]}"
-    else:
-        kprove_sha256 = None
-    if z3_bin and Path(z3_bin).is_file():
-        z3_sha256 = sha256_file(Path(z3_bin))
-        tool_digests["z3"] = z3_sha256
-        tool_versions["z3"] = detect_tool_version(z3_bin, ["--version"]) or f"z3-sha256:{z3_sha256[:12]}"
-    if cvc5_bin and Path(cvc5_bin).is_file():
-        cvc5_sha256 = sha256_file(Path(cvc5_bin))
-        tool_digests["cvc5"] = cvc5_sha256
-        tool_versions["cvc5"] = detect_tool_version(cvc5_bin, ["--version"]) or f"cvc5-sha256:{cvc5_sha256[:12]}"
+    for key, digest in tool_digests.items():
+        path = tool_paths[key]
+        version = detect_tool_version(str(path), ["--version"]) if key != "kprove" else None
+        tool_versions[key] = version or f"{key}-sha256:{digest[:12]}"
 
     if missing_tools:
-        err_msg = f"missing required tool(s): {', '.join(missing_tools)}"
+        err_msg = "; ".join(missing_tools)
         infra_checks = [
             {
                 "id": cid,
@@ -3379,9 +4038,13 @@ def main(argv: list[str]) -> int:
             "target": target_tag,
             "tool_versions": tool_versions,
             "tool_digests": tool_digests,
+            "tool_paths": {key: str(path) for key, path in tool_paths.items()},
+            "tool_source_scope": tool_source_scope,
+            "input_identity_status": "fail",
+            "cache_policy": "always-fresh-native-and-solver",
             "required_checks": required_checks,
             "checks": infra_checks,
-            "kprove_binary": str(args.kprove),
+            "kprove_binary": str(tool_paths.get("kprove", args.kprove)),
             "kprove_binary_sha256": kprove_sha256,
             "seed": args.seed,
             "inject_mismatch": args.inject_mismatch,
@@ -3403,22 +4066,23 @@ def main(argv: list[str]) -> int:
     cvc5_ver = tool_versions["cvc5"]
 
     # Leg 0: Independent oracle self-check
-    c0, sum0 = run_oracle_self_check()
+    c0, sum0 = run_independent_leg("oracle_self_check", 4, run_oracle_self_check)
 
     # Legs 1, 2, 3 in parallel for fast wall-clock execution on HEAD (<10 s)
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        f_native = pool.submit(run_native_kova_leg, args.kova, args.seed, args.inject_mismatch)
-        f_smt = pool.submit(run_kprove_smt_leg, args.kprove, args.timeout, args.inject_mismatch)
-        f_emit = pool.submit(run_emit_tests_leg, args.kprove, args.kova, args.seed, args.timeout, args.inject_mismatch)
+        f_native = pool.submit(run_independent_leg, "native_kova", 2, run_native_kova_leg, str(tool_paths["kova"]), args.seed, args.inject_mismatch)
+        f_smt = pool.submit(run_independent_leg, "kprove_smt", 57, run_kprove_smt_leg, tool_paths["kprove"], args.timeout, args.inject_mismatch)
+        f_emit = pool.submit(run_independent_leg, "emit_tests", 14, run_emit_tests_conformance_leg, tool_paths["kprove"], str(tool_paths["kova"]), args.seed, args.timeout, args.inject_mismatch)
         c1, sum1 = f_native.result()
         c2, sum2 = f_smt.result()
         c3, sum3 = f_emit.result()
 
     all_cases = c0 + c1 + c2 + c3
     expected_cases = sum0["expected_cases"] + sum1["expected_cases"] + sum2["expected_cases"] + sum3["expected_cases"]
-    actual_cases = len(all_cases)
-    passed_cases = sum(1 for c in all_cases if c.status == "PASS")
+    actual_cases = sum(x["actual_cases"] for x in (sum0, sum1, sum2, sum3))
+    passed_cases = sum(x["passed_cases"] for x in (sum0, sum1, sum2, sum3))
     failed_cases = actual_cases - passed_cases
+    infrastructure_error_count = sum(x.get("infrastructure_error_count", 0) for x in (sum0, sum1, sum2, sum3))
 
     head_ok = (
         failed_cases == 0
@@ -3441,13 +4105,21 @@ def main(argv: list[str]) -> int:
                     run_historical_revision_check,
                     repo_root=repo_root,
                     rev=rev,
-                    kova_bin=args.kova,
+                    kova_bin=str(tool_paths["kova"]),
                     seed=args.seed,
                     timeout_sec=args.timeout,
                 )
                 for rev in revs
             ]
-            rev_results = [f.result() for f in futs]
+            rev_results = []
+            for rev, future in zip(revs, futs):
+                try:
+                    rev_results.append(future.result())
+                except Exception as exc:
+                    rev_results.append({
+                        "commit": rev, "caught": False, "status": "FAIL",
+                        "infrastructure_error": f"{type(exc).__name__}: {exc}",
+                    })
         hist_ok = len(rev_results) > 0 and all(bool(r.get("caught")) for r in rev_results)
         historical_block = {
             "status": "PASS" if (head_ok and hist_ok) else "FAIL",
@@ -3465,7 +4137,7 @@ def main(argv: list[str]) -> int:
     checks: list[dict[str, Any]] = [
         {
             "id": "oracle_self_check",
-            "status": "pass" if sum0["status"] == "PASS" else "fail",
+            "status": check_status(sum0),
             "duration_ms": sum0["duration_ms"],
             "expected_cases": sum0["expected_cases"],
             "actual_cases": sum0["actual_cases"],
@@ -3478,7 +4150,7 @@ def main(argv: list[str]) -> int:
         },
         {
             "id": "native_kova_vs_oracle",
-            "status": "pass" if sum1["status"] == "PASS" else "fail",
+            "status": check_status(sum1),
             "duration_ms": sum1["duration_ms"],
             "expected_cases": sum1["expected_cases"],
             "actual_cases": sum1["actual_cases"],
@@ -3491,7 +4163,7 @@ def main(argv: list[str]) -> int:
         },
         {
             "id": "kprove_smt_vs_oracle",
-            "status": "pass" if sum2["status"] == "PASS" else "fail",
+            "status": check_status(sum2),
             "duration_ms": sum2["duration_ms"],
             "expected_cases": sum2["expected_cases"],
             "actual_cases": sum2["actual_cases"],
@@ -3504,7 +4176,7 @@ def main(argv: list[str]) -> int:
         },
         {
             "id": "kprove_emit_tests_conformance",
-            "status": "pass" if sum3["status"] == "PASS" else "fail",
+            "status": check_status(sum3),
             "duration_ms": sum3["duration_ms"],
             "expected_cases": sum3["expected_cases"],
             "actual_cases": sum3["actual_cases"],
@@ -3541,7 +4213,25 @@ def main(argv: list[str]) -> int:
             }
         )
 
-    overall_ok = head_ok and hist_ok
+    final_tool_paths, identity_errors = resolve_numeric_tools(args.kova, args.kprove)
+    final_tool_digests, final_digest_errors = hash_numeric_tools(final_tool_paths)
+    identity_errors.extend(final_digest_errors)
+    if final_tool_paths != tool_paths or final_tool_digests != tool_digests:
+        identity_errors.append("selected tool paths or binary bytes changed during the numeric run")
+    final_git_sha, final_git_dirty, final_git_errors = git_context(repo_root)
+    identity_errors.extend(final_git_errors)
+    final_source_digest = compute_kprove_source_digest(script_dir, Path(__file__).resolve())
+    if (final_git_sha, final_git_dirty, final_source_digest) != (git_sha, git_dirty, source_digest):
+        identity_errors.append("Git revision, dirty context or numeric source inputs changed during the run")
+    if identity_errors:
+        # Do not advertise a check as evidence for inputs/tools whose identity
+        # changed. Preserve observed individual cases for diagnosis.
+        for check in checks:
+            check["status"] = "infrastructure_error"
+            check["diagnostics"].extend(identity_errors)
+        if historical_block is not None:
+            historical_block["status"] = "FAIL"
+    overall_ok = head_ok and hist_ok and not identity_errors
     duration_ms = int((time.monotonic() - t_start) * 1000)
 
     evidence: dict[str, Any] = {
@@ -3556,9 +4246,19 @@ def main(argv: list[str]) -> int:
         "target": target_tag,
         "tool_versions": tool_versions,
         "tool_digests": tool_digests,
+        "tool_paths": {key: str(path) for key, path in tool_paths.items()},
+        "tool_digests_after": final_tool_digests,
+        "tool_paths_after": {key: str(path) for key, path in final_tool_paths.items()},
+        "tool_source_scope": tool_source_scope,
+        "source_digest_after": final_source_digest,
+        "git_sha_after": final_git_sha,
+        "dirty_after": final_git_dirty,
+        "input_identity_status": "pass" if not identity_errors else "fail",
+        "input_identity_errors": identity_errors,
+        "cache_policy": "always-fresh-native-and-solver",
         "required_checks": required_checks,
         "checks": checks,
-        "kprove_binary": str(args.kprove.resolve()),
+        "kprove_binary": str(tool_paths["kprove"]),
         "kprove_binary_sha256": kprove_sha256,
         "kova_version": kova_ver,
         "solvers": {"z3": z3_ver, "cvc5": cvc5_ver},
@@ -3568,6 +4268,7 @@ def main(argv: list[str]) -> int:
         "actual_cases": actual_cases,
         "passed_cases": passed_cases,
         "failed_cases": failed_cases,
+        "infrastructure_error_count": infrastructure_error_count,
         "duration_ms": duration_ms,
         "overall_status": "pass" if overall_ok else "fail",
         "legs": {
@@ -3633,4 +4334,6 @@ def _finalize_output(
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, cancel_owned_commands)
+    signal.signal(signal.SIGINT, cancel_owned_commands)
     raise SystemExit(main(sys.argv[1:]))

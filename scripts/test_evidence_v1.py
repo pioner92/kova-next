@@ -345,6 +345,71 @@ class TestEvidenceV1HelpersAndCLI(unittest.TestCase):
             d3 = evidence_v1.compute_source_digest(pkg)
             self.assertNotEqual(d1, d3)
 
+    def test_source_digest_binds_local_native_inputs_and_transitive_headers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ev-native-") as td:
+            root = Path(td)
+            pkg = root / "pkg"
+            pkg.mkdir()
+            (pkg / "kova.toml").write_text('name = "pkg"\nversion = "0.1.0"\n[c]\nsources = ["bridge.cpp"]\nlibs = ["fixture"]\n')
+            (pkg / "bridge.cpp").write_text('#include "local.hpp"\n')
+            (pkg / "local.hpp").write_text('#include "../external.h"\n')
+            external = root / "external.h"
+            external.write_text('#define BASE 1\n')
+            archive = pkg / "libfixture.a"
+            archive.write_bytes(b"first archive fixture")
+            before = evidence_v1.compute_source_digest(pkg)
+            for path, replacement in ((external, b"#define BASE 2\n"), (pkg / "local.hpp", b"#include \"../external.h\"\n// edit\n"), (pkg / "bridge.cpp", b"#include \"local.hpp\"\n// edit\n"), (archive, b"changed archive fixture")):
+                path.write_bytes(replacement)
+                after = evidence_v1.compute_source_digest(pkg)
+                self.assertNotEqual(before, after, f"source change not represented: {path.name}")
+                before = after
+            self.assertTrue(evidence_v1.capture_source_receipt(pkg)["limitations"])
+
+    def test_merge_accepts_compatible_reports_and_rejects_context_drift(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ev-merge-") as td:
+            root = Path(td)
+            a = make_valid_evidence()
+            b = copy.deepcopy(a)
+            for doc, idx in ((a, 0), (b, 1)):
+                doc["checks"] = [doc["checks"][idx]]
+                doc["required_checks"] = [doc["checks"][0]["id"]]
+            pa, pb = root / "a.json", root / "b.json"
+            pa.write_text(json.dumps(a))
+            cli = [sys.executable, str(SCRIPTS_DIR / "evidence_v1.py"), "emit", "--merge", str(pa), "--merge", str(pb), "--validate"]
+            pb.write_text(json.dumps(b))
+            result = subprocess.run(cli, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(json.loads(result.stdout)["checks"]), 2)
+            for field, update in (
+                ("git_sha", SHA40_B), ("source_digest", SHA64_4),
+                ("dirty", True), ("target", "linux-x86_64"),
+                ("tool_digests", {**b["tool_digests"], "kova": SHA64_4}),
+                ("cache_policy", {"no_cache_requested": True}),
+                ("aq_reference_rev", SHA40_B),
+            ):
+                incompatible = copy.deepcopy(b)
+                incompatible[field] = update
+                pb.write_text(json.dumps(incompatible))
+                result = subprocess.run(cli, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, field)
+                self.assertIn("incompatible evidence merge context", result.stderr)
+
+    def test_merge_retains_failed_diagnostics_and_verdict(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ev-merge-failed-") as td:
+            record = make_valid_evidence()
+            record.update(overall_status="fail", validation_errors=["fixture input validation failed"])
+            path = Path(td) / "failed.json"
+            path.write_text(json.dumps(record))
+            args = [sys.executable, str(SCRIPTS_DIR / "evidence_v1.py"), "emit", "--merge", str(path)]
+            result = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), record)
+            result = subprocess.run([*args, "--validate"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            merged = json.loads(result.stdout)
+            self.assertEqual(merged["overall_status"], "fail")
+            self.assertIn(record["validation_errors"][0], merged["validation_errors"])
+
     def test_cli_validate_and_emit_merge_roundtrip(self) -> None:
         ev_cli = str(SCRIPTS_DIR / "evidence_v1.py")
         with tempfile.TemporaryDirectory(prefix="ev-cli-") as td:

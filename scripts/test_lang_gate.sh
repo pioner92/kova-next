@@ -289,7 +289,7 @@ PY
 # Also emit and validate --fast evidence on live aq_pilot/core.
 LANG_SHA="$(git -C "$LANG_ROOT" rev-parse HEAD)"
 LIVE_EV="$TMPD/live_fast_evidence.json"
-"$GATE" --fast --package aq_pilot/core --evidence-out="$LIVE_EV" > "$TMPD/live_fast.out"
+"$GATE" --fast --package aq_pilot/core --evidence-out="$LIVE_EV" --allow-dirty > "$TMPD/live_fast.out"
 python3 "$EVIDENCE_PY" validate "$LIVE_EV" --expected-sha "$LANG_SHA" --allow-dirty > "$TMPD/live_ev_val.out"
 grep -Fq "EVIDENCE VALID" "$TMPD/live_ev_val.out"
 python3 - "$LIVE_EV" <<'PY'
@@ -304,95 +304,9 @@ assert ev["checks"][0]["actual_cases"] == ev["checks"][0]["expected_cases"]
 PY
 echo "PASS [7/8]: --evidence-out validated by evidence_v1.py validate (clean repo + live repo)"
 
-echo "=== 8. Testing --assurance tier (missing checks -> infrastructure_error + full pass) ==="
-STUBS="$TMPD/assurance_stubs"
-mkdir -p "$STUBS"
-cat > "$STUBS/pass_oracle.py" <<'EOF'
-import json
-print("EVIDENCE_CHECK_JSON:" + json.dumps({
-    "expected_cases": 12,
-    "actual_cases": 12,
-    "raw_samples": [1.5, 2.5, 3.5],
-    "summary": {"count": 3, "min": 1.5, "median": 2.5, "max": 3.5},
-}))
-EOF
-cat > "$STUBS/pass_abi.py" <<'EOF'
-print("expected_cases=4 actual_cases=4")
-EOF
-cat > "$STUBS/pass_matrix.sh" <<'EOF'
-#!/usr/bin/env bash
-echo "expected_cases=6 actual_cases=6"
-EOF
-cat > "$STUBS/fail_matrix.sh" <<'EOF'
-#!/usr/bin/env bash
-echo "warm/cold mismatch detected" >&2
-exit 1
-EOF
-cat > "$STUBS/pass_quint_replay.py" <<'EOF'
-print("expected_cases=3 actual_cases=3")
-EOF
-cat > "$STUBS/pass_domain.py" <<'EOF'
-print("expected_cases=8 actual_cases=8")
-EOF
-chmod +x "$STUBS/pass_matrix.sh" "$STUBS/fail_matrix.sh"
-
-# 8a. Mixed run: 2 passing + 1 failing + 2 missing -> all 5 reported, missing marked infrastructure_error.
-MIXED_EV="$TMPD/assurance_mixed.json"
-set +e
-ASSURANCE_NUMERIC_ORACLE="$STUBS/pass_oracle.py" \
-CHECK_ABI_MANIFEST="$STUBS/pass_abi.py" \
-WARM_COLD_MATRIX_TEST="$STUBS/fail_matrix.sh" \
-QUINT_REPLAY_TEST="$STUBS/does_not_exist_replay.py" \
-DOMAIN_PROPERTY_TEST="$STUBS/does_not_exist_domain.py" \
-  "$GATE" --assurance --package "$CLEAN_PKG" --evidence-out="$MIXED_EV" --json > "$TMPD/assurance_mixed_out.json"
-MIXED_RC=$?
-set -e
-if [[ "$MIXED_RC" -eq 0 ]]; then
-  echo "FAIL [8/8]: --assurance MUST fail closed when checks fail or are missing!" >&2
-  exit 1
-fi
-python3 - "$MIXED_EV" <<'PY'
-import json, sys
-ev = json.load(open(sys.argv[1]))
-assert ev["schema"] == "kova-evidence-v1"
-assert ev["mode"] == "assurance"
-assert ev["overall_status"] == "fail"
-by_id = {c["id"]: c for c in ev["checks"]}
-assert set(ev["required_checks"]) == {
-    "assurance_numeric_oracle",
-    "abi_manifest",
-    "warm_cold_matrix",
-    "quint_replay",
-    "domain_property",
-}
-assert by_id["assurance_numeric_oracle"]["status"] == "pass"
-assert by_id["abi_manifest"]["status"] == "pass"
-assert by_id["warm_cold_matrix"]["status"] == "fail"
-assert by_id["quint_replay"]["status"] == "infrastructure_error"
-assert by_id["quint_replay"]["binary_sha256"] is None
-assert by_id["domain_property"]["status"] == "infrastructure_error"
-assert by_id["domain_property"]["binary_sha256"] is None
-PY
-set +e
-python3 "$EVIDENCE_PY" validate "$MIXED_EV" --expected-sha "$CLEAN_SHA" >/dev/null 2>&1
-VAL_MIXED_RC=$?
-set -e
-if [[ "$VAL_MIXED_RC" -eq 0 ]]; then
-  echo "FAIL [8/8]: evidence_v1.py validate MUST reject failing/missing assurance evidence!" >&2
-  exit 1
-fi
-
-# 8b. Full passing assurance run against clean git repo -> validates cleanly without --allow-dirty!
-PASS_EV="$TMPD/assurance_pass.json"
-ASSURANCE_NUMERIC_ORACLE="$STUBS/pass_oracle.py" \
-CHECK_ABI_MANIFEST="$STUBS/pass_abi.py" \
-WARM_COLD_MATRIX_TEST="$STUBS/pass_matrix.sh" \
-QUINT_REPLAY_TEST="$STUBS/pass_quint_replay.py" \
-DOMAIN_PROPERTY_TEST="$STUBS/pass_domain.py" \
-  "$GATE" --assurance --package "$CLEAN_PKG" --evidence-out="$PASS_EV" --require-clean > "$TMPD/assurance_pass.out"
-python3 "$EVIDENCE_PY" validate "$PASS_EV" --expected-sha "$CLEAN_SHA" > "$TMPD/assurance_pass_val.out"
-grep -Fq "EVIDENCE VALID" "$TMPD/assurance_pass_val.out"
-echo "PASS [8/8]: --assurance tier verified (missing->infrastructure_error + full passing unified evidence)"
+echo "=== 8. Testing --assurance tier with required child/model receipts and stable input identity ==="
+python3 "$LANG_ROOT/scripts/test_assurance_gate.py"
+echo "PASS [8/9]: --assurance required receipt integration (isolated fixtures)"
 
 echo "=== 9. Testing OPT-07 (external KOVA_TIA override + in-process parity) and OPT-11 (honest timing + lazy fast plan) ==="
 # 9a. External KOVA_TIA override MUST execute via subprocess (never bypassed by in-process import).

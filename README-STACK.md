@@ -25,7 +25,7 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
 - **Tier 0 (`--fast`)** keeps the inner edit-test loop at **0 ms SMT overhead** by default (`kova-tia.py --run` or `kova test`), with opt-in `--with-proof` for warm incremental `kprove --affected`.
 - **Tier 1 (`--pr`)** runs ASan/UBSan sanitized tests, `kprove --package --audit-callers`, and cached Quint manifest checks (`specs/quint-manifest.tsv`) with `--fail-at-end` enabled by default.
 - **Tier 2 (`--deep`)** runs sanitized + release tests, dual-solver `kprove --solver=both --emit-proof-cert`, proof-gated `kova_proved build --release` (for packages with `fn main` or `export c`), optional `m3_prof.py audit` zero-allocation verification on the built Mach-O binary/dylib, and Quint manifest verification (`--fail-at-end` default ON).
-- **Opt-in Assurance Tier (`--assurance`, `--evidence-out=<path>`)** runs the 5 independent Assurance Layer pillars fail-at-end and validates a canonical `kova-evidence-v1` report (`scripts/evidence_v1.py`): numeric differential oracle (`kprove/assurance_numeric_oracle.py`), ABI v18 manifest validator (`scripts/check-abi-manifest.py` against `specs/abi-manifest.json`), 10-class warm-vs-cold toolchain matrix (`kova_fork/test_warm_cold_matrix.sh`), Quint queue/SQLite/SSE model + live SQLite WAL trace replay (`specs/aq_engine_queue.qnt`, `aq_engine_slice/test_quint_replay.py`), and 4,000-transition multi-domain GPU/slot-arena property oracle (`libs/gpu_tokens/test_domain_property.py`), all documented in `specs/assurance-coverage-matrix.json` with **0% overhead** on `--fast` and **bit-identical** release binaries.
+- **Opt-in Assurance Tier (`--assurance`, `--evidence-out=<path>`)** runs the five independent Assurance Layer pillars as six separately reported checks, fail-at-end and validates a canonical `kova-evidence-v1` report (`scripts/evidence_v1.py`): numeric differential oracle (`kprove/assurance_numeric_oracle.py`), ABI v18 manifest validator (`scripts/check-abi-manifest.py` against `specs/abi-manifest.json`), 10-class warm-vs-cold toolchain matrix (`kova_fork/test_warm_cold_matrix.sh`), separate Quint model check and bounded model-trace/live SQLite WAL replay (`specs/aq_engine_queue.qnt`, `aq_engine_slice/test_quint_replay.py`), and 4,000-transition multi-domain GPU/slot-arena property oracle (`libs/gpu_tokens/test_domain_property.py`), all documented in `specs/assurance-coverage-matrix.json` with no default Assurance execution on `--fast`. Release binary parity and performance are measured separately; full-matrix zero regression is not presumed.
 
 ---
 
@@ -74,8 +74,10 @@ Daily Loop (0 ms SMT)      Formal Verification            Hardware & Bridges
   --audit-fn aq_bridge_dot_u32_simd \
   --audit-fn aq_bridge_may_report
 
-# Opt-in Assurance Layer (all 5 independent pillars + fail-closed kova-evidence-v1 validation)
-./scripts/lang-gate.sh --assurance --evidence-out=/tmp/assurance_evidence.json
+# Opt-in Assurance Layer (five pillars, six checks, fail-closed evidence)
+./scripts/lang-gate.sh --assurance --no-cache --evidence-out=/tmp/assurance_evidence.json
+# Optional required pinned Rust ABI reference: --aq-root <dir> --aq-rev <full-sha>
+# External tool binaries must be explicitly selected; use --assurance-timeout for opt-in check bounds.
 
 # Inspect planned commands without executing
 ./scripts/lang-gate.sh --deep --package rust_bridge/kova_ffi --dry-run

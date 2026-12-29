@@ -14,6 +14,11 @@ code surfaces in < 100 ms using pure Python 3 stdlib:
 
 Supports --json, --evidence-out=<path> (`kova-evidence-v1` schema compatible with
 scripts/evidence_v1.py), and --fail-at-end.
+
+Without an explicit reference, PASS means the five local surfaces only. To
+check cross-repository parity at a known clean commit, pass --aq-root,
+--aq-rev <full SHA>, and --reference-required. A bare --aq-root validates an
+explicit comparison checkout/fixture but does not establish pinned parity.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import io
 import json
 import os
 import platform
@@ -28,6 +34,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -150,18 +158,20 @@ def collect_git_metadata(lang_root: Path) -> tuple[str, bool]:
     return "0" * 40, True
 
 
-def collect_tool_metadata() -> tuple[dict[str, str], dict[str, str]]:
+def collect_tool_metadata() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Collect tool_versions and tool_digests (including kova and python3)."""
     versions: dict[str, str] = {}
     digests: dict[str, str] = {}
+    paths: dict[str, str] = {}
 
     kova_bin = os.environ.get("KOVA_BIN") or shutil.which("kova") or ""
     if kova_bin:
-        kp = Path(kova_bin)
+        kp = Path(shutil.which(kova_bin) or kova_bin)
         if kp.is_file():
             real_kp = kp.resolve()
             kdig = sha256_file(real_kp)
             digests["kova"] = kdig
+            paths["kova"] = str(real_kp)
             ver = f"kova-sha256:{kdig[:12]}"
             try:
                 proc = subprocess.run(
@@ -186,8 +196,9 @@ def collect_tool_metadata() -> tuple[dict[str, str], dict[str, str]]:
     if py_path.is_file():
         digests["python3"] = sha256_file(py_path)
         versions["python3"] = f"Python {platform.python_version()}"
+        paths["python3"] = str(py_path)
 
-    return versions, digests
+    return versions, digests, paths
 
 
 def compute_surfaces_source_digest(files: list[tuple[str, Path]]) -> str:
@@ -327,6 +338,22 @@ class Checker:
         )
         if not passed and not self.fail_at_end:
             raise ValidationAbort()
+
+
+def run_surface(checker: Checker, surface: str, fn: Any, *args: Any) -> Any:
+    """Malformed input is a failed surface, not an unstructured early crash."""
+    start_errs = len(checker.errors)
+    t0 = time.perf_counter()
+    try:
+        return fn(*args)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        checker.add_error(
+            surface,
+            "UNSUPPORTED_OR_INVALID_SURFACE_INPUT",
+            f"{type(exc).__name__}: {exc}",
+        )
+        checker.finish_surface(surface, start_errs, t0, 1, SCHEMA_MANIFEST, {})
+        return None
 
 
 def validate_manifest_self(manifest: dict[str, Any], checker: Checker) -> None:
@@ -478,6 +505,20 @@ def validate_manifest_self(manifest: dict[str, Any], checker: Checker) -> None:
     seen_exp: set[str] = set()
     for e in exports:
         name = e.get("name", "")
+        count = e.get("c_param_count")
+        params = e.get("c_params")
+        if (
+            type(count) is not int
+            or count < 0
+            or not isinstance(params, list)
+            or any(not isinstance(p, str) or not p for p in params)
+            or count != len(params)
+        ):
+            checker.add_error(
+                surface,
+                "EXPORT_C_PARAM_COUNT_INTERNAL_DRIFT",
+                f"export '{name}': c_param_count {count!r} must equal the length of c_params",
+            )
         if not name.startswith(prefix):
             checker.add_error(
                 surface,
@@ -527,7 +568,7 @@ def validate_canonical_tags_kova(
 
     consts: dict[str, tuple[str, int]] = {}
     const_re = re.compile(
-        r"^\s*pub\s+const\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*=\s*([0-9_]+)\s*$",
+        r"^\s*pub\s+const\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*=\s*([0-9][0-9_]*)\s*$",
         re.M,
     )
     for m in const_re.finditer(clean):
@@ -597,7 +638,7 @@ def validate_canonical_tags_kova(
         body, _ = blk
         arms: dict[int, str] = {}
         arm_re = re.compile(
-            rf"^\s*([0-9_]+)\s*=>\s*return\s+{re.escape(kova_enum)}\.([A-Za-z0-9_]+)\s*$",
+            rf"^\s*([0-9][0-9_]*)\s*=>\s*return\s+{re.escape(kova_enum)}\.([A-Za-z0-9_]+)\s*$",
             re.M,
         )
         for am in arm_re.finditer(body):
@@ -617,6 +658,16 @@ def validate_canonical_tags_kova(
                 "KOVA_DECODER_MISMATCH",
                 f"{rel}: {dec_fn} match arms drift from manifest for {enum_name}",
                 {"expected": expected_arms, "actual": arms},
+            )
+        # Wire tags outside the manifest range (including sentinels) must
+        # decode to null, not an ordinary variant. A wildcard is not a
+        # numeric discriminant, and validating literal arms alone misses it.
+        defaults = re.findall(r"^\s*_\s*=>\s*([^\r\n]+)$", body, re.M)
+        if [re.sub(r"\s+", " ", d.strip()) for d in defaults] != ["return null"]:
+            checker.add_error(
+                surface,
+                "KOVA_DECODER_DEFAULT_MISMATCH",
+                f"{rel}: {dec_fn} must have exactly one wildcard arm returning null",
             )
         decoders_checked += 1
 
@@ -698,7 +749,7 @@ def parse_bridge_kova(
 
     found_consts: dict[str, tuple[str, int]] = {}
     const_re = re.compile(
-        r"^\s*export\s+c\s+const\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*=\s*([0-9_]+)\s*$",
+        r"^\s*export\s+c\s+const\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*=\s*([0-9][0-9_]*)\s*$",
         re.M,
     )
     for m in const_re.finditer(clean):
@@ -706,6 +757,18 @@ def parse_bridge_kova(
         if cname in found_consts:
             checker.add_error(surface, "DUP_EXPORT_CONST", f"{rel}: duplicate export c const {cname}")
         found_consts[cname] = (ctype, parse_int_literal(cval_s))
+
+    # This source-level ABI inventory supports literal C-export constants.
+    # Fail explicitly if a declaration uses a form the validator cannot
+    # inventory, rather than disappearing from the comparison.
+    declared_const_names = set(re.findall(r"^\s*export\s+c\s+const\s+([A-Za-z0-9_]+)\b", clean, re.M))
+    unsupported_consts = sorted(declared_const_names - set(found_consts))
+    if unsupported_consts:
+        checker.add_error(
+            surface,
+            "UNSUPPORTED_EXPORT_CONST_DECL",
+            f"{rel}: unsupported export c const declaration(s): {unsupported_consts}",
+        )
 
     expected_consts: dict[str, dict[str, Any]] = ffi["export_c_consts"]
     for cname, cspec in expected_consts.items():
@@ -733,16 +796,30 @@ def parse_bridge_kova(
         )
 
     ffi_src_dir = path.parent
+    # Current ABI v18 bridge is one flat library source directory. Nested
+    # package modules require an explicit inventory implementation; don't
+    # recursively guess which source files the compiler actually exports.
+    if ffi_src_dir.name != "src":
+        checker.add_error(surface, "UNSUPPORTED_BRIDGE_LAYOUT", f"expected flat bridge src directory: {rel}")
     if ffi_src_dir.is_dir():
-        for other in sorted(ffi_src_dir.glob("*.kova")):
-            if other == path or other.name.endswith(".test.kova"):
+        for other in sorted(ffi_src_dir.iterdir()):
+            if other.name.startswith("."):
+                continue
+            if other.is_dir():
+                checker.add_error(
+                    surface, "UNSUPPORTED_BRIDGE_LAYOUT",
+                    f"{rel}: nested module layout not inventoried: {other.name}",
+                )
+                continue
+            if other == path or other.suffix != ".kova" or other.name.endswith(".test.kova"):
                 continue
             other_clean = strip_c_style_comments(other.read_text(encoding="utf-8"))
-            if re.search(r"^\s*export\s+c\s+fn\b", other_clean, re.M):
+            checker.track_file(f"lang:{other.relative_to(lang_root)}", other)
+            if re.search(r"^\s*export\s+c\s+(fn|const)\b", other_clean, re.M):
                 checker.add_error(
                     surface,
                     "UNTRACKED_EXPORT_FILE",
-                    f"unexpected export c fn outside {rel}: {other.name}",
+                    f"unexpected export c fn or const outside {rel}: {other.name}",
                 )
 
     lines = raw.splitlines()
@@ -875,7 +952,12 @@ def parse_bridge_kova(
     for name in sorted(set(manifest_map.keys()) & set(parsed_exports.keys())):
         me = manifest_map[name]
         k_cnt, c_params, ret_t = parsed_exports[name]
-        if k_cnt != me["kova_param_count"] or c_params != me["c_params"] or ret_t != me["ret"]:
+        if (
+            k_cnt != me["kova_param_count"]
+            or len(c_params) != me.get("c_param_count")
+            or c_params != me["c_params"]
+            or ret_t != me["ret"]
+        ):
             sig_mismatches += 1
             checker.add_error(
                 surface,
@@ -884,11 +966,13 @@ def parse_bridge_kova(
                 {
                     "expected": {
                         "kova_param_count": me["kova_param_count"],
+                        "c_param_count": me.get("c_param_count"),
                         "c_params": me["c_params"],
                         "ret": me["ret"],
                     },
                     "actual": {
                         "kova_param_count": k_cnt,
+                        "c_param_count": len(c_params),
                         "c_params": c_params,
                         "ret": ret_t,
                     },
@@ -976,7 +1060,7 @@ def validate_rust_crate(
 
     lib_clean = strip_c_style_comments(lib_path.read_text(encoding="utf-8"))
     ver_matches = re.findall(
-        r"pub\s+const\s+EXPECTED_ABI_VERSION\s*:\s*u32\s*=\s*([0-9_]+)\s*;",
+        r"pub\s+const\s+EXPECTED_ABI_VERSION\s*:\s*u32\s*=\s*([0-9][0-9_]*)\s*;",
         lib_clean,
     )
     if len(ver_matches) != 1:
@@ -1091,14 +1175,14 @@ def validate_rust_crate(
     for name in sorted(set(manifest_map.keys()) & set(rust_externs.keys())):
         me = manifest_map[name]
         r_params, r_ret = rust_externs[name]
-        if r_params != me["c_params"] or r_ret != me["ret"]:
+        if len(r_params) != me.get("c_param_count") or r_params != me["c_params"] or r_ret != me["ret"]:
             checker.add_error(
                 surface,
                 "RUST_EXTERN_MANIFEST_DRIFT",
                 f"{lib_rel}: extern \"C\" '{name}' differs from manifest",
                 {
-                    "expected": {"c_params": me["c_params"], "ret": me["ret"]},
-                    "actual": {"c_params": r_params, "ret": r_ret},
+                    "expected": {"c_param_count": me.get("c_param_count"), "c_params": me["c_params"], "ret": me["ret"]},
+                    "actual": {"c_param_count": len(r_params), "c_params": r_params, "ret": r_ret},
                 },
             )
 
@@ -1140,7 +1224,7 @@ def validate_rust_crate(
             s = line.strip()
             if not s:
                 continue
-            vm = re.match(r"^(?:#\[[^\]]+\]\s*)*([A-Za-z0-9_]+)\s*=\s*([0-9_]+)$", s)
+            vm = re.match(r"^(?:#\[[^\]]+\]\s*)*([A-Za-z0-9_]+)\s*=\s*([0-9][0-9_]*)$", s)
             if not vm:
                 checker.add_error(
                     surface,
@@ -1205,7 +1289,7 @@ def validate_decimal_canon_kova(
 
     found: dict[str, tuple[str, int]] = {}
     for m in re.finditer(
-        r"^\s*pub\s+const\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*=\s*([0-9_]+)\s*$",
+        r"^\s*pub\s+const\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_]+)\s*=\s*([0-9][0-9_]*)\s*$",
         clean,
         re.M,
     ):
@@ -1327,7 +1411,7 @@ def validate_aq_root(
                 if fn_name.startswith("encode_"):
                     actual_enc: dict[str, int] = {}
                     arm_re = re.compile(
-                        rf"(?<![A-Za-z0-9_]){re.escape(aq_enum)}::([A-Za-z0-9_]+)\s*=>\s*([0-9_]+)\s*,?"
+                        rf"(?<![A-Za-z0-9_]){re.escape(aq_enum)}::([A-Za-z0-9_]+)\s*=>\s*([0-9][0-9_]*)\s*,?"
                     )
                     for am in arm_re.finditer(body):
                         vname, vtag = am.group(1), parse_int_literal(am.group(2))
@@ -1349,7 +1433,7 @@ def validate_aq_root(
                 elif fn_name.startswith("decode_"):
                     actual_dec: dict[int, str] = {}
                     arm_re = re.compile(
-                        rf"([0-9_]+)\s*=>\s*Some\(\s*{re.escape(aq_enum)}::([A-Za-z0-9_]+)\s*\)"
+                        rf"(?<![A-Za-z0-9_])([0-9][0-9_]*)\s*=>\s*Some\(\s*{re.escape(aq_enum)}::([A-Za-z0-9_]+)\s*\)"
                     )
                     for am in arm_re.finditer(body):
                         vtag, vname = parse_int_literal(am.group(1)), am.group(2)
@@ -1366,6 +1450,13 @@ def validate_aq_root(
                             "AQ_DECODE_TAG_MISMATCH",
                             f"{ct_rel}: {fn_name} discriminants drift from manifest ({enum_name})",
                             {"expected": expected_by_tag, "actual": actual_dec},
+                        )
+                    defaults = re.findall(r"^\s*_\s*=>\s*([^\r\n]+)$", body, re.M)
+                    if [d.strip().removesuffix(",").rstrip() for d in defaults] != ["None"]:
+                        checker.add_error(
+                            surface,
+                            "AQ_DECODER_DEFAULT_MISMATCH",
+                            f"{ct_rel}: {fn_name} must have one wildcard arm returning None",
                         )
 
                 elif fn_name.startswith("to_bridge_") and bridge_enum:
@@ -1394,10 +1485,10 @@ def validate_aq_root(
         )
         enum_alt = "|".join(re.escape(g) for g in guarded)
         pat_enum_to_int = re.compile(
-            rf"(?<![A-Za-z0-9_])({enum_alt})::([A-Za-z0-9_]+)(?:\s*\([^)]*\)|\s*\{{[^}}]*\}})?\s*=>\s*([0-9_]+)\b"
+            rf"(?<![A-Za-z0-9_])({enum_alt})::([A-Za-z0-9_]+)(?:\s*\([^)]*\)|\s*\{{[^}}]*\}})?\s*=>\s*([0-9][0-9_]*)\b"
         )
         pat_int_to_enum = re.compile(
-            rf"\b([0-9_]+)\s*=>\s*(?:Some\(\s*)?(?<![A-Za-z0-9_])({enum_alt})::([A-Za-z0-9_]+)"
+            rf"\b([0-9][0-9_]*)\s*=>\s*(?:Some\(\s*)?(?<![A-Za-z0-9_])({enum_alt})::([A-Za-z0-9_]+)"
         )
         pat_as_u8 = re.compile(
             rf"(?<![A-Za-z0-9_])({enum_alt})::([A-Za-z0-9_]+)\s+as\s+u8\b"
@@ -1439,7 +1530,7 @@ def validate_aq_root(
         }
         found_jn: dict[str, int] = {}
         for m in re.finditer(
-            r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z0-9_]+)\s*:\s*[A-Za-z0-9_]+\s*=\s*([0-9_]+)\s*;",
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z0-9_]+)\s*:\s*[A-Za-z0-9_]+\s*=\s*([0-9][0-9_]*)\s*;",
             jn_clean,
             re.M,
         ):
@@ -1474,6 +1565,84 @@ def validate_aq_root(
     )
 
 
+def reference_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(root), *args],
+        capture_output=True,
+        timeout=15,
+        check=True,
+    )
+
+
+def validate_pinned_aq_root(
+    aq_root: Path | None,
+    expected_rev: str | None,
+    manifest: dict[str, Any],
+    checker: Checker,
+    snapshot_root: Path,
+    receipt: dict[str, Any],
+) -> None:
+    """Validate the explicitly selected clean reference via immutable Git objects."""
+    t0 = time.perf_counter()
+    start_errs = len(checker.errors)
+    surface = "aq_core_bridge"
+    if aq_root is None or not aq_root.is_dir():
+        checker.add_error(surface, "MISSING_AQ_ROOT", "pinned reference requires an existing --aq-root")
+    if expected_rev is None or not HEX40_RE.fullmatch(expected_rev):
+        checker.add_error(surface, "MISSING_OR_INVALID_AQ_REV", "pinned reference requires --aq-rev <full Git SHA>")
+    if len(checker.errors) == start_errs:
+        assert aq_root is not None and expected_rev is not None
+        try:
+            top = Path(reference_git(aq_root, "rev-parse", "--show-toplevel").stdout.decode().strip()).resolve()
+            if top != aq_root:
+                checker.add_error(surface, "AQ_REFERENCE_ROOT_MISMATCH", "--aq-root must identify the Git checkout root")
+            sha = reference_git(aq_root, "rev-parse", "HEAD").stdout.decode().strip().lower()
+            dirty = bool(reference_git(aq_root, "status", "--porcelain", "--untracked-files=all").stdout)
+            receipt["git_sha"] = sha
+            receipt["dirty"] = dirty
+            if sha != expected_rev:
+                checker.add_error(surface, "AQ_REFERENCE_REV_MISMATCH", f"expected AQ {expected_rev}, observed {sha}")
+            if dirty:
+                checker.add_error(surface, "AQ_REFERENCE_DIRTY", "pinned cross-repo reference requires a clean checkout")
+            if len(checker.errors) == start_errs:
+                # Read only the needed reference files directly from the
+                # requested revision, never mutable live source bytes. Limit
+                # extraction to ordinary files at the requested paths.
+                rels = manifest["surfaces"]
+                paths = sorted({rels["aq_core_kova_bridge_dir"], rels["aq_core_json_numbers_rs"], rels["aq_core_canonical_tags_rs"]})
+                paths = [p for p in paths if not any(p.startswith(other + "/") for other in paths if p != other)]
+                if any(Path(p).is_absolute() or ".." in Path(p).parts for p in paths):
+                    raise ValueError("reference manifest paths must be checkout-relative")
+                archive = reference_git(aq_root, "archive", "--format=tar", expected_rev, "--", *paths).stdout
+                with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
+                    for member in tf:
+                        if member.isdir():
+                            continue
+                        rel = Path(member.name)
+                        if not member.isfile() or rel.is_absolute() or ".." in rel.parts:
+                            raise ValueError(f"unsupported reference archive entry: {member.name}")
+                        if not any(member.name == p or member.name.startswith(p + "/") for p in paths):
+                            raise ValueError(f"unexpected reference archive entry: {member.name}")
+                        data = tf.extractfile(member)
+                        if data is None:
+                            raise ValueError(f"missing reference archive bytes: {member.name}")
+                        dst = snapshot_root / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(data.read())
+                # Report the real selected checkout path, but compare the
+                # immutable committed files in the private snapshot.
+                try:
+                    validate_aq_root(snapshot_root, manifest, checker)
+                finally:
+                    for check in checker.checks:
+                        if check["id"] == surface:
+                            check["metrics"]["aq_root"] = receipt["path"]
+                return
+        except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
+            checker.add_error(surface, "AQ_REFERENCE_UNAVAILABLE", f"{type(exc).__name__}: {exc}")
+    checker.finish_surface(surface, start_errs, t0, 1, SCHEMA_MANIFEST, {"aq_root": receipt["path"]})
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Validate specs/abi-manifest.json against Kova, Rust bridge, and optional aq-core surfaces.",
@@ -1494,7 +1663,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--aq-root",
         type=Path,
         default=None,
-        help="Optional path to AgentsQuarters checkout (e.g. ../AgentsRoomCustom or $AQ_ROOT)",
+        help="Explicit path to AgentsQuarters checkout or comparison fixture; never auto-selected",
+    )
+    p.add_argument(
+        "--aq-rev",
+        type=str,
+        default=None,
+        help="Full Git SHA of the clean AQ reference at --aq-root (requires pinned parity)",
+    )
+    p.add_argument(
+        "--reference-required",
+        action="store_true",
+        help="Require --aq-root and --aq-rev; no local-only or unpinned reference pass",
     )
     p.add_argument(
         "--json",
@@ -1537,6 +1717,19 @@ def main(argv: list[str] | None = None) -> int:
         else (lang_root / "specs" / "abi-manifest.json")
     )
     aq_root = args.aq_root.resolve() if args.aq_root is not None else None
+    expected_aq_rev = args.aq_rev.lower() if args.aq_rev is not None else None
+    pinned_reference = args.reference_required or expected_aq_rev is not None
+    reference_requested = pinned_reference or aq_root is not None
+    abi_scope = "cross_repo" if pinned_reference else "comparison" if aq_root is not None else "local"
+    reference: dict[str, Any] | None = None
+    if reference_requested:
+        reference = {
+            "path": str(aq_root) if aq_root is not None else None,
+            "expected_sha": expected_aq_rev,
+            "git_sha": None,
+            "dirty": None,
+            "status": "failed",
+        }
 
     manifest: dict[str, Any] | None = None
     manifest_sha: str | None = None
@@ -1553,7 +1746,7 @@ def main(argv: list[str] | None = None) -> int:
         "rust_crate",
         "decimal_canon_kova",
     ]
-    if aq_root is not None:
+    if reference_requested:
         required_checks.append("aq_core_bridge")
 
     if not manifest_path.is_file():
@@ -1580,8 +1773,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("ABI manifest must be a JSON object")
+            manifest = loaded
+        except (OSError, ValueError) as exc:
             t_load = time.perf_counter()
             checker.add_error("manifest_load", "INVALID_MANIFEST_JSON", f"failed to parse manifest: {exc}")
             checker.checks.append(
@@ -1604,27 +1800,50 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
 
-    if manifest is not None:
-        try:
-            validate_manifest_self(manifest, checker)
-            validate_canonical_tags_kova(lang_root, manifest, checker)
-            bridge_exports = parse_bridge_kova(lang_root, manifest, checker)
-            validate_rust_crate(lang_root, manifest, bridge_exports, checker)
-            validate_decimal_canon_kova(lang_root, manifest, checker)
-            if aq_root is not None:
-                validate_aq_root(aq_root, manifest, checker)
-        except ValidationAbort:
-            pass
+    reference_snapshot: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if manifest is not None:
+            try:
+                run_surface(checker, "manifest_self", validate_manifest_self, manifest, checker)
+                run_surface(checker, "canonical_tags_kova", validate_canonical_tags_kova, lang_root, manifest, checker)
+                bridge_exports = run_surface(checker, "bridge_kova", parse_bridge_kova, lang_root, manifest, checker)
+                run_surface(checker, "rust_crate", validate_rust_crate, lang_root, manifest, bridge_exports or {}, checker)
+                run_surface(checker, "decimal_canon_kova", validate_decimal_canon_kova, lang_root, manifest, checker)
+                if pinned_reference:
+                    assert reference is not None
+                    reference_snapshot = tempfile.TemporaryDirectory(prefix="abi_pinned_reference.")
+                    run_surface(
+                        checker, "aq_core_bridge", validate_pinned_aq_root,
+                        aq_root, expected_aq_rev, manifest, checker,
+                        Path(reference_snapshot.name), reference,
+                    )
+                elif aq_root is not None:
+                    run_surface(checker, "aq_core_bridge", validate_aq_root, aq_root, manifest, checker)
+            except ValidationAbort:
+                pass
+
+        # Include the bytes checked from the reference snapshot in the digest
+        # before deleting it. Local-only mode never creates that snapshot.
+        source_digest = compute_surfaces_source_digest(checker.inspected_files)
+    finally:
+        if reference_snapshot is not None:
+            reference_snapshot.cleanup()
 
     git_sha, dirty = collect_git_metadata(lang_root)
-    tool_versions, tool_digests = collect_tool_metadata()
-    source_digest = compute_surfaces_source_digest(checker.inspected_files)
+    tool_versions, tool_digests, tool_paths = collect_tool_metadata()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     by_id = {c["id"]: c for c in checker.checks}
     all_req_pass = all(rid in by_id and by_id[rid]["status"] == "pass" for rid in required_checks)
     ok = len(checker.errors) == 0 and all_req_pass
     overall_status = "pass" if ok else "fail"
+    reference_status = "not_checked"
+    if reference is not None:
+        if by_id.get("aq_core_bridge", {}).get("status") == "pass":
+            reference_status = "verified" if pinned_reference else "checked_unpinned"
+        else:
+            reference_status = "failed"
+        reference["status"] = reference_status
 
     totals: dict[str, Any] = {
         "abi_version": manifest.get("abi_version") if manifest else None,
@@ -1632,13 +1851,18 @@ def main(argv: list[str] | None = None) -> int:
         "surfaces_passed": sum(1 for c in checker.checks if c["ok"]),
         "error_count": len(checker.errors),
         "fail_at_end": args.fail_at_end,
+        "abi_scope": abi_scope,
+        "reference_status": reference_status,
     }
     if manifest is not None:
         enums = manifest.get("canonical_enums", {})
-        totals["canonical_enums"] = len(enums)
-        totals["canonical_enum_variants"] = sum(len(e.get("variants", [])) for e in enums.values())
-        totals["canonical_enum_sentinels"] = sum(len(e.get("sentinels", [])) for e in enums.values())
-        totals["expected_exports"] = manifest.get("ffi_contract", {}).get("expected_export_count")
+        if isinstance(enums, dict):
+            totals["canonical_enums"] = len(enums)
+            totals["canonical_enum_variants"] = sum(len(e["variants"]) for e in enums.values() if isinstance(e, dict) and isinstance(e.get("variants"), list))
+            totals["canonical_enum_sentinels"] = sum(len(e["sentinels"]) for e in enums.values() if isinstance(e, dict) and isinstance(e.get("sentinels"), list))
+        ffi_contract = manifest.get("ffi_contract")
+        if isinstance(ffi_contract, dict):
+            totals["expected_exports"] = ffi_contract.get("expected_export_count")
 
     evidence: dict[str, Any] = {
         "schema": SCHEMA_EVIDENCE,
@@ -1649,6 +1873,11 @@ def main(argv: list[str] | None = None) -> int:
         "target": detect_target(),
         "tool_versions": tool_versions,
         "tool_digests": tool_digests,
+        "tool_paths": tool_paths,
+        "compiler_used_for_validation": False,
+        "abi_scope": abi_scope,
+        "reference_status": reference_status,
+        "reference": reference,
         "required_checks": required_checks,
         "checks": checker.checks,
         "overall_status": overall_status,
@@ -1663,6 +1892,7 @@ def main(argv: list[str] | None = None) -> int:
             "manifest": str(manifest_path),
             "manifest_sha256": manifest_sha,
             "aq_root": str(aq_root) if aq_root is not None else None,
+            "aq_rev": expected_aq_rev,
         },
         "summary": totals,
         "errors": checker.errors,
@@ -1676,7 +1906,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         status_word = "PASS" if ok else "FAIL"
         print(
-            f"{status_word} [abi-manifest v{totals['abi_version']}]: "
+            f"{status_word} [abi-manifest v{totals['abi_version']} {abi_scope}; reference={reference_status}]: "
             f"{totals['surfaces_passed']}/{totals['surfaces_checked']} surfaces, "
             f"{totals.get('canonical_enums', 0)} enums "
             f"({totals.get('canonical_enum_variants', 0)} variants, "

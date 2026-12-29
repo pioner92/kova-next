@@ -1,6 +1,9 @@
 // Formal Quint state-machine model for `aq_engine_slice` v4 durable send queue,
 // turns, journal, pre-exec compensation, crash/restart reconciliation, and SSE ordering.
-// Proves R2-03, R5-02, R4-05, R6-02, R4-06, R1-07, R1-09, R4-04, R6-06, R6-05, R3-06, R5-05, R4-07, R8-05.
+// Bounded model simulation and named model tests check these abstract properties.
+// This is not exhaustive proof of the daemon or a model of SQLite I/O/legacy migration.
+// The separate aq_engine_queue_replay module below exports a deterministic executable subset;
+// Python replays those observed model actions and checks projected state at each transition.
 module aq_engine_queue {
   type QueueItem = {
     id: int, agent: str, source_id: str, status: str, retry_count: int,
@@ -13,7 +16,7 @@ module aq_engine_queue {
     queue: int -> QueueItem, turns: int -> Turn, journal: List[JournalEvent],
     live_sse_sent: List[int], retry_timers: Set[int], pending_compensate: int -> CompensateRec,
     next_qid: int, next_tid: int, daemon_crashed: bool, last_http_status: int,
-    last_compensation_pending: bool, false_dedup_during_compensate: bool,
+    last_compensation_pending: bool, last_duplicate_pending: bool,
   }
 
   pure val AGENTS: Set[str] = Set("a1", "a2")
@@ -61,7 +64,7 @@ module aq_engine_queue {
     val qitem: QueueItem = { id: qid, agent: ag, source_id: src, status: "queued", retry_count: 0,
       retry_cleared: true, was_paused: false, was_resumed: false, ran_without_resume: false }
     append_event({ ...x, queue: x.queue.put(qid, qitem), next_qid: qid + 1,
-      last_http_status: 200, last_compensation_pending: false }, "queue_enqueued", qid, ag, true)
+      last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }, "queue_enqueued", qid, ag, true)
   }
   pure def start_queued_item(x: State, qid: int): State = {
     val q = x.queue.get(qid)
@@ -106,7 +109,7 @@ module aq_engine_queue {
     { ...x, queue: x.queue.set(qid, { ...q, status: "running" }), turns: x.turns.put(tid, t),
       next_tid: tid + 1, pending_compensate: x.pending_compensate.put(tid, rec),
       retry_timers: if (add_timer) x.retry_timers.union(Set(qid)) else x.retry_timers.exclude(Set(qid)),
-      last_http_status: 200, last_compensation_pending: true }
+      last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: true }
   }
   pure def enter_direct_pending_compensate(x: State, ag: str, src: str): State = {
     val tid = x.next_tid
@@ -114,7 +117,7 @@ module aq_engine_queue {
     val rec: CompensateRec = { qid: 0, tid: tid, agent: ag, source_id: src, retryable: false }
     { ...x, turns: x.turns.put(tid, t), next_tid: tid + 1,
       pending_compensate: x.pending_compensate.put(tid, rec),
-      last_http_status: 503, last_compensation_pending: true }
+      last_http_status: 400, last_duplicate_pending: false, last_compensation_pending: true }
   }
   pure def replay_missing_sse(x: State): State =
     range(x.live_sse_sent.length() + 1, x.journal.length() + 1).foldl(x, (acc, seq) =>
@@ -131,21 +134,21 @@ module aq_engine_queue {
     queue: Map(), turns: Map(), journal: List(), live_sse_sent: List(),
     retry_timers: Set(), pending_compensate: Map(), next_qid: 1, next_tid: 1,
     daemon_crashed: false, last_http_status: 200,
-    last_compensation_pending: false, false_dedup_during_compensate: false,
+    last_compensation_pending: false, last_duplicate_pending: false,
   }
 
   action start_direct_turn(ag: str, src: str): bool = all {
     not(s.daemon_crashed), AGENTS.contains(ag), SOURCES.contains(src),
     if (has_pending_comp_for_source(s, ag, src)) {
-      s' = { ...s, last_http_status: 503, last_compensation_pending: true }
+      s' = { ...s, last_http_status: 503, last_duplicate_pending: true, last_compensation_pending: true }
     } else if (has_source_id(s, ag, src)) {
-      s' = { ...s, last_http_status: 200, last_compensation_pending: false }
+      s' = { ...s, last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }
     } else all {
       not(agent_has_active_turn(s, ag)), s.next_tid <= MAX_ITEMS * 2,
       { val tid = s.next_tid
         val t: Turn = { id: tid, agent: ag, source_id: src, queue_item_id: 0, state: "running" }
         s' = append_event({ ...s, turns: s.turns.put(tid, t), next_tid: tid + 1,
-          last_http_status: 200, last_compensation_pending: false }, "turn_started", 0, ag, true) }
+          last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }, "turn_started", 0, ag, true) }
     }
   }
 
@@ -159,9 +162,9 @@ module aq_engine_queue {
   action enqueue(ag: str, src: str): bool = all {
     not(s.daemon_crashed), AGENTS.contains(ag), SOURCES.contains(src),
     if (has_pending_comp_for_source(s, ag, src)) {
-      s' = { ...s, last_http_status: 503, last_compensation_pending: true }
+      s' = { ...s, last_http_status: 503, last_duplicate_pending: true, last_compensation_pending: true }
     } else if (has_source_id(s, ag, src)) {
-      s' = { ...s, last_http_status: 200, last_compensation_pending: false }
+      s' = { ...s, last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }
     } else all { s.next_qid <= MAX_ITEMS, s' = drain_agent_if_idle(insert_queued_item(s, ag, src), ag) }
   }
 
@@ -259,20 +262,33 @@ module aq_engine_queue {
   action cancel_item(ag: str, qid: int): bool = all {
     not(s.daemon_crashed), AGENTS.contains(ag), s.queue.keys().contains(qid),
     { val q = s.queue.get(qid)
-      if (q.agent != ag) { s' = { ...s, last_http_status: 404 } }
-      else if (not(Set("queued", "paused").contains(q.status))) { s' = { ...s, last_http_status: 409 } }
+      if (q.agent != ag) { s' = { ...s, last_http_status: 404, last_duplicate_pending: false } }
+      else if (not(Set("queued", "paused").contains(q.status))) { s' = { ...s, last_http_status: 409, last_duplicate_pending: false } }
       else { s' = append_event({ ...s, queue: mark_q_cleared(s.queue, qid, "cancelled"),
-        retry_timers: s.retry_timers.exclude(Set(qid)), last_http_status: 200 }, "queue_cancelled", qid, ag, true) } }
+        retry_timers: s.retry_timers.exclude(Set(qid)), last_http_status: 200, last_duplicate_pending: false }, "queue_cancelled", qid, ag, true) } }
   }
 
-  action resume_queue(ag: str): bool = all {
-    not(s.daemon_crashed), AGENTS.contains(ag),
-    { val resumed = range(1, s.next_qid).foldl({ ...s, last_http_status: 200, last_compensation_pending: false }, (acc, qid) =>
+  pure def resume_items(x: State, ag: str): State =
+    range(1, x.next_qid).foldl({ ...x, last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }, (acc, qid) =>
         if (acc.queue.keys().contains(qid) and acc.queue.get(qid).agent == ag and acc.queue.get(qid).status == "paused") {
           val q2: QueueItem = { ...acc.queue.get(qid), status: "queued", retry_count: 0, retry_cleared: true, was_resumed: true }
           append_event({ ...acc, queue: acc.queue.set(qid, q2), retry_timers: acc.retry_timers.exclude(Set(qid)) }, "queue_resumed", qid, ag, true)
         } else acc)
-      s' = drain_agent_if_idle(resumed, ag) }
+
+  action resume_queue(ag: str): bool = all {
+    not(s.daemon_crashed), AGENTS.contains(ag),
+    s' = drain_agent_if_idle(resume_items(s, ag), ag),
+  }
+
+  // Resume can commit an intent but encounter a pre-exec refusal whose
+  // compensation is not yet possible. Return the authoritative running row.
+  action resume_with_compensate_fail(ag: str, retryable: bool): bool = all {
+    not(s.daemon_crashed), AGENTS.contains(ag), not(agent_has_active_turn(s, ag)),
+    agent_has_paused(s, ag), s.next_tid <= MAX_ITEMS * 2,
+    { val resumed = resume_items(s, ag)
+      val resume_qid = next_runnable_qid(resumed, ag)
+      all { resume_qid > 0, not(resumed.retry_timers.contains(resume_qid)),
+        s' = enter_pending_compensate(resumed, resume_qid, retryable) } },
   }
 
   action step = any {
@@ -291,6 +307,7 @@ module aq_engine_queue {
     restart_daemon,
     { nondet ag = AGENTS.oneOf(); nondet qid = s.queue.keys().oneOf(); cancel_item(ag, qid) },
     { nondet ag = AGENTS.oneOf(); resume_queue(ag) },
+    { nondet ag = AGENTS.oneOf(); nondet r = Set(true, false).oneOf(); resume_with_compensate_fail(ag, r) },
   }
 
   // --- Verified Invariants ---
@@ -309,10 +326,28 @@ module aq_engine_queue {
     }),
   }
 
-  val inv_single_active_turn_per_agent = AGENTS.forall(ag => and {
-    agent_active_turns(s, ag).size() <= 1,
-    s.queue.keys().filter(qid => s.queue.get(qid).agent == ag and s.queue.get(qid).status == "running").size() <= 1,
-  })
+  pure def turn_queue_status(t: Turn): str =
+    if (t.state == "starting" or t.state == "running") "running" else t.state
+
+  val inv_single_active_turn_per_agent = and {
+    AGENTS.forall(ag => and {
+      agent_active_turns(s, ag).size() <= 1,
+      s.queue.keys().filter(qid => s.queue.get(qid).agent == ag and s.queue.get(qid).status == "running").size() <= 1,
+    }),
+    // Every linked turn has a compatible queue lifecycle; running/completed queued work
+    // must have a matching turn. Pre-exec refusal may legitimately fail without one.
+    s.turns.keys().forall(tid => {
+      val t = s.turns.get(tid)
+      t.queue_item_id == 0 or (s.queue.keys().contains(t.queue_item_id) and
+        s.queue.get(t.queue_item_id).status == turn_queue_status(t))
+    }),
+    s.queue.keys().forall(qid => {
+      val q = s.queue.get(qid)
+      val linked = s.turns.keys().filter(tid => s.turns.get(tid).queue_item_id == qid)
+      linked.size() <= 1 and
+        (not(Set("running", "completed", "unknown_outcome").contains(q.status)) or linked.size() == 1)
+    }),
+  }
 
   val inv_journal_strictly_monotonic = s.journal.indices().forall(i => s.journal[i].seq == i + 1)
 
@@ -347,15 +382,19 @@ module aq_engine_queue {
   })
 
   val inv_compensate_state_consistent = and {
-    not(s.false_dedup_during_compensate),
+    not(s.last_duplicate_pending) or s.last_http_status == 503,
     s.pending_compensate.keys().forall(tid => {
       val rec = s.pending_compensate.get(tid)
       and {
         s.turns.keys().contains(tid),
-        s.turns.get(tid).state == "starting",
+        rec.tid == tid, s.turns.get(tid).state == "starting",
+        s.turns.get(tid).agent == rec.agent, s.turns.get(tid).source_id == rec.source_id,
+        s.turns.get(tid).queue_item_id == rec.qid,
         rec.qid == 0 or (s.queue.keys().contains(rec.qid) and s.queue.get(rec.qid).status == "running"),
       }
     }),
+    s.daemon_crashed or s.turns.keys().forall(tid =>
+      s.turns.get(tid).state != "starting" or s.pending_compensate.keys().contains(tid)),
   }
 
   val inv_db_matches_journal_transitions = and {
@@ -415,7 +454,7 @@ module aq_engine_queue {
       .then(start_direct_turn("a1", "s1")).expect(s.last_http_status == 503 and s.last_compensation_pending)
       // Direct turn pending compensation: duplicate /turns and /queue both return 503 until rolled back!
       .then(direct_turn_compensate_fail("a2", "s3"))
-      .expect(s.pending_compensate.keys().contains(2) and s.turns.get(2).state == "starting")
+      .expect(s.pending_compensate.keys().contains(2) and s.turns.get(2).state == "starting" and s.last_http_status == 400)
       .then(start_direct_turn("a2", "s3")).expect(s.last_http_status == 503)
       .then(enqueue("a2", "s3")).expect(s.last_http_status == 503)
       .then(compensate_retry_succeed(2))
@@ -436,6 +475,12 @@ module aq_engine_queue {
       .expect(s.queue.get(1).status == "unknown_outcome" and s.queue.get(2).status == "paused" and all_invariants)
       .then(resume_queue("a1")).then(turn_complete(2))
       .expect(s.queue.get(2).status == "completed" and s.queue.get(2).was_resumed and all_invariants)
+      .then(enqueue("a2", "s1")).then(enqueue("a2", "s2")).then(crash_or_kill(3))
+      .then(resume_with_compensate_fail("a2", false))
+      .expect(s.last_http_status == 200 and s.last_compensation_pending and s.queue.get(4).status == "running"
+        and s.pending_compensate.get(4).qid == 4 and all_invariants)
+      .then(compensate_retry_succeed(4))
+      .expect(s.queue.get(4).status == "failed" and all_invariants)
 
   run test_cancel_ownership_preserves_timers =
     init.then(enqueue_with_pre_exec_refusal("a1", "s1", true)).then(enqueue("a2", "s1"))
@@ -452,4 +497,54 @@ module aq_engine_queue {
       .expect(s.turns.get(1).state == "unknown_outcome" and s.queue.get(1).status == "unknown_outcome"
         and s.queue.get(2).status == "paused" and s.retry_timers.size() == 0
         and s.pending_compensate.keys().size() == 0 and all_invariants)
+}
+
+// Executable conformance subset. This module imports the *same* transition/invariant
+// definitions, and adds only an observation cursor + action parameters to its ITF trace.
+// The driver's real daemon operations are derived from these exported action records;
+// expected queue/turn/journal state comes from Quint rather than a Python mirror.
+// Transient SQLite I/O failure and legacy migration remain separately scoped model/unit
+// or black-box scenarios; this trace does not claim to exercise them.
+module aq_engine_queue_replay {
+  import aq_engine_queue.*
+
+  type ReplayAction = { kind: str, agent: str, source_id: str, qid: int, tid: int }
+  var replay_index: int
+  var replay_action: ReplayAction
+
+  pure def observed(kind: str, ag: str, src: str, qid: int, tid: int): ReplayAction =
+    { kind: kind, agent: ag, source_id: src, qid: qid, tid: tid }
+
+  action replay_init = all {
+    init,
+    replay_index' = 0,
+    replay_action' = observed("init", "", "", 0, 0),
+  }
+
+  action replay_step = all {
+    replay_index' = replay_index + 1,
+    if (replay_index == 0) all { start_direct_turn("a1", "s1"), replay_action' = observed("direct", "a1", "s1", 0, 0) }
+    else if (replay_index == 1) all { enqueue("a1", "s1"), replay_action' = observed("enqueue", "a1", "s1", 0, 0) }
+    else if (replay_index == 2) all { enqueue("a1", "s2"), replay_action' = observed("enqueue", "a1", "s2", 0, 0) }
+    else if (replay_index == 3) all { enqueue("a1", "s2"), replay_action' = observed("enqueue", "a1", "s2", 0, 0) }
+    else if (replay_index == 4) all { enqueue("a1", "s3"), replay_action' = observed("enqueue", "a1", "s3", 0, 0) }
+    else if (replay_index == 5) all { cancel_item("a2", 1), replay_action' = observed("cancel", "a2", "", 1, 0) }
+    else if (replay_index == 6) all { cancel_item("a1", 1), replay_action' = observed("cancel", "a1", "", 1, 0) }
+    else if (replay_index == 7) all { turn_complete(1), replay_action' = observed("complete", "", "", 0, 1) }
+    else if (replay_index == 8) all { enqueue("a1", "s4"), replay_action' = observed("enqueue", "a1", "s4", 0, 0) }
+    else if (replay_index == 9) all { crash_or_kill(2), replay_action' = observed("child_crash", "", "", 0, 2) }
+    else if (replay_index == 10) all { start_direct_turn("a2", "s1"), replay_action' = observed("direct", "a2", "s1", 0, 0) }
+    else if (replay_index == 11) all { enqueue("a2", "s2"), replay_action' = observed("enqueue", "a2", "s2", 0, 0) }
+    else if (replay_index == 12) all { daemon_crash, replay_action' = observed("daemon_crash", "", "", 0, 0) }
+    else if (replay_index == 13) all { restart_daemon, replay_action' = observed("restart", "", "", 0, 0) }
+    else if (replay_index == 14) all { resume_queue("a2"), replay_action' = observed("resume", "a2", "", 0, 0) }
+    else if (replay_index == 15) all { turn_complete(4), replay_action' = observed("complete", "", "", 0, 4) }
+    else if (replay_index == 16) all { resume_queue("a1"), replay_action' = observed("resume", "a1", "", 0, 0) }
+    else if (replay_index == 17) all { turn_complete(5), replay_action' = observed("complete", "", "", 0, 5) }
+    else if (replay_index == 18) all { enqueue_with_pre_exec_refusal("a2", "s3", false), replay_action' = observed("pre_exec_refusal", "a2", "s3", 0, 0) }
+    else if (replay_index == 19) all { cancel_item("a2", 5), replay_action' = observed("cancel", "a2", "", 5, 0) }
+    else all { false, s' = s, replay_action' = replay_action },
+  }
+
+  val replay_done = replay_index == 20
 }

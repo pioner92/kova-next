@@ -7,7 +7,7 @@
 #   --deep       Tier 2 pre-merge/certification gate (sanitize + release tests + dual-solver kprove cert
 #                + kova_proved --release build + optional m3_prof --audit-fn + Quint manifest)
 #   --assurance  Opt-in Assurance Layer gate (numeric oracle + ABI manifest + warm/cold matrix
-#                + Quint replay + domain property checks, unified kova-evidence-v1 output)
+#                + Quint model and executable replay + domain property checks, Evidence v1)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,7 +49,9 @@ Options:
   --changed <csv>            Comma-separated changed file paths (repeatable)
   --changed-from-git [<ref>] Discover changed + untracked files via git diff [<ref>]
   --with-proof               In --fast mode, also run warm kprove --package [--affected=...]
-  --no-cache                 Bypass caches across kova/kova-tia, kprove, kova_proved, and Quint
+  --no-cache                 Bypass caches across requested compiler/proof/model/property runs;
+                             Assurance warm/cold matrix intentionally retains its warm comparison.
+                             ABI and executable replay have no compilation-cache toggle.
   --no-quint                 Skip quint-cached.sh --manifest in --pr and --deep
   --no-proved                Skip kova_proved build --release in --deep
   --cert-out <path>          Write --deep proof certificate to <path> (default: temp file)
@@ -59,7 +61,10 @@ Options:
   --fail-fast                Abort on the first failing check (default in --fast)
   --evidence-out <path>      Emit and validate a kova-evidence-v1 JSON report at <path>
   --require-clean            Reject dirty git working trees when validating --evidence-out
-  --allow-dirty              Allow dirty git working trees during self-validation of --evidence-out
+  --allow-dirty              Explicitly allow a stable dirty input snapshot for evidence
+  --assurance-timeout <sec>  Bound each Assurance model/pillar subprocess (default 900 seconds)
+  --aq-root <dir>            --assurance: explicitly select external Rust AQ reference checkout
+  --aq-rev <full-sha>        --assurance: expected clean revision of that reference (required with --aq-root)
   --dry-run                  Print planned gate steps without executing commands
   --json                     Emit machine-readable JSON summary to stdout
   -h, --help                 Show this help message
@@ -91,6 +96,9 @@ def parse_args(argv: list[str]) -> dict:
         "evidence_out": None,
         "require_clean": False,
         "allow_dirty": False,
+        "aq_root": None,
+        "aq_rev": None,
+        "assurance_timeout": None,
         "dry_run": False,
         "json": False,
     }
@@ -184,6 +192,25 @@ def parse_args(argv: list[str]) -> dict:
             if cfg["require_clean"]:
                 fail_usage("conflicting flags: --require-clean and --allow-dirty", json_hint)
             cfg["allow_dirty"] = True
+        elif arg == "--assurance-timeout" or arg.startswith("--assurance-timeout="):
+            if arg == "--assurance-timeout":
+                if i + 1 >= n:
+                    fail_usage("--assurance-timeout requires seconds", json_hint)
+                i += 1
+                value = argv[i]
+            else:
+                value = arg.split("=", 1)[1]
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", value) or int(value) > 86400:
+                fail_usage("--assurance-timeout must be an integer from 1 to 86400 seconds", json_hint)
+            cfg["assurance_timeout"] = int(value)
+        elif arg in ("--aq-root", "--aq-rev"):
+            if i + 1 >= n or argv[i + 1].startswith("--"):
+                fail_usage(f"{arg} requires a value", json_hint)
+            i += 1
+            cfg[arg[2:].replace("-", "_")] = argv[i]
+        elif arg.startswith(("--aq-root=", "--aq-rev=")):
+            flag, value = arg.split("=", 1)
+            cfg[flag[2:].replace("-", "_")] = value
         elif arg == "--dry-run":
             cfg["dry_run"] = True
         elif arg == "--json":
@@ -194,6 +221,12 @@ def parse_args(argv: list[str]) -> dict:
 
     if cfg["tier"] is None:
         cfg["tier"] = "fast"
+    if cfg["assurance_timeout"] is not None and cfg["tier"] != "assurance":
+        fail_usage("--assurance-timeout is only supported in --assurance", json_hint)
+    if cfg["aq_root"] is not None or cfg["aq_rev"] is not None:
+        if cfg["tier"] != "assurance" or not cfg["aq_root"] or not re.fullmatch(r"[0-9a-f]{40}", cfg["aq_rev"] or ""):
+            fail_usage("--aq-root and --aq-rev (full immutable SHA) are required together in --assurance", json_hint)
+        cfg["aq_root"] = str(Path(cfg["aq_root"]).resolve())
     if cfg["fail_at_end"] is None:
         cfg["fail_at_end"] = cfg["tier"] in ("pr", "deep", "assurance")
     return cfg
@@ -431,7 +464,7 @@ def parse_step_metrics(
         m_sel = re.search(r"selected=(\d+)/(\d+)", stdout_s)
         m_run = re.search(r"run:\s+executed=(\d+)\s+passed=(\d+)\s+failed=(\d+)", stdout_s)
         if m_run:
-            expected = int(m_run.group(1))
+            expected = int(m_sel.group(1)) if m_sel else int(m_run.group(1))
             actual = int(m_run.group(2))
         elif m_sel:
             expected = int(m_sel.group(1))
@@ -472,98 +505,14 @@ def parse_step_metrics(
         manifest_entries = count_quint_manifest_entries(quint_manifest_path)
         expected = manifest_entries if manifest_entries > 0 else 1
         ran_hits = len(re.findall(r"^QUINT (?:RUN|CACHED) \[", stdout_s, re.MULTILINE))
-        if ran_hits > 0:
-            actual = ran_hits
-        else:
-            actual = expected if status == "pass" else 0
+        actual = ran_hits
+        if status == "pass" and (manifest_entries == 0 or actual != expected):
+            status_override = "fail"
+            extra_diags.append(f"Quint receipt count {actual} differs from manifest inventory {manifest_entries}")
     elif kind == "assurance_script":
-        parsed_json = None
-        for line in reversed(stdout_s.splitlines()):
-            s = line.strip()
-            if s.startswith("EVIDENCE_CHECK_JSON:"):
-                try:
-                    cand = json.loads(s[len("EVIDENCE_CHECK_JSON:") :].strip())
-                    if isinstance(cand, dict):
-                        parsed_json = cand
-                        break
-                except ValueError:
-                    pass
-        if parsed_json is None and stdout_s.strip().startswith("{"):
-            try:
-                cand = json.loads(stdout_s)
-                if isinstance(cand, dict) and (
-                    "expected_cases" in cand or "actual_cases" in cand
-                ):
-                    parsed_json = cand
-            except ValueError:
-                pass
-
-        if parsed_json is not None:
-            if isinstance(parsed_json.get("expected_cases"), int) and not isinstance(
-                parsed_json.get("expected_cases"), bool
-            ):
-                expected = parsed_json["expected_cases"]
-            if isinstance(parsed_json.get("actual_cases"), int) and not isinstance(
-                parsed_json.get("actual_cases"), bool
-            ):
-                actual = parsed_json["actual_cases"]
-            if isinstance(parsed_json.get("raw_samples"), list):
-                raw_samples = parsed_json["raw_samples"]
-            if isinstance(parsed_json.get("summary"), dict):
-                summary = parsed_json["summary"]
-            if isinstance(parsed_json.get("artifact_sha256"), str):
-                artifact_sha_override = parsed_json["artifact_sha256"]
-            if isinstance(parsed_json.get("requires_artifact"), bool):
-                requires_artifact_override = parsed_json["requires_artifact"]
-            if isinstance(parsed_json.get("diagnostics"), list):
-                extra_diags.extend(str(x) for x in parsed_json["diagnostics"])
-            if isinstance(parsed_json.get("status"), str) and parsed_json["status"] != "pass":
-                status_override = parsed_json["status"]
-        else:
-            m_kv = re.search(r"expected_cases=(\d+).*?actual_cases=(\d+)", combined)
-            m_ut = re.search(r"Ran\s+(\d+)\s+tests?\s+in\s+", combined)
-            m_kt = list(
-                re.finditer(r"(\d+)\s+tests?:\s+(\d+)\s+passed,\s+(\d+)\s+failed", combined)
-            )
-            m_frac = list(
-                re.finditer(r"\b(\d+)/(\d+)\s+(?:cases|surfaces|passed|scenarios)\b", stdout_s)
-            )
-            m_trans = re.search(r"\b(\d+)\s+oracle-checked\s+transitions\b", stdout_s)
-            if m_kv:
-                expected = int(m_kv.group(1))
-                actual = int(m_kv.group(2))
-            elif m_ut:
-                expected = int(m_ut.group(1))
-                m_skip = re.search(r"skipped=(\d+)", combined)
-                skipped_cnt = int(m_skip.group(1)) if m_skip else 0
-                if rc == 0:
-                    actual = max(0, expected - skipped_cnt)
-                    if skipped_cnt > 0:
-                        status_override = "skipped"
-                        extra_diags.append(
-                            f"unittest reported skipped={skipped_cnt} tests (fail-closed)"
-                        )
-                else:
-                    m_fail = re.search(r"failures=(\d+)", combined)
-                    m_err = re.search(r"errors=(\d+)", combined)
-                    bad = (int(m_fail.group(1)) if m_fail else 0) + (
-                        int(m_err.group(1)) if m_err else 0
-                    )
-                    actual = max(0, expected - bad - skipped_cnt)
-            elif m_kt:
-                m = m_kt[-1]
-                expected = int(m.group(1))
-                actual = int(m.group(2))
-            elif m_frac:
-                m = m_frac[-1]
-                actual = int(m.group(1))
-                expected = int(m.group(2))
-            elif m_trans:
-                expected = int(m_trans.group(1))
-                actual = expected if status == "pass" else 0
-            else:
-                expected = 1
-                actual = 1 if status == "pass" else 0
+        # Counts must come from the validated machine-readable child receipt.
+        expected = 1
+        actual = 0
 
     return {
         "expected_cases": expected,
@@ -590,6 +539,186 @@ def collect_diagnostics(stderr_s: str, stdout_s: str, status: str, extra: list[s
                 if s:
                     diags.append(s)
     return diags[:20]
+
+
+def absolute_executable(value: str | None) -> str | None:
+    if not value:
+        return None
+    # Keep the invocation's absolute lexical path (some tools use argv[0]),
+    # hash/record the resolved file identity separately.
+    return os.path.abspath(shutil.which(value) or value)
+
+
+def capture_tool_identity(evidence, paths: dict) -> dict:
+    identity = {}
+    for key, raw in paths.items():
+        if not raw:
+            identity[key] = None
+            continue
+        p = Path(raw)
+        resolved = p.resolve()
+        identity[key] = {
+            "path": str(p), "resolved_path": str(resolved),
+            "sha256": evidence.compute_file_sha256(resolved) if resolved.is_file() else None,
+        }
+    return identity
+
+
+def manifest_source_files(path: Path) -> list[Path]:
+    files = [path]
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                files.append(path.parent / line.split("\t", 1)[0].strip())
+    return files
+
+
+def capture_input_identity(evidence, pkg_dir, lang_root, tier, extra_files, paths, aq_root):
+    root = lang_root if tier == "assurance" else pkg_dir
+    revision, dirty = evidence.collect_git_metadata(root)
+    source = evidence.capture_source_receipt(root, extra_files, repository=tier == "assurance")
+    reference = None
+    if aq_root:
+        aq_path = Path(aq_root)
+        ref_sha, ref_dirty = evidence.collect_git_metadata(aq_path)
+        reference = {"path": aq_root, "git_sha": ref_sha, "dirty": ref_dirty,
+                     "source": evidence.capture_source_receipt(aq_path, repository=True)}
+    return {"git_sha": revision, "dirty": dirty, "source": source,
+            "tools": capture_tool_identity(evidence, paths), "reference": reference,
+            "target": evidence.detect_target()}
+
+
+def validate_child_receipt(evidence, step, result, input_identity, abi_scope, aq_rev):
+    """Use the child machine-readable receipt, never infer a pass from summary text."""
+    try:
+        doc = evidence.load_strict_json_file(Path(step["receipt_path"]))
+    except (OSError, ValueError) as exc:
+        return None, [f"missing/invalid required child evidence: {exc}"]
+    if not isinstance(doc, dict):
+        return None, ["child evidence must be a JSON object"]
+    expected_digests = {
+        k: data["sha256"] for k, data in input_identity["tools"].items()
+        if isinstance(data, dict) and data["sha256"]
+    }
+    validation = evidence.validate_assurance_child(
+        step["name"], doc, expected_sha=input_identity["git_sha"],
+        expected_dirty=input_identity["dirty"], target=input_identity["target"],
+        expected_digests=expected_digests, abi_scope=abi_scope, aq_rev=aq_rev,
+        expected_paths={key: info["resolved_path"] for key, info in input_identity["tools"].items() if isinstance(info, dict)},
+        require_pass=result["status"] == "pass",
+    )
+    return doc, validation.errors
+
+
+def assurance_step_metrics(evidence, step, result, input_identity, abi_scope, aq_rev, quint_manifest, no_cache):
+    """Resolve required evidence before reporting an Assurance step's verdict."""
+    st, r, sname = step, result, step["name"]
+    metrics = parse_step_metrics(st, r["status"], r["rc"], r["stdout"], r["stderr"], Path(quint_manifest), 0)
+    child_doc = None
+    if st.get("receipt_path"):
+        child_doc, child_errors = validate_child_receipt(evidence, st, r, input_identity, abi_scope, aq_rev)
+        metrics["diagnostics"].extend(child_errors)
+        if child_errors:
+            metrics["status_override"] = "fail"
+        if child_doc is not None:
+            if r["status"] == "pass":
+                context_errors = evidence.validate_child_cache_policy(sname, child_doc, no_cache)
+                reference = input_identity.get("reference")
+                if sname == "abi_manifest" and abi_scope == "cross_repo" and isinstance(reference, dict):
+                    child_ref = child_doc.get("reference")
+                    if not isinstance(child_ref, dict) or child_ref.get("path") != reference.get("path"):
+                        context_errors.append("ABI receipt reference path differs from selected reference")
+                if context_errors:
+                    metrics["diagnostics"].extend(context_errors)
+                    metrics["status_override"] = "fail"
+            rows = child_doc.get("checks")
+            if isinstance(rows, list) and all(isinstance(row, dict) and type(row.get("expected_cases")) is int and type(row.get("actual_cases")) is int for row in rows):
+                metrics["expected_cases"] = sum(row["expected_cases"] for row in rows)
+                metrics["actual_cases"] = sum(row["actual_cases"] for row in rows)
+            if sname in evidence.CHILD_FIXED_COUNTS:
+                fixed = sum(evidence.CHILD_FIXED_COUNTS[sname].values())
+                lower_bounds = evidence.CHILD_MIN_COUNTS.get(sname)
+                metrics["expected_cases"] = max(metrics["expected_cases"], fixed + sum(lower_bounds.values())) if lower_bounds else fixed
+            # Human summaries are not the machine evidence; keep the
+            # canonical child record and its independently verifiable hash.
+            metrics["raw_samples"] = None
+            metrics["summary"] = None
+            try:
+                metrics["artifact_sha_override"] = evidence.receipt_digest(child_doc)
+            except (ValueError, UnicodeError) as exc:
+                metrics["status_override"] = "fail"
+                metrics["diagnostics"].append(f"invalid child receipt serialization: {exc}")
+                child_doc = None
+            metrics["requires_artifact_override"] = True
+        elif r["status"] == "pass":
+            metrics["status_override"] = "fail"
+    if st.get("kind") == "quint_manifest" and no_cache and re.search(r"^QUINT CACHED \[", r["stdout"], re.MULTILINE):
+        metrics["status_override"] = "fail"
+        metrics["diagnostics"].append("Quint reported a cached model run despite --no-cache")
+    return metrics, child_doc
+
+
+def run_assurance_step(cmd, cwd, env, timeout_seconds):
+    """Bound the owned subprocess group; reserve its leader PID until cleanup."""
+    import signal
+    # Files avoid a surviving child's pipe preventing completion. waitid without
+    # reaping keeps the process-group identifier tied to our own child until all
+    # signals have been delivered, even if the script exits after an inner timeout.
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=output, stderr=errors,
+                                start_new_session=True)
+
+        def exited():
+            return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+        def wait_until(deadline):
+            while not exited():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(remaining, 0.02))
+            return True
+
+        def signal_group(sig):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Darwin may return EPERM for a group containing only the
+                # dead (unreaped) leader. A live owned leader must remain
+                # signalable; do not treat inability to stop it as success.
+                if not exited():
+                    raise
+
+        def stop_group(already_exited):
+            signal_group(signal.SIGTERM)
+            if not already_exited:
+                # Give the child a bounded chance to clean its own nested sessions.
+                wait_until(time.monotonic() + 3)
+            else:
+                time.sleep(0.05)
+            # Even a child that already exited can leave same-group descendants.
+            # The unreaped session leader prevents accidental PID/PGID reuse here.
+            signal_group(signal.SIGKILL)
+            proc.wait(timeout=3)
+
+        try:
+            completed = wait_until(time.monotonic() + timeout_seconds)
+        except BaseException:
+            stop_group(False)
+            raise
+        try:
+            stop_group(completed)
+        except subprocess.TimeoutExpired:
+            completed = False
+        output.seek(0)
+        errors.seek(0)
+        stdout = output.read().decode("utf-8", errors="replace")
+        stderr = errors.read().decode("utf-8", errors="replace")
+        if not completed:
+            return 124, stdout, stderr + f"\nassurance step exceeded {timeout_seconds}s timeout; owned process group terminated\n", True
+        return proc.returncode, stdout, stderr, False
 
 
 def main() -> None:
@@ -623,6 +752,43 @@ def main() -> None:
     quint_manifest = os.environ.get("QUINT_MANIFEST") or str(lang_root / "specs/quint-manifest.tsv")
     m3_prof = os.environ.get("M3_PROF") or str(lang_root / "tools/m3_prof/m3_prof.py")
 
+    abi_scope = "cross_repo" if cfg["aq_root"] else "local"
+    selected_paths: dict = {}
+    selected_errors: list[str] = []
+    if need_evidence:
+        kova_bin = absolute_executable(kova_bin)
+        kprove_bin = absolute_executable(kprove_bin)
+        kova_proved_bin = absolute_executable(kova_proved_bin)
+        kova_tia = os.path.abspath(kova_tia)
+        quint_cached = os.path.abspath(quint_cached)
+        quint_manifest = os.path.abspath(quint_manifest)
+        m3_prof = os.path.abspath(m3_prof)
+        selected_paths["kova"] = kova_bin
+        selected_paths["python3"] = absolute_executable(sys.executable)
+        proof_used = tier in ("pr", "deep", "assurance") or cfg["with_proof"]
+        if proof_used:
+            selected_paths["kprove"] = kprove_bin
+            # kprove invokes solver names on PATH. An inconsistent override is
+            # not evidence that the named solver was actually used.
+            for key in ("z3", "cvc5") if tier in ("deep", "assurance") else ("z3",):
+                actual = absolute_executable(shutil.which(key))
+                override = os.environ.get(key.upper() + "_BIN")
+                if override and (actual is None or Path(absolute_executable(override)).resolve() != Path(actual).resolve()):
+                    selected_errors.append(f"{key.upper()}_BIN does not identify the solver {key} resolved on PATH")
+                selected_paths[key] = actual
+        if tier in ("pr", "deep", "assurance") and (tier == "assurance" or not cfg["no_quint"]):
+            q = resolve_quint_bin(lang_root)
+            if os.environ.get("QUINT_BIN") and (q is None or Path(absolute_executable(os.environ["QUINT_BIN"])).resolve() != Path(q).resolve()):
+                selected_errors.append("QUINT_BIN does not resolve to the selected Quint executable")
+            selected_paths["quint"] = absolute_executable(q)
+        if tier == "assurance":
+            selected_paths["kova_proved"] = kova_proved_bin
+            selected_paths["aq_engine_slice"] = absolute_executable(os.environ.get("AQ_ENGINE_BIN") or str(lang_root / "aq_engine_slice/kova-out/release/aq_engine_slice"))
+            selected_paths["clang"] = absolute_executable(shutil.which("clang"))
+            selected_paths["kbind"] = str(lang_root / "kbind/kbind.py")
+            selected_paths["libtool"] = absolute_executable(shutil.which("libtool"))
+            selected_paths["nm"] = absolute_executable(shutil.which("nm"))
+
     if not kova_bin or not os.access(kova_bin, os.X_OK):
         fail_usage("kova executable not found (set KOVA_BIN or add kova to PATH)", json_mode)
 
@@ -640,7 +806,7 @@ def main() -> None:
         )
 
     scratch_dir: Path | None = (
-        Path(tempfile.mkdtemp(prefix="lang-gate.")) if tier == "deep" else None
+        Path(tempfile.mkdtemp(prefix="lang-gate.")) if tier in ("deep", "assurance") else None
     )
     try:
         cert_path: Path | None = None
@@ -757,7 +923,7 @@ def main() -> None:
                 "name": "quint_manifest",
                 "cmd": cmd,
                 "cwd": str(lang_root),
-                "env": {},
+                "env": {"QUINT_BIN": selected_paths["quint"]} if selected_paths.get("quint") else {},
                 "kind": "quint_manifest",
                 "oracle": "quint-manifest",
                 "tool_key": "quint",
@@ -870,60 +1036,50 @@ def main() -> None:
             if not cfg["no_quint"]:
                 steps.append(build_quint_step())
         elif tier == "assurance":
+            assert scratch_dir is not None
+            # The actual model run has its own receipt, distinct from replay.
+            steps.append(build_quint_step())
             assurance_specs = [
-                (
-                    "assurance_numeric_oracle",
-                    os.environ.get("ASSURANCE_NUMERIC_ORACLE")
-                    or str(lang_root / "kprove/assurance_numeric_oracle.py"),
-                    "ieee754-fraction-oracle",
-                ),
-                (
-                    "abi_manifest",
-                    os.environ.get("CHECK_ABI_MANIFEST")
-                    or str(lang_root / "scripts/check-abi-manifest.py"),
-                    "abi-manifest",
-                ),
-                (
-                    "warm_cold_matrix",
-                    os.environ.get("WARM_COLD_MATRIX_TEST")
-                    or str(lang_root / "kova_fork/test_warm_cold_matrix.sh"),
-                    "warm-cold-matrix",
-                ),
-                (
-                    "quint_replay",
-                    os.environ.get("QUINT_REPLAY_TEST")
-                    or str(lang_root / "aq_engine_slice/test_quint_replay.py"),
-                    "quint-replay",
-                ),
-                (
-                    "domain_property",
-                    os.environ.get("DOMAIN_PROPERTY_TEST")
-                    or str(lang_root / "libs/gpu_tokens/test_domain_property.py"),
-                    "domain-property",
-                ),
+                ("assurance_numeric_oracle", "ASSURANCE_NUMERIC_ORACLE", "kprove/assurance_numeric_oracle.py", "ieee754-fraction-oracle"),
+                ("abi_manifest", "CHECK_ABI_MANIFEST", "scripts/check-abi-manifest.py", f"abi-manifest-{abi_scope}"),
+                ("warm_cold_matrix", "WARM_COLD_MATRIX_TEST", "kova_fork/test_warm_cold_matrix.sh", "warm-cold-matrix"),
+                ("quint_replay", "QUINT_REPLAY_TEST", "aq_engine_slice/test_quint_replay.py", "quint-executable-replay"),
+                ("domain_property", "DOMAIN_PROPERTY_TEST", "libs/gpu_tokens/test_domain_property.py", "domain-property"),
             ]
-            for chk_id, raw_script, oracle_name in assurance_specs:
-                sp = Path(raw_script)
-                if sp.is_file():
-                    assurance_script_paths.append(sp)
+            runner_scope = "canonical" if Path(quint_manifest).resolve() == (lang_root / "specs/quint-manifest.tsv").resolve() and Path(quint_cached).resolve() == (lang_root / "scripts/quint-cached.sh").resolve() else "custom-checks"
+            for chk_id, env_key, rel_path, oracle_name in assurance_specs:
+                sp = Path(os.environ.get(env_key) or (lang_root / rel_path)).absolute()
+                if sp.resolve() != (lang_root / rel_path).resolve():
+                    runner_scope = "custom-checks"
+                assurance_script_paths.append(sp)
+                receipt_path = scratch_dir / f"{chk_id}.json"
+                child_env = {key: selected_paths[tool] for key, tool in (
+                    ("KOVA_BIN", "kova"), ("KPROVE_BIN", "kprove"), ("KOVA_PROVED_BIN", "kova_proved"),
+                    ("QUINT_BIN", "quint"), ("Z3_BIN", "z3"), ("CVC5_BIN", "cvc5"),
+                ) if selected_paths.get(tool)}
                 if sp.suffix == ".py":
-                    cmd = [sys.executable, str(sp)]
+                    cmd = [sys.executable, str(sp), "--json", "--evidence-out", str(receipt_path)]
                 elif sp.suffix == ".sh":
                     cmd = ["bash", str(sp)]
+                    child_env["EVIDENCE_OUT"] = str(receipt_path)
                 else:
                     cmd = [str(sp)]
-                steps.append(
-                    {
-                        "name": chk_id,
-                        "cmd": cmd,
-                        "cwd": str(lang_root),
-                        "env": {},
-                        "kind": "assurance_script",
-                        "oracle": oracle_name,
-                        "script_path": sp,
-                        "require_script_exists": True,
-                    }
-                )
+                    child_env["EVIDENCE_OUT"] = str(receipt_path)
+                if chk_id == "warm_cold_matrix" and os.environ.get("KOVA_PROVED_RECEIPT"):
+                    child_env["KOVA_PROVED_RECEIPT"] = str(Path(os.environ["KOVA_PROVED_RECEIPT"]).resolve())
+                if chk_id == "assurance_numeric_oracle":
+                    cmd.extend(["--kova", kova_bin, "--kprove", kprove_bin])
+                elif chk_id == "abi_manifest" and cfg["aq_root"]:
+                    cmd.extend(["--aq-root", cfg["aq_root"], "--aq-rev", cfg["aq_rev"], "--reference-required"])
+                elif chk_id == "quint_replay":
+                    cmd.extend(["--engine-bin", selected_paths["aq_engine_slice"]])
+                elif chk_id == "domain_property":
+                    cmd.extend(["--kova", kova_bin])
+                    if cfg["no_cache"]:
+                        cmd.append("--no-cache")
+                steps.append({"name": chk_id, "cmd": cmd, "cwd": str(lang_root), "env": child_env,
+                              "kind": "assurance_script", "oracle": oracle_name, "script_path": sp,
+                              "receipt_path": receipt_path, "require_script_exists": True})
 
         if dry_run:
             results = []
@@ -968,12 +1124,52 @@ def main() -> None:
                     print(f"  [{idx}/{len(steps)}] {st['name']}: {full}{suffix}")
             sys.exit(0)
 
+        input_identity = None
+        if need_evidence:
+            scripts_dir = lang_root / "scripts"
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            import evidence_v1  # only opt-in assurance/evidence; default fast unchanged
+            extra_source_files = [scripts_dir / "lang-gate.sh", scripts_dir / "evidence_v1.py"]
+            extra_source_files.extend(assurance_script_paths)
+            if any(st.get("kind") == "kova_tia" for st in steps):
+                extra_source_files.append(Path(kova_tia))
+            if any(st.get("kind") == "quint_manifest" for st in steps):
+                extra_source_files.extend([Path(quint_cached), *manifest_source_files(Path(quint_manifest))])
+            if any(st.get("kind") == "kova_proved" for st in steps):
+                selected_paths["kova_proved"] = kova_proved_bin
+            if any(st.get("kind") == "m3_prof_audit" for st in steps):
+                extra_source_files.append(Path(m3_prof))
+            if tier == "assurance" and os.environ.get("KOVA_PROVED_RECEIPT"):
+                extra_source_files.append(Path(os.environ["KOVA_PROVED_RECEIPT"]))
+            try:
+                input_identity = capture_input_identity(evidence_v1, pkg_dir, lang_root, tier, extra_source_files, selected_paths, cfg["aq_root"])
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                fail_usage(f"cannot capture evidence input identity: {exc}", json_mode)
+            model_rows = []
+            if tier == "assurance":
+                try:
+                    model_rows = evidence_v1.model_inventory(Path(quint_manifest))
+                    if not evidence_v1.has_required_queue_model(model_rows, str((lang_root / "specs/aq_engine_queue.qnt").resolve())):
+                        selected_errors.append("selected manifest lacks required queue model, named tests or simulation budgets")
+                except (OSError, ValueError) as exc:
+                    selected_errors.append(f"cannot capture model inventory: {exc}")
+            tool_versions, tool_digests = evidence_v1.collect_tool_metadata(selected_paths)
+            selected_errors.extend(f"missing/unreadable selected tool: {key}" for key, data in input_identity["tools"].items() if not data or not data["sha256"])
+            if input_identity["dirty"] and not cfg["allow_dirty"]:
+                selected_errors.append("dirty input snapshot (explicit --allow-dirty required for evidence)")
+            if cfg["aq_root"]:
+                ref = input_identity["reference"]
+                if ref["git_sha"] != cfg["aq_rev"] or ref["dirty"]:
+                    selected_errors.append("AQ reference does not match the requested clean revision")
+
         # Execute steps fail-closed (with optional --fail-at-end).
         t_steps_start = time.monotonic()
         planning_ms = round((t_steps_start - T_GATE_START) * 1000.0, 2)
         tia_inproc_mod = None
         step_results: list[dict] = []
         step_status_by_name: dict[str, str] = {}
+        assurance_observations: dict[str, tuple[dict, dict | None]] = {}
         failed_steps: list[str] = []
         last_proved_stdout = ""
         audited_macho_path: Path | None = None
@@ -1071,9 +1267,14 @@ def main() -> None:
                 print(f"[{idx}/{total_steps}] {st['name']} ...")
 
             spawn_error = False
+            timed_out = False
             t0 = time.monotonic()
-            if st.get("inprocess_tia_argv") is not None and not st["env"]:
-                try:
+            try:
+                if tier == "assurance":
+                    rc, stdout_s, stderr_s, timed_out = run_assurance_step(
+                        cmd, st["cwd"], env, cfg["assurance_timeout"] or 900
+                    )
+                elif st.get("inprocess_tia_argv") is not None and not st["env"]:
                     if tia_inproc_mod is None:
                         import importlib.util
 
@@ -1090,13 +1291,7 @@ def main() -> None:
                         st["inprocess_tia_argv"],
                         base_cwd=Path(st["cwd"]),
                     )
-                except OSError as exc:
-                    rc = 127
-                    stdout_s = ""
-                    stderr_s = f"failed to execute {cmd[0]}: {exc}\n"
-                    spawn_error = True
-            else:
-                try:
+                else:
                     proc = subprocess.run(
                         cmd,
                         cwd=st["cwd"],
@@ -1108,11 +1303,11 @@ def main() -> None:
                     rc = proc.returncode
                     stdout_s = proc.stdout
                     stderr_s = proc.stderr
-                except OSError as exc:
-                    rc = 127
-                    stdout_s = ""
-                    stderr_s = f"failed to execute {cmd[0]}: {exc}\n"
-                    spawn_error = True
+            except OSError as exc:
+                rc = 127
+                stdout_s = ""
+                stderr_s = f"failed to execute {cmd[0]}: {exc}\n"
+                spawn_error = True
             elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
             extra_fail_reason = ""
@@ -1133,7 +1328,7 @@ def main() -> None:
             if extra_fail_reason:
                 stderr_s = (stderr_s + "\n" + extra_fail_reason).strip() + "\n"
 
-            if spawn_error:
+            if spawn_error or timed_out:
                 status = "infrastructure_error"
             elif rc == 0:
                 status = "pass"
@@ -1149,6 +1344,21 @@ def main() -> None:
                 "stdout": stdout_s,
                 "stderr": stderr_s,
             }
+            if timed_out:
+                rec["timed_out"] = True
+            if tier == "assurance":
+                metrics, child_doc = assurance_step_metrics(evidence_v1, st, rec, input_identity, abi_scope, cfg["aq_rev"], quint_manifest, cfg["no_cache"])
+                assurance_observations[st["name"]] = (metrics, child_doc)
+                if status not in ("infrastructure_error", "skipped"):
+                    status = metrics["status_override"] or status
+                    if status == "pass" and (metrics["expected_cases"] <= 0 or metrics["actual_cases"] < metrics["expected_cases"]):
+                        status = "fail"
+                        metrics["diagnostics"].append("required evidence case count is incomplete")
+                if status != "pass" and rc == 0:
+                    rc = 5
+                if metrics["diagnostics"]:
+                    stderr_s += "\n" + "\n".join(metrics["diagnostics"]) + "\n"
+                rec.update(status=status, rc=rc, stderr=stderr_s)
             step_results.append(rec)
             step_status_by_name[st["name"]] = status
 
@@ -1173,42 +1383,20 @@ def main() -> None:
         evidence_doc: dict | None = None
         evidence_validation_error: str | None = None
         if need_evidence:
-            scripts_dir = lang_root / "scripts"
-            if str(scripts_dir) not in sys.path:
-                sys.path.insert(0, str(scripts_dir))
-            import evidence_v1  # lazy import: never loaded on default --fast
-
-            git_sha, dirty = evidence_v1.collect_git_metadata(pkg_dir, fallback_root=lang_root)
-
-            extra_source_files: list[Path] = []
-            if tier == "assurance":
-                extra_source_files.extend(assurance_script_paths)
-            if any(st["name"] == "quint_manifest" for st in steps) or tier == "assurance":
-                qm_path = Path(quint_manifest)
-                if qm_path.is_file():
-                    extra_source_files.append(qm_path)
-            source_digest = evidence_v1.compute_source_digest(
-                pkg_dir, extra_files=extra_source_files
-            )
-            target = evidence_v1.detect_target()
-
-            tool_paths: dict[str, str | Path | None] = {"kova": kova_bin}
-            uses_kprove = any(st.get("kind") == "kprove" for st in steps) or tier == "assurance"
-            uses_proved = any(st.get("kind") == "kova_proved" for st in steps)
-            uses_quint = (
-                any(st.get("kind") == "quint_manifest" for st in steps) or tier == "assurance"
-            )
-            if uses_kprove:
-                tool_paths["kprove"] = kprove_bin
-                tool_paths["z3"] = os.environ.get("Z3_BIN") or shutil.which("z3")
-            if tier in ("deep", "assurance"):
-                tool_paths["cvc5"] = os.environ.get("CVC5_BIN") or shutil.which("cvc5")
-            if uses_proved:
-                tool_paths["kova_proved"] = kova_proved_bin
-            if uses_quint:
-                tool_paths["quint"] = resolve_quint_bin(lang_root)
-
-            tool_versions, tool_digests = evidence_v1.collect_tool_metadata(tool_paths)
+            assert input_identity is not None
+            git_sha, dirty = input_identity["git_sha"], input_identity["dirty"]
+            source_digest = input_identity["source"]["source_digest"]
+            target = input_identity["target"]
+            try:
+                after_identity = capture_input_identity(evidence_v1, pkg_dir, lang_root, tier, extra_source_files, selected_paths, cfg["aq_root"])
+                for key in ("git_sha", "dirty", "source", "tools", "reference", "target"):
+                    if input_identity[key] != after_identity[key]:
+                        selected_errors.append(f"input identity changed during gate: {key}")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                after_identity = None
+                selected_errors.append(f"cannot recheck input identity: {exc}")
+            if any(data and data["sha256"] != tool_digests.get(name) for name, data in input_identity["tools"].items()):
+                selected_errors.append("selected tool identity changed during metadata collection")
 
             step_by_name = {st["name"]: st for st in steps}
             res_by_name = {r["name"]: r for r in step_results}
@@ -1246,10 +1434,17 @@ def main() -> None:
                     Path(quint_manifest),
                     len(cfg["audit_fns"]),
                 )
-                eff_status = metrics["status_override"] or r["status"]
+                child_doc = None
+                if sname in assurance_observations:
+                    metrics, child_doc = assurance_observations[sname]
+                eff_status = r["status"] if r["status"] in ("infrastructure_error", "skipped") else metrics["status_override"] or r["status"]
+                if eff_status == "pass" and (metrics["expected_cases"] <= 0 or metrics["actual_cases"] < metrics["expected_cases"]):
+                    metrics["diagnostics"].append("required evidence case count is incomplete")
+                    eff_status = "fail"
                 r["status"] = eff_status
-                if eff_status != "pass" and overall_rc == 0:
-                    overall_rc = 5
+                if eff_status != "pass":
+                    if overall_rc == 0:
+                        overall_rc = 5
                     if sname not in failed_steps:
                         failed_steps.append(sname)
 
@@ -1285,8 +1480,7 @@ def main() -> None:
                 diags = collect_diagnostics(
                     r["stderr"], r["stdout"], eff_status, metrics["diagnostics"]
                 )
-                evidence_checks.append(
-                    evidence_v1.make_check_record(
+                check = evidence_v1.make_check_record(
                         check_id=sname,
                         status=eff_status,
                         duration_ms=r["elapsed_ms"],
@@ -1301,7 +1495,21 @@ def main() -> None:
                         raw_samples=metrics["raw_samples"],
                         summary=metrics["summary"],
                     )
-                )
+                if child_doc is not None:
+                    check["child_evidence"] = child_doc
+                if kind == "quint_manifest":
+                    observed = [line for line in r["stdout"].splitlines() if re.match(r"^QUINT (?:RUN|CACHED) \[", line)]
+                    fresh_runs = sum(line.startswith("QUINT RUN ") for line in observed)
+                    cached_runs = len(observed) - fresh_runs
+                    check["model_receipt"] = {"manifest_sha256": artifact_sha,
+                        "tool_sha256": tool_digests.get("quint"), "specifications": model_rows,
+                        "runner_sha256": evidence_v1.compute_file_sha256(Path(quint_cached)) if Path(quint_cached).is_file() else None,
+                        "observed_run_lines": observed, "fresh_runs": fresh_runs, "cached_runs": cached_runs,
+                        "no_cache_requested": cfg["no_cache"],
+                        "count_scope": "completed manifest entries (not trace/sample counts)",
+                        "simulation_budget_scope": "configured maxima; actual observed samples/trace lengths not reported by this runner"}
+                    check["requires_artifact"] = True
+                evidence_checks.append(check)
 
             evidence_doc = evidence_v1.build_evidence(
                 mode=tier,
@@ -1313,67 +1521,59 @@ def main() -> None:
                 tool_digests=tool_digests,
                 required_checks=required_checks,
                 checks=evidence_checks,
+                overall_status="fail" if selected_errors else None,
             )
+            evidence_doc["source_receipt"] = input_identity["source"]
+            evidence_doc["input_identity"] = {"before": input_identity, "after": after_identity, "errors": selected_errors,
+                "tool_source_scope": "exact selected executable bytes; source-built linkage only where independently established by child receipt"}
+            if tier == "assurance":
+                evidence_doc["assurance_profile"] = "assurance-gate-v1"
+                evidence_doc["abi_scope"] = abi_scope
+                evidence_doc["runner_scope"] = runner_scope
+                evidence_doc["aq_reference_rev"] = cfg["aq_rev"]
+                evidence_doc["cache_policy"] = {
+                    "no_cache_requested": cfg["no_cache"],
+                    "assurance_numeric_oracle": "always-fresh-native-and-solver",
+                    "abi_manifest": "static-input-audit-no-compilation-cache",
+                    "warm_cold_matrix": "deliberate-warm-and-no-cache-comparison",
+                    "quint_manifest": "no-cache" if cfg["no_cache"] else "manifest-cache-allowed-counts-in-model-receipt",
+                    "quint_replay": "runtime-replay-of-selected-binary-no-compilation-cache",
+                    "domain_property": "no_cache" if cfg["no_cache"] else "default",
+                }
+            if selected_errors:
+                overall_rc = overall_rc or 7
+                evidence_validation_error = "; ".join(selected_errors)
+                if not json_mode:
+                    sys.stderr.write(f"EVIDENCE INPUT IDENTITY FAILED: {evidence_validation_error}\n")
 
-            if evidence_out:
-                out_path = Path(evidence_out)
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(json.dumps(evidence_doc, indent=2) + "\n", encoding="utf-8")
-
-                if overall_rc == 0:
-                    val_cmd = [
-                        sys.executable,
-                        str(lang_root / "scripts/evidence_v1.py"),
-                        "validate",
-                        str(out_path),
-                    ]
-                    if git_sha:
-                        val_cmd.extend(["--expected-sha", git_sha])
-                    if dirty and not cfg["require_clean"]:
-                        val_cmd.append("--allow-dirty")
-                    val_proc = subprocess.run(
-                        val_cmd,
-                        cwd=str(lang_root),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
-                    if val_proc.returncode != 0:
-                        overall_rc = 7
-                        evidence_validation_error = (
-                            val_proc.stderr.strip() or val_proc.stdout.strip()
-                        )
-                        if not json_mode:
-                            sys.stderr.write(
-                                f"EVIDENCE VALIDATION FAILED ({out_path}):\n{evidence_validation_error}\n"
-                            )
-                else:
-                    struct_res = evidence_v1.validate_structure(
-                        evidence_doc,
-                        expected_sha=git_sha if git_sha else None,
-                        allow_dirty=True,
-                    )
-                    if not struct_res.ok:
-                        evidence_validation_error = "; ".join(struct_res.errors)
-                        if not json_mode:
-                            sys.stderr.write(
-                                f"EVIDENCE SCHEMA ERROR ({out_path}): {evidence_validation_error}\n"
-                            )
+            # Validate before publication. A failing validation always changes
+            # the evidence's own verdict, not just the shell exit code.
+            if overall_rc == 0:
+                validation = evidence_v1.validate_evidence(evidence_doc, expected_sha=git_sha if git_sha else None, allow_dirty=cfg["allow_dirty"])
             else:
-                # --assurance without --evidence-out: still validate internally when passing.
-                if overall_rc == 0:
-                    in_mem_res = evidence_v1.validate_evidence(
-                        evidence_doc,
-                        expected_sha=git_sha if git_sha else None,
-                        allow_dirty=(dirty and not cfg["require_clean"]),
-                    )
-                    if not in_mem_res.ok:
-                        overall_rc = 7
-                        evidence_validation_error = "; ".join(in_mem_res.errors)
-                        if not json_mode:
-                            sys.stderr.write(
-                                f"EVIDENCE VALIDATION FAILED: {evidence_validation_error}\n"
-                            )
+                evidence_doc["overall_status"] = "fail"
+                validation = evidence_v1.validate_structure(evidence_doc, expected_sha=git_sha if git_sha else None, allow_dirty=True)
+            if not validation.ok:
+                overall_rc = overall_rc or 7
+                evidence_doc["overall_status"] = "fail"
+                evidence_validation_error = "; ".join(filter(None, [evidence_validation_error, *validation.errors]))
+            if overall_rc != 0:
+                evidence_doc["overall_status"] = "fail"
+                if evidence_validation_error:
+                    evidence_doc["validation_errors"] = [evidence_validation_error]
+                    if not json_mode:
+                        sys.stderr.write(f"EVIDENCE VALIDATION FAILED: {evidence_validation_error}\n")
+            if evidence_out:
+                try:
+                    evidence_v1.write_evidence_atomic(Path(evidence_out), evidence_doc)
+                except (OSError, ValueError) as exc:
+                    overall_rc = overall_rc or 7
+                    evidence_doc["overall_status"] = "fail"
+                    error = f"cannot publish evidence: {exc}"
+                    evidence_doc.setdefault("validation_errors", []).append(error)
+                    evidence_validation_error = "; ".join(filter(None, [evidence_validation_error, error]))
+                    if not json_mode:
+                        sys.stderr.write(error + "\n")
 
         total_ms = round((time.monotonic() - T_GATE_START) * 1000.0, 2)
         steps_ms = round(sum(r["elapsed_ms"] for r in step_results), 2)
