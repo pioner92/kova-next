@@ -12,7 +12,7 @@ are in [LICENSE-SV-BENCHMARKS.txt](LICENSE-SV-BENCHMARKS.txt).
 ## Reproduce
 
 From the repository root, with the Next compiler and kprove built
-(see [build the verifier](../../README.md#2-build-and-run-the-formal-verifier) and [build the Next compiler](../../README.md#3-explore-the-proof-aware-compiler-and-gates-optional)), Python 3, Apple Clang, Z3
+(see [build the verifier](../../README.md#build-the-verifier) and [build the Next compiler](../../README.md#build-the-next-compiler)), Python 3, Apple Clang, Z3
 and cvc5 on macOS ARM64:
 
 ```sh
