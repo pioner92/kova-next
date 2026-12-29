@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 20);
+    assert_eq!(EXPECTED_ABI_VERSION, 21);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3386,4 +3386,535 @@ fn batch17_abi_v20_parity() {
     );
     assert_eq!(taken, 3);
     assert_eq!(out, [1, 1, 1]);
+}
+
+#[test]
+fn batch18_abi_v21_parity() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert_eq!(EXPECTED_ABI_VERSION, 21);
+
+    // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
+
+    // 1. app_map/answer.rs
+    assert_eq!(app_map_answer_note_kind(2, true, b"theme"), 1);
+    assert_eq!(app_map_answer_note_kind(2, false, b"theme"), 0);
+    assert_eq!(app_map_answer_note_kind(0, false, b"hello"), 2);
+    assert_eq!(app_map_answer_note_kind(0, false, b"12345"), 3);
+    assert_eq!(app_map_answer_how_mode(false, 1), 0);
+    assert_eq!(app_map_answer_how_mode(true, 1), 1);
+    assert_eq!(app_map_answer_how_mode(true, 2), 2);
+    assert_eq!(app_map_answer_spot_id_kind(0, false, false), 1);
+    assert_eq!(app_map_answer_spot_id_kind(1, false, true), 5);
+    assert_eq!(app_map_answer_spot_id_kind(2, true, false), 2);
+    assert_eq!(app_map_answer_spot_id_kind(2, false, false), 3);
+    assert_eq!(app_map_answer_spot_id_kind(3, false, false), 4);
+    assert_eq!(app_map_answer_spot_id_kind(4, false, false), 0);
+    assert_eq!(app_map_answer_spot_id_kind(9, false, false), 255);
+    assert_eq!(app_map_answer_who_sets_mode(false, 0, b"you, directly"), 0);
+    assert_eq!(app_map_answer_who_sets_mode(true, 2, b"you, directly"), 0);
+    assert_eq!(app_map_answer_who_sets_mode(true, 1, b"you, directly"), 1);
+    assert_eq!(app_map_answer_who_sets_mode(true, 0, b"you, directly"), 2);
+    assert_eq!(app_map_answer_who_sets_mode(true, 0, b"only the user"), 3);
+    assert_eq!(app_map_answer_by_whom_mode(true, false, false, false), 0);
+    assert_eq!(app_map_answer_by_whom_mode(false, true, false, false), 1);
+    assert_eq!(app_map_answer_by_whom_mode(false, false, true, false), 2);
+    assert_eq!(app_map_answer_by_whom_mode(false, false, false, true), 3);
+    assert_eq!(app_map_answer_by_whom_mode(false, false, false, false), 4);
+
+    // 2. assistant/words.rs
+    assert_eq!(assistant_words_place_flags(true, b"ops", 2, true), 15);
+    assert_eq!(
+        assistant_words_place_flags(false, "\u{3000}\t\n".as_bytes(), 0, true),
+        0
+    );
+    assert!(assistant_words_other_about_is_blank(
+        "\u{00A0} \t".as_bytes()
+    ));
+    assert!(!assistant_words_other_about_is_blank(b" triage "));
+    let w = " \u{3000}keep brief\n ";
+    assert_eq!(
+        assistant_words_wishes_trim_span(w.as_bytes()).map(|(lo, hi)| &w[lo..hi]),
+        Some("keep brief")
+    );
+    assert_eq!(assistant_words_wishes_trim_span(b"   "), None);
+    let ol = "  alpha\u{3000}\t\n beta   gamma ";
+    let expected_ol: String = ol.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        assistant_words_one_line_len(ol.as_bytes()),
+        expected_ol.len()
+    );
+
+    // 3. backlog/brief.rs
+    assert_eq!(backlog_brief_description_mode(true, true, b""), 0);
+    assert_eq!(backlog_brief_description_mode(true, false, b"x"), 1);
+    assert_eq!(backlog_brief_description_mode(false, false, b" \n"), 2);
+    assert_eq!(backlog_brief_description_mode(false, false, b"desc"), 3);
+    assert_eq!(backlog_brief_section_mask(false, true, 1, true, 2), 23);
+    assert_eq!(backlog_brief_section_mask(true, false, 0, true, 0), 8);
+    assert_eq!(backlog_brief_relation_label_tag(1, true), 0);
+    assert_eq!(backlog_brief_relation_label_tag(1, false), 1);
+    assert_eq!(backlog_brief_relation_label_tag(2, false), 2);
+    assert_eq!(backlog_brief_relation_label_tag(0, true), 3);
+    assert_eq!(backlog_brief_relation_label_tag(8, false), 255);
+    let long_q = format!("  {}!  ", "é".repeat(4000));
+    let (shortened, qlo, qhi) = backlog_brief_quote_span(long_q.as_bytes());
+    assert!(shortened);
+    assert_eq!(long_q[qlo..qhi].chars().count(), 4000);
+    assert_eq!(backlog_brief_review_round_display(0), 1);
+    assert_eq!(backlog_brief_review_round_display(u32::MAX), u32::MAX);
+    assert_eq!(backlog_brief_news_flags(0, true, 2, false, b"ok"), 11);
+    assert_eq!(backlog_brief_news_flags(2, false, 0, true, b" "), 4);
+    assert_eq!(backlog_brief_news_flags(9, false, 0, false, b""), 255);
+
+    // 4. backlog/settings.rs
+    assert_eq!(backlog_settings_after_done_parse(b"keep"), 0);
+    assert_eq!(backlog_settings_after_done_parse(b"close"), 1);
+    assert_eq!(backlog_settings_after_done_parse(b"memorize_and_close"), 2);
+    assert_eq!(backlog_settings_after_done_parse(b"bad"), 255);
+    assert_eq!(backlog_settings_key_slot(b"auto_launch_limit"), 0);
+    assert_eq!(backlog_settings_key_slot(b"worktree_setup_commands"), 7);
+    assert!(backlog_settings_is_set(b"merged_pr_lane", 4));
+    assert!(!backlog_settings_is_set(b"merged_pr_lane", 3));
+    let cmd = "  cargo test \t";
+    assert_eq!(
+        backlog_settings_normalize_cmd_span(cmd.as_bytes()).map(|(lo, hi)| &cmd[lo..hi]),
+        Some("cargo test")
+    );
+    assert_eq!(backlog_settings_normalize_cmd_span(b" \t "), None);
+
+    // 5. caller.rs
+    assert!(caller_project_scope_allows(0, false));
+    assert!(caller_project_scope_allows(1, true));
+    assert!(!caller_project_scope_allows(1, false));
+    assert!(!caller_project_scope_allows(99, true));
+    assert_eq!(caller_origin_parse(b"local_desktop"), 0);
+    assert_eq!(caller_origin_parse(b"external_network"), 1);
+    assert_eq!(caller_scope_parse(b"owner_full"), 0);
+    assert_eq!(caller_scope_parse(b"observer_read_only"), 1);
+    assert!(caller_can_mutate_project(0, 1, true));
+    assert!(!caller_can_mutate_project(1, 0, true));
+
+    // 6. chat_page.rs (exact parity with Rust str::floor_char_boundary)
+    let sample = "a🙂é中z";
+    for idx in 0..=sample.len() + 3 {
+        assert_eq!(
+            chat_page_utf8_floor_char_boundary(sample.as_bytes(), idx),
+            sample.floor_char_boundary(idx)
+        );
+    }
+    let compact_out = "🙂".repeat(200);
+    assert_eq!(
+        chat_page_shorten_tool_field(compact_out.as_bytes(), true, true),
+        (1, 0)
+    );
+    assert_eq!(
+        chat_page_shorten_tool_field(compact_out.as_bytes(), true, false),
+        (0, 800)
+    );
+    let huge_in = "🙂".repeat(2050);
+    let (act, cut) = chat_page_shorten_tool_field(huge_in.as_bytes(), false, true);
+    assert_eq!(act, 2);
+    assert_eq!(cut, huge_in.floor_char_boundary(8192));
+    assert!(chat_page_json_kind_shortenable(5));
+    assert!(!chat_page_json_kind_shortenable(0));
+    assert_eq!(chat_page_limit_value(3), 2000);
+
+    // 7. context_assembler/identity.rs
+    assert_eq!(context_identity_kind_label_tag(0), 0);
+    assert_eq!(context_identity_kind_label_tag(5), 255);
+    assert_eq!(context_identity_project_line_mode(b"P", b"/srv/work"), 3);
+    assert_eq!(context_identity_project_line_mode(b"P", b" "), 1);
+    assert_eq!(context_identity_project_line_mode(b" ", b"/srv/work"), 2);
+    assert_eq!(context_identity_project_line_mode(b"", b""), 0);
+    assert!(context_identity_includes_assistant_scope(0));
+    assert!(!context_identity_includes_assistant_scope(1));
+    assert_eq!(context_identity_header_line_count(0, b"P", b"/srv/work"), 4);
+
+    // 8. context_assembler/sections.rs
+    assert_eq!(
+        context_sections_compare_skills(b"alpha", b"2", b"alpha", b"1"),
+        1
+    );
+    assert_eq!(context_sections_skill_part_mask(b"desc", b"body"), 3);
+    assert_eq!(context_sections_total_bytes(&[10, 20, 30]), 60);
+    assert_eq!(
+        context_sections_rendered_prompt_bytes(&[4, 5], &[10, 20]),
+        51
+    );
+
+    // 9. context_assembler.rs
+    assert_eq!(context_assembler_file_access(false, true), 0);
+    assert_eq!(context_assembler_file_access(true, false), 1);
+    assert_eq!(context_assembler_file_access(true, true), 2);
+    assert_eq!(context_assembler_position_mask(1, true, true), 0);
+    assert_eq!(context_assembler_position_mask(1, false, true), 6);
+    assert_eq!(context_assembler_persona_source(b"c", b"r"), 1);
+    assert_eq!(context_assembler_persona_source(b" ", b"r"), 2);
+    assert_eq!(
+        context_assembler_memory_sections_mask(1, true, true, b"idx"),
+        0
+    );
+    assert_eq!(
+        context_assembler_memory_sections_mask(4, true, true, b"idx"),
+        3
+    );
+    assert!(context_assembler_include_wishes(0, b"always verify"));
+    assert!(!context_assembler_include_wishes(2, b"always verify"));
+    assert_eq!(
+        context_assembler_extra_gates_mask(false, false, true, true, true, false, true),
+        7
+    );
+
+    // 10. conversation_use.rs (exact IEEE-754 f64::total_cmp parity)
+    let (sum_v, at_least) =
+        conversation_use_tokens_add(&[10, 20, 5, 1, 36], false, &[3, 4, 2, 1, 0, 10]);
+    assert!(!at_least);
+    assert_eq!(sum_v, [13, 26, 6, 1, 46]);
+    let (_, ovf) = conversation_use_tokens_add(&[0, 0, 0, 0, u64::MAX], false, &[0, 0, 0, 0, 0, 1]);
+    assert!(ovf);
+    assert_eq!(
+        conversation_use_turn_lacks_flags(true, false, false, false, false, true, true),
+        3
+    );
+    let fvals = [
+        f64::NEG_INFINITY,
+        -10.5,
+        -0.0,
+        0.0,
+        0.5,
+        10.5,
+        f64::INFINITY,
+        f64::NAN,
+        -f64::NAN,
+    ];
+    for &a in &fvals {
+        for &b in &fvals {
+            let expected = match b.total_cmp(&a).then(5u64.cmp(&3u64)) {
+                std::cmp::Ordering::Less => -1i8,
+                std::cmp::Ordering::Equal => 0i8,
+                std::cmp::Ordering::Greater => 1i8,
+            };
+            assert_eq!(
+                conversation_use_compare_model_used(true, a.to_bits(), 3, true, b.to_bits(), 5),
+                expected
+            );
+        }
+    }
+    assert_eq!(conversation_use_sum_worked_ms(&[100, 200, 50]), 350);
+    assert!(conversation_use_has_cost_shares(0, true));
+
+    // ── Part B (11..20) ─────────────────────────────────────────────────────────────────────
+
+    // 11. copies.rs
+    assert_eq!(copies_refuse_copy_reason(0), 2);
+    assert_eq!(copies_refuse_copy_reason(1), 1);
+    assert_eq!(copies_refuse_copy_reason(2), 0);
+    let cname = "  Ann (copy 2)  ";
+    let (stripped, clo, chi) = copies_without_word_span(cname.as_bytes(), 0);
+    assert!(stripped);
+    assert_eq!(&cname[clo..chi], "Ann");
+    let (stripped2, clo2, chi2) = copies_without_word_span(b"Ann (copy 4294967296)", 0);
+    assert!(!stripped2);
+    assert_eq!((clo2, chi2), (0, 21));
+    assert!(copies_stand_alone_keeps_provider(
+        true, b"claude", true, b"claude"
+    ));
+    assert!(!copies_stand_alone_keeps_provider(
+        true, b"claude", true, b"codex"
+    ));
+    assert_eq!(
+        copies_template_not_kept_mask(1, 2, false, true, false, true),
+        11
+    );
+    assert!(copies_template_portrait_uses_followed(true));
+
+    // 12. hub/anomalies.rs
+    assert!(hub_anomaly_quota_dismissal_matches(
+        b"anm-quota-claude|default|5h@10000000",
+        b"anm-quota-claude|default|5h@11800000"
+    ));
+    assert!(!hub_anomaly_quota_dismissal_matches(
+        b"anm-quota-claude|default|5h@10000000",
+        b"anm-quota-claude|default|5h@11800001"
+    ));
+    assert!(hub_anomaly_quota_account_is_default(b""));
+    assert!(hub_anomaly_auto_paused_trigger_fires(false, 3, 3));
+    assert_eq!(hub_anomaly_quota_severity(95.0), 2);
+    assert_eq!(hub_anomaly_quota_severity(75.0), 1);
+    assert_eq!(hub_anomaly_quota_severity(f64::NAN), 0);
+    assert_eq!(hub_anomaly_branch_collision_place(true, true), 2);
+    assert!(hub_anomaly_id_uses_occurrence(b"run-1"));
+
+    // 13. hub/home_folders.rs
+    assert_eq!(hub_home_folder_name_match_verdict(false, 2), 3);
+    assert_eq!(hub_home_folder_path_outcome(true, 0, false), 0);
+    assert!(hub_home_folder_has_empty_segment(b"Work / / Clients"));
+    assert!(!hub_home_folder_has_empty_segment(b"Work / Clients"));
+    assert_eq!(hub_home_folder_count_segments(b"A / B / C"), 3);
+    let mut order = [0usize; 4];
+    let n = hub_home_folder_walk_path_indices(2, &[usize::MAX, 0, 1], &mut order);
+    assert_eq!(&order[..n], &[0, 1, 2]);
+
+    // 14. hub/types.rs
+    assert_eq!(hub_workspace_kind_parse(b"code"), 0);
+    assert_eq!(hub_dispatch_status_parse(b"delivered"), 0);
+    assert_eq!(hub_anomaly_severity_parse(b"warning"), 1);
+    assert_eq!(hub_anomaly_category_parse(b"quota_pressure"), 6);
+    assert_eq!(hub_turn_silence_remaining_ms(true, 10_000, 7_500), 2_500);
+
+    // 15. instruction_news.rs
+    assert!(instruction_news_section_changed(true, true, false, true));
+    assert!(instruction_news_section_gone(false, false, false, true));
+    assert_eq!(instruction_news_emit_mode(2, 1, 0, false), 2);
+    let hline = "### **Persona**: ";
+    let (hlo, hhi) = instruction_news_trim_heading_span(hline.as_bytes());
+    assert_eq!(&hline[hlo..hhi], "Persona");
+    assert!(instruction_news_line_matches_ascii_ci(
+        hline.as_bytes(),
+        b"Identity",
+        b"persona"
+    ));
+
+    // 16. knowledge/memory_folders.rs
+    let mut buf = vec![0u8; ol.len()];
+    let written = memory_folders_one_line_into(ol.as_bytes(), &mut buf);
+    assert_eq!(std::str::from_utf8(&buf[..written]).unwrap(), expected_ol);
+    let mpath = "  //a/b// ";
+    let (mlo, mhi) = memory_folders_trim_slashes_span(mpath.as_bytes());
+    assert_eq!(&mpath[mlo..mhi], "a/b");
+    assert!(memory_folders_key_lies_in(b"a/b/c", b"a/b"));
+    assert!(!memory_folders_key_lies_in(b"a/bc", b"a/b"));
+    assert_eq!(memory_folders_choose_rollup_depth(10, 35, 41), 2);
+    assert_eq!(memory_folders_missing_hint_kind(0, 3), 1);
+
+    // 17. knowledge/memory_pointer.rs
+    assert_eq!(memory_pointer_owner_rank(4, b"user", true, false), 4);
+    assert_eq!(memory_pointer_heading_kind(4, true), 5);
+    assert!(memory_pointer_only_folders(41));
+    assert_eq!(memory_pointer_folder_line_flags(1, false), 3);
+    assert_eq!(memory_pointer_how_to_read_mask(true, true, true), 11);
+
+    // 18. module_settings/patch.rs
+    assert_eq!(module_patch_root_kind_verdict(6), 1);
+    assert!(module_patch_is_unchanged_echo(false, true, false));
+    assert_eq!(module_patch_external_key_verdict(true, false, false), 1);
+    assert_eq!(module_patch_apply_key_action(false, true, false, false), 2);
+    assert!(module_patch_should_prune_module(0));
+
+    // 19. module_settings/schema.rs (exact 128-bit including i128::MIN / i64::MIN / i64::MAX!)
+    assert!(module_schema_map_key_matches(0, 64, b"my_adapter-1"));
+    assert!(!module_schema_map_key_matches(0, 64, b"Bad"));
+    assert!(module_schema_map_key_matches(1, 8, b"A!@#1234"));
+    assert_eq!(module_schema_check_int_range(5_000_000, 1, 10), 0);
+    assert_eq!(module_schema_check_int_range(5_000_001, 1, 10), 1);
+    assert_eq!(module_schema_check_int_range(11_000_000, 1, 10), 2);
+    assert_eq!(
+        module_schema_check_int_range(i128::from(i64::MIN) * 1_000_000, i64::MIN, 0),
+        0
+    );
+    assert_eq!(
+        module_schema_check_int_range(i128::from(i64::MAX) * 1_000_000, 0, i64::MAX),
+        0
+    );
+    assert_eq!(
+        module_schema_check_int_range(i128::MIN, i64::MIN, i64::MAX),
+        1
+    );
+    assert!(module_schema_check_usd_cents_range(2_500_000, 100, 500));
+    assert!(module_schema_check_usd_cents_range(
+        i128::from(i64::MIN) * 10_000,
+        i64::MIN,
+        i64::MAX
+    ));
+    assert!(!module_schema_check_usd_cents_range(
+        i128::from(i64::MAX) * 10_000 + 1,
+        i64::MIN,
+        i64::MAX
+    ));
+    assert!(module_schema_check_text_len("🙂🙂".as_bytes(), 2));
+    assert!(!module_schema_check_text_len("🙂🙂".as_bytes(), 1));
+    assert_eq!(
+        module_schema_adapter_map_entry_verdict(true, false, true, true),
+        1
+    );
+    assert_eq!(module_schema_check_collection_bounds(3, 10, 10), 0);
+    assert_eq!(module_schema_check_collection_bounds(4, 1, 10), 1);
+
+    // 20. project_ref.rs
+    assert!(project_ref_is_active(false));
+    let pname = "  Core  ";
+    assert_eq!(
+        project_ref_trim_named_span(Some(pname.as_bytes())).map(|(lo, hi)| &pname[lo..hi]),
+        Some("Core")
+    );
+    assert_eq!(project_ref_trim_named_span(None), None);
+    assert_eq!(project_ref_match_verdict(true, false, 1), 1);
+    assert!(project_ref_list_is_empty(0));
+
+    // ── Part C (21..30) ─────────────────────────────────────────────────────────────────────
+
+    // 21. protocol.rs
+    assert_eq!(protocol_engine_api_compat(), 1);
+    assert_eq!(protocol_engine_phase_parse(b"stopping"), 2);
+    assert_eq!(protocol_awake_state_parse(b"silent"), 2);
+    assert_eq!(protocol_power_source_parse(b"ac"), 0);
+    assert_eq!(protocol_error_code_parse(b"idempotency_conflict"), 4);
+    assert_eq!(protocol_control_op_parse(b"extension"), 7);
+
+    // 22. questions_evidence.rs
+    assert!(questions_evidence_is_eligible(0, 2, false, false, false));
+    assert!(!questions_evidence_is_eligible(0, 2, false, true, false));
+    assert!(questions_evidence_segment_nonblank(b"yes"));
+    assert!(questions_evidence_include_answer_text(
+        true,
+        true,
+        b"go ahead"
+    ));
+
+    // 23. sessions/brief.rs
+    assert_eq!(session_brief_handover_message_plan(None), (1, 0, 0));
+    assert_eq!(session_brief_handover_message_plan(Some(b"  ")), (0, 2, 2));
+    assert_eq!(
+        session_brief_handover_message_plan(Some(b" hi ")),
+        (2, 1, 3)
+    );
+    assert_eq!(session_brief_handover_budget(100, 50, 200), 15_649);
+    assert_eq!(session_brief_said_flags(3), 3);
+    assert_eq!(session_brief_bad_end_kind(5), 4);
+    let mut dedup = [0u8; 4];
+    let dn = session_brief_dedup_earlier_bad_ends(&[2, 4, 3, 4, 6, 5], &mut dedup);
+    assert_eq!(&dedup[..dn], &[2, 1, 3, 4]);
+    assert_eq!(session_brief_outcome_notice_mask(false, false, 0, 1, 2), 7);
+
+    // 24. sessions/left_folder.rs
+    assert_eq!(session_left_why_parse(b"merged"), 1);
+    assert_eq!(session_left_reason_parse(b"other_folder"), 0);
+    assert!(session_left_reason_is_fork_specific(2));
+    assert!(session_left_folder_has_stays_clause(0, true));
+
+    // 25. setting_changes.rs
+    assert_eq!(setting_changes_kept_limit(), 50);
+    assert!(setting_changes_core_spec_tracked(true, false));
+    assert_eq!(setting_changes_diff_mode(false, true), 2);
+    assert_eq!(setting_changes_var_entry_action(true, true, false), 2);
+
+    // 26. setting_specs.rs (all 48 keys round-trip)
+    let all_keys = [
+        "provider",
+        "model",
+        "reasoning_effort",
+        "default_models",
+        "default_efforts",
+        "pinned_models",
+        "program_paths",
+        "permission_mode",
+        "default_permission_modes",
+        "env_vars",
+        "provider_env_vars",
+        "memory_enabled",
+        "memory_mode",
+        "skills_delivery",
+        "ask_user_enabled",
+        "delegation_answers",
+        "project_coordinator",
+        "restore_commands",
+        "chained_turns_limit",
+        "skills_mode",
+        "agent_counters_from",
+        "chat_keep_place",
+        "chat_show_actions",
+        "chat_unfold_letters",
+        "assistant_enabled",
+        "assistant_tasks_to_one",
+        "assistant_tasks_to_all",
+        "keep_awake",
+        "notices.without_windows",
+        "notices.needs_you",
+        "notices.finished",
+        "notices.commands",
+        "notices.limits",
+        "notices.limits_at",
+        "notices.limits_by_window",
+        "notices.sound",
+        "notices.focus",
+        "notices.when",
+        "notices.quiet_hours",
+        "notices.questions_pass",
+        "tickets.auto_launch_limit",
+        "tickets.resume_after_unblock",
+        "tickets.merged_pr_lane",
+        "tickets.after_done",
+        "tickets.auto_cleanup_worktrees",
+        "tickets.new_tickets_use_worktree",
+        "tickets.new_tickets_auto_merge",
+        "tickets.worktree_setup_commands",
+    ];
+    for (idx, k) in all_keys.iter().enumerate() {
+        assert_eq!(setting_specs_find_index(k.as_bytes()), idx as u8);
+        assert_ne!(setting_specs_scope_mask(idx as u8), 0);
+        assert!(setting_specs_accepts_kind(idx as u8) <= 13);
+        assert!(setting_specs_changed_by_kind(idx as u8) <= 6);
+        assert!(setting_specs_flags(idx as u8) <= 23);
+    }
+    assert_eq!(setting_specs_find_index(b"unknown_key"), 255);
+    assert_eq!(setting_specs_scope_mask(48), 0);
+
+    // 27. teams/identity.rs
+    assert_eq!(team_identity_branch_slot_kind_parse(b"edge"), 0);
+    assert!(team_identity_lane_is_main(b"main"));
+    assert_eq!(team_identity_split_state_parse(b"open"), 0);
+    assert_eq!(team_identity_branch_state_parse(b"completed"), 1);
+    assert_eq!(team_identity_delivery_kind_parse(b"root_start"), 3);
+    assert_eq!(team_identity_continuation_state_parse(b"held_cycles"), 1);
+
+    // 28. teams/place.rs
+    assert!(team_place_is_ordered_step_kind(4));
+    assert!(team_place_go_on_should_visit(false, true, 1, 2));
+    assert_eq!(team_place_start_node_index(&[4, 0, 1]), 1);
+    assert_eq!(
+        team_place_select_run_step(3, &[0, 2], &[true, true], &[false, false], &[100, 100]),
+        Some((2, 0))
+    );
+    assert_eq!(
+        team_place_select_run_step(3, &[2, 0], &[false, false], &[false, false], &[100, 200]),
+        Some((0, 2))
+    );
+
+    // 29. teams/shared.rs
+    assert!(team_shared_same_agent(1, 0, 2, 0, 3));
+    assert_eq!(
+        team_shared_as_worked_inherit_mask(true, false, false, true, false, false),
+        51
+    );
+    assert_eq!(
+        team_shared_check_conversation_mask(
+            true, true, true, true, false, false, true, true, false, false
+        ),
+        14
+    );
+    assert!(team_shared_check_fallback_invalid(true, 2, false));
+    assert!(team_shared_warn_own_judge(true, true));
+
+    // 30. telemetry/stats.rs
+    assert_eq!(telemetry_stats_format_plan_share_mode(0.3), 1);
+    assert_eq!(telemetry_stats_format_plan_share_mode(f64::NAN), 0);
+    assert_eq!(
+        telemetry_stats_compute_plan_share(50.0, 2.0, 10.0, true),
+        10.0
+    );
+    assert_eq!(
+        telemetry_stats_compute_plan_share(50.0, 20.0, 10.0, true),
+        50.0
+    );
+    assert_eq!(
+        telemetry_stats_compute_plan_share(50.0, 2.0, 10.0, false),
+        -1.0
+    );
+    assert!(telemetry_stats_efficiency_is_partial(5, 4, false, false));
+    assert!(telemetry_stats_nonneg_finite_valid(0.0));
+    assert!(!telemetry_stats_nonneg_finite_valid(f64::INFINITY));
+    assert_eq!(telemetry_stats_cost_per_shipped(10.0, 4, 2), 2.5);
+    assert_eq!(telemetry_stats_cost_per_shipped(10.0, 0, 0), -1.0);
 }

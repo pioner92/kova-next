@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 20;
+pub const EXPECTED_ABI_VERSION: u32 = 21;
 
 mod ffi {
     use std::ffi::c_char;
@@ -3125,6 +3125,601 @@ mod ffi {
             out_take: *mut u8,
             out_take_len: usize,
         ) -> usize;
+
+        // Batch Kova-18 (ABI v21)
+        pub fn aq_bridge_app_map_answer_note_kind(
+            found_count: usize,
+            any_has_on: bool,
+            question: *const u8,
+            question_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_app_map_answer_how_mode(has_how: bool, found_count: usize) -> u8;
+        pub fn aq_bridge_app_map_answer_spot_id_kind(
+            level_tag: u8,
+            has_project_id: bool,
+            has_assistant_id: bool,
+        ) -> u8;
+        pub fn aq_bridge_app_map_answer_who_sets_mode(
+            has_set_tool: bool,
+            hand_tag: u8,
+            who: *const u8,
+            who_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_app_map_answer_by_whom_mode(
+            has_any_has: bool,
+            has_any_off: bool,
+            has_why: bool,
+            has_who: bool,
+        ) -> u8;
+        pub fn aq_bridge_assistant_words_place_flags(
+            is_main: bool,
+            about: *const u8,
+            about_len: usize,
+            others_count: usize,
+            gives_tasks: bool,
+        ) -> u8;
+        pub fn aq_bridge_assistant_words_other_about_is_blank(
+            about: *const u8,
+            about_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_assistant_words_wishes_trim_span(
+            instructions: *const u8,
+            instructions_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_assistant_words_one_line_len(text: *const u8, text_len: usize) -> usize;
+        pub fn aq_bridge_backlog_brief_description_mode(
+            continued: bool,
+            takes_prompts: bool,
+            description: *const u8,
+            description_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_backlog_brief_section_mask(
+            continued: bool,
+            has_meanwhile: bool,
+            review_round: u32,
+            has_related: bool,
+            earlier_comments: usize,
+        ) -> u8;
+        pub fn aq_bridge_backlog_brief_relation_label_tag(link_kind_tag: u8, outgoing: bool) -> u8;
+        pub fn aq_bridge_backlog_brief_quote_span(
+            text: *const u8,
+            text_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_backlog_brief_review_round_display(review_round: u32) -> u32;
+        pub fn aq_bridge_backlog_brief_news_flags(
+            news_kind_tag: u8,
+            merged: bool,
+            ready_count: usize,
+            has_why: bool,
+            last_words: *const u8,
+            last_words_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_backlog_settings_after_done_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_backlog_settings_key_slot(key: *const u8, key_len: usize) -> u8;
+        pub fn aq_bridge_backlog_settings_is_set(
+            key: *const u8,
+            key_len: usize,
+            present_mask: u8,
+        ) -> bool;
+        pub fn aq_bridge_backlog_settings_normalize_cmd_span(
+            command: *const u8,
+            command_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_caller_project_scope_allows(scope_tag: u8, in_allowed_set: bool) -> bool;
+        pub fn aq_bridge_caller_origin_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_caller_scope_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_caller_can_mutate_project(
+            caller_scope_tag: u8,
+            project_scope_tag: u8,
+            in_allowed_set: bool,
+        ) -> bool;
+        pub fn aq_bridge_chat_page_utf8_floor_char_boundary(
+            text: *const u8,
+            text_len: usize,
+            index: usize,
+        ) -> usize;
+        pub fn aq_bridge_chat_page_shorten_tool_field(
+            text: *const u8,
+            text_len: usize,
+            is_output: bool,
+            compact: bool,
+            out_cut: *mut usize,
+            out_cut_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_chat_page_json_kind_shortenable(json_kind_tag: u8) -> bool;
+        pub fn aq_bridge_chat_page_limit_value(kind_tag: u8) -> usize;
+        pub fn aq_bridge_context_identity_kind_label_tag(kind_tag: u8) -> u8;
+        pub fn aq_bridge_context_identity_project_line_mode(
+            project_name: *const u8,
+            project_name_len: usize,
+            project_path: *const u8,
+            project_path_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_context_identity_includes_assistant_scope(kind_tag: u8) -> bool;
+        pub fn aq_bridge_context_identity_header_line_count(
+            kind_tag: u8,
+            project_name: *const u8,
+            project_name_len: usize,
+            project_path: *const u8,
+            project_path_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_context_sections_compare_skills(
+            slug_a: *const u8,
+            slug_a_len: usize,
+            id_a: *const u8,
+            id_a_len: usize,
+            slug_b: *const u8,
+            slug_b_len: usize,
+            id_b: *const u8,
+            id_b_len: usize,
+        ) -> i8;
+        pub fn aq_bridge_context_sections_skill_part_mask(
+            description: *const u8,
+            description_len: usize,
+            body_md: *const u8,
+            body_md_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_context_sections_total_bytes(
+            section_bytes: *const usize,
+            section_bytes_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_context_sections_rendered_prompt_bytes(
+            title_bytes: *const usize,
+            title_bytes_len: usize,
+            content_bytes: *const usize,
+            content_bytes_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_context_assembler_file_access(
+            has_enabled_tools: bool,
+            workspace_edit_allowed: bool,
+        ) -> u8;
+        pub fn aq_bridge_context_assembler_position_mask(
+            kind_tag: u8,
+            has_limits: bool,
+            has_seat_news: bool,
+        ) -> u8;
+        pub fn aq_bridge_context_assembler_persona_source(
+            custom_prompt: *const u8,
+            custom_prompt_len: usize,
+            role_instructions: *const u8,
+            role_instructions_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_context_assembler_memory_sections_mask(
+            memory_mode_tag: u8,
+            always_memorize: bool,
+            has_memory_save: bool,
+            memory_index_md: *const u8,
+            memory_index_md_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_context_assembler_include_wishes(
+            kind_tag: u8,
+            standing_instructions: *const u8,
+            standing_instructions_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_context_assembler_extra_gates_mask(
+            minimal: bool,
+            include_in_minimal: bool,
+            shares_folder: bool,
+            has_enabled_tools: bool,
+            workspace_edit_allowed: bool,
+            has_task_type: bool,
+            has_work_type: bool,
+        ) -> u8;
+        pub fn aq_bridge_conversation_use_tokens_add(
+            cur_vals: *const u64,
+            cur_vals_len: usize,
+            cur_at_least: bool,
+            add_vals: *const u64,
+            add_vals_len: usize,
+            out_vals: *mut u64,
+            out_vals_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_conversation_use_turn_lacks_flags(
+            is_over: bool,
+            cur_lacks_tokens: bool,
+            cur_lacks_cost: bool,
+            has_tokens: bool,
+            are_tokens_at_least: bool,
+            has_cost: bool,
+            is_cost_at_least: bool,
+        ) -> u8;
+        pub fn aq_bridge_conversation_use_compare_model_used(
+            a_has_cost: bool,
+            a_cost_bits: u64,
+            a_turns: u64,
+            b_has_cost: bool,
+            b_cost_bits: u64,
+            b_turns: u64,
+        ) -> i8;
+        pub fn aq_bridge_conversation_use_sum_worked_ms(
+            worked_ms: *const u64,
+            worked_ms_len: usize,
+        ) -> u64;
+        pub fn aq_bridge_conversation_use_has_cost_shares(
+            without_price_count: usize,
+            shares_present: bool,
+        ) -> bool;
+        pub fn aq_bridge_copies_refuse_copy_reason(kind_tag: u8) -> u8;
+        pub fn aq_bridge_copies_without_word_span(
+            name: *const u8,
+            name_len: usize,
+            word_tag: u8,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_copies_stand_alone_keeps_provider(
+            own_has_provider: bool,
+            own_provider: *const u8,
+            own_provider_len: usize,
+            saved_has_provider: bool,
+            saved_provider: *const u8,
+            saved_provider_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_copies_template_not_kept_mask(
+            setup_env_len: usize,
+            profile_env_len: usize,
+            beside_group: bool,
+            profile_has_group: bool,
+            beside_first_message: bool,
+            beside_memory: bool,
+        ) -> u8;
+        pub fn aq_bridge_copies_template_portrait_uses_followed(portrait_is_template: bool)
+            -> bool;
+        pub fn aq_bridge_hub_anomaly_quota_dismissal_matches(
+            finding_id: *const u8,
+            finding_id_len: usize,
+            stored_id: *const u8,
+            stored_id_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_hub_anomaly_quota_account_is_default(
+            account_key: *const u8,
+            account_key_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_hub_anomaly_auto_paused_trigger_fires(
+            enabled: bool,
+            consecutive_failures: u32,
+            pause_after_failures: u32,
+        ) -> bool;
+        pub fn aq_bridge_hub_anomaly_quota_severity(used_percent: f64) -> u8;
+        pub fn aq_bridge_hub_anomaly_branch_collision_place(
+            has_project_id: bool,
+            has_task_id: bool,
+        ) -> u8;
+        pub fn aq_bridge_hub_anomaly_id_uses_occurrence(occ: *const u8, occ_len: usize) -> bool;
+        pub fn aq_bridge_hub_home_folder_name_match_verdict(
+            exact_id_found: bool,
+            fitting_count: usize,
+        ) -> u8;
+        pub fn aq_bridge_hub_home_folder_path_outcome(
+            has_inside: bool,
+            missing_count: usize,
+            any_missing_empty: bool,
+        ) -> u8;
+        pub fn aq_bridge_hub_home_folder_has_empty_segment(
+            path: *const u8,
+            path_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_hub_home_folder_count_segments(path: *const u8, path_len: usize) -> usize;
+        pub fn aq_bridge_hub_home_folder_walk_path_indices(
+            start_idx: usize,
+            parent_idx: *const usize,
+            parent_idx_len: usize,
+            out_order: *mut usize,
+            out_order_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_hub_workspace_kind_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_hub_dispatch_status_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_hub_anomaly_severity_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_hub_anomaly_category_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_hub_turn_silence_remaining_ms(
+            has_ends_at: bool,
+            ends_at_ms: u64,
+            now_ms: u64,
+        ) -> u64;
+        pub fn aq_bridge_instruction_news_section_changed(
+            was_present: bool,
+            content_eq: bool,
+            arrived: bool,
+            was_spoken_of: bool,
+        ) -> bool;
+        pub fn aq_bridge_instruction_news_section_gone(
+            in_after: bool,
+            in_known: bool,
+            arrived: bool,
+            was_spoken_of: bool,
+        ) -> bool;
+        pub fn aq_bridge_instruction_news_emit_mode(
+            now_len: usize,
+            changed_len: usize,
+            gone_len: usize,
+            any_names_another: bool,
+        ) -> u8;
+        pub fn aq_bridge_instruction_news_trim_heading_span(
+            line: *const u8,
+            line_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_instruction_news_line_matches_ascii_ci(
+            line: *const u8,
+            line_len: usize,
+            own_title: *const u8,
+            own_title_len: usize,
+            other_title: *const u8,
+            other_title_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_memory_folders_one_line_into(
+            text: *const u8,
+            text_len: usize,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_memory_folders_trim_slashes_span(
+            path: *const u8,
+            path_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_memory_folders_key_lies_in(
+            path_key: *const u8,
+            path_key_len: usize,
+            folder_key: *const u8,
+            folder_key_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_memory_folders_choose_rollup_depth(
+            count_d1: usize,
+            count_d2: usize,
+            count_d3: usize,
+        ) -> u8;
+        pub fn aq_bridge_memory_folders_missing_hint_kind(
+            folders_count: usize,
+            paths_count: usize,
+        ) -> u8;
+        pub fn aq_bridge_memory_pointer_owner_rank(
+            note_scope_tag: u8,
+            scope_id: *const u8,
+            scope_id_len: usize,
+            in_names: bool,
+            in_own: bool,
+        ) -> u8;
+        pub fn aq_bridge_memory_pointer_heading_kind(rank: u8, is_assistant_kind: bool) -> u8;
+        pub fn aq_bridge_memory_pointer_only_folders(notes_count: usize) -> bool;
+        pub fn aq_bridge_memory_pointer_folder_line_flags(count: usize, folder_empty: bool) -> u8;
+        pub fn aq_bridge_memory_pointer_how_to_read_mask(
+            only_folders: bool,
+            has_memory_list: bool,
+            has_memory_get: bool,
+        ) -> u8;
+        pub fn aq_bridge_module_patch_root_kind_verdict(json_kind_tag: u8) -> u8;
+        pub fn aq_bridge_module_patch_is_unchanged_echo(
+            has_before: bool,
+            is_clear: bool,
+            parsed_or_canon_eq: bool,
+        ) -> bool;
+        pub fn aq_bridge_module_patch_external_key_verdict(
+            patch_present: bool,
+            unchanged_echo: bool,
+            remote_writable: bool,
+        ) -> u8;
+        pub fn aq_bridge_module_patch_apply_key_action(
+            unchanged_echo: bool,
+            is_registered: bool,
+            scope_allowed: bool,
+            is_clear: bool,
+        ) -> u8;
+        pub fn aq_bridge_module_patch_should_prune_module(remaining_keys: usize) -> bool;
+        pub fn aq_bridge_module_schema_map_key_matches(
+            pattern_tag: u8,
+            max_len: usize,
+            key: *const u8,
+            key_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_module_schema_check_int_range(
+            micros_lo: u64,
+            micros_hi: u64,
+            min_val: i64,
+            max_val: i64,
+        ) -> u8;
+        pub fn aq_bridge_module_schema_check_usd_cents_range(
+            micros_lo: u64,
+            micros_hi: u64,
+            min_cents: i64,
+            max_cents: i64,
+        ) -> bool;
+        pub fn aq_bridge_module_schema_check_text_len(
+            text: *const u8,
+            text_len: usize,
+            max_chars: usize,
+        ) -> bool;
+        pub fn aq_bridge_module_schema_adapter_map_entry_verdict(
+            key_valid: bool,
+            has_schema: bool,
+            has_prev: bool,
+            prev_eq_val: bool,
+        ) -> u8;
+        pub fn aq_bridge_module_schema_check_collection_bounds(
+            depth: usize,
+            len: usize,
+            max_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_project_ref_is_active(has_archived_at: bool) -> bool;
+        pub fn aq_bridge_project_ref_trim_named_span(
+            has_named: bool,
+            named: *const u8,
+            named_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_project_ref_match_verdict(
+            has_nonempty_name: bool,
+            exact_id_found: bool,
+            same_name_count: usize,
+        ) -> u8;
+        pub fn aq_bridge_project_ref_list_is_empty(count: usize) -> bool;
+        pub fn aq_bridge_protocol_engine_api_compat() -> u32;
+        pub fn aq_bridge_protocol_engine_phase_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_protocol_awake_state_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_protocol_power_source_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_protocol_error_code_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_protocol_control_op_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_questions_evidence_is_eligible(
+            kind_tag: u8,
+            state_tag: u8,
+            has_action: bool,
+            has_relayed_by: bool,
+            has_lead: bool,
+        ) -> bool;
+        pub fn aq_bridge_questions_evidence_segment_nonblank(
+            text: *const u8,
+            text_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_questions_evidence_include_answer_text(
+            eligible: bool,
+            has_answer_text: bool,
+            answer_text: *const u8,
+            answer_text_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_session_brief_handover_message_plan(
+            has_own: bool,
+            own_msg: *const u8,
+            own_msg_len: usize,
+            out_span: *mut usize,
+            out_span_len: usize,
+        ) -> u8;
+        pub fn aq_bridge_session_brief_handover_budget(
+            head_chars: usize,
+            title_chars: usize,
+            request_chars: usize,
+        ) -> usize;
+        pub fn aq_bridge_session_brief_said_flags(said_tag: u8) -> u8;
+        pub fn aq_bridge_session_brief_bad_end_kind(exec_state_tag: u8) -> u8;
+        pub fn aq_bridge_session_brief_dedup_earlier_bad_ends(
+            earlier_tags: *const u8,
+            earlier_tags_len: usize,
+            out_kinds: *mut u8,
+            out_kinds_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_session_brief_outcome_notice_mask(
+            alone: bool,
+            prompt_must_stand_first: bool,
+            about_forks: usize,
+            total_notice: usize,
+            unanswered_count: usize,
+        ) -> u8;
+        pub fn aq_bridge_session_left_why_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_session_left_reason_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_session_left_reason_is_fork_specific(reason_tag: u8) -> bool;
+        pub fn aq_bridge_session_left_folder_has_stays_clause(why_tag: u8, has_path: bool) -> bool;
+        pub fn aq_bridge_setting_changes_kept_limit() -> usize;
+        pub fn aq_bridge_setting_changes_core_spec_tracked(
+            scope_in_spec: bool,
+            is_kept_by_agent: bool,
+        ) -> bool;
+        pub fn aq_bridge_setting_changes_diff_mode(values_equal: bool, are_variables: bool) -> u8;
+        pub fn aq_bridge_setting_changes_var_entry_action(
+            in_before: bool,
+            in_after: bool,
+            values_equal: bool,
+        ) -> u8;
+        pub fn aq_bridge_setting_specs_find_index(key: *const u8, key_len: usize) -> u8;
+        pub fn aq_bridge_setting_specs_scope_mask(idx: u8) -> u8;
+        pub fn aq_bridge_setting_specs_accepts_kind(idx: u8) -> u8;
+        pub fn aq_bridge_setting_specs_changed_by_kind(idx: u8) -> u8;
+        pub fn aq_bridge_setting_specs_flags(idx: u8) -> u8;
+        pub fn aq_bridge_team_identity_branch_slot_kind_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_team_identity_lane_is_main(
+            root_discriminator: *const u8,
+            root_discriminator_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_team_identity_split_state_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_team_identity_branch_state_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_team_identity_delivery_kind_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_team_identity_continuation_state_parse(s: *const u8, s_len: usize) -> u8;
+        pub fn aq_bridge_team_place_is_ordered_step_kind(node_kind_tag: u8) -> bool;
+        pub fn aq_bridge_team_place_go_on_should_visit(
+            in_path: bool,
+            has_known_depth: bool,
+            known_depth: usize,
+            path_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_team_place_start_node_index(
+            node_kinds: *const u8,
+            node_kinds_len: usize,
+        ) -> usize;
+        pub fn aq_bridge_team_place_select_run_step(
+            steps_count: usize,
+            order_pos: *const usize,
+            order_pos_len: usize,
+            ended: *const bool,
+            ended_len: usize,
+            superseded: *const bool,
+            superseded_len: usize,
+            created_at_ms: *const u64,
+            created_at_ms_len: usize,
+            out_place: *mut usize,
+            out_place_len: usize,
+        ) -> bool;
+        pub fn aq_bridge_team_shared_same_agent(
+            node_idx: usize,
+            node_continues_idx: usize,
+            other_idx: usize,
+            other_continues_idx: usize,
+            node_count: usize,
+        ) -> bool;
+        pub fn aq_bridge_team_shared_as_worked_inherit_mask(
+            has_first: bool,
+            node_has_role: bool,
+            node_has_prompt: bool,
+            node_has_model: bool,
+            node_has_effort: bool,
+            node_has_provider: bool,
+        ) -> u8;
+        pub fn aq_bridge_team_shared_check_conversation_mask(
+            has_continues: bool,
+            node_is_agent: bool,
+            first_exists: bool,
+            first_is_agent: bool,
+            same_node: bool,
+            first_has_continues: bool,
+            node_has_agent_id: bool,
+            node_has_provider: bool,
+            provider_matches_first: bool,
+            follow_each_other: bool,
+        ) -> u8;
+        pub fn aq_bridge_team_shared_check_fallback_invalid(
+            has_fallback_provider: bool,
+            shared_steps_count: usize,
+            effective_provider_matches_fallback: bool,
+        ) -> bool;
+        pub fn aq_bridge_team_shared_warn_own_judge(
+            read_only: bool,
+            has_continues_step: bool,
+        ) -> bool;
+        pub fn aq_bridge_telemetry_stats_format_plan_share_mode(percent: f64) -> u8;
+        pub fn aq_bridge_telemetry_stats_compute_plan_share(
+            window_used_percent: f64,
+            subject_cost_usd: f64,
+            window_total_cost_usd: f64,
+            has_window_kind: bool,
+        ) -> f64;
+        pub fn aq_bridge_telemetry_stats_efficiency_is_partial(
+            shipped: u64,
+            measured: u64,
+            any_item_partial: bool,
+            any_period_partial: bool,
+        ) -> bool;
+        pub fn aq_bridge_telemetry_stats_nonneg_finite_valid(val: f64) -> bool;
+        pub fn aq_bridge_telemetry_stats_cost_per_shipped(
+            attributable_sum: f64,
+            shipped: u64,
+            measured: u64,
+        ) -> f64;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -12452,4 +13047,1290 @@ pub fn midturn_takes_mask(
             out_take.len(),
         )
     }
+}
+
+// ── Batch Kova-18 (ABI v21) safe Rust wrappers ──────────────────────────────────────────
+
+pub fn app_map_answer_note_kind(found_count: usize, any_has_on: bool, question: &[u8]) -> u8 {
+    unsafe {
+        ffi::aq_bridge_app_map_answer_note_kind(
+            found_count,
+            any_has_on,
+            question.as_ptr(),
+            question.len(),
+        )
+    }
+}
+
+pub fn app_map_answer_how_mode(has_how: bool, found_count: usize) -> u8 {
+    unsafe { ffi::aq_bridge_app_map_answer_how_mode(has_how, found_count) }
+}
+
+pub fn app_map_answer_spot_id_kind(
+    level_tag: u8,
+    has_project_id: bool,
+    has_assistant_id: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_app_map_answer_spot_id_kind(level_tag, has_project_id, has_assistant_id)
+    }
+}
+
+pub fn app_map_answer_who_sets_mode(has_set_tool: bool, hand_tag: u8, who: &[u8]) -> u8 {
+    unsafe {
+        ffi::aq_bridge_app_map_answer_who_sets_mode(has_set_tool, hand_tag, who.as_ptr(), who.len())
+    }
+}
+
+pub fn app_map_answer_by_whom_mode(
+    has_any_has: bool,
+    has_any_off: bool,
+    has_why: bool,
+    has_who: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_app_map_answer_by_whom_mode(has_any_has, has_any_off, has_why, has_who)
+    }
+}
+
+pub fn assistant_words_place_flags(
+    is_main: bool,
+    about: &[u8],
+    others_count: usize,
+    gives_tasks: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_assistant_words_place_flags(
+            is_main,
+            about.as_ptr(),
+            about.len(),
+            others_count,
+            gives_tasks,
+        )
+    }
+}
+
+pub fn assistant_words_other_about_is_blank(about: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_assistant_words_other_about_is_blank(about.as_ptr(), about.len()) }
+}
+
+pub fn assistant_words_wishes_trim_span(instructions: &[u8]) -> Option<(usize, usize)> {
+    let mut span = [0usize; 2];
+    let non_empty = unsafe {
+        ffi::aq_bridge_assistant_words_wishes_trim_span(
+            instructions.as_ptr(),
+            instructions.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    non_empty.then_some((span[0], span[1]))
+}
+
+pub fn assistant_words_one_line_len(text: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_assistant_words_one_line_len(text.as_ptr(), text.len()) }
+}
+
+pub fn backlog_brief_description_mode(
+    continued: bool,
+    takes_prompts: bool,
+    description: &[u8],
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_backlog_brief_description_mode(
+            continued,
+            takes_prompts,
+            description.as_ptr(),
+            description.len(),
+        )
+    }
+}
+
+pub fn backlog_brief_section_mask(
+    continued: bool,
+    has_meanwhile: bool,
+    review_round: u32,
+    has_related: bool,
+    earlier_comments: usize,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_backlog_brief_section_mask(
+            continued,
+            has_meanwhile,
+            review_round,
+            has_related,
+            earlier_comments,
+        )
+    }
+}
+
+pub fn backlog_brief_relation_label_tag(link_kind_tag: u8, outgoing: bool) -> u8 {
+    unsafe { ffi::aq_bridge_backlog_brief_relation_label_tag(link_kind_tag, outgoing) }
+}
+
+pub fn backlog_brief_quote_span(text: &[u8]) -> (bool, usize, usize) {
+    let mut span = [0usize; 2];
+    let shortened = unsafe {
+        ffi::aq_bridge_backlog_brief_quote_span(
+            text.as_ptr(),
+            text.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    (shortened, span[0], span[1])
+}
+
+pub fn backlog_brief_review_round_display(review_round: u32) -> u32 {
+    unsafe { ffi::aq_bridge_backlog_brief_review_round_display(review_round) }
+}
+
+pub fn backlog_brief_news_flags(
+    news_kind_tag: u8,
+    merged: bool,
+    ready_count: usize,
+    has_why: bool,
+    last_words: &[u8],
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_backlog_brief_news_flags(
+            news_kind_tag,
+            merged,
+            ready_count,
+            has_why,
+            last_words.as_ptr(),
+            last_words.len(),
+        )
+    }
+}
+
+pub fn backlog_settings_after_done_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_backlog_settings_after_done_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn backlog_settings_key_slot(key: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_backlog_settings_key_slot(key.as_ptr(), key.len()) }
+}
+
+pub fn backlog_settings_is_set(key: &[u8], present_mask: u8) -> bool {
+    unsafe { ffi::aq_bridge_backlog_settings_is_set(key.as_ptr(), key.len(), present_mask) }
+}
+
+pub fn backlog_settings_normalize_cmd_span(command: &[u8]) -> Option<(usize, usize)> {
+    let mut span = [0usize; 2];
+    let non_empty = unsafe {
+        ffi::aq_bridge_backlog_settings_normalize_cmd_span(
+            command.as_ptr(),
+            command.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    non_empty.then_some((span[0], span[1]))
+}
+
+pub fn caller_project_scope_allows(scope_tag: u8, in_allowed_set: bool) -> bool {
+    unsafe { ffi::aq_bridge_caller_project_scope_allows(scope_tag, in_allowed_set) }
+}
+
+pub fn caller_origin_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_caller_origin_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn caller_scope_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_caller_scope_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn caller_can_mutate_project(
+    caller_scope_tag: u8,
+    project_scope_tag: u8,
+    in_allowed_set: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_caller_can_mutate_project(
+            caller_scope_tag,
+            project_scope_tag,
+            in_allowed_set,
+        )
+    }
+}
+
+pub fn chat_page_utf8_floor_char_boundary(text: &[u8], index: usize) -> usize {
+    unsafe { ffi::aq_bridge_chat_page_utf8_floor_char_boundary(text.as_ptr(), text.len(), index) }
+}
+
+pub fn chat_page_shorten_tool_field(text: &[u8], is_output: bool, compact: bool) -> (u8, usize) {
+    let mut cut = [0usize; 1];
+    let action = unsafe {
+        ffi::aq_bridge_chat_page_shorten_tool_field(
+            text.as_ptr(),
+            text.len(),
+            is_output,
+            compact,
+            cut.as_mut_ptr(),
+            cut.len(),
+        )
+    };
+    (action, cut[0])
+}
+
+pub fn chat_page_json_kind_shortenable(json_kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_chat_page_json_kind_shortenable(json_kind_tag) }
+}
+
+pub fn chat_page_limit_value(kind_tag: u8) -> usize {
+    unsafe { ffi::aq_bridge_chat_page_limit_value(kind_tag) }
+}
+
+pub fn context_identity_kind_label_tag(kind_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_context_identity_kind_label_tag(kind_tag) }
+}
+
+pub fn context_identity_project_line_mode(project_name: &[u8], project_path: &[u8]) -> u8 {
+    unsafe {
+        ffi::aq_bridge_context_identity_project_line_mode(
+            project_name.as_ptr(),
+            project_name.len(),
+            project_path.as_ptr(),
+            project_path.len(),
+        )
+    }
+}
+
+pub fn context_identity_includes_assistant_scope(kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_context_identity_includes_assistant_scope(kind_tag) }
+}
+
+pub fn context_identity_header_line_count(
+    kind_tag: u8,
+    project_name: &[u8],
+    project_path: &[u8],
+) -> usize {
+    unsafe {
+        ffi::aq_bridge_context_identity_header_line_count(
+            kind_tag,
+            project_name.as_ptr(),
+            project_name.len(),
+            project_path.as_ptr(),
+            project_path.len(),
+        )
+    }
+}
+
+pub fn context_sections_compare_skills(
+    slug_a: &[u8],
+    id_a: &[u8],
+    slug_b: &[u8],
+    id_b: &[u8],
+) -> i8 {
+    unsafe {
+        ffi::aq_bridge_context_sections_compare_skills(
+            slug_a.as_ptr(),
+            slug_a.len(),
+            id_a.as_ptr(),
+            id_a.len(),
+            slug_b.as_ptr(),
+            slug_b.len(),
+            id_b.as_ptr(),
+            id_b.len(),
+        )
+    }
+}
+
+pub fn context_sections_skill_part_mask(description: &[u8], body_md: &[u8]) -> u8 {
+    unsafe {
+        ffi::aq_bridge_context_sections_skill_part_mask(
+            description.as_ptr(),
+            description.len(),
+            body_md.as_ptr(),
+            body_md.len(),
+        )
+    }
+}
+
+pub fn context_sections_total_bytes(section_bytes: &[usize]) -> usize {
+    unsafe {
+        ffi::aq_bridge_context_sections_total_bytes(section_bytes.as_ptr(), section_bytes.len())
+    }
+}
+
+pub fn context_sections_rendered_prompt_bytes(
+    title_bytes: &[usize],
+    content_bytes: &[usize],
+) -> usize {
+    unsafe {
+        ffi::aq_bridge_context_sections_rendered_prompt_bytes(
+            title_bytes.as_ptr(),
+            title_bytes.len(),
+            content_bytes.as_ptr(),
+            content_bytes.len(),
+        )
+    }
+}
+
+pub fn context_assembler_file_access(has_enabled_tools: bool, workspace_edit_allowed: bool) -> u8 {
+    unsafe {
+        ffi::aq_bridge_context_assembler_file_access(has_enabled_tools, workspace_edit_allowed)
+    }
+}
+
+pub fn context_assembler_position_mask(kind_tag: u8, has_limits: bool, has_seat_news: bool) -> u8 {
+    unsafe { ffi::aq_bridge_context_assembler_position_mask(kind_tag, has_limits, has_seat_news) }
+}
+
+pub fn context_assembler_persona_source(custom_prompt: &[u8], role_instructions: &[u8]) -> u8 {
+    unsafe {
+        ffi::aq_bridge_context_assembler_persona_source(
+            custom_prompt.as_ptr(),
+            custom_prompt.len(),
+            role_instructions.as_ptr(),
+            role_instructions.len(),
+        )
+    }
+}
+
+pub fn context_assembler_memory_sections_mask(
+    memory_mode_tag: u8,
+    always_memorize: bool,
+    has_memory_save: bool,
+    memory_index_md: &[u8],
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_context_assembler_memory_sections_mask(
+            memory_mode_tag,
+            always_memorize,
+            has_memory_save,
+            memory_index_md.as_ptr(),
+            memory_index_md.len(),
+        )
+    }
+}
+
+pub fn context_assembler_include_wishes(kind_tag: u8, standing_instructions: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_context_assembler_include_wishes(
+            kind_tag,
+            standing_instructions.as_ptr(),
+            standing_instructions.len(),
+        )
+    }
+}
+
+pub fn context_assembler_extra_gates_mask(
+    minimal: bool,
+    include_in_minimal: bool,
+    shares_folder: bool,
+    has_enabled_tools: bool,
+    workspace_edit_allowed: bool,
+    has_task_type: bool,
+    has_work_type: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_context_assembler_extra_gates_mask(
+            minimal,
+            include_in_minimal,
+            shares_folder,
+            has_enabled_tools,
+            workspace_edit_allowed,
+            has_task_type,
+            has_work_type,
+        )
+    }
+}
+
+pub fn conversation_use_tokens_add(
+    cur_vals: &[u64; 5],
+    cur_at_least: bool,
+    add_vals: &[u64; 6],
+) -> ([u64; 5], bool) {
+    let mut out = [0u64; 5];
+    let at_least = unsafe {
+        ffi::aq_bridge_conversation_use_tokens_add(
+            cur_vals.as_ptr(),
+            cur_vals.len(),
+            cur_at_least,
+            add_vals.as_ptr(),
+            add_vals.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    (out, at_least)
+}
+
+pub fn conversation_use_turn_lacks_flags(
+    is_over: bool,
+    cur_lacks_tokens: bool,
+    cur_lacks_cost: bool,
+    has_tokens: bool,
+    are_tokens_at_least: bool,
+    has_cost: bool,
+    is_cost_at_least: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_conversation_use_turn_lacks_flags(
+            is_over,
+            cur_lacks_tokens,
+            cur_lacks_cost,
+            has_tokens,
+            are_tokens_at_least,
+            has_cost,
+            is_cost_at_least,
+        )
+    }
+}
+
+pub fn conversation_use_compare_model_used(
+    a_has_cost: bool,
+    a_cost_bits: u64,
+    a_turns: u64,
+    b_has_cost: bool,
+    b_cost_bits: u64,
+    b_turns: u64,
+) -> i8 {
+    unsafe {
+        ffi::aq_bridge_conversation_use_compare_model_used(
+            a_has_cost,
+            a_cost_bits,
+            a_turns,
+            b_has_cost,
+            b_cost_bits,
+            b_turns,
+        )
+    }
+}
+
+pub fn conversation_use_sum_worked_ms(worked_ms: &[u64]) -> u64 {
+    unsafe { ffi::aq_bridge_conversation_use_sum_worked_ms(worked_ms.as_ptr(), worked_ms.len()) }
+}
+
+pub fn conversation_use_has_cost_shares(without_price_count: usize, shares_present: bool) -> bool {
+    unsafe { ffi::aq_bridge_conversation_use_has_cost_shares(without_price_count, shares_present) }
+}
+
+pub fn copies_refuse_copy_reason(kind_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_copies_refuse_copy_reason(kind_tag) }
+}
+
+pub fn copies_without_word_span(name: &[u8], word_tag: u8) -> (bool, usize, usize) {
+    let mut span = [0usize; 2];
+    let stripped = unsafe {
+        ffi::aq_bridge_copies_without_word_span(
+            name.as_ptr(),
+            name.len(),
+            word_tag,
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    (stripped, span[0], span[1])
+}
+
+pub fn copies_stand_alone_keeps_provider(
+    own_has_provider: bool,
+    own_provider: &[u8],
+    saved_has_provider: bool,
+    saved_provider: &[u8],
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_copies_stand_alone_keeps_provider(
+            own_has_provider,
+            own_provider.as_ptr(),
+            own_provider.len(),
+            saved_has_provider,
+            saved_provider.as_ptr(),
+            saved_provider.len(),
+        )
+    }
+}
+
+pub fn copies_template_not_kept_mask(
+    setup_env_len: usize,
+    profile_env_len: usize,
+    beside_group: bool,
+    profile_has_group: bool,
+    beside_first_message: bool,
+    beside_memory: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_copies_template_not_kept_mask(
+            setup_env_len,
+            profile_env_len,
+            beside_group,
+            profile_has_group,
+            beside_first_message,
+            beside_memory,
+        )
+    }
+}
+
+pub fn copies_template_portrait_uses_followed(portrait_is_template: bool) -> bool {
+    unsafe { ffi::aq_bridge_copies_template_portrait_uses_followed(portrait_is_template) }
+}
+
+pub fn hub_anomaly_quota_dismissal_matches(finding_id: &[u8], stored_id: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_hub_anomaly_quota_dismissal_matches(
+            finding_id.as_ptr(),
+            finding_id.len(),
+            stored_id.as_ptr(),
+            stored_id.len(),
+        )
+    }
+}
+
+pub fn hub_anomaly_quota_account_is_default(account_key: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_hub_anomaly_quota_account_is_default(account_key.as_ptr(), account_key.len())
+    }
+}
+
+pub fn hub_anomaly_auto_paused_trigger_fires(
+    enabled: bool,
+    consecutive_failures: u32,
+    pause_after_failures: u32,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_hub_anomaly_auto_paused_trigger_fires(
+            enabled,
+            consecutive_failures,
+            pause_after_failures,
+        )
+    }
+}
+
+pub fn hub_anomaly_quota_severity(used_percent: f64) -> u8 {
+    unsafe { ffi::aq_bridge_hub_anomaly_quota_severity(used_percent) }
+}
+
+pub fn hub_anomaly_branch_collision_place(has_project_id: bool, has_task_id: bool) -> u8 {
+    unsafe { ffi::aq_bridge_hub_anomaly_branch_collision_place(has_project_id, has_task_id) }
+}
+
+pub fn hub_anomaly_id_uses_occurrence(occ: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_hub_anomaly_id_uses_occurrence(occ.as_ptr(), occ.len()) }
+}
+
+pub fn hub_home_folder_name_match_verdict(exact_id_found: bool, fitting_count: usize) -> u8 {
+    unsafe { ffi::aq_bridge_hub_home_folder_name_match_verdict(exact_id_found, fitting_count) }
+}
+
+pub fn hub_home_folder_path_outcome(
+    has_inside: bool,
+    missing_count: usize,
+    any_missing_empty: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_hub_home_folder_path_outcome(has_inside, missing_count, any_missing_empty)
+    }
+}
+
+pub fn hub_home_folder_has_empty_segment(path: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_hub_home_folder_has_empty_segment(path.as_ptr(), path.len()) }
+}
+
+pub fn hub_home_folder_count_segments(path: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_hub_home_folder_count_segments(path.as_ptr(), path.len()) }
+}
+
+pub fn hub_home_folder_walk_path_indices(
+    start_idx: usize,
+    parent_idx: &[usize],
+    out_order: &mut [usize],
+) -> usize {
+    unsafe {
+        ffi::aq_bridge_hub_home_folder_walk_path_indices(
+            start_idx,
+            parent_idx.as_ptr(),
+            parent_idx.len(),
+            out_order.as_mut_ptr(),
+            out_order.len(),
+        )
+    }
+}
+
+pub fn hub_workspace_kind_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_hub_workspace_kind_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn hub_dispatch_status_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_hub_dispatch_status_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn hub_anomaly_severity_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_hub_anomaly_severity_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn hub_anomaly_category_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_hub_anomaly_category_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn hub_turn_silence_remaining_ms(has_ends_at: bool, ends_at_ms: u64, now_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_hub_turn_silence_remaining_ms(has_ends_at, ends_at_ms, now_ms) }
+}
+
+pub fn instruction_news_section_changed(
+    was_present: bool,
+    content_eq: bool,
+    arrived: bool,
+    was_spoken_of: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_instruction_news_section_changed(
+            was_present,
+            content_eq,
+            arrived,
+            was_spoken_of,
+        )
+    }
+}
+
+pub fn instruction_news_section_gone(
+    in_after: bool,
+    in_known: bool,
+    arrived: bool,
+    was_spoken_of: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_instruction_news_section_gone(in_after, in_known, arrived, was_spoken_of)
+    }
+}
+
+pub fn instruction_news_emit_mode(
+    now_len: usize,
+    changed_len: usize,
+    gone_len: usize,
+    any_names_another: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_instruction_news_emit_mode(now_len, changed_len, gone_len, any_names_another)
+    }
+}
+
+pub fn instruction_news_trim_heading_span(line: &[u8]) -> (usize, usize) {
+    let mut span = [0usize; 2];
+    let _ = unsafe {
+        ffi::aq_bridge_instruction_news_trim_heading_span(
+            line.as_ptr(),
+            line.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    (span[0], span[1])
+}
+
+pub fn instruction_news_line_matches_ascii_ci(
+    line: &[u8],
+    own_title: &[u8],
+    other_title: &[u8],
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_instruction_news_line_matches_ascii_ci(
+            line.as_ptr(),
+            line.len(),
+            own_title.as_ptr(),
+            own_title.len(),
+            other_title.as_ptr(),
+            other_title.len(),
+        )
+    }
+}
+
+pub fn memory_folders_one_line_into(text: &[u8], out: &mut [u8]) -> usize {
+    unsafe {
+        ffi::aq_bridge_memory_folders_one_line_into(
+            text.as_ptr(),
+            text.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    }
+}
+
+pub fn memory_folders_trim_slashes_span(path: &[u8]) -> (usize, usize) {
+    let mut span = [0usize; 2];
+    let _ = unsafe {
+        ffi::aq_bridge_memory_folders_trim_slashes_span(
+            path.as_ptr(),
+            path.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    (span[0], span[1])
+}
+
+pub fn memory_folders_key_lies_in(path_key: &[u8], folder_key: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_memory_folders_key_lies_in(
+            path_key.as_ptr(),
+            path_key.len(),
+            folder_key.as_ptr(),
+            folder_key.len(),
+        )
+    }
+}
+
+pub fn memory_folders_choose_rollup_depth(count_d1: usize, count_d2: usize, count_d3: usize) -> u8 {
+    unsafe { ffi::aq_bridge_memory_folders_choose_rollup_depth(count_d1, count_d2, count_d3) }
+}
+
+pub fn memory_folders_missing_hint_kind(folders_count: usize, paths_count: usize) -> u8 {
+    unsafe { ffi::aq_bridge_memory_folders_missing_hint_kind(folders_count, paths_count) }
+}
+
+pub fn memory_pointer_owner_rank(
+    note_scope_tag: u8,
+    scope_id: &[u8],
+    in_names: bool,
+    in_own: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_memory_pointer_owner_rank(
+            note_scope_tag,
+            scope_id.as_ptr(),
+            scope_id.len(),
+            in_names,
+            in_own,
+        )
+    }
+}
+
+pub fn memory_pointer_heading_kind(rank: u8, is_assistant_kind: bool) -> u8 {
+    unsafe { ffi::aq_bridge_memory_pointer_heading_kind(rank, is_assistant_kind) }
+}
+
+pub fn memory_pointer_only_folders(notes_count: usize) -> bool {
+    unsafe { ffi::aq_bridge_memory_pointer_only_folders(notes_count) }
+}
+
+pub fn memory_pointer_folder_line_flags(count: usize, folder_empty: bool) -> u8 {
+    unsafe { ffi::aq_bridge_memory_pointer_folder_line_flags(count, folder_empty) }
+}
+
+pub fn memory_pointer_how_to_read_mask(
+    only_folders: bool,
+    has_memory_list: bool,
+    has_memory_get: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_memory_pointer_how_to_read_mask(
+            only_folders,
+            has_memory_list,
+            has_memory_get,
+        )
+    }
+}
+
+pub fn module_patch_root_kind_verdict(json_kind_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_module_patch_root_kind_verdict(json_kind_tag) }
+}
+
+pub fn module_patch_is_unchanged_echo(
+    has_before: bool,
+    is_clear: bool,
+    parsed_or_canon_eq: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_module_patch_is_unchanged_echo(has_before, is_clear, parsed_or_canon_eq)
+    }
+}
+
+pub fn module_patch_external_key_verdict(
+    patch_present: bool,
+    unchanged_echo: bool,
+    remote_writable: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_module_patch_external_key_verdict(
+            patch_present,
+            unchanged_echo,
+            remote_writable,
+        )
+    }
+}
+
+pub fn module_patch_apply_key_action(
+    unchanged_echo: bool,
+    is_registered: bool,
+    scope_allowed: bool,
+    is_clear: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_module_patch_apply_key_action(
+            unchanged_echo,
+            is_registered,
+            scope_allowed,
+            is_clear,
+        )
+    }
+}
+
+pub fn module_patch_should_prune_module(remaining_keys: usize) -> bool {
+    unsafe { ffi::aq_bridge_module_patch_should_prune_module(remaining_keys) }
+}
+
+pub fn module_schema_map_key_matches(pattern_tag: u8, max_len: usize, key: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_module_schema_map_key_matches(pattern_tag, max_len, key.as_ptr(), key.len())
+    }
+}
+
+pub fn module_schema_check_int_range(micros: i128, min_val: i64, max_val: i64) -> u8 {
+    let bits = micros as u128;
+    let lo = bits as u64;
+    let hi = (bits >> 64) as u64;
+    unsafe { ffi::aq_bridge_module_schema_check_int_range(lo, hi, min_val, max_val) }
+}
+
+pub fn module_schema_check_usd_cents_range(micros: i128, min_cents: i64, max_cents: i64) -> bool {
+    let bits = micros as u128;
+    let lo = bits as u64;
+    let hi = (bits >> 64) as u64;
+    unsafe { ffi::aq_bridge_module_schema_check_usd_cents_range(lo, hi, min_cents, max_cents) }
+}
+
+pub fn module_schema_check_text_len(text: &[u8], max_chars: usize) -> bool {
+    unsafe { ffi::aq_bridge_module_schema_check_text_len(text.as_ptr(), text.len(), max_chars) }
+}
+
+pub fn module_schema_adapter_map_entry_verdict(
+    key_valid: bool,
+    has_schema: bool,
+    has_prev: bool,
+    prev_eq_val: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_module_schema_adapter_map_entry_verdict(
+            key_valid,
+            has_schema,
+            has_prev,
+            prev_eq_val,
+        )
+    }
+}
+
+pub fn module_schema_check_collection_bounds(depth: usize, len: usize, max_len: usize) -> u8 {
+    unsafe { ffi::aq_bridge_module_schema_check_collection_bounds(depth, len, max_len) }
+}
+
+pub fn project_ref_is_active(has_archived_at: bool) -> bool {
+    unsafe { ffi::aq_bridge_project_ref_is_active(has_archived_at) }
+}
+
+pub fn project_ref_trim_named_span(named: Option<&[u8]>) -> Option<(usize, usize)> {
+    let mut span = [0usize; 2];
+    let (has_named, bytes): (bool, &[u8]) = match named {
+        Some(b) => (true, b),
+        None => (false, &[]),
+    };
+    let non_empty = unsafe {
+        ffi::aq_bridge_project_ref_trim_named_span(
+            has_named,
+            bytes.as_ptr(),
+            bytes.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    non_empty.then_some((span[0], span[1]))
+}
+
+pub fn project_ref_match_verdict(
+    has_nonempty_name: bool,
+    exact_id_found: bool,
+    same_name_count: usize,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_project_ref_match_verdict(has_nonempty_name, exact_id_found, same_name_count)
+    }
+}
+
+pub fn project_ref_list_is_empty(count: usize) -> bool {
+    unsafe { ffi::aq_bridge_project_ref_list_is_empty(count) }
+}
+
+pub fn protocol_engine_api_compat() -> u32 {
+    unsafe { ffi::aq_bridge_protocol_engine_api_compat() }
+}
+
+pub fn protocol_engine_phase_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_protocol_engine_phase_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn protocol_awake_state_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_protocol_awake_state_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn protocol_power_source_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_protocol_power_source_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn protocol_error_code_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_protocol_error_code_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn protocol_control_op_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_protocol_control_op_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn questions_evidence_is_eligible(
+    kind_tag: u8,
+    state_tag: u8,
+    has_action: bool,
+    has_relayed_by: bool,
+    has_lead: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_questions_evidence_is_eligible(
+            kind_tag,
+            state_tag,
+            has_action,
+            has_relayed_by,
+            has_lead,
+        )
+    }
+}
+
+pub fn questions_evidence_segment_nonblank(text: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_questions_evidence_segment_nonblank(text.as_ptr(), text.len()) }
+}
+
+pub fn questions_evidence_include_answer_text(
+    eligible: bool,
+    has_answer_text: bool,
+    answer_text: &[u8],
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_questions_evidence_include_answer_text(
+            eligible,
+            has_answer_text,
+            answer_text.as_ptr(),
+            answer_text.len(),
+        )
+    }
+}
+
+pub fn session_brief_handover_message_plan(own_msg: Option<&[u8]>) -> (u8, usize, usize) {
+    let mut span = [0usize; 2];
+    let (has_own, bytes): (bool, &[u8]) = match own_msg {
+        Some(b) => (true, b),
+        None => (false, &[]),
+    };
+    let mode = unsafe {
+        ffi::aq_bridge_session_brief_handover_message_plan(
+            has_own,
+            bytes.as_ptr(),
+            bytes.len(),
+            span.as_mut_ptr(),
+            span.len(),
+        )
+    };
+    (mode, span[0], span[1])
+}
+
+pub fn session_brief_handover_budget(
+    head_chars: usize,
+    title_chars: usize,
+    request_chars: usize,
+) -> usize {
+    unsafe { ffi::aq_bridge_session_brief_handover_budget(head_chars, title_chars, request_chars) }
+}
+
+pub fn session_brief_said_flags(said_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_session_brief_said_flags(said_tag) }
+}
+
+pub fn session_brief_bad_end_kind(exec_state_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_session_brief_bad_end_kind(exec_state_tag) }
+}
+
+pub fn session_brief_dedup_earlier_bad_ends(earlier_tags: &[u8], out_kinds: &mut [u8]) -> usize {
+    unsafe {
+        ffi::aq_bridge_session_brief_dedup_earlier_bad_ends(
+            earlier_tags.as_ptr(),
+            earlier_tags.len(),
+            out_kinds.as_mut_ptr(),
+            out_kinds.len(),
+        )
+    }
+}
+
+pub fn session_brief_outcome_notice_mask(
+    alone: bool,
+    prompt_must_stand_first: bool,
+    about_forks: usize,
+    total_notice: usize,
+    unanswered_count: usize,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_session_brief_outcome_notice_mask(
+            alone,
+            prompt_must_stand_first,
+            about_forks,
+            total_notice,
+            unanswered_count,
+        )
+    }
+}
+
+pub fn session_left_why_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_session_left_why_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn session_left_reason_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_session_left_reason_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn session_left_reason_is_fork_specific(reason_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_session_left_reason_is_fork_specific(reason_tag) }
+}
+
+pub fn session_left_folder_has_stays_clause(why_tag: u8, has_path: bool) -> bool {
+    unsafe { ffi::aq_bridge_session_left_folder_has_stays_clause(why_tag, has_path) }
+}
+
+pub fn setting_changes_kept_limit() -> usize {
+    unsafe { ffi::aq_bridge_setting_changes_kept_limit() }
+}
+
+pub fn setting_changes_core_spec_tracked(scope_in_spec: bool, is_kept_by_agent: bool) -> bool {
+    unsafe { ffi::aq_bridge_setting_changes_core_spec_tracked(scope_in_spec, is_kept_by_agent) }
+}
+
+pub fn setting_changes_diff_mode(values_equal: bool, are_variables: bool) -> u8 {
+    unsafe { ffi::aq_bridge_setting_changes_diff_mode(values_equal, are_variables) }
+}
+
+pub fn setting_changes_var_entry_action(in_before: bool, in_after: bool, values_equal: bool) -> u8 {
+    unsafe { ffi::aq_bridge_setting_changes_var_entry_action(in_before, in_after, values_equal) }
+}
+
+pub fn setting_specs_find_index(key: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_setting_specs_find_index(key.as_ptr(), key.len()) }
+}
+
+pub fn setting_specs_scope_mask(idx: u8) -> u8 {
+    unsafe { ffi::aq_bridge_setting_specs_scope_mask(idx) }
+}
+
+pub fn setting_specs_accepts_kind(idx: u8) -> u8 {
+    unsafe { ffi::aq_bridge_setting_specs_accepts_kind(idx) }
+}
+
+pub fn setting_specs_changed_by_kind(idx: u8) -> u8 {
+    unsafe { ffi::aq_bridge_setting_specs_changed_by_kind(idx) }
+}
+
+pub fn setting_specs_flags(idx: u8) -> u8 {
+    unsafe { ffi::aq_bridge_setting_specs_flags(idx) }
+}
+
+pub fn team_identity_branch_slot_kind_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_team_identity_branch_slot_kind_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn team_identity_lane_is_main(root_discriminator: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_team_identity_lane_is_main(
+            root_discriminator.as_ptr(),
+            root_discriminator.len(),
+        )
+    }
+}
+
+pub fn team_identity_split_state_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_team_identity_split_state_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn team_identity_branch_state_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_team_identity_branch_state_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn team_identity_delivery_kind_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_team_identity_delivery_kind_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn team_identity_continuation_state_parse(s: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_team_identity_continuation_state_parse(s.as_ptr(), s.len()) }
+}
+
+pub fn team_place_is_ordered_step_kind(node_kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_team_place_is_ordered_step_kind(node_kind_tag) }
+}
+
+pub fn team_place_go_on_should_visit(
+    in_path: bool,
+    has_known_depth: bool,
+    known_depth: usize,
+    path_len: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_team_place_go_on_should_visit(
+            in_path,
+            has_known_depth,
+            known_depth,
+            path_len,
+        )
+    }
+}
+
+pub fn team_place_start_node_index(node_kinds: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_team_place_start_node_index(node_kinds.as_ptr(), node_kinds.len()) }
+}
+
+pub fn team_place_select_run_step(
+    steps_count: usize,
+    order_pos: &[usize],
+    ended: &[bool],
+    superseded: &[bool],
+    created_at_ms: &[u64],
+) -> Option<(usize, usize)> {
+    let mut out = [0usize; 2];
+    let found = unsafe {
+        ffi::aq_bridge_team_place_select_run_step(
+            steps_count,
+            order_pos.as_ptr(),
+            order_pos.len(),
+            ended.as_ptr(),
+            ended.len(),
+            superseded.as_ptr(),
+            superseded.len(),
+            created_at_ms.as_ptr(),
+            created_at_ms.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    found.then_some((out[0], out[1]))
+}
+
+pub fn team_shared_same_agent(
+    node_idx: usize,
+    node_continues_idx: usize,
+    other_idx: usize,
+    other_continues_idx: usize,
+    node_count: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_team_shared_same_agent(
+            node_idx,
+            node_continues_idx,
+            other_idx,
+            other_continues_idx,
+            node_count,
+        )
+    }
+}
+
+pub fn team_shared_as_worked_inherit_mask(
+    has_first: bool,
+    node_has_role: bool,
+    node_has_prompt: bool,
+    node_has_model: bool,
+    node_has_effort: bool,
+    node_has_provider: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_team_shared_as_worked_inherit_mask(
+            has_first,
+            node_has_role,
+            node_has_prompt,
+            node_has_model,
+            node_has_effort,
+            node_has_provider,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn team_shared_check_conversation_mask(
+    has_continues: bool,
+    node_is_agent: bool,
+    first_exists: bool,
+    first_is_agent: bool,
+    same_node: bool,
+    first_has_continues: bool,
+    node_has_agent_id: bool,
+    node_has_provider: bool,
+    provider_matches_first: bool,
+    follow_each_other: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_team_shared_check_conversation_mask(
+            has_continues,
+            node_is_agent,
+            first_exists,
+            first_is_agent,
+            same_node,
+            first_has_continues,
+            node_has_agent_id,
+            node_has_provider,
+            provider_matches_first,
+            follow_each_other,
+        )
+    }
+}
+
+pub fn team_shared_check_fallback_invalid(
+    has_fallback_provider: bool,
+    shared_steps_count: usize,
+    effective_provider_matches_fallback: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_team_shared_check_fallback_invalid(
+            has_fallback_provider,
+            shared_steps_count,
+            effective_provider_matches_fallback,
+        )
+    }
+}
+
+pub fn team_shared_warn_own_judge(read_only: bool, has_continues_step: bool) -> bool {
+    unsafe { ffi::aq_bridge_team_shared_warn_own_judge(read_only, has_continues_step) }
+}
+
+pub fn telemetry_stats_format_plan_share_mode(percent: f64) -> u8 {
+    unsafe { ffi::aq_bridge_telemetry_stats_format_plan_share_mode(percent) }
+}
+
+pub fn telemetry_stats_compute_plan_share(
+    window_used_percent: f64,
+    subject_cost_usd: f64,
+    window_total_cost_usd: f64,
+    has_window_kind: bool,
+) -> f64 {
+    unsafe {
+        ffi::aq_bridge_telemetry_stats_compute_plan_share(
+            window_used_percent,
+            subject_cost_usd,
+            window_total_cost_usd,
+            has_window_kind,
+        )
+    }
+}
+
+pub fn telemetry_stats_efficiency_is_partial(
+    shipped: u64,
+    measured: u64,
+    any_item_partial: bool,
+    any_period_partial: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_telemetry_stats_efficiency_is_partial(
+            shipped,
+            measured,
+            any_item_partial,
+            any_period_partial,
+        )
+    }
+}
+
+pub fn telemetry_stats_nonneg_finite_valid(val: f64) -> bool {
+    unsafe { ffi::aq_bridge_telemetry_stats_nonneg_finite_valid(val) }
+}
+
+pub fn telemetry_stats_cost_per_shipped(attributable_sum: f64, shipped: u64, measured: u64) -> f64 {
+    unsafe { ffi::aq_bridge_telemetry_stats_cost_per_shipped(attributable_sum, shipped, measured) }
 }
