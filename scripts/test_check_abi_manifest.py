@@ -531,6 +531,183 @@ class TestCheckAbiManifest(unittest.TestCase):
             self.assertNotEqual(rc3, 0)
             self.assertIn("RUST_CRATE_ENUM_MISMATCH", error_codes(data3))
 
+    def test_17_manifest_c_parameter_count_must_match_both_surfaces(self) -> None:
+        td, lang_copy, _ = self._make_fixture(include_aq=False)
+        with td:
+            path = lang_copy / "specs/abi-manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["ffi_contract"]["exports"][1]["c_param_count"] += 1
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            rc, data = run_validator(lang_copy, extra_args=["--fail-at-end"])
+            self.assertNotEqual(rc, 0)
+            self.assertTrue({
+                "EXPORT_C_PARAM_COUNT_INTERNAL_DRIFT",
+                "BRIDGE_SIGNATURE_DRIFT",
+                "RUST_EXTERN_MANIFEST_DRIFT",
+            } <= error_codes(data))
+
+    def test_18_decoder_wildcard_error_is_structured_and_fail_at_end_continues(self) -> None:
+        td, lang_copy, _ = self._make_fixture(include_aq=False)
+        with td:
+            self._replace_exact(
+                lang_copy / "aq_pilot/core/src/canonical_tags.kova",
+                "        _ => return null\n    }\n}",
+                "        _ => return SettingScopeKind.Global\n    }\n}",
+            )
+            self._replace_exact(
+                lang_copy / "libs/json_guard/src/decimal_canon.kova",
+                "pub const MAX_DECIMAL_EXPONENT: i64 = 10256",
+                "pub const MAX_DECIMAL_EXPONENT: i64 = 10000",
+            )
+            rc, data = run_validator(lang_copy, extra_args=["--fail-at-end"])
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(len(data["checks"]), 5)
+            self.assertTrue({"KOVA_DECODER_DEFAULT_MISMATCH", "DECIMAL_CONST_MISMATCH"} <= error_codes(data))
+
+    def test_19_invalid_surface_input_has_diagnostic(self) -> None:
+        td, lang_copy, _ = self._make_fixture(include_aq=False)
+        with td:
+            path = lang_copy / "specs/abi-manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["canonical_enums"]["ScopeKind"]["max_tag"] = None
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            rc, data = run_validator(lang_copy, extra_args=["--fail-at-end"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("UNSUPPORTED_OR_INVALID_SURFACE_INPUT", error_codes(data))
+            self.assertEqual(len(data["checks"]), 5)
+
+    def test_20_local_scope_never_claims_reference_parity(self) -> None:
+        td, lang_copy, _ = self._make_fixture(include_aq=False)
+        with td:
+            rc, data = run_validator(lang_copy)
+            self.assertEqual(rc, 0)
+            self.assertEqual(data["abi_scope"], "local")
+            self.assertEqual(data["reference_status"], "not_checked")
+            self.assertIsNone(data["reference"])
+            self.assertEqual(len(data["required_checks"]), 5)
+
+            rc, data = run_validator(lang_copy, extra_args=["--reference-required", "--fail-at-end"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("aq_core_bridge", data["required_checks"])
+            self.assertEqual(data["reference_status"], "failed")
+            self.assertIn("MISSING_AQ_ROOT", error_codes(data))
+
+    @staticmethod
+    def _create_reference_receipt_fixture(lang_copy: Path, aq: Path) -> str:
+        """Synthetic reference for the pin/receipt plumbing only, not a parity oracle.
+
+        Existing tests use the real external AQ pilot when supplied. This
+        independent checkout fixture tests required-mode behavior even where
+        no AQ checkout is installed.
+        """
+        manifest = json.loads((lang_copy / "specs/abi-manifest.json").read_text(encoding="utf-8"))
+        surfaces = manifest["surfaces"]
+        canonical = aq / surfaces["aq_core_canonical_tags_rs"]
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        rows: list[str] = []
+        for spec in manifest["canonical_enums"].values():
+            enum = spec.get("aq_core_enum")
+            for fn in spec.get("aq_core_codecs", []):
+                if fn.startswith("encode_"):
+                    result = "u8"
+                    arg = f"x: {enum}"
+                    expr = "x"
+                    arms = [f'{enum}::{v["rust"]} => {v["tag"]},' for v in spec["variants"]]
+                elif fn.startswith("decode_"):
+                    result = f"Option<{enum}>"
+                    arg = "tag: u8"
+                    expr = "tag"
+                    arms = [f'{v["tag"]} => Some({enum}::{v["rust"]}),' for v in spec["variants"]] + ["_ => None,"]
+                else:
+                    bridge = spec["rust_crate_enum"]
+                    result = bridge
+                    arg = f"x: {enum}"
+                    expr = "x"
+                    arms = [f'{enum}::{v["rust"]} => {bridge}::{v["rust"]},' for v in spec["variants"]]
+                rows.extend([f"fn {fn}({arg}) -> {result} {{", f"    match {expr} {{", *[f"        {a}" for a in arms], "    }", "}"])
+        canonical.write_text("\n".join(rows), encoding="utf-8")
+        (canonical.parent / "batch_fixture.rs").write_text("// No local tag tables.\n", encoding="utf-8")
+        numbers = aq / surfaces["aq_core_json_numbers_rs"]
+        numbers.parent.mkdir(parents=True, exist_ok=True)
+        dec = manifest["decimal_canon"]
+        numbers.write_text("\n".join([
+            f'const MAX_DECIMAL_LEXEME_LEN: usize = {dec["max_lexeme_len"]};',
+            f'const MAX_DECIMAL_EXPONENT: i64 = {dec["max_exponent"]};',
+            f'const MAX_PLAIN_INT_DIGITS: i64 = {dec["max_plain_int_digits"]};',
+        ]), encoding="utf-8")
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", str(aq), *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=ABI Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "reference receipt fixture")
+        return git("rev-parse", "HEAD")
+
+    def test_21_required_pinned_reference_and_comparison_scope(self) -> None:
+        td, lang_copy, _ = self._make_fixture(include_aq=False)
+        with td:
+            aq = Path(td.name) / "reference"
+            sha = self._create_reference_receipt_fixture(lang_copy, aq)
+            rc, data = run_validator(lang_copy, aq_root=aq)
+            self.assertEqual(rc, 0, data.get("errors"))
+            self.assertEqual(data["abi_scope"], "comparison")
+            self.assertEqual(data["reference_status"], "checked_unpinned")
+            rc, data = run_validator(lang_copy, aq_root=aq, extra_args=["--aq-rev", sha, "--reference-required"])
+            self.assertEqual(rc, 0, data.get("errors"))
+            self.assertEqual(data["abi_scope"], "cross_repo")
+            self.assertEqual(data["reference_status"], "verified")
+            self.assertEqual(data["reference"]["git_sha"], sha)
+            self.assertFalse(data["reference"]["dirty"])
+            self.assertEqual(len(data["required_checks"]), 6)
+            self.assertEqual(data["summary"]["surfaces_passed"], 6)
+            self.assertEqual(data["reference"]["path"], str(aq.resolve()))
+
+            rc, data = run_validator(lang_copy, aq_root=aq, extra_args=["--aq-rev", "0" * 40, "--reference-required"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("AQ_REFERENCE_REV_MISMATCH", error_codes(data))
+            self.assertEqual(data["reference_status"], "failed")
+
+            (aq / "ordinary-untracked.txt").write_text("untracked\n", encoding="utf-8")
+            rc, data = run_validator(lang_copy, aq_root=aq, extra_args=["--aq-rev", sha, "--reference-required"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("AQ_REFERENCE_DIRTY", error_codes(data))
+
+    def test_22_rust_decoder_wildcard_has_structured_diagnostic(self) -> None:
+        td, lang_copy, _ = self._make_fixture(include_aq=False)
+        with td:
+            aq = Path(td.name) / "reference"
+            self._create_reference_receipt_fixture(lang_copy, aq)
+            self._replace_exact(
+                aq / "crates/core/src/kova_bridge/canonical_tags.rs",
+                "        _ => None,",
+                "        _ => Some(TicketActivity::Idle),",
+            )
+            rc, data = run_validator(lang_copy, aq_root=aq, extra_args=["--fail-at-end"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("AQ_DECODER_DEFAULT_MISMATCH", error_codes(data))
+
+    def test_23_bridge_inventory_const_hygiene_and_flat_layout(self) -> None:
+        td, lang_copy, _ = self._make_fixture(include_aq=False)
+        with td:
+            src = lang_copy / "rust_bridge/kova_ffi/src"
+            # Ordinary same-package helper and test sources do not expand
+            # the C-ABI inventory. A real extra export in a sibling does.
+            (src / "helper.kova").write_text("fn local_helper() u8 { return 1 }\n", encoding="utf-8")
+            (src / "fixture.test.kova").write_text("export c const TEST_ONLY: u8 = 1\n", encoding="utf-8")
+            rc, data = run_validator(lang_copy)
+            self.assertEqual(rc, 0, data.get("errors"))
+
+            (src / "extra.kova").write_text("export c const EXTRA_ABI: u8 = 1\n", encoding="utf-8")
+            (src / "nested").mkdir()
+            (src / "nested/module.kova").write_text("fn helper() u8 { return 1 }\n", encoding="utf-8")
+            br = src / "bridge.kova"
+            br.write_text(br.read_text(encoding="utf-8") + "\nexport c const EXTRA_EXPR: u8 = 1 + 2\n", encoding="utf-8")
+            rc, data = run_validator(lang_copy, extra_args=["--fail-at-end"])
+            self.assertNotEqual(rc, 0)
+            self.assertTrue({
+                "UNTRACKED_EXPORT_FILE", "UNSUPPORTED_BRIDGE_LAYOUT", "UNSUPPORTED_EXPORT_CONST_DECL",
+            } <= error_codes(data))
+            self.assertEqual(len(data["checks"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

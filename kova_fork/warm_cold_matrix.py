@@ -27,6 +27,7 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,9 +37,14 @@ from typing import Any, Callable
 
 
 SCHEMA_VERSION = "kova-evidence-v1"
+BUILD_RECEIPT_SCHEMA = "kova-proved-build-receipt-v1"
 NOOP_STAMP_SCHEMA = "kova-noop-rel-v3"
 NOOP_CACHE_SUBDIR = Path("kova") / "noop-rel-v3"
 DEFAULT_NOOP_MAX_MS = 1000.0
+M10_OVERFLOW_RC = -signal.SIGABRT
+# The checked_inc fixture below is kept at this source location.  A launch
+# failure, unrelated signal, or another panic is not the expected outcome.
+M10_OVERFLOW_STDERR = "panic: integer overflow at src/main.kova:5:14\n"
 
 STRIP_ENV_KEYS = (
     "CC",
@@ -106,6 +112,12 @@ class StepRecord:
     warm_inode_changed: bool | None = None
     ok: bool = True
     notes: str = ""
+    warm_artifact_sha256: str | None = None
+    cold_artifact_sha256: str | None = None
+    ref_artifact_sha256: str | None = None
+    warm_stderr: str = ""
+    cold_stderr: str = ""
+    ref_stderr: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -121,6 +133,15 @@ class CaseTracker:
     warm_noop_ms: float | None = None
     noop_hit: NoopHitRecord | None = None
     steps: list[StepRecord] = dataclasses.field(default_factory=list)
+    validations: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+    def record_step(self, step: StepRecord) -> None:
+        self.steps.append(step)
+        self.validations.append({"id": f"step:{step.step}", "ok": step.ok})
+
+    def record_aux(self, name: str, **details: Any) -> None:
+        # Called only after the actual independent check succeeds.
+        self.validations.append({"id": f"aux:{name}", "ok": True, "details": details})
 
 
 def sha256_file(path: Path) -> str:
@@ -168,14 +189,18 @@ def parse_v3_stamp(stamp_path: Path) -> dict[str, str]:
             f"v3 stamp schema mismatch: expected {NOOP_STAMP_SCHEMA!r}, got {lines[0]!r}"
         )
     parsed: dict[str, str] = {"schema": lines[0]}
-    for line in lines[1:]:
-        if "=" not in line:
-            raise MatrixCheckError(f"malformed v3 stamp line: {line!r}")
-        k, v = line.split("=", 1)
-        parsed[k] = v
-    for req in ("input_sha256", "output_sha256", "output_size", "stamp_sha256"):
-        if req not in parsed:
-            raise MatrixCheckError(f"v3 stamp missing field {req!r}: {stamp_path}")
+    for key, line in zip(("input_sha256", "output_sha256", "output_size", "stamp_sha256"), lines[1:]):
+        if not line.startswith(f"{key}="):
+            raise MatrixCheckError(f"malformed v3 stamp field {key}: {stamp_path}")
+        parsed[key] = line.removeprefix(f"{key}=")
+    if not all(valid_sha256(parsed[key]) for key in ("input_sha256", "output_sha256", "stamp_sha256")):
+        raise MatrixCheckError(f"invalid v3 stamp digest: {stamp_path}")
+    if not parsed["output_size"].isascii() or not parsed["output_size"].isdigit() or int(parsed["output_size"]) <= 0:
+        raise MatrixCheckError(f"invalid v3 stamp size: {stamp_path}")
+    body = "\n".join(lines[:4]) + "\n"
+    checksum = hashlib.sha256(b"kova-noop-rel-v3-stamp\n" + body.encode("utf-8")).hexdigest()
+    if checksum != parsed["stamp_sha256"]:
+        raise MatrixCheckError(f"v3 stamp checksum mismatch: {stamp_path}")
     return parsed
 
 
@@ -337,6 +362,8 @@ class MatrixHarness:
             raise MatrixCheckError(
                 f"v3 stamp output_sha256 ({parsed['output_sha256']}) != binary sha256 ({sha_before})"
             )
+        if int(parsed["output_size"]) != bin_path.stat().st_size:
+            raise MatrixCheckError("v3 stamp output_size does not match binary size")
 
         res = self.build_warm(pkg_dir, warm_cache, extra_env=extra_env)
 
@@ -367,6 +394,33 @@ class MatrixHarness:
             latency_ms=round(res.duration_ms, 3),
         )
 
+    def track_noop(
+        self,
+        tracker: CaseTracker,
+        name: str,
+        pkg_dir: Path,
+        bin_path: Path,
+        warm_cache: Path,
+        *,
+        extra_env: dict[str, str | None] | None = None,
+        primary: bool = False,
+        allow_uncacheable: bool = False,
+    ) -> None:
+        if allow_uncacheable and self.count_v3_stamps(warm_cache) == 0:
+            tracker.record_aux(name, cacheable=False, stamp_count=0)
+            return
+        noop = self.verify_noop_v3_hit(pkg_dir, bin_path, warm_cache, extra_env=extra_env)
+        tracker.record_aux(name, cacheable=True, noop=noop.to_dict())
+        if primary:
+            tracker.noop_hit = noop
+            tracker.warm_noop_ms = noop.latency_ms
+
+    def require_no_stamps(self, tracker: CaseTracker, name: str, cache: Path) -> None:
+        count = self.count_v3_stamps(cache)
+        if count != 0:
+            raise MatrixCheckError(f"{name}: unexpectedly wrote {count} noop-rel-v3 stamp(s)")
+        tracker.record_aux(name, stamp_count=count)
+
     def run_binary(self, bin_path: Path, args: list[str] | None = None) -> CmdResult:
         return self.run_cmd([str(bin_path), *(args or [])], env=self.clean_env())
 
@@ -383,13 +437,16 @@ class MatrixHarness:
         ref_bin: Path | None = None,
         expected_stdout: str | None = None,
         expected_rc: int | None = None,
-        expect_nonzero: bool = False,
+        expected_stderr: str | None = None,
         prev_outcome: tuple[int, str] | None = None,
         expect_change: bool = False,
         prev_inode: int | None = None,
         expect_rebuild: bool = False,
         notes: str = "",
     ) -> tuple[int, str]:
+        warm_sha = sha256_file(warm_bin)
+        cold_sha = sha256_file(cold_bin)
+        ref_sha = sha256_file(ref_bin) if ref_bin is not None else None
         warm_run = self.run_binary(warm_bin, run_args)
         cold_run = self.run_binary(cold_bin, run_args)
         ref_run = self.run_binary(ref_bin, run_args) if ref_bin is not None else None
@@ -405,6 +462,10 @@ class MatrixHarness:
         tracker.cold_duration_ms = round(tracker.cold_duration_ms + cold_build_ms, 3)
 
         errors: list[str] = []
+        if sha256_file(warm_bin) != warm_sha or sha256_file(cold_bin) != cold_sha:
+            errors.append("warm or cold executable changed during execution")
+        if ref_bin is not None and sha256_file(ref_bin) != ref_sha:
+            errors.append("native reference executable changed during execution")
         if warm_run.returncode != cold_run.returncode:
             errors.append(
                 f"exit code mismatch: warm={warm_run.returncode} vs cold={cold_run.returncode}"
@@ -424,10 +485,10 @@ class MatrixHarness:
                 )
         if expected_rc is not None and warm_run.returncode != expected_rc:
             errors.append(f"expected rc={expected_rc}, got warm={warm_run.returncode}")
-        if expect_nonzero and (warm_run.returncode == 0 or cold_run.returncode == 0):
-            errors.append(
-                f"expected non-zero exit code, got warm={warm_run.returncode}, cold={cold_run.returncode}"
-            )
+        if expected_stderr is not None:
+            for label, run in (("warm", warm_run), ("cold", cold_run), ("ref", ref_run)):
+                if run is not None and run.stderr != expected_stderr:
+                    errors.append(f"expected stderr={expected_stderr!r}, got {label}={run.stderr!r}")
         if expected_stdout is not None and warm_run.stdout != expected_stdout:
             errors.append(f"expected stdout={expected_stdout!r}, got warm={warm_run.stdout!r}")
         if expect_change and prev_outcome is not None and not changed:
@@ -451,8 +512,14 @@ class MatrixHarness:
             warm_inode_changed=warm_ino_changed,
             ok=len(errors) == 0,
             notes=notes,
+            warm_artifact_sha256=warm_sha,
+            cold_artifact_sha256=cold_sha,
+            ref_artifact_sha256=ref_sha,
+            warm_stderr=warm_run.stderr,
+            cold_stderr=cold_run.stderr,
+            ref_stderr=ref_run.stderr if ref_run is not None else None,
         )
-        tracker.steps.append(rec)
+        tracker.record_step(rec)
         if errors:
             raise MatrixCheckError(f"[{tracker.id}:{step_name}] " + "; ".join(errors))
         return outcome
@@ -591,9 +658,7 @@ fn main(io: std::Io) !std::IoError {
             expected_rc=0,
         )
 
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg, warm_bin, warm_cache, primary=True)
 
         # Mutate both C and ObjC headers to confirm invalidation is live
         ino_before = file_inode(warm_bin)
@@ -618,7 +683,7 @@ fn main(io: std::Io) !std::IoError {
         )
 
         # Second unchanged warm no-op after mutation also hits v3
-        h.verify_noop_v3_hit(pkg, warm_bin, warm_cache)
+        h.track_noop(tracker, "post_mutation_noop", pkg, warm_bin, warm_cache)
 
 
 def case_m02_optional_header_create_remove_shadow(h: MatrixHarness, tracker: CaseTracker) -> None:
@@ -693,9 +758,8 @@ fn main(io: std::Io) !std::IoError {
             expected_stdout="shad=110\n",
             expected_rc=0,
         )
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env_cpath)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg, warm_bin, warm_cache,
+                     extra_env=env_cpath, primary=True)
 
         # State 1: angled optional header appears in higher-priority CPATH dir
         ino1 = file_inode(warm_bin)
@@ -848,9 +912,8 @@ fn main(io: std::Io) !std::IoError {
             expected_stdout="c=100 m=200\n",
             expected_rc=0,
         )
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env_inc)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg, warm_bin, warm_cache,
+                     extra_env=env_inc, primary=True)
 
         # Mutate ONLY OBJC_INCLUDE_PATH/lang_shared.h
         ino1 = file_inode(warm_bin)
@@ -958,9 +1021,7 @@ fn main(io: std::Io) !std::IoError {
             expected_stdout="alt=7\n",
             expected_rc=0,
         )
-        noop = h.verify_noop_v3_hit(pkg_alt, alt_bin, cache_alt)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "spliced_import_noop", pkg_alt, alt_bin, cache_alt, primary=True)
 
         # Mutate whitespace #  import header a1.h
         ino_a1 = file_inode(alt_bin)
@@ -1068,8 +1129,7 @@ fn main(io: std::Io) !std::IoError {
         )
         hi_bin = pkg_hi / "kova-out" / "release" / "m04_hi"
         wh0 = h.build_warm(pkg_hi, cache_hi)
-        if h.count_v3_stamps(cache_hi) != 0:
-            raise MatrixCheckError("__has_include unexpectedly wrote a noop-rel-v3 stamp")
+        h.require_no_stamps(tracker, "has_include_absent_no_stamp", cache_hi)
         ch0_dir = base / "cold_hi_0"
         ch0 = h.build_cold(pkg_hi, cold_cache, ch0_dir)
         out_h0 = h.diff_step(
@@ -1084,6 +1144,7 @@ fn main(io: std::Io) !std::IoError {
         )
         write_text(pkg_hi / "csrc" / "maybe_opt.h", "#define MAYBE_VAL 22\n")
         wh1 = h.build_warm(pkg_hi, cache_hi)
+        h.require_no_stamps(tracker, "has_include_created_no_stamp", cache_hi)
         ch1_dir = base / "cold_hi_1"
         ch1 = h.build_cold(pkg_hi, cold_cache, ch1_dir)
         out_h1 = h.diff_step(
@@ -1100,6 +1161,7 @@ fn main(io: std::Io) !std::IoError {
         )
         (pkg_hi / "csrc" / "maybe_opt.h").unlink()
         wh2 = h.build_warm(pkg_hi, cache_hi)
+        h.require_no_stamps(tracker, "has_include_removed_no_stamp", cache_hi)
         ch2_dir = base / "cold_hi_2"
         ch2 = h.build_cold(pkg_hi, cold_cache, ch2_dir)
         h.diff_step(
@@ -1174,8 +1236,7 @@ fn main(io: std::Io) !std::IoError {
         t2 = int(datetime.datetime(2025, 6, 7, 8, 9, 10, tzinfo=datetime.timezone.utc).timestamp())
         os.utime(ts_c, (t1, t1))
         wt0 = h.build_warm(pkg_ts, cache_ts)
-        if h.count_v3_stamps(cache_ts) != 0:
-            raise MatrixCheckError("__TIMESTAMP__ unexpectedly wrote a noop-rel-v3 stamp")
+        h.require_no_stamps(tracker, "timestamp_initial_no_stamp", cache_ts)
         ct0_dir = base / "cold_ts_0"
         ct0 = h.build_cold(pkg_ts, cold_cache, ct0_dir)
         out_t0 = h.diff_step(
@@ -1191,6 +1252,7 @@ fn main(io: std::Io) !std::IoError {
         # Touch mtime ONLY (zero byte edits)
         os.utime(ts_c, (t2, t2))
         wt1 = h.build_warm(pkg_ts, cache_ts)
+        h.require_no_stamps(tracker, "timestamp_touched_no_stamp", cache_ts)
         ct1_dir = base / "cold_ts_1"
         ct1 = h.build_cold(pkg_ts, cold_cache, ct1_dir)
         h.diff_step(
@@ -1356,10 +1418,10 @@ fn main(io: std::Io) !std::IoError {
         nm_out = h.must_run(["nm", str(warm_bin)], label="nm m05_app").stdout
         if "m05_dead_in_cat_tu" in nm_out:
             raise MatrixCheckError("m05_dead_in_cat_tu was not dead-stripped")
+        tracker.record_aux("dead_strip_category_tu", symbol="m05_dead_in_cat_tu")
 
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env_lib)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg, warm_bin, warm_cache,
+                     extra_env=env_lib, primary=True)
 
         # Mutation 1: rebuild static .a with new category output while keeping colliding unused C .o
         ino1 = file_inode(warm_bin)
@@ -1588,9 +1650,8 @@ fn main(io: std::Io) !std::IoError {
             expected_stdout="17:366\n",
             expected_rc=0,
         )
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env_lib)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg, warm_bin, warm_cache,
+                     extra_env=env_lib, primary=True)
 
         # Mutation 1: update category return value in libcatlib.a (17 -> 29)
         ino1 = file_inode(warm_bin)
@@ -1778,9 +1839,8 @@ def case_m07_split_and_joined_linker_flags_dylib_first(
             expected_stdout="200\n",
             expected_rc=0,
         )
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env0)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg, warm_bin, warm_cache,
+                     extra_env=env0, primary=True)
 
         flag_steps: list[tuple[str, str, str]] = [
             (
@@ -1861,6 +1921,7 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
         wrap_fwd = base / "cc_wrap_fwd.sh"
         wrap_inv = base / "cc_wrap_inv.sh"
         wrap_mut = base / "cc_wrap_mut.sh"
+        wrap_neutral = base / "cc_wrap_neutral.sh"
         write_executable(
             wrap_fwd,
             f'#!/usr/bin/env bash\nexec clang -L"{dir_dylib}" "$@"\n',
@@ -1873,6 +1934,7 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             wrap_mut,
             f'#!/usr/bin/env bash\nexec clang -L"{dir_dylib}" "$@"\n',
         )
+        write_executable(wrap_neutral, '#!/usr/bin/env bash\nexec clang "$@"\n')
 
         # Step 1: Forward wrapper (-L dir_dylib ahead of LIBRARY_PATH=dir_a) -> .dylib wins (200)
         env_fwd: dict[str, str | None] = {"CC": str(wrap_fwd), "LIBRARY_PATH": str(dir_a)}
@@ -1898,10 +1960,8 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             expected_stdout="200\n",
             expected_rc=0,
         )
-        if h.count_v3_stamps(warm_cache) > 0:
-            noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env_fwd)
-            tracker.noop_hit = noop
-            tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "forward_wrapper_cache_policy", pkg, warm_bin, warm_cache,
+                     extra_env=env_fwd, primary=True, allow_uncacheable=True)
 
         # Step 2: Inverse wrapper (-L dir_a ahead of LIBRARY_PATH=dir_dylib) -> ObjC .a wins + category retained (17)
         ino1 = file_inode(warm_bin)
@@ -1939,11 +1999,16 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
         w2 = h.build_warm(pkg, warm_cache, extra_env=env_mut)
         c2_dir = base / "cold_2"
         c2 = h.build_cold(pkg, cold_cache, c2_dir, extra_env=env_mut)
+        ref2 = h.link_native_clang_ref(
+            ref_main_c, base / "ref_2", cc_str=str(wrap_mut), lib_name="kova_m08",
+            extra_env={"LIBRARY_PATH": str(dir_a)},
+        )
         out2 = h.diff_step(
             tracker,
             step_name="wrapper_inplace_before_edit_dylib",
             warm_bin=warm_bin,
             cold_bin=c2_dir / "m08_app",
+            ref_bin=ref2,
             warm_build_ms=w2.duration_ms,
             cold_build_ms=c2.duration_ms,
             expected_stdout="200\n",
@@ -1953,22 +2018,28 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             prev_inode=ino2,
             expect_rebuild=True,
         )
+        h.track_noop(tracker, "mutable_wrapper_before_edit_noop", pkg, warm_bin,
+                     warm_cache, extra_env=env_mut)
 
         ino3 = file_inode(warm_bin)
-        # Edit wrap_mut in-place so the SAME CC path now injects -L dir_a ahead of dir_dylib!
+        # Change only the script contents: both CC and LIBRARY_PATH are held constant.
         write_executable(
             wrap_mut,
             f'#!/usr/bin/env bash\n# flipped to inverse\nexec clang -L"{dir_a}" "$@"\n',
         )
-        env_mut_inv: dict[str, str | None] = {"CC": str(wrap_mut), "LIBRARY_PATH": str(dir_dylib)}
-        w3 = h.build_warm(pkg, warm_cache, extra_env=env_mut_inv)
+        w3 = h.build_warm(pkg, warm_cache, extra_env=env_mut)
         c3_dir = base / "cold_3"
-        c3 = h.build_cold(pkg, cold_cache, c3_dir, extra_env=env_mut_inv)
-        h.diff_step(
+        c3 = h.build_cold(pkg, cold_cache, c3_dir, extra_env=env_mut)
+        ref3 = h.link_native_clang_ref(
+            ref_main_c, base / "ref_3", cc_str=str(wrap_mut), lib_name="kova_m08",
+            extra_env={"LIBRARY_PATH": str(dir_a)},
+        )
+        out3 = h.diff_step(
             tracker,
             step_name="wrapper_inplace_after_edit_static_category",
             warm_bin=warm_bin,
             cold_bin=c3_dir / "m08_app",
+            ref_bin=ref3,
             warm_build_ms=w3.duration_ms,
             cold_build_ms=c3.duration_ms,
             expected_stdout="17\n",
@@ -1977,6 +2048,41 @@ def case_m08_wrapper_cc_forward_and_inverse(h: MatrixHarness, tracker: CaseTrack
             expect_change=True,
             prev_inode=ino3,
             expect_rebuild=True,
+        )
+
+        # Independent environment-only transition: the neutral wrapper never changes.
+        neutral_static = {"CC": str(wrap_neutral), "LIBRARY_PATH": str(dir_a)}
+        w4 = h.build_warm(pkg, warm_cache, extra_env=neutral_static)
+        c4_dir = base / "cold_4"
+        c4 = h.build_cold(pkg, cold_cache, c4_dir, extra_env=neutral_static)
+        ref4 = h.link_native_clang_ref(
+            ref_main_c, base / "ref_4", cc_str=str(wrap_neutral), lib_name="kova_m08",
+            extra_env={"LIBRARY_PATH": str(dir_a)},
+        )
+        out4 = h.diff_step(
+            tracker, step_name="wrapper_environment_only_static_baseline",
+            warm_bin=warm_bin, cold_bin=c4_dir / "m08_app", ref_bin=ref4,
+            warm_build_ms=w4.duration_ms, cold_build_ms=c4.duration_ms,
+            expected_stdout="17\n", expected_rc=0, prev_outcome=out3,
+        )
+        h.track_noop(tracker, "environment_only_baseline_noop", pkg, warm_bin,
+                     warm_cache, extra_env=neutral_static)
+
+        ino5 = file_inode(warm_bin)
+        neutral_dylib = {"CC": str(wrap_neutral), "LIBRARY_PATH": str(dir_dylib)}
+        w5 = h.build_warm(pkg, warm_cache, extra_env=neutral_dylib)
+        c5_dir = base / "cold_5"
+        c5 = h.build_cold(pkg, cold_cache, c5_dir, extra_env=neutral_dylib)
+        ref5 = h.link_native_clang_ref(
+            ref_main_c, base / "ref_5", cc_str=str(wrap_neutral), lib_name="kova_m08",
+            extra_env={"LIBRARY_PATH": str(dir_dylib)},
+        )
+        h.diff_step(
+            tracker, step_name="wrapper_environment_only_dylib_wins",
+            warm_bin=warm_bin, cold_bin=c5_dir / "m08_app", ref_bin=ref5,
+            warm_build_ms=w5.duration_ms, cold_build_ms=c5.duration_ms,
+            expected_stdout="200\n", expected_rc=0, prev_outcome=out4,
+            expect_change=True, prev_inode=ino5, expect_rebuild=True,
         )
 
 
@@ -2132,6 +2238,7 @@ fn main(io: std::Io) !std::IoError {
                 env=h.clean_env(env_c),
                 label=f"kova_proved check clean ({tag})",
             )
+            tracker.record_aux(f"clean_check_{tag}")
             out_dir = base / f"cold_out_{tag}"
             bc = h.build_cold(
                 pkg_clean,
@@ -2148,14 +2255,17 @@ fn main(io: std::Io) !std::IoError {
         kw0 = run_kbind_build(pkg_warm, "14.0")
         if "built " not in kw0.stdout:
             raise MatrixCheckError(f"Expected initial kbind build at 14.0, got:\n{kw0.stdout}")
+        tracker.record_aux("kbind_initial_build_14")
         toml_text = (pkg_warm / "kova.toml").read_text(encoding="utf-8")
         if 'objc_libs = ["m09_api_cpp_bridge"]' not in toml_text:
             raise MatrixCheckError(f"Expected auto-detected objc_libs in kova.toml:\n{toml_text}")
+        tracker.record_aux("kbind_manifest_objc_libs")
 
         # Verify kbind warm cache hit on unchanged 14.0 re-run
         kw0_hit = run_kbind_build(pkg_warm, "14.0")
         if "cached " not in kw0_hit.stdout:
             raise MatrixCheckError(f"Expected kbind warm cache hit at 14.0, got:\n{kw0_hit.stdout}")
+        tracker.record_aux("kbind_unchanged_cache_hit")
 
         write_text(pkg_warm / "src" / "main.kova", main_kova)
         env_w14: dict[str, str | None] = {
@@ -2168,6 +2278,7 @@ fn main(io: std::Io) !std::IoError {
             env=h.clean_env({**env_w14, "XDG_CACHE_HOME": str(warm_cache)}),
             label="kova_proved check warm (14.0)",
         )
+        tracker.record_aux("warm_check_14a")
         bw0 = h.build_warm(pkg_warm, warm_cache, extra_env=env_w14)
         warm_bin = pkg_warm / "kova-out" / "release" / "m09_api"
 
@@ -2176,6 +2287,7 @@ fn main(io: std::Io) !std::IoError {
         clean_a_14a = sha256_file(pkg_c14a / "lib" / "libm09_api_cpp_bridge.a")
         if warm_a_14a != clean_a_14a:
             raise MatrixCheckError("14.0 baseline kbind archive differs from clean build")
+        tracker.record_aux("archive_sha_parity_14a", warm_sha256=warm_a_14a, cold_sha256=clean_a_14a)
 
         out0 = h.diff_step(
             tracker,
@@ -2191,10 +2303,10 @@ fn main(io: std::Io) !std::IoError {
         for dead in ("m09_dead_in_cat_tu", "m09_dead_cpp_fn"):
             if dead in nm_out:
                 raise MatrixCheckError(f"Dead symbol {dead} was not dead-stripped in m09_api")
+        tracker.record_aux("kbind_dead_strip", symbols=["m09_dead_in_cat_tu", "m09_dead_cpp_fn"])
 
-        noop = h.verify_noop_v3_hit(pkg_warm, warm_bin, warm_cache, extra_env=env_w14)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg_warm, warm_bin, warm_cache,
+                     extra_env=env_w14, primary=True)
 
         # Step 2: Toggle 14.0 -> 15.0 in SAME pkg_warm!
         ino1 = file_inode(warm_bin)
@@ -2203,6 +2315,7 @@ fn main(io: std::Io) !std::IoError {
             raise MatrixCheckError(
                 f"Expected kbind rebuild when toggling MACOSX_DEPLOYMENT_TARGET 14.0->15.0:\n{kw1.stdout}"
             )
+        tracker.record_aux("kbind_rebuild_15")
         env_w15: dict[str, str | None] = {
             "LIBRARY_PATH": str(pkg_warm / "lib"),
             "MACOSX_DEPLOYMENT_TARGET": "15.0",
@@ -2213,12 +2326,14 @@ fn main(io: std::Io) !std::IoError {
             env=h.clean_env({**env_w15, "XDG_CACHE_HOME": str(warm_cache)}),
             label="kova_proved check warm (15.0)",
         )
+        tracker.record_aux("warm_check_15")
         bw1 = h.build_warm(pkg_warm, warm_cache, extra_env=env_w15)
         pkg_c15, cold_bin_15, cold_ms_15 = build_clean_oracle("15", "15.0")
-        if sha256_file(pkg_warm / "lib" / "libm09_api_cpp_bridge.a") != sha256_file(
-            pkg_c15 / "lib" / "libm09_api_cpp_bridge.a"
-        ):
+        warm_a_15 = sha256_file(pkg_warm / "lib" / "libm09_api_cpp_bridge.a")
+        clean_a_15 = sha256_file(pkg_c15 / "lib" / "libm09_api_cpp_bridge.a")
+        if warm_a_15 != clean_a_15:
             raise MatrixCheckError("15.0 warm-rebuilt kbind archive differs from clean 15.0 build")
+        tracker.record_aux("archive_sha_parity_15", warm_sha256=warm_a_15, cold_sha256=clean_a_15)
         out1 = h.diff_step(
             tracker,
             step_name="kbind_toggle_14_0_to_15_0",
@@ -2241,18 +2356,21 @@ fn main(io: std::Io) !std::IoError {
             raise MatrixCheckError(
                 f"Expected kbind rebuild when toggling MACOSX_DEPLOYMENT_TARGET 15.0->14.0:\n{kw2.stdout}"
             )
+        tracker.record_aux("kbind_rebuild_14")
         h.must_run(
             [str(h.kova_proved), "check"],
             cwd=pkg_warm,
             env=h.clean_env({**env_w14, "XDG_CACHE_HOME": str(warm_cache)}),
             label="kova_proved check warm (14.0 back)",
         )
+        tracker.record_aux("warm_check_14b")
         bw2 = h.build_warm(pkg_warm, warm_cache, extra_env=env_w14)
         pkg_c14b, cold_bin_14b, cold_ms_14b = build_clean_oracle("14b", "14.0")
-        if sha256_file(pkg_warm / "lib" / "libm09_api_cpp_bridge.a") != sha256_file(
-            pkg_c14b / "lib" / "libm09_api_cpp_bridge.a"
-        ):
+        warm_a_14b = sha256_file(pkg_warm / "lib" / "libm09_api_cpp_bridge.a")
+        clean_a_14b = sha256_file(pkg_c14b / "lib" / "libm09_api_cpp_bridge.a")
+        if warm_a_14b != clean_a_14b:
             raise MatrixCheckError("14.0 toggled-back kbind archive differs from clean 14.0 build")
+        tracker.record_aux("archive_sha_parity_14b", warm_sha256=warm_a_14b, cold_sha256=clean_a_14b)
         h.diff_step(
             tracker,
             step_name="kbind_toggle_15_0_to_14_0",
@@ -2322,7 +2440,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
 
         warm_bin = pkg / "kova-out" / "release" / "m10_app"
 
-        # Step 0: Uncertified baseline -> normal prints val=42, overflow traps (non-zero)
+        # Step 0: Uncertified baseline -> normal prints val=42, overflow panics at checked_inc.
         w0 = h.build_warm(pkg, warm_cache)
         c0_dir = base / "cold_0"
         c0 = h.build_cold(pkg, cold_cache, c0_dir)
@@ -2345,11 +2463,11 @@ fn main(args: []String, io: std::Io) !std::IoError {
             run_args=["overflow"],
             warm_build_ms=0.0,
             cold_build_ms=0.0,
-            expect_nonzero=True,
+            expected_rc=M10_OVERFLOW_RC,
+            expected_stdout="",
+            expected_stderr=M10_OVERFLOW_STDERR,
         )
-        noop = h.verify_noop_v3_hit(pkg, warm_bin, warm_cache)
-        tracker.noop_hit = noop
-        tracker.warm_noop_ms = noop.latency_ms
+        h.track_noop(tracker, "baseline_noop", pkg, warm_bin, warm_cache, primary=True)
 
         # Step 1: 1-byte tamper in-place preserving exact size & mtime -> MUST invalidate and restore
         st_orig = os.stat(warm_bin)
@@ -2359,11 +2477,13 @@ fn main(args: []String, io: std::Io) !std::IoError {
         os.utime(warm_bin, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
         if sha256_file(warm_bin) == valid_uncert_sha:
             raise MatrixCheckError("Tamper setup did not change binary SHA-256")
+        tracker.record_aux("output_change_setup")
         w1 = h.build_warm(pkg, warm_cache)
         c1_dir = base / "cold_1"
         c1 = h.build_cold(pkg, cold_cache, c1_dir)
         if sha256_file(warm_bin) != valid_uncert_sha:
             raise MatrixCheckError("1-byte tampered output binary was not restored to exact valid SHA-256")
+        tracker.record_aux("output_changed_sha_restored", binary_sha256=valid_uncert_sha)
         h.diff_step(
             tracker,
             step_name="output_tamper_1byte_restored",
@@ -2382,6 +2502,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
         c2 = h.build_cold(pkg, cold_cache, c2_dir)
         if sha256_file(warm_bin) != valid_uncert_sha:
             raise MatrixCheckError("Deleted output binary was not restored to exact valid SHA-256")
+        tracker.record_aux("output_deleted_sha_restored", binary_sha256=valid_uncert_sha)
         h.diff_step(
             tracker,
             step_name="output_deleted_restored",
@@ -2415,7 +2536,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
             expect_rebuild=True,
         )
         # Verify unchanged warm no-op ALSO hits v3 when valid cert stays unchanged
-        h.verify_noop_v3_hit(pkg, warm_bin, warm_cache, extra_env=env_cert)
+        h.track_noop(tracker, "certified_noop", pkg, warm_bin, warm_cache, extra_env=env_cert)
 
         # Step 4: Modify KOVA_PROVED_CERT content (downgrade header v4 -> v3) -> MUST fail closed & restore check
         ino4 = file_inode(warm_bin)
@@ -2431,7 +2552,9 @@ fn main(args: []String, io: std::Io) !std::IoError {
             run_args=["overflow"],
             warm_build_ms=w4.duration_ms,
             cold_build_ms=c4.duration_ms,
-            expect_nonzero=True,
+            expected_rc=M10_OVERFLOW_RC,
+            expected_stdout="",
+            expected_stderr=M10_OVERFLOW_STDERR,
             prev_outcome=ov3,
             expect_change=True,
             prev_inode=ino4,
@@ -2444,6 +2567,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
         check_elided = h.run_binary(warm_bin, ["overflow"])
         if check_elided.returncode != 0:
             raise MatrixCheckError("Expected elided overflow after restoring valid cert")
+        tracker.record_aux("cert_restored_control")
         ino5 = file_inode(warm_bin)
         w5 = h.build_warm(pkg, warm_cache, extra_env={"KOVA_PROVED_CERT": None})
         c5_dir = base / "cold_5"
@@ -2456,7 +2580,9 @@ fn main(args: []String, io: std::Io) !std::IoError {
             run_args=["overflow"],
             warm_build_ms=w5.duration_ms,
             cold_build_ms=c5.duration_ms,
-            expect_nonzero=True,
+            expected_rc=M10_OVERFLOW_RC,
+            expected_stdout="",
+            expected_stderr=M10_OVERFLOW_STDERR,
             prev_outcome=(check_elided.returncode, check_elided.stdout),
             expect_change=True,
             prev_inode=ino5,
@@ -2537,6 +2663,132 @@ MATRIX_CASES: list[tuple[str, str, str, str, Callable[[MatrixHarness, CaseTracke
         case_m10_cert_and_output_tamper,
     ),
 ]
+
+# The required inventory is independent of observed runtime records.  In
+# particular, deleting a later mutation (or a dead-strip/no-op validation)
+# must not silently lower the expected count of a passing case.
+CASE_VALIDATIONS: dict[str, tuple[str, ...]] = {
+    "M01_noop_hit_c_objc": (
+        "step:baseline_c_objc", "aux:baseline_noop",
+        "step:mutated_c_objc_headers", "aux:post_mutation_noop",
+    ),
+    "M02_optional_header_create_remove_shadow": (
+        "step:baseline_unshadowed", "aux:baseline_noop",
+        "step:shadow_angled_cpath_hi", "step:shadow_quoted_local_dir",
+        "step:remove_shadowing_headers",
+    ),
+    "M03_c_vs_objc_include_paths": (
+        "step:baseline_split_include_paths", "aux:baseline_noop",
+        "step:edit_objc_include_path_only", "step:edit_c_include_path_only",
+    ),
+    "M04_directive_splicing_and_timestamp": (
+        "step:spliced_and_ws_import_baseline", "aux:spliced_import_noop",
+        "step:edit_whitespace_import_header",
+        "step:edit_line_spliced_hash_newline_import",
+        "step:edit_line_spliced_keyword_import",
+        "aux:has_include_absent_no_stamp", "step:has_include_absent",
+        "aux:has_include_created_no_stamp", "step:has_include_created",
+        "aux:has_include_removed_no_stamp", "step:has_include_removed",
+        "aux:timestamp_initial_no_stamp", "step:timestamp_initial_mtime",
+        "aux:timestamp_touched_no_stamp", "step:timestamp_touched_mtime",
+    ),
+    "M05_mixed_c_objc_archive_lazy_c": (
+        "step:mixed_archive_explicit_v1", "aux:dead_strip_category_tu",
+        "aux:baseline_noop", "step:mixed_archive_mutated_category_v2",
+        "step:mixed_archive_auto_mode_local_edit",
+    ),
+    "M06_unrelated_objc_archive_isolation": (
+        "step:scoped_objc_isolation_baseline", "aux:baseline_noop",
+        "step:mutate_catlib_category", "step:mutate_unrelated_other_objc_dup",
+    ),
+    "M07_split_and_joined_linker_flags_dylib_first": (
+        "step:same_dir_dylib_first_baseline", "aux:baseline_noop",
+        "step:joined_wl_L_static_first", "step:joined_wl_L_search_dylibs_first",
+        "step:split_xlinker_L_static_first", "step:split_xlinker_L_search_dylibs_first",
+        "step:comma_wl_L_static_first", "step:comma_wl_L_search_dylibs_first",
+    ),
+    "M08_wrapper_cc_forward_and_inverse": (
+        "step:wrapper_forward_dylib_wins", "aux:forward_wrapper_cache_policy",
+        "step:wrapper_inverse_objc_static_category",
+        "step:wrapper_inplace_before_edit_dylib", "aux:mutable_wrapper_before_edit_noop",
+        "step:wrapper_inplace_after_edit_static_category",
+        "step:wrapper_environment_only_static_baseline", "aux:environment_only_baseline_noop",
+        "step:wrapper_environment_only_dylib_wins",
+    ),
+    "M09_kbind_deployment_target_and_objc_categories": (
+        "aux:kbind_initial_build_14", "aux:kbind_manifest_objc_libs", "aux:kbind_unchanged_cache_hit",
+        "aux:warm_check_14a", "aux:clean_check_14a", "aux:archive_sha_parity_14a",
+        "step:kbind_target_14_0_baseline", "aux:kbind_dead_strip", "aux:baseline_noop",
+        "aux:kbind_rebuild_15", "aux:warm_check_15", "aux:clean_check_15",
+        "aux:archive_sha_parity_15", "step:kbind_toggle_14_0_to_15_0",
+        "aux:kbind_rebuild_14", "aux:warm_check_14b", "aux:clean_check_14b",
+        "aux:archive_sha_parity_14b", "step:kbind_toggle_15_0_to_14_0",
+    ),
+    "M10_cert_and_output_tamper": (
+        "step:uncertified_normal", "step:uncertified_overflow_traps", "aux:baseline_noop",
+        "aux:output_change_setup", "aux:output_changed_sha_restored",
+        "step:output_tamper_1byte_restored", "aux:output_deleted_sha_restored",
+        "step:output_deleted_restored", "step:cert_valid_elides_overflow",
+        "aux:certified_noop", "step:cert_modified_invalid_restores_trap",
+        "aux:cert_restored_control", "step:cert_unset_restores_trap",
+    ),
+}
+
+
+def validate_case_inventory(
+    case_id: str, validations: list[dict[str, Any]], steps: list[dict[str, Any]]
+) -> None:
+    expected = CASE_VALIDATIONS[case_id]
+    actual = tuple(v.get("id") for v in validations)
+    if actual != expected:
+        raise MatrixCheckError(
+            f"[{case_id}] validation inventory mismatch: expected {expected!r}, got {actual!r}"
+        )
+    if any(v.get("ok") is not True for v in validations):
+        raise MatrixCheckError(f"[{case_id}] required validation did not pass")
+    expected_steps = tuple(i.removeprefix("step:") for i in expected if i.startswith("step:"))
+    actual_steps = tuple(s.get("step") for s in steps)
+    if actual_steps != expected_steps or any(s.get("ok") is not True for s in steps):
+        raise MatrixCheckError(f"[{case_id}] differential step records do not match passed inventory")
+
+
+def validate_case_report(case: dict[str, Any]) -> None:
+    """Recheck the report against the static inventory, not its own denominator."""
+    case_id = case["id"]
+    expected = CASE_VALIDATIONS[case_id]
+    if (
+        case.get("status") != "pass"
+        or case.get("required_validations") != list(expected)
+        or case.get("expected_cases") != len(expected)
+        or case.get("actual_cases") != len(expected)
+    ):
+        raise MatrixCheckError(f"[{case_id}] reported validation inventory/count mismatch")
+    validate_case_inventory(case_id, case["validations"], case["steps"])
+    if (
+        case.get("requires_artifact") is not True
+        or case.get("artifact_sha256") != artifact_receipt_digest(case["steps"])
+    ):
+        raise MatrixCheckError(f"[{case_id}] reported artifact receipt mismatch")
+
+
+def artifact_receipt_digest(steps: list[dict[str, Any]]) -> str:
+    """Canonical identity of the actual executables observed at each step."""
+    records = []
+    for step in steps:
+        warm = step.get("warm_artifact_sha256")
+        cold = step.get("cold_artifact_sha256")
+        ref = step.get("ref_artifact_sha256")
+        if not valid_sha256(warm) or not valid_sha256(cold):
+            raise MatrixCheckError(f"missing executable digest for {step.get('step')!r}")
+        if (step.get("ref_rc") is not None and not valid_sha256(ref)) or (
+            step.get("ref_rc") is None and ref is not None
+        ):
+            raise MatrixCheckError(f"missing or unexpected reference digest for {step.get('step')!r}")
+        records.append([step["step"], warm, cold, ref])
+    if not records:
+        raise MatrixCheckError("empty artifact receipt")
+    data = json.dumps(records, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(b"kova-matrix-artifact-receipt-v1\0" + data).hexdigest()
 
 
 def detect_clang_version() -> str:
@@ -2621,6 +2873,203 @@ def compute_matrix_source_digest(script_path: Path, kbind_path: Path) -> str:
     return h.hexdigest()
 
 
+def digest_paths(root: Path, paths: list[Path]) -> str:
+    """Content identity for named inputs (not mtimes or a version string)."""
+    h = hashlib.sha256(b"kova-matrix-input-files-v1\0")
+    for path in sorted(paths, key=lambda p: p.relative_to(root).as_posix()):
+        rel = path.relative_to(root).as_posix().encode("utf-8")
+        if not path.is_file():
+            raise MatrixCheckError(f"required input missing: {path}")
+        h.update(rel + b"\0" + sha256_file(path).encode("ascii") + b"\0")
+    return h.hexdigest()
+
+
+def tree_identity(root: Path) -> dict[str, str]:
+    root = root.resolve(strict=True)
+    if not root.is_dir():
+        raise MatrixCheckError(f"expected source/runtime directory: {root}")
+    files = []
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            # Do not silently omit linked directory contents or claim a
+            # complete closure for an unmodeled source/runtime layout.
+            raise MatrixCheckError(f"linked tree input is not supported by the receipt: {path}")
+        if path.is_file():
+            files.append(path)
+    return {"path": str(root), "sha256": digest_paths(root, files)}
+
+
+def executable_identity(path: Path) -> dict[str, Any]:
+    real = path.resolve(strict=True)
+    runtime = real.parent / "kova-runtime"
+    return {
+        "path": str(real),
+        "sha256": sha256_file(real),
+        "runtime": tree_identity(runtime) if runtime.is_dir() else None,
+    }
+
+
+def repo_compiler_inputs_digest(repo: Path) -> str:
+    # These are the repository-side inputs to build_fork.sh; the separately
+    # supplied pinned compiler checkout and bootstrap/runtime are captured in
+    # the actual build receipt as external build inputs.
+    inputs = [
+        repo / "kova_fork/build_fork.sh",
+        repo / "kova_fork/cmd/kova_proved/main.kova",
+        repo / "kova_fork/patches/stage4_proved_m3max.patch",
+        repo / "vendor/cread/macos-arm64/kova_cread.h",
+        repo / "vendor/cread/macos-arm64/libkova_cread.a",
+    ]
+    return digest_paths(repo, inputs)
+
+
+def host_tools_identity() -> dict[str, dict[str, str]]:
+    tools = {}
+    for name in ("clang", "libtool", "nm"):
+        found = shutil.which(name)
+        if not found:
+            raise MatrixCheckError(f"required host tool unavailable: {name}")
+        path = Path(found).resolve(strict=True)
+        tools[name] = {"path": str(path), "sha256": sha256_file(path)}
+    python = Path(sys.executable).resolve(strict=True)
+    tools["python"] = {"path": str(python), "sha256": sha256_file(python)}
+    return tools
+
+
+def capture_matrix_identity(script: Path, harness: MatrixHarness) -> dict[str, Any]:
+    repo = script.parent.parent
+    sha, dirty = collect_git_state(repo)
+    return {
+        "git_sha": sha,
+        "dirty": dirty,
+        "source_digest": compute_matrix_source_digest(script, harness.kbind),
+        "repo_compiler_inputs_sha256": repo_compiler_inputs_digest(repo),
+        "compiler": executable_identity(harness.kova_proved),
+        "kbind": {"path": str(harness.kbind), "sha256": sha256_file(harness.kbind)},
+        "host_tools": host_tools_identity(),
+    }
+
+
+def load_build_receipt(path: Path, identity: dict[str, Any]) -> dict[str, Any]:
+    """Verify a local successful-build record against the actual selected output.
+
+    This is a local provenance receipt, not a cryptographic attestation of an
+    arbitrary third-party builder.  Use the opt-in producer below, not a
+    hand-authored installed-binary digest masquerading as a fresh build.
+    """
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(receipt, dict) or receipt.get("schema") != BUILD_RECEIPT_SCHEMA:
+        raise MatrixCheckError("unsupported compiler build receipt schema")
+    before = receipt.get("inputs_before")
+    after = receipt.get("inputs_after")
+    result = receipt.get("build_result")
+    if not isinstance(before, dict) or before != after:
+        raise MatrixCheckError("compiler build receipt lacks matching pre/post build inputs")
+    if (
+        not isinstance(result, dict)
+        or type(result.get("returncode")) is not int
+        or result["returncode"] != 0
+        or result.get("command") != ["bash", "kova_fork/build_fork.sh"]
+        or not isinstance(before.get("compiler_source"), dict)
+        or not isinstance(before.get("bootstrap"), dict)
+        or not isinstance(before.get("host_tools"), dict)
+    ):
+        raise MatrixCheckError("compiler build receipt is missing successful build/input evidence")
+    for label in ("compiler_source", "bootstrap"):
+        obj = before[label]
+        digest = obj.get("sha256")
+        if not isinstance(obj.get("path"), str) or not valid_sha256(digest):
+            raise MatrixCheckError(f"compiler build receipt lacks {label} identity")
+    runtime = before["bootstrap"].get("runtime")
+    if not isinstance(runtime, dict) or not valid_sha256(runtime.get("sha256")):
+        raise MatrixCheckError("compiler build receipt lacks bootstrap runtime identity")
+    if (
+        identity["dirty"] is not False
+        or before.get("dirty") is not False
+        or before.get("git_sha") != identity["git_sha"]
+        or before.get("repo_compiler_inputs_sha256") != identity["repo_compiler_inputs_sha256"]
+        or identity["git_sha"] == "0" * 40
+    ):
+        raise MatrixCheckError("compiler build receipt does not bind to this clean source snapshot")
+    if (
+        receipt.get("compiler") != identity["compiler"]
+        or identity["compiler"].get("runtime") is None
+    ):
+        raise MatrixCheckError("compiler build receipt does not match selected compiler/runtime bytes")
+    return receipt
+
+
+def valid_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def produce_build_receipt(args: argparse.Namespace, repo: Path) -> int:
+    """Opt-in: invoke the existing fork builder in an explicitly fresh external directory."""
+    if args.build_work_dir is None or args.build_receipt_out is None:
+        raise MatrixCheckError("receipt production requires --build-work-dir and --build-receipt-out")
+    work = args.build_work_dir.absolute().resolve()
+    out = args.build_receipt_out.absolute().resolve()
+    if work.is_relative_to(repo) or out.is_relative_to(repo) or out.is_relative_to(work):
+        raise MatrixCheckError("receipt and fresh build directory must be outside the source checkout")
+    if work.exists() or out.exists():
+        raise MatrixCheckError("refusing to overwrite an existing build directory or receipt")
+    source_arg = args.compiler_source or os.environ.get("KOVA_COMPILER_SRC")
+    if not source_arg:
+        raise MatrixCheckError("receipt production requires --compiler-source or KOVA_COMPILER_SRC")
+    source = Path(source_arg).resolve(strict=True)
+    bootstrap_arg = os.environ.get("KOVA_BIN") or shutil.which("kova")
+    if not bootstrap_arg:
+        raise MatrixCheckError("receipt production requires installed KOVA_BIN")
+    bootstrap = Path(bootstrap_arg).resolve(strict=True)
+    if work.is_relative_to(source) or out.is_relative_to(source):
+        raise MatrixCheckError("receipt output must not modify the pinned upstream source")
+    bootstrap_runtime = (bootstrap.parent / "kova-runtime").resolve(strict=True)
+    if work.is_relative_to(bootstrap_runtime) or out.is_relative_to(bootstrap_runtime):
+        raise MatrixCheckError("receipt output must not modify the bootstrap runtime")
+
+    def build_inputs() -> dict[str, Any]:
+        sha, dirty = collect_git_state(repo)
+        if dirty or sha == "0" * 40:
+            raise MatrixCheckError("compiler build receipt requires a clean Git snapshot")
+        return {
+            "git_sha": sha, "dirty": dirty,
+            "repo_compiler_inputs_sha256": repo_compiler_inputs_digest(repo),
+            "compiler_source": tree_identity(source),
+            "bootstrap": executable_identity(bootstrap),
+            "host_tools": host_tools_identity(),
+        }
+
+    before = build_inputs()
+    work.mkdir(parents=False)
+    env = {
+        **os.environ,
+        "KOVA_WORK_DIR": str(work),
+        "KOVA_COMPILER_SRC": str(source),
+        "KOVA_BIN": str(bootstrap),
+    }
+    command = ["bash", "kova_fork/build_fork.sh"]
+    proc = subprocess.run(command, cwd=repo, env=env)
+    if proc.returncode != 0:
+        raise MatrixCheckError(f"fork build failed (rc={proc.returncode}); no receipt produced")
+    after = build_inputs()
+    if before != after:
+        raise MatrixCheckError("fork build input identity changed during build; no receipt produced")
+    compiler = executable_identity(work / "kova-out/release/kova_proved")
+    if compiler["runtime"] is None:
+        raise MatrixCheckError("built compiler has no adjacent runtime; no receipt produced")
+    receipt = {
+        "schema": BUILD_RECEIPT_SCHEMA,
+        "inputs_before": before,
+        "inputs_after": after,
+        "build_result": {"command": command, "returncode": proc.returncode},
+        "compiler": compiler,
+    }
+    with out.open("x", encoding="utf-8") as fh:
+        fh.write(json.dumps(receipt, indent=2) + "\n")
+    print(f"Built compiler: {compiler['path']}\nLocal build receipt: {out}")
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     script_dir = Path(__file__).resolve().parent
     default_kova = Path(
@@ -2645,6 +3094,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=Path,
         default=default_kbind,
         help=f"Path to kbind.py (default: {default_kbind})",
+    )
+    parser.add_argument(
+        "--compiler-receipt", type=Path,
+        default=os.environ.get("KOVA_PROVED_RECEIPT") or None,
+        help="Local clean-snapshot build receipt; without it compiler behavior is external-tool scoped",
+    )
+    parser.add_argument(
+        "--build-work-dir", type=Path,
+        help="Opt-in receipt production: fresh directory outside the checkout for the existing fork builder",
+    )
+    parser.add_argument(
+        "--build-receipt-out", type=Path,
+        help="Opt-in receipt production: new JSON path outside the checkout and build directory",
+    )
+    parser.add_argument(
+        "--compiler-source", type=Path,
+        help="Pinned upstream compiler source for receipt production (or KOVA_COMPILER_SRC)",
     )
     parser.add_argument(
         "--json",
@@ -2678,6 +3144,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    script_path = Path(__file__).resolve()
+    repo_root = script_path.parent.parent
+
+    if args.build_work_dir is not None or args.build_receipt_out is not None:
+        if args.list or args.case or args.evidence_out or args.json or args.compiler_receipt:
+            raise MatrixCheckError("receipt production is a separate build command, not a matrix run")
+        return produce_build_receipt(args, repo_root)
 
     if args.list:
         for cid, bug_class, desc, _oracle, _fn in MATRIX_CASES:
@@ -2695,6 +3168,22 @@ def main(argv: list[str]) -> int:
         selected = list(MATRIX_CASES)
 
     harness = MatrixHarness(args.kova_proved, args.kbind)
+    before = capture_matrix_identity(script_path, harness)
+    # Confirm the digest used by the run corresponds to the captured inputs.
+    if (
+        before["compiler"]["sha256"] != harness.kova_proved_sha256
+        or before["kbind"]["sha256"] != harness.kbind_sha256
+    ):
+        raise MatrixCheckError("selected tools changed before the matrix started")
+    receipt = None
+    receipt_path = args.compiler_receipt.resolve(strict=True) if args.compiler_receipt else None
+    receipt_sha = sha256_file(receipt_path) if receipt_path else None
+    if receipt_path is not None:
+        receipt = load_build_receipt(receipt_path, before)
+        if sha256_file(receipt_path) != receipt_sha:
+            raise MatrixCheckError("compiler build receipt changed before the matrix started")
+    kova_ver = probe_kova_version(harness.kova_proved, harness.kova_proved_sha256)
+    clang_ver = detect_clang_version()
 
     t_all = time.perf_counter()
     case_reports: list[dict[str, Any]] = []
@@ -2707,8 +3196,12 @@ def main(argv: list[str]) -> int:
         t_case = time.perf_counter()
         status = "pass"
         err_msg: str | None = None
+        artifact_sha: str | None = None
         try:
             fn(harness, tracker)
+            step_dicts = [s.to_dict() for s in tracker.steps]
+            validate_case_inventory(cid, tracker.validations, step_dicts)
+            artifact_sha = artifact_receipt_digest(step_dicts)
             passed += 1
         except Exception as exc:
             status = "fail"
@@ -2719,23 +3212,24 @@ def main(argv: list[str]) -> int:
         if tracker.warm_noop_ms is not None:
             noop_latencies.append(tracker.warm_noop_ms)
 
-        ok_steps = sum(1 for s in tracker.steps if s.ok)
-        exp_steps = max(1, len(tracker.steps))
-        if status == "fail" and ok_steps >= exp_steps:
-            exp_steps = ok_steps + 1
+        expected = CASE_VALIDATIONS[cid]
+        # A duplicate/unexpected record never increases passed coverage; the
+        # exact ordered inventory above separately rejects such a case.
+        completed = {v["id"] for v in tracker.validations if v["ok"] is True}
+        actual = sum(1 for i in expected if i in completed)
 
         case_reports.append(
             {
                 "id": cid,
                 "status": status,
                 "duration_ms": case_ms,
-                "expected_cases": exp_steps,
-                "actual_cases": ok_steps,
+                "expected_cases": len(expected),
+                "actual_cases": actual,
                 "oracle": oracle,
                 "requires_binary": True,
-                "requires_artifact": False,
+                "requires_artifact": True,
                 "binary_sha256": harness.kova_proved_sha256,
-                "artifact_sha256": None,
+                "artifact_sha256": artifact_sha,
                 "diagnostics": [] if err_msg is None else [err_msg],
                 "bug_class": bug_class,
                 "description": desc,
@@ -2744,6 +3238,8 @@ def main(argv: list[str]) -> int:
                 "warm_noop_ms": tracker.warm_noop_ms,
                 "noop_hit": tracker.noop_hit.to_dict() if tracker.noop_hit is not None else None,
                 "steps": [s.to_dict() for s in tracker.steps],
+                "required_validations": list(expected),
+                "validations": tracker.validations,
                 "error": err_msg,
             }
         )
@@ -2764,7 +3260,19 @@ def main(argv: list[str]) -> int:
             break
 
     total_ms = round((time.perf_counter() - t_all) * 1000.0, 3)
-    overall_status = "pass" if failed == 0 and passed == len(selected) else "fail"
+    provenance_error = None
+    try:
+        after = capture_matrix_identity(script_path, harness)
+        if after != before:
+            provenance_error = "matrix input/tool identity changed during the run"
+        elif receipt_path is not None and sha256_file(receipt_path) != receipt_sha:
+            provenance_error = "compiler build receipt changed during the run"
+    except Exception as exc:
+        after = None
+        provenance_error = f"could not recapture matrix input/tool identity: {exc}"
+    overall_status = (
+        "pass" if failed == 0 and passed == len(selected) and provenance_error is None else "fail"
+    )
     primary_noop_ms = (
         case_reports[0]["warm_noop_ms"]
         if case_reports and case_reports[0]["id"] == "M01_noop_hit_c_objc"
@@ -2775,11 +3283,6 @@ def main(argv: list[str]) -> int:
         round(sum(noop_latencies) / len(noop_latencies), 3) if noop_latencies else None
     )
 
-    script_path = Path(__file__).resolve()
-    repo_root = script_path.parent.parent
-    git_sha, git_dirty = collect_git_state(repo_root)
-    kova_ver = probe_kova_version(harness.kova_proved, harness.kova_proved_sha256)
-    clang_ver = detect_clang_version()
     tool_versions: dict[str, str] = {
         "kova": kova_ver,
         "kova_proved": kova_ver,
@@ -2790,26 +3293,33 @@ def main(argv: list[str]) -> int:
         "kova_proved": harness.kova_proved_sha256,
         "kbind": harness.kbind_sha256,
     }
-    clang_which = shutil.which("clang")
-    if clang_which:
-        clang_path = Path(clang_which).resolve()
-        if clang_path.is_file():
-            tool_versions["clang"] = clang_ver
-            tool_digests["clang"] = sha256_file(clang_path)
+    tool_paths = {
+        "kova": str(harness.kova_proved),
+        "kova_proved": str(harness.kova_proved),
+        "kbind": str(harness.kbind),
+    }
+    for name, tool in before["host_tools"].items():
+        tool_paths[name] = tool["path"]
+        tool_digests[name] = tool["sha256"]
+        tool_versions[name] = clang_ver if name == "clang" else (
+            platform.python_version() if name == "python" else f"{name}-sha256:{tool['sha256'][:12]}"
+        )
 
     evidence: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "mode": "assurance",
-        "git_sha": git_sha,
-        "dirty": git_dirty,
-        "source_digest": compute_matrix_source_digest(script_path, harness.kbind),
+        "git_sha": before["git_sha"],
+        "dirty": before["dirty"],
+        "source_digest": before["source_digest"],
         "target": detect_target(),
         "tool_versions": tool_versions,
         "tool_digests": tool_digests,
+        "tool_paths": tool_paths,
         "required_checks": [c[0] for c in selected],
         "checks": case_reports,
         "overall_status": overall_status,
         "pillar": "pillar4_warm_cold_matrix",
+        "cache_policy": "deliberate-warm-and-no-cache-comparison",
         "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         ),
@@ -2817,6 +3327,21 @@ def main(argv: list[str]) -> int:
         "kova_proved_sha256": harness.kova_proved_sha256,
         "kbind_path": str(harness.kbind),
         "kbind_sha256": harness.kbind_sha256,
+        "tool_provenance": {
+            "scope": "snapshot-bound" if receipt is not None else "external-tool",
+            "scope_note": (
+                "Local successful-build receipt matched the selected compiler/runtime and clean snapshot."
+                if receipt is not None else
+                "Observed behavior of the exact selected compiler; no assertion it was built from this Git revision."
+            ),
+            "identity_before": before,
+            "identity_after": after,
+            "identities_match": provenance_error is None,
+            "build_receipt": receipt,
+            "receipt_path": str(receipt_path) if receipt_path else None,
+            "receipt_sha256": receipt_sha,
+            "error": provenance_error,
+        },
         "host": {
             "platform": sys.platform,
             "machine": platform.machine(),

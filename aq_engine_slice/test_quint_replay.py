@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Assurance Layer Pillar 3: Real SQLite + Real Local Daemon Quint Trace Replay.
 
-Executes deterministic seeded multi-step traces (matching `specs/aq_engine_queue.qnt`
-transitions across multiple seeds) directly against the compiled `aq_engine_slice` v4
-binary, isolated temporary SQLite WAL databases, inert local mock-CLI scripts, and
-real loopback HTTP/SSE sockets.
+Runs isolated SQLite/WAL + local daemon tests (only inert mock-CLI scripts and
+loopback HTTP/SSE) and a separate, actual Quint-exported deterministic trace.
+The randomized Python reference test is an independently authored scenario, NOT
+an exported Quint trace. Handwritten B–E scenarios check explicit landmarks.
+Scenario F imports an ITF trace from the same model's executable subset and
+compares expected/observed projected state after every transition. Neither
+bounded simulation nor the executable subset proves arbitrary daemon behavior.
 
-Cross-checks an independent in-memory reference model at EVERY step against real
-SQLite rows (`agent_queue`, `turns`, `journal_events`), HTTP responses, and live SSE:
+Scenarios:
   - Scenario A: Randomized multi-seed trace replay (`enqueue` with duplicate `source_id`,
     `/turns` + `/queue` cross-dedup, steer vs FIFO drain, `cancel` valid 200 / wrong-agent
     404 / running & terminal 409, live SSE strict ascending `seq` matching journal `1..N`).
@@ -21,11 +23,16 @@ SQLite rows (`agent_queue`, `turns`, `journal_events`), HTTP responses, and live
     replay_incomplete` verifying `resume_after_seq` NEVER skips undelivered events.
   - Scenario E: Pre-exec failure (`queue_failed` permanent + `queue_retry_scheduled`
     transient 429 + wrong-agent 404 preserving retry timer) full 16-field payload check.
+  - Scenario F: Actual Quint-exported trace of 20 deterministic transitions,
+    including child/daemon crash, restart, pause/resume and permanent pre-exec refusal.
+    SQLite rollback injection, arbitrary migration histories and the known R7/R8
+    residuals are outside the executable model replay's current coverage.
 """
 
 from __future__ import annotations
 
 import argparse
+import codecs
 import dataclasses
 import datetime
 import hashlib
@@ -223,7 +230,8 @@ class LiveSseSubscriber:
             self._ready.set()
 
             sock.settimeout(0.15)
-            text_buf = rest.decode("utf-8", errors="replace")
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            text_buf = decoder.decode(rest)
             while not self._stop.is_set():
                 while "\n\n" in text_buf:
                     raw_block, _, text_buf = text_buf.partition("\n\n")
@@ -239,7 +247,7 @@ class LiveSseSubscriber:
                     break
                 if not chunk:
                     break
-                text_buf += chunk.decode("utf-8", errors="replace")
+                text_buf += decoder.decode(chunk)
         except Exception as exc:
             self.error = exc
             self._ready.set()
@@ -352,6 +360,20 @@ def stop_daemon_clean(proc: subprocess.Popen[str]) -> None:
     assert "runtime error:" not in err, err
 
 
+def stop_failed_fixture(proc: subprocess.Popen[str], gate_dir: Path | None = None) -> None:
+    # Release only this fixture's inert mock children, then let its daemon clean
+    # up its own process tree. Fall back to killing just the fixture Popen PID.
+    if gate_dir is not None and gate_dir.is_dir():
+        (gate_dir / "release_all").write_text("go\n", encoding="utf-8")
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=5)
+
+
 def count_open_fds(pid: int) -> int:
     out = subprocess.check_output(
         ["lsof", "-n", "-P", "-a", "-p", str(pid), "-F", "f"],
@@ -445,13 +467,88 @@ def query_sqlite_snapshot(db_path: Path) -> dict[str, Any]:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
+        # A read-only connection does not begin a transaction on SELECT by default.
+        # Pin one WAL snapshot for ALL component reads.
+        conn.execute("BEGIN")
         q_rows = [dict(r) for r in conn.execute("SELECT * FROM agent_queue ORDER BY seq ASC").fetchall()]
         t_rows = [dict(r) for r in conn.execute("SELECT * FROM turns ORDER BY started_at_ms ASC, id ASC").fetchall()]
         j_rows = [dict(r) for r in conn.execute("SELECT seq, event_type, payload_json, created_at_ms FROM journal_events ORDER BY seq ASC").fetchall()]
         meta = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM schema_meta").fetchall()}
+        conn.rollback()  # release the read snapshot; no writes
         return {"queue": q_rows, "turns": t_rows, "journal": j_rows, "meta": meta}
     finally:
         conn.close()
+
+
+# Journal rows have distinct queue and turn snapshots. Match immutable row fields
+# across historical events, then match the latest applicable transition to the
+# current status rather than expecting an old snapshot to equal a newer row.
+QUEUE_EVENT_STATUS = {
+    "queue_enqueued": "queued", "queue_cancelled": "cancelled",
+    "queue_paused": "paused", "queue_resumed": "queued",
+    "queue_retry_scheduled": "queued", "queue_failed": "failed",
+}
+TURN_QUEUE_STATUS = {
+    "starting": "running", "running": "running", "completed": "completed",
+    "failed": "failed", "unknown_outcome": "unknown_outcome",
+    "budget_exceeded": "failed", "timed_out": "failed", "cancelled": "cancelled",
+}
+ACTIVE_STATES = {"starting", "running"}
+TERMINAL_TURN_STATES = set(TURN_QUEUE_STATUS) - ACTIVE_STATES
+QUEUE_IMMUTABLE_FIELDS = ("id", "agent_id", "source_id", "seq", "text", "delivery", "priority", "created_at_ms")
+TURN_IMMUTABLE_FIELDS = ("id", "agent_id", "source_id", "queue_item_id", "project_id", "execution_id", "prompt", "command_redacted", "cwd_rel", "started_at_ms")
+QUEUE_EVENT_FIELDS = EXPECTED_QUEUE_EVENT_16_FIELDS - {"queue_id"}
+TURN_EVENT_FIELDS = frozenset(TURN_IMMUTABLE_FIELDS) | {"state", "assistant_text", "summary", "input_tokens", "output_tokens", "cost_cents", "spend_units", "spend_partial", "budget_cents", "finished_at_ms"}
+
+
+def parse_json_record(text: str, where: str) -> dict[str, Any]:
+    try:
+        obj = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        raise AssertionError(f"{where}: malformed JSON") from exc
+    assert isinstance(obj, dict), f"{where}: expected object payload, got {type(obj).__name__}"
+    return obj
+
+
+def sse_durable_ids(events: list[dict[str, Any]], base: int) -> list[int]:
+    ids: list[int] = []
+    for ev in events:
+        if ev["event"] == "status":
+            continue
+        # All non-status events in the live subscription are durable.
+        assert ev["id"] is not None, f"live event without durable id: {ev}"
+        seq = int(ev["id"])
+        assert seq > base, f"live event at/before subscribed cursor {base}: {ev}"
+        ids.append(seq)
+    return ids
+
+
+def query_live_snapshot(
+    db_path: Path, sse: LiveSseSubscriber, base: int,
+    *, caught_up: bool, timeout: float = 6.0,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Capture SSE prefix *before* one consistent SQLite read transaction.
+
+    Durable frames are emitted after commit. Capturing the stream first avoids
+    comparing later frames to an earlier DB snapshot. At a settled checkpoint,
+    poll to a precise common sequence boundary rather than a fixed sleep.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if sse.error is not None:
+            raise sse.error
+        events = sse.snapshot_events()
+        snap = query_sqlite_snapshot(db_path)
+        hi = snap["journal"][-1]["seq"] if snap["journal"] else 0
+        ids = sse_durable_ids(events, base)
+        if not caught_up or (ids[-1] if ids else base) == hi:
+            return snap, events
+        # An event beyond the database's visible high-water mark cannot be
+        # justified by a committed snapshot taken AFTER observing that event.
+        assert not ids or ids[-1] <= hi, f"SSE ahead of durable SQLite high water: {ids[-1]} > {hi}"
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"live SSE did not catch up to sequence {hi}, last={ids[-1] if ids else base}")
+        time.sleep(0.005)
 
 
 def check_all_quint_invariants(
@@ -459,203 +556,202 @@ def check_all_quint_invariants(
     sse_events: list[dict[str, Any]] | None = None,
     sse_base_seq: int = 0,
     require_sse_caught_up: bool = False,
-    legacy_seeded: bool = False,
+    *,
+    legacy_queue_ids: frozenset[str] = frozenset(),
+    legacy_terminal_turn_ids: frozenset[str] = frozenset(),
 ) -> None:
-    """Evaluates all 7 `aq_engine_queue.qnt` invariants directly on real SQLite + SSE state."""
-    q_rows: list[dict[str, Any]] = snap["queue"]
-    t_rows: list[dict[str, Any]] = snap["turns"]
-    j_rows: list[dict[str, Any]] = snap["journal"]
+    """Checks the executable projection of the 7 model properties + richer payload/link consistency.
 
+    Legacy exceptions are *explicit entity IDs* for the synthetic historical
+    fixture's absent event fields/history. They never exempt newly created rows.
+    """
+    q_rows = snap["queue"]
+    t_rows = snap["turns"]
+    j_rows = snap["journal"]
     q_by_id = {r["id"]: r for r in q_rows}
+    t_by_id = {r["id"]: r for r in t_rows}
+    assert len(q_by_id) == len(q_rows) and len(t_by_id) == len(t_rows)
 
-    # 1. inv_no_duplicate_source_id (R2-03)
+    # 1. Unified source IDs and bidirectional typed links.
     seen_q_src: set[tuple[str, str]] = set()
     for q in q_rows:
         key = (q["agent_id"], q["source_id"])
         assert key not in seen_q_src, f"inv_no_duplicate_source_id: dup queue key {key}"
         seen_q_src.add(key)
-
+    linked: dict[str, str] = {}
     seen_t_src: set[tuple[str, str]] = set()
     for t in t_rows:
+        key = (t["agent_id"], t["source_id"])
         if t["source_id"] is not None:
-            key = (t["agent_id"], t["source_id"])
             assert key not in seen_t_src, f"inv_no_duplicate_source_id: dup turn key {key}"
             seen_t_src.add(key)
-            if t["queue_item_id"] is None:
-                assert key not in seen_q_src, (
-                    f"inv_no_duplicate_source_id: direct turn & queue share {key}"
-                )
-            else:
-                assert t["queue_item_id"] in q_by_id, f"orphan turn queue_item_id={t['queue_item_id']}"
-                q = q_by_id[t["queue_item_id"]]
-                assert (q["agent_id"], q["source_id"]) == key, (
-                    f"inv_no_duplicate_source_id: queue/turn mismatch {q} vs {t}"
-                )
+        qid = t["queue_item_id"]
+        if qid is None:
+            if t["source_id"] is not None:
+                assert key not in seen_q_src, f"inv_no_duplicate_source_id: direct turn & queue share {key}"
+            continue
+        assert qid in q_by_id, f"orphan turn queue_item_id={qid}"
+        assert qid not in linked, f"multiple turns linked to queue item {qid}"
+        linked[qid] = t["id"]
+        q = q_by_id[qid]
+        assert (q["agent_id"], q["source_id"]) == key, f"queue/turn source mismatch: {qid}, {t['id']}"
+        assert q["turn_id"] == t["id"], f"queue {qid} does not link back to turn {t['id']}"
+        assert t["state"] in TURN_QUEUE_STATUS, f"invalid turn state {t['state']}"
+        assert q["status"] == TURN_QUEUE_STATUS[t["state"]], (
+            f"queue/turn lifecycle mismatch: {qid} status={q['status']} turn={t['state']}"
+        )
+    for q in q_rows:
+        if q["turn_id"] is not None:
+            assert linked.get(q["id"]) == q["turn_id"], f"queue {q['id']} references absent/mismatched turn"
+        # A pre-exec failed item does not necessarily have a turn. An orphaned
+        # running item reconciled at startup may legitimately be unknown_outcome
+        # without a turn. Running/completed ones may not.
+        if q["status"] in ("running", "completed"):
+            assert q["id"] in linked, f"{q['status']} queue {q['id']} missing corresponding turn"
 
-    # 2. inv_single_active_turn_per_agent
+    # 2. At most one active turn/running queue item per agent.
     active_turns_per_agent: dict[str, int] = {}
     for t in t_rows:
-        if t["state"] in ("starting", "running"):
+        if t["state"] in ACTIVE_STATES:
             active_turns_per_agent[t["agent_id"]] = active_turns_per_agent.get(t["agent_id"], 0) + 1
-            assert active_turns_per_agent[t["agent_id"]] <= 1, (
-                f"inv_single_active_turn_per_agent: >1 active turn for {t['agent_id']}"
-            )
+            assert active_turns_per_agent[t["agent_id"]] <= 1, f">1 active turn for {t['agent_id']}"
     running_q_per_agent: dict[str, int] = {}
     for q in q_rows:
         if q["status"] == "running":
             running_q_per_agent[q["agent_id"]] = running_q_per_agent.get(q["agent_id"], 0) + 1
-            assert running_q_per_agent[q["agent_id"]] <= 1, (
-                f"inv_single_active_turn_per_agent: >1 running queue item for {q['agent_id']}"
-            )
+            assert running_q_per_agent[q["agent_id"]] <= 1, f">1 running queue item for {q['agent_id']}"
 
-    # 3. inv_journal_strictly_monotonic
+    # 3. Monotonic journal and complete object payloads.
     j_seqs = [int(r["seq"]) for r in j_rows]
-    assert j_seqs == list(range(1, len(j_rows) + 1)), (
-        f"inv_journal_strictly_monotonic: expected 1..{len(j_rows)}, got head={j_seqs[:5]} tail={j_seqs[-5:]}"
-    )
-
-    # Parse journal payloads once for transition & ordering checks
+    assert j_seqs == list(range(1, len(j_rows) + 1)), f"journal sequence gap/reorder: {j_seqs[:5]}..{j_seqs[-5:]}"
     j_by_seq: dict[int, tuple[str, dict[str, Any]]] = {}
     item_event_seqs: dict[tuple[str, str], list[int]] = {}
     turn_event_seqs: dict[tuple[str, str], list[int]] = {}
     for r in j_rows:
         seq = int(r["seq"])
         et = r["event_type"]
-        try:
-            pl = json.loads(r["payload_json"])
-        except json.JSONDecodeError:
-            pl = {}
+        pl = parse_json_record(r["payload_json"], f"journal seq={seq} type={et}")
         j_by_seq[seq] = (et, pl)
-        if et in (
-            "queue_enqueued",
-            "queue_cancelled",
-            "queue_paused",
-            "queue_resumed",
-            "queue_retry_scheduled",
-            "queue_failed",
-        ):
-            qid = pl.get("queue_id") or pl.get("id")
-            if qid:
-                item_event_seqs.setdefault((qid, et), []).append(seq)
+        if et in QUEUE_EVENT_STATUS:
+            qid = pl.get("id")
+            assert qid in q_by_id, f"{et} for absent queue item {qid}"
+            q = q_by_id[qid]
+            assert pl.get("agent_id") == q["agent_id"], f"{et} owner mismatch for queue {qid}"
+            partial_legacy = qid in legacy_queue_ids and et == "queue_enqueued"
+            if not partial_legacy:
+                assert QUEUE_EVENT_FIELDS <= pl.keys(), f"{et} missing fields for {qid}: {sorted(QUEUE_EVENT_FIELDS - pl.keys())}"
+                assert pl["status"] == QUEUE_EVENT_STATUS[et], f"{et} state mismatch for {qid}: {pl['status']}"
+            if et in ("queue_paused", "queue_resumed", "queue_retry_scheduled", "queue_failed"):
+                assert pl.get("queue_id") == qid, f"{et} queue_id mismatch for {qid}"
+            for k in QUEUE_IMMUTABLE_FIELDS:
+                if k in pl:
+                    assert pl[k] == q[k], f"{et} {qid} immutable {k} mismatch: {pl[k]!r} != {q[k]!r}"
+            item_event_seqs.setdefault((qid, et), []).append(seq)
         elif et in ("turn_started", "turn_finished"):
             tid = pl.get("id")
-            if tid:
-                turn_event_seqs.setdefault((tid, et), []).append(seq)
-            qid = pl.get("queue_item_id")
-            if qid:
-                item_event_seqs.setdefault((qid, et), []).append(seq)
+            assert tid in t_by_id, f"{et} for absent turn {tid}"
+            t = t_by_id[tid]
+            assert TURN_EVENT_FIELDS <= pl.keys(), f"{et} missing fields for {tid}: {sorted(TURN_EVENT_FIELDS - pl.keys())}"
+            for k in TURN_IMMUTABLE_FIELDS:
+                assert pl[k] == t[k], f"{et} {tid} immutable {k} mismatch"
+            if et == "turn_started":
+                assert pl["state"] == "running", f"{et} wrong state for {tid}"
+            else:
+                assert pl["state"] in TERMINAL_TURN_STATES and pl["state"] == t["state"], f"{et} terminal state mismatch for {tid}"
+                assert pl["finished_at_ms"] == t["finished_at_ms"], f"{et} timestamp mismatch for {tid}"
+            turn_event_seqs.setdefault((tid, et), []).append(seq)
+            if t["queue_item_id"] is not None:
+                item_event_seqs.setdefault((t["queue_item_id"], et), []).append(seq)
 
-    # 4. inv_live_sse_ordered_and_complete (R5-02)
-    for q in q_rows:
-        enq_seqs = item_event_seqs.get((q["id"], "queue_enqueued"), [])
-        ts_seqs = item_event_seqs.get((q["id"], "turn_started"), [])
-        if enq_seqs and ts_seqs:
-            assert enq_seqs[0] < ts_seqs[0], (
-                f"inv_live_sse_ordered_and_complete (R5-02): queue_enqueued ({enq_seqs[0]}) "
-                f"must precede turn_started ({ts_seqs[0]}) for {q['id']}"
-            )
+    # 4. Queue enqueue precedes actual start and live frames match journal data.
     if sse_events is not None:
-        live_durable = [
-            (int(e["id"]), e["event"])
-            for e in sse_events
-            if e["event"] != "status" and e["id"] is not None and int(e["id"]) > sse_base_seq
-        ]
-        live_ids = [p[0] for p in live_durable]
-        expected_prefix = list(range(sse_base_seq + 1, sse_base_seq + 1 + len(live_ids)))
-        assert live_ids == expected_prefix, (
-            f"inv_live_sse_ordered_and_complete: live SSE seq gap/reorder! "
-            f"base={sse_base_seq} got={live_ids[:15]}..{live_ids[-10:]}"
-        )
-        for seq, et in live_durable:
-            assert seq in j_by_seq, f"live SSE seq {seq} missing from SQLite journal_events"
-            assert j_by_seq[seq][0] == et, (
-                f"live SSE seq {seq} type mismatch: sse={et} db={j_by_seq[seq][0]}"
-            )
+        ids = sse_durable_ids(sse_events, sse_base_seq)
+        assert ids == list(range(sse_base_seq + 1, sse_base_seq + 1 + len(ids))), f"live SSE gap/reorder: base={sse_base_seq}, got={ids[:15]}..{ids[-10:]}"
+        for ev in sse_events:
+            if ev["event"] == "status":
+                continue
+            seq = int(ev["id"])
+            assert seq in j_by_seq, f"live SSE seq {seq} absent from SQLite journal"
+            et, pl = j_by_seq[seq]
+            assert ev["event"] == et, f"live SSE seq {seq} type mismatch"
+            assert parse_json_record(ev["data"], f"SSE seq={seq}") == pl, f"live SSE seq {seq} payload mismatch"
         if require_sse_caught_up:
-            assert len(live_ids) == len(j_rows) - sse_base_seq, (
-                f"inv_live_sse_ordered_and_complete: SSE lagging behind journal "
-                f"(sse_count={len(live_ids)} expected={len(j_rows) - sse_base_seq})"
-            )
+            assert len(ids) == len(j_rows) - sse_base_seq, f"SSE lagging behind journal: {len(ids)} vs {len(j_rows) - sse_base_seq}"
 
-    # 5. inv_no_retry_on_unknown_or_terminal (R3-06, R4-06, R4-07)
-    for q in q_rows:
-        st = q["status"]
-        if st in ("unknown_outcome", "completed", "cancelled", "failed", "paused"):
-            assert int(q["retry_after_ms"]) == 0, (
-                f"inv_no_retry_on_unknown_or_terminal: {q['id']} status={st} has retry_after_ms={q['retry_after_ms']}"
-            )
-        if st in ("completed", "cancelled", "unknown_outcome"):
-            assert q["last_error"] == "", (
-                f"inv_no_retry_on_unknown_or_terminal (R4-06): {q['id']} status={st} has last_error={q['last_error']!r}"
-            )
-
-    # 6. inv_paused_never_auto_runs (R4-04, R6-05)
-    for q in q_rows:
-        qid = q["id"]
-        if q["status"] == "paused":
-            for t in t_rows:
-                if t["queue_item_id"] == qid:
-                    assert t["state"] not in ("starting", "running"), (
-                        f"inv_paused_never_auto_runs: paused item {qid} has active turn {t}"
-                    )
-        if q["status"] in ("running", "completed"):
-            p_seqs = item_event_seqs.get((qid, "queue_paused"), [])
-            r_seqs = item_event_seqs.get((qid, "queue_resumed"), [])
-            if p_seqs:
-                assert r_seqs and max(r_seqs) > max(p_seqs), (
-                    f"inv_paused_never_auto_runs: item {qid} status={q['status']} ran without resume "
-                    f"(paused={p_seqs} resumed={r_seqs})"
-                )
-
-    # 7. inv_db_matches_journal_transitions (R4-05, R6-06)
     valid_q = {"queued", "running", "completed", "failed", "unknown_outcome", "cancelled", "paused"}
-    valid_t = {"starting", "running", "completed", "failed", "unknown_outcome", "budget_exceeded", "timed_out", "cancelled"}
     for q in q_rows:
-        qid = q["id"]
-        st = q["status"]
+        qid, st = q["id"], q["status"]
         assert st in valid_q, f"invalid queue status: {st}"
-        if not legacy_seeded:
-            assert item_event_seqs.get((qid, "queue_enqueued"), []), (
-                f"inv_db_matches_journal_transitions: item {qid} missing queue_enqueued"
-            )
+        # 5. Persisted retry state cleared on any terminal or paused queue item.
+        if st in ("unknown_outcome", "completed", "cancelled", "failed", "paused"):
+            assert int(q["retry_after_ms"]) == 0, f"{qid} status={st} has pending retry"
+        if st in ("completed", "cancelled", "unknown_outcome"):
+            assert q["last_error"] == "", f"{qid} status={st} has stale last_error"
+
+        # 6–7. Owner-aware ordered journal lineage, not mere presence of an event.
+        enq = item_event_seqs.get((qid, "queue_enqueued"), [])
+        starts = item_event_seqs.get((qid, "turn_started"), [])
+        finishes = item_event_seqs.get((qid, "turn_finished"), [])
+        pauses = item_event_seqs.get((qid, "queue_paused"), [])
+        resumes = item_event_seqs.get((qid, "queue_resumed"), [])
+        retries = item_event_seqs.get((qid, "queue_retry_scheduled"), [])
+        assert len(enq) == 1, f"queue item {qid} must have exactly one enqueue event"
+        assert all(seq > enq[0] for seq in starts + finishes + pauses + resumes + retries), f"queue {qid} transition before enqueue"
         if st == "paused":
-            p_seqs = item_event_seqs.get((qid, "queue_paused"), [])
-            r_seqs = item_event_seqs.get((qid, "queue_resumed"), [])
-            assert p_seqs, f"inv_db_matches_journal_transitions: paused {qid} missing queue_paused"
-            if r_seqs:
-                assert max(p_seqs) > max(r_seqs), (
-                    f"inv_db_matches_journal_transitions: paused {qid} has resume after pause"
-                )
-        if st == "failed":
-            assert item_event_seqs.get((qid, "queue_failed"), []), (
-                f"inv_db_matches_journal_transitions: failed {qid} missing queue_failed"
-            )
-        if st == "cancelled":
-            assert item_event_seqs.get((qid, "queue_cancelled"), []), (
-                f"inv_db_matches_journal_transitions: cancelled {qid} missing queue_cancelled"
-            )
+            assert pauses and max(pauses) > max(resumes, default=0), f"paused {qid} missing/latest queue_paused"
+        elif st in ("queued", "running", "completed") and pauses:
+            assert max(resumes, default=0) > max(pauses), f"queue {qid} advanced without explicit resume"
+        for start in starts:
+            prior_pause = max((x for x in pauses if x < start), default=0)
+            prior_resume = max((x for x in resumes if x < start), default=0)
+            assert not prior_pause or prior_resume > prior_pause, f"queue {qid} started before explicit resume"
+        if starts and finishes:
+            assert min(finishes) > min(starts), f"queue {qid} finished before starting"
+        if st == "failed" and qid not in linked:
+            assert item_event_seqs.get((qid, "queue_failed")), f"unstarted failed {qid} missing queue_failed"
+        if st == "cancelled" and qid not in linked:
+            assert item_event_seqs.get((qid, "queue_cancelled")), f"unstarted cancelled {qid} missing queue_cancelled"
         if int(q["retry_count"]) > 0:
-            assert item_event_seqs.get((qid, "queue_retry_scheduled"), []), (
-                f"inv_db_matches_journal_transitions: retried {qid} missing queue_retry_scheduled"
-            )
+            assert retries, f"retried {qid} missing queue_retry_scheduled"
+        if st in ("paused", "queued") and qid in linked:
+            raise AssertionError(f"{st} queue item {qid} retains linked turn")
+
+        direct_seqs = [seq for et in QUEUE_EVENT_STATUS for seq in item_event_seqs.get((qid, et), [])]
+        last_seq = max(direct_seqs + starts + finishes)
+        last_kind, last_payload = j_by_seq[last_seq]
+        # A committed starting intent has no turn_started event yet. Reconciliation
+        # of an orphan may mark unknown_outcome without synthesizing a turn.
+        explicit_starting = qid in linked and t_by_id[linked[qid]]["state"] == "starting"
+        reconciled_orphan = st == "unknown_outcome" and qid not in linked
+        legacy_terminal = q.get("turn_id") in legacy_terminal_turn_ids
+        if not explicit_starting and not reconciled_orphan and not legacy_terminal:
+            if last_kind == "turn_started":
+                assert st == "running", f"queue {qid}: latest event turn_started but status={st}"
+            elif last_kind == "turn_finished":
+                assert st == TURN_QUEUE_STATUS[last_payload["state"]], f"queue {qid}: latest turn_finished disagrees with status"
+                assert q["finished_at_ms"] == last_payload["finished_at_ms"], f"queue/turn finish timestamp mismatch for {qid}"
+            else:
+                assert st == QUEUE_EVENT_STATUS[last_kind], f"queue {qid}: latest event {last_kind} but status={st}"
+                # No later linked turn or queue transition superseded this queue
+                # snapshot. Compare the retry/status/link fields as well.
+                for key in QUEUE_EVENT_FIELDS:
+                    if key in last_payload:
+                        assert last_payload[key] == q[key], f"queue {qid}: latest event {last_kind} field {key} mismatch"
 
     for t in t_rows:
-        assert t["state"] in valid_t, f"invalid turn state: {t['state']}"
-        if t["state"] == "running":
-            assert turn_event_seqs.get((t["id"], "turn_started"), []), (
-                f"inv_db_matches_journal_transitions: running turn {t['id']} missing turn_started"
-            )
-        if not legacy_seeded and t["state"] in (
-            "completed",
-            "failed",
-            "unknown_outcome",
-            "budget_exceeded",
-            "timed_out",
-            "cancelled",
-        ):
-            assert turn_event_seqs.get((t["id"], "turn_finished"), []), (
-                f"inv_db_matches_journal_transitions: terminal turn {t['id']} ({t['state']}) missing turn_finished"
-            )
+        tid, st = t["id"], t["state"]
+        assert st in TURN_QUEUE_STATUS, f"invalid turn state {st}"
+        starts = turn_event_seqs.get((tid, "turn_started"), [])
+        finishes = turn_event_seqs.get((tid, "turn_finished"), [])
+        assert len(starts) <= 1 and len(finishes) <= 1, f"duplicate turn lifecycle event for {tid}"
+        if st == "running":
+            assert len(starts) == 1 and not finishes, f"running turn {tid} missing start/has finish"
+        if st == "starting":
+            assert not starts and not finishes, f"starting turn {tid} has terminal/start events"
+        if st in TERMINAL_TURN_STATES and tid not in legacy_terminal_turn_ids:
+            assert len(finishes) == 1, f"terminal turn {tid} ({st}) missing turn_finished"
+        if starts and finishes:
+            assert starts[0] < finishes[0], f"terminal event precedes start for {tid}"
 
 
 @dataclasses.dataclass
@@ -827,6 +923,7 @@ def run_scenario_a_randomized_replay(
     """Scenario A: Multi-seed randomized Quint trace replay against real SQLite + HTTP + SSE."""
     total_steps = 0
     total_inv_checks = 0
+    total_expected_inv_checks = 0
     per_seed: list[dict[str, Any]] = []
     fd_leaks = 0
     zombies = 0
@@ -901,7 +998,8 @@ def run_scenario_a_randomized_replay(
                 try:
                     for step_idx in range(steps_per_seed):
                         active_agents = [a for a in agent_ids if ref.active_turn_for(a) is not None]
-                        idle_agents = [a for a in agent_ids if ref.active_turn_for(a) is None]
+                        idle_agents = [a for a in agent_ids if ref.active_turn_for(a) is None
+                                       and any(ref.has_source(a, src) == (None, None) for src in source_pool)]
                         all_qids = list(ref.queue.keys())
                         queued_qids = [qid for qid, q in ref.queue.items() if q.status == "queued"]
                         non_queued_qids = [qid for qid, q in ref.queue.items() if q.status != "queued"]
@@ -1100,11 +1198,11 @@ def run_scenario_a_randomized_replay(
 
                         # Cross-check Reference Model + ALL 7 Quint Invariants at EVERY step!
                         sse.drain_queued()
-                        snap = query_sqlite_snapshot(db_path)
+                        snap, events = query_live_snapshot(db_path, sse, base_seq, caught_up=False)
                         ref.assert_matches_sqlite(snap)
                         check_all_quint_invariants(
                             snap,
-                            sse_events=sse.snapshot_events(),
+                            sse_events=events,
                             sse_base_seq=base_seq,
                             require_sse_caught_up=False,
                         )
@@ -1112,7 +1210,11 @@ def run_scenario_a_randomized_replay(
                         total_steps += 1
                         total_inv_checks += 1
 
-                    # Drain all remaining active/queued turns cleanly to verify full SSE completeness!
+                    # Independent plan from the reference state, before final drain;
+                    # every still-active turn and queued item must be completed once.
+                    planned_drain = sum(t.state == "running" for t in ref.turns.values()) + sum(q.status == "queued" for q in ref.queue.values())
+                    drain_completed = 0
+                    # Drain all remaining active/queued turns cleanly to verify full SSE completeness.
                     while any(ref.active_turn_for(a) is not None for a in agent_ids):
                         for ag in agent_ids:
                             active_t = ref.active_turn_for(ag)
@@ -1140,18 +1242,27 @@ def run_scenario_a_randomized_replay(
                             else:
                                 ref.apply_turn_complete(tid, None, None)
                             op_counts["turn_complete"] += 1
+                            # Count only after actually checking the reference and the invariants.
+                            snap, events = query_live_snapshot(db_path, sse, base_seq, caught_up=False)
+                            ref.assert_matches_sqlite(snap)
+                            check_all_quint_invariants(snap, events, base_seq)
+                            drain_completed += 1
                             seed_steps += 1
                             total_steps += 1
                             total_inv_checks += 1
 
+                    assert drain_completed == planned_drain, f"planned {planned_drain} final turns, completed {drain_completed}"
+                    assert seed_steps == steps_per_seed + planned_drain
+                    assert sum(count for name, count in op_counts.items() if name != "auto_drains") == seed_steps, "unexecuted random-loop iteration counted as an action"
+                    total_expected_inv_checks += steps_per_seed + planned_drain + 1
                     # Final settled check: live SSE MUST match 100% of SQLite journal_events (base+1..N)!
                     time.sleep(0.05)
                     sse.drain_queued()
-                    final_snap = query_sqlite_snapshot(db_path)
+                    final_snap, events = query_live_snapshot(db_path, sse, base_seq, caught_up=True)
                     ref.assert_matches_sqlite(final_snap)
                     check_all_quint_invariants(
                         final_snap,
-                        sse_events=sse.snapshot_events(),
+                        sse_events=events,
                         sse_base_seq=base_seq,
                         require_sse_caught_up=True,
                     )
@@ -1196,12 +1307,13 @@ def run_scenario_a_randomized_replay(
                 )
             finally:
                 if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    stop_failed_fixture(proc, gate_dir)
 
+    assert total_inv_checks == total_expected_inv_checks
     return {
         "status": "PASS",
         "steps": total_steps,
+        "expected_invariant_evaluations": total_expected_inv_checks,
         "invariant_evaluations": total_inv_checks,
         "fd_leaks": fd_leaks,
         "zombies": zombies,
@@ -1214,7 +1326,7 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
     across restarts -> authorized POST /queue/resume -> queue_resumed -> clean completion."""
     steps = 0
     inv_evals = 0
-    orphan_pids: list[int] = []
+    orphan_children: list[tuple[str, int]] = []
 
     with tempfile.TemporaryDirectory(prefix="aq_qrep_b_") as tmp:
         pdir = Path(tmp)
@@ -1290,7 +1402,7 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
                     )
                     assert sc_q == 200 and json.loads(b_q.decode("utf-8"))["started"] is False
 
-                child_pid = int(wait_file(gate_dir / f"pid_{t_c1}"))
+                child_pid = owned_fixture_pid(gate_dir, t_c1)
                 os.kill(child_pid, signal.SIGKILL)
                 _, fin_c1 = sse1.wait_until(
                     lambda e: e["event"] == "turn_finished" and json.loads(e["data"]).get("id") == t_c1
@@ -1304,8 +1416,8 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
                 assert int(p_c2["id"]) == int(fin_c1["id"]) + 1
                 assert int(p_c3["id"]) == int(fin_c1["id"]) + 2
                 steps += 4
-                snap1 = query_sqlite_snapshot(db_path)
-                check_all_quint_invariants(snap1, sse1.snapshot_events(), base_seq, require_sse_caught_up=True)
+                snap1, events = query_live_snapshot(db_path, sse1, base_seq, caught_up=True)
+                check_all_quint_invariants(snap1, events, base_seq, require_sse_caught_up=True)
                 inv_evals += 1
 
                 # Sub-case B2: Daemon SIGKILL mid-turn with queued item behind it
@@ -1331,8 +1443,8 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
                     body=b'{"text":"daemon-2","source_id":"b-d2"}',
                 )
                 assert sc_d2 == 200 and json.loads(b_d2.decode("utf-8"))["started"] is False
-                dc_pid = int(wait_file(gate_dir / f"pid_{t_d1}"))
-                orphan_pids.append(dc_pid)
+                dc_pid = owned_fixture_pid(gate_dir, t_d1)
+                orphan_children.append((t_d1, dc_pid))
                 steps += 2
             finally:
                 sse1.close()
@@ -1343,16 +1455,16 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
             steps += 1
         finally:
             if proc1.poll() is None:
-                proc1.kill()
-                proc1.wait(timeout=5)
-            for opid in orphan_pids:
+                stop_failed_fixture(proc1)
+            for tid, pid in orphan_children:
                 try:
-                    os.killpg(opid, signal.SIGKILL)
-                except OSError:
-                    try:
-                        os.kill(opid, signal.SIGKILL)
-                    except OSError:
-                        pass
+                    # No process-group signal: the PID must still identify the
+                    # exact inert fixture child acquired before the daemon crash.
+                    assert owned_fixture_pid(gate_dir, tid) == pid
+                    os.kill(pid, signal.SIGKILL)
+                except (AssertionError, OSError):
+                    # Already exited / no longer the same child. Do not signal it.
+                    pass
 
         # Restart 1: verify startup crash reconciliation + zero auto-resume of paused items!
         proc2 = start_daemon(engine_bin, pdir, profile_name="qrep-b-crash")
@@ -1381,8 +1493,7 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
             stop_daemon_clean(proc2)
         finally:
             if proc2.poll() is None:
-                proc2.kill()
-                proc2.wait(timeout=5)
+                stop_failed_fixture(proc2, gate_dir)
 
         # Restart 2: paused items STILL stay paused; then explicit authorized POST /queue/resume!
         proc3 = start_daemon(engine_bin, pdir, profile_name="qrep-b-crash")
@@ -1472,8 +1583,8 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
                 )
                 time.sleep(0.05)
                 sse3.drain_queued()
-                snap3 = query_sqlite_snapshot(db_path)
-                check_all_quint_invariants(snap3, sse3.snapshot_events(), base3, require_sse_caught_up=True)
+                snap3, events = query_live_snapshot(db_path, sse3, base3, caught_up=True)
+                check_all_quint_invariants(snap3, events, base3, require_sse_caught_up=True)
                 inv_evals += 1
                 q3_post = {r["source_id"]: r for r in snap3["queue"]}
                 assert q3_post["b-d2"]["status"] == "completed"
@@ -1487,8 +1598,7 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
             stop_daemon_clean(proc3)
         finally:
             if proc3.poll() is None:
-                proc3.kill()
-                proc3.wait(timeout=5)
+                stop_failed_fixture(proc3, gate_dir)
 
     log(f"  PASS [Scenario B crash/restart/resume] steps={steps} inv_checks={inv_evals}")
     return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals}
@@ -1576,8 +1686,7 @@ def run_scenario_c_legacy_migrations(engine_bin: Path, log) -> dict[str, Any]:
             stop_daemon_clean(proc)
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+                stop_failed_fixture(proc, pdir / "gates")
 
     # --- C2: Genuine pre-`paused` v4 held-queue DB migration ---
     with tempfile.TemporaryDirectory(prefix="aq_qrep_c_v4_") as tmp:
@@ -1636,7 +1745,7 @@ def run_scenario_c_legacy_migrations(engine_bin: Path, log) -> dict[str, Any]:
             assert {p[1]["queue_id"] for p in paused_evs} == {"q-held-1", "q-held-2"}
             assert all(p[1]["reason"] == "migration_held_behind_failure" for p in paused_evs)
             assert [p[0] for p in paused_evs] == [5, 6]
-            check_all_quint_invariants(snap2, legacy_seeded=True)
+            check_all_quint_invariants(snap2, legacy_queue_ids=frozenset({"q-pre-done", "q-pre-uo", "q-held-1", "q-held-2"}), legacy_terminal_turn_ids=frozenset({"turn-pre-done", "turn-pre-uo"}))
             inv_evals += 1
 
             # Resume via POST /queue/resume -> both drain cleanly (steer q-held-2 first, then q-held-1)
@@ -1654,14 +1763,13 @@ def run_scenario_c_legacy_migrations(engine_bin: Path, log) -> dict[str, Any]:
             snap2_post = query_sqlite_snapshot(db_path)
             qm2 = {r["id"]: r for r in snap2_post["queue"]}
             assert qm2["q-held-1"]["status"] == "completed" and qm2["q-held-2"]["status"] == "completed"
-            check_all_quint_invariants(snap2_post, legacy_seeded=True)
+            check_all_quint_invariants(snap2_post, legacy_queue_ids=frozenset({"q-pre-done", "q-pre-uo", "q-held-1", "q-held-2"}), legacy_terminal_turn_ids=frozenset({"turn-pre-done", "turn-pre-uo"}))
             inv_evals += 1
             steps += 3
             stop_daemon_clean(proc2)
         finally:
             if proc2.poll() is None:
-                proc2.kill()
-                proc2.wait(timeout=5)
+                stop_failed_fixture(proc2, pdir / "gates")
 
     log(f"  PASS [Scenario C legacy v3 & pre-paused v4 migrations] steps={steps} inv_checks={inv_evals}")
     return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals}
@@ -1769,8 +1877,8 @@ def run_scenario_d_sse_pagination_503(engine_bin: Path, log) -> dict[str, Any]:
                 assert sc_new == 200 and json.loads(b_new.decode("utf-8"))["seq"] == hi_seq + 1
                 _, ev26 = sse.wait_until(lambda e: e["id"] == hi_seq + 1)
                 assert ev26["event"] == "task_created"
-                snap = query_sqlite_snapshot(db_path)
-                check_all_quint_invariants(snap, sse.snapshot_events(), hi_seq, require_sse_caught_up=True)
+                snap, events = query_live_snapshot(db_path, sse, hi_seq, caught_up=True)
+                check_all_quint_invariants(snap, events, hi_seq, require_sse_caught_up=True)
                 inv_evals += 1
                 steps += 1
             finally:
@@ -1781,8 +1889,7 @@ def run_scenario_d_sse_pagination_503(engine_bin: Path, log) -> dict[str, Any]:
             stop_daemon_clean(proc)
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+                stop_failed_fixture(proc, pdir / "gates")
 
     log(f"  PASS [Scenario D paginated SSE + 503 replay_incomplete] steps={steps} inv_checks={inv_evals}")
     return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals}
@@ -1891,7 +1998,7 @@ def run_scenario_e_pre_exec_failure_16_fields(engine_bin: Path, log) -> dict[str
                 assert f_pl["retry_after_ms"] == 0
                 assert isinstance(f_pl["last_error"], str) and len(f_pl["last_error"]) > 0
 
-                snap_e1 = query_sqlite_snapshot(db_path)
+                snap_e1, events_e1 = query_live_snapshot(db_path, sse, base_seq, caught_up=True)
                 # Confirm rolled-back prepared turn left ZERO orphan rows in `turns`!
                 assert not any(t["source_id"] == "e-perm-fail-1" for t in snap_e1["turns"])
                 # Confirm SQLite journal_events row matches live SSE payload identically!
@@ -1901,7 +2008,7 @@ def run_scenario_e_pre_exec_failure_16_fields(engine_bin: Path, log) -> dict[str
                     if r["event_type"] == "queue_failed"
                 ]
                 assert len(db_fail_evs) == 1 and db_fail_evs[0] == f_pl
-                check_all_quint_invariants(snap_e1, sse.snapshot_events(), base_seq, require_sse_caught_up=True)
+                check_all_quint_invariants(snap_e1, events_e1, base_seq, require_sse_caught_up=True)
                 steps += 2
                 inv_evals += 1
 
@@ -1960,13 +2067,13 @@ def run_scenario_e_pre_exec_failure_16_fields(engine_bin: Path, log) -> dict[str
                 )
                 time.sleep(0.05)
                 sse.drain_queued()
-                snap_e2 = query_sqlite_snapshot(db_path)
+                snap_e2, events_e2 = query_live_snapshot(db_path, sse, base_seq, caught_up=True)
                 q_e2 = {r["id"]: r for r in snap_e2["queue"]}[retry_qid]
                 assert q_e2["status"] == "completed"
                 assert int(q_e2["retry_count"]) >= 1
                 assert int(q_e2["retry_after_ms"]) == 0
                 assert q_e2["last_error"] == ""
-                check_all_quint_invariants(snap_e2, sse.snapshot_events(), base_seq, require_sse_caught_up=True)
+                check_all_quint_invariants(snap_e2, events_e2, base_seq, require_sse_caught_up=True)
                 steps += 3
                 inv_evals += 1
             finally:
@@ -1977,11 +2084,371 @@ def run_scenario_e_pre_exec_failure_16_fields(engine_bin: Path, log) -> dict[str
             stop_daemon_clean(proc)
         finally:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+                stop_failed_fixture(proc, pdir / "gates")
 
     log(f"  PASS [Scenario E pre-exec queue_failed & queue_retry_scheduled 16 fields] steps={steps} inv_checks={inv_evals}")
     return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals}
+
+
+# Fixed required action inventory. Unlike observed counters, this denominator is
+# declared independently of the generated file / runner execution.
+MODEL_TRACE_ACTIONS = (
+    "init", "direct", "enqueue", "enqueue", "enqueue", "enqueue", "cancel", "cancel",
+    "complete", "enqueue", "child_crash", "direct", "enqueue", "daemon_crash", "restart",
+    "resume", "complete", "resume", "complete", "pre_exec_refusal", "cancel",
+)
+
+
+def resolve_local_tool(env_key: str, default: str, fallbacks: tuple[Path, ...] = ()) -> Path:
+    configured = os.environ.get(env_key)
+    if configured:
+        found = shutil.which(configured)
+        path = Path(found or configured).expanduser().resolve()
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+        raise FileNotFoundError(f"{env_key} does not name an executable: {configured}")
+    found = shutil.which(default)
+    if found:
+        return Path(found).resolve()
+    for path in fallbacks:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path.resolve()
+    raise FileNotFoundError(f"{default} is required; set {env_key} to the actual tool path")
+
+
+def resolve_quint_tool() -> Path:
+    return resolve_local_tool("QUINT_BIN", "quint", (
+        LANG_ROOT / "specs/node_modules/.bin/quint", LANG_ROOT / "node_modules/.bin/quint",
+        LANG_ROOT.parent / "AgentsRoomCustom/specs/quint/node_modules/.bin/quint",
+    ))
+
+
+def decode_itf(value: Any) -> Any:
+    """Strictly decode the ITF subset actually emitted by Quint for this model."""
+    if isinstance(value, list):
+        return [decode_itf(item) for item in value]
+    if isinstance(value, dict):
+        if "#bigint" in value:
+            assert set(value) == {"#bigint"} and isinstance(value["#bigint"], str)
+            return int(value["#bigint"])
+        if "#map" in value:
+            assert set(value) == {"#map"} and isinstance(value["#map"], list)
+            out: dict[Any, Any] = {}
+            for pair in value["#map"]:
+                assert isinstance(pair, list) and len(pair) == 2
+                k, v = map(decode_itf, pair)
+                assert k not in out, f"duplicate ITF map key {k}"
+                out[k] = v
+            return out
+        if "#set" in value:
+            assert set(value) == {"#set"} and isinstance(value["#set"], list)
+            out_set = set(map(decode_itf, value["#set"]))
+            assert len(out_set) == len(value["#set"]), "duplicate ITF set element"
+            return out_set
+        assert not any(k.startswith("#") for k in value), f"unsupported ITF tag: {value.keys()}"
+        return {k: decode_itf(v) for k, v in value.items()}
+    assert value is None or isinstance(value, (str, bool, int)), f"unsupported ITF scalar {value!r}"
+    return value
+
+
+def load_model_trace(path: Path) -> list[dict[str, Any]]:
+    doc = parse_json_record(path.read_text(encoding="utf-8"), "Quint ITF export")
+    assert set(doc.get("vars", [])) == {"s", "replay_index", "replay_action"}
+    observed = doc.get("states")
+    assert isinstance(observed, list) and len(observed) == len(MODEL_TRACE_ACTIONS), (
+        f"incomplete Quint export: expected {len(MODEL_TRACE_ACTIONS)} model states"
+    )
+    states = []
+    for index, (raw, expected_kind) in enumerate(zip(observed, MODEL_TRACE_ACTIONS)):
+        assert raw.get("#meta", {}).get("index") == index
+        state = decode_itf({k: v for k, v in raw.items() if k != "#meta"})
+        assert state["replay_index"] == index
+        action = state["replay_action"]
+        assert set(action) == {"kind", "agent", "source_id", "qid", "tid"}
+        assert action["kind"] == expected_kind, f"ITF step {index}: expected {expected_kind}, got {action['kind']}"
+        assert isinstance(action["qid"], int) and isinstance(action["tid"], int)
+        assert action["qid"] >= 0 and action["tid"] >= 0
+        assert isinstance(action["agent"], str) and isinstance(action["source_id"], str)
+        assert set(state["s"]) == {"queue", "turns", "journal", "live_sse_sent", "retry_timers", "pending_compensate", "next_qid", "next_tid", "daemon_crashed", "last_http_status"}
+        states.append(state)
+    return states
+
+
+def export_observed_model_trace(quint_bin: Path, tmp: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    # The unmodified main module continues to run its manifest's independent
+    # 2,000-sample simulation. This second module exports one explicit executable
+    # subset, using the same transition and invariant functions, not a Python model.
+    args = [str(quint_bin), "run", str(QUINT_SPEC_PATH), "--main=aq_engine_queue_replay",
+            "--init=replay_init", "--step=replay_step", "--invariant=all_invariants", "--observation=replay_done",
+            "--max-samples=1", f"--max-steps={len(MODEL_TRACE_ACTIONS)}", "--seed=42", "--backend=typescript",
+            f"--out-itf={tmp / 'trace_{seq}.itf.json'}", "--verbosity=1"]
+    res = subprocess.run(args, cwd=LANG_ROOT, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0 and "[observed] Observed replay_done" in res.stdout, f"Quint trace export failed: {res.stdout}\n{res.stderr}"
+    paths = sorted(tmp.glob("trace_*.itf.json"))
+    assert len(paths) == 1, f"expected one complete Quint trace, got {len(paths)}"
+    path = paths[0]
+    states = load_model_trace(path)
+    return states, {
+        "format": "quint-itf", "main": "aq_engine_queue_replay", "seed": 42,
+        "sha256": sha256_file(path), "itf_json": path.read_bytes().decode("utf-8"),
+        "expected_states": len(MODEL_TRACE_ACTIONS),
+        "actual_states": len(states), "model_observation": "replay_done",
+        "quint_sha256": sha256_file(quint_bin), "spec_sha256": sha256_file(QUINT_SPEC_PATH),
+        "observed_actions": [state["replay_action"] for state in states],
+        "scope": "deterministic executable subset; separate bounded full-model simulation and manually authored scenarios",
+    }
+
+
+def compare_model_projection(
+    snap: dict[str, Any], expected: dict[str, Any], agents: dict[str, str],
+    existing_qmap: dict[int, str], existing_tmap: dict[int, str],
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Resolve abstract model IDs by immutable correlation keys, enforce bijection and stable mapping.
+
+    Compare exactly the model-supported projection of the durable DB and ordered
+    queue/turn lifecycle event sequence. Separate invariant checks compare full
+    actual journal/SSE payloads. Extra unrelated daemon events are not modelled.
+    """
+    qmap, tmap = dict(existing_qmap), dict(existing_tmap)
+    def by_key(rows: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+        result = {(row["agent_id"], row["source_id"]): row for row in rows}
+        assert len(result) == len(rows), "duplicate concrete correlation key"
+        return result
+    actual_q, actual_t = by_key(snap["queue"]), by_key(snap["turns"])
+    model_q, model_t = expected["queue"], expected["turns"]
+    assert set(actual_q) == {(agents[row["agent"]], row["source_id"]) for row in model_q.values()}, "model/SQLite queue key mismatch"
+    assert set(actual_t) == {(agents[row["agent"]], row["source_id"]) for row in model_t.values()}, "model/SQLite turn key mismatch"
+    for model_rows, actual_rows, idmap in ((model_q, actual_q, qmap), (model_t, actual_t, tmap)):
+        for model_id, row in model_rows.items():
+            actual_id = actual_rows[(agents[row["agent"]], row["source_id"])]["id"]
+            assert model_id not in idmap or idmap[model_id] == actual_id, f"model id {model_id} remapped"
+            idmap[model_id] = actual_id
+        assert len(set(idmap.values())) == len(idmap), "model ID mapping is not injective"
+    linked_tids = {t["queue_item_id"]: t_id for t_id, t in model_t.items() if t["queue_item_id"] != 0}
+    for qid, q in model_q.items():
+        row = actual_q[(agents[q["agent"]], q["source_id"])]
+        assert row["status"] == q["status"], f"model queue {qid}: {q['status']} != SQLite {row['status']}"
+        assert row["retry_count"] == q["retry_count"], f"model queue {qid} retry count mismatch"
+        assert (row["retry_after_ms"] > 0) == (qid in expected["retry_timers"]), f"model queue {qid} durable retry metadata mismatch"
+        tid = linked_tids.get(qid)
+        assert row["turn_id"] == (tmap[tid] if tid else None), f"model queue {qid} linked turn mismatch"
+    for tid, t in model_t.items():
+        row = actual_t[(agents[t["agent"]], t["source_id"])]
+        assert row["state"] == t["state"], f"model turn {tid}: {t['state']} != SQLite {row['state']}"
+        qid = t["queue_item_id"]
+        assert row["queue_item_id"] == (qmap[qid] if qid else None), f"model turn {tid} linked queue mismatch"
+    inverse_agent = {value: key for key, value in agents.items()}
+    inverse_q = {value: key for key, value in qmap.items()}
+    projected = []
+    for row in snap["journal"]:
+        kind = row["event_type"]
+        if kind not in QUEUE_EVENT_STATUS and kind not in ("turn_started", "turn_finished"):
+            continue
+        pl = parse_json_record(row["payload_json"], f"model projection journal {kind}")
+        concrete_qid = pl["id"] if kind in QUEUE_EVENT_STATUS else pl["queue_item_id"]
+        assert concrete_qid is None or concrete_qid in inverse_q
+        assert pl["agent_id"] in inverse_agent
+        projected.append((kind, inverse_q[concrete_qid] if concrete_qid is not None else 0, inverse_agent[pl["agent_id"]]))
+    expected_events = [(row["kind"], row["item_id"], row["agent"]) for row in expected["journal"]]
+    assert projected == expected_events, f"model/SQLite lifecycle journal differs: expected={expected_events}, actual={projected}"
+    return qmap, tmap
+
+
+def await_model_projection(
+    db_path: Path, expected: dict[str, Any], agents: dict[str, str],
+    qmap: dict[int, str], tmap: dict[int, str], *, timeout: float = 6.0,
+) -> tuple[dict[str, Any], dict[int, str], dict[int, str]]:
+    # Completion/drain and provider output occur asynchronously. Compare settled
+    # model transition checkpoints, not every intermediate machine instruction.
+    deadline = time.monotonic() + timeout
+    while True:
+        snap = query_sqlite_snapshot(db_path)
+        try:
+            qm, tm = compare_model_projection(snap, expected, agents, qmap, tmap)
+            return snap, qm, tm
+        except (AssertionError, KeyError) as exc:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"model projection never converged: {exc}") from exc
+            time.sleep(0.01)
+
+
+def owned_fixture_pid(gate_dir: Path, turn_id: str) -> int:
+    """A PID from a fixture is only acted upon while it still belongs to our mock CLI."""
+    pid = int(wait_file(gate_dir / f"pid_{turn_id}"))
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0 and "mock_gated.py" in result.stdout and str(gate_dir) in result.stdout, f"PID {pid} no longer belongs to this isolated mock"
+    return pid
+
+
+def check_model_http(
+    action: dict[str, Any], prior: dict[str, Any], expected: dict[str, Any],
+    response: dict[str, Any], qmap: dict[int, str], tmap: dict[int, str],
+) -> None:
+    kind = action["kind"]
+    if kind in ("enqueue", "direct", "pre_exec_refusal"):
+        pair = (action["agent"], action["source_id"])
+        prior_row = any((row["agent"], row["source_id"]) == pair for row in (*prior["queue"].values(), *prior["turns"].values()))
+        assert response.get("deduplicated", False) is prior_row, f"HTTP dedup differs from model: {response}"
+        model_q = next((row for row in expected["queue"].values() if (row["agent"], row["source_id"]) == pair), None)
+        model_t = next((row for row in expected["turns"].values() if (row["agent"], row["source_id"]) == pair), None)
+        if kind == "direct":
+            assert model_t is not None and response["turn_id"] == tmap[model_t["id"]]
+        else:
+            started = not prior_row and model_t is not None and model_t["state"] == "running"
+            assert response["started"] is started, f"HTTP started differs from model: {response}"
+            if model_q is None:
+                assert response["item"] is None and model_t is not None and response["turn_id"] == tmap[model_t["id"]]
+            else:
+                assert response["item"]["id"] == qmap[model_q["id"]]
+                assert response["item"]["status"] == model_q["status"], f"HTTP item status differs from model: {response}"
+                assert response["item"]["turn_id"] == (tmap[model_t["id"]] if model_t else None)
+    elif kind == "cancel" and expected["last_http_status"] == 200:
+        assert response.get("cancelled") is True
+    elif kind == "resume":
+        count = sum(q["status"] == "paused" and q["agent"] == action["agent"] for q in prior["queue"].values())
+        assert response["resumed"] == count, f"HTTP resume count differs from model: {response}"
+        resumed = {q["id"] for q in prior["queue"].values() if q["status"] == "paused" and q["agent"] == action["agent"]}
+        by_id = {row["id"]: row for row in response["items"]}
+        assert len(by_id) == count and set(by_id) == {qmap[qid] for qid in resumed}, "HTTP resume item inventory differs from model"
+        linked_tids = {t["queue_item_id"]: tid for tid, t in expected["turns"].items() if t["queue_item_id"]}
+        for qid in resumed:
+            row = by_id[qmap[qid]]
+            model_q = expected["queue"][qid]
+            assert row["status"] == model_q["status"] and row["turn_id"] == (tmap[linked_tids[qid]] if qid in linked_tids else None), "HTTP resumed item state differs from model"
+
+
+def run_scenario_f_observed_model_trace(engine_bin: Path, quint_bin: Path, log) -> dict[str, Any]:
+    inv_evals = 0
+    steps = 0
+    with tempfile.TemporaryDirectory(prefix="aq_qrep_f_itf_") as tmp:
+        pdir = Path(tmp)
+        work = pdir / "work"
+        work.mkdir(mode=0o700)
+        gate_dir = pdir / "gates"
+        write_mock_scripts(work, gate_dir)
+        states, trace_receipt = export_observed_model_trace(quint_bin, pdir)
+        db_path = pdir / "state.db"
+        proc: subprocess.Popen[str] | None = start_daemon(engine_bin, pdir, "qrep-f-model")
+        sse: LiveSseSubscriber | None = None
+        qmap: dict[int, str] = {}
+        tmap: dict[int, str] = {}
+        agents: dict[str, str] = {}
+        base = 0
+        try:
+            port = wait_for_ready(pdir, proc)
+            sc, _, body = raw_http_request(port, "POST", "/v1/projects", headers=XRW_HEADERS,
+                                           body=b'{"name":"Model Trace","workspace_rel_path":"work"}')
+            assert sc == 200
+            proj_id = json.loads(body)["project"]["id"]
+            for name in ("a1", "a2"):
+                sc, _, body = raw_http_request(port, "POST", "/v1/agents", headers=XRW_HEADERS,
+                    body=json.dumps({"project_id": proj_id, "name": name, "kind": "worker",
+                        "provider_cmd": f"{sys.executable} mock_gated.py {gate_dir}", "provider_cwd_rel": "work"}).encode())
+                assert sc == 200
+                agents[name] = json.loads(body)["agent"]["id"]
+            snap = query_sqlite_snapshot(db_path)
+            base = int(snap["journal"][-1]["seq"])
+            sse = LiveSseSubscriber(port, f"/v1/events?live=1&after_seq={base}")
+            sse.start()
+            assert sse.status_code == 200
+            prior = states[0]["s"]
+            snap, events = query_live_snapshot(db_path, sse, base, caught_up=True)
+            qmap, tmap = compare_model_projection(snap, prior, agents, qmap, tmap)
+            check_all_quint_invariants(snap, events, base, require_sse_caught_up=True)
+            inv_evals += 1
+
+            for state in states[1:]:
+                action, expected = state["replay_action"], state["s"]
+                kind = action["kind"]
+                ag = agents.get(action["agent"])
+                src = action["source_id"]
+                response = None
+                if kind in ("enqueue", "direct", "pre_exec_refusal"):
+                    assert ag is not None
+                    if kind == "direct":
+                        target = f"/v1/agents/{ag}/turns"
+                        payload = {"prompt": f"model-{src}", "cmd": sys.executable,
+                                   "args": ["mock_gated.py", str(gate_dir)], "cwd_rel": "work", "source_id": src}
+                    else:
+                        target = f"/v1/agents/{ag}/queue"
+                        payload = {"text": f"model-{src}", "source_id": src, "delivery": "queue"}
+                        if kind == "pre_exec_refusal":
+                            payload["cwd_rel"] = "intentionally_missing_model_fixture_dir"
+                    sc, _, body = raw_http_request(port, "POST", target, headers=XRW_HEADERS, body=json.dumps(payload).encode())
+                    assert sc == expected["last_http_status"], f"step {state['replay_index']} HTTP: {sc} vs {expected['last_http_status']}"
+                    response = parse_json_record(body.decode(), f"model step {kind} HTTP response")
+                elif kind == "cancel":
+                    sc, _, body = raw_http_request(port, "DELETE", f"/v1/agents/{ag}/queue/{qmap[action['qid']]}", headers=XRW_HEADERS)
+                    assert sc == expected["last_http_status"], f"model cancel HTTP {sc} != {expected['last_http_status']}"
+                    response = parse_json_record(body.decode(), "model cancel HTTP response")
+                elif kind == "complete":
+                    (gate_dir / f"release_{tmap[action['tid']]}").write_text("go\n", encoding="utf-8")
+                elif kind == "child_crash":
+                    pid = owned_fixture_pid(gate_dir, tmap[action["tid"]])
+                    os.kill(pid, signal.SIGKILL)
+                elif kind == "daemon_crash":
+                    # No daemon processes other than this fixture are touched. Once
+                    # the mock engine is gone, release its owned inert provider(s).
+                    assert proc is not None and sse is not None
+                    sse.close()
+                    sse = None
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    proc = None
+                    for tid, t in prior["turns"].items():
+                        if t["state"] in ACTIVE_STATES:
+                            (gate_dir / f"release_{tmap[tid]}").write_text("go\n", encoding="utf-8")
+                elif kind == "restart":
+                    assert proc is None and sse is None
+                    base = int(snap["journal"][-1]["seq"])
+                    proc = start_daemon(engine_bin, pdir, "qrep-f-model")
+                    port = wait_for_ready(pdir, proc)
+                    sse = LiveSseSubscriber(port, f"/v1/events?live=1&after_seq={base}")
+                    sse.start()
+                    assert sse.status_code == 200
+                elif kind == "resume":
+                    sc, _, body = raw_http_request(port, "POST", f"/v1/agents/{ag}/queue/resume", headers=XRW_HEADERS)
+                    assert sc == expected["last_http_status"]
+                    response = parse_json_record(body.decode(), "model resume HTTP response")
+                else:
+                    raise AssertionError(f"unhandled model transition {kind}")
+
+                assert (proc is None) == expected["daemon_crashed"], "daemon state differs from model"
+                snap, qmap, tmap = await_model_projection(db_path, expected, agents, qmap, tmap)
+                # Wait until newly running mock providers have materialized their
+                # PID marker before any later completion/kill transition.
+                for tid, model_turn in expected["turns"].items():
+                    if model_turn["state"] == "running" and not expected["daemon_crashed"]:
+                        wait_file(gate_dir / f"pid_{tmap[tid]}")
+                if response is not None:
+                    check_model_http(action, prior, expected, response, qmap, tmap)
+                if sse is not None:
+                    snap, events = query_live_snapshot(db_path, sse, base, caught_up=True)
+                    qmap, tmap = compare_model_projection(snap, expected, agents, qmap, tmap)
+                    check_all_quint_invariants(snap, events, base, require_sse_caught_up=True)
+                else:
+                    check_all_quint_invariants(snap)
+                inv_evals += 1
+                steps += 1
+                prior = expected
+            assert inv_evals == len(MODEL_TRACE_ACTIONS) and steps == len(MODEL_TRACE_ACTIONS) - 1
+            assert proc is not None and sse is not None
+            sse.close()
+            sse = None
+            assert wait_connected_clients(port, 0) == 0
+            assert count_zombies(proc.pid) == 0
+            stop_daemon_clean(proc)
+            proc = None
+        finally:
+            if sse is not None:
+                sse.close()
+            # Unblock only mock children in this private fixture on failure.
+            (gate_dir / "release_all").write_text("go\n", encoding="utf-8")
+            if proc is not None and proc.poll() is None:
+                stop_failed_fixture(proc, gate_dir)
+    log(f"  PASS [Scenario F actual Quint ITF trace] transitions={steps} checked_snapshots={inv_evals}")
+    return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals,
+            "expected_invariant_evaluations": len(MODEL_TRACE_ACTIONS), "trace": trace_receipt}
 
 
 def parse_cli_args(argv: list[str]) -> argparse.Namespace:
@@ -2000,95 +2467,117 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def collect_replay_context() -> tuple[str, bool, str]:
+    git_sha = subprocess.check_output(["git", "-C", str(LANG_ROOT), "rev-parse", "HEAD"], text=True, timeout=5).strip().lower()
+    assert len(git_sha) == 40
+    dirty = bool(subprocess.check_output(["git", "-C", str(LANG_ROOT), "status", "--porcelain"], text=True, timeout=5).strip())
+    h = hashlib.sha256()
+    h.update(b"kova-quint-replay-source-v2\0")
+    for path in sorted(list((PKG_DIR / "src").glob("*.kova")) + [PKG_DIR / "kova.toml", QUINT_SPEC_PATH, QUINT_MANIFEST_PATH, Path(__file__).resolve()]):
+        assert path.is_file(), f"missing replay input: {path}"
+        h.update(str(path.relative_to(LANG_ROOT)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return git_sha, dirty, h.hexdigest()
+
+
+def validate_checkpoint_inventory(result: dict[str, Any], minimum_expected: int) -> tuple[int, int]:
+    expected = result.get("expected_invariant_evaluations", minimum_expected)
+    actual = result.get("invariant_evaluations")
+    assert type(expected) is int and type(actual) is int and expected >= minimum_expected and actual == expected, (
+        f"incomplete invariant-check inventory: expected={expected}, actual={actual}, minimum={minimum_expected}"
+    )
+    return expected, actual
+
+
 def main(argv: list[str] | None = None) -> int:
+    if not __debug__:
+        print("ERROR: replay requires enabled Python assertions", file=sys.stderr)
+        return 2
     args = parse_cli_args(sys.argv[1:] if argv is None else argv)
     raw_bin = args.engine_bin_opt or args.engine_bin_pos
-    engine_bin = Path(raw_bin).resolve() if raw_bin else DEFAULT_ENGINE_BIN
-    if not engine_bin.is_file():
-        print(f"ERROR: engine binary not found: {engine_bin}", file=sys.stderr)
+    engine_bin = Path(raw_bin).resolve() if raw_bin else DEFAULT_ENGINE_BIN.resolve()
+    if not engine_bin.is_file() or not os.access(engine_bin, os.X_OK):
+        print(f"ERROR: engine binary not found/executable: {engine_bin}", file=sys.stderr)
         return 2
-
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
-    if not seeds:
-        print("ERROR: --seeds must contain at least one integer seed", file=sys.stderr)
+    if not seeds or len(set(seeds)) != len(seeds):
+        print("ERROR: --seeds must contain distinct integer seeds", file=sys.stderr)
         return 2
-    if args.steps_per_seed < 1:
-        print("ERROR: --steps-per-seed must be >= 1", file=sys.stderr)
+    if args.steps_per_seed < 15:
+        print("ERROR: --steps-per-seed must be >= 15 for required operation coverage", file=sys.stderr)
         return 2
 
     def log(msg: str) -> None:
         stream = sys.stderr if args.json else sys.stdout
         print(msg, file=stream, flush=True)
 
+    try:
+        kova_bin = resolve_local_tool("KOVA_BIN", "kova")
+        quint_bin = resolve_quint_tool()
+        selected_tools = {"aq_engine_slice": engine_bin, "kova": kova_bin, "quint": quint_bin}
+        tool_digests = {key: sha256_file(path) for key, path in selected_tools.items()}
+        bin_sha256 = tool_digests["aq_engine_slice"]
+        spec_sha256 = sha256_file(QUINT_SPEC_PATH)
+        manifest_sha256 = sha256_file(QUINT_MANIFEST_PATH)
+        source_context = collect_replay_context()
+        git_sha, dirty, source_digest = source_context
+        tool_versions = {"aq_engine_slice": f"aq_engine_slice-sha256:{bin_sha256[:12]}"}
+        for name in ("kova", "quint"):
+            probe = subprocess.run([str(selected_tools[name]), "--version"], capture_output=True, text=True, timeout=5)
+            if probe.returncode != 0 or not probe.stdout.strip():
+                raise RuntimeError(f"actual {name} version probe failed")
+            tool_versions[name] = probe.stdout.strip().splitlines()[0]
+    except (OSError, ValueError, AssertionError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: unable to establish replay tool/source identity: {exc}", file=sys.stderr)
+        return 2
+
     log(f"Engine binary : {engine_bin}")
+    log(f"Quint binary  : {quint_bin}")
     log(f"Seeds         : {seeds} (steps_per_seed={args.steps_per_seed})")
 
     t0 = time.perf_counter()
     scenarios: dict[str, Any] = {}
     overall = "pass"
     failure_detail: str | None = None
-
+    # Independent invariant-check inventories for fixed scenarios; A's additional
+    # drain count is planned from the reference state BEFORE executing the drain.
     scenario_specs = [
-        (
-            "scenario_a_randomized_replay",
-            "quint_replay.scenario_a_randomized_replay",
-            "independent ReferenceQueueModel + SQLite WAL + live SSE vs aq_engine_queue.qnt invariants",
-            lambda: run_scenario_a_randomized_replay(engine_bin, seeds, args.steps_per_seed, log),
-        ),
-        (
-            "scenario_b_crash_restart_resume",
-            "quint_replay.scenario_b_crash_restart_resume",
-            "child & daemon SIGKILL + restart reconciliation + authorized POST /queue/resume",
-            lambda: run_scenario_b_crash_restart_resume(engine_bin, log),
-        ),
-        (
-            "scenario_c_legacy_migrations",
-            "quint_replay.scenario_c_legacy_migrations",
-            "genuine v3 schema + pre-paused v4 held-queue DB migrations",
-            lambda: run_scenario_c_legacy_migrations(engine_bin, log),
-        ),
-        (
-            "scenario_d_sse_pagination_503",
-            "quint_replay.scenario_d_sse_pagination_503",
-            "paginated ?once=1&after_seq&limit catch-up + 503 replay_incomplete resume_after_seq safety",
-            lambda: run_scenario_d_sse_pagination_503(engine_bin, log),
-        ),
-        (
-            "scenario_e_pre_exec_failure_16_fields",
-            "quint_replay.scenario_e_pre_exec_failure_16_fields",
-            "pre-exec queue_failed & queue_retry_scheduled 16-field contract + R5-05/R4-06 checks",
-            lambda: run_scenario_e_pre_exec_failure_16_fields(engine_bin, log),
-        ),
+        ("scenario_a_randomized_replay", "quint_replay.scenario_a_randomized_replay",
+         "handwritten seeded Python reference + SQLite WAL + live SSE (not Quint-generated)",
+         len(seeds) * (args.steps_per_seed + 1), lambda: run_scenario_a_randomized_replay(engine_bin, seeds, args.steps_per_seed, log)),
+        ("scenario_b_crash_restart_resume", "quint_replay.scenario_b_crash_restart_resume",
+         "handwritten child & daemon SIGKILL + restart reconciliation + authorized resume", 4,
+         lambda: run_scenario_b_crash_restart_resume(engine_bin, log)),
+        ("scenario_c_legacy_migrations", "quint_replay.scenario_c_legacy_migrations",
+         "handwritten legacy v3/held v4 SQLite fixtures (migration histories not in model)", 4,
+         lambda: run_scenario_c_legacy_migrations(engine_bin, log)),
+        ("scenario_d_sse_pagination_503", "quint_replay.scenario_d_sse_pagination_503",
+         "handwritten paginated catch-up + 503 replay_incomplete", 1,
+         lambda: run_scenario_d_sse_pagination_503(engine_bin, log)),
+        ("scenario_e_pre_exec_failure_16_fields", "quint_replay.scenario_e_pre_exec_failure_16_fields",
+         "handwritten pre-exec queue_failed/retry event payload contract", 2,
+         lambda: run_scenario_e_pre_exec_failure_16_fields(engine_bin, log)),
+        ("scenario_f_observed_model_trace", "quint_replay.scenario_f_observed_model_trace",
+         "actual Quint-exported ITF trace; observed model actions + expected state vs real SQLite/daemon", len(MODEL_TRACE_ACTIONS),
+         lambda: run_scenario_f_observed_model_trace(engine_bin, quint_bin, log)),
     ]
-
-    bin_sha256 = sha256_file(engine_bin)
-    spec_sha256 = sha256_file(QUINT_SPEC_PATH) if QUINT_SPEC_PATH.is_file() else None
-    required_checks = [cid for _, cid, _, _ in scenario_specs]
-    check_records: list[dict[str, Any]] = []
-
-    for sc_key, check_id, oracle_desc, runner in scenario_specs:
+    required_checks = [cid for _, cid, _, _, _ in scenario_specs]
+    check_records = []
+    for sc_key, check_id, oracle_desc, minimum_expected, runner in scenario_specs:
         st0 = time.perf_counter()
+        expected_checks = minimum_expected
+        trace_present = sc_key == "scenario_f_observed_model_trace"
         try:
             res = runner()
             sdur_ms = round((time.perf_counter() - st0) * 1000.0, 3)
             res["duration_ms"] = sdur_ms
+            expected_checks, actual_checks = validate_checkpoint_inventory(res, minimum_expected)
             scenarios[sc_key] = res
-            sc_steps = max(1, int(res.get("steps", 1)))
-            check_records.append(
-                {
-                    "id": check_id,
-                    "status": "pass",
-                    "duration_ms": sdur_ms,
-                    "expected_cases": sc_steps,
-                    "actual_cases": sc_steps,
-                    "oracle": oracle_desc,
-                    "requires_binary": True,
-                    "requires_artifact": spec_sha256 is not None,
-                    "binary_sha256": bin_sha256,
-                    "artifact_sha256": spec_sha256,
-                    "diagnostics": [],
-                }
-            )
+            record = {"id": check_id, "status": "pass", "duration_ms": sdur_ms,
+                      "expected_cases": expected_checks, "actual_cases": actual_checks,
+                      "oracle": oracle_desc, "requires_binary": True, "requires_artifact": trace_present,
+                      "binary_sha256": bin_sha256, "artifact_sha256": res["trace"]["sha256"] if trace_present else None,
+                      "diagnostics": []}
+            check_records.append(record)
         except Exception as exc:
             sdur_ms = round((time.perf_counter() - st0) * 1000.0, 3)
             overall = "fail"
@@ -2097,107 +2586,34 @@ def main(argv: list[str] | None = None) -> int:
                 failure_detail = f"{check_id}: {err_msg}"
             log(f"FAIL [{check_id}]: {err_msg}")
             scenarios[sc_key] = {"status": "FAIL", "duration_ms": sdur_ms, "error": err_msg}
-            check_records.append(
-                {
-                    "id": check_id,
-                    "status": "fail",
-                    "duration_ms": sdur_ms,
-                    "expected_cases": 1,
-                    "actual_cases": 0,
-                    "oracle": oracle_desc,
-                    "requires_binary": True,
-                    "requires_artifact": spec_sha256 is not None,
-                    "binary_sha256": bin_sha256,
-                    "artifact_sha256": spec_sha256,
-                    "diagnostics": [err_msg],
-                }
-            )
-            break
-
-    # Fill any unexecuted scenarios as skipped on early failure
-    seen_cids = {c["id"] for c in check_records}
-    for _, check_id, oracle_desc, _ in scenario_specs:
-        if check_id not in seen_cids:
-            check_records.append(
-                {
-                    "id": check_id,
-                    "status": "skipped",
-                    "duration_ms": 0.0,
-                    "expected_cases": 1,
-                    "actual_cases": 0,
-                    "oracle": oracle_desc,
-                    "requires_binary": True,
-                    "requires_artifact": spec_sha256 is not None,
-                    "binary_sha256": bin_sha256,
-                    "artifact_sha256": spec_sha256,
-                    "diagnostics": ["skipped after prior scenario failure"],
-                }
-            )
-
+            check_records.append({"id": check_id, "status": "fail", "duration_ms": sdur_ms,
+                                  "expected_cases": expected_checks, "actual_cases": 0,
+                                  "oracle": oracle_desc, "requires_binary": True, "requires_artifact": trace_present,
+                                  "binary_sha256": bin_sha256, "artifact_sha256": None,
+                                  "diagnostics": [err_msg]})
+            # Fail-at-end for independent scenarios: do not skip the remaining
+            # checks after an ordinary fixture failure.
+    try:
+        assert source_context == collect_replay_context(), "replay source or git context changed during run"
+        assert all(sha256_file(path) == tool_digests[name] for name, path in selected_tools.items()), "selected tool binary changed during replay"
+        assert spec_sha256 == sha256_file(QUINT_SPEC_PATH) and manifest_sha256 == sha256_file(QUINT_MANIFEST_PATH), "model or manifest changed during execution"
+    except (OSError, AssertionError, subprocess.SubprocessError) as exc:
+        overall = "fail"
+        failure_detail = failure_detail or str(exc)
+        # All previous checks were tied to the initial identity; mark their
+        # evidence invalid rather than claim this mixed context is verified.
+        for rec in check_records:
+            if rec["status"] == "pass":
+                rec["status"] = "fail"
+                rec["diagnostics"].append(str(exc))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     total_steps = sum(int(sc.get("steps", 0)) for sc in scenarios.values())
     total_inv_evals = sum(int(sc.get("invariant_evaluations", 0)) for sc in scenarios.values())
-    fd_leaks = int(scenarios.get("scenario_a_randomized_replay", {}).get("fd_leaks", 0))
-    zombies = int(scenarios.get("scenario_a_randomized_replay", {}).get("zombies", 0))
-
-    # Populate canonical kova-evidence-v1 provenance fields (compatible with scripts/evidence_v1.py).
-    git_sha = "0" * 40
-    dirty = True
-    try:
-        sha_out = subprocess.check_output(
-            ["git", "-C", str(LANG_ROOT), "rev-parse", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        ).strip().lower()
-        if len(sha_out) == 40:
-            git_sha = sha_out
-        porcelain = subprocess.check_output(
-            ["git", "-C", str(LANG_ROOT), "status", "--porcelain"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        )
-        dirty = len(porcelain.strip()) > 0
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-    src_hasher = hashlib.sha256()
-    src_hasher.update(b"kova-quint-replay-source-v1\0")
-    for p in sorted(
-        list((PKG_DIR / "src").glob("*.kova"))
-        + [PKG_DIR / "kova.toml", QUINT_SPEC_PATH, QUINT_MANIFEST_PATH, Path(__file__).resolve()]
-    ):
-        if p.is_file():
-            src_hasher.update(p.name.encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
-    source_digest = src_hasher.hexdigest()
-
-    sys_name = {"darwin": "macos", "linux": "linux", "windows": "windows"}.get(
-        platform.system().lower(), platform.system().lower() or "unknown"
-    )
-    mach_name = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x86_64", "amd64": "x86_64"}.get(
-        platform.machine().lower(), platform.machine().lower() or "unknown"
-    )
+    fd_leaks = scenarios.get("scenario_a_randomized_replay", {}).get("fd_leaks")
+    zombies = scenarios.get("scenario_a_randomized_replay", {}).get("zombies")
+    sys_name = {"darwin": "macos", "linux": "linux", "windows": "windows"}.get(platform.system().lower(), platform.system().lower() or "unknown")
+    mach_name = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x86_64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower() or "unknown")
     target_triple = f"{sys_name}-{mach_name}"
-
-    tool_versions: dict[str, str] = {"aq_engine_slice": f"aq_engine_slice-sha256:{bin_sha256[:12]}"}
-    tool_digests: dict[str, str] = {"aq_engine_slice": bin_sha256}
-    kova_bin_str = shutil.which("kova")
-    if kova_bin_str and Path(kova_bin_str).is_file():
-        kova_real = Path(kova_bin_str).resolve()
-        kova_dig = sha256_file(kova_real)
-        kova_ver = f"kova-sha256:{kova_dig[:12]}"
-        try:
-            kv = subprocess.run([kova_bin_str, "--version"], capture_output=True, text=True, timeout=5)
-            if kv.returncode == 0 and kv.stdout.strip():
-                kova_ver = kv.stdout.strip().splitlines()[0].strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
-        tool_versions["kova"] = kova_ver
-        tool_digests["kova"] = kova_dig
-    else:
-        tool_versions["kova"] = f"kova-binary-sha256:{bin_sha256[:12]}"
-        tool_digests["kova"] = bin_sha256
 
     evidence: dict[str, Any] = {
         "schema": "kova-evidence-v1",
@@ -2218,18 +2634,25 @@ def main(argv: list[str] | None = None) -> int:
             "path": str(engine_bin),
             "sha256": bin_sha256,
             "size_bytes": engine_bin.stat().st_size,
+            "source_scope": "external-binary-no-source-build-receipt",
         },
+        "tool_paths": {name: str(path) for name, path in selected_tools.items()},
         "quint_spec": {
             "path": str(QUINT_SPEC_PATH),
             "sha256": spec_sha256 or "",
             "manifest_path": str(QUINT_MANIFEST_PATH),
+            "manifest_sha256": manifest_sha256,
+            "full_model_simulation": "separate required quint_manifest gate receipt; not run by this executable driver",
         },
         "seeds": seeds,
         "steps_replayed": total_steps,
         "invariants_checked": INVARIANTS_LIST,
         "invariant_evaluations": total_inv_evals,
+        "expected_invariant_evaluations": sum(rec["expected_cases"] for rec in check_records),
         "scenarios": scenarios,
+        "coverage_scope": {"python_scenarios": "A–E handwritten, not exported model traces", "quint_trace": "F actual exported deterministic executable subset", "not_covered_by_replay": ["SQLite rollback/I/O injection", "arbitrary legacy migration histories", "R7/R8 pending compensation and migration residuals"]},
         "resource_hygiene": {
+            "scope": "scenario_a only; null means unavailable after failing scenario",
             "fd_leaks_detected": fd_leaks,
             "zombies_detected": zombies,
         },
@@ -2250,7 +2673,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         log(
             f"\nQUINT TRACE REPLAY {overall.upper()}: {sum(1 for c in check_records if c['status'] == 'pass')}/{len(scenario_specs)} scenarios, "
-            f"{total_steps} steps replayed, {total_inv_evals} full invariant evaluations "
+            f"{total_steps} scenario steps executed, {total_inv_evals} invariant checkpoints "
             f"across {len(INVARIANTS_LIST)} invariants in {elapsed_ms:.1f} ms"
         )
 

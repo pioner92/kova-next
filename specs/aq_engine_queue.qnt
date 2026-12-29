@@ -1,6 +1,9 @@
 // Formal Quint state-machine model for `aq_engine_slice` v4 durable send queue,
 // turns, journal, pre-exec compensation, crash/restart reconciliation, and SSE ordering.
-// Proves R2-03, R5-02, R4-05, R6-02, R4-06, R1-07, R1-09, R4-04, R6-06, R6-05, R3-06, R5-05, R4-07.
+// Bounded model simulation and named model tests check these abstract properties.
+// This is not exhaustive proof of the daemon or a model of SQLite I/O/legacy migration.
+// The separate aq_engine_queue_replay module below exports a deterministic executable subset;
+// Python replays those observed model actions and checks projected state at each transition.
 module aq_engine_queue {
   type QueueItem = {
     id: int, agent: str, source_id: str, status: str, retry_count: int,
@@ -266,10 +269,28 @@ module aq_engine_queue {
     }),
   }
 
-  val inv_single_active_turn_per_agent = AGENTS.forall(ag => and {
-    agent_active_turns(s, ag).size() <= 1,
-    s.queue.keys().filter(qid => s.queue.get(qid).agent == ag and s.queue.get(qid).status == "running").size() <= 1,
-  })
+  pure def turn_queue_status(t: Turn): str =
+    if (t.state == "starting" or t.state == "running") "running" else t.state
+
+  val inv_single_active_turn_per_agent = and {
+    AGENTS.forall(ag => and {
+      agent_active_turns(s, ag).size() <= 1,
+      s.queue.keys().filter(qid => s.queue.get(qid).agent == ag and s.queue.get(qid).status == "running").size() <= 1,
+    }),
+    // Every linked turn has a compatible queue lifecycle; running/completed queued work
+    // must have a matching turn. Pre-exec refusal may legitimately fail without one.
+    s.turns.keys().forall(tid => {
+      val t = s.turns.get(tid)
+      t.queue_item_id == 0 or (s.queue.keys().contains(t.queue_item_id) and
+        s.queue.get(t.queue_item_id).status == turn_queue_status(t))
+    }),
+    s.queue.keys().forall(qid => {
+      val q = s.queue.get(qid)
+      val linked = s.turns.keys().filter(tid => s.turns.get(tid).queue_item_id == qid)
+      linked.size() <= 1 and
+        (not(Set("running", "completed", "unknown_outcome").contains(q.status)) or linked.size() == 1)
+    }),
+  }
 
   val inv_journal_strictly_monotonic = s.journal.indices().forall(i => s.journal[i].seq == i + 1)
 
@@ -384,4 +405,54 @@ module aq_engine_queue {
       .expect(s.turns.get(1).state == "unknown_outcome" and s.queue.get(1).status == "unknown_outcome"
         and s.queue.get(2).status == "paused" and s.retry_timers.size() == 0
         and s.pending_compensate.keys().size() == 0 and all_invariants)
+}
+
+// Executable conformance subset. This module imports the *same* transition/invariant
+// definitions, and adds only an observation cursor + action parameters to its ITF trace.
+// The driver's real daemon operations are derived from these exported action records;
+// expected queue/turn/journal state comes from Quint rather than a Python mirror.
+// Transient SQLite I/O failure and legacy migration remain separately scoped model/unit
+// or black-box scenarios; this trace does not claim to exercise them.
+module aq_engine_queue_replay {
+  import aq_engine_queue.*
+
+  type ReplayAction = { kind: str, agent: str, source_id: str, qid: int, tid: int }
+  var replay_index: int
+  var replay_action: ReplayAction
+
+  pure def observed(kind: str, ag: str, src: str, qid: int, tid: int): ReplayAction =
+    { kind: kind, agent: ag, source_id: src, qid: qid, tid: tid }
+
+  action replay_init = all {
+    init,
+    replay_index' = 0,
+    replay_action' = observed("init", "", "", 0, 0),
+  }
+
+  action replay_step = all {
+    replay_index' = replay_index + 1,
+    if (replay_index == 0) all { start_direct_turn("a1", "s1"), replay_action' = observed("direct", "a1", "s1", 0, 0) }
+    else if (replay_index == 1) all { enqueue("a1", "s1"), replay_action' = observed("enqueue", "a1", "s1", 0, 0) }
+    else if (replay_index == 2) all { enqueue("a1", "s2"), replay_action' = observed("enqueue", "a1", "s2", 0, 0) }
+    else if (replay_index == 3) all { enqueue("a1", "s2"), replay_action' = observed("enqueue", "a1", "s2", 0, 0) }
+    else if (replay_index == 4) all { enqueue("a1", "s3"), replay_action' = observed("enqueue", "a1", "s3", 0, 0) }
+    else if (replay_index == 5) all { cancel_item("a2", 1), replay_action' = observed("cancel", "a2", "", 1, 0) }
+    else if (replay_index == 6) all { cancel_item("a1", 1), replay_action' = observed("cancel", "a1", "", 1, 0) }
+    else if (replay_index == 7) all { turn_complete(1), replay_action' = observed("complete", "", "", 0, 1) }
+    else if (replay_index == 8) all { enqueue("a1", "s4"), replay_action' = observed("enqueue", "a1", "s4", 0, 0) }
+    else if (replay_index == 9) all { crash_or_kill(2), replay_action' = observed("child_crash", "", "", 0, 2) }
+    else if (replay_index == 10) all { start_direct_turn("a2", "s1"), replay_action' = observed("direct", "a2", "s1", 0, 0) }
+    else if (replay_index == 11) all { enqueue("a2", "s2"), replay_action' = observed("enqueue", "a2", "s2", 0, 0) }
+    else if (replay_index == 12) all { daemon_crash, replay_action' = observed("daemon_crash", "", "", 0, 0) }
+    else if (replay_index == 13) all { restart_daemon, replay_action' = observed("restart", "", "", 0, 0) }
+    else if (replay_index == 14) all { resume_queue("a2"), replay_action' = observed("resume", "a2", "", 0, 0) }
+    else if (replay_index == 15) all { turn_complete(4), replay_action' = observed("complete", "", "", 0, 4) }
+    else if (replay_index == 16) all { resume_queue("a1"), replay_action' = observed("resume", "a1", "", 0, 0) }
+    else if (replay_index == 17) all { turn_complete(5), replay_action' = observed("complete", "", "", 0, 5) }
+    else if (replay_index == 18) all { enqueue_with_pre_exec_refusal("a2", "s3", false), replay_action' = observed("pre_exec_refusal", "a2", "s3", 0, 0) }
+    else if (replay_index == 19) all { cancel_item("a2", 5), replay_action' = observed("cancel", "a2", "", 5, 0) }
+    else all { false, s' = s, replay_action' = replay_action },
+  }
+
+  val replay_done = replay_index == 20
 }

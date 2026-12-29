@@ -14,7 +14,8 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 LANG_ROOT="$(cd "$ROOT/.." && pwd)"
 ORACLE="$ROOT/assurance_numeric_oracle.py"
 EVIDENCE_VALIDATOR="$LANG_ROOT/scripts/evidence_v1.py"
-KPROVE="${KPROVE:-$ROOT/kova-out/release/kprove}"
+KPROVE="${KPROVE_BIN:-${KPROVE:-$ROOT/kova-out/release/kprove}}"
+KOVA="${KOVA_BIN:-$(command -v kova || true)}"
 SEED="${SEED:-20261229}"
 
 if [[ ! -f "$ORACLE" ]]; then
@@ -25,6 +26,17 @@ if [[ ! -x "$KPROVE" ]]; then
   echo "ERROR: kprove binary not found or not executable at $KPROVE" >&2
   exit 1
 fi
+if [[ ! -x "$KOVA" ]]; then
+  echo "ERROR: kova binary not found or not executable at $KOVA" >&2
+  exit 1
+fi
+if [[ ! -f "$EVIDENCE_VALIDATOR" ]]; then
+  echo "ERROR: canonical Evidence validator missing at $EVIDENCE_VALIDATOR" >&2
+  exit 1
+fi
+# Retain the same tool identities when the child creates private fixture cwd.
+KPROVE="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' "$KPROVE")"
+KOVA="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' "$KOVA")"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/kprove_assurance_p2_XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -50,6 +62,7 @@ HEAD_STDOUT="$WORK/head_stdout.json"
 
 set +e
 python3 "$ORACLE" \
+  --kova="$KOVA" \
   --kprove="$KPROVE" \
   --seed="$SEED" \
   --json \
@@ -57,8 +70,8 @@ python3 "$ORACLE" \
 HEAD_RC=$?
 set -e
 
-if [[ "$HEAD_RC" -eq 0 ]] && python3 - "$HEAD_STDOUT" "$HEAD_EVIDENCE" "$SEED" <<'PY'
-import json, pathlib, sys
+if [[ "$HEAD_RC" -eq 0 ]] && python3 - "$HEAD_STDOUT" "$HEAD_EVIDENCE" "$SEED" "$KOVA" "$KPROVE" <<'PY'
+import hashlib, json, pathlib, sys
 
 stdout_raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 file_raw = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
@@ -83,7 +96,7 @@ assert isinstance(ev["kprove_binary_sha256"], str) and len(ev["kprove_binary_sha
 assert ev["seed"] == want_seed, ev.get("seed")
 assert ev["inject_mismatch"] is None, ev.get("inject_mismatch")
 assert ev["overall_status"] == "pass", ev.get("overall_status")
-assert ev["expected_cases"] > 0, ev["expected_cases"]
+assert ev["expected_cases"] == 70, ev["expected_cases"]
 assert ev["actual_cases"] == ev["expected_cases"], (ev["actual_cases"], ev["expected_cases"])
 assert ev["passed_cases"] == ev["expected_cases"], (ev["passed_cases"], ev["expected_cases"])
 assert ev["failed_cases"] == 0, ev["failed_cases"]
@@ -98,13 +111,43 @@ for leg in required_legs:
     assert leg in ev["legs"], f"missing leg {leg}"
     assert ev["legs"][leg]["status"] == "PASS", (leg, ev["legs"][leg])
 
+assert ev["input_identity_status"] == "pass", ev.get("input_identity_errors")
+assert ev["cache_policy"] == "always-fresh-native-and-solver"
+assert ev["tool_paths"] == ev["tool_paths_after"]
+assert ev["tool_digests"] == ev["tool_digests_after"]
+assert ev["source_digest"] == ev["source_digest_after"]
+assert ev["git_sha"] == ev["git_sha_after"]
+assert ev["dirty"] == ev["dirty_after"]
+for name, selected in (("kova", sys.argv[4]), ("kprove", sys.argv[5])):
+    path = pathlib.Path(selected).resolve(strict=True)
+    assert ev["tool_paths"][name] == str(path), ev["tool_paths"]
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    assert ev["tool_digests"][name] == digest.hexdigest()
 assert ev["legs"]["kprove_smt_vs_oracle"]["false_proof_count"] == 0
+assert ev["legs"]["kprove_smt_vs_oracle"]["expected_cases"] == 57
+assert ev["legs"]["kprove_smt_vs_oracle"]["group_receipt_errors"] == {}
+assert ev["legs"]["native_kova_vs_oracle"]["expected_panic_test_count"] == 12
+assert ev["legs"]["native_kova_vs_oracle"]["expected_kova_tests"] == 18
+assert ev["legs"]["native_kova_vs_oracle"]["sanitize_passed"] == 18
+assert ev["legs"]["native_kova_vs_oracle"]["release_passed"] == 18
 assert ev["legs"]["kprove_emit_tests_conformance"]["untranslated_assertions"] == 0
 assert ev["legs"]["kprove_emit_tests_conformance"]["skipped_fns"] == 0
 assert ev["legs"]["native_kova_vs_oracle"]["sanitize_rc"] == 0
 assert ev["legs"]["native_kova_vs_oracle"]["release_rc"] == 0
 assert ev["legs"]["kprove_emit_tests_conformance"]["sanitize_rc"] == 0
 assert ev["legs"]["kprove_emit_tests_conformance"]["release_rc"] == 0
+neg = ev["legs"]["kprove_emit_tests_conformance"]["negative_property"]
+assert neg["status"] == "PASS" and neg["expected_cases"] == neg["actual_cases"] == 3
+for mode in ("sanitize", "release"):
+    assert ev["legs"]["native_kova_vs_oracle"]["native_execution"][mode]["cached"] == 0
+    assert ev["legs"]["native_kova_vs_oracle"]["native_execution"][mode]["fresh_passed"] == 18
+    assert ev["legs"]["kprove_emit_tests_conformance"]["native_execution"][mode]["cached"] == 0
+    assert ev["legs"]["kprove_emit_tests_conformance"]["native_execution"][mode]["fresh_passed"] == 14
+    assert neg["native_execution"][mode]["rc"] == 1 and neg["native_execution"][mode]["cached"] == 0
+    assert neg["native_execution"][mode]["fresh_passed"] == neg["native_execution"][mode]["fresh_failed"] == 1
 
 cases = ev["cases"]
 assert len(cases) == ev["actual_cases"], (len(cases), ev["actual_cases"])
@@ -120,6 +163,7 @@ ev = json.load(open(sys.argv[1], encoding="utf-8"))
 print(
     f"(cases={ev['passed_cases']}/{ev['expected_cases']}, "
     f"bit_assertions={ev['legs']['native_kova_vs_oracle']['bit_assertions_total']}, "
+    f"native_expected_panics={ev['legs']['native_kova_vs_oracle']['expected_panic_test_count']}, "
     f"emit_generated={ev['legs']['kprove_emit_tests_conformance']['generated']}, "
     f"duration_ms={ev['duration_ms']})"
 )
@@ -130,7 +174,7 @@ else
   bad "HEAD-three-way-numeric-conformance" "rc=$HEAD_RC; head_out=$(head -c 600 "$HEAD_STDOUT")"
 fi
 
-if [[ -f "$EVIDENCE_VALIDATOR" && -f "$HEAD_EVIDENCE" ]]; then
+if [[ -f "$HEAD_EVIDENCE" ]]; then
   set +e
   VAL_OUT="$(python3 "$EVIDENCE_VALIDATOR" validate --allow-dirty "$HEAD_EVIDENCE" 2>&1)"
   VAL_RC=$?
@@ -140,6 +184,8 @@ if [[ -f "$EVIDENCE_VALIDATOR" && -f "$HEAD_EVIDENCE" ]]; then
   else
     bad "HEAD-evidence-v1-canonical-validator" "rc=$VAL_RC out=$VAL_OUT"
   fi
+else
+  bad "HEAD-evidence-v1-canonical-validator" "numeric evidence file was not generated"
 fi
 
 # ==============================================================================
@@ -180,6 +226,7 @@ NEG_NATIVE_EV="$WORK/neg_native_evidence.json"
 
 set +e
 python3 "$ORACLE" \
+  --kova="$KOVA" \
   --kprove="$FAULTY_KPROVE" \
   --seed="$SEED" \
   --json \
@@ -187,6 +234,7 @@ python3 "$ORACLE" \
 PID_SHIM=$!
 
 python3 "$ORACLE" \
+  --kova="$KOVA" \
   --kprove="$KPROVE" \
   --seed="$SEED" \
   --inject-mismatch=native \
@@ -237,6 +285,7 @@ fi
 NEG_MISSING_EV="$WORK/neg_missing_evidence.json"
 set +e
 python3 "$ORACLE" \
+  --kova="$KOVA" \
   --kprove="$WORK/no_such_kprove_bin" \
   --seed="$SEED" \
   --json \
@@ -255,6 +304,12 @@ then
   ok "NEG-CONTROL-missing-kprove-fail-closed" "(rc=$MISS_RC, overall_status=fail)"
 else
   bad "NEG-CONTROL-missing-kprove-fail-closed" "expected non-zero rc and missing-tool FAIL JSON, got rc=$MISS_RC"
+fi
+
+if python3 "$ROOT/test_assurance_numeric_receipts.py"; then
+  ok "NUMERIC-receipt-unit-tests" "(inventory, process, provenance, historical and fresh/cache checks)"
+else
+  bad "NUMERIC-receipt-unit-tests" "receipt checks failed"
 fi
 
 echo ""

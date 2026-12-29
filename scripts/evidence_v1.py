@@ -13,9 +13,11 @@ import math
 import os
 import platform
 import re
+import shlex
 import statistics
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -55,8 +57,12 @@ _PRUNED_SOURCE_DIRS = frozenset(
         "target",
     }
 )
-_SOURCE_FILENAMES = frozenset({"kova.toml", "c.h"})
-_SOURCE_SUFFIXES = frozenset({".kova", ".c", ".m"})
+_SOURCE_FILENAMES = frozenset({"kova.toml", "kova.lock", "c.h"})
+_NATIVE_TEXT_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tcc", ".s", ".S"})
+_SOURCE_SUFFIXES = _NATIVE_TEXT_SUFFIXES | frozenset({".kova", ".a", ".o", ".obj", ".lib", ".dylib", ".so", ".tbd", ".bc", ".dll"})
+_NATIVE_ENV_NAMES = ("CC", "CXX", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH", "TZ", "TZDIR", "PATH", "CFLAGS", "CXXFLAGS", "LDFLAGS")
+_INCLUDE_RE = re.compile(rb'^\s*#\s*(?:include|import)\s*(["<])([^"<>\r\n]+)[">]', re.MULTILINE)
+
 _DEP_PATH_RE = re.compile(r'path\s*=\s*"([^"]+)"')
 
 
@@ -89,11 +95,12 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_strict_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
 
 
 def _is_non_empty_str(value: Any) -> bool:
@@ -112,12 +119,42 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON numeric constant is forbidden: {token!r}")
 
 
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {raw!r}")
+    return value
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        result[key] = value
+    return result
+
+
 def loads_strict_json(raw: str) -> Any:
-    return json.loads(raw, parse_constant=_reject_json_constant)
+    return json.loads(raw, parse_constant=_reject_json_constant, parse_float=_parse_finite_float, object_pairs_hook=_unique_object)
 
 
 def load_strict_json_file(path: Path) -> Any:
     return loads_strict_json(path.read_text(encoding="utf-8"))
+
+
+def write_evidence_atomic(path: Path, doc: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp: Path | None = None
+    rendered = json.dumps(doc, indent=2, allow_nan=False) + "\n"
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False) as fh:
+            tmp = Path(fh.name)
+            fh.write(rendered)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
 
 
 def compute_file_sha256(path: Path | str) -> str:
@@ -141,8 +178,8 @@ def _parse_local_dep_paths(manifest_path: Path) -> list[Path]:
     if tomllib is not None:
         try:
             data = tomllib.loads(raw)
-        except ValueError:
-            data = {}
+        except ValueError as exc:
+            raise ValueError(f"cannot enumerate dependency manifest {manifest_path}: {exc}") from exc
         dep_table = data.get("deps")
         if isinstance(dep_table, dict):
             for spec in dep_table.values():
@@ -167,72 +204,181 @@ def _parse_local_dep_paths(manifest_path: Path) -> list[Path]:
     return sorted(set(deps))
 
 
-def _collect_package_source_files(root_dir: Path) -> list[tuple[str, Path]]:
-    """Collect effective source files across a package and its local path deps."""
-    visited_pkgs: set[Path] = set()
-    queue: list[tuple[str, Path]] = [("root", root_dir.resolve())]
-    entries: list[tuple[str, Path]] = []
+def _source_file(path: Path) -> bool:
+    return path.name in _SOURCE_FILENAMES or path.suffix in _SOURCE_SUFFIXES or ".so." in path.name
 
+
+def _native_search_dirs(root: Path) -> tuple[list[Path], list[Path]]:
+    """Explicit project/user-supplied native search inputs, not an SDK resolver."""
+    include_dirs = [root]
+    library_dirs = [root]
+    for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"):
+        if key in os.environ:
+            include_dirs.extend(root / x for x in os.environ[key].split(os.pathsep))
+    if "LIBRARY_PATH" in os.environ:
+        library_dirs.extend(root / x for x in os.environ["LIBRARY_PATH"].split(os.pathsep))
+    # Cover ordinary direct, split and joined driver flags. Response files,
+    # implicit compiler search paths and linker internals remain platform scope.
+    for key in ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS"):
+        words = shlex.split(os.environ.get(key, ""))
+        i = 0
+        while i < len(words):
+            word = words[i]
+            for flag, dest in (("-isystem", include_dirs), ("-iquote", include_dirs), ("-I", include_dirs), ("-L", library_dirs)):
+                if word == flag and i + 1 < len(words):
+                    dest.append(root / words[i + 1]); i += 1
+                    break
+                if word.startswith(flag) and len(word) > len(flag):
+                    dest.append(root / word[len(flag):]); break
+            i += 1
+    return list(dict.fromkeys(include_dirs)), list(dict.fromkeys(library_dirs))
+
+
+def _manifest_native_inputs(manifest_path: Path, library_dirs: list[Path]) -> list[Path]:
+    if tomllib is None:
+        raise ValueError("Python 3.11+ is required for complete manifest input enumeration")
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    c = manifest.get("c", {})
+    if not isinstance(c, dict):
+        raise ValueError(f"invalid [c] manifest table: {manifest_path}")
+    base = manifest_path.parent
+    paths: list[Path] = []
+    for item in c.get("sources", []):
+        if isinstance(item, str):
+            paths.append(base / item)
+    for key in ("libs", "objc_libs"):
+        for item in c.get(key, []):
+            if not isinstance(item, str):
+                continue
+            if "/" in item or Path(item).suffix in _SOURCE_SUFFIXES:
+                paths.append(base / item)
+            else:
+                # Bind existing candidates in local and explicit search paths
+                # conservatively; the compiler's implicit SDK resolution is
+                # deliberately not claimed by this local content receipt.
+                for directory in [base, *library_dirs]:
+                    for ext in (".a", ".dylib", ".tbd", ".so", ".lib"):
+                        candidate = directory / ("lib" + item + ext)
+                        if candidate.is_file():
+                            paths.append(candidate)
+    return paths
+
+
+def _collect_package_source_files(root_dir: Path) -> list[tuple[str, Path]]:
+    """Enumerate local package/dependency sources, headers and declared artifacts.
+
+    This is a conservative input set, not a reconstruction of a C driver's
+    complete SDK/implicit search graph. The receipt labels that boundary.
+    """
+    visited_pkgs: set[Path] = set()
+    root = root_dir.resolve()
+    queue: list[tuple[str, Path]] = [("root", root)]
+    entries: list[tuple[str, Path]] = []
+    include_dirs, library_dirs = _native_search_dirs(root)
+    known_paths: set[Path] = set()
     while queue:
         prefix, pkg_dir = queue.pop(0)
         if pkg_dir in visited_pkgs or not pkg_dir.is_dir():
             continue
         visited_pkgs.add(pkg_dir)
-
         for cur_root, dirnames, filenames in os.walk(pkg_dir):
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in _PRUNED_SOURCE_DIRS and not d.startswith(".")
-            )
+            dirnames[:] = sorted(d for d in dirnames if d not in _PRUNED_SOURCE_DIRS and not d.startswith("."))
             cur_path = Path(cur_root)
             for fname in sorted(filenames):
                 fpath = cur_path / fname
-                if fname in _SOURCE_FILENAMES or fpath.suffix in _SOURCE_SUFFIXES:
+                if _source_file(fpath):
                     rel = fpath.relative_to(pkg_dir).as_posix()
                     entries.append((f"{prefix}:{rel}", fpath))
-
+                    known_paths.add(fpath.resolve())
         manifest = pkg_dir / "kova.toml"
         if manifest.is_file():
             for dep_dir in _parse_local_dep_paths(manifest):
                 if dep_dir not in visited_pkgs:
-                    rel_dep = Path(os.path.relpath(dep_dir, root_dir.resolve())).as_posix()
-                    dep_label = f"dep:{rel_dep}"
-                    queue.append((dep_label, dep_dir))
-
+                    queue.append((f"dep:{Path(os.path.relpath(dep_dir, root)).as_posix()}", dep_dir))
+            for p in _manifest_native_inputs(manifest, library_dirs):
+                resolved = p.resolve()
+                if resolved not in known_paths:
+                    known_paths.add(resolved)
+                    entries.append((f"native:{Path(os.path.relpath(p, root)).as_posix()}", p))
+    # Follow concrete transitive include/import candidates, including headers
+    # outside the package root. Bind every matching candidate conservatively
+    # since search precedence and language-specific implicit paths live in CC.
+    cursor = 0
+    while cursor < len(entries):
+        _, p = entries[cursor]; cursor += 1
+        if p.suffix not in _NATIVE_TEXT_SUFFIXES or not p.is_file():
+            continue
+        data = p.read_bytes().replace(b"\\\r\n", b"").replace(b"\\\n", b"")
+        for match in _INCLUDE_RE.finditer(data):
+            name = os.fsdecode(match.group(2))
+            roots = ([p.parent] if match.group(1) == b'"' else []) + include_dirs
+            for directory in roots:
+                candidate = directory / name
+                if candidate.is_file() and candidate.resolve() not in known_paths:
+                    known_paths.add(candidate.resolve())
+                    entries.append((f"header:{Path(os.path.relpath(candidate, root)).as_posix()}", candidate))
     entries.sort(key=lambda item: (item[0], str(item[1])))
     return entries
 
 
-def compute_source_digest(
-    pkg_dir: Path | str, extra_files: list[Path | str] | None = None
-) -> str:
-    """Compute SHA-256 over effective package sources (kova.toml, *.kova, c.h, *.c, *.m)."""
+def capture_source_receipt(
+    pkg_dir: Path | str, extra_files: list[Path | str] | None = None, *,
+    repository: bool = False,
+) -> dict[str, Any]:
+    """Hash the actual enumerated source bytes; record the scope explicitly.
+
+    For the global assurance suite, include every tracked/nonignored worktree
+    file plus local package dependencies. For package evidence, include the
+    conservative local native closure above. SDK/system headers, computed
+    includes and external runtime toolchains need compiler-produced receipts;
+    do not label this enumeration a complete resolved build graph.
+    """
     root = Path(pkg_dir).resolve()
-    entries = _collect_package_source_files(root)
-
-    seen_real: set[Path] = {p.resolve() for _, p in entries}
+    entries: list[tuple[str, Path]] = []
+    if repository:
+        top = Path(subprocess.check_output(["git", "-C", str(root), "rev-parse", "--show-toplevel"], text=True).strip()).resolve()
+        if top != root:
+            raise ValueError(f"repository source receipt requires its root: {root}")
+        listed = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        rels = sorted(os.fsdecode(name) for name in set(listed.split(b"\0")) if name)
+        entries.extend((f"repo:{name}", root / name) for name in rels)
+        # Also bind native/local path dependencies referenced by packages,
+        # including ignored or external files the Git inventory cannot see.
+        for name in rels:
+            if Path(name).name == "kova.toml" and (root / name).is_file():
+                entries.extend((f"pkg:{name}:{label}", path) for label, path in _collect_package_source_files((root / name).parent))
+    else:
+        entries = _collect_package_source_files(root)
+    # Every explicitly supplied input, including a missing one, gets a record.
     if extra_files:
-        resolved_extras: list[Path] = []
-        for raw in extra_files:
-            p = Path(raw).resolve()
-            if p.is_file() and p not in seen_real:
-                seen_real.add(p)
-                resolved_extras.append(p)
-        resolved_extras.sort(key=lambda p: Path(os.path.relpath(p, root)).as_posix())
-        for p in resolved_extras:
-            rel_extra = Path(os.path.relpath(p, root)).as_posix()
-            entries.append((f"extra:{rel_extra}", p))
+        entries.extend((f"extra:{Path(os.path.relpath(Path(raw).absolute(), root)).as_posix()}", Path(raw).absolute()) for raw in extra_files)
+    by_label = {label: p for label, p in entries}
+    h = hashlib.sha256(b"kova-source-receipt-v2\0")
+    digests: dict[Path, str] = {}
+    for label, fpath in sorted(by_label.items()):
+        h.update(label.encode("utf-8", errors="surrogateescape") + b"\0")
+        if not fpath.is_file():
+            h.update(b"missing-or-non-file\0")
+            continue
+        resolved = fpath.resolve()
+        if resolved not in digests:
+            digests[resolved] = compute_file_sha256(resolved)
+        if fpath.is_symlink():
+            h.update(b"symlink\0" + os.fsencode(os.readlink(fpath)) + b"\0")
+        h.update(digests[resolved].encode("ascii") + b"\0")
+    env_hash = hashlib.sha256(json.dumps({key: os.environ.get(key) for key in _NATIVE_ENV_NAMES}, sort_keys=True).encode("utf-8")).hexdigest()
+    h.update(b"native-env\0" + env_hash.encode("ascii"))
+    return {
+        "source_digest": h.hexdigest(),
+        "file_count": len(by_label),
+        "scope": "repository-and-local-inputs" if repository else "package-local-inputs",
+        "native_environment_sha256": env_hash,
+        "limitations": ["Conservative local source/header/artifact enumeration; compiler-implicit SDK, computed include, external dependency and runtime resolution are not established by this receipt alone."],
+    }
 
-    h = hashlib.sha256()
-    h.update(b"kova-source-digest-v1\0")
-    for label, fpath in entries:
-        data = fpath.read_bytes()
-        label_b = label.encode("utf-8")
-        h.update(f"{len(label_b)}:".encode("ascii"))
-        h.update(label_b)
-        h.update(f"\0{len(data)}\0".encode("ascii"))
-        h.update(data)
-        h.update(b"\0")
-    return h.hexdigest()
+
+def compute_source_digest(pkg_dir: Path | str, extra_files: list[Path | str] | None = None) -> str:
+    return capture_source_receipt(pkg_dir, extra_files)["source_digest"]
 
 
 def detect_target() -> str:
@@ -293,8 +439,9 @@ def collect_git_metadata(
 
 def probe_tool_version(tool_name: str, tool_path: Path, digest: str) -> str:
     """Return non-empty version string for a tool binary without failing on unsupported flags."""
-    if tool_name == "kprove":
-        return f"kprove-sha256:{digest[:12]}"
+    if tool_name in ("kprove", "aq_engine_slice", "kbind"):
+        # Do not execute an application/runner just to obtain metadata.
+        return f"{tool_name}-sha256:{digest[:12]}"
     try:
         proc = subprocess.run(
             [str(tool_path), "--version"],
@@ -475,6 +622,267 @@ def build_evidence(
         "checks": list(checks),
         "overall_status": computed_overall,
     }
+
+
+ASSURANCE_GATE_CHECKS = frozenset({"assurance_numeric_oracle", "abi_manifest", "warm_cold_matrix", "quint_manifest", "quint_replay", "domain_property"})
+_CHILD_REQUIRED_CHECKS: dict[str, frozenset[str]] = {
+    "assurance_numeric_oracle": frozenset({"oracle_self_check", "native_kova_vs_oracle", "kprove_smt_vs_oracle", "kprove_emit_tests_conformance"}),
+    "abi_manifest": frozenset({"manifest_self", "canonical_tags_kova", "bridge_kova", "rust_crate", "decimal_canon_kova"}),
+    "warm_cold_matrix": frozenset({
+        "M01_noop_hit_c_objc", "M02_optional_header_create_remove_shadow", "M03_c_vs_objc_include_paths",
+        "M04_directive_splicing_and_timestamp", "M05_mixed_c_objc_archive_lazy_c", "M06_unrelated_objc_archive_isolation",
+        "M07_split_and_joined_linker_flags_dylib_first", "M08_wrapper_cc_forward_and_inverse",
+        "M09_kbind_deployment_target_and_objc_categories", "M10_cert_and_output_tamper",
+    }),
+    "quint_replay": frozenset("quint_replay.scenario_" + name for name in (
+        "a_randomized_replay", "b_crash_restart_resume", "c_legacy_migrations",
+        "d_sse_pagination_503", "e_pre_exec_failure_16_fields", "f_observed_model_trace",
+    )),
+    "domain_property": frozenset({"domain_property_sanitize", "domain_property_release"}),
+}
+# The default invocations have fixed quantitative inventories as well as IDs.
+# A missing numeric case or shortened seeded property run cannot lower this
+# denominator just by returning a smaller successful child report.
+CHILD_FIXED_COUNTS = {
+    "assurance_numeric_oracle": {"oracle_self_check": 4, "native_kova_vs_oracle": 2, "kprove_smt_vs_oracle": 57, "kprove_emit_tests_conformance": 7},
+    "domain_property": {"domain_property_sanitize": 2000, "domain_property_release": 2000},
+}
+
+_CHILD_TOOLS = {
+    "assurance_numeric_oracle": {"kova": "kova", "kprove": "kprove", "z3": "z3", "cvc5": "cvc5"},
+    "abi_manifest": {"kova": "kova", "python3": "python3"},
+    "warm_cold_matrix": {"kova": "kova_proved", "kova_proved": "kova_proved", "clang": "clang", "kbind": "kbind", "libtool": "libtool", "nm": "nm", "python": "python3"},
+    "quint_replay": {"kova": "kova", "aq_engine_slice": "aq_engine_slice", "quint": "quint"},
+    "domain_property": {"kova": "kova", "python3": "python3"},
+}
+
+
+def receipt_digest(doc: dict) -> str:
+    """Digest the retained child JSON's canonical UTF-8 serialization."""
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def validate_assurance_child(
+    name: str, doc: Any, *, expected_sha: str, expected_dirty: bool,
+    target: str, expected_digests: dict[str, str], abi_scope: str,
+    aq_rev: str | None, require_pass: bool,
+    expected_paths: dict[str, str] | None = None,
+) -> ValidationResult:
+    # Child contexts can have distinct, narrower source digests and tool roles.
+    # Validate them independently; never overwrite them with the parent context.
+    if not isinstance(doc, dict) or doc.get("mode") != "assurance" or doc.get("assurance_profile"):
+        return ValidationResult(False, ["expected standalone assurance pillar receipt"])
+    result = _validate_core(doc, expected_sha=expected_sha, allow_dirty=expected_dirty, require_pass=require_pass)
+    errors = list(result.errors)
+    if doc.get("dirty") != expected_dirty or doc.get("target") != target:
+        errors.append("child receipt dirty/target context differs from gate")
+    required = _CHILD_REQUIRED_CHECKS.get(name)
+    if required is None:
+        errors.append(f"unknown child assurance pillar {name!r}")
+    else:
+        if name == "abi_manifest" and abi_scope == "cross_repo":
+            required = required | {"aq_core_bridge"}
+        claims = doc.get("required_checks")
+        if not isinstance(claims, list) or not all(isinstance(x, str) for x in claims) or set(claims) != required:
+            errors.append(f"child receipt required inventory mismatch for {name}")
+        if require_pass:
+            checks = doc.get("checks")
+            if not isinstance(checks, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str) for row in checks) or {row["id"] for row in checks} != required:
+                errors.append(f"child receipt executed inventory mismatch for {name}")
+    if require_pass and name in CHILD_FIXED_COUNTS:
+        inventory = CHILD_FIXED_COUNTS[name]
+        rows = doc.get("checks")
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] in inventory:
+                    count = inventory[row["id"]]
+                    if row.get("expected_cases") != count or row.get("actual_cases") != count:
+                        errors.append(f"child check {row['id']!r} default case inventory mismatch (expected {count})")
+        if name == "assurance_numeric_oracle":
+            total = sum(inventory.values())
+            cases = doc.get("cases")
+            if doc.get("expected_cases") != total or doc.get("actual_cases") != total or doc.get("passed_cases") != total or doc.get("failed_cases") != 0 or not isinstance(cases, list) or len(cases) != total or not all(isinstance(c, dict) and c.get("status") == "PASS" for c in cases):
+                errors.append("numeric oracle receipt does not establish all 70 required successful cases")
+    digests = doc.get("tool_digests", {})
+    if isinstance(digests, dict):
+        for child_name, gate_name in _CHILD_TOOLS.get(name, {}).items():
+            expected = expected_digests.get(gate_name)
+            if not _is_hex64(expected) or digests.get(child_name) != expected:
+                errors.append(f"child receipt actual {child_name} digest differs from selected {gate_name}")
+            child_paths = doc.get("tool_paths")
+            if expected_paths is not None and require_pass and (not isinstance(child_paths, dict) or child_paths.get(child_name) != expected_paths.get(gate_name)):
+                errors.append(f"child receipt actual {child_name} path differs from selected {gate_name}")
+    if isinstance(digests, dict) and require_pass:
+        rows = doc.get("checks")
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                cid = row.get("id")
+                role = None
+                if name == "assurance_numeric_oracle":
+                    role = {"native_kova_vs_oracle": "kova", "kprove_smt_vs_oracle": "kprove", "kprove_emit_tests_conformance": "kprove"}.get(cid)
+                elif name == "warm_cold_matrix":
+                    role = "kova_proved"
+                elif name == "quint_replay":
+                    role = "aq_engine_slice"
+                elif name == "domain_property":
+                    role = "kova"
+                if role and (row.get("requires_binary") is not True or row.get("binary_sha256") != digests.get(role)):
+                    errors.append(f"child check {cid!r} is not bound to actual {role} binary")
+    if name == "abi_manifest":
+        if doc.get("abi_scope") != abi_scope:
+            errors.append("ABI receipt scope does not match the requested gate scope")
+        if abi_scope == "cross_repo":
+            ref = doc.get("reference")
+            if not isinstance(ref, dict) or ref.get("expected_sha") != aq_rev or ref.get("git_sha") != aq_rev or ref.get("dirty") is not False or doc.get("reference_status") != "verified":
+                errors.append("ABI receipt lacks clean verified requested Rust reference revision")
+        elif doc.get("reference_status") != "not_checked" or doc.get("reference") is not None:
+            errors.append("local ABI receipt must explicitly disclaim cross-repo verification")
+    return ValidationResult(not errors, errors)
+
+
+QUEUE_MODEL_TESTS = frozenset({
+    "test_enqueue_dedup_and_sse_order", "test_pre_exec_retry_exhaust_and_fail",
+    "test_transient_compensate_and_recovery", "test_crash_pause_restart_and_resume",
+    "test_cancel_ownership_preserves_timers", "test_daemon_sigkill_reconcile_starting",
+})
+
+
+def model_inventory(path: Path) -> list[dict[str, Any]]:
+    """Record the required model inputs and named runs in the selected manifest."""
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        columns = line.split("\t")
+        if len(columns) != 5:
+            raise ValueError(f"unsupported Quint manifest row: {line!r}")
+        spec, invs, names, samples, steps = columns
+        spec_path = (path.parent / spec).resolve()
+        rows.append({"path": str(spec_path), "sha256": compute_file_sha256(spec_path),
+                     "invariants": invs.split(","), "named_tests": [] if names == "-" else names.split(","),
+                     "max_samples": int(samples) if samples != "-" else 2000,
+                     "max_steps": int(steps) if steps != "-" else 20})
+    return rows
+
+
+def has_required_queue_model(rows: Any, queue_path: str | None = None) -> bool:
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+            continue
+        if (row["path"] == queue_path if queue_path is not None else Path(row["path"]).name == "aq_engine_queue.qnt"):
+            tests, invs = row.get("named_tests"), row.get("invariants")
+            if isinstance(tests, list) and all(isinstance(t, str) for t in tests) and QUEUE_MODEL_TESTS <= set(tests) and isinstance(invs, list) and "all_invariants" in invs and _is_strict_int(row.get("max_samples")) and row["max_samples"] >= 2000 and _is_strict_int(row.get("max_steps")) and row["max_steps"] >= 25 and _is_hex64(row.get("sha256")):
+                return True
+    return False
+
+
+def _validate_gate_context(doc: dict, checks_by_id: dict, require_complete: bool) -> list[str]:
+    errors: list[str] = []
+    identity = doc.get("input_identity")
+    if not isinstance(identity, dict):
+        if doc.get("assurance_profile"):
+            errors.append("aggregate assurance report missing input identity")
+        return errors
+    before, after = identity.get("before"), identity.get("after")
+    if not isinstance(before, dict):
+        return ["invalid pre-run input identity"]
+    if require_complete and (before != after or identity.get("errors") != []):
+        errors.append("gate input identity is incomplete or changed during execution")
+    for key in ("git_sha", "dirty", "target"):
+        if before.get(key) != doc.get(key):
+            errors.append(f"gate input identity {key} mismatch")
+    source = before.get("source")
+    if not isinstance(source, dict) or source.get("source_digest") != doc.get("source_digest") or source != doc.get("source_receipt"):
+        errors.append("gate source receipt mismatch")
+    tools = before.get("tools")
+    digests = doc.get("tool_digests")
+    if not isinstance(tools, dict) or not isinstance(digests, dict):
+        return errors + ["invalid pre-run tool identity"]
+    for key, info in tools.items():
+        if not isinstance(info, dict) or not _is_hex64(info.get("sha256")) or info["sha256"] != digests.get(key):
+            if require_complete:
+                errors.append(f"gate selected tool {key!r} identity is missing or differs")
+    if doc.get("assurance_profile") != "assurance-gate-v1":
+        if doc.get("assurance_profile") is not None:
+            errors.append("unknown aggregate assurance profile")
+        return errors
+    claims = doc.get("required_checks")
+    if not isinstance(claims, list) or not all(isinstance(x, str) for x in claims) or set(claims) != ASSURANCE_GATE_CHECKS:
+        errors.append("aggregate assurance gate requires the complete independent model and pillar inventory")
+    scope = doc.get("abi_scope")
+    if scope not in ("local", "cross_repo") or doc.get("runner_scope") not in ("canonical", "custom-checks"):
+        errors.append("aggregate assurance gate scope is invalid")
+    aq_rev = doc.get("aq_reference_rev")
+    if scope == "cross_repo":
+        ref = before.get("reference")
+        if not _is_hex40(aq_rev) or not isinstance(ref, dict) or ref.get("git_sha") != aq_rev or ref.get("dirty") is not False:
+            if require_complete:
+                errors.append("aggregate reference was not pinned cleanly")
+    elif aq_rev is not None:
+        errors.append("local assurance gate must not claim external reference revision")
+    for name in _CHILD_REQUIRED_CHECKS:
+        row = checks_by_id.get(name)
+        if row is None:
+            continue
+        child = row.get("child_evidence")
+        if not isinstance(child, dict):
+            if row.get("status") == "pass" or require_complete:
+                errors.append(f"{name}: missing validated child receipt")
+            continue
+        try:
+            if row.get("artifact_sha256") != receipt_digest(child):
+                errors.append(f"{name}: child receipt digest mismatch")
+        except (ValueError, UnicodeError) as exc:
+            errors.append(f"{name}: invalid child receipt serialization: {exc}")
+        if row.get("status") == "pass" or require_complete:
+            validation = validate_assurance_child(name, child, expected_sha=before.get("git_sha"), expected_dirty=before.get("dirty"), target=before.get("target"), expected_digests=digests, abi_scope=scope, aq_rev=aq_rev, require_pass=True,
+                expected_paths={key: info.get("resolved_path") for key, info in tools.items() if isinstance(info, dict)})
+            errors.extend(f"{name}: {msg}" for msg in validation.errors)
+            if name == "abi_manifest" and scope == "cross_repo" and isinstance(before.get("reference"), dict):
+                child_ref = child.get("reference")
+                if not isinstance(child_ref, dict) or child_ref.get("path") != before["reference"].get("path"):
+                    errors.append("ABI receipt reference path differs from selected reference")
+            cache_policy = doc.get("cache_policy")
+            child_rows = child.get("checks", [])
+            if isinstance(cache_policy, dict):
+                no_cache = cache_policy.get("no_cache_requested") is True
+                if name == "domain_property":
+                    if child.get("cache_policy") != ("no_cache" if no_cache else "default"):
+                        errors.append("domain property receipt does not match requested compilation cache policy")
+                    if isinstance(child_rows, list):
+                        for mode_row in child_rows:
+                            if not isinstance(mode_row, dict):
+                                continue
+                            fresh, cached = mode_row.get("fresh_cases"), mode_row.get("cached_cases")
+                            if not _is_strict_int(fresh) or not _is_strict_int(cached) or fresh + cached != mode_row.get("actual_cases") or (no_cache and cached):
+                                errors.append("domain property fresh/cache coverage counts mismatch")
+                elif name == "warm_cold_matrix" and child.get("cache_policy") != "deliberate-warm-and-no-cache-comparison":
+                    errors.append("matrix receipt does not identify deliberate warm vs no-cache comparison")
+                elif name == "assurance_numeric_oracle" and child.get("cache_policy") != "always-fresh-native-and-solver":
+                    errors.append("numeric receipt does not identify its always-fresh native/solver policy")
+            if isinstance(child_rows, list) and all(isinstance(r, dict) and _is_strict_int(r.get("expected_cases")) and _is_strict_int(r.get("actual_cases")) for r in child_rows):
+                if sum(r["expected_cases"] for r in child_rows) != row.get("expected_cases") or sum(r["actual_cases"] for r in child_rows) != row.get("actual_cases"):
+                    errors.append(f"{name}: aggregate counts do not match validated child rows")
+    model = checks_by_id.get("quint_manifest")
+    if model is not None and (model.get("status") == "pass" or require_complete):
+        receipt = model.get("model_receipt")
+        if not isinstance(receipt, dict) or receipt.get("manifest_sha256") != model.get("artifact_sha256") or not _is_hex64(receipt.get("manifest_sha256")) or not _is_hex64(receipt.get("runner_sha256")) or not isinstance(receipt.get("observed_run_lines"), list) or len(receipt["observed_run_lines"]) != model.get("expected_cases") or not all(isinstance(line, str) and re.match(r"^QUINT (?:RUN|CACHED) \[", line) for line in receipt["observed_run_lines"]) or not has_required_queue_model(receipt.get("specifications")) or receipt.get("tool_sha256") != digests.get("quint") or not isinstance(receipt.get("specifications"), list) or len(receipt["specifications"]) != model.get("expected_cases"):
+            errors.append("missing complete distinct Quint model receipt")
+        else:
+            fresh_count = sum(line.startswith("QUINT RUN ") for line in receipt["observed_run_lines"])
+            cached_count = len(receipt["observed_run_lines"]) - fresh_count
+            if receipt.get("fresh_runs") != fresh_count or receipt.get("cached_runs") != cached_count or (receipt.get("no_cache_requested") is True and cached_count):
+                errors.append("Quint model cache receipt/count mismatch")
+            replay = checks_by_id.get("quint_replay", {}).get("child_evidence")
+            spec = replay.get("quint_spec") if isinstance(replay, dict) else None
+            queue_rows = [r for r in receipt["specifications"] if isinstance(r, dict) and isinstance(r.get("path"), str) and Path(r["path"]).name == "aq_engine_queue.qnt"]
+            if require_complete and (not isinstance(spec, dict) or len(queue_rows) != 1 or spec.get("sha256") != queue_rows[0].get("sha256") or spec.get("path") != queue_rows[0].get("path") or spec.get("manifest_sha256") != receipt.get("manifest_sha256")):
+                errors.append("Quint model and executable replay receipts are not tied to the same spec/manifest")
+    return errors
 
 
 def _validate_core(
@@ -783,6 +1191,9 @@ def _validate_core(
             "mode 'exploratory' cannot claim overall_status 'pass' (must be 'incomplete')"
         )
 
+    if doc.get("validation_errors") and overall_status == "pass":
+        errors.append("overall_status cannot be 'pass' with validation errors")
+
     if overall_status == "pass" and non_pass_checks:
         details = ", ".join(f"{cid}={st}" for cid, st in non_pass_checks)
         errors.append(
@@ -818,6 +1229,7 @@ def _validate_core(
             details = ", ".join(f"{cid}={st}" for cid, st in non_pass_checks)
             errors.append(f"non-pass checks present in evidence: {details}")
 
+    errors.extend(_validate_gate_context(doc, checks_by_id, require_pass or overall_status == "pass"))
     return ValidationResult(len(errors) == 0, errors)
 
 
@@ -914,6 +1326,7 @@ def _cmd_emit(args: argparse.Namespace) -> int:
     tool_digests: dict[str, str] = {}
     required_checks: list[str] = []
     checks: list[dict[str, Any]] = []
+    merge_context: dict[str, Any] | None = None
 
     for merge_path in args.merge or []:
         try:
@@ -924,6 +1337,24 @@ def _cmd_emit(args: argparse.Namespace) -> int:
         if not isinstance(src, dict):
             sys.stderr.write(f"ERROR: --merge {merge_path} must be a JSON object\n")
             return 2
+        # A combined document has one run context. Never collapse checks from
+        # different revisions, source sets, targets or incompatible toolchains.
+        structure = validate_structure(src, allow_dirty=True)
+        if not structure.ok:
+            sys.stderr.write(f"ERROR: invalid evidence to merge {merge_path}: {'; '.join(structure.errors)}\n")
+            return 2
+        identities = {"mode": merged_mode, "git_sha": merged_git_sha, "dirty": merged_dirty,
+                      "source_digest": merged_source_digest, "target": merged_target}
+        incompatible = [k for k, v in identities.items() if v is not None and src.get(k) != v]
+        if merge_context is not None:
+            incompatible.extend(k for k in ("source_receipt", "input_identity", "assurance_profile", "abi_scope", "runner_scope") if merge_context.get(k) != src.get(k))
+        for field, prior in (("tool_versions", tool_versions), ("tool_digests", tool_digests)):
+            incompatible.extend(f"{field}.{k}" for k, v in src[field].items() if k in prior and prior[k] != v)
+        if incompatible:
+            sys.stderr.write(f"ERROR: incompatible evidence merge context {merge_path}: {', '.join(incompatible)}\n")
+            return 2
+        if merge_context is None:
+            merge_context = src
         if merged_mode is None and isinstance(src.get("mode"), str):
             merged_mode = src["mode"]
         if merged_git_sha is None and isinstance(src.get("git_sha"), str):
@@ -968,6 +1399,11 @@ def _cmd_emit(args: argparse.Namespace) -> int:
         tool_paths[k] = v
     if tool_paths:
         probed_versions, probed_digests = collect_tool_metadata(tool_paths)
+        if merge_context is not None and any(
+            name in prior and prior[name] != value for prior, incoming in ((tool_versions, probed_versions), (tool_digests, probed_digests)) for name, value in incoming.items()
+        ):
+            sys.stderr.write("ERROR: supplied tool identity conflicts with merged evidence\n")
+            return 2
         tool_versions.update(probed_versions)
         tool_digests.update(probed_digests)
 
@@ -977,6 +1413,9 @@ def _cmd_emit(args: argparse.Namespace) -> int:
         except ValueError as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
             return 2
+        if merge_context is not None and k in tool_versions and tool_versions[k] != v:
+            sys.stderr.write(f"ERROR: supplied tool version conflicts with merged evidence: {k}\n")
+            return 2
         tool_versions[k] = v
 
     for item in args.tool_digest or []:
@@ -984,6 +1423,9 @@ def _cmd_emit(args: argparse.Namespace) -> int:
             k, v = _parse_kv_pair(item, "--tool-digest")
         except ValueError as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
+            return 2
+        if merge_context is not None and k in tool_digests and tool_digests[k] != v:
+            sys.stderr.write(f"ERROR: supplied tool digest conflicts with merged evidence: {k}\n")
             return 2
         tool_digests[k] = v
 
@@ -1026,24 +1468,29 @@ def _cmd_emit(args: argparse.Namespace) -> int:
         overall_status=args.overall_status,
     )
 
-    rendered = json.dumps(doc, indent=2) + "\n"
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(rendered, encoding="utf-8")
-    else:
-        sys.stdout.write(rendered)
-
+    if merge_context is not None:
+        for key in ("source_receipt", "input_identity", "assurance_profile", "abi_scope", "runner_scope"):
+            if key in merge_context:
+                doc[key] = merge_context[key]
+    rc = 0
     if args.validate:
-        res = validate_evidence(
-            doc, expected_sha=args.expected_sha, allow_dirty=args.allow_dirty
-        )
+        res = validate_evidence(doc, expected_sha=args.expected_sha, allow_dirty=args.allow_dirty)
         if not res.ok:
+            doc["overall_status"] = "fail"
+            doc["validation_errors"] = res.errors
             sys.stderr.write(f"EVIDENCE INVALID: {len(res.errors)} error(s)\n")
             for err in res.errors:
                 sys.stderr.write(f"  - {err}\n")
-            return 1
-    return 0
+            rc = 1
+    try:
+        if args.out:
+            write_evidence_atomic(Path(args.out), doc)
+        else:
+            sys.stdout.write(json.dumps(doc, indent=2, allow_nan=False) + "\n")
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"ERROR: could not publish evidence: {exc}\n")
+        return 2
+    return rc
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
