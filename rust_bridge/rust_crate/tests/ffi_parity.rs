@@ -2500,7 +2500,7 @@ fn batch16_abi_v19_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 19);
+    assert!(abi_version() >= 19);
 
     // 1. backlog/agent_ticket.rs (Ticket #143 / AG-144)
     assert!(!agent_ticket_kind_allows_card(AgentKind::PersonalAssistant));
@@ -2955,4 +2955,435 @@ fn batch16_abi_v19_parity() {
     assert_eq!(trigger_validate_limits_bounds(24, 3, 60, false), 4);
     assert_eq!(trigger_validate_webhook_bounds(59, 0), 1);
     assert_eq!(trigger_validate_quota_bounds(false, true, 721, 50), 2);
+}
+
+#[test]
+fn batch17_abi_v20_parity() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert_eq!(EXPECTED_ABI_VERSION, 20);
+
+    // 1. changes.rs
+    assert_eq!(change_kind_of(0), 0);
+    assert_eq!(change_kind_of(2), 1);
+    assert_eq!(change_kind_of(4), 2);
+    assert_eq!(change_kind_of(6), 3);
+    assert_eq!(change_kind_of(8), 4);
+    assert_eq!(change_kind_of(9), 255);
+    assert_eq!(change_thing_kind(4, true), 5);
+    assert_eq!(change_thing_kind(4, false), 4);
+    assert!(change_is_about_same_shape(3, 4, true, false, false));
+    assert!(change_is_about_same_shape(8, 8, false, false, false));
+    assert_eq!(change_take_verdict(false, false, 200), 2);
+    assert_eq!(change_take_verdict(false, false, 199), 3);
+
+    // 2. teams/progress.rs
+    assert!(!team_progress_branch_split_rejected(0, 10));
+    assert!(!team_progress_branch_split_rejected(1, 0));
+    assert!(team_progress_branch_split_rejected(1, 1));
+    assert!(team_progress_branch_split_rejected(2, 0));
+    assert_eq!(
+        team_progress_refresh_state(4, true, true, true, 0, true, true),
+        65028
+    );
+    assert_eq!(
+        team_progress_refresh_state(0, false, false, true, 9, false, false),
+        1 + 9 * 256
+    );
+    assert!(team_progress_is_standing_attempt(8, false));
+    assert!(!team_progress_is_standing_attempt(8, true));
+    assert!(team_progress_is_superseded_entry(
+        true, true, true, true, true, false, 2, 1, 1, 2
+    ));
+    assert_eq!(team_progress_release_action(false, false, true, 6, 3, 2), 2);
+    assert!(team_progress_needs_decision(3, false));
+    assert!(!team_progress_needs_decision(5, true));
+
+    // 3. sessions/retold.rs
+    assert_eq!(retold_budget_after_brief(0), 47_300);
+    assert_eq!(retold_budget_after_brief(50_000), 0);
+    assert!(retold_goes_along(4));
+    assert!(!retold_goes_along(2));
+    assert!(retold_tells_what_was_said(4, true));
+    assert_eq!(retold_action_piece_cost(10, 1), 27);
+    assert_eq!(retold_truncate_keep_chars(6_001, 6_000), Some(5_985));
+    assert_eq!(retold_truncate_keep_chars(6_000, 6_000), None);
+
+    // 4. conversation_fill.rs
+    assert!(fill_is_of_person(false, true, 3));
+    assert!(!fill_is_of_person(false, true, 2));
+    assert_eq!(fill_entry_action(3), 4);
+    assert_eq!(fill_compare_heavy_piece(200, 0, 5, 100, 9, 1), -1);
+    assert_eq!(fill_compare_source_used(10, 0, 2, b"a", 10, 0, 2, b"b"), -1);
+
+    // 5. settings.rs
+    assert!(settings_is_env_name(b"RUST_LOG"));
+    assert!(!settings_is_env_name(b"A=B"));
+    assert!(!settings_is_env_name("A\u{00A0}B".as_bytes()));
+    assert!(settings_is_reserved_env_name(b"  AQ_FOO  "));
+    assert!(settings_is_reserved_env_name(b"CODEX_HOME"));
+    assert_eq!(settings_validate_env_entry(b"K", b"v\0w"), 2);
+    assert_eq!(
+        settings_validate_numeric_bounds(false, 0, false, 0, false, 0, 5, true, 2),
+        4
+    );
+    assert!(settings_is_external_safe_field(b"tickets.after_done"));
+    assert!(!settings_is_external_safe_field(
+        b"tickets.worktree_setup_commands"
+    ));
+    assert!(!settings_is_external_safe_field(b"modules"));
+
+    // 6. app_map/mod.rs
+    assert_eq!(app_map_level_of_scope(0), 4);
+    assert_eq!(app_map_level_of_scope(3), 255);
+    assert_eq!(app_map_level_to_scope(1), 4);
+    assert_eq!(app_map_level_from_str(b"folder"), 3);
+    assert_eq!(app_map_strip_step_parens_span(b"(abc)"), Some((1, 4)));
+    assert_eq!(app_map_strip_step_parens_span(b"abc"), None);
+    assert!(app_map_spot_needs_save(true, true));
+
+    // 7. agent_setup.rs (including Unicode Cc & U+2028/U+2029 parity against Rust std::char)
+    assert_eq!(agent_setup_check_name("  Alice  ".as_bytes()), (0, 5));
+    assert_eq!(agent_setup_check_name("a\u{2028}b".as_bytes()), (2, 1));
+    assert_eq!(agent_setup_check_name("a\u{0085}b".as_bytes()), (2, 1));
+    assert!(agent_setup_check_instructions_len(60_000));
+    assert!(!agent_setup_check_instructions_len(60_001));
+    assert_eq!(agent_setup_refuse_setting_up(1, true, false), 1);
+    assert_eq!(
+        agent_setup_refuse_setup_of(1, false, 1, true, true, false, false),
+        8
+    );
+    assert_eq!(agent_setup_kept_mode(0, 1), 0);
+    assert_eq!(agent_setup_kept_mode(1, 0), 255);
+    assert_eq!(agent_setup_refuse_memory(1, 3), 1);
+    assert_eq!(agent_setup_refuse_memory(4, 0), 0);
+    assert_eq!(
+        agent_setup_instructions_replace_verdict(false, false, true),
+        2
+    );
+
+    // 8. agent_choices.rs
+    assert!(agent_choice_change_drops_model(true, true, false));
+    assert_eq!(
+        agent_choice_check_effort_verdict(true, true, true, false, false),
+        2
+    );
+    assert_eq!(agent_choice_refuse_role(2, b"role-personal-assistant"), 1);
+    assert_eq!(
+        agent_choice_refuse_role_change(false, 2, b"r1", b"r1", false),
+        4
+    );
+
+    // 9. module_settings/registry.rs
+    assert!(module_setting_is_valid_key(b"sync_interval-1"));
+    assert!(!module_setting_is_valid_key(b"Bad"));
+    assert!(module_setting_is_valid_module_id(b"mod_1"));
+    assert!(module_setting_scope_allowed(2));
+    assert!(!module_setting_scope_allowed(4));
+    assert_eq!(
+        module_setting_parse_canonical_path(b"modules.foo.bar"),
+        Some((8, 11, 12, 15))
+    );
+    assert_eq!(module_setting_check_scope_limits(64, 4096), 0);
+    assert_eq!(module_setting_check_scope_limits(64, 4097), 2);
+    assert_eq!(
+        module_setting_check_spec_meta(0, 1, false, true, false, false, 4, false),
+        4
+    );
+
+    // 10. knowledge/resolver.rs
+    assert!(knowledge_is_project_global_subroot_ci(b"CONVENTIONS"));
+    assert_eq!(
+        knowledge_validate_memory_folder_path(2, b"global/decisions/auth"),
+        0
+    );
+    assert_eq!(knowledge_validate_memory_folder_path(2, b"global/bad"), 7);
+    assert_eq!(knowledge_validate_memory_cue(b"  cue  "), (0, 3));
+    assert!(knowledge_can_access_note_scope(0, 4, false));
+    assert!(knowledge_may_change_notes(0, 4, false, false, b"user"));
+    assert!(!knowledge_may_change_notes(0, 4, false, false, b"other"));
+    assert!(knowledge_skill_layer_counts(5, true, 1));
+    assert!(knowledge_toolkit_can_include_skill(1, true, 1, true));
+    assert_eq!(knowledge_new_library_slug_check(b"My Skill", false, b""), 0);
+    assert_eq!(knowledge_new_library_slug_check(b"123", false, b""), 1);
+
+    // 11. conversations.rs
+    assert_eq!(conversation_execution_state_parse(b"rate_limited"), 6);
+    assert!(conversation_execution_state_is_active(1));
+    assert_eq!(conversation_execution_to_turn_state(6), 7);
+    assert_eq!(conversation_turn_state_parse(b"queued"), 0);
+    assert_eq!(conversation_entry_kind_parse(b"tool_call"), 2);
+    assert_eq!(conversation_title_plan(b"  Title\nbody", false), (2, 2, 7));
+
+    // 12. mail.rs
+    assert_eq!(mail_status_parse(b"replied"), 3);
+    assert_eq!(mail_send_per_sender_limit(true), 36);
+    assert_eq!(mail_check_texts(false, 200, false, 8_000), 0);
+    assert_eq!(mail_check_checkpoint_fields(false, true, 1, 0, 0, 0, 0), 1);
+    assert_eq!(
+        mail_check_unanswered_subject(true, true, 1, 100_000, 700_000),
+        Some(10)
+    );
+    assert_eq!(mail_check_exchange_budget(9, 12, false), (2, 10));
+    assert!(mail_subject_has_re_prefix(b"\tRe: topic"));
+
+    // 13. epics/plan.rs
+    assert_eq!(epic_plan_check_header(1, true, true, false), 3);
+    assert_eq!(
+        epic_plan_check_line_rules(false, false, false, false, false, true),
+        5
+    );
+    assert_eq!(epic_plan_agreed_run_verdict(false, true, false, 2), 2);
+    assert_eq!(epic_plan_check_agreed_kept(true, 5, 1), 1);
+
+    // 14. domain.rs
+    assert_eq!(domain_agent_kind_parse(b"ephemeral"), 3);
+    assert_eq!(domain_agent_purpose_parse(b"flash"), 0);
+    assert!(!domain_agent_is_restricted_by_role(0, true));
+    assert!(domain_agent_is_restricted_by_role(1, true));
+
+    // 15. backlog/worktrees.rs
+    assert!(worktree_merge_state_is_outstanding(4));
+    assert!(!worktree_obstacle_can_be_overruled(8));
+    assert_eq!(
+        worktree_removal_obstacles_mask(false, false, false, false, false, false, 0, 0, false),
+        128
+    );
+    assert!(worktree_may_clean_up(false, true, 3, 3_600_000, true));
+    assert_eq!(worktree_cleanup_deletes_branch(2, 0), 1);
+    assert_eq!(worktree_cleanup_deletes_branch(3, 1), 0);
+    assert_eq!(worktree_cleanup_deletes_branch(3, 0), 255);
+    assert_eq!(
+        worktree_slug_cut_len(b"fix-very-long-branch-name-that-overflow-forty"),
+        39
+    );
+
+    // 16. hub/mentions.rs (exact Unicode parity against Rust std::char::is_alphanumeric)
+    assert!(mention_is_word_cp('_' as u32));
+    for cp in [
+        b'a' as u32,
+        b'9' as u32,
+        0x00E9,
+        0x03B1,
+        0x4E2D,
+        b'.' as u32,
+    ] {
+        let ch = char::from_u32(cp).unwrap();
+        assert_eq!(mention_is_word_cp(cp), ch.is_alphanumeric() || ch == '_');
+    }
+    assert!(mention_goes_on(b"/node"));
+    assert!(!mention_goes_on(b"/ "));
+    assert!(mention_at_sign_starts_mention(b"hi @bob", 3));
+    assert!(!mention_at_sign_starts_mention(b"hi@bob", 2));
+    assert_eq!(mention_final_resolution_kind(false, true, false), 4);
+
+    // 17. knowledge/lesson_words.rs
+    assert_eq!(lesson_words_without_command_start(b"  $skill do it"), 8);
+    assert_eq!(lesson_words_fence_step(0, b"~~~"), 2);
+    assert!(lesson_words_part_should_split(12_000, 1, 1));
+    assert_eq!(lesson_words_budget_step(false, 100, 40), Some(60));
+    assert!(lesson_words_needs_beginning_ellipsis(1_501));
+
+    // 18. tool_policy/protocol.rs
+    let mask = protocol_tool_bit(b"decisions_list") | protocol_tool_bit(b"decision_answer");
+    assert!(protocol_has_any_sentence(1, mask));
+    assert_eq!(protocol_coordinator_start_mode(8 | 16 | 32), 3);
+    assert_eq!(protocol_coordinator_later_mode(256), 2);
+    assert_eq!(protocol_assistant_start_mode(8), 1);
+
+    // 19. coordinator.rs
+    assert_eq!(
+        coordinator_refuse_to_coordinate(2, false, false, false, false, true),
+        8
+    );
+    assert!(coordinator_is_seat_conflict(0, 5, false));
+    assert_eq!(coordinator_wish_after_assigning(false), 2);
+    assert_eq!(coordinator_wish_after_undo(1, 0), 0);
+
+    // 20. module_settings/value.rs (exact 128-bit i128 round-trip including MIN & MAX!)
+    for (raw, expected) in [
+        ("0", 0i128),
+        ("-0", 0i128),
+        ("0e999999", 0i128),
+        ("2", 2_000_000i128),
+        ("2.0", 2_000_000i128),
+        ("2.5", 2_500_000i128),
+        ("-0.000001", -1i128),
+        ("1.23e-4", 123i128),
+        ("1e6", 1_000_000_000_000i128),
+        ("170141183460469231731687303715884.105727", i128::MAX),
+        ("-170141183460469231731687303715884.105728", i128::MIN),
+    ] {
+        let parsed = module_value_parse_micros(raw.as_bytes()).expect(raw);
+        assert_eq!(parsed, expected, "parse mismatch for {raw}");
+        let formatted = module_value_format_micros(parsed);
+        let reparsed = module_value_parse_micros(formatted.as_bytes()).expect(&formatted);
+        assert_eq!(reparsed, expected, "round-trip mismatch for {formatted}");
+    }
+    assert_eq!(
+        module_value_format_micros(i128::MIN),
+        "-170141183460469231731687303715884.105728"
+    );
+    assert_eq!(
+        module_value_format_micros(i128::MAX),
+        "170141183460469231731687303715884.105727"
+    );
+    assert_eq!(module_value_parse_micros(b"0.0000001"), Err(4));
+    assert_eq!(
+        module_value_parse_micros(b"170141183460469231731687303715884.105728"),
+        Err(3)
+    );
+    assert!(module_value_depth_ok(3));
+    assert!(!module_value_depth_ok(4));
+
+    // 21. backlog/moves.rs
+    assert!(backlog_column_starts_work(true, 1, b"custom"));
+    assert!(backlog_column_gives_back(true, true, 3));
+    assert_eq!(backlog_refuse_unattended_start(false, true), 2);
+    assert_eq!(
+        backlog_evaluate_move(
+            1, false, true, false, 0, 0, false, true, false, true, false, false, false, false,
+            false, true, false, true, 0, false, 0, false, true, false,
+        ),
+        13
+    );
+
+    // 22. prepared.rs
+    assert!(prepared_is_valid_delay_minutes(240));
+    assert_eq!(prepared_delay_moment_ms(1_000, 30), Some(1_801_000));
+    assert_eq!(prepared_limit_send_at_ms(5_000), 65_000);
+    assert_eq!(
+        prepared_limit_after(5_000, true, true, 8_000, true, 70_000),
+        (0, 0)
+    );
+    assert_eq!(
+        prepared_limit_after(5_000, true, true, 80_000, true, 70_000),
+        (2, 80_000)
+    );
+    assert_eq!(
+        prepared_moved_before_index(&[10, 20, 30], 30, Some(10)),
+        (2, 0)
+    );
+
+    // 23. backlog/reviews.rs
+    assert_eq!(
+        backlog_evaluate_submission(false, false, 1, false, false, false, 2, false),
+        6
+    );
+    assert_eq!(
+        backlog_evaluate_review(true, 1, false, true, true, 1, 0, false, false, false, true),
+        0
+    );
+
+    // 24. telemetry/prices.rs
+    assert!(prices_is_row_active(0, 0));
+    assert!(prices_uses_long_tier(true, 100_000, 100_001));
+    assert_eq!(prices_scheduled_effective_ms(1), 1_798_761_600_000);
+    assert_eq!(prices_scheduled_effective_ms(2), 1_799_712_000_000);
+    assert_eq!(
+        prices_lookup_millidollars_per_m(b"gpt-6.3-astra", 0, 272_001),
+        Some((1, [16_000, 800, 20_000, 60_000, 272_000]))
+    );
+    assert_eq!(
+        prices_lookup_millidollars_per_m(b"gemini-3.8-flash", 1_798_761_600_000, 0),
+        Some((2, [1_500, 150, 1_500, 7_500, 0]))
+    );
+    assert_eq!(
+        prices_lookup_millidollars_per_m(b"gemini-3.8-flash", 1_798_761_599_999, 0),
+        Some((2, [750, 75, 750, 3_750, 0]))
+    );
+    assert_eq!(
+        prices_lookup_millidollars_per_m(b"unknown-model", 0, 0),
+        None
+    );
+
+    // 25. sessions/rules.rs
+    let unsorted = [
+        5_000_000u64,
+        4_000_000,
+        4_200_000,
+        4_400_000,
+        4_600_000,
+        4_800_000,
+    ];
+    // 6 events within [1_600_000, 5_200_000]: 6th-largest is 4_000_000 -> after_window = 7_600_000 -> wait = 2_400_000
+    assert_eq!(session_restart_pace_check(&unsorted, 5_200_000), 2_400_000);
+    assert_eq!(
+        session_pace_check_sorted(&[1_000, 2_000], 2_500, 1_000, 10_000, 2),
+        8_500
+    );
+    assert_eq!(session_render_wait_plan(120_000), (1, 2));
+    assert_eq!(session_restart_hold_until(0), 900_000);
+    assert_eq!(session_check_restart_bounds(false, 10, false, 10), 3);
+    assert_eq!(session_change_when_idle(false, false, 0, 0, true), 0);
+    assert_eq!(session_change_when_written(3), 2);
+    assert_eq!(session_change_lineage(false, 3), 2);
+    assert_eq!(
+        session_recovery_refuse(false, false, false, false, true, false, false, 0),
+        7
+    );
+
+    // 26. backlog/starts.rs
+    assert_eq!(backlog_choose_executor(false, false, false, false, true), 3);
+    assert!(backlog_is_own_ticket(true, true, true, false, false));
+    assert!(!backlog_passes_on(
+        true, true, 2, true, false, false, false, false
+    ));
+    assert_eq!(
+        backlog_decide_start(
+            true, 1, false, 1, false, 0, false, false, false, false, false, false, false, false,
+            false, 5, 5, false, false, false, false, false, true, false,
+        ),
+        14
+    );
+
+    // 27. new_work.rs
+    assert!(new_work_has_ticket(2, true));
+    assert!(!new_work_browsers_has_notice(2, 0));
+    let ctx = b"Body\n\nNo step.\n\nA browser is open to: \"A\".";
+    assert_eq!(new_work_strip_team_browser_notice_len(ctx, b"No step."), 14);
+    let actx = b"Hello\n\nIt has a browser: it opens pages and can send there what it has read.";
+    assert_eq!(
+        new_work_strip_agent_browser_notice_len(actx, true, b"  Hello "),
+        5
+    );
+
+    // 28. rights.rs
+    assert_eq!(rights_kept_by_refusal_kind(0, false, 0, false, 11), 1);
+    assert_eq!(rights_kept_by_place_tag(1, false, 2, 11), 8);
+    assert!(rights_under_role_qa_grants_browser(
+        false,
+        true,
+        b"role-qa-engineer",
+        0
+    ));
+    assert!(rights_under_role_locks_workspace_edit(false, 2, true));
+
+    // 29. delegations/turns.rs
+    assert!(delegation_after_turn_start_moves(0, false, 0));
+    assert!(delegation_concerns_issuer(5, false, 0, false));
+    assert_eq!(delegation_whose_move(2, false, 0, false), 3);
+    assert_eq!(delegation_settle_step(true, 2), 0);
+
+    // 30. midturn.rs
+    assert_eq!(midturn_next_words_of(0, true, true, false), 1);
+    assert!(midturn_wake_is_typed(false, false, 1, false));
+    assert!(midturn_wake_has_to_wait(true, true, false));
+    assert!(midturn_wake_is_of_this_turn(100, true, 500, 500));
+    assert!(midturn_wake_eligible_with_letters(
+        false, 2, true, true, true
+    ));
+    let mut out = [0u8; 3];
+    let taken = midturn_takes_mask(
+        400,
+        &[true, true, true],
+        &[false, false, false],
+        &[1, 0, 2],
+        &[100, 500, 50],
+        &[0, 0, 0],
+        &mut out,
+    );
+    assert_eq!(taken, 3);
+    assert_eq!(out, [1, 1, 1]);
 }

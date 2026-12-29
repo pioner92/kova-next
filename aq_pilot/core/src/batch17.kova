@@ -1,0 +1,5509 @@
+//! Verified Batch Kova-17 domain policies (ABI v20 — 30 unmigrated `aq-core` domain files,
+//! crossing >75% `aq-core` domain coverage: 152 -> 182 / 239 = 76.2%):
+//!   1.  `changes.rs` (PR-1..PR-13): `ChangeKind`, `Change::thing`, `Change::is_about_same`,
+//!       and `ProposedChange::take` (`MOST_LINES = 200`).
+//!   2.  `teams/progress.rs`: branch-split guard, `refresh_run_state`, `standing_steps`,
+//!       `is_superseded` (v1 & v2), `release_routes`, and `run_needs_decision` (HM-43).
+//!   3.  `sessions/retold.rs` (F-2): `budget_after` (`48_000 - 700`), `goes_along`,
+//!       `tells_what_was_said`, action-piece cost, and `truncate_chars` keep length.
+//!   4.  `conversation_fill.rs` (US-96..US-102): `is_of_person` (canonical `WakeSource`),
+//!       `FillTally::add` dispatch, and `HeavyPiece` / `SourceUsed` ranking comparators.
+//!   5.  `settings.rs` (RA-25 / PV-6 / PV-16): Unicode-whitespace `is_env_name`,
+//!       `is_reserved_env_name`, env-entry validator, scope numeric/memory bounds, and
+//!       `merge_external_safe` field allowlist.
+//!   6.  `app_map/mod.rs` (AG-330..AG-339): `Level <-> ScopeKind` canonical codecs,
+//!       `Level` parser, `in_words` paren stripper, and `Spot::path` save gate.
+//!   7.  `agent_setup.rs` (AG-28, AG-235..AG-257, AG-275): `checked_name` (`MAX_NAME_CHARS = 80`),
+//!       `check_length` (`60_000`), `refuse_setting_up`, `refuse_setup_of`, `kept_mode`,
+//!       `refuse_memory`, and `InstructionsChange::Replace` version gate.
+//!   8.  `agent_choices.rs` (AG-10, AG-237): `changed` model drop, `check_effort_of_model`,
+//!       `refuse_role`, and `refuse_role_change`.
+//!   9.  `module_settings/registry.rs` (RFC-001): key/module-id validators, canonical
+//!       `ScopeKind` allowlist, `"modules.<id>.<key>"` parser, and scope/spec bounds.
+//!   10. `knowledge/resolver.rs` (LB-4, LB-23, LB-39): `PROJECT_GLOBAL_SUBROOTS`,
+//!       `validate_memory_folder_path`, `validate_memory_cue`, `can_access_note_scope`,
+//!       `may_change_notes`, `SkillLayers::counts`, `ToolkitEntry::can_include`, `new_library_slug`.
+//!   11. `conversations.rs`: `ExecutionState` / `TurnState` / `EntryKind` parsers & transitions,
+//!       and `title_from` (`TITLE_CHARS = 60`).
+//!   12. `mail.rs` (M-14): `MailStatus` parser, coordinator/worker send limits, text/checkpoint
+//!       bounds, `check_unanswered_subject` (`60 min`), `check_mail_exchange_budget`, `reply_subject`.
+//!   13. `epics/plan.rs` (PL-1..PL-11): `ProposedPlan::check` (`MOST_PLAN_LINES = 60`),
+//!       `PlanLine::check`, `agreed` run/kept verdicts.
+//!   14. `domain.rs` (AG-14): `AgentKind` / `AgentPurpose` parsers and `is_restricted_by`.
+//!   15. `backlog/worktrees.rs`: `MergeState::is_outstanding`, `RemovalObstacle::can_be_overruled`,
+//!       `removal_obstacles` mask, `may_clean_up` (`CLEANUP_IDLE_MS = 3_600_000`),
+//!       `Integration::cleanup_deletes_branch`, and `ticket_branch_name` word-boundary cut.
+//!   16. `hub/mentions.rs` (HM-60..HM-64): Unicode `is_word`, `goes_on`, `behind_at_signs`,
+//!       and `MentionResolution` outcome classifier.
+//!   17. `knowledge/lesson_words.rs` (LB-140..LB-143): `without_command`, `own_lines` fence step,
+//!       `parts_of_review` split (`12_000` chars / `100` msgs), `words_to_review` budget, ellipsis.
+//!   18. `tool_policy/protocol.rs` (LB-37): protocol tool bitmask, sentence visibility, and
+//!       coordinator/assistant mode selectors.
+//!   19. `coordinator.rs` (AG-164..AG-173): `refuse_to_coordinate`, `seat_conflicts`,
+//!       `wish_after_assigning`, and `wish_after_undo`.
+//!   20. `module_settings/value.rs`: exact 128-bit `parse_micros` (`10^6` scale, zero `f64`),
+//!       exact 128-bit `format_micros`, and collection depth bound (`<= 3`).
+//!   21. `backlog/moves.rs` (W/M/R): `starts_work`, `gives_back`, `refuse_unattended_start`,
+//!       and full `evaluate_move` state machine.
+//!   22. `prepared.rs` (MQ-17, MQ-22): delay choices (`15/30/60/120/240`), `AFTER_RESET_MS`,
+//!       `AwaitedLimit::after`, and `moved_before` target index.
+//!   23. `backlog/reviews.rs` (R): `evaluate_submission` and `evaluate_review`.
+//!   24. `telemetry/prices.rs` (US-13): scheduled price dates, long-tier activation, and
+//!       full 57-row vendor pricing lookup in exact millidollars per million tokens.
+//!   25. `sessions/rules.rs`: `Pace::check` (general sorted + `RESTART_PACE` unsorted),
+//!       `render_wait`, `restart_hold_until` (`15 min`), `check_restart`, `SessionChange`
+//!       transitions/lineage, and `RecoveryFacts::refuse`.
+//!   26. `backlog/starts.rs` (W): `choose_executor`, `is_own_ticket`, `passes_on`, `decide_start`.
+//!   27. `new_work.rs` (AG-122, BW-12, BW-17): `NewWork::ticket`, `NewBrowsers::told`, and
+//!       team/agent browser notice strippers.
+//!   28. `rights.rs` (AG-277..AG-297, BW-2): `KeptBy::refusal`, `KeptBy::place`,
+//!       QA browser default, and restricted role `WorkspaceEdit` lock.
+//!   29. `delegations/turns.rs` (D-9, D-21): `after_turn_start`, `concerns_issuer`,
+//!       `whose_move`, and `settle_delegation`.
+//!   30. `midturn.rs` (MQ-1..MQ-3): `NextWords::of`, `AgentWake::is_typed`, `has_to_wait`,
+//!       `is_of_this_turn`, `eligible_with_letters`, and full `takes_with_letters` pass.
+
+import text_scan
+
+// ── Shared pure helpers (no_alloc, no_panic, pure, zero requires) ────────────────────────────
+
+const B17_POW32: u64 = 4294967296
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b17_is_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 97 && b <= 122)
+fn b17_is_lower(b: u8) bool {
+    return b >= 97 && b <= 122
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b17_is_alpha(b: u8) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b17_is_alnum(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b17_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 128 && b <= 191)
+fn b17_is_utf8_cont(b: u8) bool {
+    return b >= 128 && b <= 191
+}
+
+/// Exact Unicode 17.0 `White_Space` property matching Rust `char::is_whitespace()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b17_is_unicode_ws_cp(cp: u32) bool {
+    if cp == 32 || (cp >= 9 && cp <= 13) {
+        return true
+    }
+    if cp == 133 || cp == 160 || cp == 5760 {
+        return true
+    }
+    if cp >= 8192 && cp <= 8202 {
+        return true
+    }
+    return cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+/// Exact Unicode General Category `Cc` matching Rust `char::is_control()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (cp <= 31 || (cp >= 127 && cp <= 159))
+fn b17_is_unicode_control_cp(cp: u32) bool {
+    return cp <= 31 || (cp >= 127 && cp <= 159)
+}
+
+struct B17Utf8Char {
+    pub cp: u32,
+    pub width: usize,
+}
+
+struct B17Span {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+struct B17U128Mul {
+    pub ok: bool,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+struct B17U128Div {
+    pub lo: u64,
+    pub hi: u64,
+    pub rem: u64,
+}
+
+struct B17ExpResult {
+    pub ok: bool,
+    pub val: i64,
+}
+
+/// Decodes one UTF-8 scalar at `s[pos]`, returning `(cp, width)` (`width` in `1..=4`, or `0` if `pos >= s.len()`).
+/// On malformed bytes returns `(0xFFFD, 1)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures pos >= s.len() ==> result.width == 0
+//@ ensures pos < s.len() ==> (result.width >= 1 && result.width <= 4 && pos + result.width <= s.len())
+fn b17_utf8_decode_at(s: []u8, pos: usize) B17Utf8Char {
+    let n: usize = s.len()
+    if pos >= n {
+        return B17Utf8Char{ cp: 0, width: 0 }
+    }
+    let rem: usize = n - pos
+    let b0: u8 = s[pos]
+    if b0 < 128 {
+        return B17Utf8Char{ cp: u32(b0), width: 1 }
+    }
+    if b0 >= 194 && b0 <= 223 && rem >= 2 && b17_is_utf8_cont(s[pos + 1]) {
+        let cp: u32 = u32(b0 - 192) * 64 + u32(s[pos + 1] - 128)
+        return B17Utf8Char{ cp: cp, width: 2 }
+    }
+    if (
+        b0 >= 224
+        && b0 <= 239
+        && rem >= 3
+        && b17_is_utf8_cont(s[pos + 1])
+        && b17_is_utf8_cont(s[pos + 2])
+    ) {
+        let b1: u8 = s[pos + 1]
+        let ok_b1: bool = (
+            (b0 == 224 && b1 >= 160) || (b0 == 237 && b1 <= 159) || (b0 != 224 && b0 != 237)
+        )
+        if ok_b1 {
+            let cp: u32 = u32(b0 - 224) * 4096 + u32(b1 - 128) * 64 + u32(s[pos + 2] - 128)
+            return B17Utf8Char{ cp: cp, width: 3 }
+        }
+    }
+    if (
+        b0 >= 240
+        && b0 <= 244
+        && rem >= 4
+        && b17_is_utf8_cont(s[pos + 1])
+        && b17_is_utf8_cont(s[pos + 2])
+        && b17_is_utf8_cont(s[pos + 3])
+    ) {
+        let b1: u8 = s[pos + 1]
+        let ok_b1: bool = (
+            (b0 == 240 && b1 >= 144) || (b0 == 244 && b1 <= 143) || (b0 != 240 && b0 != 244)
+        )
+        if ok_b1 {
+            let cp: u32 = (
+                u32(b0 - 240) * 262144
+                + u32(b1 - 128) * 4096
+                + u32(s[pos + 2] - 128) * 64
+                + u32(s[pos + 3] - 128)
+            )
+            return B17Utf8Char{ cp: cp, width: 4 }
+        }
+    }
+    return B17Utf8Char{ cp: 65533, width: 1 }
+}
+
+/// Computes trimmed `[lo, hi)` byte span stripping Unicode `White_Space` from both ends of `s`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result.lo <= result.hi && result.hi <= s.len()
+//@ ensures s.len() == 0 ==> (result.lo == 0 && result.hi == 0)
+fn b17_trim_unicode_ws_span(s: []u8) B17Span {
+    let n: usize = s.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n {
+        let ch: B17Utf8Char = b17_utf8_decode_at(s, lo)
+        if ch.width == 0 || !b17_is_unicode_ws_cp(ch.cp) {
+            break
+        }
+        lo += ch.width
+    }
+    var hi: usize = lo
+    var pos: usize = lo
+    //@ invariant lo <= hi && hi <= pos && pos <= n
+    //@ decreases n - pos
+    for pos < n {
+        let ch: B17Utf8Char = b17_utf8_decode_at(s, pos)
+        if ch.width == 0 {
+            break
+        }
+        pos += ch.width
+        if !b17_is_unicode_ws_cp(ch.cp) {
+            hi = pos
+        }
+    }
+    return B17Span{ lo: lo, hi: hi }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b17_eq_bytes(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b17_eq_ascii_ci(a: []u8, b: []u8) bool {
+    let n: usize = a.len()
+    if n != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if b17_to_lower(a[i]) != b17_to_lower(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b17_starts_with(s: []u8, p: []u8) bool {
+    let pn: usize = p.len()
+    if s.len() < pn {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if s[i] != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < p.len() ==> !result
+fn b17_ends_with(s: []u8, p: []u8) bool {
+    let sn: usize = s.len()
+    let pn: usize = p.len()
+    if sn < pn {
+        return false
+    }
+    let off: usize = sn - pn
+    var i: usize = 0
+    //@ invariant i <= pn
+    //@ decreases pn - i
+    for i < pn {
+        if s[off + i] != p[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == -1 || result == 0 || result == 1
+fn b17_cmp_bytes(a: []u8, b: []u8) i8 {
+    let an: usize = a.len()
+    let bn: usize = b.len()
+    var n: usize = an
+    if bn < n {
+        n = bn
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    if an < bn {
+        return -1
+    }
+    if an > bn {
+        return 1
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a >= b ==> result == a - b
+//@ ensures a < b ==> result == 0
+fn b17_sat_sub_u64(a: u64, b: u64) u64 {
+    if a >= b {
+        return a - b
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a <= u64.MAX - b ==> result == a + b
+//@ ensures a > u64.MAX - b ==> result == u64.MAX
+fn b17_sat_add_u64(a: u64, b: u64) u64 {
+    if a > u64.MAX - b {
+        return u64.MAX
+    }
+    return a + b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a <= u32.MAX - b ==> result == a + b
+//@ ensures a > u32.MAX - b ==> result == u32.MAX
+fn b17_sat_add_u32(a: u32, b: u32) u32 {
+    if a > u32.MAX - b {
+        return u32.MAX
+    }
+    return a + b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a <= usize.MAX - b ==> result == a + b
+//@ ensures a > usize.MAX - b ==> result == usize.MAX
+fn b17_sat_add_usize(a: usize, b: usize) usize {
+    if a > usize.MAX - b {
+        return usize.MAX
+    }
+    return a + b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a >= b ==> result == a - b
+//@ ensures a < b ==> result == 0
+fn b17_sat_sub_usize(a: usize, b: usize) usize {
+    if a >= b {
+        return a - b
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures d == 0 ==> result == 0
+fn b17_div_ceil_u64(a: u64, d: u64) u64 {
+    if d == 0 || a == 0 {
+        return 0
+    }
+    return (a - 1) / d + 1
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 1. changes.rs (PR-1..PR-13)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MOST_CHANGE_LINES: usize = 200
+
+/// `Change::kind`: maps `Change` variant tag (`0..=8`) to `ChangeKind` tag (`0..=4`, `255=Invalid`).
+///   `Change`: `0=RoleChangesFiles, 1=AgentChangesFiles, 2=AgentGetsTools, 3=AgentVariable,
+///              4=LevelVariable, 5=DeleteTicket, 6=DeleteTeam, 7=Setting, 8=BackgroundMode`.
+///   `ChangeKind`: `0=Files, 1=Tools, 2=Variables, 3=Deletion, 4=Settings`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures change_tag > 8 ==> result == 255
+//@ ensures change_tag <= 8 ==> result <= 4
+pub fn change_kind_of(change_tag: u8) u8 {
+    match change_tag {
+        0, 1 => return 0
+        2 => return 1
+        3, 4 => return 2
+        5, 6 => return 3
+        7, 8 => return 4
+        _ => return 255
+    }
+}
+
+/// `Change::thing`: maps `(change_tag, has_provider)` to thing bucket tag
+/// (`0=agent, 1=role, 2=ticket, 3=team, 4=project, 5=provider, 6=setting, 255=Invalid`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures change_tag > 8 ==> result == 255
+//@ ensures change_tag <= 8 ==> result <= 6
+pub fn change_thing_kind(change_tag: u8, has_provider: bool) u8 {
+    match change_tag {
+        0 => return 1
+        1, 2, 3 => return 0
+        4 => {
+            if has_provider {
+                return 5
+            }
+            return 4
+        }
+        5 => return 2
+        6 => return 3
+        7, 8 => return 6
+        _ => return 255
+    }
+}
+
+/// `Change::is_about_same`: handles cross-variant variable identity (`AgentVariable`/`LevelVariable`),
+/// key-only `Setting` identity (ignoring `value`), `BackgroundMode` singleton identity, and
+/// exact equality for all other variants. Invalid tags fail closed (`false`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (a_tag > 8 || b_tag > 8) ==> !result
+//@ ensures (a_tag == 8 && b_tag == 8) ==> result
+pub fn change_is_about_same_shape(
+    a_tag: u8,
+    b_tag: u8,
+    same_var_owner_and_name: bool,
+    same_setting_key: bool,
+    same_payload: bool,
+) bool {
+    if a_tag > 8 || b_tag > 8 {
+        return false
+    }
+    let a_is_var: bool = a_tag == 3 || a_tag == 4
+    let b_is_var: bool = b_tag == 3 || b_tag == 4
+    if a_is_var && b_is_var {
+        return same_var_owner_and_name
+    }
+    if a_tag == 7 && b_tag == 7 {
+        return same_setting_key
+    }
+    if a_tag == 8 && b_tag == 8 {
+        return true
+    }
+    if a_tag == b_tag {
+        return same_payload
+    }
+    return false
+}
+
+/// `ProposedChange::take` verdict (`MOST_LINES = 200`):
+///   `0=OkUnchanged, 1=OkReplaced, 2=ErrLimitReached, 3=OkAppended`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (found_existing && same_as_existing) ==> result == 0
+//@ ensures (found_existing && !same_as_existing) ==> result == 1
+//@ ensures (!found_existing && current_len >= B17_MOST_CHANGE_LINES) ==> result == 2
+//@ ensures (!found_existing && current_len < B17_MOST_CHANGE_LINES) ==> result == 3
+pub fn change_take_verdict(found_existing: bool, same_as_existing: bool, current_len: usize) u8 {
+    if found_existing {
+        if same_as_existing {
+            return 0
+        }
+        return 1
+    }
+    if current_len >= B17_MOST_CHANGE_LINES {
+        return 2
+    }
+    return 3
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 2. teams/progress.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Overflow-free `queue_routes` branch split rejection:
+/// `stay.len() + usize::from(!stay.is_empty()) * leave.len() > 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures stay_count == 0 ==> !result
+//@ ensures stay_count >= 2 ==> result
+//@ ensures stay_count == 1 ==> (result <==> leave_count >= 1)
+pub fn team_progress_branch_split_rejected(stay_count: usize, leave_count: usize) bool {
+    return stay_count >= 2 || (stay_count == 1 && leave_count >= 1)
+}
+
+/// `refresh_run_state`: derives `(next_run_state_tag, next_stall_tag)` packed as
+/// `u16(next_run_state_tag) + u16(next_stall_tag) * 256`.
+///   - `cur_run_state_tag > 6` => `65535` (invalid)
+///   - terminal (`4=Completed, 5=Cancelled`) => `cur_run_state_tag + 254 * 256` (`254 = KeepExisting`)
+///   - otherwise `next_stall_tag` in `0..=9` (`TeamStallReason` bridge tags) or `255` (`None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cur_run_state_tag > 6 ==> result == 65535
+//@ ensures cur_run_state_tag == 4 ==> result == 65028
+//@ ensures cur_run_state_tag == 5 ==> result == 65029
+pub fn team_progress_refresh_state(
+    cur_run_state_tag: u8,
+    has_unknown: bool,
+    has_failed: bool,
+    has_waiting: bool,
+    waiting_reason_tag: u8,
+    has_working: bool,
+    has_waiting_routes: bool,
+) u16 {
+    if cur_run_state_tag > 6 {
+        return 65535
+    }
+    if cur_run_state_tag == 4 || cur_run_state_tag == 5 {
+        return u16(cur_run_state_tag) + 254 * 256
+    }
+    if has_unknown {
+        return 6 + 7 * 256
+    }
+    if has_failed {
+        return 1 + 3 * 256
+    }
+    if has_waiting {
+        var stall: u16 = 0
+        if waiting_reason_tag <= 9 {
+            stall = u16(waiting_reason_tag)
+        }
+        return 1 + stall * 256
+    }
+    if has_working {
+        return 0 + 255 * 256
+    }
+    if has_waiting_routes {
+        return 3 + 255 * 256
+    }
+    return 2 + 255 * 256
+}
+
+/// `standing_steps` filter: `StepAttemptState` in `{Waiting(3), Failed(6), UnknownAfterRestart(8)}`
+/// and not superseded.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures superseded ==> !result
+//@ ensures result <==> (!superseded && (attempt_state_tag == 3 || attempt_state_tag == 6 || attempt_state_tag == 8))
+pub fn team_progress_is_standing_attempt(attempt_state_tag: u8, superseded: bool) bool {
+    if superseded {
+        return false
+    }
+    return attempt_state_tag == 3 || attempt_state_tag == 6 || attempt_state_tag == 8
+}
+
+/// `is_superseded` pairwise predicate (`other = b` supersedes `attempt = a`) across v2 lanes/entries
+/// and v1 legacy branch names.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !same_node ==> !result
+//@ ensures (a_has_lane != b_has_lane) ==> !result
+pub fn team_progress_is_superseded_entry(
+    same_node: bool,
+    a_has_lane: bool,
+    b_has_lane: bool,
+    same_lane: bool,
+    both_same_entry: bool,
+    same_branch: bool,
+    a_cycle: u32,
+    a_attempt_no: u32,
+    b_cycle: u32,
+    b_attempt_no: u32,
+) bool {
+    if !same_node {
+        return false
+    }
+    let later_pair: bool = b_cycle > a_cycle || (b_cycle == a_cycle && b_attempt_no > a_attempt_no)
+    if a_has_lane && b_has_lane {
+        if !same_lane {
+            return false
+        }
+        if both_same_entry {
+            return b_attempt_no > a_attempt_no
+        }
+        return later_pair
+    }
+    if !a_has_lane && !b_has_lane {
+        return same_branch && later_pair
+    }
+    return false
+}
+
+/// `release_routes` per-route decision:
+///   `0=DropCancelledBranch, 1=HoldForJoin, 2=HoldOverCycleLimit, 3=Release`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (has_branch && !branch_open) ==> result == 0
+//@ ensures (!has_branch && !all_branches_joined) ==> result == 1
+pub fn team_progress_release_action(
+    has_branch: bool,
+    branch_open: bool,
+    all_branches_joined: bool,
+    next_cycle: u32,
+    max_cycles: u32,
+    extra_cycles: u32,
+) u8 {
+    if has_branch {
+        if !branch_open {
+            return 0
+        }
+    } else if !all_branches_joined {
+        return 1
+    }
+    let limit: u32 = b17_sat_add_u32(max_cycles, extra_cycles)
+    if next_cycle > limit {
+        return 2
+    }
+    return 3
+}
+
+/// HM-43 `run_needs_decision`: terminal runs (`4, 5`) -> `false`;
+/// `AwaitingFinalization (2)` / `Blocked (3)` -> `true`; otherwise `any_non_answer_standing`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (run_state_tag == 4 || run_state_tag == 5 || run_state_tag > 6) ==> !result
+//@ ensures (run_state_tag == 2 || run_state_tag == 3) ==> result
+pub fn team_progress_needs_decision(run_state_tag: u8, any_non_answer_standing: bool) bool {
+    if run_state_tag > 6 || run_state_tag == 4 || run_state_tag == 5 {
+        return false
+    }
+    if run_state_tag == 2 || run_state_tag == 3 {
+        return true
+    }
+    return any_non_answer_standing
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 3. sessions/retold.rs (F-2)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MAX_SESSION_CONTEXT_CHARS: usize = 48000
+pub const B17_RETOLD_AROUND_CHARS: usize = 700
+pub const B17_RETOLD_MAX_ENTRY_CHARS: usize = 6000
+pub const B17_RETOLD_YOU_DID_LEN: usize = 13
+pub const B17_RETOLD_TRUNCATE_SUFFIX_CHARS: usize = 15
+
+/// `budget_after`: `(MAX_SESSION_CONTEXT_CHARS - AROUND_CHARS).saturating_sub(brief_chars)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 47300
+//@ ensures brief_chars >= 47300 ==> result == 0
+//@ ensures brief_chars < 47300 ==> result == 47300 - brief_chars
+pub fn retold_budget_after_brief(brief_chars: usize) usize {
+    return b17_sat_sub_usize(B17_MAX_SESSION_CONTEXT_CHARS - B17_RETOLD_AROUND_CHARS, brief_chars)
+}
+
+/// `goes_along`: `UserMessage (0) | AssistantMessage (1) | SystemNotice (4)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (entry_kind_tag == 0 || entry_kind_tag == 1 || entry_kind_tag == 4)
+pub fn retold_goes_along(entry_kind_tag: u8) bool {
+    return entry_kind_tag == 0 || entry_kind_tag == 1 || entry_kind_tag == 4
+}
+
+/// `tells_what_was_said` per-entry predicate: `is_talk || (SystemNotice && has_brief_payload)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (entry_kind_tag == 0 || entry_kind_tag == 1 || (entry_kind_tag == 4 && has_brief_payload))
+pub fn retold_tells_what_was_said(entry_kind_tag: u8, has_brief_payload: bool) bool {
+    return entry_kind_tag == 0 || entry_kind_tag == 1 || (entry_kind_tag == 4 && has_brief_payload)
+}
+
+/// `retell` action-piece char cost: `line_chars + "- \n".len() + around` (saturating).
+///   `prev_piece_tag`: `0=None (around=13), 1=Words (around=14), 2=Action (around=0)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 3
+pub fn retold_action_piece_cost(line_chars: usize, prev_piece_tag: u8) usize {
+    var around: usize = B17_RETOLD_YOU_DID_LEN
+    if prev_piece_tag == 2 {
+        around = 0
+    } else if prev_piece_tag == 1 {
+        around = B17_RETOLD_YOU_DID_LEN + 1
+    }
+    return b17_sat_add_usize(b17_sat_add_usize(line_chars, 3), around)
+}
+
+/// `truncate_chars` decision: returns `true` iff `char_count > max_chars` and writes
+/// `max_chars.saturating_sub(15)` into `out_keep[0]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures char_count <= max_chars ==> !result
+//@ ensures (char_count > max_chars && out_keep.len() >= 1) ==> (result && out_keep[0] <= max_chars)
+pub fn retold_truncate_keep_chars(char_count: usize, max_chars: usize, out_keep: mut []usize) bool {
+    if char_count <= max_chars {
+        return false
+    }
+    if out_keep.len() >= 1 {
+        out_keep[0] = b17_sat_sub_usize(max_chars, B17_RETOLD_TRUNCATE_SUFFIX_CHARS)
+    }
+    return true
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 4. conversation_fill.rs (US-96, US-97, US-99, US-102)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_FILL_HEAVIEST: usize = 8
+pub const B17_FILL_BEGINNING_CHARS: usize = 120
+
+/// `is_of_person`: uses canonical `WAKE_SOURCE_DECISION_ANSWER (3)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (part_is_from_person || (has_source && source_tag == WAKE_SOURCE_DECISION_ANSWER))
+pub fn fill_is_of_person(part_is_from_person: bool, has_source: bool, source_tag: u8) bool {
+    return part_is_from_person || (has_source && source_tag == WAKE_SOURCE_DECISION_ANSWER)
+}
+
+/// `FillTally::add` dispatch for `EntryKind` (`0..=6`):
+///   `1=UserParts, 2=AssistantMessage, 3=ToolCall, 4=ToolResult, 0=Ignore`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures entry_kind_tag > 3 ==> result == 0
+pub fn fill_entry_action(entry_kind_tag: u8) u8 {
+    match entry_kind_tag {
+        0 => return 1
+        1 => return 2
+        2 => return 3
+        3 => return 4
+        _ => return 0
+    }
+}
+
+/// `keep_heaviest` exact comparator: `(Reverse((bytes, pictures)), seq)`.
+/// Returns `-1` (`a < b`), `0` (`a == b`), `1` (`a > b`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == -1 || result == 0 || result == 1
+//@ ensures a_bytes > b_bytes ==> result == -1
+//@ ensures a_bytes < b_bytes ==> result == 1
+pub fn fill_compare_heavy_piece(
+    a_bytes: u64,
+    a_pictures: u64,
+    a_seq: u64,
+    b_bytes: u64,
+    b_pictures: u64,
+    b_seq: u64,
+) i8 {
+    if a_bytes > b_bytes {
+        return -1
+    }
+    if a_bytes < b_bytes {
+        return 1
+    }
+    if a_pictures > b_pictures {
+        return -1
+    }
+    if a_pictures < b_pictures {
+        return 1
+    }
+    if a_seq < b_seq {
+        return -1
+    }
+    if a_seq > b_seq {
+        return 1
+    }
+    return 0
+}
+
+/// `FillTally::finish` source comparator: `(Reverse(((bytes, pictures), times)), name)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == -1 || result == 0 || result == 1
+//@ ensures a_bytes > b_bytes ==> result == -1
+//@ ensures a_bytes < b_bytes ==> result == 1
+pub fn fill_compare_source_used(
+    a_bytes: u64,
+    a_pictures: u64,
+    a_times: u64,
+    a_name: []u8,
+    b_bytes: u64,
+    b_pictures: u64,
+    b_times: u64,
+    b_name: []u8,
+) i8 {
+    if a_bytes > b_bytes {
+        return -1
+    }
+    if a_bytes < b_bytes {
+        return 1
+    }
+    if a_pictures > b_pictures {
+        return -1
+    }
+    if a_pictures < b_pictures {
+        return 1
+    }
+    if a_times > b_times {
+        return -1
+    }
+    if a_times < b_times {
+        return 1
+    }
+    return b17_cmp_bytes(a_name, b_name)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 5. settings.rs (RA-25, PV-6, PV-16)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MAX_ENV_VARS: usize = 64
+pub const B17_AGENT_COUNTERS_FROM: u32 = 3
+pub const B17_MAX_AGENT_COUNTERS_FROM: u32 = 50
+pub const B17_MAX_PINNED_MODELS: usize = 50
+pub const B17_MAX_TASKS_IN_AN_HOUR: u32 = 30
+
+/// Exact `settings.rs::is_env_name`: non-empty and free of `'='`, `':'`, `'\0'`, and Unicode `White_Space`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() == 0 ==> !result
+pub fn settings_is_env_name(name: []u8) bool {
+    let n: usize = name.len()
+    if n == 0 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let ch: B17Utf8Char = b17_utf8_decode_at(name, i)
+        if ch.width == 0 {
+            break
+        }
+        let cp: u32 = ch.cp
+        if cp == 61 || cp == 58 || cp == 0 || b17_is_unicode_ws_cp(cp) {
+            return false
+        }
+        i += ch.width
+    }
+    return true
+}
+
+/// Exact `settings.rs::is_reserved_env_name`: trims Unicode whitespace, then matches
+/// prefix `"AQ_"` or exact `"PATH"`, `"CLAUDE_CONFIG_DIR"`, `"CODEX_HOME"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() == 0 ==> !result
+pub fn settings_is_reserved_env_name(name: []u8) bool {
+    let span: B17Span = b17_trim_unicode_ws_span(name)
+    let trimmed: []u8 = name[span.lo..<span.hi]
+    if b17_starts_with(trimmed, "AQ_".bytes()) {
+        return true
+    }
+    return (
+        b17_eq_bytes(trimmed, "PATH".bytes())
+        || b17_eq_bytes(trimmed, "CLAUDE_CONFIG_DIR".bytes())
+        || b17_eq_bytes(trimmed, "CODEX_HOME".bytes())
+    )
+}
+
+/// Pure env-var entry validator (excluding secret scan):
+///   `0=Ok, 1=BadName, 2=NulInValue, 3=ReservedName`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures name.len() == 0 ==> result == 1
+pub fn settings_validate_env_entry(name: []u8, value: []u8) u8 {
+    if !settings_is_env_name(name) {
+        return 1
+    }
+    let vn: usize = value.len()
+    var i: usize = 0
+    //@ invariant i <= vn
+    //@ decreases vn - i
+    for i < vn {
+        if value[i] == 0 {
+            return 2
+        }
+        i += 1
+    }
+    if settings_is_reserved_env_name(name) {
+        return 3
+    }
+    return 0
+}
+
+/// Exact numeric & Task-scope memory bounds from `validate_scope_settings`:
+///   `0=Ok, 1=BadAgentCountersFrom (1..=50), 2=BadAssistantTasksToOne (1..=30),
+///    3=BadAssistantTasksToAll (1..=30), 4=TaskCannotMemoryAsk`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn settings_validate_numeric_bounds(
+    has_agent_counters: bool,
+    agent_counters_from: u32,
+    has_to_one: bool,
+    to_one: u32,
+    has_to_all: bool,
+    to_all: u32,
+    scope_tag: u8,
+    has_memory_mode: bool,
+    memory_mode_tag: u8,
+) u8 {
+    if (
+        has_agent_counters
+        && (agent_counters_from < 1 || agent_counters_from > B17_MAX_AGENT_COUNTERS_FROM)
+    ) {
+        return 1
+    }
+    if has_to_one && (to_one < 1 || to_one > B17_MAX_TASKS_IN_AN_HOUR) {
+        return 2
+    }
+    if has_to_all && (to_all < 1 || to_all > B17_MAX_TASKS_IN_AN_HOUR) {
+        return 3
+    }
+    if scope_tag == SCOPE_KIND_TASK && has_memory_mode && memory_mode_tag == 2 {
+        return 4
+    }
+    return 0
+}
+
+/// RA-25 allowlist matching `ScopeSettings::merge_external_safe`.
+/// Unknown or privileged/local-only fields (`program_paths`, `permission_mode`,
+/// `default_permission_modes`, `env_vars`, `provider_env_vars`, `restore_commands`,
+/// `chained_turns_limit`, `keep_awake`, `tickets.worktree_setup_commands`,
+/// `notices.without_windows`, `modules`) fail closed (`false`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures key.len() == 0 ==> !result
+pub fn settings_is_external_safe_field(key: []u8) bool {
+    let n: usize = key.len()
+    if n == 0 {
+        return false
+    }
+    if b17_starts_with(key, "tickets.".bytes()) {
+        let sub: []u8 = key[8..<n]
+        return (
+            b17_eq_bytes(sub, "auto_launch_limit".bytes())
+            || b17_eq_bytes(sub, "resume_after_unblock".bytes())
+            || b17_eq_bytes(sub, "merged_pr_lane".bytes())
+            || b17_eq_bytes(sub, "after_done".bytes())
+            || b17_eq_bytes(sub, "auto_cleanup_worktrees".bytes())
+            || b17_eq_bytes(sub, "new_tickets_use_worktree".bytes())
+            || b17_eq_bytes(sub, "new_tickets_auto_merge".bytes())
+        )
+    }
+    if b17_starts_with(key, "notices.".bytes()) {
+        let sub: []u8 = key[8..<n]
+        return (
+            b17_eq_bytes(sub, "needs_you".bytes())
+            || b17_eq_bytes(sub, "finished".bytes())
+            || b17_eq_bytes(sub, "commands".bytes())
+            || b17_eq_bytes(sub, "limits".bytes())
+            || b17_eq_bytes(sub, "limits_at".bytes())
+            || b17_eq_bytes(sub, "limits_by_window".bytes())
+            || b17_eq_bytes(sub, "sound".bytes())
+            || b17_eq_bytes(sub, "focus".bytes())
+            || b17_eq_bytes(sub, "when".bytes())
+            || b17_eq_bytes(sub, "quiet_hours".bytes())
+            || b17_eq_bytes(sub, "questions_pass".bytes())
+        )
+    }
+    return (
+        b17_eq_bytes(key, "provider".bytes())
+        || b17_eq_bytes(key, "model".bytes())
+        || b17_eq_bytes(key, "reasoning_effort".bytes())
+        || b17_eq_bytes(key, "default_models".bytes())
+        || b17_eq_bytes(key, "default_efforts".bytes())
+        || b17_eq_bytes(key, "pinned_models".bytes())
+        || b17_eq_bytes(key, "memory_enabled".bytes())
+        || b17_eq_bytes(key, "memory_mode".bytes())
+        || b17_eq_bytes(key, "skills_delivery".bytes())
+        || b17_eq_bytes(key, "ask_user_enabled".bytes())
+        || b17_eq_bytes(key, "project_coordinator".bytes())
+        || b17_eq_bytes(key, "delegation_answers".bytes())
+        || b17_eq_bytes(key, "skills_mode".bytes())
+        || b17_eq_bytes(key, "agent_counters_from".bytes())
+        || b17_eq_bytes(key, "chat_keep_place".bytes())
+        || b17_eq_bytes(key, "chat_show_actions".bytes())
+        || b17_eq_bytes(key, "chat_unfold_letters".bytes())
+        || b17_eq_bytes(key, "assistant_enabled".bytes())
+        || b17_eq_bytes(key, "assistant_tasks_to_one".bytes())
+        || b17_eq_bytes(key, "assistant_tasks_to_all".bytes())
+    )
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 6. app_map/mod.rs (AG-330..AG-339)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `Level::of_scope`: maps canonical `ScopeKind` tag (`0..=5`) to `Level` tag
+/// (`0=Agent, 1=Assistant, 2=Project, 3=Folder, 4=App`, `255=None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures scope_tag == SCOPE_KIND_GLOBAL ==> result == 4
+//@ ensures scope_tag == SCOPE_KIND_FOLDER ==> result == 3
+//@ ensures scope_tag == SCOPE_KIND_PROJECT ==> result == 2
+//@ ensures scope_tag == SCOPE_KIND_AGENT ==> result == 0
+//@ ensures (scope_tag == SCOPE_KIND_ROLE || scope_tag == SCOPE_KIND_TASK || scope_tag > SCOPE_KIND_MAX_TAG) ==> result == 255
+pub fn app_map_level_of_scope(scope_tag: u8) u8 {
+    match scope_tag {
+        0 => return 4
+        1 => return 3
+        2 => return 2
+        4 => return 0
+        _ => return 255
+    }
+}
+
+/// `Level::scope`: maps `Level` tag (`0..=4`) to canonical `ScopeKind` tag (`0..=5`, `255=None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (level_tag == 0 || level_tag == 1) ==> result == SCOPE_KIND_AGENT
+//@ ensures level_tag == 2 ==> result == SCOPE_KIND_PROJECT
+//@ ensures level_tag == 3 ==> result == SCOPE_KIND_FOLDER
+//@ ensures level_tag == 4 ==> result == SCOPE_KIND_GLOBAL
+//@ ensures level_tag > 4 ==> result == SCOPE_KIND_NONE
+pub fn app_map_level_to_scope(level_tag: u8) u8 {
+    match level_tag {
+        0, 1 => return SCOPE_KIND_AGENT
+        2 => return SCOPE_KIND_PROJECT
+        3 => return SCOPE_KIND_FOLDER
+        4 => return SCOPE_KIND_GLOBAL
+        _ => return SCOPE_KIND_NONE
+    }
+}
+
+/// `Level` string parser: `"agent"=>0, "assistant"=>1, "project"=>2, "folder"=>3, "app"=>4`, else `255`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+pub fn app_map_level_from_str(s: []u8) u8 {
+    if b17_eq_bytes(s, "agent".bytes()) {
+        return 0
+    }
+    if b17_eq_bytes(s, "assistant".bytes()) {
+        return 1
+    }
+    if b17_eq_bytes(s, "project".bytes()) {
+        return 2
+    }
+    if b17_eq_bytes(s, "folder".bytes()) {
+        return 3
+    }
+    if b17_eq_bytes(s, "app".bytes()) {
+        return 4
+    }
+    return 255
+}
+
+/// `in_words` step unwrapping: strips a single outer `(...)` pair if present.
+/// Writes `[lo, hi)` into `out_span[0..2]` and returns `true` iff outer parens were stripped.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_span.len() < 2 ==> !result
+//@ ensures result ==> (step.len() >= 2 && out_span.len() >= 2 && out_span[0] == 1 && out_span[1] == step.len() - 1)
+pub fn app_map_strip_step_parens_span(step: []u8, out_span: mut []usize) bool {
+    if out_span.len() < 2 {
+        return false
+    }
+    let n: usize = step.len()
+    if n >= 2 && step[0] == 40 && step[n - 1] == 41 {
+        out_span[0] = 1
+        out_span[1] = n - 1
+        return true
+    }
+    out_span[0] = 0
+    out_span[1] = n
+    return false
+}
+
+/// `Spot::path`: whether `"Save"` is appended (`screen.save && !place.commands.is_empty()`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (screen_save && has_commands)
+pub fn app_map_spot_needs_save(screen_save: bool, has_commands: bool) bool {
+    return screen_save && has_commands
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 7. agent_setup.rs (AG-28, AG-235..AG-257, AG-275)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MAX_AGENTS_AT_ONCE: usize = 50
+pub const B17_MAX_NAME_CHARS: usize = 80
+pub const B17_MAX_INSTRUCTIONS_CHARS: usize = 60000
+
+/// Exact `checked_name` validator on UTF-8 bytes:
+///   `0=Ok, 1=Empty, 2=HasControlOrLineEnd (Cc / U+2028 / U+2029), 3=TooLong (> 80 chars)`.
+/// Writes trimmed Unicode scalar count to `out_chars[0]` when `out_chars.len() >= 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures name.len() == 0 ==> result == 1
+pub fn agent_setup_check_name(name: []u8, out_chars: mut []usize) u8 {
+    let span: B17Span = b17_trim_unicode_ws_span(name)
+    let lo: usize = span.lo
+    let hi: usize = span.hi
+    if lo >= hi {
+        if out_chars.len() >= 1 {
+            out_chars[0] = 0
+        }
+        return 1
+    }
+    let trimmed: []u8 = name[lo..<hi]
+    let tn: usize = trimmed.len()
+    var i: usize = 0
+    var chars: usize = 0
+    //@ invariant i <= tn && chars <= i
+    //@ decreases tn - i
+    for i < tn {
+        let ch: B17Utf8Char = b17_utf8_decode_at(trimmed, i)
+        if ch.width == 0 {
+            break
+        }
+        let cp: u32 = ch.cp
+        if b17_is_unicode_control_cp(cp) || cp == 8232 || cp == 8233 {
+            if out_chars.len() >= 1 {
+                out_chars[0] = chars
+            }
+            return 2
+        }
+        chars += 1
+        i += ch.width
+    }
+    if out_chars.len() >= 1 {
+        out_chars[0] = chars
+    }
+    if chars > B17_MAX_NAME_CHARS {
+        return 3
+    }
+    return 0
+}
+
+/// Exact `check_length`: `char_count <= MAX_INSTRUCTIONS_CHARS (60_000)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> char_count <= B17_MAX_INSTRUCTIONS_CHARS
+pub fn agent_setup_check_instructions_len(char_count: usize) bool {
+    return char_count <= B17_MAX_INSTRUCTIONS_CHARS
+}
+
+/// Exact `refuse_setting_up`:
+///   `0=Ok, 1=CoordinatorOwnProjectOnly, 2=OnlyAssistantAndCoordinator, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures by_kind_tag > 3 ==> result == 255
+//@ ensures by_kind_tag == 0 ==> result == 0
+//@ ensures (by_kind_tag == 2 || by_kind_tag == 3) ==> result == 2
+pub fn agent_setup_refuse_setting_up(
+    by_kind_tag: u8,
+    has_target_project: bool,
+    same_project: bool,
+) u8 {
+    match by_kind_tag {
+        0 => return 0
+        1 => {
+            if !has_target_project || same_project {
+                return 0
+            }
+            return 1
+        }
+        2, 3 => return 2
+        _ => return 255
+    }
+}
+
+/// Exact `refuse_setup_of`:
+///   `0=Ok, 1=CannotChangeSelf, 2=OnlyUserChangesAssistant, 3=CoordinatorOwnProjectOnly,
+///    4=OnlyAssistantAndCoordinator, 5=TargetArchived, 6=TargetInTeamRun,
+///    7=TargetEphemeral, 8=OnlyAssistantOrUserChangesCoordinator, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (by_kind_tag > 3 || whom_kind_tag > 3) ==> result == 255
+//@ ensures (by_kind_tag <= 3 && whom_kind_tag <= 3 && same_agent) ==> result == 1
+//@ ensures (by_kind_tag <= 3 && !same_agent && whom_kind_tag == 0) ==> result == 2
+pub fn agent_setup_refuse_setup_of(
+    by_kind_tag: u8,
+    same_agent: bool,
+    whom_kind_tag: u8,
+    whom_has_project: bool,
+    same_project: bool,
+    whom_archived: bool,
+    in_team_run: bool,
+) u8 {
+    if by_kind_tag > 3 || whom_kind_tag > 3 {
+        return 255
+    }
+    if same_agent {
+        return 1
+    }
+    if whom_kind_tag == 0 {
+        return 2
+    }
+    let up: u8 = agent_setup_refuse_setting_up(by_kind_tag, whom_has_project, same_project)
+    if up == 1 {
+        return 3
+    }
+    if up == 2 {
+        return 4
+    }
+    if whom_archived {
+        return 5
+    }
+    if in_team_run {
+        return 6
+    }
+    if whom_kind_tag == 3 {
+        return 7
+    }
+    if whom_kind_tag == 1 && by_kind_tag != 0 {
+        return 8
+    }
+    return 0
+}
+
+/// Exact `kept_mode`: `PermissionMode` (`0=AcceptEdits < 1=Autonomous`).
+/// Returns `0` (`Some(AcceptEdits)`) when `after > before`, else `255` (`None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (before_tag > 1 || after_tag > 1) ==> result == 255
+//@ ensures (before_tag == 0 && after_tag == 1) ==> result == 0
+//@ ensures !(before_tag == 0 && after_tag == 1) ==> result == 255
+pub fn agent_setup_kept_mode(before_tag: u8, after_tag: u8) u8 {
+    if before_tag > 1 || after_tag > 1 {
+        return 255
+    }
+    if after_tag > before_tag {
+        return before_tag
+    }
+    return 255
+}
+
+/// AG-275 `refuse_memory`: `MemoryMode` (`0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`).
+/// Reach order: `Off=0, Read=1, Ask=2, Write=3, Inherit=3`.
+/// Returns `0=Allowed, 1=Refused (reach(next) > reach(now)), 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (now_tag > 4 || next_tag > 4) ==> result == 255
+//@ ensures (now_tag <= 4 && next_tag <= 4) ==> result <= 1
+pub fn agent_setup_refuse_memory(now_tag: u8, next_tag: u8) u8 {
+    if now_tag > 4 || next_tag > 4 {
+        return 255
+    }
+    var r_now: u8 = 3
+    if now_tag == 1 {
+        r_now = 0
+    } else if now_tag == 3 {
+        r_now = 1
+    } else if now_tag == 2 {
+        r_now = 2
+    }
+    var r_next: u8 = 3
+    if next_tag == 1 {
+        r_next = 0
+    } else if next_tag == 3 {
+        r_next = 1
+    } else if next_tag == 2 {
+        r_next = 2
+    }
+    if r_next > r_now {
+        return 1
+    }
+    return 0
+}
+
+/// `InstructionsChange::applied_to` (`Replace` branch):
+///   `0=Ok, 1=StaleVersion, 2=AgentMustReadFirst`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (has_read_version && !read_matches_current) ==> result == 1
+//@ ensures (!has_read_version && by_agent) ==> result == 2
+pub fn agent_setup_instructions_replace_verdict(
+    has_read_version: bool,
+    read_matches_current: bool,
+    by_agent: bool,
+) u8 {
+    if has_read_version {
+        if !read_matches_current {
+            return 1
+        }
+        return 0
+    }
+    if by_agent {
+        return 2
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 8. agent_choices.rs (AG-10, AG-237)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// AG-237 `AgentChoice::changed`: whether the existing model is dropped because the provider changed
+/// without an explicit new model override.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_provider_change && provider_changed && !has_model_change)
+pub fn agent_choice_change_drops_model(
+    has_provider_change: bool,
+    provider_changed: bool,
+    has_model_change: bool,
+) bool {
+    return has_provider_change && provider_changed && !has_model_change
+}
+
+/// `check_effort_of_model`:
+///   `0=Ok, 1=NamedModelHasNoEfforts, 2=DefaultModelNeedsExplicitModel, 3=UnknownEffortForModel`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (!effort_specified || !has_catalogue) ==> result == 0
+pub fn agent_choice_check_effort_verdict(
+    effort_specified: bool,
+    has_catalogue: bool,
+    catalogue_empty: bool,
+    effort_in_catalogue: bool,
+    model_specified: bool,
+) u8 {
+    if !effort_specified || !has_catalogue {
+        return 0
+    }
+    if catalogue_empty {
+        if model_specified {
+            return 1
+        }
+        return 2
+    }
+    if !effort_in_catalogue {
+        return 3
+    }
+    return 0
+}
+
+/// AG-10 `refuse_role`: only `PersonalAssistant (0)` may hold `"role-personal-assistant"`.
+/// Returns `0=Ok, 1=AssistantRoleOnlyForAssistant, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> result == 255
+//@ ensures kind_tag == 0 ==> result == 0
+pub fn agent_choice_refuse_role(kind_tag: u8, role_id: []u8) u8 {
+    if kind_tag > 3 {
+        return 255
+    }
+    if kind_tag != 0 && b17_eq_bytes(role_id, "role-personal-assistant".bytes()) {
+        return 1
+    }
+    return 0
+}
+
+/// `refuse_role_change`:
+///   `0=Ok, 1=MainAssistantRoleFixed, 2=AssistantRoleOnlyForAssistant, 3=InTeamRun,
+///    4=AlreadyHasRole, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> result == 255
+//@ ensures (kind_tag <= 3 && is_main) ==> result == 1
+pub fn agent_choice_refuse_role_change(
+    is_main: bool,
+    kind_tag: u8,
+    new_role_id: []u8,
+    current_role_id: []u8,
+    in_team_run: bool,
+) u8 {
+    if kind_tag > 3 {
+        return 255
+    }
+    if is_main {
+        return 1
+    }
+    if agent_choice_refuse_role(kind_tag, new_role_id) == 1 {
+        return 2
+    }
+    if in_team_run {
+        return 3
+    }
+    if b17_eq_bytes(new_role_id, current_role_id) {
+        return 4
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 9. module_settings/registry.rs (RFC-001)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MAX_MODULE_COLLECTION_DEPTH: usize = 3
+pub const B17_MAX_MODULE_KEYS_PER_SCOPE: usize = 64
+pub const B17_MAX_MODULE_SCOPE_BYTES: usize = 4096
+
+/// `is_valid_module_setting_key`: `^[a-z][a-z0-9_-]{0,63}$`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (key.len() == 0 || key.len() > 64) ==> !result
+pub fn module_setting_is_valid_key(key: []u8) bool {
+    let n: usize = key.len()
+    if n == 0 || n > 64 || !b17_is_lower(key[0]) {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = key[i]
+        if !(b17_is_lower(b) || b17_is_digit(b) || b == 95 || b == 45) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `is_valid_module_id`: `^[a-z][a-z0-9_-]{0,31}$`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (id.len() == 0 || id.len() > 32) ==> !result
+pub fn module_setting_is_valid_module_id(id: []u8) bool {
+    let n: usize = id.len()
+    if n == 0 || n > 32 || !b17_is_lower(id[0]) {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = id[i]
+        if !(b17_is_lower(b) || b17_is_digit(b) || b == 95 || b == 45) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `ALLOWED_MODULE_SCOPES`: canonical `Global (0) | Folder (1) | Project (2)` only.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (scope_tag == SCOPE_KIND_GLOBAL || scope_tag == SCOPE_KIND_FOLDER || scope_tag == SCOPE_KIND_PROJECT)
+pub fn module_setting_scope_allowed(scope_tag: u8) bool {
+    return (
+        scope_tag == SCOPE_KIND_GLOBAL
+        || scope_tag == SCOPE_KIND_FOLDER
+        || scope_tag == SCOPE_KIND_PROJECT
+    )
+}
+
+/// `spec_by_path`: parses `"modules.<module_id>.<key>"` into `out_spans[0..4] = [m_lo, m_hi, k_lo, k_hi]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_spans.len() < 4 || path.len() < 9) ==> !result
+//@ ensures result ==> (out_spans.len() >= 4 && out_spans[0] == 8 && out_spans[0] <= out_spans[1] && out_spans[1] + 1 == out_spans[2] && out_spans[2] <= out_spans[3] && out_spans[3] == path.len())
+pub fn module_setting_parse_canonical_path(path: []u8, out_spans: mut []usize) bool {
+    if out_spans.len() < 4 || !b17_starts_with(path, "modules.".bytes()) {
+        return false
+    }
+    let n: usize = path.len()
+    var i: usize = 8
+    //@ invariant i >= 8 && i <= n
+    //@ decreases n - i
+    for i < n {
+        if path[i] == 46 {
+            out_spans[0] = 8
+            out_spans[1] = i
+            out_spans[2] = i + 1
+            out_spans[3] = n
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// `validate_module_scope_limits`: `0=Ok, 1=TooManyKeys (> 64), 2=TooManyBytes (> 4096)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures key_count > B17_MAX_MODULE_KEYS_PER_SCOPE ==> result == 1
+//@ ensures (key_count <= B17_MAX_MODULE_KEYS_PER_SCOPE && encoded_bytes > B17_MAX_MODULE_SCOPE_BYTES) ==> result == 2
+//@ ensures (key_count <= B17_MAX_MODULE_KEYS_PER_SCOPE && encoded_bytes <= B17_MAX_MODULE_SCOPE_BYTES) ==> result == 0
+pub fn module_setting_check_scope_limits(key_count: usize, encoded_bytes: usize) u8 {
+    if key_count > B17_MAX_MODULE_KEYS_PER_SCOPE {
+        return 1
+    }
+    if encoded_bytes > B17_MAX_MODULE_SCOPE_BYTES {
+        return 2
+    }
+    return 0
+}
+
+/// Pure structural checks of `register_module_specs`:
+///   `0=Ok, 1=TooManyKeys, 2=InvalidScopes, 3=BlankTitleOrAbout, 4=SchemaTooDeep, 5=InvalidAppMapSpot`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn module_setting_check_spec_meta(
+    existing_count: usize,
+    adding_count: usize,
+    scopes_empty: bool,
+    all_scopes_allowed: bool,
+    title_blank: bool,
+    about_blank: bool,
+    schema_depth: usize,
+    spot_invalid: bool,
+) u8 {
+    if (
+        adding_count > B17_MAX_MODULE_KEYS_PER_SCOPE
+        || existing_count > B17_MAX_MODULE_KEYS_PER_SCOPE
+        || existing_count + adding_count > B17_MAX_MODULE_KEYS_PER_SCOPE
+    ) {
+        return 1
+    }
+    if scopes_empty || !all_scopes_allowed {
+        return 2
+    }
+    if title_blank || about_blank {
+        return 3
+    }
+    if schema_depth > B17_MAX_MODULE_COLLECTION_DEPTH {
+        return 4
+    }
+    if spot_invalid {
+        return 5
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 10. knowledge/resolver.rs (LB-4, LB-23, LB-39)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MAX_SLUG_CHARS: usize = 80
+pub const B17_MAX_MEMORY_FOLDER_DEPTH: usize = 3
+pub const B17_MAX_MEMORY_CUE_CHARS: usize = 160
+
+/// Matches the 7 `PROJECT_GLOBAL_SUBROOTS` case-insensitively (ASCII).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn knowledge_is_project_global_subroot_ci(seg: []u8) bool {
+    return (
+        b17_eq_ascii_ci(seg, "architecture".bytes())
+        || b17_eq_ascii_ci(seg, "conventions".bytes())
+        || b17_eq_ascii_ci(seg, "pitfalls".bytes())
+        || b17_eq_ascii_ci(seg, "decisions".bytes())
+        || b17_eq_ascii_ci(seg, "bugs".bytes())
+        || b17_eq_ascii_ci(seg, "components".bytes())
+        || b17_eq_ascii_ci(seg, "patterns".bytes())
+    )
+}
+
+/// Counts collapsed-whitespace (`one_line`) scalar length and checks for control chars in a segment.
+/// Returns `0=Ok, 1=InvalidEmptyOrDot, 2=HasControlOrTooLong`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+fn b17_check_memory_folder_seg(seg: []u8) u8 {
+    let span: B17Span = b17_trim_unicode_ws_span(seg)
+    let lo: usize = span.lo
+    let hi: usize = span.hi
+    if lo >= hi {
+        return 1
+    }
+    let trimmed: []u8 = seg[lo..<hi]
+    if b17_eq_bytes(trimmed, ".".bytes()) || b17_eq_bytes(trimmed, "..".bytes()) {
+        return 1
+    }
+    let sn: usize = seg.len()
+    var i: usize = 0
+    var in_ws: bool = true
+    var need_space: bool = false
+    var collapsed_chars: usize = 0
+    //@ invariant i <= sn
+    //@ decreases sn - i
+    for i < sn {
+        let ch: B17Utf8Char = b17_utf8_decode_at(seg, i)
+        if ch.width == 0 {
+            break
+        }
+        let cp: u32 = ch.cp
+        if b17_is_unicode_control_cp(cp) {
+            return 2
+        }
+        if b17_is_unicode_ws_cp(cp) {
+            if !in_ws {
+                need_space = true
+                in_ws = true
+            }
+        } else {
+            if need_space {
+                collapsed_chars = b17_sat_add_usize(collapsed_chars, 1)
+                need_space = false
+            }
+            collapsed_chars = b17_sat_add_usize(collapsed_chars, 1)
+            in_ws = false
+        }
+        i += ch.width
+    }
+    if collapsed_chars > B17_MAX_SLUG_CHARS {
+        return 2
+    }
+    return 0
+}
+
+/// Exact `validate_memory_folder_path`:
+///   `note_scope_tag`: `0=Global, 1=Folder, 2=Project, 3=Agent, 4=Assistant`.
+///   Returns: `0=Ok, 1=Empty, 2=LeadingOrTrailingSlash, 3=InvalidChars, 4=TooDeep (> 3),
+///             5=InvalidSegment, 6=BadSegmentName (control or > 80 chars),
+///             7=BadProjectGlobalSubroot, 8=BadProjectRoot, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures note_scope_tag > 4 ==> result == 255
+//@ ensures note_scope_tag <= 4 ==> result <= 8
+pub fn knowledge_validate_memory_folder_path(note_scope_tag: u8, folder_path: []u8) u8 {
+    if note_scope_tag > 4 {
+        return 255
+    }
+    let span: B17Span = b17_trim_unicode_ws_span(folder_path)
+    let lo: usize = span.lo
+    let hi: usize = span.hi
+    if lo >= hi {
+        return 1
+    }
+    let trimmed: []u8 = folder_path[lo..<hi]
+    let tn: usize = trimmed.len()
+    if trimmed[0] == 47 || trimmed[tn - 1] == 47 {
+        return 2
+    }
+    var i: usize = 0
+    //@ invariant i <= tn
+    //@ decreases tn - i
+    for i < tn {
+        if trimmed[i] == 92 || trimmed[i] == 0 {
+            return 3
+        }
+        i += 1
+    }
+    var seg_count: usize = 0
+    var seg0_lo: usize = 0
+    var seg0_hi: usize = 0
+    var seg1_lo: usize = 0
+    var seg1_hi: usize = 0
+    var cur_lo: usize = 0
+    var pos: usize = 0
+    //@ invariant cur_lo <= pos && pos <= tn
+    //@ invariant seg0_lo <= seg0_hi && seg0_hi <= tn
+    //@ invariant seg1_lo <= seg1_hi && seg1_hi <= tn
+    //@ decreases tn - pos
+    for pos < tn {
+        if trimmed[pos] == 47 {
+            if seg_count >= B17_MAX_MEMORY_FOLDER_DEPTH {
+                return 4
+            }
+            if seg_count == 0 {
+                seg0_lo = cur_lo
+                seg0_hi = pos
+            } else if seg_count == 1 {
+                seg1_lo = cur_lo
+                seg1_hi = pos
+            }
+            seg_count += 1
+            cur_lo = pos + 1
+        }
+        pos += 1
+    }
+    if seg_count >= B17_MAX_MEMORY_FOLDER_DEPTH {
+        return 4
+    }
+    if seg_count == 0 {
+        seg0_lo = cur_lo
+        seg0_hi = tn
+    } else if seg_count == 1 {
+        seg1_lo = cur_lo
+        seg1_hi = tn
+    }
+    let seg2_lo: usize = cur_lo
+    let seg2_hi: usize = tn
+    seg_count += 1
+
+    let r0: u8 = b17_check_memory_folder_seg(trimmed[seg0_lo..<seg0_hi])
+    if r0 == 1 {
+        return 5
+    }
+    if r0 == 2 {
+        return 6
+    }
+    if seg_count >= 2 {
+        let r1: u8 = b17_check_memory_folder_seg(trimmed[seg1_lo..<seg1_hi])
+        if r1 == 1 {
+            return 5
+        }
+        if r1 == 2 {
+            return 6
+        }
+    }
+    if seg_count >= 3 {
+        let r2: u8 = b17_check_memory_folder_seg(trimmed[seg2_lo..<seg2_hi])
+        if r2 == 1 {
+            return 5
+        }
+        if r2 == 2 {
+            return 6
+        }
+    }
+
+    if note_scope_tag == 2 {
+        let s0_base: []u8 = trimmed[seg0_lo..<seg0_hi]
+        let s0_span: B17Span = b17_trim_unicode_ws_span(s0_base)
+        let s0: []u8 = s0_base[s0_span.lo..<s0_span.hi]
+        if b17_eq_ascii_ci(s0, "features".bytes()) {
+            return 0
+        }
+        if b17_eq_ascii_ci(s0, "global".bytes()) {
+            if seg_count < 2 {
+                return 7
+            }
+            let s1_base: []u8 = trimmed[seg1_lo..<seg1_hi]
+            let s1_span: B17Span = b17_trim_unicode_ws_span(s1_base)
+            let s1: []u8 = s1_base[s1_span.lo..<s1_span.hi]
+            if !knowledge_is_project_global_subroot_ci(s1) {
+                return 7
+            }
+            return 0
+        }
+        return 8
+    }
+    return 0
+}
+
+/// Exact `validate_memory_cue`: trims Unicode whitespace, rejects empty (`1`) and `> 160` chars (`2`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures cue.len() == 0 ==> result == 1
+pub fn knowledge_validate_memory_cue(cue: []u8, out_chars: mut []usize) u8 {
+    let span: B17Span = b17_trim_unicode_ws_span(cue)
+    let lo: usize = span.lo
+    let hi: usize = span.hi
+    if lo >= hi {
+        if out_chars.len() >= 1 {
+            out_chars[0] = 0
+        }
+        return 1
+    }
+    let trimmed: []u8 = cue[lo..<hi]
+    let tn: usize = trimmed.len()
+    var i: usize = 0
+    var chars: usize = 0
+    //@ invariant i <= tn && chars <= i
+    //@ decreases tn - i
+    for i < tn {
+        let ch: B17Utf8Char = b17_utf8_decode_at(trimmed, i)
+        if ch.width == 0 {
+            break
+        }
+        chars += 1
+        i += ch.width
+    }
+    if out_chars.len() >= 1 {
+        out_chars[0] = chars
+    }
+    if chars > B17_MAX_MEMORY_CUE_CHARS {
+        return 2
+    }
+    return 0
+}
+
+/// `can_access_note_scope`:
+///   `agent_kind_tag`: `0..=3`, `note_scope_tag`: `0=Global, 1=Folder, 2=Project, 3=Agent, 4=Assistant`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (agent_kind_tag > 3 || note_scope_tag > 4) ==> !result
+//@ ensures note_scope_tag == 4 ==> (result <==> agent_kind_tag == 0)
+pub fn knowledge_can_access_note_scope(
+    agent_kind_tag: u8,
+    note_scope_tag: u8,
+    in_chain: bool,
+) bool {
+    if agent_kind_tag > 3 || note_scope_tag > 4 {
+        return false
+    }
+    if note_scope_tag == 4 {
+        return agent_kind_tag == 0
+    }
+    return in_chain
+}
+
+/// LB-39 `may_change_notes`: assistants read each other, write only own or `"user"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (agent_kind_tag > 3 || note_scope_tag > 4) ==> !result
+pub fn knowledge_may_change_notes(
+    agent_kind_tag: u8,
+    note_scope_tag: u8,
+    in_chain: bool,
+    is_own: bool,
+    scope_id: []u8,
+) bool {
+    if agent_kind_tag > 3 || note_scope_tag > 4 {
+        return false
+    }
+    let is_assistant: bool = agent_kind_tag == 0
+    if note_scope_tag == 4 {
+        return is_assistant && (is_own || b17_eq_bytes(scope_id, "user".bytes()))
+    }
+    if note_scope_tag == 3 && is_assistant {
+        return is_own
+    }
+    return knowledge_can_access_note_scope(agent_kind_tag, note_scope_tag, in_chain)
+}
+
+/// `SkillLayers::counts`: `scope_tag` is canonical `ScopeKind` (`0..=5`);
+/// `skills_mode_tag`: `0=Merge, 1=Replace`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (scope_tag > SCOPE_KIND_MAX_TAG || skills_mode_tag > 1) ==> !result
+//@ ensures (scope_tag == SCOPE_KIND_TASK && skills_mode_tag <= 1) ==> result
+//@ ensures (scope_tag != SCOPE_KIND_TASK && skills_mode_tag == 1) ==> !result
+pub fn knowledge_skill_layer_counts(scope_tag: u8, skip_ambient: bool, skills_mode_tag: u8) bool {
+    if scope_tag > SCOPE_KIND_MAX_TAG || skills_mode_tag > 1 {
+        return false
+    }
+    if scope_tag == SCOPE_KIND_TASK {
+        return true
+    }
+    if skills_mode_tag == 1 {
+        return false
+    }
+    if scope_tag == SCOPE_KIND_FOLDER || scope_tag == SCOPE_KIND_PROJECT {
+        return !skip_ambient
+    }
+    return true
+}
+
+/// LB-23 `ToolkitEntry::can_include`: `KnowledgeScopeKind` (`0=Global, 1=Project`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (tk_scope_tag > 1 || skill_scope_tag > 1) ==> !result
+//@ ensures (tk_scope_tag <= 1 && skill_scope_tag == 0) ==> result
+//@ ensures (tk_scope_tag <= 1 && skill_scope_tag == 1) ==> (result <==> (tk_scope_tag == 1 && tk_has_project && same_project))
+pub fn knowledge_toolkit_can_include_skill(
+    tk_scope_tag: u8,
+    tk_has_project: bool,
+    skill_scope_tag: u8,
+    same_project: bool,
+) bool {
+    if tk_scope_tag > 1 || skill_scope_tag > 1 {
+        return false
+    }
+    if skill_scope_tag == 0 {
+        return true
+    }
+    return tk_scope_tag == 1 && tk_has_project && same_project
+}
+
+/// LB-4 `new_library_slug` pure structural check (excluding secret scan):
+///   `0=OkAuto (auto slug has a-z), 1=AutoNeedsAsciiLetter, 2=OkExplicit, 3=InvalidExplicit`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn knowledge_new_library_slug_check(raw_title: []u8, has_given: bool, given: []u8) u8 {
+    let g_span: B17Span = b17_trim_unicode_ws_span(given)
+    let has_explicit: bool = has_given && g_span.lo < g_span.hi
+    if !has_explicit {
+        // Auto slug from raw_title (max 80 chars, lowercase ASCII alnum + single hyphens):
+        // needs at least one ASCII letter within the first 80 emitted slug bytes.
+        let tn: usize = raw_title.len()
+        var i: usize = 0
+        var slug_len: usize = 0
+        var prev_hyphen: bool = true
+        var has_letter: bool = false
+        //@ invariant i <= tn && slug_len <= B17_MAX_SLUG_CHARS
+        //@ decreases tn - i
+        for i < tn && slug_len < B17_MAX_SLUG_CHARS {
+            let ch: B17Utf8Char = b17_utf8_decode_at(raw_title, i)
+            if ch.width == 0 {
+                break
+            }
+            let cp: u32 = ch.cp
+            if cp < 128 && b17_is_alnum(u8(cp)) {
+                let lb: u8 = b17_to_lower(u8(cp))
+                if b17_is_lower(lb) {
+                    has_letter = true
+                }
+                slug_len += 1
+                prev_hyphen = false
+            } else if !prev_hyphen {
+                slug_len += 1
+                prev_hyphen = true
+            }
+            i += ch.width
+        }
+        if has_letter {
+            return 0
+        }
+        return 1
+    }
+    let exp: []u8 = given[g_span.lo..<g_span.hi]
+    let en: usize = exp.len()
+    if en == 0 || en > B17_MAX_SLUG_CHARS {
+        return 3
+    }
+    if exp[0] == 45 || exp[en - 1] == 45 {
+        return 3
+    }
+    var j: usize = 0
+    var prev_dash: bool = false
+    //@ invariant j <= en
+    //@ decreases en - j
+    for j < en {
+        let b: u8 = exp[j]
+        if b == 45 {
+            if prev_dash {
+                return 3
+            }
+            prev_dash = true
+        } else if b17_is_lower(b) || b17_is_digit(b) {
+            prev_dash = false
+        } else {
+            return 3
+        }
+        j += 1
+    }
+    return 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 11. conversations.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_CONVERSATION_TITLE_CHARS: usize = 60
+pub const B17_MAX_CALL_SUMMARY_CHARS: usize = 240
+
+/// `ExecutionState::from_str_state`:
+///   `0=Starting, 1=Running, 2=Completed, 3=Cancelled, 4=Failed, 5=UnknownOutcome,
+///    6=RateLimited, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+pub fn conversation_execution_state_parse(s: []u8) u8 {
+    if b17_eq_bytes(s, "starting".bytes()) {
+        return 0
+    }
+    if b17_eq_bytes(s, "running".bytes()) {
+        return 1
+    }
+    if b17_eq_bytes(s, "completed".bytes()) {
+        return 2
+    }
+    if b17_eq_bytes(s, "cancelled".bytes()) {
+        return 3
+    }
+    if b17_eq_bytes(s, "failed".bytes()) {
+        return 4
+    }
+    if b17_eq_bytes(s, "unknown_outcome".bytes()) {
+        return 5
+    }
+    if b17_eq_bytes(s, "rate_limited".bytes()) {
+        return 6
+    }
+    return 255
+}
+
+/// `ExecutionState::is_active`: `Starting (0) | Running (1)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 0 || state_tag == 1)
+pub fn conversation_execution_state_is_active(state_tag: u8) bool {
+    return state_tag == 0 || state_tag == 1
+}
+
+/// `ExecutionState::turn_state`: maps `ExecutionState` (`0..=6`) to `TurnState` (`0..=7`, `255=None`).
+///   `TurnState`: `0=Queued, 1=Running, 2=WaitingForInput, 3=Completed, 4=Cancelled, 5=Failed,
+///                 6=UnknownOutcome, 7=RateLimited`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (exec_state_tag <= 1 || exec_state_tag > 6) ==> result == 255
+//@ ensures (exec_state_tag >= 2 && exec_state_tag <= 6) ==> result == exec_state_tag + 1
+pub fn conversation_execution_to_turn_state(exec_state_tag: u8) u8 {
+    match exec_state_tag {
+        2 => return 3
+        3 => return 4
+        4 => return 5
+        5 => return 6
+        6 => return 7
+        _ => return 255
+    }
+}
+
+/// `TurnState::from_str_state`:
+///   `0=Queued, 1=Running, 2=WaitingForInput, 3=Completed, 4=Cancelled, 5=Failed,
+///    6=UnknownOutcome, 7=RateLimited, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7 || result == 255
+pub fn conversation_turn_state_parse(s: []u8) u8 {
+    if b17_eq_bytes(s, "queued".bytes()) {
+        return 0
+    }
+    if b17_eq_bytes(s, "running".bytes()) {
+        return 1
+    }
+    if b17_eq_bytes(s, "waiting_for_input".bytes()) {
+        return 2
+    }
+    if b17_eq_bytes(s, "completed".bytes()) {
+        return 3
+    }
+    if b17_eq_bytes(s, "cancelled".bytes()) {
+        return 4
+    }
+    if b17_eq_bytes(s, "failed".bytes()) {
+        return 5
+    }
+    if b17_eq_bytes(s, "unknown_outcome".bytes()) {
+        return 6
+    }
+    if b17_eq_bytes(s, "rate_limited".bytes()) {
+        return 7
+    }
+    return 255
+}
+
+/// `EntryKind::from_str_kind`:
+///   `0=UserMessage, 1=AssistantMessage, 2=ToolCall, 3=ToolResult, 4=SystemNotice,
+///    5=Error, 6=Reasoning, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+pub fn conversation_entry_kind_parse(s: []u8) u8 {
+    if b17_eq_bytes(s, "user_message".bytes()) {
+        return 0
+    }
+    if b17_eq_bytes(s, "assistant_message".bytes()) {
+        return 1
+    }
+    if b17_eq_bytes(s, "tool_call".bytes()) {
+        return 2
+    }
+    if b17_eq_bytes(s, "tool_result".bytes()) {
+        return 3
+    }
+    if b17_eq_bytes(s, "system_notice".bytes()) {
+        return 4
+    }
+    if b17_eq_bytes(s, "error".bytes()) {
+        return 5
+    }
+    if b17_eq_bytes(s, "reasoning".bytes()) {
+        return 6
+    }
+    return 255
+}
+
+/// Exact `title_from` (`TITLE_CHARS = 60`):
+///   `0=None, 1=UseFirstFile, 2=ExactSpan, 3=TruncatedSpanWithEllipsis`.
+/// Writes `[lo, hi)` byte span of `message` into `out_span[0..2]` when returning `2` or `3`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (result == 2 || result == 3) ==> (out_span.len() >= 2 && out_span[0] <= out_span[1] && out_span[1] <= message.len())
+pub fn conversation_title_plan(message: []u8, has_files: bool, out_span: mut []usize) u8 {
+    let msg_span: B17Span = b17_trim_unicode_ws_span(message)
+    if msg_span.lo >= msg_span.hi {
+        if has_files {
+            return 1
+        }
+        return 0
+    }
+    let m_lo: usize = msg_span.lo
+    let m_hi: usize = msg_span.hi
+    // First line up to '\n' (strip optional trailing '\r')
+    var nl: usize = m_lo
+    //@ invariant m_lo <= nl && nl <= m_hi
+    //@ decreases m_hi - nl
+    for nl < m_hi {
+        if message[nl] == 10 {
+            break
+        }
+        nl += 1
+    }
+    var line_raw_hi: usize = nl
+    if line_raw_hi > m_lo && message[line_raw_hi - 1] == 13 {
+        line_raw_hi -= 1
+    }
+    let line_span: B17Span = b17_trim_unicode_ws_span(message[m_lo..<line_raw_hi])
+    if line_span.lo >= line_span.hi {
+        if has_files {
+            return 1
+        }
+        return 0
+    }
+    let l_lo: usize = m_lo + line_span.lo
+    let l_hi: usize = m_lo + line_span.hi
+    let line: []u8 = message[l_lo..<l_hi]
+    let ln: usize = line.len()
+    var i: usize = 0
+    var chars: usize = 0
+    var cut59_trimmed_hi: usize = 0
+    //@ invariant i <= ln && chars <= i && cut59_trimmed_hi <= i
+    //@ decreases ln - i
+    for i < ln {
+        let ch: B17Utf8Char = b17_utf8_decode_at(line, i)
+        if ch.width == 0 {
+            break
+        }
+        chars += 1
+        i += ch.width
+        if chars <= B17_CONVERSATION_TITLE_CHARS - 1 {
+            if !b17_is_unicode_ws_cp(ch.cp) {
+                cut59_trimmed_hi = i
+            }
+        }
+    }
+    if out_span.len() < 2 {
+        return 0
+    }
+    if chars <= B17_CONVERSATION_TITLE_CHARS {
+        out_span[0] = l_lo
+        out_span[1] = l_hi
+        return 2
+    }
+    out_span[0] = l_lo
+    out_span[1] = l_lo + cut59_trimmed_hi
+    return 3
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 12. mail.rs (M-14)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_DEFAULT_MAIL_EXCHANGE_LIMIT: u32 = 12
+pub const B17_MAX_MAIL_SUBJECT_CHARS: usize = 200
+pub const B17_MAX_MAIL_BODY_CHARS: usize = 8000
+pub const B17_MAX_CHECKPOINT_FIELD_CHARS: usize = 1500
+pub const B17_MAIL_MINUTE_MS: u64 = 60000
+pub const B17_UNANSWERED_SUBJECT_MS: u64 = 3600000
+
+/// `MailStatus::from_str_status`:
+///   `0=Uncertain, 1=Queued, 2=Read, 3=Replied, 4=Unanswered, 5=Undelivered, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5 || result == 255
+pub fn mail_status_parse(s: []u8) u8 {
+    if b17_eq_bytes(s, "uncertain".bytes()) {
+        return 0
+    }
+    if b17_eq_bytes(s, "queued".bytes()) {
+        return 1
+    }
+    if b17_eq_bytes(s, "read".bytes()) {
+        return 2
+    }
+    if b17_eq_bytes(s, "replied".bytes()) {
+        return 3
+    }
+    if b17_eq_bytes(s, "unanswered".bytes()) {
+        return 4
+    }
+    if b17_eq_bytes(s, "undelivered".bytes()) {
+        return 5
+    }
+    return 255
+}
+
+/// `mail_send_limits(is_coordinator).per_sender`: `36` for coordinator, `12` otherwise.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_coordinator ==> result == 36
+//@ ensures !is_coordinator ==> result == 12
+pub fn mail_send_per_sender_limit(is_coordinator: bool) usize {
+    if is_coordinator {
+        return 36
+    }
+    return 12
+}
+
+/// `check_mail_texts`: `0=Ok, 1=BlankSubjectOrBody, 2=SubjectTooLong (> 200), 3=BodyTooLong (> 8000)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (subject_blank || body_blank) ==> result == 1
+pub fn mail_check_texts(
+    subject_blank: bool,
+    subject_chars: usize,
+    body_blank: bool,
+    body_chars: usize,
+) u8 {
+    if subject_blank || body_blank {
+        return 1
+    }
+    if subject_chars > B17_MAX_MAIL_SUBJECT_CHARS {
+        return 2
+    }
+    if body_chars > B17_MAX_MAIL_BODY_CHARS {
+        return 3
+    }
+    return 0
+}
+
+/// `MailCheckpoint::check` (`MAX_CHECKPOINT_FIELD_CHARS = 1500`):
+///   `0=Ok, 1=MissingRequired, 2=StateTooLong, 3=DecisionsTooLong, 4=EvidenceTooLong,
+///    5=BlockersTooLong, 6=NextActionTooLong`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures (state_blank || next_action_blank) ==> result == 1
+pub fn mail_check_checkpoint_fields(
+    state_blank: bool,
+    next_action_blank: bool,
+    state_chars: usize,
+    decisions_chars: usize,
+    evidence_chars: usize,
+    blockers_chars: usize,
+    next_action_chars: usize,
+) u8 {
+    if state_blank || next_action_blank {
+        return 1
+    }
+    if state_chars > B17_MAX_CHECKPOINT_FIELD_CHARS {
+        return 2
+    }
+    if decisions_chars > B17_MAX_CHECKPOINT_FIELD_CHARS {
+        return 3
+    }
+    if evidence_chars > B17_MAX_CHECKPOINT_FIELD_CHARS {
+        return 4
+    }
+    if blockers_chars > B17_MAX_CHECKPOINT_FIELD_CHARS {
+        return 5
+    }
+    if next_action_chars > B17_MAX_CHECKPOINT_FIELD_CHARS {
+        return 6
+    }
+    return 0
+}
+
+/// `check_unanswered_subject`: returns `true` iff blocked (`UNANSWERED_SUBJECT_MS = 60 min`).
+/// When blocked and `out_minutes.len() >= 1`, writes elapsed whole minutes into `out_minutes[0]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!has_last || !is_mine || status_tag == 5 || status_tag > 5) ==> !result
+pub fn mail_check_unanswered_subject(
+    has_last: bool,
+    is_mine: bool,
+    status_tag: u8,
+    last_at_ms: u64,
+    now_ms: u64,
+    out_minutes: mut []u64,
+) bool {
+    if !has_last || !is_mine || status_tag > 5 || status_tag == 5 {
+        return false
+    }
+    let elapsed: u64 = b17_sat_sub_u64(now_ms, last_at_ms)
+    if elapsed >= B17_UNANSWERED_SUBJECT_MS {
+        return false
+    }
+    if out_minutes.len() >= 1 {
+        out_minutes[0] = elapsed / B17_MAIL_MINUTE_MS
+    }
+    return true
+}
+
+/// `check_mail_exchange_budget`:
+///   `0=Allowed, 1=AllowedWithWarning (>=50%), 2=CheckpointRequired (>=80%, !has_checkpoint),
+///    3=BlockedCeiling (next > limit)`.
+/// Writes `next = current_count.saturating_add(1)` into `out_next[0]` when `out_next.len() >= 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn mail_check_exchange_budget(
+    current_count: u32,
+    limit: u32,
+    has_checkpoint: bool,
+    out_next: mut []u32,
+) u8 {
+    let next: u32 = b17_sat_add_u32(current_count, 1)
+    if out_next.len() >= 1 {
+        out_next[0] = next
+    }
+    if next > limit {
+        return 3
+    }
+    let lhs: u64 = u64(next) * 100
+    if lhs >= u64(limit) * 80 && !has_checkpoint {
+        return 2
+    }
+    if lhs >= u64(limit) * 50 {
+        return 1
+    }
+    return 0
+}
+
+/// `reply_subject` check: returns `true` iff `subject.trim_start()` starts with `"re:"` (ASCII CI).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures subject.len() < 3 ==> !result
+pub fn mail_subject_has_re_prefix(subject: []u8) bool {
+    let n: usize = subject.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let ch: B17Utf8Char = b17_utf8_decode_at(subject, i)
+        if ch.width == 0 || !b17_is_unicode_ws_cp(ch.cp) {
+            break
+        }
+        i += ch.width
+    }
+    if n - i < 3 {
+        return false
+    }
+    return (
+        b17_to_lower(subject[i]) == 114
+        && b17_to_lower(subject[i + 1]) == 101
+        && subject[i + 2] == 58
+    )
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 13. epics/plan.rs (PL-1..PL-11)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MOST_PLAN_LINES: usize = 60
+
+/// `ProposedPlan::check` header checks (`MOST_PLAN_LINES = 60`):
+///   `0=Ok, 1=EmptyPlan, 2=TooManyLines, 3=BlankEpicTitle, 4=RunWithoutEpic`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures line_count == 0 ==> result == 1
+//@ ensures line_count > B17_MOST_PLAN_LINES ==> result == 2
+pub fn epic_plan_check_header(
+    line_count: usize,
+    has_epic: bool,
+    epic_title_blank: bool,
+    has_run: bool,
+) u8 {
+    if line_count == 0 {
+        return 1
+    }
+    if line_count > B17_MOST_PLAN_LINES {
+        return 2
+    }
+    if has_epic && epic_title_blank {
+        return 3
+    }
+    if has_run && !has_epic {
+        return 4
+    }
+    return 0
+}
+
+/// `PlanLine::check`:
+///   `0=Ok, 1=BlankTitle, 2=BothAgentAndTeam, 3=SelfReference, 4=UnknownReference, 5=NestedPart`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures title_blank ==> result == 1
+pub fn epic_plan_check_line_rules(
+    title_blank: bool,
+    has_agent: bool,
+    has_team: bool,
+    self_ref: bool,
+    unknown_ref: bool,
+    parent_is_part: bool,
+) u8 {
+    if title_blank {
+        return 1
+    }
+    if has_agent && has_team {
+        return 2
+    }
+    if self_ref {
+        return 3
+    }
+    if unknown_ref {
+        return 4
+    }
+    if parent_is_part {
+        return 5
+    }
+    return 0
+}
+
+/// `ProposedPlan::agreed` `run` verdict:
+///   `terms_run_tag`: `0=None, 1=Some(false), 2=Some(true)`.
+///   Returns: `0=NoRun, 1=KeepPlanRun, 2=DefaultRun, 3=ErrNoEpic, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures terms_run_tag > 2 ==> result == 255
+//@ ensures (terms_run_tag <= 2 && epic_runs_already) ==> result == 0
+pub fn epic_plan_agreed_run_verdict(
+    epic_runs_already: bool,
+    has_epic: bool,
+    has_plan_run: bool,
+    terms_run_tag: u8,
+) u8 {
+    if terms_run_tag > 2 {
+        return 255
+    }
+    if epic_runs_already {
+        return 0
+    }
+    if terms_run_tag == 0 {
+        if has_plan_run {
+            return 1
+        }
+        return 0
+    }
+    if terms_run_tag == 1 {
+        return 0
+    }
+    if !has_epic {
+        return 3
+    }
+    if has_plan_run {
+        return 1
+    }
+    return 2
+}
+
+/// `ProposedPlan::agreed` kept-lines check: `0=Ok, 1=UnknownKey, 2=AllTakenOff`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures unknown_leave_out ==> result == 1
+//@ ensures (!unknown_leave_out && gone_count >= total_lines) ==> result == 2
+pub fn epic_plan_check_agreed_kept(
+    unknown_leave_out: bool,
+    total_lines: usize,
+    gone_count: usize,
+) u8 {
+    if unknown_leave_out {
+        return 1
+    }
+    if gone_count >= total_lines {
+        return 2
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 14. domain.rs (AG-14)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `AgentKind::from_str_kind`:
+///   `0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral, 255=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+pub fn domain_agent_kind_parse(s: []u8) u8 {
+    if b17_eq_bytes(s, "personal_assistant".bytes()) {
+        return 0
+    }
+    if b17_eq_bytes(s, "project_orchestrator".bytes()) {
+        return 1
+    }
+    if b17_eq_bytes(s, "worker".bytes()) {
+        return 2
+    }
+    if b17_eq_bytes(s, "ephemeral".bytes()) {
+        return 3
+    }
+    return 255
+}
+
+/// `AgentPurpose::from_str_purpose`: `"flash" => 0`, else `255`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result == 0 || result == 255
+pub fn domain_agent_purpose_parse(s: []u8) u8 {
+    if b17_eq_bytes(s, "flash".bytes()) {
+        return 0
+    }
+    return 255
+}
+
+/// AG-14 `Agent::is_restricted_by`: `role.defaults.restricted && !self.is_assistant()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (role_restricted && agent_kind_tag != 0)
+pub fn domain_agent_is_restricted_by_role(agent_kind_tag: u8, role_restricted: bool) bool {
+    return role_restricted && agent_kind_tag != 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 15. backlog/worktrees.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_WORKTREE_MAX_SLUG_CHARS: usize = 40
+pub const B17_WORKTREE_CLEANUP_IDLE_MS: u64 = 3600000
+
+/// `MergeState::is_outstanding`: `Queued (1) | Failed (4)`.
+///   `MergeState`: `0=None, 1=Queued, 2=Merged, 3=ExternalVerified, 4=Failed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (state_tag == 1 || state_tag == 4)
+pub fn worktree_merge_state_is_outstanding(state_tag: u8) bool {
+    return state_tag == 1 || state_tag == 4
+}
+
+/// `RemovalObstacle::can_be_overruled`:
+///   `0=AgentWorking, 1=CommandRunning, 2=InSetup, 3=TicketOpen, 4=MergeOutstanding,
+///    5=Uncommitted, 6=Unmerged, 7=Unknown, 8=SetupHold`.
+/// Only `3..=6` may be overruled; running/unknown/setup-hold/invalid fail closed (`false`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (obstacle_tag >= 3 && obstacle_tag <= 6)
+pub fn worktree_obstacle_can_be_overruled(obstacle_tag: u8) bool {
+    return obstacle_tag >= 3 && obstacle_tag <= 6
+}
+
+/// `removal_obstacles` bitmask:
+///   bit 0 (`1`): AgentWorking, bit 1 (`2`): CommandRunning, bit 2 (`4`): InSetup,
+///   bit 3 (`8`): TicketOpen, bit 4 (`16`): MergeOutstanding,
+///   bit 5 (`32`): Uncommitted, bit 6 (`64`): Unmerged (only if `delete_branch`),
+///   bit 7 (`128`): Unknown (`!condition_ok`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 255
+pub fn worktree_removal_obstacles_mask(
+    agent_working: bool,
+    command_running: bool,
+    in_setup: bool,
+    ticket_open: bool,
+    merge_outstanding: bool,
+    condition_ok: bool,
+    uncommitted_files: usize,
+    unmerged_commits: usize,
+    delete_branch: bool,
+) u16 {
+    var mask: u16 = 0
+    if agent_working {
+        mask += 1
+    }
+    if command_running {
+        mask += 2
+    }
+    if in_setup {
+        mask += 4
+    }
+    if ticket_open {
+        mask += 8
+    }
+    if merge_outstanding {
+        mask += 16
+    }
+    if !condition_ok {
+        mask += 128
+    } else {
+        if uncommitted_files > 0 {
+            mask += 32
+        }
+        if delete_branch && unmerged_commits > 0 {
+            mask += 64
+        }
+    }
+    return mask
+}
+
+/// `may_clean_up`: `!keep && has_ticket && (Merged|ExternalVerified) && idle_ms >= 1h && obstacles_empty`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!keep && has_ticket && (merge_state_tag == 2 || merge_state_tag == 3) && idle_ms >= B17_WORKTREE_CLEANUP_IDLE_MS && obstacles_empty)
+pub fn worktree_may_clean_up(
+    keep: bool,
+    has_ticket: bool,
+    merge_state_tag: u8,
+    idle_ms: u64,
+    obstacles_empty: bool,
+) bool {
+    return (
+        !keep
+        && has_ticket
+        && (merge_state_tag == 2 || merge_state_tag == 3)
+        && idle_ms >= B17_WORKTREE_CLEANUP_IDLE_MS
+        && obstacles_empty
+    )
+}
+
+/// `Integration::cleanup_deletes_branch`:
+///   `provenance_tag`: `0=EngineMerge, 1=ExternalVerified`.
+///   Returns: `1=Some(true)` on `(Merged=2, EngineMerge=0)`,
+///            `0=Some(false)` on `(ExternalVerified=3, ExternalVerified=1)`,
+///            `255=None` on any mismatch/invalid tag (fail closed).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (merge_state_tag == 2 && provenance_tag == 0) ==> result == 1
+//@ ensures (merge_state_tag == 3 && provenance_tag == 1) ==> result == 0
+//@ ensures !((merge_state_tag == 2 && provenance_tag == 0) || (merge_state_tag == 3 && provenance_tag == 1)) ==> result == 255
+pub fn worktree_cleanup_deletes_branch(merge_state_tag: u8, provenance_tag: u8) u8 {
+    if merge_state_tag == 2 && provenance_tag == 0 {
+        return 1
+    }
+    if merge_state_tag == 3 && provenance_tag == 1 {
+        return 0
+    }
+    return 255
+}
+
+/// `ticket_branch_name` word-boundary cut length on ASCII slug (`MAX_SLUG_CHARS = 40`):
+/// drops a partially cut trailing word unless no `'-'` precedes the cut.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= slug.len() && result <= B17_WORKTREE_MAX_SLUG_CHARS
+pub fn worktree_slug_cut_len(slug: []u8) usize {
+    let n: usize = slug.len()
+    if n <= B17_WORKTREE_MAX_SLUG_CHARS {
+        return n
+    }
+    if slug[B17_WORKTREE_MAX_SLUG_CHARS] == 45 {
+        return B17_WORKTREE_MAX_SLUG_CHARS
+    }
+    var i: usize = B17_WORKTREE_MAX_SLUG_CHARS
+    //@ invariant i <= B17_WORKTREE_MAX_SLUG_CHARS
+    //@ decreases i
+    for i > 0 {
+        i -= 1
+        if slug[i] == 45 {
+            return i
+        }
+    }
+    return B17_WORKTREE_MAX_SLUG_CHARS
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 16. hub/mentions.rs (HM-60..HM-64)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `is_word`: `ch.is_alphanumeric() || ch == '_'`, exact across all Unicode 17.0 scalars.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cp == 95 ==> result
+pub fn mention_is_word_cp(cp: u32) bool {
+    return cp == 95 || text_scan::is_unicode_alnum_cp(cp)
+}
+
+/// `goes_on`: `@types/node`, `@bob.smith`, `@bob-2`, `@a@b` continue; `@bob.` ends a sentence.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures rest.len() == 0 ==> !result
+pub fn mention_goes_on(rest: []u8) bool {
+    if rest.len() == 0 {
+        return false
+    }
+    let ch0: B17Utf8Char = b17_utf8_decode_at(rest, 0)
+    if ch0.width == 0 {
+        return false
+    }
+    let c0: u32 = ch0.cp
+    if c0 == 45 || c0 == 46 || c0 == 47 || c0 == 64 {
+        if ch0.width >= rest.len() {
+            return false
+        }
+        let ch1: B17Utf8Char = b17_utf8_decode_at(rest, ch0.width)
+        if ch1.width == 0 {
+            return false
+        }
+        return mention_is_word_cp(ch1.cp)
+    }
+    return mention_is_word_cp(c0)
+}
+
+/// `behind_at_signs` predicate: `text[at_byte] == '@'` and not immediately preceded by a word scalar.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures at_byte >= text.len() ==> !result
+pub fn mention_at_sign_starts_mention(text: []u8, at_byte: usize) bool {
+    if at_byte >= text.len() || text[at_byte] != 64 {
+        return false
+    }
+    if at_byte == 0 {
+        return true
+    }
+    // Walk back at most 4 bytes to the UTF-8 lead byte of the scalar immediately before `at_byte`.
+    var start: usize = at_byte - 1
+    var steps: usize = 0
+    //@ invariant start < at_byte && steps <= 3
+    //@ decreases 3 - steps
+    for steps < 3 && start > 0 && b17_is_utf8_cont(text[start]) {
+        start -= 1
+        steps += 1
+    }
+    let ch: B17Utf8Char = b17_utf8_decode_at(text[0..<at_byte], start)
+    if ch.width == 0 {
+        return true
+    }
+    return !mention_is_word_cp(ch.cp)
+}
+
+/// `resolve_open_space_mentions` final branch:
+///   `0=BroadcastAll, 1=Resolved, 2=ResolvedSelected, 3=NobodyOnline, 4=NoTarget`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (everyone && readers_empty) ==> result == 3
+//@ ensures (everyone && !readers_empty) ==> result == 0
+//@ ensures (!everyone && !readers_empty) ==> result == 1
+//@ ensures (!everyone && readers_empty && has_valid_selected) ==> result == 2
+//@ ensures (!everyone && readers_empty && !has_valid_selected) ==> result == 4
+pub fn mention_final_resolution_kind(
+    everyone: bool,
+    readers_empty: bool,
+    has_valid_selected: bool,
+) u8 {
+    if everyone {
+        if readers_empty {
+            return 3
+        }
+        return 0
+    }
+    if !readers_empty {
+        return 1
+    }
+    if has_valid_selected {
+        return 2
+    }
+    return 4
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 17. knowledge/lesson_words.rs (LB-140..LB-143)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_FIRST_REVIEW_READS_MS: u64 = 1209600000
+pub const B17_REVIEW_READS_CHARS: usize = 160000
+pub const B17_OF_ONE_MESSAGE_CHARS: usize = 1500
+pub const B17_PART_CHARS: usize = 12000
+pub const B17_PART_MESSAGES: usize = 100
+
+/// Exact `without_command`: returns byte start offset after stripping leading whitespace and
+/// an optional `/cmd` or `$skill` token (where cmd starts with ASCII alpha and uses
+/// `[A-Za-z0-9_.:-]`). Paths and prices stay intact (offset is `trim_start`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= text.len()
+pub fn lesson_words_without_command_start(text: []u8) usize {
+    let n: usize = text.len()
+    var ws_end: usize = 0
+    //@ invariant ws_end <= n
+    //@ decreases n - ws_end
+    for ws_end < n {
+        let ch: B17Utf8Char = b17_utf8_decode_at(text, ws_end)
+        if ch.width == 0 || !b17_is_unicode_ws_cp(ch.cp) {
+            break
+        }
+        ws_end += ch.width
+    }
+    if ws_end >= n || n - ws_end < 2 {
+        return ws_end
+    }
+    let sigil: u8 = text[ws_end]
+    if sigil != 47 && sigil != 36 {
+        return ws_end
+    }
+    let cmd_start: usize = ws_end + 1
+    if !b17_is_alpha(text[cmd_start]) {
+        return ws_end
+    }
+    var end: usize = cmd_start
+    //@ invariant cmd_start <= end && end <= n
+    //@ decreases n - end
+    for end < n {
+        let ch: B17Utf8Char = b17_utf8_decode_at(text, end)
+        if ch.width == 0 || b17_is_unicode_ws_cp(ch.cp) {
+            break
+        }
+        end += ch.width
+    }
+    var i: usize = cmd_start
+    //@ invariant cmd_start <= i && i <= end
+    //@ decreases end - i
+    for i < end {
+        let b: u8 = text[i]
+        if !(b17_is_alnum(b) || b == 45 || b == 95 || b == 58 || b == 46) {
+            return ws_end
+        }
+        i += 1
+    }
+    return end
+}
+
+/// Exact `own_lines` per-line state step (`trimmed_line = line.trim_start()`):
+///   `fence_state`: `0=None, 1=Backtick, 2=Tilde`.
+///   Returns `next_fence_state + (16 if keep_line else 0)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 18
+pub fn lesson_words_fence_step(fence_state: u8, trimmed_line: []u8) u8 {
+    var st: u8 = 0
+    if fence_state == 1 || fence_state == 2 {
+        st = fence_state
+    }
+    var mark: u8 = 0
+    if b17_starts_with(trimmed_line, "```".bytes()) {
+        mark = 1
+    } else if b17_starts_with(trimmed_line, "~~~".bytes()) {
+        mark = 2
+    }
+    if st != 0 {
+        if mark == st {
+            return 0
+        }
+        return st
+    }
+    if mark != 0 {
+        return mark
+    }
+    if trimmed_line.len() >= 1 && trimmed_line[0] == 62 {
+        return 0
+    }
+    return 16
+}
+
+/// Exact overflow-free `parts_of_review` split predicate (`PART_CHARS = 12_000`, `PART_MESSAGES = 100`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures msgs_in_part == 0 ==> !result
+pub fn lesson_words_part_should_split(
+    current_chars: usize,
+    next_msg_chars: usize,
+    msgs_in_part: usize,
+) bool {
+    if msgs_in_part == 0 {
+        return false
+    }
+    if msgs_in_part == B17_PART_MESSAGES {
+        return true
+    }
+    if next_msg_chars > B17_PART_CHARS {
+        return true
+    }
+    return current_chars > B17_PART_CHARS - next_msg_chars
+}
+
+/// Exact `words_to_review` sticky-full character budget transition.
+/// Returns `true` iff the message fits (`!is_full && msg_chars <= room`), writing remaining room into `out_room[0]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (is_full || msg_chars > room) ==> !result
+//@ ensures (!is_full && msg_chars <= room) ==> result
+pub fn lesson_words_budget_step(
+    is_full: bool,
+    room: usize,
+    msg_chars: usize,
+    out_room: mut []usize,
+) bool {
+    if is_full || msg_chars > room {
+        if out_room.len() >= 1 {
+            out_room[0] = room
+        }
+        return false
+    }
+    if out_room.len() >= 1 {
+        out_room[0] = room - msg_chars
+    }
+    return true
+}
+
+/// `beginning`: whether message text exceeds `OF_ONE_MESSAGE_CHARS (1_500)` and gets an ellipsis.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> char_count > B17_OF_ONE_MESSAGE_CHARS
+pub fn lesson_words_needs_beginning_ellipsis(char_count: usize) bool {
+    return char_count > B17_OF_ONE_MESSAGE_CHARS
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 18. tool_policy/protocol.rs (LB-37)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Maps protocol-relevant tool names to their bit position (`1 << 0` .. `1 << 17`), or `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn protocol_tool_bit(name: []u8) u32 {
+    if b17_eq_bytes(name, "delegation_update".bytes()) {
+        return 1
+    }
+    if b17_eq_bytes(name, "agent_mail_send".bytes()) {
+        return 2
+    }
+    if b17_eq_bytes(name, "decision_answer".bytes()) {
+        return 4
+    }
+    if b17_eq_bytes(name, "backlog_move".bytes()) {
+        return 8
+    }
+    if b17_eq_bytes(name, "backlog_start_next".bytes()) {
+        return 16
+    }
+    if b17_eq_bytes(name, "task_delegate".bytes()) {
+        return 32
+    }
+    if b17_eq_bytes(name, "delegations_list".bytes()) {
+        return 64
+    }
+    if b17_eq_bytes(name, "backlog_list".bytes()) {
+        return 128
+    }
+    if b17_eq_bytes(name, "backlog_get".bytes()) {
+        return 256
+    }
+    if b17_eq_bytes(name, "agents_list_project".bytes()) {
+        return 512
+    }
+    if b17_eq_bytes(name, "backlog_create".bytes()) {
+        return 1024
+    }
+    if b17_eq_bytes(name, "backlog_plan".bytes()) {
+        return 2048
+    }
+    if b17_eq_bytes(name, "decisions_list".bytes()) {
+        return 4096
+    }
+    if b17_eq_bytes(name, "agents_context".bytes()) {
+        return 8192
+    }
+    if b17_eq_bytes(name, "agents_recover".bytes()) {
+        return 16384
+    }
+    if b17_eq_bytes(name, "projects_list".bytes()) {
+        return 32768
+    }
+    if b17_eq_bytes(name, "assistant_create".bytes()) {
+        return 65536
+    }
+    if b17_eq_bytes(name, "team_run_start".bytes()) {
+        return 131072
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b17_has_bit(mask: u32, bit: u32) bool {
+    if bit == 0 {
+        return false
+    }
+    return (mask / bit) % 2 == 1
+}
+
+/// Exact `protocol(kind, enabled).is_some()` check for `AgentKind` (`0..=3`) and tool bitmask.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> !result
+pub fn protocol_has_any_sentence(kind_tag: u8, tool_mask: u32) bool {
+    if kind_tag == 2 || kind_tag == 3 {
+        return b17_has_bit(tool_mask, 1) || b17_has_bit(tool_mask, 2) || b17_has_bit(tool_mask, 4)
+    }
+    if kind_tag == 1 {
+        let starts: bool = b17_has_bit(tool_mask, 8) && b17_has_bit(tool_mask, 16)
+        let decisions: bool = b17_has_bit(tool_mask, 4096) && b17_has_bit(tool_mask, 4)
+        return (
+            b17_has_bit(tool_mask, 1024)
+            || b17_has_bit(tool_mask, 2048)
+            || starts
+            || b17_has_bit(tool_mask, 32)
+            || b17_has_bit(tool_mask, 1)
+            || b17_has_bit(tool_mask, 64)
+            || b17_has_bit(tool_mask, 128)
+            || decisions
+            || b17_has_bit(tool_mask, 8192)
+            || b17_has_bit(tool_mask, 16384)
+        )
+    }
+    if kind_tag == 0 {
+        let decisions: bool = b17_has_bit(tool_mask, 4096) && b17_has_bit(tool_mask, 4)
+        return (
+            b17_has_bit(tool_mask, 32768)
+            || b17_has_bit(tool_mask, 512)
+            || b17_has_bit(tool_mask, 128)
+            || b17_has_bit(tool_mask, 1024)
+            || b17_has_bit(tool_mask, 2048)
+            || b17_has_bit(tool_mask, 32)
+            || b17_has_bit(tool_mask, 65536)
+            || b17_has_bit(tool_mask, 16384)
+            || b17_has_bit(tool_mask, 8)
+            || b17_has_bit(tool_mask, 131072)
+            || decisions
+        )
+    }
+    return false
+}
+
+/// `of_coordinator` start sentence branch: `0=None, 1=DelegateOnly, 2=StartsOnly, 3=Both`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn protocol_coordinator_start_mode(tool_mask: u32) u8 {
+    let starts: bool = b17_has_bit(tool_mask, 8) && b17_has_bit(tool_mask, 16)
+    let delegates: bool = b17_has_bit(tool_mask, 32)
+    if starts && delegates {
+        return 3
+    }
+    if starts {
+        return 2
+    }
+    if delegates {
+        return 1
+    }
+    return 0
+}
+
+/// `of_coordinator` `later` clause: `0=None, 1=AgentsOnly, 2=TicketOnly, 3=TicketAndAgents`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn protocol_coordinator_later_mode(tool_mask: u32) u8 {
+    let get: bool = b17_has_bit(tool_mask, 256)
+    let agents: bool = b17_has_bit(tool_mask, 512)
+    if get && agents {
+        return 3
+    }
+    if get {
+        return 2
+    }
+    if agents {
+        return 1
+    }
+    return 0
+}
+
+/// `of_assistant` start clause appended to `backlog_create`: `0=None, 1=MoveOnly, 2=MoveAndDelegate`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn protocol_assistant_start_mode(tool_mask: u32) u8 {
+    let starts: bool = b17_has_bit(tool_mask, 8)
+    let delegates: bool = b17_has_bit(tool_mask, 32)
+    if starts && delegates {
+        return 2
+    }
+    if starts {
+        return 1
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 19. coordinator.rs (AG-164..AG-173)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// AG-165 `refuse_to_coordinate`:
+///   `0=Ok, 1=AlreadyCoordinator, 2=PersonalAssistant, 3=Ephemeral, 4=Archived,
+///    5=IsLeaving, 6=InTeamRun, 7=WorkingOnTickets, 8=OpenDelegations, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> result == 255
+//@ ensures kind_tag == 1 ==> result == 1
+//@ ensures kind_tag == 0 ==> result == 2
+//@ ensures kind_tag == 3 ==> result == 3
+pub fn coordinator_refuse_to_coordinate(
+    kind_tag: u8,
+    archived: bool,
+    is_leaving: bool,
+    in_team_run: bool,
+    has_tickets: bool,
+    has_delegations: bool,
+) u8 {
+    if kind_tag > 3 {
+        return 255
+    }
+    if kind_tag == 1 {
+        return 1
+    }
+    if kind_tag == 0 {
+        return 2
+    }
+    if kind_tag == 3 {
+        return 3
+    }
+    if archived {
+        return 4
+    }
+    if is_leaving {
+        return 5
+    }
+    if in_team_run {
+        return 6
+    }
+    if has_tickets {
+        return 7
+    }
+    if has_delegations {
+        return 8
+    }
+    return 0
+}
+
+/// `seat_conflicts` entry filter: denied at `Role (4)` or `Agent (5)` on
+/// `Orchestration (0) | AgentManagement (1) | Backlog (3)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!allowed && (decided_by_tag == 4 || decided_by_tag == 5) && (group_tag == 0 || group_tag == 1 || group_tag == 3))
+pub fn coordinator_is_seat_conflict(group_tag: u8, decided_by_tag: u8, allowed: bool) bool {
+    return (
+        !allowed
+        && (decided_by_tag == 4 || decided_by_tag == 5)
+        && (group_tag == 0 || group_tag == 1 || group_tag == 3)
+    )
+}
+
+/// `wish_after_assigning`: `0=None (app_wants == true), 2=Some(true) (app_wants == false)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures app_wants ==> result == 0
+//@ ensures !app_wants ==> result == 2
+pub fn coordinator_wish_after_assigning(app_wants: bool) u8 {
+    if app_wants {
+        return 0
+    }
+    return 2
+}
+
+/// `wish_after_undo`: `0=None, 1=Some(false), 2=Some(true), 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (now_tag > 2 || before_tag > 2) ==> result == 255
+//@ ensures (now_tag == 1 && before_tag <= 2) ==> result == before_tag
+//@ ensures ((now_tag == 0 || now_tag == 2) && before_tag <= 2) ==> result == now_tag
+pub fn coordinator_wish_after_undo(now_tag: u8, before_tag: u8) u8 {
+    if now_tag > 2 || before_tag > 2 {
+        return 255
+    }
+    if now_tag == 1 {
+        return before_tag
+    }
+    return now_tag
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 20. module_settings/value.rs (exact 128-bit 10^6 micros codec, zero f64)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MICROS_SCALE: u64 = 1000000
+pub const B17_MAX_MICROS_DECIMALS: usize = 6
+pub const B17_MAX_NUM_LEXEME_LEN: usize = 64
+
+/// Multiplies 128-bit unsigned `(hi, lo)` by 10 and adds `digit` (`0..=9`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures digit > 9 ==> !result.ok
+fn b17_u128_mul10_add(lo: u64, hi: u64, digit: u64) B17U128Mul {
+    if digit > 9 {
+        return B17U128Mul{ ok: false, lo: 0, hi: 0 }
+    }
+    let lo_lo: u64 = lo % B17_POW32
+    let lo_hi: u64 = lo / B17_POW32
+    let t0: u64 = lo_lo * 10 + digit
+    let new_lo_lo: u64 = t0 % B17_POW32
+    let c0: u64 = t0 / B17_POW32
+    let t1: u64 = lo_hi * 10 + c0
+    let new_lo_hi: u64 = t1 % B17_POW32
+    let c1: u64 = t1 / B17_POW32
+    if hi > (u64.MAX - c1) / 10 {
+        return B17U128Mul{ ok: false, lo: 0, hi: 0 }
+    }
+    return B17U128Mul{ ok: true, lo: new_lo_hi * B17_POW32 + new_lo_lo, hi: hi * 10 + c1 }
+}
+
+/// Divides 128-bit unsigned `(hi, lo)` by `d` (`1 <= d <= 1_000_000`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (d == 0 || d > 1000000) ==> result.rem == 0
+//@ ensures (d >= 1 && d <= 1000000) ==> result.rem < d
+fn b17_u128_divmod_small(lo: u64, hi: u64, d: u64) B17U128Div {
+    if d == 0 || d > 1000000 {
+        return B17U128Div{ lo: 0, hi: 0, rem: 0 }
+    }
+    let a3: u64 = hi / B17_POW32
+    let a2: u64 = hi % B17_POW32
+    let a1: u64 = lo / B17_POW32
+    let a0: u64 = lo % B17_POW32
+
+    let q3: u64 = a3 / d
+    let r3: u64 = a3 % d
+    let v2: u64 = r3 * B17_POW32 + a2
+    let q2: u64 = v2 / d
+    let r2: u64 = v2 % d
+    let v1: u64 = r2 * B17_POW32 + a1
+    let q1: u64 = v1 / d
+    let r1: u64 = v1 % d
+    let v0: u64 = r1 * B17_POW32 + a0
+    let q0: u64 = v0 / d
+    let r0: u64 = v0 % d
+
+    return B17U128Div{ lo: q1 * B17_POW32 + q0, hi: q3 * B17_POW32 + q2, rem: r0 }
+}
+
+/// Parses an ASCII `i32` exponent (matching Rust `i32::from_str`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() == 0 ==> !result.ok
+//@ ensures result.ok ==> (result.val >= -2147483648 && result.val <= 2147483647)
+fn b17_parse_i32_exp(s: []u8) B17ExpResult {
+    let n: usize = s.len()
+    if n == 0 {
+        return B17ExpResult{ ok: false, val: 0 }
+    }
+    var pos: usize = 0
+    var neg: bool = false
+    if s[0] == 45 {
+        neg = true
+        pos = 1
+    } else if s[0] == 43 {
+        pos = 1
+    }
+    if pos >= n {
+        return B17ExpResult{ ok: false, val: 0 }
+    }
+    var limit: u64 = 2147483647
+    if neg {
+        limit = 2147483648
+    }
+    var acc: u64 = 0
+    //@ invariant pos <= n && acc <= limit
+    //@ decreases n - pos
+    for pos < n {
+        let b: u8 = s[pos]
+        if !b17_is_digit(b) {
+            return B17ExpResult{ ok: false, val: 0 }
+        }
+        let d: u64 = u64(b - 48)
+        if acc > (limit - d) / 10 {
+            return B17ExpResult{ ok: false, val: 0 }
+        }
+        acc = acc * 10 + d
+        pos += 1
+    }
+    if neg {
+        return B17ExpResult{ ok: true, val: 0 - i64(acc) }
+    }
+    return B17ExpResult{ ok: true, val: i64(acc) }
+}
+
+/// Exact `parse_micros` into two's-complement `i128` words `out_words[0] = lo, out_words[1] = hi`:
+///   `0=Ok, 1=OutOfBounds (empty or >64), 2=InvalidSyntax, 3=Overflow, 4=ExceedsPrecision, 5=BufTooSmall`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures out_words.len() < 2 ==> result == 5
+//@ ensures (out_words.len() >= 2 && (raw.len() == 0 || raw.len() > B17_MAX_NUM_LEXEME_LEN)) ==> result == 1
+pub fn module_value_parse_micros(raw: []u8, out_words: mut []u64) u8 {
+    if out_words.len() < 2 {
+        return 5
+    }
+    let n: usize = raw.len()
+    if n == 0 || n > B17_MAX_NUM_LEXEME_LEN {
+        return 1
+    }
+    var neg: bool = false
+    var rest_lo: usize = 0
+    if raw[0] == 45 {
+        neg = true
+        rest_lo = 1
+    }
+    if rest_lo >= n {
+        return 2
+    }
+    // Split optional exponent at first 'e' or 'E'
+    var e_idx: usize = n
+    var i: usize = rest_lo
+    //@ invariant rest_lo <= i && i <= n && rest_lo <= e_idx && e_idx <= n
+    //@ decreases n - i
+    for i < n {
+        if raw[i] == 101 || raw[i] == 69 {
+            e_idx = i
+            break
+        }
+        i += 1
+    }
+    // Split optional '.' in mantissa raw[rest_lo..e_idx]
+    var dot_idx: usize = e_idx
+    var j: usize = rest_lo
+    //@ invariant rest_lo <= j && j <= e_idx && rest_lo <= dot_idx && dot_idx <= e_idx
+    //@ decreases e_idx - j
+    for j < e_idx {
+        if raw[j] == 46 {
+            dot_idx = j
+            break
+        }
+        j += 1
+    }
+    let int_lo: usize = rest_lo
+    let int_hi: usize = dot_idx
+    if int_lo >= int_hi {
+        return 2
+    }
+    var k: usize = int_lo
+    //@ invariant int_lo <= k && k <= int_hi
+    //@ decreases int_hi - k
+    for k < int_hi {
+        if !b17_is_digit(raw[k]) {
+            return 2
+        }
+        k += 1
+    }
+    if int_hi - int_lo > 1 && raw[int_lo] == 48 {
+        return 2
+    }
+    var frac_lo: usize = e_idx
+    var frac_hi: usize = e_idx
+    if dot_idx < e_idx {
+        frac_lo = dot_idx + 1
+        frac_hi = e_idx
+        if frac_lo >= frac_hi {
+            return 2
+        }
+        var f: usize = frac_lo
+        //@ invariant frac_lo <= f && f <= frac_hi
+        //@ decreases frac_hi - f
+        for f < frac_hi {
+            if !b17_is_digit(raw[f]) {
+                return 2
+            }
+            f += 1
+        }
+    }
+    var exp_val: i64 = 0
+    if e_idx < n {
+        let exp_res: B17ExpResult = b17_parse_i32_exp(raw[(e_idx + 1)..<n])
+        if !exp_res.ok {
+            return 2
+        }
+        exp_val = exp_res.val
+    }
+    let frac_len: usize = frac_hi - frac_lo
+    // Copy int_part ++ frac_part into a local [64]u8 buffer (total <= 64).
+    var digs: [64]u8 = [64]u8.filled(0)
+    var dlen: usize = 0
+    var p: usize = int_lo
+    //@ invariant int_lo <= p && p <= int_hi && dlen == p - int_lo && dlen <= 64
+    //@ decreases int_hi - p
+    for p < int_hi {
+        digs[dlen] = raw[p]
+        dlen += 1
+        p += 1
+    }
+    var q: usize = frac_lo
+    //@ invariant frac_lo <= q && q <= frac_hi && dlen <= 64 && dlen + (frac_hi - q) <= 64
+    //@ decreases frac_hi - q
+    for q < frac_hi {
+        digs[dlen] = raw[q]
+        dlen += 1
+        q += 1
+    }
+    // Strip leading zeros
+    var first_nz: usize = 0
+    //@ invariant first_nz <= dlen && dlen <= 64
+    //@ decreases dlen - first_nz
+    for first_nz < dlen && digs[first_nz] == 48 {
+        first_nz += 1
+    }
+    if first_nz == dlen {
+        out_words[0] = 0
+        out_words[1] = 0
+        return 0
+    }
+    let trimmed_len: usize = dlen - first_nz
+    let total_shift: i64 = exp_val + 6 - i64(frac_len)
+    var acc_lo: u64 = 0
+    var acc_hi: u64 = 0
+    if total_shift >= 0 {
+        if total_shift > 40 {
+            return 3
+        }
+        var idx: usize = first_nz
+        //@ invariant first_nz <= idx && idx <= dlen
+        //@ decreases dlen - idx
+        for idx < dlen {
+            let dig: u8 = digs[idx]
+            if dig < 48 || dig > 57 {
+                return 2
+            }
+            let m: B17U128Mul = b17_u128_mul10_add(acc_lo, acc_hi, u64(dig - 48))
+            if !m.ok {
+                return 3
+            }
+            acc_lo = m.lo
+            acc_hi = m.hi
+            idx += 1
+        }
+        var z: i64 = 0
+        //@ invariant z >= 0 && z <= total_shift
+        //@ decreases total_shift - z
+        for z < total_shift {
+            let m: B17U128Mul = b17_u128_mul10_add(acc_lo, acc_hi, 0)
+            if !m.ok {
+                return 3
+            }
+            acc_lo = m.lo
+            acc_hi = m.hi
+            z += 1
+        }
+    } else {
+        let neg_shift: i64 = 0 - total_shift
+        if neg_shift >= i64(trimmed_len) {
+            return 4
+        }
+        let cut: usize = usize(neg_shift)
+        let kept_end: usize = dlen - cut
+        var chk: usize = kept_end
+        //@ invariant kept_end <= chk && chk <= dlen
+        //@ decreases dlen - chk
+        for chk < dlen {
+            if digs[chk] != 48 {
+                return 4
+            }
+            chk += 1
+        }
+        var idx: usize = first_nz
+        //@ invariant first_nz <= idx && idx <= kept_end
+        //@ decreases kept_end - idx
+        for idx < kept_end {
+            let dig: u8 = digs[idx]
+            if dig < 48 || dig > 57 {
+                return 2
+            }
+            let m: B17U128Mul = b17_u128_mul10_add(acc_lo, acc_hi, u64(dig - 48))
+            if !m.ok {
+                return 3
+            }
+            acc_lo = m.lo
+            acc_hi = m.hi
+            idx += 1
+        }
+    }
+    let hi: u64 = acc_hi
+    let lo: u64 = acc_lo
+    let i128_max_hi: u64 = 9223372036854775807
+    let i128_min_hi: u64 = 9223372036854775808
+    if neg {
+        if hi == i128_min_hi && lo == 0 {
+            out_words[0] = 0
+            out_words[1] = i128_min_hi
+            return 0
+        }
+        if hi > i128_max_hi {
+            return 3
+        }
+        if lo == 0 {
+            if hi == 0 {
+                out_words[0] = 0
+                out_words[1] = 0
+            } else {
+                out_words[0] = 0
+                out_words[1] = (u64.MAX - hi) + 1
+            }
+        } else {
+            out_words[0] = (u64.MAX - lo) + 1
+            out_words[1] = u64.MAX - hi
+        }
+        return 0
+    }
+    if hi > i128_max_hi {
+        return 3
+    }
+    out_words[0] = lo
+    out_words[1] = hi
+    return 0
+}
+
+/// Exact `format_micros` from two's-complement `i128` words `(lo, hi)` into `out`.
+/// Returns number of bytes written, or `0` if `out` is too small.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= out.len()
+pub fn module_value_format_micros_into(lo: u64, hi: u64, out: mut []u8) usize {
+    let i128_min_hi: u64 = 9223372036854775808
+    let neg: bool = hi >= i128_min_hi
+    var abs_lo: u64 = lo
+    var abs_hi: u64 = hi
+    if neg {
+        if lo == 0 {
+            abs_lo = 0
+            abs_hi = (u64.MAX - hi) + 1
+        } else {
+            abs_lo = (u64.MAX - lo) + 1
+            abs_hi = u64.MAX - hi
+        }
+    }
+    let split: B17U128Div = b17_u128_divmod_small(abs_lo, abs_hi, B17_MICROS_SCALE)
+    let frac: u64 = split.rem
+    var whole_lo: u64 = split.lo
+    var whole_hi: u64 = split.hi
+    var rev_whole: [40]u8 = [40]u8.filled(0)
+    var wlen: usize = 0
+    if whole_lo == 0 && whole_hi == 0 {
+        rev_whole[0] = 48
+        wlen = 1
+    } else {
+        //@ invariant wlen <= 40
+        //@ decreases 40 - wlen
+        for wlen < 40 && (whole_lo != 0 || whole_hi != 0) {
+            let step: B17U128Div = b17_u128_divmod_small(whole_lo, whole_hi, 10)
+            whole_lo = step.lo
+            whole_hi = step.hi
+            rev_whole[wlen] = u8(48 + step.rem)
+            wlen += 1
+        }
+    }
+    var frac_buf: [6]u8 = [48, 48, 48, 48, 48, 48]
+    var flen: usize = 0
+    if frac != 0 {
+        var fval: u64 = frac
+        var fi: usize = 6
+        //@ invariant fi <= 6
+        //@ decreases fi
+        for fi > 0 {
+            fi -= 1
+            frac_buf[fi] = u8(48 + (fval % 10))
+            fval = fval / 10
+        }
+        flen = 6
+        //@ invariant flen <= 6
+        //@ decreases flen
+        for flen > 0 && frac_buf[flen - 1] == 48 {
+            flen -= 1
+        }
+    }
+    var sign_len: usize = 0
+    if neg {
+        sign_len = 1
+    }
+    var dot_len: usize = 0
+    if flen > 0 {
+        dot_len = 1 + flen
+    }
+    let total: usize = sign_len + wlen + dot_len
+    if total > out.len() {
+        return 0
+    }
+    var pos: usize = 0
+    if neg {
+        out[pos] = 45
+        pos += 1
+    }
+    var wi: usize = wlen
+    //@ invariant wi <= wlen && pos + wi == sign_len + wlen && pos <= out.len()
+    //@ decreases wi
+    for wi > 0 {
+        wi -= 1
+        out[pos] = rev_whole[wi]
+        pos += 1
+    }
+    if flen > 0 {
+        out[pos] = 46
+        pos += 1
+        var fj: usize = 0
+        //@ invariant fj <= flen && pos + (flen - fj) == total && pos <= out.len()
+        //@ decreases flen - fj
+        for fj < flen {
+            out[pos] = frac_buf[fj]
+            pos += 1
+            fj += 1
+        }
+    }
+    return pos
+}
+
+/// Collection depth limit (`MAX_MODULE_COLLECTION_DEPTH = 3`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> depth <= B17_MAX_MODULE_COLLECTION_DEPTH
+pub fn module_value_depth_ok(depth: usize) bool {
+    return depth <= B17_MAX_MODULE_COLLECTION_DEPTH
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 21. backlog/moves.rs (W / M / R)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `TaskColumn::starts_work`:
+///   `prompt_mode_tag`: `0=Ask, 1=Keep, 2=New, 3=Resume, 4=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn backlog_column_starts_work(has_prompt_rule: bool, prompt_mode_tag: u8, col_slug: []u8) bool {
+    if has_prompt_rule {
+        return prompt_mode_tag <= 3
+    }
+    return b17_eq_bytes(col_slug, "in_progress".bytes())
+}
+
+/// `TaskColumn::gives_back`: `enabled && mode == Some(ColumnPromptMode::Resume (3))`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (enabled && has_prompt_rule && prompt_mode_tag == 3)
+pub fn backlog_column_gives_back(enabled: bool, has_prompt_rule: bool, prompt_mode_tag: u8) bool {
+    return enabled && has_prompt_rule && prompt_mode_tag == 3
+}
+
+/// `refuse_unattended_start`: `0=Ok, 1=Locked, 2=Blocked`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures agent_locked ==> result == 1
+//@ ensures (!agent_locked && blocked) ==> result == 2
+//@ ensures (!agent_locked && !blocked) ==> result == 0
+pub fn backlog_refuse_unattended_start(agent_locked: bool, blocked: bool) u8 {
+    if agent_locked {
+        return 1
+    }
+    if blocked {
+        return 2
+    }
+    return 0
+}
+
+/// Exact `evaluate_move` state machine:
+///   `actor_tag`: `0=Person, 1=Agent, 2=Engine`.
+///   Returns:
+///     `0=OkMove, 1=OkNoop, 2=OkRejection, 3=ErrStaleSeq, 4=ErrIfColumnMismatch,
+///      5=ErrAgentLocked, 6=ErrBlocked, 7=ErrLimitedAgentCannotStart, 8=ErrTargetDisabled,
+///      9=WarnOpenChecklist, 10=WarnOpenChildren, 11=ErrAgentMustUseSubmitForReview,
+///      12=ErrHasReviewerMustSubmit, 13=ErrAgentCannotApproveOwnWork,
+///      14=ErrSilentRejection, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures actor_tag > 2 ==> result == 255
+//@ ensures actor_tag <= 2 ==> result <= 14
+pub fn backlog_evaluate_move(
+    actor_tag: u8,
+    agent_limited: bool,
+    actor_is_author: bool,
+    has_expected_seq: bool,
+    expected_seq: u64,
+    task_seq: u64,
+    has_if_col: bool,
+    if_col_matches: bool,
+    same_col: bool,
+    to_enabled: bool,
+    to_starts_work: bool,
+    task_locked: bool,
+    blocked: bool,
+    task_is_epic: bool,
+    has_reviewer: bool,
+    from_is_review: bool,
+    to_is_review: bool,
+    to_is_done: bool,
+    open_checklist: usize,
+    ack_checklist: bool,
+    open_children: usize,
+    ack_children: bool,
+    has_author: bool,
+    feedback_blank: bool,
+) u8 {
+    if actor_tag > 2 {
+        return 255
+    }
+    if has_expected_seq && expected_seq != task_seq {
+        return 3
+    }
+    if has_if_col && !if_col_matches {
+        return 4
+    }
+    if actor_tag == 1 && to_starts_work {
+        if task_locked {
+            return 5
+        }
+        if blocked {
+            return 6
+        }
+        if agent_limited {
+            return 7
+        }
+    }
+    if same_col {
+        return 1
+    }
+    if !to_enabled {
+        return 8
+    }
+    if (to_is_review || to_is_done) && actor_tag != 2 {
+        if open_checklist > 0 && !ack_checklist {
+            return 9
+        }
+    }
+    if to_is_done && actor_tag != 2 {
+        if task_is_epic && open_children > 0 && !ack_children {
+            return 10
+        }
+    }
+    if actor_tag == 1 {
+        if to_is_review {
+            return 11
+        }
+        if to_is_done {
+            if has_reviewer {
+                return 12
+            }
+            if from_is_review && (!has_author || actor_is_author) {
+                return 13
+            }
+        }
+    }
+    let by_author: bool = actor_tag == 1 && actor_is_author
+    let counts_as_rejection: bool = from_is_review && !to_is_done && !by_author && actor_tag != 2
+    if counts_as_rejection && actor_tag != 0 && feedback_blank {
+        return 14
+    }
+    if counts_as_rejection {
+        return 2
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 22. prepared.rs (MQ-17, MQ-22)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_REMOVED_MESSAGE_KEPT_MS: u64 = 60000
+pub const B17_AFTER_RESET_MS: u64 = 60000
+
+/// `DELAYS_MINUTES`: `{15, 30, 60, 120, 240}`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (minutes == 15 || minutes == 30 || minutes == 60 || minutes == 120 || minutes == 240)
+pub fn prepared_is_valid_delay_minutes(minutes: u32) bool {
+    return minutes == 15 || minutes == 30 || minutes == 60 || minutes == 120 || minutes == 240
+}
+
+/// `SendTime::InMinutes`: writes `now_ms + minutes * 60_000` (saturating) to `out_ms[0]`
+/// and returns `true` iff `minutes` is one of `{15, 30, 60, 120, 240}` and `out_ms.len() >= 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_ms.len() < 1 ==> !result
+//@ ensures !prepared_is_valid_delay_minutes(minutes) ==> !result
+pub fn prepared_delay_moment_ms(now_ms: u64, minutes: u32, out_ms: mut []u64) bool {
+    if out_ms.len() < 1 || !prepared_is_valid_delay_minutes(minutes) {
+        return false
+    }
+    out_ms[0] = b17_sat_add_u64(now_ms, u64(minutes) * 60000)
+    return true
+}
+
+/// `AwaitedLimit::send_at_ms`: `resets_at_ms + AFTER_RESET_MS (60_000)` (saturating).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= resets_at_ms
+pub fn prepared_limit_send_at_ms(resets_at_ms: u64) u64 {
+    return b17_sat_add_u64(resets_at_ms, B17_AFTER_RESET_MS)
+}
+
+/// Exact `AwaitedLimit::after` (US-44 / MQ-22):
+///   `0=None, 1=KeepSelf, 2=ReplaceWithRead, 3=MergeWithRead`.
+/// When returning `1..=3` and `out_resets_at_ms.len() >= 1`, writes resulting `resets_at_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn prepared_limit_after(
+    self_resets_at_ms: u64,
+    self_is_used_up: bool,
+    has_read_window: bool,
+    read_resets_at_ms: u64,
+    read_is_used_up: bool,
+    now_ms: u64,
+    out_resets_at_ms: mut []u64,
+) u8 {
+    let read_valid: bool = has_read_window && read_resets_at_ms > now_ms
+    let send_at: u64 = prepared_limit_send_at_ms(self_resets_at_ms)
+    if now_ms >= send_at {
+        if read_valid && read_is_used_up {
+            if out_resets_at_ms.len() >= 1 {
+                out_resets_at_ms[0] = read_resets_at_ms
+            }
+            return 2
+        }
+        return 0
+    }
+    if !read_valid {
+        if out_resets_at_ms.len() >= 1 {
+            out_resets_at_ms[0] = self_resets_at_ms
+        }
+        return 1
+    }
+    if self_is_used_up && !read_is_used_up {
+        return 0
+    }
+    var min_reset: u64 = self_resets_at_ms
+    if read_resets_at_ms < min_reset {
+        min_reset = read_resets_at_ms
+    }
+    if out_resets_at_ms.len() >= 1 {
+        out_resets_at_ms[0] = min_reset
+    }
+    return 3
+}
+
+/// `moved_before` insertion index in `order` after removing `moved`:
+///   `0=NotFound, 1=Unchanged (before == moved), 2=MoveToIndex (written to out_insert_at[0])`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures order.len() == 0 ==> result == 0
+pub fn prepared_moved_before_index(
+    order: []u64,
+    moved: u64,
+    has_before: bool,
+    before: u64,
+    out_insert_at: mut []usize,
+) u8 {
+    let n: usize = order.len()
+    if n == 0 {
+        return 0
+    }
+    var found_moved: bool = false
+    var found_before: bool = false
+    var rest_count: usize = 0
+    var before_pos: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n && rest_count <= i && before_pos <= rest_count
+    //@ decreases n - i
+    for i < n {
+        let v: u64 = order[i]
+        if v == moved {
+            found_moved = true
+        } else {
+            if has_before && !found_before && v == before {
+                found_before = true
+                before_pos = rest_count
+            }
+            rest_count += 1
+        }
+        i += 1
+    }
+    if !found_moved {
+        return 0
+    }
+    if has_before && before == moved {
+        return 1
+    }
+    if has_before {
+        if !found_before {
+            return 0
+        }
+        if out_insert_at.len() >= 1 {
+            out_insert_at[0] = before_pos
+        }
+        return 2
+    }
+    if out_insert_at.len() >= 1 {
+        out_insert_at[0] = rest_count
+    }
+    return 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 23. backlog/reviews.rs (R)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// Exact `evaluate_submission`:
+///   `task_kind_tag`: `0=Epic, 1=Task, 2=Subtask`.
+///   Returns: `0=Ok, 1=AlreadyInReview, 2=AlreadyDone, 3=EpicCannotReview,
+///             4=SelfReview, 5=EmptySummary, 6=WarnOpenChecklist, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures task_kind_tag > 2 ==> result == 255
+//@ ensures task_kind_tag <= 2 ==> result <= 6
+pub fn backlog_evaluate_submission(
+    col_is_review: bool,
+    col_is_done: bool,
+    task_kind_tag: u8,
+    has_author: bool,
+    reviewer_is_author: bool,
+    summary_blank: bool,
+    open_checklist: usize,
+    ack_checklist: bool,
+) u8 {
+    if task_kind_tag > 2 {
+        return 255
+    }
+    if col_is_review {
+        return 1
+    }
+    if col_is_done {
+        return 2
+    }
+    if task_kind_tag == 0 {
+        return 3
+    }
+    if has_author && reviewer_is_author {
+        return 4
+    }
+    if summary_blank {
+        return 5
+    }
+    if open_checklist > 0 && !ack_checklist {
+        return 6
+    }
+    return 0
+}
+
+/// Exact `evaluate_review`:
+///   `actor_tag`: `0=Person, 1=Agent, 2=Engine`, `task_kind_tag`: `0=Epic, 1=Task, 2=Subtask`.
+///   Returns: `0=SendToDone, 1=SendToInProgress, 2=SendToTodo, 3=ErrNotInReview,
+///             4=ErrAgentCannotReviewOwn, 5=ErrOnlyReviewerOrUser,
+///             6=WarnOpenChildren, 7=ErrSilentRejection, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (actor_tag > 2 || task_kind_tag > 2) ==> result == 255
+//@ ensures (actor_tag <= 2 && task_kind_tag <= 2) ==> result <= 7
+pub fn backlog_evaluate_review(
+    col_is_review: bool,
+    actor_tag: u8,
+    actor_is_author: bool,
+    actor_is_reviewer: bool,
+    approved: bool,
+    task_kind_tag: u8,
+    open_children: usize,
+    ack_children: bool,
+    feedback_blank: bool,
+    task_locked: bool,
+    author_reachable: bool,
+) u8 {
+    if actor_tag > 2 || task_kind_tag > 2 {
+        return 255
+    }
+    if !col_is_review {
+        return 3
+    }
+    if actor_tag == 1 {
+        if actor_is_author {
+            return 4
+        }
+        if !actor_is_reviewer {
+            return 5
+        }
+    }
+    if approved {
+        if task_kind_tag == 0 && open_children > 0 && !ack_children {
+            return 6
+        }
+        return 0
+    }
+    if feedback_blank {
+        return 7
+    }
+    let waits_for_person: bool = task_locked && actor_tag == 1
+    if author_reachable && !waits_for_person {
+        return 1
+    }
+    return 2
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 24. telemetry/prices.rs (US-13)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_NEW_YEAR_2027_MS: u64 = 1798761600000
+pub const B17_GOOGLE_CACHE_WRITES_MS: u64 = 1799712000000
+pub const B17_OPENAI_LONG_ABOVE_TOKENS: u64 = 272000
+
+/// Whether a price row with `from_ms` is active at `at_ms` (`row.from_ms <= at_ms`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> row_from_ms <= at_ms
+pub fn prices_is_row_active(row_from_ms: u64, at_ms: u64) bool {
+    return row_from_ms <= at_ms
+}
+
+/// Whether long-request pricing applies (`has_long && asked_tokens > above_tokens`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_long && asked_tokens > above_tokens)
+pub fn prices_uses_long_tier(has_long: bool, above_tokens: u64, asked_tokens: u64) bool {
+    return has_long && asked_tokens > above_tokens
+}
+
+/// Scheduled effective timestamps in `telemetry/prices.rs`:
+///   `0 => 0`, `1 => NEW_YEAR_2027_MS (1798761600000)`, `2 => GOOGLE_CACHE_WRITES_MS (1799712000000)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag == 1 ==> result == B17_NEW_YEAR_2027_MS
+//@ ensures kind_tag == 2 ==> result == B17_GOOGLE_CACHE_WRITES_MS
+pub fn prices_scheduled_effective_ms(kind_tag: u8) u64 {
+    if kind_tag == 1 {
+        return B17_NEW_YEAR_2027_MS
+    }
+    if kind_tag == 2 {
+        return B17_GOOGLE_CACHE_WRITES_MS
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b17_write_price_rates(
+    out_rates: mut []u64,
+    in_m: u64,
+    cr_m: u64,
+    cw_m: u64,
+    out_m: u64,
+    above: u64,
+) {
+    if out_rates.len() >= 5 {
+        out_rates[0] = in_m
+        out_rates[1] = cr_m
+        out_rates[2] = cw_m
+        out_rates[3] = out_m
+        out_rates[4] = above
+    }
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b17_write_openai_long(
+    out_rates: mut []u64,
+    in_m: u64,
+    cr_m: u64,
+    cw_m: u64,
+    out_m: u64,
+    asked_tokens: u64,
+) {
+    if asked_tokens > B17_OPENAI_LONG_ABOVE_TOKENS {
+        if in_m > u64.MAX / 2 || cr_m > u64.MAX / 2 || cw_m > u64.MAX / 2 || out_m > u64.MAX / 3 {
+            return
+        }
+        b17_write_price_rates(
+            mut out_rates,
+            in_m * 2,
+            cr_m * 2,
+            cw_m * 2,
+            (out_m * 3) / 2,
+            B17_OPENAI_LONG_ABOVE_TOKENS,
+        )
+    } else {
+        b17_write_price_rates(mut out_rates, in_m, cr_m, cw_m, out_m, B17_OPENAI_LONG_ABOVE_TOKENS)
+    }
+}
+
+/// Exact 57-row vendor pricing lookup (`telemetry/prices.rs::PRICES`) in exact millidollars per
+/// million tokens (`usd * 1000`, zero float rounding).
+/// Writes `[input_m, cache_read_m, cache_write_m, output_m, long_above_tokens]` into `out_rates[0..5]`.
+/// Returns vendor tag (`0=Anthropic, 1=OpenAI, 2=Google`) or `255=NotFound/BufTooSmall`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_rates.len() < 5 ==> result == 255
+//@ ensures result <= 2 || result == 255
+pub fn prices_lookup_millidollars_per_m(
+    model: []u8,
+    at_ms: u64,
+    asked_tokens: u64,
+    out_rates: mut []u64,
+) u8 {
+    if out_rates.len() < 5 {
+        return 255
+    }
+    // Anthropic (20 rows)
+    if b17_eq_ascii_ci(model, "claude-fable-5-2".bytes()) {
+        b17_write_price_rates(mut out_rates, 8000, 200, 10000, 40000, 0)
+        return 0
+    }
+    if b17_eq_ascii_ci(model, "claude-fable-5-1".bytes()) {
+        b17_write_price_rates(mut out_rates, 10000, 250, 12500, 50000, 0)
+        return 0
+    }
+    if b17_eq_ascii_ci(model, "claude-fable-5".bytes()) {
+        b17_write_price_rates(mut out_rates, 10000, 1000, 12500, 50000, 0)
+        return 0
+    }
+    if (
+        b17_eq_ascii_ci(model, "claude-opus-5-6".bytes())
+        || b17_eq_ascii_ci(model, "claude-opus-5-5".bytes())
+    ) {
+        b17_write_price_rates(mut out_rates, 4000, 200, 5000, 20000, 0)
+        return 0
+    }
+    if (
+        b17_eq_ascii_ci(model, "claude-opus-5".bytes())
+        || b17_eq_ascii_ci(model, "claude-opus-4-8".bytes())
+        || b17_eq_ascii_ci(model, "claude-opus-4-7".bytes())
+        || b17_eq_ascii_ci(model, "claude-opus-4-6".bytes())
+        || b17_eq_ascii_ci(model, "claude-opus-4-5".bytes())
+    ) {
+        b17_write_price_rates(mut out_rates, 5000, 500, 6250, 25000, 0)
+        return 0
+    }
+    if (
+        b17_eq_ascii_ci(model, "claude-opus-4-1".bytes())
+        || b17_eq_ascii_ci(model, "claude-opus-4".bytes())
+    ) {
+        b17_write_price_rates(mut out_rates, 15000, 1500, 18750, 75000, 0)
+        return 0
+    }
+    if (
+        b17_eq_ascii_ci(model, "claude-sonnet-5-6".bytes())
+        || b17_eq_ascii_ci(model, "claude-sonnet-5-5".bytes())
+    ) {
+        b17_write_price_rates(mut out_rates, 2000, 100, 2500, 10000, 0)
+        return 0
+    }
+    if b17_eq_ascii_ci(model, "claude-sonnet-5".bytes()) {
+        b17_write_price_rates(mut out_rates, 2000, 200, 2500, 10000, 0)
+        return 0
+    }
+    if (
+        b17_eq_ascii_ci(model, "claude-sonnet-4-6".bytes())
+        || b17_eq_ascii_ci(model, "claude-sonnet-4-5".bytes())
+        || b17_eq_ascii_ci(model, "claude-sonnet-4".bytes())
+    ) {
+        b17_write_price_rates(mut out_rates, 3000, 300, 3750, 15000, 0)
+        return 0
+    }
+    if b17_eq_ascii_ci(model, "claude-haiku-5-5".bytes()) {
+        if asked_tokens > 100000 {
+            b17_write_price_rates(mut out_rates, 500, 50, 625, 2500, 100000)
+        } else {
+            b17_write_price_rates(mut out_rates, 100, 10, 125, 500, 100000)
+        }
+        return 0
+    }
+    if b17_eq_ascii_ci(model, "claude-haiku-4-5".bytes()) {
+        b17_write_price_rates(mut out_rates, 1000, 100, 1250, 5000, 0)
+        return 0
+    }
+    // OpenAI (21 rows)
+    if (
+        b17_eq_ascii_ci(model, "gpt-6.3-astra".bytes())
+        || b17_eq_ascii_ci(model, "gpt-6.2-astra".bytes())
+    ) {
+        b17_write_openai_long(mut out_rates, 8000, 400, 10000, 40000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-6-astra".bytes()) {
+        b17_write_openai_long(mut out_rates, 10000, 1000, 12500, 50000, asked_tokens)
+        return 1
+    }
+    if (
+        b17_eq_ascii_ci(model, "gpt-6.2-sol".bytes())
+        || b17_eq_ascii_ci(model, "gpt-6.1-sol".bytes())
+    ) {
+        b17_write_openai_long(mut out_rates, 2000, 100, 2500, 10000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-6-sol".bytes()) {
+        b17_write_openai_long(mut out_rates, 2000, 200, 2500, 10000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-6.1-terra".bytes()) {
+        b17_write_openai_long(mut out_rates, 1000, 50, 1250, 5000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-6-luna".bytes()) {
+        b17_write_openai_long(mut out_rates, 100, 10, 125, 500, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.6-sol".bytes()) {
+        b17_write_openai_long(mut out_rates, 5000, 500, 6250, 30000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.6-terra".bytes()) {
+        b17_write_openai_long(mut out_rates, 2000, 200, 2500, 12000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.6-luna".bytes()) {
+        b17_write_openai_long(mut out_rates, 200, 20, 250, 1200, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.5".bytes()) {
+        b17_write_openai_long(mut out_rates, 5000, 500, 5000, 30000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.4".bytes()) {
+        b17_write_openai_long(mut out_rates, 2500, 250, 2500, 15000, asked_tokens)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.4-mini".bytes()) {
+        b17_write_price_rates(mut out_rates, 750, 75, 750, 4500, 0)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.4-nano".bytes()) {
+        b17_write_price_rates(mut out_rates, 200, 20, 200, 1250, 0)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.2".bytes()) {
+        b17_write_price_rates(mut out_rates, 1750, 175, 1750, 14000, 0)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-5.1".bytes()) {
+        b17_write_price_rates(mut out_rates, 1250, 125, 1250, 10000, 0)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-4.1".bytes()) {
+        b17_write_price_rates(mut out_rates, 2000, 500, 2000, 8000, 0)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-4.1-mini".bytes()) {
+        b17_write_price_rates(mut out_rates, 400, 100, 400, 1600, 0)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-4o".bytes()) {
+        b17_write_price_rates(mut out_rates, 2500, 1250, 2500, 10000, 0)
+        return 1
+    }
+    if b17_eq_ascii_ci(model, "gpt-4o-mini".bytes()) {
+        b17_write_price_rates(mut out_rates, 150, 75, 150, 600, 0)
+        return 1
+    }
+    // Google (16 rows across 11 models, including scheduled effective dates)
+    if b17_eq_ascii_ci(model, "gemini-4-carbon".bytes()) {
+        if at_ms >= B17_GOOGLE_CACHE_WRITES_MS {
+            b17_write_price_rates(mut out_rates, 4000, 200, 5000, 20000, 0)
+        } else {
+            b17_write_price_rates(mut out_rates, 4000, 200, 4000, 20000, 0)
+        }
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-4-neon".bytes()) {
+        if at_ms >= B17_GOOGLE_CACHE_WRITES_MS {
+            b17_write_price_rates(mut out_rates, 3000, 150, 3750, 15000, 0)
+        } else {
+            b17_write_price_rates(mut out_rates, 3000, 150, 3000, 15000, 0)
+        }
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-4-hydrogen".bytes()) {
+        if at_ms >= B17_GOOGLE_CACHE_WRITES_MS {
+            b17_write_price_rates(mut out_rates, 1500, 75, 1875, 7500, 0)
+        } else {
+            b17_write_price_rates(mut out_rates, 1500, 75, 1500, 7500, 0)
+        }
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-helium".bytes()) {
+        b17_write_price_rates(mut out_rates, 1500, 75, 1500, 7500, 0)
+        return 2
+    }
+    if (
+        b17_eq_ascii_ci(model, "gemini-3.8-flash".bytes())
+        || b17_eq_ascii_ci(model, "gemini-3.6-flash".bytes())
+    ) {
+        if at_ms >= B17_NEW_YEAR_2027_MS {
+            b17_write_price_rates(mut out_rates, 1500, 150, 1500, 7500, 0)
+        } else {
+            b17_write_price_rates(mut out_rates, 750, 75, 750, 3750, 0)
+        }
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-3.5-flash-lite".bytes()) {
+        b17_write_price_rates(mut out_rates, 300, 30, 300, 2500, 0)
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-3.1-pro-preview".bytes()) {
+        if asked_tokens > 200000 {
+            b17_write_price_rates(mut out_rates, 4000, 400, 4000, 18000, 200000)
+        } else {
+            b17_write_price_rates(mut out_rates, 2000, 200, 2000, 12000, 200000)
+        }
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-3.1-flash-lite".bytes()) {
+        b17_write_price_rates(mut out_rates, 250, 25, 250, 1500, 0)
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-3-flash-preview".bytes()) {
+        b17_write_price_rates(mut out_rates, 500, 50, 500, 3000, 0)
+        return 2
+    }
+    if b17_eq_ascii_ci(model, "gemini-2.5-flash-lite".bytes()) {
+        b17_write_price_rates(mut out_rates, 100, 10, 100, 400, 0)
+        return 2
+    }
+    return 255
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 25. sessions/rules.rs
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+pub const B17_MAX_HANDOFF_HOLD_MS: u64 = 900000
+pub const B17_MAX_RESTART_PROMPT_CHARS: usize = 20000
+pub const B17_MAX_RESTART_METADATA_BYTES: usize = 4096
+pub const B17_RESTART_PACE_GAP_MS: u64 = 120000
+pub const B17_RESTART_PACE_WINDOW_MS: u64 = 3600000
+
+/// General `Pace::check` over an ascending-sorted `sorted_earlier_ms` slice.
+/// Returns `0` when allowed, or required wait in ms.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sorted_earlier_ms.len() == 0 ==> result == 0
+pub fn session_pace_check_sorted(
+    sorted_earlier_ms: []u64,
+    now_ms: u64,
+    gap_ms: u64,
+    window_ms: u64,
+    most: usize,
+) u64 {
+    let n: usize = sorted_earlier_ms.len()
+    if n == 0 {
+        return 0
+    }
+    let since: u64 = b17_sat_sub_u64(now_ms, window_ms)
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && sorted_earlier_ms[lo] <= since {
+        lo += 1
+    }
+    if lo >= n {
+        return 0
+    }
+    let recent_len: usize = n - lo
+    let after_gap: u64 = b17_sat_add_u64(sorted_earlier_ms[n - 1], gap_ms)
+    var after_window: u64 = 0
+    if most > 0 && recent_len >= most {
+        let idx: usize = n - most
+        after_window = b17_sat_add_u64(sorted_earlier_ms[idx], window_ms)
+    }
+    var until: u64 = after_gap
+    if after_window > until {
+        until = after_window
+    }
+    return b17_sat_sub_u64(until, now_ms)
+}
+
+/// Exact `RESTART_PACE.check(earlier_ms, now_ms)` (`gap=2m, window=60m, most=6`)
+/// handling arbitrary UNSORTED `earlier_ms` in O(N) with zero allocation.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures earlier_ms.len() == 0 ==> result == 0
+pub fn session_restart_pace_check(earlier_ms: []u64, now_ms: u64) u64 {
+    let n: usize = earlier_ms.len()
+    if n == 0 {
+        return 0
+    }
+    let since: u64 = b17_sat_sub_u64(now_ms, B17_RESTART_PACE_WINDOW_MS)
+    var t0: u64 = 0
+    var t1: u64 = 0
+    var t2: u64 = 0
+    var t3: u64 = 0
+    var t4: u64 = 0
+    var t5: u64 = 0
+    var count: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n && count <= i
+    //@ decreases n - i
+    for i < n {
+        let at: u64 = earlier_ms[i]
+        if at > since {
+            count += 1
+            if at > t0 {
+                t5 = t4
+                t4 = t3
+                t3 = t2
+                t2 = t1
+                t1 = t0
+                t0 = at
+            } else if at > t1 {
+                t5 = t4
+                t4 = t3
+                t3 = t2
+                t2 = t1
+                t1 = at
+            } else if at > t2 {
+                t5 = t4
+                t4 = t3
+                t3 = t2
+                t2 = at
+            } else if at > t3 {
+                t5 = t4
+                t4 = t3
+                t3 = at
+            } else if at > t4 {
+                t5 = t4
+                t4 = at
+            } else if at > t5 {
+                t5 = at
+            }
+        }
+        i += 1
+    }
+    if count == 0 {
+        return 0
+    }
+    let after_gap: u64 = b17_sat_add_u64(t0, B17_RESTART_PACE_GAP_MS)
+    var after_window: u64 = 0
+    if count >= 6 {
+        after_window = b17_sat_add_u64(t5, B17_RESTART_PACE_WINDOW_MS)
+    }
+    var until: u64 = after_gap
+    if after_window > until {
+        until = after_window
+    }
+    return b17_sat_sub_u64(until, now_ms)
+}
+
+/// `render_wait`: `0=Seconds (< 120s), 1=Minutes (>= 120s)`.
+/// Writes rounded-up count into `out_value[0]` when `out_value.len() >= 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+pub fn session_render_wait_plan(wait_ms: u64, out_value: mut []u64) u8 {
+    let secs: u64 = b17_div_ceil_u64(wait_ms, 1000)
+    if secs < 120 {
+        if out_value.len() >= 1 {
+            out_value[0] = secs
+        }
+        return 0
+    }
+    if out_value.len() >= 1 {
+        out_value[0] = b17_div_ceil_u64(secs, 60)
+    }
+    return 1
+}
+
+/// `restart_hold_until`: `since_ms.saturating_add(MAX_HANDOFF_HOLD_MS = 900_000)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= since_ms
+pub fn session_restart_hold_until(since_ms: u64) u64 {
+    return b17_sat_add_u64(since_ms, B17_MAX_HANDOFF_HOLD_MS)
+}
+
+/// `check_restart`:
+///   `0=Ok, 1=EmptyPrompt, 2=PromptTooLong (> 20_000), 3=MetadataNotObject, 4=MetadataTooLarge (> 4096)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures prompt_blank ==> result == 1
+pub fn session_check_restart_bounds(
+    prompt_blank: bool,
+    prompt_chars: usize,
+    metadata_is_object: bool,
+    metadata_bytes: usize,
+) u8 {
+    if prompt_blank {
+        return 1
+    }
+    if prompt_chars > B17_MAX_RESTART_PROMPT_CHARS {
+        return 2
+    }
+    if !metadata_is_object {
+        return 3
+    }
+    if metadata_bytes > B17_MAX_RESTART_METADATA_BYTES {
+        return 4
+    }
+    return 0
+}
+
+/// `SessionChange::when_idle`:
+///   `ended_state_tag`: `ExecutionState` (`0..=6`, `2=Completed`).
+///   `brief_source_tag`: `0=Written, 1=Given, 2=Transcript, 3=None`.
+///   Returns: `0=AskForBrief, 1=Continue, 3=Fail, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures brief_source_tag > 3 ==> result == 255
+//@ ensures (brief_source_tag <= 3 && is_own_restart && (!has_ended || ended_state_tag != 2)) ==> result == 3
+pub fn session_change_when_idle(
+    is_own_restart: bool,
+    has_ended: bool,
+    ended_state_tag: u8,
+    brief_source_tag: u8,
+    something_was_said: bool,
+) u8 {
+    if brief_source_tag > 3 {
+        return 255
+    }
+    if is_own_restart && (!has_ended || ended_state_tag != 2) {
+        return 3
+    }
+    if brief_source_tag == 0 && something_was_said {
+        return 0
+    }
+    return 1
+}
+
+/// `SessionChange::when_written`: `ExecutionState::Cancelled (3)` -> `2 (Cancel)`, else `1 (Continue)`,
+/// `255` on invalid `ended_state_tag > 6`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures ended_state_tag > 6 ==> result == 255
+//@ ensures ended_state_tag == 3 ==> result == 2
+//@ ensures (ended_state_tag <= 6 && ended_state_tag != 3) ==> result == 1
+pub fn session_change_when_written(ended_state_tag: u8) u8 {
+    if ended_state_tag > 6 {
+        return 255
+    }
+    if ended_state_tag == 3 {
+        return 2
+    }
+    return 1
+}
+
+/// `SessionChange::lineage`:
+///   `brief_source_tag`: `0=Written, 1=Given, 2=Transcript, 3=None`.
+///   Returns `ConversationLineageKind`: `0=Handover, 1=Compact, 2=FreshRestart, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures brief_source_tag > 3 ==> result == 255
+//@ ensures (brief_source_tag <= 3 && has_target) ==> result == 0
+//@ ensures (brief_source_tag == 3 && !has_target) ==> result == 2
+//@ ensures (brief_source_tag <= 2 && !has_target) ==> result == 1
+pub fn session_change_lineage(has_target: bool, brief_source_tag: u8) u8 {
+    if brief_source_tag > 3 {
+        return 255
+    }
+    if has_target {
+        return 0
+    }
+    if brief_source_tag == 3 {
+        return 2
+    }
+    return 1
+}
+
+/// `RecoveryFacts::refuse`:
+///   `action_tag`: `0=Interrupt, 1=Restart, 2=Handover`.
+///   Returns: `0=Ok, 1=IsCaller, 2=IsClosed, 3=SessionEnded, 4=RunsTeamStep,
+///             5=NoConversation, 6=WaitsForPerson, 7=NotRunning, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures action_tag > 2 ==> result == 255
+//@ ensures action_tag <= 2 ==> result <= 7
+pub fn session_recovery_refuse(
+    is_caller: bool,
+    is_closed: bool,
+    session_ended: bool,
+    runs_team_step: bool,
+    has_conversation: bool,
+    waits_for_person: bool,
+    is_running: bool,
+    action_tag: u8,
+) u8 {
+    if action_tag > 2 {
+        return 255
+    }
+    if is_caller {
+        return 1
+    }
+    if is_closed {
+        return 2
+    }
+    if session_ended {
+        return 3
+    }
+    if runs_team_step {
+        return 4
+    }
+    if !has_conversation {
+        return 5
+    }
+    if action_tag != 2 && waits_for_person {
+        return 6
+    }
+    if action_tag == 0 && !is_running {
+        return 7
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 26. backlog/starts.rs (W)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `choose_executor`: returns `ChosenBy` tag (`0=Ticket, 1=Column, 2=Before, 3=Engine, 255=None`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+//@ ensures (has_column && column_overrides) ==> result == 1
+pub fn backlog_choose_executor(
+    has_column: bool,
+    column_overrides: bool,
+    has_assignee: bool,
+    has_previous_worker: bool,
+    has_fallback: bool,
+) u8 {
+    if has_column && column_overrides {
+        return 1
+    }
+    if has_assignee {
+        return 0
+    }
+    if has_column {
+        return 1
+    }
+    if has_previous_worker {
+        return 2
+    }
+    if has_fallback {
+        return 3
+    }
+    return 255
+}
+
+/// `is_own_ticket`: worker of ticket, or assignee while nobody works on it.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !actor_works_on_tickets ==> !result
+pub fn backlog_is_own_ticket(
+    actor_works_on_tickets: bool,
+    has_worker: bool,
+    actor_is_worker: bool,
+    has_assignee: bool,
+    actor_is_assignee: bool,
+) bool {
+    if !actor_works_on_tickets {
+        return false
+    }
+    if has_worker {
+        return actor_is_worker
+    }
+    return has_assignee && actor_is_assignee
+}
+
+/// `passes_on`: whether the moving agent passes its ticket to another or fresh agent.
+///   `mode_tag`: `0=Ask, 1=Keep, 2=New, 3=Resume, 4=None`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures again ==> !result
+pub fn backlog_passes_on(
+    again: bool,
+    has_mode: bool,
+    mode_tag: u8,
+    has_worker: bool,
+    has_returns_to: bool,
+    returns_to_is_actor: bool,
+    column_agent_matches_template: bool,
+    column_agent_is_actor_or_principal: bool,
+) bool {
+    if again {
+        return false
+    }
+    if has_mode && mode_tag == 3 && has_returns_to {
+        return !returns_to_is_actor
+    }
+    if has_mode && (mode_tag == 2 || mode_tag == 3) {
+        return has_worker
+    }
+    return has_worker && column_agent_matches_template && !column_agent_is_actor_or_principal
+}
+
+/// Exact `decide_start` decision tree:
+///   `actor_tag`: `0=Person, 1=Agent, 2=Engine`.
+///   `task_kind_tag`: `0=Epic, 1=Task, 2=Subtask`.
+///   `eff_mode_tag`: `0=Ask, 1=Keep, 2=New, 3=Resume, 4=None` (when `has_eff_mode`).
+///   Returns:
+///     `0=Claim, 1=ContinueActor, 2=ContinueWorker, 3=ContinueReturnsTo,
+///      4=NewFromTemplate, 5=Team,
+///      10=Nobody(ColumnStartsNobody), 11=Nobody(Container), 12=Nobody(StatusOnly),
+///      13=Nobody(AlreadyRunning), 14=Nobody(LimitReached), 15=Nobody(NoExecutor),
+///      16=Nobody(NeedsChoice), 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (actor_tag > 2 || task_kind_tag > 2 || (has_eff_mode && eff_mode_tag > 4)) ==> result == 255
+pub fn backlog_decide_start(
+    column_starts_work: bool,
+    task_kind_tag: u8,
+    status_only: bool,
+    actor_tag: u8,
+    has_eff_mode: bool,
+    eff_mode_tag: u8,
+    again: bool,
+    has_message: bool,
+    column_has_instruction: bool,
+    caller_is_outside: bool,
+    actor_is_own_ticket: bool,
+    actor_passes_on: bool,
+    has_worker: bool,
+    worker_busy: bool,
+    team_running: bool,
+    agent_starts_24h: u32,
+    agent_start_limit: u32,
+    rule_overrides_ticket: bool,
+    rule_has_agent: bool,
+    task_has_team: bool,
+    has_returns_to: bool,
+    returns_to_is_worker: bool,
+    has_template: bool,
+    template_matches_worker_or_principal: bool,
+) u8 {
+    if actor_tag > 2 || task_kind_tag > 2 || (has_eff_mode && eff_mode_tag > 4) {
+        return 255
+    }
+    if !column_starts_work {
+        return 10
+    }
+    if task_kind_tag == 0 {
+        return 11
+    }
+    if status_only {
+        return 12
+    }
+    let eff_has_message: bool = has_message || (!again && column_has_instruction)
+    let is_own_actor: bool = actor_tag == 1 && actor_is_own_ticket
+    if is_own_actor && !actor_passes_on {
+        if eff_has_message || caller_is_outside {
+            return 1
+        }
+        return 0
+    }
+    let worker_is_busy: bool = !is_own_actor && has_worker && worker_busy
+    if team_running {
+        return 13
+    }
+    if actor_tag == 1 && agent_start_limit > 0 && agent_starts_24h >= agent_start_limit {
+        return 14
+    }
+    let column_decides: bool = rule_overrides_ticket && rule_has_agent
+    if task_has_team && !column_decides {
+        if worker_is_busy {
+            return 13
+        }
+        return 5
+    }
+    // who_goes_on: 0=None, 1=ReturnsTo, 2=Worker
+    var goes_on: u8 = 0
+    if has_eff_mode && eff_mode_tag == 2 {
+        goes_on = 0
+    } else if has_eff_mode && eff_mode_tag == 3 {
+        if has_returns_to {
+            goes_on = 1
+        }
+    } else if has_worker && has_template && template_matches_worker_or_principal {
+        goes_on = 2
+    }
+    let is_at_it: bool = goes_on == 2 || (goes_on == 1 && returns_to_is_worker)
+    if goes_on == 0 && !has_template {
+        return 15
+    }
+    if goes_on != 0 && worker_is_busy && eff_has_message && is_at_it {
+        if goes_on == 1 {
+            return 3
+        }
+        return 2
+    }
+    if worker_is_busy {
+        return 13
+    }
+    if goes_on != 0 && has_eff_mode && eff_mode_tag == 0 && actor_tag == 0 {
+        return 16
+    }
+    if goes_on == 1 {
+        return 3
+    }
+    if goes_on == 2 {
+        return 2
+    }
+    return 4
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 27. new_work.rs (AG-122, BW-12, BW-17)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `NewWork::ticket().is_some()`: `work_kind_tag`: `0=Role, 1=Ticket, 2=Team`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures work_kind_tag > 2 ==> !result
+//@ ensures work_kind_tag == 1 ==> result
+pub fn new_work_has_ticket(work_kind_tag: u8, has_optional_task_id: bool) bool {
+    if work_kind_tag == 1 {
+        return true
+    }
+    if work_kind_tag == 0 || work_kind_tag == 2 {
+        return has_optional_task_id
+    }
+    return false
+}
+
+/// `NewBrowsers::told().is_some()`: `browsers_kind_tag`: `0=None, 1=OfTheAgent, 2=OfSteps`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures browsers_kind_tag == 1 ==> result
+//@ ensures browsers_kind_tag == 2 ==> (result <==> steps_count > 0)
+//@ ensures (browsers_kind_tag == 0 || browsers_kind_tag > 2) ==> !result
+pub fn new_work_browsers_has_notice(browsers_kind_tag: u8, steps_count: usize) bool {
+    if browsers_kind_tag == 1 {
+        return true
+    }
+    if browsers_kind_tag == 2 {
+        return steps_count > 0
+    }
+    return false
+}
+
+/// `NewBrowsers::update_notice` team branch: returns byte length of `old_context` with the
+/// trailing team browser notice stripped if it immediately follows the last occurrence of
+/// `acceptance`, or `old_context.len()` if unchanged.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= old_context.len()
+pub fn new_work_strip_team_browser_notice_len(old_context: []u8, acceptance: []u8) usize {
+    let n: usize = old_context.len()
+    let an: usize = acceptance.len()
+    if an > n {
+        return n
+    }
+    // Find rightmost occurrence of `acceptance` in `old_context` (equivalent to `rsplit_once`).
+    var found: bool = false
+    var suffix_start: usize = n
+    var pos: usize = n - an
+    //@ invariant pos <= n - an && suffix_start <= n
+    //@ decreases pos + 1
+    for {
+        if b17_eq_bytes(old_context[pos..<(pos + an)], acceptance) {
+            found = true
+            suffix_start = pos + an
+            break
+        }
+        if pos == 0 {
+            break
+        }
+        pos -= 1
+    }
+    if !found {
+        return n
+    }
+    let suffix: []u8 = old_context[suffix_start..<n]
+    if (
+        b17_starts_with(suffix, "\n\nA browser is open to: \"".bytes())
+        && b17_ends_with(suffix, "\".".bytes())
+    ) {
+        return suffix_start
+    }
+    return n
+}
+
+/// `NewBrowsers::update_notice` non-team branch: strips trailing agent browser notice only when
+/// the remaining body ends with `last_text.trim()` (preserving user text verbatim).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= old_context.len()
+pub fn new_work_strip_agent_browser_notice_len(
+    old_context: []u8,
+    has_last_text: bool,
+    last_text: []u8,
+) usize {
+    let n: usize = old_context.len()
+    let notice: []u8 = "It has a browser: it opens pages and can send there what it has read.".bytes()
+    if !has_last_text || !b17_ends_with(old_context, notice) {
+        return n
+    }
+    let prefix_len: usize = n - notice.len()
+    var body_len: usize = 0
+    if prefix_len == 0 {
+        body_len = 0
+    } else if (
+        prefix_len >= 2 && old_context[prefix_len - 2] == 10 && old_context[prefix_len - 1] == 10
+    ) {
+        body_len = prefix_len - 2
+    } else {
+        return n
+    }
+    let lt_span: B17Span = b17_trim_unicode_ws_span(last_text)
+    let lt: []u8 = last_text[lt_span.lo..<lt_span.hi]
+    if b17_ends_with(old_context[0..<body_len], lt) {
+        return body_len
+    }
+    return n
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 28. rights.rs (AG-277..AG-297, BW-2)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `KeptBy::refusal` outcome classifier:
+///   `kept_kind_tag`: `0=Role, 1=Rule, 2=Step, 3=Kind`.
+///   `rule_scope_tag`: canonical `ScopeKind` (`0..=5`).
+///   `right_group_tag`: `ToolGroup` (`11=WorkspaceEdit, 16=Browser`).
+///   Returns: `0=None (agent grant would help), 1=AskAboutCustomRole, 2=BuiltinRoleByHand,
+///             3=StepEndsWithRun, 4=OnlyUserChangesRule, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kept_kind_tag > 3 ==> result == 255
+//@ ensures kept_kind_tag <= 3 ==> result <= 4
+//@ ensures kept_kind_tag == 3 ==> result == 0
+pub fn rights_kept_by_refusal_kind(
+    kept_kind_tag: u8,
+    role_builtin: bool,
+    rule_scope_tag: u8,
+    rule_locked: bool,
+    right_group_tag: u8,
+) u8 {
+    if kept_kind_tag > 3 {
+        return 255
+    }
+    if kept_kind_tag == 0 {
+        if role_builtin {
+            return 2
+        }
+        return 1
+    }
+    if kept_kind_tag == 3 {
+        return 0
+    }
+    if kept_kind_tag == 2 {
+        if right_group_tag == 16 {
+            return 0
+        }
+        return 3
+    }
+    // kept_kind_tag == 1 (Rule)
+    if rule_scope_tag == SCOPE_KIND_AGENT || !rule_locked {
+        return 0
+    }
+    return 4
+}
+
+/// `KeptBy::place` spot key classifier:
+///   `0=None, 1=app.role-files, 2=agent.change-files, 3=agent.tool-groups,
+///    4=app.change-files, 5=app.tool-groups, 6=folder.change-files, 7=folder.tool-groups,
+///    8=project.change-files, 9=project.tool-groups, 10=app.role-rights`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 10
+pub fn rights_kept_by_place_tag(
+    kept_kind_tag: u8,
+    role_builtin: bool,
+    rule_scope_tag: u8,
+    right_group_tag: u8,
+) u8 {
+    if kept_kind_tag == 0 {
+        if role_builtin {
+            return 0
+        }
+        return 1
+    }
+    if kept_kind_tag == 2 {
+        return 0
+    }
+    let is_files: bool = right_group_tag == 11
+    if kept_kind_tag == 3 {
+        if is_files {
+            return 2
+        }
+        return 3
+    }
+    if kept_kind_tag == 1 {
+        if rule_scope_tag == SCOPE_KIND_GLOBAL {
+            if is_files {
+                return 4
+            }
+            return 5
+        }
+        if rule_scope_tag == SCOPE_KIND_FOLDER {
+            if is_files {
+                return 6
+            }
+            return 7
+        }
+        if rule_scope_tag == SCOPE_KIND_PROJECT {
+            if is_files {
+                return 8
+            }
+            return 9
+        }
+        if rule_scope_tag == SCOPE_KIND_ROLE {
+            return 10
+        }
+        if rule_scope_tag == SCOPE_KIND_AGENT {
+            if is_files {
+                return 2
+            }
+            return 3
+        }
+    }
+    return 0
+}
+
+/// BW-2 `EffectiveToolPolicy::under_role`: builtin `"role-qa-engineer"` opens `Browser`
+/// when unarchived and `Browser` was still `Default (0)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (policy_archived || !role_builtin || browser_decided_by_tag != 0) ==> !result
+pub fn rights_under_role_qa_grants_browser(
+    policy_archived: bool,
+    role_builtin: bool,
+    role_id: []u8,
+    browser_decided_by_tag: u8,
+) bool {
+    if policy_archived || !role_builtin || browser_decided_by_tag != 0 {
+        return false
+    }
+    return b17_eq_bytes(role_id, "role-qa-engineer".bytes())
+}
+
+/// `EffectiveToolPolicy::under_role`: locks `WorkspaceEdit` to `LockedDeny` at `Role` when
+/// unarchived and `agent.is_restricted_by(role)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!policy_archived && role_restricted && agent_kind_tag != 0)
+pub fn rights_under_role_locks_workspace_edit(
+    policy_archived: bool,
+    agent_kind_tag: u8,
+    role_restricted: bool,
+) bool {
+    return !policy_archived && domain_agent_is_restricted_by_role(agent_kind_tag, role_restricted)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 29. delegations/turns.rs (D-9, D-21)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `Delegation::after_turn_start`: moves to `InProgress` iff with delegate, not already
+/// `InProgress (3)`, and not blocked on `Ticket (1)` or `Delegation (2)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag == 3 ==> !result
+pub fn delegation_after_turn_start_moves(
+    state_tag: u8,
+    has_blocker: bool,
+    blocker_kind_tag: u8,
+) bool {
+    if !delegation_state_is_with_delegate(state_tag) || state_tag == 3 {
+        return false
+    }
+    if has_blocker && (blocker_kind_tag == 1 || blocker_kind_tag == 2) {
+        return false
+    }
+    return true
+}
+
+/// `Delegation::concerns_issuer`:
+///   `Submitted(5)|Rejected(2)|Verified(6)|Closed(8)` -> `true`;
+///   `Blocked(4)` -> `true` unless blocked on `User(0)|Letter(5)` with ref;
+///   all other / invalid tags -> `false`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (state_tag == 2 || state_tag == 5 || state_tag == 6 || state_tag == 8) ==> result
+//@ ensures (state_tag == 0 || state_tag == 1 || state_tag == 3 || state_tag == 7 || state_tag > 8) ==> !result
+pub fn delegation_concerns_issuer(
+    state_tag: u8,
+    has_blocker: bool,
+    blocker_kind_tag: u8,
+    blocker_has_ref: bool,
+) bool {
+    if state_tag == 2 || state_tag == 5 || state_tag == 6 || state_tag == 8 {
+        return true
+    }
+    if state_tag == 4 {
+        let self_ending_user_or_letter: bool = (
+            has_blocker
+            && (blocker_kind_tag == 0 || blocker_kind_tag == 5)
+            && delegation_blocker_ends_by_itself(blocker_kind_tag, blocker_has_ref)
+        )
+        return !self_ending_user_or_letter
+    }
+    return false
+}
+
+/// `Delegation::whose_move().next`:
+///   `0=Wait, 1=Review, 2=Unblock, 3=Reroute, 4=None, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag > 8 ==> result == 255
+//@ ensures state_tag <= 8 ==> result <= 4
+pub fn delegation_whose_move(
+    state_tag: u8,
+    has_blocker: bool,
+    blocker_kind_tag: u8,
+    blocker_has_ref: bool,
+) u8 {
+    match state_tag {
+        0, 1, 3, 7 => return 0
+        4 => {
+            if has_blocker && delegation_blocker_ends_by_itself(blocker_kind_tag, blocker_has_ref) {
+                return 0
+            }
+            return 2
+        }
+        5 => return 1
+        2 => return 3
+        6, 8 => return 4
+        _ => return 255
+    }
+}
+
+/// `settle_delegation` target step classifier:
+///   `outcome_tag`: `ExecutionState` (`0..=6`).
+///   Returns: `0=BlockedByLacks, 1=Submitted, 2=InProgress (RateLimited),
+///             3=BlockedCancelled, 4=BlockedFailed, 5=BlockedUnknownOutcome,
+///             6=BlockedStillRunning, 255=InvalidTag`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_lacks ==> result == 0
+//@ ensures (!has_lacks && outcome_tag > 6) ==> result == 255
+pub fn delegation_settle_step(has_lacks: bool, outcome_tag: u8) u8 {
+    if has_lacks {
+        return 0
+    }
+    match outcome_tag {
+        0, 1 => return 6
+        2 => return 1
+        3 => return 3
+        4 => return 4
+        5 => return 5
+        6 => return 2
+        _ => return 255
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// 30. midturn.rs (MQ-1, MQ-2, MQ-3)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// `NextWords::of`: `ReadsWhen` (`0=NextStep, 1=AfterTurn, 255=InvalidTag`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures reads_tag > 1 ==> result == 255
+//@ ensures (reads_tag <= 1 && (is_program_cmd || (has_files && !opens_files))) ==> result == 1
+pub fn midturn_next_words_of(
+    reads_tag: u8,
+    opens_files: bool,
+    is_program_cmd: bool,
+    has_files: bool,
+) u8 {
+    if reads_tag > 1 {
+        return 255
+    }
+    if is_program_cmd || (has_files && !opens_files) {
+        return 1
+    }
+    return reads_tag
+}
+
+/// `AgentWake::is_typed`: uses canonical `WAKE_SOURCE_USER (0)` and `WAKE_SOURCE_OPEN_SPACE (1)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!is_policy && !is_channel && (source_tag == WAKE_SOURCE_USER || source_tag == WAKE_SOURCE_OPEN_SPACE) && !from_is_agent)
+pub fn midturn_wake_is_typed(
+    is_policy: bool,
+    is_channel: bool,
+    source_tag: u8,
+    from_is_agent: bool,
+) bool {
+    return (
+        !is_policy
+        && !is_channel
+        && (source_tag == WAKE_SOURCE_USER || source_tag == WAKE_SOURCE_OPEN_SPACE)
+        && !from_is_agent
+    )
+}
+
+/// `ListeningTurn::has_to_wait`: `is_typed_command || (!turn_opens_files && has_files)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_typed_command || (!turn_opens_files && has_files))
+pub fn midturn_wake_has_to_wait(
+    is_typed_command: bool,
+    turn_opens_files: bool,
+    has_files: bool,
+) bool {
+    return is_typed_command || (!turn_opens_files && has_files)
+}
+
+/// `ListeningTurn::is_of_this_turn`: `max(created_at_ms, released_at_ms.unwrap_or(0)) >= turn_started_at_ms`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn midturn_wake_is_of_this_turn(
+    created_at_ms: u64,
+    has_released_at: bool,
+    released_at_ms: u64,
+    turn_started_at_ms: u64,
+) bool {
+    var wished: u64 = created_at_ms
+    if has_released_at && released_at_ms > wished {
+        wished = released_at_ms
+    }
+    return wished >= turn_started_at_ms
+}
+
+/// `ListeningTurn::takes_with_letters` per-wake eligibility using canonical `WAKE_SOURCE_MAIL (2)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_typed || (source_tag == WAKE_SOURCE_MAIL && has_turn && steer_into_matches_turn && from_is_agent))
+pub fn midturn_wake_eligible_with_letters(
+    is_typed: bool,
+    source_tag: u8,
+    has_turn: bool,
+    steer_into_matches_turn: bool,
+    from_is_agent: bool,
+) bool {
+    return (
+        is_typed
+        || (source_tag == WAKE_SOURCE_MAIL && has_turn && steer_into_matches_turn && from_is_agent)
+    )
+}
+
+/// Full `ListeningTurn::takes_with_letters` selection pass over parallel arrays of waiting wakes.
+/// Writes `out_take[i] = 1` for each taken wake (else `0`) up to `n = min(all slice lens)` and
+/// returns the total count of taken wakes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= out_take.len()
+pub fn midturn_takes_mask(
+    started_at_ms: u64,
+    eligible: []bool,
+    has_to_wait: []bool,
+    source_tags: []u8,
+    created_at_ms: []u64,
+    released_at_ms: []u64,
+    out_take: mut []u8,
+) usize {
+    var n: usize = eligible.len()
+    if has_to_wait.len() < n {
+        n = has_to_wait.len()
+    }
+    if source_tags.len() < n {
+        n = source_tags.len()
+    }
+    if created_at_ms.len() < n {
+        n = created_at_ms.len()
+    }
+    if released_at_ms.len() < n {
+        n = released_at_ms.len()
+    }
+    if out_take.len() < n {
+        n = out_take.len()
+    }
+    // Zero output prefix first
+    var z: usize = 0
+    //@ invariant z <= n
+    //@ decreases n - z
+    for z < n {
+        out_take[z] = 0
+        z += 1
+    }
+    // Pass 1: find stop boundary (first eligible wake that has_to_wait) and last User wake of this turn before stop.
+    var stop_idx: usize = n
+    var has_said: bool = false
+    var said_idx: usize = 0
+    var i: usize = 0
+    //@ invariant i <= n && stop_idx <= n && said_idx <= n
+    //@ decreases n - i
+    for i < n {
+        if eligible[i] {
+            if has_to_wait[i] {
+                stop_idx = i
+                break
+            }
+            let of_turn: bool = midturn_wake_is_of_this_turn(
+                created_at_ms[i],
+                released_at_ms[i] > 0,
+                released_at_ms[i],
+                started_at_ms,
+            )
+            if source_tags[i] == WAKE_SOURCE_USER && of_turn {
+                has_said = true
+                said_idx = i
+            }
+        }
+        i += 1
+    }
+    // Pass 2: select eligible wakes strictly before `stop_idx` matching Mail, <= said_idx, or of_this_turn.
+    var taken: usize = 0
+    var j: usize = 0
+    //@ invariant j <= stop_idx && taken <= j && stop_idx <= n
+    //@ decreases stop_idx - j
+    for j < stop_idx {
+        if eligible[j] {
+            let of_turn: bool = midturn_wake_is_of_this_turn(
+                created_at_ms[j],
+                released_at_ms[j] > 0,
+                released_at_ms[j],
+                started_at_ms,
+            )
+            if source_tags[j] == WAKE_SOURCE_MAIL || (has_said && j <= said_idx) || of_turn {
+                out_take[j] = 1
+                taken += 1
+            }
+        }
+        j += 1
+    }
+    return taken
+}
