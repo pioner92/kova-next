@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Check function-local instructions (exclude C entry guards and runtime)."""
 import pathlib, re, sys
+
+if not __debug__:
+    raise RuntimeError("Assertions must be enabled for this regression test")
 root=pathlib.Path(sys.argv[1])
 
 def functions(p):

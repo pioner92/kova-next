@@ -8,6 +8,9 @@ import shutil
 import subprocess
 import tempfile
 
+if not __debug__:
+    raise RuntimeError("Assertions must be enabled for this regression test")
+
 SOURCE = '''//@ requires i < xs.len()
 //@ ensures result == xs[i]
 //@ no_panic

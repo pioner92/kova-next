@@ -2,6 +2,8 @@
 # Real ARM64 native regression suite: proof-derived and wrapping integer fusion only.
 # Usage: run_tests.sh KOVA_PROVED KPROVE [OUTPUT_DIRECTORY]
 set -euo pipefail
+# Do not allow a caller-provided certificate to affect the checked lane.
+unset KOVA_PROVED_CERT KOVA_PROVED_LOG
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || { echo 'Requires macOS ARM64' >&2; exit 2; }
 D=$(cd "$(dirname "$0")" && pwd)
 KOVA=$(realpath "$1"); KPROVE=$(realpath "$2")
