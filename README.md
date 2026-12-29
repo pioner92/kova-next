@@ -37,6 +37,10 @@ The ABI pillar reports local scope by default; use `--aq-root <dir> --aq-rev <fu
 
 See [contracts](docs/contracts.md), [trust boundaries](docs/trust.md) and the [engineering reference](README-STACK.md) for precise support and examples. A proof result has a defined scope; unsupported, unknown and refuted are not successful proof results. FFI and compiler/runtime assumptions remain part of the trusted computing base.
 
+### External verifier assurance
+
+Kova Next's verifier matched **15/15 (100%)** published [SV-COMP 2026](https://sv-comp.sosy-lab.org/2026/benchmarks.php) `no-overflow` verdicts (5 safe proved, 10 unsafe refuted; zero false proofs) in the complete `c/signedintegeroverflow-regression` directory at tag `svcomp26`. The independently replayed experiment compares original C and actual native Kova execution against dual-solver proof verdicts under an explicit Clang ARM64 LP64 profile, including one terminal signed narrowing. See the [reproducible runner, pinned corpus and scope](scripts/svcomp-assurance/README.md) for tool identities and commands. This is scoped external-corpus parity, not a full SV-COMP result, certification or a universal soundness proof.
+
 ## Measured results
 
 All results below are **local measurements on Apple M3 Max, macOS ARM64**, not promised latencies. Benchmark data has its own date, revision and workload. The standalone edit/test/verification loop is intentionally distinguished from full Rust integration and whole-application builds.
