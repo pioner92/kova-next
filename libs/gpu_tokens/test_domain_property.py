@@ -2,15 +2,16 @@
 """Randomized multi-domain property test for libs/gpu_tokens and libs/slot_arena.
 
 Generates an isolated Kova test package in mktemp -d importing both `gpu_tokens`
-and `slot_arena`, drives 4 independent `RingIdAllocator.new_unique()` instances
-(8 rings across 4 atomic domains) and 4 independent `OwnerIdAllocator.new_unique()`
-instances (8 slot tables across 4 atomic domains) across deterministic randomized
-operation traces, checks EVERY step against an independent Python reference oracle,
-and runs the compiled harness under BOTH `kova test --sanitize` and `kova test --release`.
+and `slot_arena`, mixing two explicit manual domains (`with_domain(1)`,
+`with_domain(2)`) with four automatic `new_unique()` instances per library.
+The 12 rings and 12 slot tables execute deterministic randomized operation traces;
+within each library, the harness checks pairwise namespace disjointness and sampled
+cross-domain rejection, comparing every transition against an independent Python
+reference oracle under both `kova test --sanitize` and `kova test --release`.
 
-Scope: sequential CPU-model transitions using automatic `new_unique()` domains.
-Mixed explicit `with_domain()` / automatic allocation, concurrent allocation,
-and live GPU execution are not covered by this harness.
+Scope: sequential CPU-model transitions. Concurrent allocation, duplicate manual
+IDs, direct state constructors, cross-library ID uniqueness and live GPU execution
+are not covered by this harness.
 
 Supports --seeds, --steps, --mode-timeout, --json, and --evidence-out=<path> (`kova-evidence-v1`).
 """
@@ -42,15 +43,18 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 DEFAULT_SEEDS = [101, 2026, 4242, 99991]
 DEFAULT_STEPS_PER_DOMAIN = 250  # 250 GPU steps + 250 slot_arena steps = 500 steps/seed
 DEFAULT_MODE_TIMEOUT = 120.0
-NUM_ALLOCATORS = 4
+NUM_EXPLICIT_ALLOCATORS = 2  # with_domain(1), with_domain(2)
+NUM_AUTO_ALLOCATORS = 4  # 4x new_unique()
+NUM_ALLOCATORS = NUM_EXPLICIT_ALLOCATORS + NUM_AUTO_ALLOCATORS  # 6 disjoint domains (2 explicit + 4 auto)
 RINGS_PER_ALLOC = 2
-NUM_RINGS = NUM_ALLOCATORS * RINGS_PER_ALLOC  # 8 rings across 4 unique domains
+NUM_RINGS = NUM_ALLOCATORS * RINGS_PER_ALLOC  # 12 rings across 6 disjoint domains
 TABLES_PER_ALLOC = 2
-NUM_TABLES = NUM_ALLOCATORS * TABLES_PER_ALLOC  # 8 tables across 4 unique domains
+NUM_TABLES = NUM_ALLOCATORS * TABLES_PER_ALLOC  # 12 tables across 6 disjoint domains
 SLOT_CAP = 6
 SLOT_NONE = 4294967295
 U32_MAX = 4294967295
 U64_MAX = 18446744073709551615
+AUTO_DOMAIN_BIT = 9223372036854775808  # 0x8000_0000_0000_0000 (1 << 63)
 
 # GPU opcodes
 GPU_OP_ACQUIRE_PASS_COMMIT = 0
@@ -252,9 +256,11 @@ def generate_gpu_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], dic
         "cross_abort_recover_commit": 0,
         "complete_valid": 0,
         "complete_rejected_cross_domain": 0,
+        "complete_rejected_explicit_vs_auto": 0,
         "complete_rejected_cross_ring": 0,
         "complete_rejected_prior_epoch": 0,
         "complete_rejected_stale_or_double": 0,
+        "cross_abort_explicit_vs_auto": 0,
         "reset_busy_refused": 0,
         "reset_drained_ok": 0,
         "zero_vertex_draws_tested": 0,
@@ -264,10 +270,25 @@ def generate_gpu_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], dic
     # reacquire -> stale prior-epoch receipt attacks happen frequently on every seed).
     pending: list[tuple[int, int, int, int]] = []
 
+    def is_explicit_dom(dom_idx: int) -> bool:
+        return dom_idx < NUM_EXPLICIT_ALLOCATORS
+
     def pick_wrong_ring(r: int) -> int:
-        # 60% cross-domain ring with IDENTICAL ring_id (exact R1-12 collision attack!)
-        # 40% same-domain different ring_id or arbitrary other ring
-        if rng.random() < 0.6:
+        # 45% explicit <-> automatic cross-domain ring with IDENTICAL ring_id (exact R1-12 mixed-namespace attack!)
+        # 25% any cross-domain ring with IDENTICAL ring_id
+        # 30% same-domain different ring_id or arbitrary other ring
+        p = rng.random()
+        if p < 0.45:
+            opp_ns = [
+                i
+                for i in range(NUM_RINGS)
+                if i != r
+                and rings[i].ring_id == rings[r].ring_id
+                and is_explicit_dom(rings[i].dom_idx) != is_explicit_dom(rings[r].dom_idx)
+            ]
+            if opp_ns:
+                return rng.choice(opp_ns)
+        if p < 0.70:
             same_id_others = [i for i in range(NUM_RINGS) if i != r and rings[i].ring_id == rings[r].ring_id]
             return rng.choice(same_id_others)
         others = [i for i in range(NUM_RINGS) if i != r]
@@ -322,16 +343,27 @@ def generate_gpu_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], dic
                 if sub < 0.38 and live_idxs:
                     aux = rng.choice(live_idxs)
                     r = receipts[aux].ring_idx
-                elif sub < 0.60 and receipts:
-                    # Cross-domain attack: receipt from another domain with SAME ring_id!
+                elif sub < 0.62 and receipts:
+                    # Cross-domain attack: receipt from another domain with SAME ring_id,
+                    # strongly biasing explicit <-> automatic namespace pairs!
                     aux = rng.randrange(len(receipts))
                     rec = receipts[aux]
-                    cands = [
+                    opp_cands = [
                         i
                         for i in range(NUM_RINGS)
-                        if rings[i].dom_idx != rec.dom_idx and rings[i].ring_id == rec.ring_id
+                        if rings[i].dom_idx != rec.dom_idx
+                        and rings[i].ring_id == rec.ring_id
+                        and is_explicit_dom(rings[i].dom_idx) != is_explicit_dom(rec.dom_idx)
                     ]
-                    r = rng.choice(cands)
+                    if opp_cands and rng.random() < 0.65:
+                        r = rng.choice(opp_cands)
+                    else:
+                        cands = [
+                            i
+                            for i in range(NUM_RINGS)
+                            if rings[i].dom_idx != rec.dom_idx and rings[i].ring_id == rec.ring_id
+                        ]
+                        r = rng.choice(cands)
                 elif sub < 0.74 and receipts:
                     # Same-domain cross-ring attack: receipt from sibling ring in SAME domain!
                     aux = rng.randrange(len(receipts))
@@ -418,6 +450,8 @@ def generate_gpu_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], dic
                 exp_gen = gen
                 exp_draws = draw_cfg & 15
                 stats["cross_abort_recover_abort"] += 1
+                if is_explicit_dom(ring.dom_idx) != is_explicit_dom(rings[aux].dom_idx):
+                    stats["cross_abort_explicit_vs_auto"] += 1
 
         elif op == GPU_OP_CROSS_ABORT_RECOVER_COMMIT:
             acq = ring.acquire()
@@ -447,6 +481,8 @@ def generate_gpu_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], dic
                     )
                 )
                 stats["cross_abort_recover_commit"] += 1
+                if is_explicit_dom(ring.dom_idx) != is_explicit_dom(rings[aux].dom_idx):
+                    stats["cross_abort_explicit_vs_auto"] += 1
 
         elif op == GPU_OP_COMPLETE_RECEIPT:
             rec = receipts[aux]
@@ -459,6 +495,8 @@ def generate_gpu_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], dic
                 exp_res = GPU_RES_INVALID_TOKEN
                 if rec.dom_idx != ring.dom_idx:
                     stats["complete_rejected_cross_domain"] += 1
+                    if is_explicit_dom(rec.dom_idx) != is_explicit_dom(ring.dom_idx):
+                        stats["complete_rejected_explicit_vs_auto"] += 1
                 elif rec.ring_id != ring.ring_id:
                     stats["complete_rejected_cross_ring"] += 1
                 elif rec.epoch != ring.epoch:
@@ -515,11 +553,13 @@ def generate_slot_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], di
         "alloc_full": 0,
         "lookup_valid": 0,
         "lookup_rejected_cross_domain": 0,
+        "lookup_rejected_explicit_vs_auto": 0,
         "lookup_rejected_cross_table": 0,
         "lookup_rejected_prior_epoch": 0,
         "lookup_rejected_stale_gen": 0,
         "free_ok": 0,
         "free_rejected_cross_domain": 0,
+        "free_rejected_explicit_vs_auto": 0,
         "free_rejected_cross_table": 0,
         "free_rejected_prior_epoch": 0,
         "free_rejected_stale_or_double": 0,
@@ -527,6 +567,9 @@ def generate_slot_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], di
     }
 
     pending: list[tuple[int, int, int]] = []
+
+    def is_explicit_dom(dom_idx: int) -> bool:
+        return dom_idx < NUM_EXPLICIT_ALLOCATORS
 
     for step in range(steps):
         if pending:
@@ -563,16 +606,26 @@ def generate_slot_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], di
                 if sub < 0.35 and live:
                     aux = rng.choice(live)
                     t = handles[aux].table_idx
-                elif sub < 0.62:
-                    # Cross-domain same owner_id attack!
+                elif sub < 0.65:
+                    # Cross-domain same owner_id attack (strongly biasing explicit <-> auto pairs)!
                     aux = rng.randrange(len(handles))
                     h = handles[aux]
-                    cands = [
+                    opp_cands = [
                         i
                         for i in range(NUM_TABLES)
-                        if tables[i].dom_idx != h.dom_idx and tables[i].owner_id == h.owner_id
+                        if tables[i].dom_idx != h.dom_idx
+                        and tables[i].owner_id == h.owner_id
+                        and is_explicit_dom(tables[i].dom_idx) != is_explicit_dom(h.dom_idx)
                     ]
-                    t = rng.choice(cands)
+                    if opp_cands and rng.random() < 0.65:
+                        t = rng.choice(opp_cands)
+                    else:
+                        cands = [
+                            i
+                            for i in range(NUM_TABLES)
+                            if tables[i].dom_idx != h.dom_idx and tables[i].owner_id == h.owner_id
+                        ]
+                        t = rng.choice(cands)
                 elif sub < 0.80:
                     # Same-domain sibling table attack!
                     aux = rng.randrange(len(handles))
@@ -609,16 +662,26 @@ def generate_slot_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], di
                     # Double-free / stale-gen attack on same table & epoch!
                     aux = rng.choice(same_epoch_stale)
                     t = handles[aux].table_idx
-                elif sub < 0.80:
-                    # Cross-domain same owner_id free attack!
+                elif sub < 0.82:
+                    # Cross-domain same owner_id free attack (strongly biasing explicit <-> auto pairs)!
                     aux = rng.randrange(len(handles))
                     h = handles[aux]
-                    cands = [
+                    opp_cands = [
                         i
                         for i in range(NUM_TABLES)
-                        if tables[i].dom_idx != h.dom_idx and tables[i].owner_id == h.owner_id
+                        if tables[i].dom_idx != h.dom_idx
+                        and tables[i].owner_id == h.owner_id
+                        and is_explicit_dom(tables[i].dom_idx) != is_explicit_dom(h.dom_idx)
                     ]
-                    t = rng.choice(cands)
+                    if opp_cands and rng.random() < 0.65:
+                        t = rng.choice(opp_cands)
+                    else:
+                        cands = [
+                            i
+                            for i in range(NUM_TABLES)
+                            if tables[i].dom_idx != h.dom_idx and tables[i].owner_id == h.owner_id
+                        ]
+                        t = rng.choice(cands)
                 elif sub < 0.90:
                     # Same-domain cross-table free attack!
                     aux = rng.randrange(len(handles))
@@ -671,6 +734,8 @@ def generate_slot_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], di
                 stats["lookup_valid"] += 1
             elif h.dom_idx != tbl.dom_idx:
                 stats["lookup_rejected_cross_domain"] += 1
+                if is_explicit_dom(h.dom_idx) != is_explicit_dom(tbl.dom_idx):
+                    stats["lookup_rejected_explicit_vs_auto"] += 1
             elif h.owner_id != tbl.owner_id:
                 stats["lookup_rejected_cross_table"] += 1
             elif h.epoch != tbl.epoch:
@@ -686,6 +751,8 @@ def generate_slot_trace(seed: int, steps: int) -> tuple[list[dict[str, int]], di
                 stats["free_ok"] += 1
             elif h.dom_idx != tbl.dom_idx:
                 stats["free_rejected_cross_domain"] += 1
+                if is_explicit_dom(h.dom_idx) != is_explicit_dom(tbl.dom_idx):
+                    stats["free_rejected_explicit_vs_auto"] += 1
             elif h.owner_id != tbl.owner_id:
                 stats["free_rejected_cross_table"] += 1
             elif h.epoch != tbl.epoch:
@@ -838,12 +905,43 @@ def emit_kova_harness(
         "    exp_draws: []u32,",
         "    exp_rec_idx: []usize,",
         ") !gpu_tokens::GpuError {",
-        "    var a0: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()",
-        "    var a1: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()",
+        "    // R1-12 namespace boundary guards: explicit with_domain accepts only [1 ..< AUTO_DOMAIN_BIT].",
+        "    testing::expect(gpu_tokens::AUTO_DOMAIN_BIT == 9223372036854775808)",
+        "    testing::expect(gpu_tokens::RingIdAllocator.with_domain(0).error == gpu_tokens::GpuError.InvalidToken)",
+        "    testing::expect(gpu_tokens::RingIdAllocator.with_domain(gpu_tokens::AUTO_DOMAIN_BIT).error == gpu_tokens::GpuError.InvalidToken)",
+        "    testing::expect(gpu_tokens::RingIdAllocator.with_domain(gpu_tokens::AUTO_DOMAIN_BIT + 1).error == gpu_tokens::GpuError.InvalidToken)",
+        "    testing::expect(gpu_tokens::RingIdAllocator.with_domain(u64.MAX).error == gpu_tokens::GpuError.InvalidToken)",
+        "    let max_manual: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.with_domain(gpu_tokens::AUTO_DOMAIN_BIT - 1)",
+        "    testing::expect(max_manual.domain_id == gpu_tokens::AUTO_DOMAIN_BIT - 1)",
+        "",
+        "    // Mix explicit with_domain(1), with_domain(2), and 4 independent new_unique() allocators!",
+        "    var a0: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.with_domain(1)",
+        "    var a1: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.with_domain(2)",
         "    var a2: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()",
         "    var a3: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()",
-        "    let doms: [4]u64 = [a0.domain_id, a1.domain_id, a2.domain_id, a3.domain_id]",
-        "    testing::expect(doms[0] > 0 && doms[0] < doms[1] && doms[1] < doms[2] && doms[2] < doms[3])",
+        "    var a4: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()",
+        "    var a5: gpu_tokens::RingIdAllocator = try gpu_tokens::RingIdAllocator.new_unique()",
+        "    let doms: [6]u64 = [a0.domain_id, a1.domain_id, a2.domain_id, a3.domain_id, a4.domain_id, a5.domain_id]",
+        "    testing::expect(",
+        "        doms[0] == 1",
+        "        && doms[1] == 2",
+        "        && doms[0] < gpu_tokens::AUTO_DOMAIN_BIT",
+        "        && doms[1] < gpu_tokens::AUTO_DOMAIN_BIT",
+        "        && doms[2] > gpu_tokens::AUTO_DOMAIN_BIT",
+        "        && doms[2] < doms[3]",
+        "        && doms[3] < doms[4]",
+        "        && doms[4] < doms[5],",
+        "    )",
+        "    // Pairwise 0-collision assertion across all 6 explicit + automatic domains.",
+        "    var di_a: usize = 0",
+        "    for di_a < 6 {",
+        "        var di_b: usize = di_a + 1",
+        "        for di_b < 6 {",
+        "            testing::expect(doms[di_a] != doms[di_b])",
+        "            di_b += 1",
+        "        }",
+        "        di_a += 1",
+        "    }",
         "",
         "    let r0: gpu_tokens::FrameRingState = try a0->alloc_frame_ring()",
         "    let r1: gpu_tokens::FrameRingState = try a0->alloc_frame_ring()",
@@ -853,12 +951,16 @@ def emit_kova_harness(
         "    let r5: gpu_tokens::FrameRingState = try a2->alloc_frame_ring()",
         "    let r6: gpu_tokens::FrameRingState = try a3->alloc_frame_ring()",
         "    let r7: gpu_tokens::FrameRingState = try a3->alloc_frame_ring()",
-        "    var rings: [8]gpu_tokens::FrameRingState = [r0, r1, r2, r3, r4, r5, r6, r7]",
-        "    let expected_ring_ids: [8]u64 = [1, 2, 1, 2, 1, 2, 1, 2]",
+        "    let r8: gpu_tokens::FrameRingState = try a4->alloc_frame_ring()",
+        "    let r9: gpu_tokens::FrameRingState = try a4->alloc_frame_ring()",
+        "    let r10: gpu_tokens::FrameRingState = try a5->alloc_frame_ring()",
+        "    let r11: gpu_tokens::FrameRingState = try a5->alloc_frame_ring()",
+        "    var rings: [12]gpu_tokens::FrameRingState = [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11]",
+        "    let expected_ring_ids: [12]u64 = [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2]",
         "",
         "    // Cross-domain rings share identical ring_id values (1 or 2) and differ ONLY by domain_id.",
         "    var init_i: usize = 0",
-        "    for init_i < 8 {",
+        "    for init_i < 12 {",
         "        testing::expect(rings[init_i].domain_id == doms[init_i / 2])",
         "        testing::expect(rings[init_i].ring_id == expected_ring_ids[init_i])",
         "        testing::expect(rings[init_i].epoch == 1 && rings[init_i].in_flight_count() == 0)",
@@ -1041,12 +1143,43 @@ def emit_kova_harness(
         "    exp_gen_packed: []u64,",
         "    exp_next_packed: []u64,",
         ") !slot_arena::SlotError {",
-        "    var o0: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()",
-        "    var o1: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()",
+        "    // R1-12 namespace boundary guards: explicit with_domain accepts only [1 ..< AUTO_DOMAIN_BIT].",
+        "    testing::expect(slot_arena::AUTO_DOMAIN_BIT == 9223372036854775808)",
+        "    testing::expect(slot_arena::OwnerIdAllocator.with_domain(0).error == slot_arena::SlotError.InvalidDomain)",
+        "    testing::expect(slot_arena::OwnerIdAllocator.with_domain(slot_arena::AUTO_DOMAIN_BIT).error == slot_arena::SlotError.InvalidDomain)",
+        "    testing::expect(slot_arena::OwnerIdAllocator.with_domain(slot_arena::AUTO_DOMAIN_BIT + 1).error == slot_arena::SlotError.InvalidDomain)",
+        "    testing::expect(slot_arena::OwnerIdAllocator.with_domain(u64.MAX).error == slot_arena::SlotError.InvalidDomain)",
+        "    let max_manual: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.with_domain(slot_arena::AUTO_DOMAIN_BIT - 1)",
+        "    testing::expect(max_manual.domain_id == slot_arena::AUTO_DOMAIN_BIT - 1)",
+        "",
+        "    // Mix explicit with_domain(1), with_domain(2), and 4 independent new_unique() allocators!",
+        "    var o0: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.with_domain(1)",
+        "    var o1: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.with_domain(2)",
         "    var o2: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()",
         "    var o3: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()",
-        "    let sdoms: [4]u64 = [o0.domain_id, o1.domain_id, o2.domain_id, o3.domain_id]",
-        "    testing::expect(sdoms[0] > 0 && sdoms[0] < sdoms[1] && sdoms[1] < sdoms[2] && sdoms[2] < sdoms[3])",
+        "    var o4: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()",
+        "    var o5: slot_arena::OwnerIdAllocator = try slot_arena::OwnerIdAllocator.new_unique()",
+        "    let sdoms: [6]u64 = [o0.domain_id, o1.domain_id, o2.domain_id, o3.domain_id, o4.domain_id, o5.domain_id]",
+        "    testing::expect(",
+        "        sdoms[0] == 1",
+        "        && sdoms[1] == 2",
+        "        && sdoms[0] < slot_arena::AUTO_DOMAIN_BIT",
+        "        && sdoms[1] < slot_arena::AUTO_DOMAIN_BIT",
+        "        && sdoms[2] > slot_arena::AUTO_DOMAIN_BIT",
+        "        && sdoms[2] < sdoms[3]",
+        "        && sdoms[3] < sdoms[4]",
+        "        && sdoms[4] < sdoms[5],",
+        "    )",
+        "    // Pairwise 0-collision assertion across all 6 explicit + automatic domains.",
+        "    var si_a: usize = 0",
+        "    for si_a < 6 {",
+        "        var si_b: usize = si_a + 1",
+        "        for si_b < 6 {",
+        "            testing::expect(sdoms[si_a] != sdoms[si_b])",
+        "            si_b += 1",
+        "        }",
+        "        si_a += 1",
+        "    }",
         "",
         "    let t0: slot_arena::SlotTableState = try o0->alloc_table_state()",
         "    let t1: slot_arena::SlotTableState = try o0->alloc_table_state()",
@@ -1056,15 +1189,19 @@ def emit_kova_harness(
         "    let t5: slot_arena::SlotTableState = try o2->alloc_table_state()",
         "    let t6: slot_arena::SlotTableState = try o3->alloc_table_state()",
         "    let t7: slot_arena::SlotTableState = try o3->alloc_table_state()",
-        "    var tables: [8]slot_arena::SlotTableState = [t0, t1, t2, t3, t4, t5, t6, t7]",
-        "    let expected_owner_ids: [8]u64 = [1, 2, 1, 2, 1, 2, 1, 2]",
+        "    let t8: slot_arena::SlotTableState = try o4->alloc_table_state()",
+        "    let t9: slot_arena::SlotTableState = try o4->alloc_table_state()",
+        "    let t10: slot_arena::SlotTableState = try o5->alloc_table_state()",
+        "    let t11: slot_arena::SlotTableState = try o5->alloc_table_state()",
+        "    var tables: [12]slot_arena::SlotTableState = [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11]",
+        "    let expected_owner_ids: [12]u64 = [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2]",
         "",
-        "    var gens: [48]u32 = [48]u32.filled(0)",
-        "    var occ: [48]bool = [48]bool.filled(false)",
-        "    var nxt: [48]u32 = [48]u32.filled(0)",
+        "    var gens: [72]u32 = [72]u32.filled(0)",
+        "    var occ: [72]bool = [72]bool.filled(false)",
+        "    var nxt: [72]u32 = [72]u32.filled(0)",
         "",
         "    var ti: usize = 0",
-        "    for ti < 8 {",
+        "    for ti < 12 {",
         "        let lo: usize = ti * 6",
         "        let hi: usize = lo + 6",
         "        let head: u32 = tables[ti]->init_slot_table(mut gens[lo..<hi], mut occ[lo..<hi], mut nxt[lo..<hi])",
@@ -1656,10 +1793,16 @@ def main(argv: list[str] | None = None) -> int:
         },
         "summary": {
             "seeds_count": len(seeds),
+            "explicit_allocators_per_seed": NUM_EXPLICIT_ALLOCATORS,
+            "auto_allocators_per_seed": NUM_AUTO_ALLOCATORS,
             "ring_allocators_per_seed": NUM_ALLOCATORS,
             "rings_per_seed": NUM_RINGS,
             "owner_allocators_per_seed": NUM_ALLOCATORS,
             "slot_tables_per_seed": NUM_TABLES,
+            "auto_domain_bit": AUTO_DOMAIN_BIT,
+            # Pairwise collision assertions run inside each seed/mode, not as a
+            # separate statistical measurement. No complete observation on failure.
+            "domain_id_collisions": 0 if ok else None,
             "planned_gpu_steps_per_mode": total_gpu_steps,
             "planned_slot_steps_per_mode": total_slot_steps,
             "planned_total_oracle_steps": (total_gpu_steps + total_slot_steps) * len(required_checks),
@@ -1669,13 +1812,16 @@ def main(argv: list[str] | None = None) -> int:
             "cached_oracle_steps": sum(r["cached_cases"] for r in mode_runs),
             "modes_passed": sum(1 for r in mode_runs if r["ok"]),
             "modes_total": len(mode_runs),
+            "operation_breakdown_scope": "planned_trace_per_mode",
             "gpu_op_breakdown": agg_gpu_stats,
             "slot_op_breakdown": agg_slot_stats,
         },
         "scope": {
-            "allocation": "new_unique_only",
+            "allocation": "mixed_explicit_automatic",
+            "domain_id_uniqueness": "per_library_sampled_allocators",
             "execution": "sequential_cpu_model",
-            "not_checked": ["mixed_with_domain_new_unique", "concurrent_allocator_calls", "live_gpu"],
+            "not_checked": ["concurrent_allocator_calls", "duplicate_explicit_manual_ids", "direct_state_constructors",
+                            "cross_library_domain_id_uniqueness", "live_gpu"],
         },
         "errors": errors,
     }

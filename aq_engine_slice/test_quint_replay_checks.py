@@ -158,6 +158,40 @@ class CheckerTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "missing fields.*summary"):
             replay.check_all_quint_invariants(snap, legacy_terminal_turn_ids=frozenset({"t1"}))
 
+    def test_preexisting_paused_row_marker_exception_is_narrow(self):
+        snap = snapshot()
+        q = snap["queue"][0]
+        q.update(status="paused", turn_id=None, started_at_ms=None)
+        snap["turns"].clear()
+        snap["journal"].pop()
+        with self.assertRaisesRegex(AssertionError, "missing/latest queue_paused"):
+            replay.check_all_quint_invariants(snap, legacy_paused_queue_ids=frozenset({"unrelated"}))
+        replay.check_all_quint_invariants(snap, legacy_paused_queue_ids=frozenset({"q1"}))
+        # A newer event is still checked, even if the original row had no
+        # historical pause event (the post-paused migration marker case).
+        snap["journal"].append(journal(2, "queue_resumed", dict(q, status="queued", queue_id="q1")))
+        with self.assertRaisesRegex(AssertionError, "missing/latest queue_paused"):
+            replay.check_all_quint_invariants(snap, legacy_paused_queue_ids=frozenset({"q1"}))
+
+    def test_seed_terminal_event_preserves_full_payload_and_sequence(self):
+        snap = completed()
+        row = snap["turns"][0]
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE turns (" + ", ".join(row.keys()) + ")")
+            conn.execute("INSERT INTO turns VALUES (" + ", ".join("?" for _ in row) + ")", tuple(row.values()))
+            conn.execute("CREATE TABLE journal_events (seq INTEGER, event_type TEXT, payload_json TEXT, created_at_ms INTEGER)")
+            conn.execute("INSERT INTO journal_events VALUES (3, 'turn_finished', ?, 3)", (json.dumps({"id": "t1"}),))
+            replay.seed_complete_terminal_event(conn, 3, "t1")
+            seq, kind, payload, timestamp = conn.execute("SELECT * FROM journal_events").fetchone()
+            self.assertEqual((seq, kind, timestamp), (3, "turn_finished", 3))
+            self.assertEqual(json.loads(payload), dict(row, spend_partial=True))
+            self.assertIs(json.loads(payload)["spend_partial"], True)
+            snap["journal"][-1]["payload_json"] = payload
+            replay.check_all_quint_invariants(snap)
+        finally:
+            conn.close()
+
     def test_snapshot_uses_one_read_transaction(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "fixture.db"

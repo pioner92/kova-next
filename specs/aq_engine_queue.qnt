@@ -11,11 +11,12 @@ module aq_engine_queue {
   }
   type Turn = { id: int, agent: str, source_id: str, queue_item_id: int, state: str }
   type JournalEvent = { seq: int, kind: str, item_id: int, agent: str }
-  type CompensateRec = { qid: int, tid: int, agent: str, retryable: bool }
+  type CompensateRec = { qid: int, tid: int, agent: str, source_id: str, retryable: bool }
   type State = {
     queue: int -> QueueItem, turns: int -> Turn, journal: List[JournalEvent],
     live_sse_sent: List[int], retry_timers: Set[int], pending_compensate: int -> CompensateRec,
     next_qid: int, next_tid: int, daemon_crashed: bool, last_http_status: int,
+    last_compensation_pending: bool, last_duplicate_pending: bool,
   }
 
   pure val AGENTS: Set[str] = Set("a1", "a2")
@@ -29,20 +30,27 @@ module aq_engine_queue {
 
   pure def remove_turn(m: int -> Turn, tid: int): int -> Turn =
     m.keys().exclude(Set(tid)).mapBy(k => m.get(k))
-  pure def remove_comp(m: int -> CompensateRec, qid: int): int -> CompensateRec =
-    m.keys().exclude(Set(qid)).mapBy(k => m.get(k))
+  pure def remove_comp(m: int -> CompensateRec, tid: int): int -> CompensateRec =
+    m.keys().exclude(Set(tid)).mapBy(k => m.get(k))
   pure def append_event(x: State, kind: str, item_id: int, ag: str, deliver_live: bool): State = {
     val seq = x.journal.length() + 1
     { ...x, journal: x.journal.append({ seq: seq, kind: kind, item_id: item_id, agent: ag }),
       live_sse_sent: if (deliver_live) x.live_sse_sent.append(seq) else x.live_sse_sent }
   }
+  pure def has_pending_comp_for_source(x: State, ag: str, src: str): bool =
+    x.pending_compensate.keys().exists(tid =>
+      x.pending_compensate.get(tid).agent == ag and x.pending_compensate.get(tid).source_id == src) or
+      x.turns.keys().exists(tid =>
+        x.turns.get(tid).agent == ag and x.turns.get(tid).source_id == src and x.turns.get(tid).state == "starting")
+  pure def has_pending_comp_for_qid(x: State, qid: int): bool =
+    qid > 0 and x.pending_compensate.keys().exists(tid => x.pending_compensate.get(tid).qid == qid)
   pure def has_source_id(x: State, ag: str, src: str): bool =
     x.queue.keys().exists(id => x.queue.get(id).agent == ag and x.queue.get(id).source_id == src) or
       x.turns.keys().exists(tid => x.turns.get(tid).agent == ag and x.turns.get(tid).source_id == src)
   pure def agent_active_turns(x: State, ag: str): Set[int] =
     x.turns.keys().filter(tid => x.turns.get(tid).agent == ag and Set("starting", "running").contains(x.turns.get(tid).state))
   pure def agent_has_active_turn(x: State, ag: str): bool =
-    agent_active_turns(x, ag).size() > 0 or x.pending_compensate.keys().exists(qid => x.pending_compensate.get(qid).agent == ag)
+    agent_active_turns(x, ag).size() > 0 or x.pending_compensate.keys().exists(tid => x.pending_compensate.get(tid).agent == ag)
   pure def agent_has_paused(x: State, ag: str): bool =
     x.queue.keys().exists(qid => x.queue.get(qid).agent == ag and x.queue.get(qid).status == "paused")
   pure def next_runnable_qid(x: State, ag: str): int =
@@ -55,7 +63,8 @@ module aq_engine_queue {
     val qid = x.next_qid
     val qitem: QueueItem = { id: qid, agent: ag, source_id: src, status: "queued", retry_count: 0,
       retry_cleared: true, was_paused: false, was_resumed: false, ran_without_resume: false }
-    append_event({ ...x, queue: x.queue.put(qid, qitem), next_qid: qid + 1, last_http_status: 200 }, "queue_enqueued", qid, ag, true)
+    append_event({ ...x, queue: x.queue.put(qid, qitem), next_qid: qid + 1,
+      last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }, "queue_enqueued", qid, ag, true)
   }
   pure def start_queued_item(x: State, qid: int): State = {
     val q = x.queue.get(qid)
@@ -64,7 +73,8 @@ module aq_engine_queue {
       ran_without_resume: q.ran_without_resume or (q.was_paused and not(q.was_resumed)) }
     val t: Turn = { id: tid, agent: q.agent, source_id: q.source_id, queue_item_id: qid, state: "running" }
     append_event({ ...x, queue: x.queue.set(qid, q2), turns: x.turns.put(tid, t),
-      next_tid: tid + 1, retry_timers: x.retry_timers.exclude(Set(qid)) }, "turn_started", qid, q.agent, true)
+      next_tid: tid + 1, retry_timers: x.retry_timers.exclude(Set(qid)),
+      last_compensation_pending: false }, "turn_started", qid, q.agent, true)
   }
   pure def drain_agent_if_idle(x: State, ag: str): State =
     if (agent_has_active_turn(x, ag) or agent_has_paused(x, ag)) x else {
@@ -82,21 +92,32 @@ module aq_engine_queue {
     val q = x.queue.get(qid)
     if (retryable and q.retry_count < MAX_RETRIES) {
       val q2: QueueItem = { ...q, status: "queued", retry_count: q.retry_count + 1, retry_cleared: false }
-      append_event({ ...x, queue: x.queue.set(qid, q2), retry_timers: x.retry_timers.union(Set(qid)) }, "queue_retry_scheduled", qid, q.agent, true)
+      append_event({ ...x, queue: x.queue.set(qid, q2), retry_timers: x.retry_timers.union(Set(qid)),
+        last_compensation_pending: false }, "queue_retry_scheduled", qid, q.agent, true)
     } else {
       val q2: QueueItem = { ...q, status: "failed", retry_cleared: true }
-      append_event({ ...x, queue: x.queue.set(qid, q2), retry_timers: x.retry_timers.exclude(Set(qid)) }, "queue_failed", qid, q.agent, true)
+      append_event({ ...x, queue: x.queue.set(qid, q2), retry_timers: x.retry_timers.exclude(Set(qid)),
+        last_compensation_pending: false }, "queue_failed", qid, q.agent, true)
     }
   }
   pure def enter_pending_compensate(x: State, qid: int, retryable: bool): State = {
     val q = x.queue.get(qid)
     val tid = x.next_tid
     val t: Turn = { id: tid, agent: q.agent, source_id: q.source_id, queue_item_id: qid, state: "starting" }
-    val rec: CompensateRec = { qid: qid, tid: tid, agent: q.agent, retryable: retryable }
+    val rec: CompensateRec = { qid: qid, tid: tid, agent: q.agent, source_id: q.source_id, retryable: retryable }
     val add_timer = retryable and q.retry_count < MAX_RETRIES
     { ...x, queue: x.queue.set(qid, { ...q, status: "running" }), turns: x.turns.put(tid, t),
-      next_tid: tid + 1, pending_compensate: x.pending_compensate.put(qid, rec),
-      retry_timers: if (add_timer) x.retry_timers.union(Set(qid)) else x.retry_timers.exclude(Set(qid)) }
+      next_tid: tid + 1, pending_compensate: x.pending_compensate.put(tid, rec),
+      retry_timers: if (add_timer) x.retry_timers.union(Set(qid)) else x.retry_timers.exclude(Set(qid)),
+      last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: true }
+  }
+  pure def enter_direct_pending_compensate(x: State, ag: str, src: str): State = {
+    val tid = x.next_tid
+    val t: Turn = { id: tid, agent: ag, source_id: src, queue_item_id: 0, state: "starting" }
+    val rec: CompensateRec = { qid: 0, tid: tid, agent: ag, source_id: src, retryable: false }
+    { ...x, turns: x.turns.put(tid, t), next_tid: tid + 1,
+      pending_compensate: x.pending_compensate.put(tid, rec),
+      last_http_status: 400, last_duplicate_pending: false, last_compensation_pending: true }
   }
   pure def replay_missing_sse(x: State): State =
     range(x.live_sse_sent.length() + 1, x.journal.length() + 1).foldl(x, (acc, seq) =>
@@ -113,23 +134,38 @@ module aq_engine_queue {
     queue: Map(), turns: Map(), journal: List(), live_sse_sent: List(),
     retry_timers: Set(), pending_compensate: Map(), next_qid: 1, next_tid: 1,
     daemon_crashed: false, last_http_status: 200,
+    last_compensation_pending: false, last_duplicate_pending: false,
   }
 
   action start_direct_turn(ag: str, src: str): bool = all {
     not(s.daemon_crashed), AGENTS.contains(ag), SOURCES.contains(src),
-    if (has_source_id(s, ag, src)) { s' = { ...s, last_http_status: 200 } }
-    else all {
+    if (has_pending_comp_for_source(s, ag, src)) {
+      s' = { ...s, last_http_status: 503, last_duplicate_pending: true, last_compensation_pending: true }
+    } else if (has_source_id(s, ag, src)) {
+      s' = { ...s, last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }
+    } else all {
       not(agent_has_active_turn(s, ag)), s.next_tid <= MAX_ITEMS * 2,
       { val tid = s.next_tid
         val t: Turn = { id: tid, agent: ag, source_id: src, queue_item_id: 0, state: "running" }
-        s' = append_event({ ...s, turns: s.turns.put(tid, t), next_tid: tid + 1, last_http_status: 200 }, "turn_started", 0, ag, true) }
+        s' = append_event({ ...s, turns: s.turns.put(tid, t), next_tid: tid + 1,
+          last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }, "turn_started", 0, ag, true) }
     }
+  }
+
+  action direct_turn_compensate_fail(ag: str, src: str): bool = all {
+    not(s.daemon_crashed), AGENTS.contains(ag), SOURCES.contains(src),
+    not(has_source_id(s, ag, src)), not(agent_has_active_turn(s, ag)),
+    s.next_tid <= MAX_ITEMS * 2,
+    s' = enter_direct_pending_compensate(s, ag, src),
   }
 
   action enqueue(ag: str, src: str): bool = all {
     not(s.daemon_crashed), AGENTS.contains(ag), SOURCES.contains(src),
-    if (has_source_id(s, ag, src)) { s' = { ...s, last_http_status: 200 } }
-    else all { s.next_qid <= MAX_ITEMS, s' = drain_agent_if_idle(insert_queued_item(s, ag, src), ag) }
+    if (has_pending_comp_for_source(s, ag, src)) {
+      s' = { ...s, last_http_status: 503, last_duplicate_pending: true, last_compensation_pending: true }
+    } else if (has_source_id(s, ag, src)) {
+      s' = { ...s, last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }
+    } else all { s.next_qid <= MAX_ITEMS, s' = drain_agent_if_idle(insert_queued_item(s, ag, src), ag) }
   }
 
   action enqueue_with_pre_exec_refusal(ag: str, src: str, retryable: bool): bool = all {
@@ -162,12 +198,18 @@ module aq_engine_queue {
     s' = enter_pending_compensate(insert_queued_item(s, ag, src), s.next_qid, retryable),
   }
 
-  action compensate_retry_succeed(qid: int): bool = all {
-    not(s.daemon_crashed), s.pending_compensate.keys().contains(qid), s.queue.keys().contains(qid),
-    { val rec = s.pending_compensate.get(qid)
-      val x1 = { ...s, turns: remove_turn(s.turns, rec.tid), pending_compensate: remove_comp(s.pending_compensate, qid),
-        queue: s.queue.set(qid, { ...s.queue.get(qid), status: "queued" }) }
-      s' = apply_pre_exec_refusal(x1, qid, rec.retryable) }
+  action compensate_retry_succeed(tid: int): bool = all {
+    not(s.daemon_crashed), s.pending_compensate.keys().contains(tid),
+    { val rec = s.pending_compensate.get(tid)
+      if (rec.qid > 0 and s.queue.keys().contains(rec.qid)) {
+        val x1 = { ...s, turns: remove_turn(s.turns, rec.tid), pending_compensate: remove_comp(s.pending_compensate, tid),
+          queue: s.queue.set(rec.qid, { ...s.queue.get(rec.qid), status: "queued" }),
+          last_compensation_pending: false }
+        s' = apply_pre_exec_refusal(x1, rec.qid, rec.retryable)
+      } else {
+        s' = { ...s, turns: remove_turn(s.turns, rec.tid), pending_compensate: remove_comp(s.pending_compensate, tid),
+          last_compensation_pending: false }
+      } }
   }
 
   action retry_fire_start(qid: int): bool = all {
@@ -190,8 +232,8 @@ module aq_engine_queue {
   action crash_or_kill(tid: int): bool = all {
     not(s.daemon_crashed), s.turns.keys().contains(tid), Set("starting", "running").contains(s.turns.get(tid).state),
     { val t = s.turns.get(tid)
-      val comp_upd = if (t.queue_item_id > 0 and s.pending_compensate.keys().contains(t.queue_item_id))
-        remove_comp(s.pending_compensate, t.queue_item_id) else s.pending_compensate
+      val comp_upd = if (s.pending_compensate.keys().contains(tid))
+        remove_comp(s.pending_compensate, tid) else s.pending_compensate
       val x1 = { ...s, turns: s.turns.set(tid, { ...t, state: "unknown_outcome" }),
         queue: mark_q_cleared(s.queue, t.queue_item_id, "unknown_outcome"), pending_compensate: comp_upd,
         retry_timers: if (t.queue_item_id > 0) s.retry_timers.exclude(Set(t.queue_item_id)) else s.retry_timers }
@@ -214,36 +256,50 @@ module aq_engine_queue {
     val crashed_ags = s.turns.keys().filter(tid => Set("starting", "running").contains(s.turns.get(tid).state)).map(tid => s.turns.get(tid).agent)
     val after_pause = AGENTS.fold(rec_turns, (acc, ag) => if (crashed_ags.contains(ag)) pause_agent_queued_items(acc, ag, false) else acc)
     val hydrated = after_pause.queue.keys().filter(qid => after_pause.queue.get(qid).status == "queued" and after_pause.queue.get(qid).retry_count > 0)
-    s' = replay_missing_sse({ ...after_pause, daemon_crashed: false, pending_compensate: Map(), retry_timers: hydrated })
+    s' = replay_missing_sse({ ...after_pause, daemon_crashed: false, pending_compensate: Map(), retry_timers: hydrated, last_compensation_pending: false })
   }
 
   action cancel_item(ag: str, qid: int): bool = all {
     not(s.daemon_crashed), AGENTS.contains(ag), s.queue.keys().contains(qid),
     { val q = s.queue.get(qid)
-      if (q.agent != ag) { s' = { ...s, last_http_status: 404 } }
-      else if (not(Set("queued", "paused").contains(q.status))) { s' = { ...s, last_http_status: 409 } }
+      if (q.agent != ag) { s' = { ...s, last_http_status: 404, last_duplicate_pending: false } }
+      else if (not(Set("queued", "paused").contains(q.status))) { s' = { ...s, last_http_status: 409, last_duplicate_pending: false } }
       else { s' = append_event({ ...s, queue: mark_q_cleared(s.queue, qid, "cancelled"),
-        retry_timers: s.retry_timers.exclude(Set(qid)), last_http_status: 200 }, "queue_cancelled", qid, ag, true) } }
+        retry_timers: s.retry_timers.exclude(Set(qid)), last_http_status: 200, last_duplicate_pending: false }, "queue_cancelled", qid, ag, true) } }
   }
 
-  action resume_queue(ag: str): bool = all {
-    not(s.daemon_crashed), AGENTS.contains(ag),
-    { val resumed = range(1, s.next_qid).foldl({ ...s, last_http_status: 200 }, (acc, qid) =>
+  pure def resume_items(x: State, ag: str): State =
+    range(1, x.next_qid).foldl({ ...x, last_http_status: 200, last_duplicate_pending: false, last_compensation_pending: false }, (acc, qid) =>
         if (acc.queue.keys().contains(qid) and acc.queue.get(qid).agent == ag and acc.queue.get(qid).status == "paused") {
           val q2: QueueItem = { ...acc.queue.get(qid), status: "queued", retry_count: 0, retry_cleared: true, was_resumed: true }
           append_event({ ...acc, queue: acc.queue.set(qid, q2), retry_timers: acc.retry_timers.exclude(Set(qid)) }, "queue_resumed", qid, ag, true)
         } else acc)
-      s' = drain_agent_if_idle(resumed, ag) }
+
+  action resume_queue(ag: str): bool = all {
+    not(s.daemon_crashed), AGENTS.contains(ag),
+    s' = drain_agent_if_idle(resume_items(s, ag), ag),
+  }
+
+  // Resume can commit an intent but encounter a pre-exec refusal whose
+  // compensation is not yet possible. Return the authoritative running row.
+  action resume_with_compensate_fail(ag: str, retryable: bool): bool = all {
+    not(s.daemon_crashed), AGENTS.contains(ag), not(agent_has_active_turn(s, ag)),
+    agent_has_paused(s, ag), s.next_tid <= MAX_ITEMS * 2,
+    { val resumed = resume_items(s, ag)
+      val resume_qid = next_runnable_qid(resumed, ag)
+      all { resume_qid > 0, not(resumed.retry_timers.contains(resume_qid)),
+        s' = enter_pending_compensate(resumed, resume_qid, retryable) } },
   }
 
   action step = any {
     { nondet ag = AGENTS.oneOf(); nondet src = SOURCES.oneOf(); start_direct_turn(ag, src) },
+    { nondet ag = AGENTS.oneOf(); nondet src = SOURCES.oneOf(); direct_turn_compensate_fail(ag, src) },
     { nondet ag = AGENTS.oneOf(); nondet src = SOURCES.oneOf(); enqueue(ag, src) },
     { nondet ag = AGENTS.oneOf(); nondet src = SOURCES.oneOf(); nondet r = Set(true, false).oneOf(); enqueue_with_pre_exec_refusal(ag, src, r) },
     { nondet ag = AGENTS.oneOf(); nondet src = SOURCES.oneOf(); nondet r = Set(true, false).oneOf(); enqueue_with_compensate_fail(ag, src, r) },
     { nondet qid = s.queue.keys().oneOf(); nondet r = Set(true, false).oneOf(); pre_exec_refusal(qid, r) },
     { nondet qid = s.queue.keys().oneOf(); nondet r = Set(true, false).oneOf(); transient_compensate_fail(qid, r) },
-    { nondet qid = s.pending_compensate.keys().oneOf(); compensate_retry_succeed(qid) },
+    { nondet tid = s.pending_compensate.keys().oneOf(); compensate_retry_succeed(tid) },
     { nondet qid = s.retry_timers.oneOf(); retry_fire_start(qid) },
     { nondet tid = s.turns.keys().oneOf(); turn_complete(tid) },
     { nondet tid = s.turns.keys().oneOf(); crash_or_kill(tid) },
@@ -251,6 +307,7 @@ module aq_engine_queue {
     restart_daemon,
     { nondet ag = AGENTS.oneOf(); nondet qid = s.queue.keys().oneOf(); cancel_item(ag, qid) },
     { nondet ag = AGENTS.oneOf(); resume_queue(ag) },
+    { nondet ag = AGENTS.oneOf(); nondet r = Set(true, false).oneOf(); resume_with_compensate_fail(ag, r) },
   }
 
   // --- Verified Invariants ---
@@ -307,7 +364,7 @@ module aq_engine_queue {
 
   val inv_no_retry_on_unknown_or_terminal = s.retry_timers.forall(qid =>
     s.queue.keys().contains(qid) and not(NO_TIMER_STATUSES.contains(s.queue.get(qid).status)) and
-      (s.queue.get(qid).status == "queued" or s.pending_compensate.keys().contains(qid))
+      (s.queue.get(qid).status == "queued" or has_pending_comp_for_qid(s, qid))
   )
 
   val inv_paused_never_auto_runs = s.queue.keys().forall(qid => {
@@ -323,6 +380,22 @@ module aq_engine_queue {
       },
     }
   })
+
+  val inv_compensate_state_consistent = and {
+    not(s.last_duplicate_pending) or s.last_http_status == 503,
+    s.pending_compensate.keys().forall(tid => {
+      val rec = s.pending_compensate.get(tid)
+      and {
+        s.turns.keys().contains(tid),
+        rec.tid == tid, s.turns.get(tid).state == "starting",
+        s.turns.get(tid).agent == rec.agent, s.turns.get(tid).source_id == rec.source_id,
+        s.turns.get(tid).queue_item_id == rec.qid,
+        rec.qid == 0 or (s.queue.keys().contains(rec.qid) and s.queue.get(rec.qid).status == "running"),
+      }
+    }),
+    s.daemon_crashed or s.turns.keys().forall(tid =>
+      s.turns.get(tid).state != "starting" or s.pending_compensate.keys().contains(tid)),
+  }
 
   val inv_db_matches_journal_transitions = and {
     s.queue.keys().forall(qid => {
@@ -352,7 +425,7 @@ module aq_engine_queue {
   val all_invariants = and {
     inv_no_duplicate_source_id, inv_single_active_turn_per_agent, inv_journal_strictly_monotonic,
     inv_live_sse_ordered_and_complete, inv_no_retry_on_unknown_or_terminal,
-    inv_paused_never_auto_runs, inv_db_matches_journal_transitions,
+    inv_paused_never_auto_runs, inv_compensate_state_consistent, inv_db_matches_journal_transitions,
   }
 
   // --- Named Deterministic Trace Tests ---
@@ -375,11 +448,24 @@ module aq_engine_queue {
 
   run test_transient_compensate_and_recovery =
     init.then(enqueue_with_compensate_fail("a1", "s1", true))
-      .expect(s.pending_compensate.keys().contains(1) and s.queue.get(1).status == "running")
+      .expect(s.pending_compensate.keys().contains(1) and s.queue.get(1).status == "running" and s.last_compensation_pending)
+      // R1-07: duplicate source_id during pending compensate MUST return 503, NEVER 200!
+      .then(enqueue("a1", "s1")).expect(s.last_http_status == 503 and s.last_compensation_pending)
+      .then(start_direct_turn("a1", "s1")).expect(s.last_http_status == 503 and s.last_compensation_pending)
+      // Direct turn pending compensation: duplicate /turns and /queue both return 503 until rolled back!
+      .then(direct_turn_compensate_fail("a2", "s3"))
+      .expect(s.pending_compensate.keys().contains(2) and s.turns.get(2).state == "starting" and s.last_http_status == 400)
+      .then(start_direct_turn("a2", "s3")).expect(s.last_http_status == 503)
+      .then(enqueue("a2", "s3")).expect(s.last_http_status == 503)
+      .then(compensate_retry_succeed(2))
+      .expect(not(s.pending_compensate.keys().contains(2)) and not(s.turns.keys().contains(2)))
+      .then(start_direct_turn("a2", "s3"))
+      .expect(s.last_http_status == 200 and s.turns.get(3).state == "running")
+      .then(turn_complete(3))
       .then(enqueue("a1", "s2")).expect(s.queue.get(2).status == "queued")
       .then(compensate_retry_succeed(1))
       .expect(not(s.pending_compensate.keys().contains(1)) and s.queue.get(1).status == "queued" and s.retry_timers.contains(1))
-      .then(retry_fire_start(1)).then(turn_complete(2))
+      .then(retry_fire_start(1)).then(turn_complete(4))
       .expect(s.queue.get(1).status == "completed" and s.queue.get(1).retry_cleared
         and s.queue.get(2).status == "running" and all_invariants)
 
@@ -389,6 +475,12 @@ module aq_engine_queue {
       .expect(s.queue.get(1).status == "unknown_outcome" and s.queue.get(2).status == "paused" and all_invariants)
       .then(resume_queue("a1")).then(turn_complete(2))
       .expect(s.queue.get(2).status == "completed" and s.queue.get(2).was_resumed and all_invariants)
+      .then(enqueue("a2", "s1")).then(enqueue("a2", "s2")).then(crash_or_kill(3))
+      .then(resume_with_compensate_fail("a2", false))
+      .expect(s.last_http_status == 200 and s.last_compensation_pending and s.queue.get(4).status == "running"
+        and s.pending_compensate.get(4).qid == 4 and all_invariants)
+      .then(compensate_retry_succeed(4))
+      .expect(s.queue.get(4).status == "failed" and all_invariants)
 
   run test_cancel_ownership_preserves_timers =
     init.then(enqueue_with_pre_exec_refusal("a1", "s1", true)).then(enqueue("a2", "s1"))

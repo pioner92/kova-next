@@ -45,22 +45,37 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 KBIND = ROOT / "kbind.py"
-KPROVE = Path(os.environ.get("KPROVE_BIN", "/Users/alex/Documents/lang/kprove/kova-out/release/kprove"))
-KOVA_PROVED = Path(
+KPROVE = Path(
     os.environ.get(
-        "KOVA_PROVED_BIN",
-        str(ROOT.parent / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"),
+        "KPROVE_BIN",
+        str(ROOT.parent / "kprove" / "kova-out" / "release" / "kprove"),
     )
+).expanduser().resolve()
+DEFAULT_KOVA_PROVED = (
+    ROOT.parent / "kova_fork" / "src_work" / "kova-out" / "release" / "kova_proved"
 )
+KOVA_PROVED = Path(
+    os.environ.get("KOVA_PROVED_BIN", str(DEFAULT_KOVA_PROVED))
+).expanduser().resolve()
+
+
+def resolve_kova_proved_bin(raw: str | Path | None = None) -> Path:
+    if raw is None:
+        candidate = KOVA_PROVED.expanduser().resolve()
+        raw_shown = str(KOVA_PROVED)
+    else:
+        raw_shown = str(raw)
+        candidate = Path(raw).expanduser().resolve()
+    if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+        raise AssertionError(
+            f"Expected executable kova_proved compiler at {candidate} (from {raw_shown!r}) "
+            "(set KOVA_PROVED_BIN or run kova_fork/build_fork.sh first)"
+        )
+    return candidate
 
 
 def require_kova_proved() -> Path:
-    if not (KOVA_PROVED.is_file() and os.access(KOVA_PROVED, os.X_OK)):
-        raise AssertionError(
-            f"Expected executable kova_proved compiler at {KOVA_PROVED} "
-            "(set KOVA_PROVED_BIN or run kova_fork/build_fork.sh first)"
-        )
-    return KOVA_PROVED
+    return resolve_kova_proved_bin()
 
 
 def run_cmd(
@@ -3762,7 +3777,6 @@ int32_t kbind_r501_other_dup_sym(void) { return 9999; }
             "--objc-src", str(src_dir / "cat_ext.m"),
             "--objc-src", str(src_dir / "cat_caller.m"),
             "--link-lib", "kbind_r402_choose",
-            "--link-lib", "kbind_r501_other",
             "--framework", "Foundation",
             "--strict",
             "--build",
@@ -3774,7 +3788,8 @@ int32_t kbind_r501_other_dup_sym(void) { return 9999; }
         kova_proved = require_kova_proved()
         # Add a local C file defining conflicting symbols `kbind_r401_dup_sym` -> 1234 and
         # `kbind_r501_other_dup_sym` -> 5678, and calling `kbind_r402_val` (200 from .dylib)
-        # + `kbind_r501_used` (77 from unrelated archive without pulling its unused ObjC TU).
+        # + `kbind_r501_used` (77 from unrelated archive passed outside [c] libs/objc_libs
+        # without pulling its unused ObjC TU).
         (pkg_dir / "local_dup.c").write_text(
             """#include <stdint.h>
 int32_t kbind_r401_dup_sym(void) { return 1234; }
@@ -3842,6 +3857,7 @@ fn main(io: std::Io) !std::IoError {
         )
         env = kova_env(pkg_dir, sanitize=False)
         env["LIBRARY_PATH"] = f"{pkg_dir / 'lib'}:{choose_dir}"
+        env["CC"] = f"clang -Wl,{choose_dir / 'libkbind_r501_other.a'}"
         for mode in ("debug", "release"):
             out_dir = base / f"out_{mode}"
             out_dir.mkdir()
@@ -3851,6 +3867,65 @@ fn main(io: std::Io) !std::IoError {
             run_cmd(cmd, cwd=pkg_dir, env=env)
             got = run_cmd([str(out_dir / "mixed_api")]).stdout.strip()
             assert got == "KBIND_R401<CleanLink>:42:1234:5678:77:200", f"[{mode}] got {got!r}"
+
+
+def test_r8_04_relative_kova_proved_bin_override() -> None:
+    real_kova = require_kova_proved()
+    assert real_kova.is_absolute(), f"Expected absolute resolved path, got {real_kova}"
+
+    with tempfile.TemporaryDirectory(prefix="kbind_r8_04_") as td:
+        other_cwd = Path(td)
+        # 1. Valid absolute override works across changed cwd
+        abs_resolved = resolve_kova_proved_bin(str(real_kova))
+        assert abs_resolved.is_absolute() and abs_resolved == real_kova
+        res_abs = run_cmd([str(abs_resolved), "--version"], cwd=other_cwd)
+        assert "kova " in res_abs.stdout, res_abs.stdout
+
+        # 2. Valid relative override is canonicalized at validation/import time and works
+        #    across changed cwd (both helper and fresh subprocess with KOVA_PROVED_BIN).
+        rel_str = os.path.relpath(real_kova, ROOT.parent)
+        assert not Path(rel_str).is_absolute(), f"Expected relative path, got {rel_str!r}"
+        sub_env = os.environ.copy()
+        sub_env["KOVA_PROVED_BIN"] = rel_str
+        probe_py = (
+            "import sys; "
+            f"sys.path.insert(0, {str(ROOT)!r}); "
+            "import test_regressions as tr; "
+            "p = tr.require_kova_proved(); "
+            "assert p.is_absolute(), p; "
+            f"r = tr.run_cmd([str(p), '--version'], cwd=tr.Path({str(other_cwd)!r})); "
+            "assert 'kova ' in r.stdout, r.stdout; "
+            "print(str(p))"
+        )
+        sub_ok = run_cmd([sys.executable, "-c", probe_py], cwd=ROOT.parent, env=sub_env)
+        assert Path(sub_ok.stdout.strip()) == real_kova, sub_ok.stdout
+
+        # 3. Invalid override (missing file and non-executable file) fails clearly
+        missing_path = other_cwd / "does_not_exist_kova_proved"
+        try:
+            resolve_kova_proved_bin(missing_path)
+            raise AssertionError("Expected resolve_kova_proved_bin to reject missing path")
+        except AssertionError as exc:
+            assert "Expected executable kova_proved compiler" in str(exc), str(exc)
+
+        non_exec = other_cwd / "not_exec_kova_proved"
+        non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        non_exec.chmod(0o644)
+        bad_env = os.environ.copy()
+        bad_env["KOVA_PROVED_BIN"] = os.path.relpath(non_exec, ROOT.parent)
+        sub_bad = run_cmd(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
+                "import test_regressions as tr; tr.require_kova_proved()",
+            ],
+            cwd=ROOT.parent,
+            env=bad_env,
+            check=False,
+        )
+        assert sub_bad.returncode != 0, "Expected non-zero exit for non-executable KOVA_PROVED_BIN"
+        assert "Expected executable kova_proved compiler" in sub_bad.stderr, sub_bad.stderr
 
 
 TESTS = [
@@ -3886,6 +3961,7 @@ TESTS = [
     ("R1-05", test_r1_05_macos_deployment_target_and_sdk_cache_key),
     ("R2-02", test_r2_02_objc_categories_in_static_archive),
     ("R4-01", test_r4_01_mixed_objc_archive_skips_unused_dup_c_tu),
+    ("R8-04", test_r8_04_relative_kova_proved_bin_override),
 ]
 
 

@@ -2368,3 +2368,342 @@ test "R6-02 queue_failed, queue_retry_scheduled, queue_paused, and queue_resumed
 
     try store->close()
 }
+
+test "R4-04 R8-05 causal legacy queue migration ignores backward wall-clock jumps, respects journal/rowid order, and preserves 1007c95 post-paused DBs" {
+    // Pure verified decision checks (R4-04 + R8-05 + R1-07).
+    testing::expect(is_causally_later_turn(7, 2, 3, 1))
+    testing::expect(!is_causally_later_turn(3, 2, 7, 1))
+    testing::expect(is_causally_later_turn(0, 2, 0, 1))
+    testing::expect(!is_causally_later_turn(0, 1, 0, 2))
+    testing::expect(!should_migrate_legacy_item_causal(true, true, 2, 5, QueueItemStatus.Queued, 0))
+    testing::expect(should_migrate_legacy_item_causal(false, true, 4, 5, QueueItemStatus.Queued, 0))
+    testing::expect(
+        !should_migrate_legacy_item_causal(false, true, 6, 5, QueueItemStatus.Queued, 0),
+    )
+    testing::expect(should_migrate_legacy_item_causal(false, true, 6, 0, QueueItemStatus.Queued, 0))
+    testing::expect(
+        decide_source_id_dedup(true, false, true) == SourceIdDedupVerdict.RejectCompensationPending,
+    )
+    testing::expect(
+        decide_source_id_dedup(false, true, true) == SourceIdDedupVerdict.RejectCompensationPending,
+    )
+    testing::expect(
+        decide_source_id_dedup(false, false, true) == SourceIdDedupVerdict.AllowDurableDedup,
+    )
+    testing::expect(
+        decide_source_id_dedup(false, false, false) == SourceIdDedupVerdict.ProceedFresh,
+    )
+
+    let rhex: ?String = net_random_hex(6)
+    let suffix: String
+    if rhex != null {
+        suffix = rhex
+    } else {
+        suffix = "r7r8"
+    }
+
+    // 1. R4-04 backward wall-clock jump (completed at T=2000 BEFORE unknown_outcome at T=1500)
+    //    on a genuine pre-paused DB:
+    //    - ag-clock-j: journal_events.seq proves unknown_outcome (seq=5) happened AFTER completed (seq=2);
+    //      q-held (seq=4 <= 5) MUST migrate to 'paused', while q-after (seq=6 > 5) stays 'queued'!
+    //    - ag-clock-rid: no journal rows; turns.rowid proves unknown_outcome (rowid later) > completed (rowid earlier);
+    //      q-rid-held MUST migrate to 'paused'!
+    //    - ag-corrupt: unknown_outcome turn missing journal row while later completed turn has seq=11;
+    //      q-uncertain (seq=8 <= 11) conservatively pauses while q-post-ok (seq=12 > 11) stays 'queued'!
+    let db_r404: String = "/tmp/aq_r404_causal_${suffix}.db"
+    var raw1: sqlite::Db = try sqlite::Db.open(db_r404)
+    try raw1->exec("""
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta(key, value) VALUES ('schema_version', '4');
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_rel_path TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'idle', provider_cmd TEXT NOT NULL DEFAULT '', provider_cwd_rel TEXT NOT NULL DEFAULT '.', budget_cents INTEGER NOT NULL DEFAULT 0, timeout_ms INTEGER NOT NULL DEFAULT 30000, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE turns (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT NOT NULL, execution_id TEXT NOT NULL, queue_item_id TEXT, source_id TEXT, prompt TEXT NOT NULL, command_redacted TEXT NOT NULL, cwd_rel TEXT NOT NULL, state TEXT NOT NULL, assistant_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_cents INTEGER NOT NULL DEFAULT 0, spend_units INTEGER NOT NULL DEFAULT 0, spend_partial INTEGER NOT NULL DEFAULT 0, budget_cents INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER);
+        CREATE TABLE agent_queue (id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, agent_id TEXT NOT NULL REFERENCES agents(id), source_id TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, turn_id TEXT, cmd_override TEXT NOT NULL DEFAULT '', cwd_override TEXT NOT NULL DEFAULT '', budget_override INTEGER NOT NULL DEFAULT 0, timeout_override INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, started_at_ms INTEGER, finished_at_ms INTEGER, retry_count INTEGER NOT NULL DEFAULT 0, retry_after_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', UNIQUE(agent_id, source_id));
+        CREATE TABLE journal_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+        INSERT INTO projects VALUES ('proj-c', 'Causal Proj', '.', 1000);
+        INSERT INTO agents VALUES ('ag-clock-j', 'proj-c', 'Clock Journal Agent', 'worker', 'idle', '', '.', 0, 30000, 1001);
+        INSERT INTO agents VALUES ('ag-clock-rid', 'proj-c', 'Clock Rowid Agent', 'worker', 'idle', '', '.', 0, 30000, 1002);
+        INSERT INTO agents VALUES ('ag-corrupt', 'proj-c', 'Corrupt Journal Agent', 'worker', 'idle', '', '.', 0, 30000, 1003);
+
+        -- ag-clock-j: completed at T=2000 (earlier), unknown_outcome at T=1500 (later via NTP step-back!)
+        INSERT INTO turns VALUES ('t-cj-ok', 'ag-clock-j', 'proj-c', 'e-cj-1', NULL, NULL, 'early ok', 'echo', '.', 'completed', '', 'ok', 0, 0, 0, 0, 0, 0, 1900, 2000);
+        INSERT INTO turns VALUES ('t-cj-uo', 'ag-clock-j', 'proj-c', 'e-cj-2', 'q-cj-uo', 's-cj-uo', 'later crash', 'echo', '.', 'unknown_outcome', '', '', 0, 0, 0, 0, 0, 0, 1400, 1500);
+        INSERT INTO agent_queue VALUES ('q-cj-uo', 1, 'ag-clock-j', 's-cj-uo', 'later crash', 'queue', 0, 'unknown_outcome', 't-cj-uo', '', '', 0, 0, 1390, 1400, 1500, 0, 0, '');
+        INSERT INTO agent_queue VALUES ('q-cj-held', 2, 'ag-clock-j', 's-cj-held', 'held during crash', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1450, NULL, NULL, 0, 0, '');
+        INSERT INTO agent_queue VALUES ('q-cj-after', 3, 'ag-clock-j', 's-cj-after', 'submitted after crash', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1550, NULL, NULL, 0, 0, '');
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (1, 'turn_started', '{"id":"t-cj-ok","agent_id":"ag-clock-j"}', 1900);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (2, 'turn_finished', '{"id":"t-cj-ok","agent_id":"ag-clock-j","state":"completed"}', 2000);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (3, 'turn_started', '{"id":"t-cj-uo","agent_id":"ag-clock-j"}', 1400);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (4, 'queue_enqueued', '{"id":"q-cj-held","agent_id":"ag-clock-j"}', 1450);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (5, 'turn_finished', '{"id":"t-cj-uo","agent_id":"ag-clock-j","queue_item_id":"q-cj-uo","state":"unknown_outcome"}', 1500);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (6, 'queue_enqueued', '{"id":"q-cj-after","agent_id":"ag-clock-j"}', 1550);
+
+        -- ag-clock-rid: no journal rows, completed at T=2000 (lower rowid), unknown_outcome at T=1500 (higher rowid)
+        INSERT INTO turns VALUES ('t-rid-ok', 'ag-clock-rid', 'proj-c', 'e-rid-1', NULL, NULL, 'early ok', 'echo', '.', 'completed', '', 'ok', 0, 0, 0, 0, 0, 0, 1900, 2000);
+        INSERT INTO turns VALUES ('t-rid-uo', 'ag-clock-rid', 'proj-c', 'e-rid-2', NULL, NULL, 'later crash', 'echo', '.', 'unknown_outcome', '', '', 0, 0, 0, 0, 0, 0, 1400, 1500);
+        INSERT INTO agent_queue VALUES ('q-rid-held', 4, 'ag-clock-rid', 's-rid-held', 'held behind rowid crash', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1450, NULL, NULL, 0, 0, '');
+
+        -- ag-corrupt: unknown_outcome missing journal row while subsequent completed turn has seq=11
+        INSERT INTO turns VALUES ('t-cor-uo', 'ag-corrupt', 'proj-c', 'e-cor-1', NULL, NULL, 'missing journal uo', 'echo', '.', 'unknown_outcome', '', '', 0, 0, 0, 0, 0, 0, 1100, 1200);
+        INSERT INTO turns VALUES ('t-cor-ok', 'ag-corrupt', 'proj-c', 'e-cor-2', NULL, NULL, 'clean ok', 'echo', '.', 'completed', '', 'ok', 0, 0, 0, 0, 0, 0, 1300, 1400);
+        INSERT INTO agent_queue VALUES ('q-cor-old', 5, 'ag-corrupt', 's-cor-old', 'prior to uncertain uo', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1150, NULL, NULL, 0, 0, '');
+        INSERT INTO agent_queue VALUES ('q-cor-post', 6, 'ag-corrupt', 's-cor-post', 'submitted after clean ok', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1450, NULL, NULL, 0, 0, '');
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (8, 'queue_enqueued', '{"id":"q-cor-old","agent_id":"ag-corrupt"}', 1150);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (10, 'turn_started', '{"id":"t-cor-ok","agent_id":"ag-corrupt"}', 1300);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (11, 'turn_finished', '{"id":"t-cor-ok","agent_id":"ag-corrupt","state":"completed"}', 1400);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (12, 'queue_enqueued', '{"id":"q-cor-post","agent_id":"ag-corrupt"}', 1450);
+        """)
+    try raw1->close()
+
+    var st1: EngineStore = try EngineStore.open(db_r404)
+    try st1->reconcile_interrupted_executions(3000)
+    let q_cj_held: ?QueueItemRow = try st1->get_queue_item_by_id("q-cj-held")
+    let q_cj_after: ?QueueItemRow = try st1->get_queue_item_by_id("q-cj-after")
+    let q_rid_held: ?QueueItemRow = try st1->get_queue_item_by_id("q-rid-held")
+    let q_cor_old: ?QueueItemRow = try st1->get_queue_item_by_id("q-cor-old")
+    let q_cor_post: ?QueueItemRow = try st1->get_queue_item_by_id("q-cor-post")
+    testing::expect(q_cj_held != null && q_cj_held.status == "paused")
+    testing::expect(q_cj_after != null && q_cj_after.status == "queued")
+    testing::expect(q_rid_held != null && q_rid_held.status == "paused")
+    testing::expect(q_cor_old != null && q_cor_old.status == "paused")
+    testing::expect(q_cor_post != null && q_cor_post.status == "queued")
+
+    let evs1: List<JournalEventRow> = try st1->list_journal_events_after(12, 100)
+    testing::expect(evs1.len() == 3)
+    var p_count: u32 = 0
+    var ei: usize = 0
+    for ei < evs1.len() {
+        if evs1[ei].event_type == "queue_paused" {
+            p_count += 1
+        }
+        testing::expect(!evs1[ei].payload_json.contains("\"q-cj-after\""))
+        testing::expect(!evs1[ei].payload_json.contains("\"q-cor-post\""))
+        ei += 1
+    }
+    testing::expect(p_count == 3)
+    try st1->close()
+
+    // 2. R8-05 real 1007c95-shaped DB: already has an older 'paused' row (no queue_paused event,
+    //    no queue_paused_v1_migrated flag) + a legitimate newer 'queued' item submitted after an
+    //    older failed/unknown_outcome run -> MUST keep old='paused', new='queued', ZERO queue_paused!
+    let db_r805: String = "/tmp/aq_r805_1007c95_${suffix}.db"
+    var raw2: sqlite::Db = try sqlite::Db.open(db_r805)
+    try raw2->exec("""
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta(key, value) VALUES ('schema_version', '4');
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_rel_path TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'idle', provider_cmd TEXT NOT NULL DEFAULT '', provider_cwd_rel TEXT NOT NULL DEFAULT '.', budget_cents INTEGER NOT NULL DEFAULT 0, timeout_ms INTEGER NOT NULL DEFAULT 30000, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE turns (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT NOT NULL, execution_id TEXT NOT NULL, queue_item_id TEXT, source_id TEXT, prompt TEXT NOT NULL, command_redacted TEXT NOT NULL, cwd_rel TEXT NOT NULL, state TEXT NOT NULL, assistant_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_cents INTEGER NOT NULL DEFAULT 0, spend_units INTEGER NOT NULL DEFAULT 0, spend_partial INTEGER NOT NULL DEFAULT 0, budget_cents INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER);
+        CREATE TABLE agent_queue (id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, agent_id TEXT NOT NULL REFERENCES agents(id), source_id TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, turn_id TEXT, cmd_override TEXT NOT NULL DEFAULT '', cwd_override TEXT NOT NULL DEFAULT '', budget_override INTEGER NOT NULL DEFAULT 0, timeout_override INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, started_at_ms INTEGER, finished_at_ms INTEGER, retry_count INTEGER NOT NULL DEFAULT 0, retry_after_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', UNIQUE(agent_id, source_id));
+        CREATE TABLE journal_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+        INSERT INTO projects VALUES ('proj-1007', '1007c95 Proj', '.', 1000);
+        INSERT INTO agents VALUES ('ag-1007', 'proj-1007', '1007c95 Agent', 'worker', 'idle', '', '.', 0, 30000, 1001);
+        INSERT INTO turns VALUES ('t-old-fail', 'ag-1007', 'proj-1007', 'e-old-1', 'q-old-fail', 's-old-fail', 'old fail', 'echo', '.', 'unknown_outcome', '', '', 0, 0, 0, 0, 0, 0, 1100, 1200);
+        INSERT INTO agent_queue VALUES ('q-old-fail', 1, 'ag-1007', 's-old-fail', 'old fail', 'queue', 0, 'unknown_outcome', 't-old-fail', '', '', 0, 0, 1090, 1100, 1200, 0, 0, '');
+        INSERT INTO agent_queue VALUES ('q-old-paused', 2, 'ag-1007', 's-old-paused', 'already paused in 1007c95', 'queue', 0, 'paused', NULL, '', '', 0, 0, 1150, NULL, NULL, 0, 0, '');
+        INSERT INTO agent_queue VALUES ('q-new-queued', 3, 'ag-1007', 's-new-queued', 'newly submitted after failure', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1500, NULL, NULL, 0, 0, '');
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (1, 'queue_enqueued', '{"id":"q-old-paused","agent_id":"ag-1007"}', 1150);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (2, 'turn_finished', '{"id":"t-old-fail","agent_id":"ag-1007","state":"unknown_outcome"}', 1200);
+        INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (3, 'queue_enqueued', '{"id":"q-new-queued","agent_id":"ag-1007"}', 1500);
+        """)
+    try raw2->close()
+
+    var st2: EngineStore = try EngineStore.open(db_r805)
+    try st2->reconcile_interrupted_executions(4000)
+    let q_old_p: ?QueueItemRow = try st2->get_queue_item_by_id("q-old-paused")
+    let q_new_q: ?QueueItemRow = try st2->get_queue_item_by_id("q-new-queued")
+    testing::expect(q_old_p != null && q_old_p.status == "paused")
+    testing::expect(q_new_q != null && q_new_q.status == "queued")
+    let evs2: List<JournalEventRow> = try st2->list_journal_events_after(0, 100)
+    testing::expect(evs2.len() == 3)
+    var ej: usize = 0
+    for ej < evs2.len() {
+        testing::expect(evs2[ej].event_type != "queue_paused")
+        ej += 1
+    }
+    try st2->close()
+}
+
+test "R1-07 R4-06 duplicate source_id during pending compensation returns 503, authoritative running status on enqueue and resume, and single poll-cycle compensate tick" {
+    var store: EngineStore = try EngineStore.open_memory()
+    let proj: ProjectCreateResult = try store->create_project("R7R8 Proj", ".", 1000)
+    let ag1: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "R7R8 Direct Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1001,
+    )
+    let ag2: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "R7R8 Queue Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1002,
+    )
+    let ag3: AgentCreateResult = try store->create_agent_configured(
+        proj.project.id,
+        "R7R8 Resume Agent",
+        "claude",
+        "idle",
+        "echo ok",
+        ".",
+        0,
+        30000,
+        1003,
+    )
+    var rt = EngineRuntime{
+        profile: "unit-r7r8",
+        instance_id: "inst-r7r8",
+        pid: 4470,
+        started_at_ms: 1700000000000,
+        bound_port: 49979,
+        http_addr: "127.0.0.1:49979",
+        control_socket: "/tmp/unit_r7r8/control.sock",
+        workspace_root: "/tmp",
+        active_executions: 0,
+        connected_clients: 0,
+        master_epoch: 1,
+        require_auth: false,
+        lifecycle: init_background_lifecycle(10000),
+        active_procs: List<ActiveExec>.new(),
+        queue_retry_deadlines: List<QueueRetryDeadline>.new(),
+        pending_retry_persists: List<PendingQueueRetryPersist>.new(),
+        pending_pre_exec_compensates: List<PendingPreExecCompensate>.new(),
+        clock_wall_override_ms: 1700000010000,
+        clock_mono_override_ms: 10000,
+        store: own store,
+    }
+    var inert: NetServer = NetServer.inert(rt.bound_port)
+
+    // Inject transient rollback failure on DELETE FROM turns!
+    try rt.store.db->exec(
+        "CREATE TRIGGER inject_abort_fail BEFORE DELETE ON turns BEGIN SELECT RAISE(ABORT, 'injected rollback fault'); END;",
+    )
+
+    // 1. R1-07 direct turn with source_id hits pre-exec refusal (503 inert) + failed rollback.
+    let dir_body = "{\"prompt\":\"direct task\",\"cmd\":\"echo hi\",\"source_id\":\"r107-dir-1\"}"
+    let dir1: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag1.agent.id}/turns HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${dir_body.bytes().len()}\r\n\r\n${dir_body}",
+        mut inert,
+    )
+    testing::expect(dir1.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(rt.pending_pre_exec_compensates.len() == 1)
+    testing::expect(rt.pending_pre_exec_compensates[0].persist_attempts == 1)
+
+    // Static perf check: tick_poll_cycle ticks pending compensation AT MOST ONCE (not twice)!
+    rt->tick_poll_cycle(mut inert)
+    testing::expect(rt.pending_pre_exec_compensates.len() == 1)
+    testing::expect(rt.pending_pre_exec_compensates[0].persist_attempts == 2)
+
+    // Duplicate POST /turns AND POST /queue with SAME source_id while compensation is blocked ->
+    // MUST return 503 compensation_pending (NEVER 200 durable dedup)!
+    let dir_dup: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag1.agent.id}/turns HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${dir_body.bytes().len()}\r\n\r\n${dir_body}",
+        mut inert,
+    )
+    testing::expect(dir_dup.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(dir_dup.response.contains("\"error\":\"compensation_pending\""))
+    testing::expect(dir_dup.response.contains("\"retryable\":true"))
+    testing::expect(dir_dup.response.contains("\"source_id\":\"r107-dir-1\""))
+
+    let q_cross_body = "{\"text\":\"dup via queue\",\"source_id\":\"r107-dir-1\"}"
+    let q_cross: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag1.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${q_cross_body.bytes().len()}\r\n\r\n${q_cross_body}",
+        mut inert,
+    )
+    testing::expect(q_cross.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(q_cross.response.contains("\"error\":\"compensation_pending\""))
+    testing::expect(q_cross.response.contains("\"source_id\":\"r107-dir-1\""))
+
+    // Drop trigger -> immediate synchronous flush on next duplicate request rolls back provisional
+    // turn cleanly (NEVER returns false 200 dedup for the vanished turn!).
+    try rt.store.db->exec("DROP TRIGGER inject_abort_fail;")
+    let dir_settled: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag1.agent.id}/turns HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${dir_body.bytes().len()}\r\n\r\n${dir_body}",
+        mut inert,
+    )
+    testing::expect(dir_settled.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(dir_settled.response.contains("\"code\":\"supervisor_unavailable\""))
+    testing::expect(rt.pending_pre_exec_compensates.len() == 0)
+    testing::expect(try rt.store->count_turns() == 0)
+
+    // 2. R4-06 + R1-07 on POST /queue: failed start with pending compensation MUST return
+    //    authoritative SQLite status ("running") + compensation_pending=true (NEVER fabricated "queued")!
+    try rt.store.db->exec(
+        "CREATE TRIGGER inject_abort_fail BEFORE DELETE ON turns BEGIN SELECT RAISE(ABORT, 'injected rollback fault'); END;",
+    )
+    let q2_body = "{\"text\":\"enq comp pending\",\"source_id\":\"r406-enq-1\"}"
+    let q2_resp: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag2.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${q2_body.bytes().len()}\r\n\r\n${q2_body}",
+        mut inert,
+    )
+    testing::expect(q2_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+    testing::expect(q2_resp.response.contains("\"started\":false"))
+    testing::expect(q2_resp.response.contains("\"compensation_pending\":true"))
+    testing::expect(q2_resp.response.contains("\"status\":\"running\""))
+    testing::expect(!q2_resp.response.contains("\"status\":\"queued\""))
+
+    // Duplicate POST /queue with same source_id while compensation pending -> 503 compensation_pending!
+    let q2_dup: HttpDispatchOutcome = rt->dispatch_http_with_server(
+        "POST /v1/agents/${ag2.agent.id}/queue HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\nContent-Length: ${q2_body.bytes().len()}\r\n\r\n${q2_body}",
+        mut inert,
+    )
+    testing::expect(q2_dup.response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"))
+    testing::expect(q2_dup.response.contains("\"error\":\"compensation_pending\""))
+    testing::expect(q2_dup.response.contains("\"source_id\":\"r406-enq-1\""))
+
+    // 3. R4-06 on POST /queue/resume: seed paused item, resume while trigger is active ->
+    //    MUST return authoritative SQLite status ("running") + compensation_pending=true!
+    let p_enq: QueueEnqueueResult = try rt.store->enqueue_agent_queue_item(
+        ag3.agent.id,
+        "r406-res-1",
+        "resume comp pending",
+        QueueDeliveryMode.Queue,
+        "",
+        "",
+        0,
+        0,
+        1700000010005,
+    )
+    testing::expect(p_enq.item != null)
+    if p_enq.item != null {
+        try rt.store.db->exec(
+            "UPDATE agent_queue SET status = 'paused' WHERE id = '${p_enq.item.id}';",
+        )
+        let res_resp: HttpDispatchOutcome = rt->dispatch_http_with_server(
+            "POST /v1/agents/${ag3.agent.id}/queue/resume HTTP/1.1\r\nHost: 127.0.0.1:49979\r\nX-Requested-With: AgentsQuarters\r\n\r\n",
+            mut inert,
+        )
+        testing::expect(res_resp.response.starts_with("HTTP/1.1 200 OK\r\n"))
+        testing::expect(res_resp.response.contains("\"resumed\":1"))
+        testing::expect(res_resp.response.contains("\"compensation_pending\":true"))
+        testing::expect(res_resp.response.contains("\"status\":\"running\""))
+        testing::expect(!res_resp.response.contains("\"status\":\"queued\""))
+    }
+
+    // Drop trigger -> poll cycle cleanly settles BOTH ag2 and ag3 pending compensations!
+    try rt.store.db->exec("DROP TRIGGER inject_abort_fail;")
+    rt->tick_poll_cycle(mut inert)
+    testing::expect(rt.pending_pre_exec_compensates.len() == 0)
+    let q2_after: List<QueueItemRow> = try rt.store->list_agent_queue(ag2.agent.id)
+    let q3_after: List<QueueItemRow> = try rt.store->list_agent_queue(ag3.agent.id)
+    testing::expect(
+        q2_after.len() == 1 && q2_after[0].status == "queued" && q2_after[0].retry_count == 1,
+    )
+    testing::expect(
+        q3_after.len() == 1 && q3_after[0].status == "queued" && q3_after[0].retry_count == 1,
+    )
+
+    try rt.store->close()
+}

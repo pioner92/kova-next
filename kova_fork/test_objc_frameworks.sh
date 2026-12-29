@@ -875,25 +875,27 @@ fn main(io: std::Io) !std::IoError {
 }
 EOF
 
-# 11a. Explicit objc_libs = ["kova_r501_cat"] + unrelated archives with unused ObjC class & category dups
+# 11a. Explicit objc_libs = ["kova_r501_cat"] + unrelated archives passed outside [c] libs/objc_libs
+#      with unused ObjC class & category dups (never emits global -Wl,-ObjC!).
 cat > "${R501_DIR}/kova.toml" <<'EOF'
 name = "r501_app"
 version = "0.1.0"
 
 [c]
 sources = ["local_dups.c"]
-libs = ["kova_r501_cat", "kova_r501_other_cls", "kova_r501_other_cat"]
+libs = ["kova_r501_cat"]
 objc_libs = ["kova_r501_cat"]
 frameworks = ["Foundation"]
 EOF
 
+R501_CC="clang -Wl,${R501_LIB_DIR}/libkova_r501_other_cls.a -Wl,${R501_LIB_DIR}/libkova_r501_other_cat.a"
 for mode in debug release; do
   OUT_11A="${TMPD}/out_r501_11a_${mode}"
   if [[ "$mode" == "release" ]]; then
-    (cd "${R501_DIR}" && LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    (cd "${R501_DIR}" && CC="${R501_CC}" LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
       "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_11A}")
   else
-    (cd "${R501_DIR}" && LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    (cd "${R501_DIR}" && CC="${R501_CC}" LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
       "$KOVA_PROVED" build --no-cache --out-dir="${OUT_11A}")
   fi
   GOT_11A="$("${OUT_11A}/r501_app")"
@@ -903,18 +905,18 @@ for mode in debug release; do
   fi
 done
 
-# 11b. Auto mode (no objc_libs) + unrelated archive with unused ObjC class dup (and extra CC archive with category dup)
+# 11b. Auto mode (no objc_libs) + unrelated archives passed via CC with unused ObjC class & category dups
 cat > "${R501_DIR}/kova.toml" <<'EOF'
 name = "r501_app"
 version = "0.1.0"
 
 [c]
 sources = ["local_dups.c"]
-libs = ["kova_r501_cat", "kova_r501_other_cls"]
+libs = ["kova_r501_cat"]
 frameworks = ["Foundation"]
 EOF
 OUT_11B="${TMPD}/out_r501_11b"
-(cd "${R501_DIR}" && CC="clang ${R501_LIB_DIR}/libkova_r501_other_cat.a" \
+(cd "${R501_DIR}" && CC="${R501_CC}" \
   LIBRARY_PATH="${R501_LIB_DIR}" XDG_CACHE_HOME="${CACHE_DIR}" \
   "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_11B}")
 GOT_11B="$("${OUT_11B}/r501_app")"
@@ -1107,17 +1109,23 @@ EOF
   fi
 done
 
-# 13c. Inverse wrapper + unrelated colliding ObjC archive (R4-02 + R5-01 combined!)
+# 13c. Inverse wrapper + unrelated colliding ObjC archives injected outside [c] libs (R4-02 + R5-01 combined!)
 R13C_DIR="${TMPD}/r402_inv_r501"
 mkdir -p "${R13C_DIR}/src"
 cp "${R501_DIR}/local_dups.c" "${R13C_DIR}/local_dups.c"
+CC_WRAP_INV_R501="${R13C_DIR}/cc_wrap_inv_r501.sh"
+cat > "${CC_WRAP_INV_R501}" <<EOF
+#!/usr/bin/env bash
+exec clang -L"${R601_A_DIR}" -Wl,"${R501_LIB_DIR}/libkova_r501_other_cls.a" -Wl,"${R501_LIB_DIR}/libkova_r501_other_cat.a" "\$@"
+EOF
+chmod +x "${CC_WRAP_INV_R501}"
 cat > "${R13C_DIR}/kova.toml" <<'EOF'
 name = "r13c_app"
 version = "0.1.0"
 
 [c]
 sources = ["local_dups.c"]
-libs = ["kova_r601", "kova_r501_other_cls", "kova_r501_other_cat"]
+libs = ["kova_r601"]
 objc_libs = ["kova_r601"]
 frameworks = ["Foundation"]
 EOF
@@ -1150,7 +1158,7 @@ fn main(io: std::Io) !std::IoError {
 }
 EOF
 OUT_13C="${TMPD}/out_r402_inv_r501"
-(cd "${R13C_DIR}" && CC="${CC_WRAP_INV}" LIBRARY_PATH="${R601_DYLIB_DIR}:${R501_LIB_DIR}" \
+(cd "${R13C_DIR}" && CC="${CC_WRAP_INV_R501}" LIBRARY_PATH="${R601_DYLIB_DIR}" \
   XDG_CACHE_HOME="${CACHE_DIR}" "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_13C}")
 GOT_13C="$("${OUT_13C}/r13c_app")"
 if [[ "$GOT_13C" != "17:366" ]]; then
@@ -1158,5 +1166,733 @@ if [[ "$GOT_13C" != "17:366" ]]; then
   exit 1
 fi
 echo "PASS: R4-02 forward & inverse wrapper CC preserve exact selection, category retention, and R5-01 isolation"
+
+echo "=== 14. R7-01: Ordinary static class archive (NSClassFromString) AND two category archives with one in objc_libs ==="
+R701_DIR="${TMPD}/r701_auto_cls_cat"
+R701_LIB="${R701_DIR}/lib"
+mkdir -p "${R701_DIR}/cls_app/src" "${R701_DIR}/two_cat_app/src" "${R701_LIB}"
+
+cat > "${R701_DIR}/dyn_cls.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface KovaR701DynClass : NSObject
++ (int32_t)r701_answer;
+@end
+@implementation KovaR701DynClass
++ (int32_t)r701_answer { return 103; }
+@end
+EOF
+cat > "${R701_DIR}/dyn_lookup.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface KovaR701DynClass : NSObject
++ (int32_t)r701_answer;
+@end
+int32_t kova_r701_lookup_cls(void) {
+    @autoreleasepool {
+        Class cls = NSClassFromString(@"KovaR701DynClass");
+        if (cls == Nil) return -1;
+        return [cls r701_answer];
+    }
+}
+EOF
+clang -O2 -fobjc-arc -c "${R701_DIR}/dyn_cls.m" -o "${R701_DIR}/dyn_cls.o"
+clang -O2 -fobjc-arc -c "${R701_DIR}/dyn_lookup.m" -o "${R701_DIR}/dyn_lookup.o"
+libtool -static -D -o "${R701_LIB}/libkova_r701_cls.a" "${R701_DIR}/dyn_cls.o" "${R701_DIR}/dyn_lookup.o"
+
+cat > "${R701_DIR}/cls_app/kova.toml" <<'EOF'
+name = "r701_cls_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r701_cls"]
+frameworks = ["Foundation"]
+EOF
+cat > "${R701_DIR}/cls_app/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r701_lookup_cls(void);
+EOF
+cat > "${R701_DIR}/cls_app/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn lookup() i32 {
+    return c::kova_r701_lookup_cls()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = lookup()
+    try stdout::print("${v}\n", io)
+}
+EOF
+OUT_R701_CLS="${TMPD}/out_r701_cls"
+(cd "${R701_DIR}/cls_app" && LIBRARY_PATH="${R701_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R701_CLS}")
+GOT_R701_CLS="$("${OUT_R701_CLS}/r701_cls_app")"
+if [[ "$GOT_R701_CLS" != "103" ]]; then
+  echo "FAIL [R7-01 14a]: expected 103 from NSClassFromString on ordinary [c] libs archive, got '${GOT_R701_CLS}'" >&2
+  exit 1
+fi
+
+# 14b. Two category archives: cat1 in objc_libs, cat2 ONLY in ordinary libs -> 11 + 13 = 24
+cat > "${R701_DIR}/cat1.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR701Cat1)
+- (int32_t)kova_r701_c1;
+@end
+@implementation NSString (KovaR701Cat1)
+- (int32_t)kova_r701_c1 { return 11; }
+@end
+EOF
+cat > "${R701_DIR}/cat2.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR701Cat2)
+- (int32_t)kova_r701_c2;
+@end
+@implementation NSString (KovaR701Cat2)
+- (int32_t)kova_r701_c2 { return 13; }
+@end
+EOF
+cat > "${R701_DIR}/cat_sum.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR701Cat1)
+- (int32_t)kova_r701_c1;
+@end
+@interface NSString (KovaR701Cat2)
+- (int32_t)kova_r701_c2;
+@end
+int32_t kova_r701_sum_cats(void) {
+    @autoreleasepool {
+        NSString *s = @"r701";
+        int32_t a = [s respondsToSelector:@selector(kova_r701_c1)] ? [s kova_r701_c1] : 0;
+        int32_t b = [s respondsToSelector:@selector(kova_r701_c2)] ? [s kova_r701_c2] : 0;
+        return a + b;
+    }
+}
+EOF
+clang -O2 -fobjc-arc -c "${R701_DIR}/cat1.m" -o "${R701_DIR}/cat1.o"
+clang -O2 -fobjc-arc -c "${R701_DIR}/cat2.m" -o "${R701_DIR}/cat2.o"
+clang -O2 -fobjc-arc -c "${R701_DIR}/cat_sum.m" -o "${R701_DIR}/cat_sum.o"
+libtool -static -D -o "${R701_LIB}/libkova_r701_cat1.a" "${R701_DIR}/cat1.o"
+libtool -static -D -o "${R701_LIB}/libkova_r701_cat2.a" "${R701_DIR}/cat2.o" "${R701_DIR}/cat_sum.o"
+
+cat > "${R701_DIR}/two_cat_app/kova.toml" <<'EOF'
+name = "r701_two_cat"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r701_cat2"]
+objc_libs = ["kova_r701_cat1"]
+frameworks = ["Foundation"]
+EOF
+cat > "${R701_DIR}/two_cat_app/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r701_sum_cats(void);
+EOF
+cat > "${R701_DIR}/two_cat_app/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn sum_cats() i32 {
+    return c::kova_r701_sum_cats()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = sum_cats()
+    try stdout::print("${v}\n", io)
+}
+EOF
+OUT_R701_TWO="${TMPD}/out_r701_two"
+(cd "${R701_DIR}/two_cat_app" && LIBRARY_PATH="${R701_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R701_TWO}")
+GOT_R701_TWO="$("${OUT_R701_TWO}/r701_two_cat")"
+if [[ "$GOT_R701_TWO" != "24" ]]; then
+  echo "FAIL [R7-01 14b]: expected 24 from objc_libs(cat1) + libs(cat2), got '${GOT_R701_TWO}'" >&2
+  exit 1
+fi
+echo "PASS: R7-01 ordinary class archive (103) and two category archives with one in objc_libs (24) retained"
+
+echo "=== 15. R7-02: Streaming scanner handles >128 MiB (~135 MiB) archive and rejects malformed archives ==="
+R702_DIR="${TMPD}/r702_large_ar"
+R702_LIB="${R702_DIR}/lib"
+mkdir -p "${R702_DIR}/src" "${R702_LIB}"
+
+cat > "${R702_DIR}/huge_unused.c" <<'EOF'
+#include <stdint.h>
+const uint8_t kova_r702_huge_rodata[135u * 1024u * 1024u] = { 1, 2, 3, 4 };
+int32_t kova_r702_huge_unused_fn(void) { return (int32_t)kova_r702_huge_rodata[0]; }
+EOF
+cat > "${R702_DIR}/cat13.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR702Cat)
+- (int32_t)kova_r702_val;
+@end
+@implementation NSString (KovaR702Cat)
+- (int32_t)kova_r702_val { return 13; }
+@end
+EOF
+cat > "${R702_DIR}/caller13.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR702Cat)
+- (int32_t)kova_r702_val;
+@end
+int32_t kova_r702_call(void) {
+    @autoreleasepool {
+        NSString *s = @"r702";
+        return [s respondsToSelector:@selector(kova_r702_val)] ? [s kova_r702_val] : 0;
+    }
+}
+EOF
+clang -O2 -c "${R702_DIR}/huge_unused.c" -o "${R702_DIR}/huge_unused.o"
+clang -O2 -fobjc-arc -c "${R702_DIR}/cat13.m" -o "${R702_DIR}/cat13.o"
+clang -O2 -fobjc-arc -c "${R702_DIR}/caller13.m" -o "${R702_DIR}/caller13.o"
+libtool -static -D -o "${R702_LIB}/libkova_r702_huge.a" \
+  "${R702_DIR}/huge_unused.o" "${R702_DIR}/cat13.o" "${R702_DIR}/caller13.o"
+HUGE_AR_SIZE="$(stat -f%z "${R702_LIB}/libkova_r702_huge.a")"
+if (( HUGE_AR_SIZE <= 134217728 )); then
+  echo "FAIL [R7-02]: expected >128 MiB archive, got ${HUGE_AR_SIZE} B" >&2
+  exit 1
+fi
+cat > "${R702_DIR}/kova.toml" <<'EOF'
+name = "r702_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r702_huge"]
+frameworks = ["Foundation"]
+EOF
+cat > "${R702_DIR}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r702_call(void);
+EOF
+cat > "${R702_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn run_r702() i32 {
+    return c::kova_r702_call()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = run_r702()
+    try stdout::print("${v}\n", io)
+}
+EOF
+OUT_R702="${TMPD}/out_r702"
+(cd "${R702_DIR}" && LIBRARY_PATH="${R702_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R702}")
+GOT_R702="$("${OUT_R702}/r702_app")"
+if [[ "$GOT_R702" != "13" ]]; then
+  echo "FAIL [R7-02]: expected 13 from >128 MiB archive (${HUGE_AR_SIZE} B), got '${GOT_R702}'" >&2
+  exit 1
+fi
+R702_BIN_SIZE="$(stat -f%z "${OUT_R702}/r702_app")"
+if (( R702_BIN_SIZE > 4 * 1024 * 1024 )); then
+  echo "FAIL [R7-02]: unused 135 MiB C member appears to have been linked! bin=${R702_BIN_SIZE} B" >&2
+  exit 1
+fi
+if nm "${OUT_R702}/r702_app" | grep -Fq "kova_r702_huge_rodata"; then
+  echo "FAIL [R7-02]: kova_r702_huge_rodata should not be linked!" >&2
+  exit 1
+fi
+# Clean up the 135 MiB fixture immediately to keep /tmp tidy
+rm -f "${R702_DIR}/huge_unused.o" "${R702_LIB}/libkova_r702_huge.a"
+
+# 15b. Malformed archive fails explicitly (never silently dropped)
+R702_BAD="${TMPD}/r702_bad"
+mkdir -p "${R702_BAD}/src" "${R702_BAD}/lib"
+printf 'CORRUPT_ARCHIVE_BYTES' > "${R702_BAD}/lib/libkova_r702_bad.a"
+cat > "${R702_BAD}/kova.toml" <<'EOF'
+name = "r702_bad"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r702_bad"]
+EOF
+cat > "${R702_BAD}/src/main.kova" <<'EOF'
+fn main() {}
+EOF
+R702_BAD_LOG="${TMPD}/r702_bad.log"
+set +e
+(cd "${R702_BAD}" && LIBRARY_PATH="${R702_BAD}/lib" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r702_bad" >"${R702_BAD_LOG}" 2>&1)
+rc_bad=$?
+set -e
+if [[ "$rc_bad" -eq 0 ]] || ! grep -Fq "error[c-lib]" "${R702_BAD_LOG}"; then
+  echo "FAIL [R7-02 15b]: expected explicit error[c-lib] on malformed archive, rc=${rc_bad}:" >&2
+  cat "${R702_BAD_LOG}" >&2
+  exit 1
+fi
+echo "PASS: R7-02 >128 MiB archive (${HUGE_AR_SIZE} B -> bin ${R702_BIN_SIZE} B) returned 13 and malformed archive failed explicitly"
+
+echo "=== 16. R7-03 + R5-01: Opaque clang launcher without -### retains category (13), isolates unrelated archive, and fails closed on hidden objc_libs ==="
+R703_DIR="${TMPD}/r703_opaque"
+R703_LIB="${R703_DIR}/lib"
+R703_HIDDEN="${R703_DIR}/hidden_lib"
+mkdir -p "${R703_DIR}/src" "${R703_LIB}" "${R703_HIDDEN}"
+libtool -static -D -o "${R703_LIB}/libkova_r703_cat.a" "${R702_DIR}/cat13.o" "${R702_DIR}/caller13.o"
+cp "${R703_LIB}/libkova_r703_cat.a" "${R703_HIDDEN}/libkova_r703_hidden.a"
+
+# Clang launcher wrapper that rejects -### (simulating opaque launcher) and injects unrelated colliding archive
+CC_OPAQUE_OK="${R703_DIR}/cc_opaque_ok.sh"
+cat > "${CC_OPAQUE_OK}" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\$arg" == "-###" ]]; then
+    exit 1
+  fi
+done
+exec clang -Wl,"${R501_LIB_DIR}/libkova_r501_other_cls.a" -Wl,"${R501_LIB_DIR}/libkova_r501_other_cat.a" "\$@"
+EOF
+chmod +x "${CC_OPAQUE_OK}"
+
+CC_OPAQUE_HIDDEN="${R703_DIR}/cc_opaque_hidden.sh"
+cat > "${CC_OPAQUE_HIDDEN}" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [[ "\$arg" == "-###" ]]; then
+    exit 1
+  fi
+done
+exec clang -L"${R703_HIDDEN}" "\$@"
+EOF
+chmod +x "${CC_OPAQUE_HIDDEN}"
+
+cp "${R501_DIR}/local_dups.c" "${R703_DIR}/local_dups.c"
+cat > "${R703_DIR}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r702_call(void);
+int32_t kova_r501_dup_cls(void);
+int32_t kova_r501_dup_cat(void);
+EOF
+cat > "${R703_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn run_cat() i32 {
+    return c::kova_r702_call()
+}
+
+#c(never_blocks)
+fn run_dups() i32 {
+    return c::kova_r501_dup_cls() + c::kova_r501_dup_cat()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let a: i32 = run_cat()
+    let b: i32 = run_dups()
+    try stdout::print("${a}:${b}\n", io)
+}
+EOF
+cat > "${R703_DIR}/kova.toml" <<'EOF'
+name = "r703_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dups.c"]
+libs = ["kova_r703_cat"]
+frameworks = ["Foundation"]
+EOF
+OUT_R703="${TMPD}/out_r703"
+(cd "${R703_DIR}" && CC="${CC_OPAQUE_OK}" LIBRARY_PATH="${R703_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R703}")
+GOT_R703="$("${OUT_R703}/r703_app")"
+if [[ "$GOT_R703" != "13:333" ]]; then
+  echo "FAIL [R7-03 16a]: expected '13:333' through opaque wrapper without -###, got '${GOT_R703}'" >&2
+  exit 1
+fi
+
+# 16b. Opaque wrapper hiding an explicit objc_libs archive NOT in visible LIBRARY_PATH -> fail closed!
+cat > "${R703_DIR}/kova.toml" <<'EOF'
+name = "r703_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dups.c"]
+objc_libs = ["kova_r703_hidden"]
+frameworks = ["Foundation"]
+EOF
+R703_FAIL_LOG="${TMPD}/r703_hidden.log"
+set +e
+(cd "${R703_DIR}" && CC="${CC_OPAQUE_HIDDEN}" LIBRARY_PATH="" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r703_hidden" >"${R703_FAIL_LOG}" 2>&1)
+rc_r703_h=$?
+set -e
+if [[ "$rc_r703_h" -eq 0 ]] || ! grep -Fq "error[c-lib]" "${R703_FAIL_LOG}"; then
+  echo "FAIL [R7-03+R5-01 16b]: expected explicit fail-closed error[c-lib] for unresolvable opaque objc_libs, rc=${rc_r703_h}:" >&2
+  cat "${R703_FAIL_LOG}" >&2
+  exit 1
+fi
+echo "PASS: R7-03 + R5-01 opaque wrapper without -### retained category (13), isolated unrelated archives, and failed closed on hidden objc_libs"
+
+echo "=== 17. R7-04: Coordinate scoped extraction with native -Wl,-ObjC, -Wl,-all_load, and -Wl,-force_load ==="
+R704_DIR="${R701_DIR}/cls_app"
+cat > "${R704_DIR}/kova.toml" <<'EOF'
+name = "r701_cls_app"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r701_cls"]
+objc_libs = ["kova_r701_cls"]
+frameworks = ["Foundation"]
+EOF
+for flag_case in objc all_load force_load; do
+  case "$flag_case" in
+    objc) CC_R704="clang -Wl,-ObjC" ;;
+    all_load) CC_R704="clang -Wl,-all_load" ;;
+    force_load) CC_R704="clang -Wl,-force_load,${R701_LIB}/libkova_r701_cls.a" ;;
+  esac
+  OUT_R704="${TMPD}/out_r704_${flag_case}"
+  (cd "${R704_DIR}" && CC="${CC_R704}" LIBRARY_PATH="${R701_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R704}")
+  GOT_R704="$("${OUT_R704}/r701_cls_app")"
+  if [[ "$GOT_R704" != "103" ]]; then
+    echo "FAIL [R7-04 ${flag_case}]: expected 103, got '${GOT_R704}'" >&2
+    exit 1
+  fi
+done
+echo "PASS: R7-04 explicit class archive links cleanly with -Wl,-ObjC, -Wl,-all_load, and -Wl,-force_load (103)"
+
+echo "=== 18. R8-01: Ordinary, Full LTO (-flto), ThinLTO (-flto=thin), and raw BC bitcode ObjC category archives (mixed with unused C) ==="
+R801_DIR="${TMPD}/r801_lto"
+R801_LIB="${R801_DIR}/lib"
+mkdir -p "${R801_DIR}/src" "${R801_LIB}"
+
+cat > "${R801_DIR}/cat41.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR801Cat)
+- (int32_t)kova_r801_val;
+@end
+@implementation NSString (KovaR801Cat)
+- (int32_t)kova_r801_val { return 41; }
+@end
+EOF
+cat > "${R801_DIR}/caller41.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR801Cat)
+- (int32_t)kova_r801_val;
+@end
+int32_t kova_r801_call(void) {
+    @autoreleasepool {
+        NSString *s = @"r801";
+        return [s respondsToSelector:@selector(kova_r801_val)] ? [s kova_r801_val] : 0;
+    }
+}
+EOF
+cat > "${R801_DIR}/unused_lto_dup.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r801_dup_c(void) { return 9999; }
+EOF
+cat > "${R801_DIR}/local_dup.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r801_dup_c(void) { return 1234; }
+EOF
+cat > "${R801_DIR}/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r801_call(void);
+int32_t kova_r801_dup_c(void);
+EOF
+cat > "${R801_DIR}/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn call_cat() i32 {
+    return c::kova_r801_call()
+}
+
+#c(never_blocks)
+fn call_dup() i32 {
+    return c::kova_r801_dup_c()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let a: i32 = call_cat()
+    let b: i32 = call_dup()
+    try stdout::print("${a}:${b}\n", io)
+}
+EOF
+
+for lto_mode in norm flto thin; do
+  case "$lto_mode" in
+    norm) LTO_FLAG="" ;;
+    flto) LTO_FLAG="-flto" ;;
+    thin) LTO_FLAG="-flto=thin" ;;
+  esac
+  clang -O2 ${LTO_FLAG} -fobjc-arc -c "${R801_DIR}/cat41.m" -o "${R801_DIR}/cat41_${lto_mode}.o"
+  clang -O2 ${LTO_FLAG} -fobjc-arc -c "${R801_DIR}/caller41.m" -o "${R801_DIR}/caller41_${lto_mode}.o"
+  clang -O2 ${LTO_FLAG} -c "${R801_DIR}/unused_lto_dup.c" -o "${R801_DIR}/unused_${lto_mode}.o"
+  # Mixed archive (ObjC category + ObjC caller + unused colliding C object)
+  libtool -static -D -o "${R801_LIB}/libkova_r801_${lto_mode}.a" \
+    "${R801_DIR}/cat41_${lto_mode}.o" "${R801_DIR}/caller41_${lto_mode}.o" "${R801_DIR}/unused_${lto_mode}.o"
+  cat > "${R801_DIR}/kova.toml" <<EOF
+name = "r801_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dup.c"]
+libs = ["kova_r801_${lto_mode}"]
+frameworks = ["Foundation"]
+EOF
+  OUT_R801="${TMPD}/out_r801_${lto_mode}"
+  (cd "${R801_DIR}" && LIBRARY_PATH="${R801_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R801}")
+  GOT_R801="$("${OUT_R801}/r801_app")"
+  if [[ "$GOT_R801" != "41:1234" ]]; then
+    echo "FAIL [R8-01 mixed ${lto_mode}]: expected '41:1234' (category retained, unused C LTO excluded), got '${GOT_R801}'" >&2
+    exit 1
+  fi
+
+  # Pure ObjC LTO archive (cat41 only -> Case A direct -force_load) + separate caller archive
+  libtool -static -D -o "${R801_LIB}/libkova_r801_pure_${lto_mode}.a" "${R801_DIR}/cat41_${lto_mode}.o"
+  libtool -static -D -o "${R801_LIB}/libkova_r801_call_${lto_mode}.a" "${R801_DIR}/caller41_${lto_mode}.o"
+  cat > "${R801_DIR}/kova.toml" <<EOF
+name = "r801_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dup.c"]
+libs = ["kova_r801_pure_${lto_mode}", "kova_r801_call_${lto_mode}"]
+frameworks = ["Foundation"]
+EOF
+  OUT_R801_PURE="${TMPD}/out_r801_pure_${lto_mode}"
+  (cd "${R801_DIR}" && LIBRARY_PATH="${R801_LIB}" XDG_CACHE_HOME="${CACHE_DIR}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R801_PURE}")
+  GOT_R801_PURE="$("${OUT_R801_PURE}/r801_app")"
+  if [[ "$GOT_R801_PURE" != "41:1234" ]]; then
+    echo "FAIL [R8-01 pure ${lto_mode}]: expected '41:1234', got '${GOT_R801_PURE}'" >&2
+    exit 1
+  fi
+done
+
+# 18b. Corrupt/uninspectable bitcode archive fails closed with explicit error[c-lib]
+R801_BAD="${TMPD}/r801_bad_bc"
+mkdir -p "${R801_BAD}/src" "${R801_BAD}/lib"
+python3 - "${R801_BAD}/lib/libkova_r801_corrupt_bc.a" <<'PY'
+import sys
+data = b"\x42\x43\xc0\xde\x00\x00\x00\x00\xff\xff\xff\xff"
+out = bytearray(b"!<arch>\n")
+name = b"corrupt_bc.o"
+hdr = name.ljust(16, b" ") + b"0           0     0     100644  " + str(len(data)).encode().ljust(10, b" ") + b"`\n"
+out += hdr + data
+open(sys.argv[1], "wb").write(out)
+PY
+cat > "${R801_BAD}/kova.toml" <<'EOF'
+name = "r801_bad_bc"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r801_corrupt_bc"]
+EOF
+cat > "${R801_BAD}/src/main.kova" <<'EOF'
+fn main() {}
+EOF
+R801_BAD_LOG="${TMPD}/r801_bad_bc.log"
+set +e
+(cd "${R801_BAD}" && LIBRARY_PATH="${R801_BAD}/lib" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r801_bad" >"${R801_BAD_LOG}" 2>&1)
+rc_r801_bad=$?
+set -e
+if [[ "$rc_r801_bad" -eq 0 ]] || ! grep -Fq "error[c-lib]" "${R801_BAD_LOG}"; then
+  echo "FAIL [R8-01 18b]: expected explicit error[c-lib] on corrupt bitcode archive, rc=${rc_r801_bad}:" >&2
+  cat "${R801_BAD_LOG}" >&2
+  exit 1
+fi
+echo "PASS: R8-01 ordinary, -flto (Full LTO), and -flto=thin (ThinLTO) pure & mixed archives retain category (41), exclude unused C LTO member, and fail closed on corrupt bitcode"
+
+echo "=== 19. R8-02: @response_file containing -L<dir> matches literal -L<dir> (41) ==="
+R802_DIR="${TMPD}/r802_rsp"
+mkdir -p "${R802_DIR}/src"
+cp "${R801_DIR}/local_dup.c" "${R802_DIR}/local_dup.c"
+cp "${R801_DIR}/c.h" "${R802_DIR}/c.h"
+cp "${R801_DIR}/src/main.kova" "${R802_DIR}/src/main.kova"
+cat > "${R802_DIR}/kova.toml" <<'EOF'
+name = "r802_app"
+version = "0.1.0"
+
+[c]
+sources = ["local_dup.c"]
+libs = ["kova_r801_norm"]
+frameworks = ["Foundation"]
+EOF
+printf '%s\n' "-L\"${R801_LIB}\"" > "${R802_DIR}/link.rsp"
+printf '%s\n' "@${R802_DIR}/link.rsp" > "${R802_DIR}/outer.rsp"
+
+OUT_R802_LIT="${TMPD}/out_r802_lit"
+(cd "${R802_DIR}" && CC="clang -L${R801_LIB}" LIBRARY_PATH="" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R802_LIT}")
+GOT_R802_LIT="$("${OUT_R802_LIT}/r802_app")"
+
+OUT_R802_RSP="${TMPD}/out_r802_rsp"
+(cd "${R802_DIR}" && CC="clang @${R802_DIR}/outer.rsp" LIBRARY_PATH="" XDG_CACHE_HOME="${CACHE_DIR}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R802_RSP}")
+GOT_R802_RSP="$("${OUT_R802_RSP}/r802_app")"
+
+if [[ "$GOT_R802_LIT" != "41:1234" || "$GOT_R802_RSP" != "$GOT_R802_LIT" ]]; then
+  echo "FAIL [R8-02]: expected '41:1234' for literal and @response_file, got lit='${GOT_R802_LIT}' rsp='${GOT_R802_RSP}'" >&2
+  exit 1
+fi
+echo "PASS: R8-02 @response_file resolved -L<dir> identically to literal -L<dir> (${GOT_R802_RSP})"
+
+echo "=== 20. R8-03: Native DWARF debug provenance (dsymutil + dwarfdump) preserved for pure & mixed ObjC archives with 0 target-dir bloat ==="
+R803_DIR="${TMPD}/r803_dsym"
+R803_LIB="${R803_DIR}/lib"
+R803_CACHE="${TMPD}/r803_cache"
+mkdir -p "${R803_DIR}/pure_app/src" "${R803_DIR}/mixed_app/src" "${R803_LIB}" "${R803_CACHE}"
+
+cat > "${R803_DIR}/r803_cat.m" <<'EOF'
+#import <Foundation/Foundation.h>
+#include <stdint.h>
+@interface NSString (KovaR803DebugCat)
+- (int32_t)kova_r803_debug_val;
+@end
+@implementation NSString (KovaR803DebugCat)
+- (int32_t)kova_r803_debug_val { return 83; }
+@end
+int32_t kova_r803_invoke_pure(void) {
+    @autoreleasepool {
+        NSString *s = @"r803";
+        return [s respondsToSelector:@selector(kova_r803_debug_val)] ? [s kova_r803_debug_val] : 0;
+    }
+}
+EOF
+cat > "${R803_DIR}/r803_c_helper.c" <<'EOF'
+#include <stdint.h>
+int32_t kova_r803_c_used(void) { return 7; }
+int32_t kova_r803_c_unused(void) { return 9999; }
+EOF
+clang -O2 -g -fobjc-arc -c "${R803_DIR}/r803_cat.m" -o "${R803_DIR}/r803_cat.o"
+clang -O2 -g -c "${R803_DIR}/r803_c_helper.c" -o "${R803_DIR}/r803_c_helper.o"
+
+# Case A: Pure ObjC archive (100% ObjC members)
+libtool -static -D -o "${R803_LIB}/libkova_r803_pure.a" "${R803_DIR}/r803_cat.o"
+# Case B: Mixed C + ObjC archive (ObjC + ordinary C member)
+libtool -static -D -o "${R803_LIB}/libkova_r803_mixed.a" "${R803_DIR}/r803_cat.o" "${R803_DIR}/r803_c_helper.o"
+
+cat > "${R803_DIR}/pure_app/kova.toml" <<'EOF'
+name = "r803_pure"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r803_pure"]
+frameworks = ["Foundation"]
+EOF
+cat > "${R803_DIR}/pure_app/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r803_invoke_pure(void);
+EOF
+cat > "${R803_DIR}/pure_app/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn go() i32 {
+    return c::kova_r803_invoke_pure()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = go()
+    try stdout::print("${v}\n", io)
+}
+EOF
+
+cat > "${R803_DIR}/mixed_app/kova.toml" <<'EOF'
+name = "r803_mixed"
+version = "0.1.0"
+
+[c]
+libs = ["kova_r803_mixed"]
+frameworks = ["Foundation"]
+EOF
+cat > "${R803_DIR}/mixed_app/c.h" <<'EOF'
+#include <stdint.h>
+int32_t kova_r803_invoke_pure(void);
+int32_t kova_r803_c_used(void);
+EOF
+cat > "${R803_DIR}/mixed_app/src/main.kova" <<'EOF'
+import c
+import std
+import std::stdout
+
+#c(thread_bound)
+fn go() i32 {
+    return c::kova_r803_invoke_pure() + c::kova_r803_c_used()
+}
+
+fn main(io: std::Io) !std::IoError {
+    let v: i32 = go()
+    try stdout::print("${v}\n", io)
+}
+EOF
+
+for kind in pure mixed; do
+  APP_DIR="${R803_DIR}/${kind}_app"
+  BIN_NAME="r803_${kind}"
+  WANT_VAL="83"
+  if [[ "$kind" == "mixed" ]]; then WANT_VAL="90"; fi
+  OUT_R803="${TMPD}/out_r803_${kind}"
+  (cd "${APP_DIR}" && LIBRARY_PATH="${R803_LIB}" XDG_CACHE_HOME="${R803_CACHE}" \
+    "$KOVA_PROVED" build --release --no-cache --out-dir="${OUT_R803}")
+  GOT_R803="$("${OUT_R803}/${BIN_NAME}")"
+  if [[ "$GOT_R803" != "$WANT_VAL" ]]; then
+    echo "FAIL [R8-03 ${kind}]: expected ${WANT_VAL}, got '${GOT_R803}'" >&2
+    exit 1
+  fi
+  # Target output directory MUST contain ONLY the built executable (0 stray archives/temp dirs)
+  EXTRA_FILES="$(find "${OUT_R803}" -mindepth 1 ! -name "${BIN_NAME}" | wc -l | tr -d ' ')"
+  if [[ "$EXTRA_FILES" != "0" ]]; then
+    echo "FAIL [R8-03 ${kind}]: unexpected extra files in target out-dir:" >&2
+    find "${OUT_R803}" -mindepth 1 >&2
+    exit 1
+  fi
+  DSYM_OUT="${TMPD}/${BIN_NAME}.dSYM"
+  DSYM_LOG="${TMPD}/${BIN_NAME}.dsymutil.log"
+  dsymutil "${OUT_R803}/${BIN_NAME}" -o "${DSYM_OUT}" >"${DSYM_LOG}" 2>&1
+  if grep -Eiq "warning:|unable to open" "${DSYM_LOG}"; then
+    echo "FAIL [R8-03 ${kind}]: dsymutil emitted missing-object or other warning:" >&2
+    cat "${DSYM_LOG}" >&2
+    exit 1
+  fi
+  DWARF_LINES="$(dwarfdump --debug-line "${DSYM_OUT}")"
+  if ! printf '%s\n' "$DWARF_LINES" | grep -Fq "r803_cat.m"; then
+    echo "FAIL [R8-03 ${kind}]: dwarfdump --debug-line missing r803_cat.m!" >&2
+    exit 1
+  fi
+  if [[ "$kind" == "mixed" ]] && ! printf '%s\n' "$DWARF_LINES" | grep -Fq "r803_c_helper.c"; then
+    echo "FAIL [R8-03 mixed]: dwarfdump --debug-line missing r803_c_helper.c!" >&2
+    exit 1
+  fi
+  if ! dwarfdump "${DSYM_OUT}" | grep -Fq "kova_r803_debug_val"; then
+    echo "FAIL [R8-03 ${kind}]: dwarfdump missing category method kova_r803_debug_val!" >&2
+    exit 1
+  fi
+done
+# Verify Case A (pure) wrote 0 scoped cache archives and Case B (mixed) wrote exactly 1 deduplicated entry
+SCOPED_COUNT_1="$(find "${R803_CACHE}/kova/objc-scoped" -type f -name '*.a' 2>/dev/null | wc -l | tr -d ' ')"
+(cd "${R803_DIR}/mixed_app" && LIBRARY_PATH="${R803_LIB}" XDG_CACHE_HOME="${R803_CACHE}" \
+  "$KOVA_PROVED" build --release --no-cache --out-dir="${TMPD}/out_r803_mixed_2")
+SCOPED_COUNT_2="$(find "${R803_CACHE}/kova/objc-scoped" -type f -name '*.a' 2>/dev/null | wc -l | tr -d ' ')"
+if [[ "$SCOPED_COUNT_1" != "1" || "$SCOPED_COUNT_2" != "1" ]]; then
+  echo "FAIL [R8-03 cache dedup]: expected exactly 1 deduplicated scoped cache archive, got ${SCOPED_COUNT_1} -> ${SCOPED_COUNT_2}" >&2
+  exit 1
+fi
+echo "PASS: R8-03 dsymutil (0 warnings) & dwarfdump verified for BOTH pure & mixed ObjC archives (scoped cache dedup=${SCOPED_COUNT_2}, target-dir bloat=0)"
 
 echo "=== ALL OBJECTIVE-C & APPLE FRAMEWORKS TESTS PASSED ==="

@@ -43,6 +43,54 @@ class DomainPropertyHarnessTests(unittest.TestCase):
                 self.assertEqual(seen, free)
                 self.assertEqual(len(seen) + step["exp_live"], prop.SLOT_CAP)
 
+    def test_default_traces_cover_both_mixed_namespace_directions(self) -> None:
+        self.assertEqual((prop.NUM_EXPLICIT_ALLOCATORS, prop.NUM_AUTO_ALLOCATORS,
+                          prop.NUM_RINGS, prop.NUM_TABLES), (2, 4, 12, 12))
+        def explicit(idx: int) -> bool:
+            return idx // 2 < 2
+
+        directions: dict[str, set[bool]] = {k: set() for k in (
+            "cross_abort_explicit_vs_auto", "complete_rejected_explicit_vs_auto",
+            "lookup_rejected_explicit_vs_auto", "free_rejected_explicit_vs_auto",
+        )}
+        for seed in prop.DEFAULT_SEEDS:
+            gpu_trace, gpu_stats = prop.generate_gpu_trace(seed, prop.DEFAULT_STEPS_PER_DOMAIN)
+            slot_trace, slot_stats = prop.generate_slot_trace(seed, prop.DEFAULT_STEPS_PER_DOMAIN)
+            counts = {key: 0 for key in directions}
+            receipt_rings: list[int] = []
+            for step in gpu_trace:
+                op, ring, aux, result = (step[k] for k in ("op", "r", "aux", "exp_res"))
+                if op in (prop.GPU_OP_ACQUIRE_PASS_COMMIT, prop.GPU_OP_CROSS_ABORT_RECOVER_COMMIT) and result == prop.GPU_RES_OK:
+                    self.assertEqual(step["exp_rec_idx"], len(receipt_rings))
+                    receipt_rings.append(ring)
+                if op in (prop.GPU_OP_CROSS_ABORT_RECOVER_ABORT, prop.GPU_OP_CROSS_ABORT_RECOVER_COMMIT) and result == prop.GPU_RES_OK:
+                    source, target, key = ring, aux, "cross_abort_explicit_vs_auto"
+                elif op == prop.GPU_OP_COMPLETE_RECEIPT and result == prop.GPU_RES_INVALID_TOKEN:
+                    source, target, key = receipt_rings[aux], ring, "complete_rejected_explicit_vs_auto"
+                else:
+                    continue
+                if explicit(source) != explicit(target):
+                    counts[key] += 1
+                    if source % 2 == target % 2:
+                        directions[key].add(explicit(source))
+            handle_tables: list[int] = []
+            for step in slot_trace:
+                op, table, aux, ok = (step[k] for k in ("op", "t", "aux", "exp_ok"))
+                if op == prop.SLOT_OP_ALLOC and ok:
+                    handle_tables.append(table)
+                if op in (prop.SLOT_OP_LOOKUP_META, prop.SLOT_OP_FREE) and not ok:
+                    source = handle_tables[aux]
+                    key = "lookup_rejected_explicit_vs_auto" if op == prop.SLOT_OP_LOOKUP_META else "free_rejected_explicit_vs_auto"
+                    if explicit(source) != explicit(table):
+                        counts[key] += 1
+                        if source % 2 == table % 2:
+                            directions[key].add(explicit(source))
+            for key, count in counts.items():
+                self.assertEqual(count, (gpu_stats | slot_stats)[key], (seed, key))
+        # Every operation class has matching local ring/owner IDs across both
+        # explicit->automatic and automatic->explicit domain directions.
+        self.assertEqual(directions, {key: {False, True} for key in directions})
+
     def test_summary_distinguishes_cached_and_invalid_counts(self) -> None:
         self.assertEqual(prop.parse_kova_test_counts('4 tests: 4 passed, 0 failed\n'), (4, 4, 0, 0))
         self.assertEqual(prop.parse_kova_test_counts('4 tests: 4 passed, 0 failed, 3 cached\n'), (4, 4, 0, 3))
@@ -108,6 +156,8 @@ class DomainPropertyHarnessTests(unittest.TestCase):
             self.assertEqual(receipt["errors"][0]["code"], "PROPERTY_TEST_TIMEOUT")
             self.assertEqual(receipt["summary"]["validated_oracle_steps"], 40)
             self.assertEqual(receipt["summary"]["unvalidated_oracle_steps"], 40)
+            self.assertIsNone(receipt["summary"]["domain_id_collisions"])
+            self.assertEqual(receipt["summary"]["operation_breakdown_scope"], "planned_trace_per_mode")
             time.sleep(1.2)
             self.assertFalse((root / "late").exists())
 
@@ -174,6 +224,11 @@ class DomainPropertyHarnessTests(unittest.TestCase):
         self.assertEqual(receipt["summary"]["planned_total_oracle_steps"], 80)
         self.assertEqual(receipt["summary"]["validated_oracle_steps"], 80)
         self.assertEqual(receipt["summary"]["total_oracle_checked_steps"], 80)
+        self.assertEqual(receipt["summary"]["domain_id_collisions"], 0)
+        self.assertEqual(receipt["summary"]["explicit_allocators_per_seed"], 2)
+        self.assertEqual(receipt["summary"]["auto_allocators_per_seed"], 4)
+        self.assertEqual(receipt["scope"]["allocation"], "mixed_explicit_automatic")
+        self.assertEqual(receipt["scope"]["domain_id_uniqueness"], "per_library_sampled_allocators")
         for check in receipt["checks"]:
             self.assertIn("--no-cache", check["cmd"])
             self.assertEqual(check["tests_cached"], 0)
@@ -201,6 +256,7 @@ class DomainPropertyHarnessTests(unittest.TestCase):
         self.assertEqual(receipt["summary"]["validated_oracle_steps"], 0)
         self.assertEqual(receipt["summary"]["total_oracle_checked_steps"], 0)
         self.assertEqual(receipt["summary"]["cached_oracle_steps"], 0)
+        self.assertIsNone(receipt["summary"]["domain_id_collisions"])
 
 
 if __name__ == "__main__":

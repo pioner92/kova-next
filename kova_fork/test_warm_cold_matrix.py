@@ -31,6 +31,8 @@ class InventoryTests(unittest.TestCase):
         for inventory in matrix.CASE_VALIDATIONS.values():
             self.assertTrue(inventory)
             self.assertEqual(len(inventory), len(set(inventory)))
+        self.assertEqual([len(ids) for ids in matrix.CASE_VALIDATIONS.values()],
+                         [4, 5, 4, 15, 7, 6, 10, 9, 19, 13])
 
     def test_exact_complete_inventory_passes(self):
         matrix.validate_case_inventory(self.case_id, self.validations, self.steps)
@@ -85,6 +87,71 @@ class InventoryTests(unittest.TestCase):
         changed[-1]["cold_artifact_sha256"] = None
         with self.assertRaisesRegex(matrix.MatrixCheckError, "missing executable digest"):
             matrix.validate_case_report({**report, "steps": changed})
+
+
+class ArchiveMutationTests(unittest.TestCase):
+    def run_case(self, case_id, fn):
+        # Observe the actual Python scenario orchestration. Native integration
+        # independently establishes emitted binaries and outputs.
+        h = Mock(spec=matrix.MatrixHarness)
+        response_inputs = []
+
+        def warm_run(pkg, cache, *, extra_env):
+            binary = pkg / "kova-out/release" / pkg.name
+            matrix.write_executable(binary, "fixture")
+            cc = extra_env.get("CC", "")
+            if cc.startswith("clang @"):
+                response_inputs.append((dict(extra_env), Path(cc.removeprefix("clang @")).read_bytes()))
+            return matrix.CmdResult([], 0, "", "", 1)
+
+        def diff(tracker, *, step_name, expected_stdout, expected_rc, **_):
+            tracker.record_step(matrix.StepRecord(
+                step_name, 1, 1, expected_rc, expected_rc, expected_stdout, expected_stdout,
+            ))
+            return expected_rc, expected_stdout
+
+        h.build_warm.side_effect = warm_run
+        h.build_cold.return_value = matrix.CmdResult([], 0, "", "", 1)
+        h.must_run.return_value = matrix.CmdResult([], 0, "", "", 1)
+        h.make_static_archive.side_effect = lambda archive, _objs: matrix.write_text(archive, "fixture")
+        h.diff_step.side_effect = diff
+        h.track_noop.side_effect = lambda tracker, name, *_args, **_kw: tracker.record_aux(name)
+        h.count_v3_stamps.return_value = 0
+        h.require_no_stamps.side_effect = lambda *args: matrix.MatrixHarness.require_no_stamps(h, *args)
+        tracker = matrix.CaseTracker(case_id, "test", "test")
+        fn(h, tracker)
+        matrix.validate_case_inventory(tracker.id, tracker.validations, [s.to_dict() for s in tracker.steps])
+        return h, tracker, response_inputs
+
+    def test_mixed_archive_exercises_both_lto_modes(self):
+        h, tracker, _ = self.run_case("M05_mixed_c_objc_archive_lazy_c", matrix.case_m05_mixed_c_objc_archive_lazy_c)
+        self.assertEqual([call.kwargs["extra_flags"] for call in h.clang_compile_obj.call_args_list[-6:]],
+                         [["-flto"]] * 3 + [["-flto=thin"]] * 3)
+        self.assertEqual([s.warm_stdout for s in tracker.steps[-2:]],
+                         ["M05_FLTO[M3]:42:5678\n", "M05_THIN[M3]:42:5678\n"])
+
+    def test_direct_archive_is_uncacheable_and_native_flags_retained(self):
+        h, tracker, _ = self.run_case("M06_unrelated_objc_archive_isolation", matrix.case_m06_unrelated_objc_archive_isolation)
+        envs = [call.kwargs["extra_env"] for call in h.build_warm.call_args_list]
+        self.assertEqual(envs[:3], [envs[0]] * 3)
+        self.assertIn("-Wl,", envs[0]["CC"])
+        self.assertEqual([env["CC"] for env in envs[-2:]], ["clang -Wl,-ObjC", "clang -Wl,-all_load"])
+        self.assertEqual(tracker.validations[1], {"id": "aux:baseline_direct_archive_no_stamp", "ok": True,
+                                                  "details": {"stamp_count": 0}})
+        h.track_noop.assert_not_called()
+        self.assertEqual([s.warm_stdout for s in tracker.steps],
+                         ["17:116:366\n", "29:219:366\n", "29:219:377\n", "29:219:388\n", "29:219:388\n"])
+
+    def test_response_file_mutates_only_contents_and_retains_native_oracle(self):
+        h, tracker, inputs = self.run_case("M07_split_and_joined_linker_flags_dylib_first",
+                                           matrix.case_m07_split_and_joined_linker_flags_dylib_first)
+        self.assertEqual(len(inputs), 2)
+        self.assertEqual(inputs[0][0], inputs[1][0])
+        self.assertEqual(inputs[0][1].splitlines(), list(reversed(inputs[1][1].splitlines())))
+        self.assertNotEqual(inputs[0][1], inputs[1][1])
+        self.assertEqual([s.warm_stdout for s in tracker.steps[-2:]], ["17\n", "200\n"])
+        self.assertEqual([call.kwargs["cc_str"] for call in h.link_native_clang_ref.call_args_list[-2:]],
+                         [inputs[0][0]["CC"]] * 2)
 
 
 class WrapperMutationTests(unittest.TestCase):

@@ -344,25 +344,42 @@ def inspect_git_worktree_state(repo: Path) -> dict[str, Any]:
     }
 
 
-def snapshot_git_revision(repo: Path, rev: str, dest: Path) -> str:
-    """Create an immutable snapshot of git commit `rev` in `dest` using `git archive`."""
-    full_sha = subprocess.run(
+def resolve_git_commit_sha(repo: Path, rev: str) -> str:
+    """Resolve `rev` once to an immutable 40-char lowercase hex commit SHA."""
+    p = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", f"{rev}^{{commit}}"],
         capture_output=True,
         text=True,
-        check=True,
-    ).stdout.strip()
+    )
+    sha = p.stdout.strip().lower()
+    if p.returncode != 0 or not re.match(r"^[0-9a-f]{40}$", sha):
+        raise RuntimeError(
+            f"failed to resolve git commit revision {rev!r} in {repo}: {p.stderr.strip()}"
+        )
+    return sha
+
+
+def snapshot_git_revision_with_digest(repo: Path, rev: str, dest: Path) -> tuple[str, str]:
+    """Create an immutable snapshot of git commit `rev` in `dest` and return `(full_sha, archive_sha256)`."""
+    full_sha = resolve_git_commit_sha(repo, rev)
     archive_bytes = subprocess.run(
         ["git", "-C", str(repo), "archive", "--format=tar", full_sha],
         capture_output=True,
         check=True,
     ).stdout
+    archive_sha256 = sha256_bytes(archive_bytes)
     dest.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
         try:
             tf.extractall(path=dest, filter="data")
         except TypeError:
             tf.extractall(path=dest)
+    return full_sha, archive_sha256
+
+
+def snapshot_git_revision(repo: Path, rev: str, dest: Path) -> str:
+    """Create an immutable snapshot of git commit `rev` in `dest` using `git archive`."""
+    full_sha, _archive_sha256 = snapshot_git_revision_with_digest(repo, rev, dest)
     return full_sha
 
 
@@ -372,6 +389,9 @@ def prepare_ab_snapshots(
     rev_a: str,
     rev_b: str,
     allow_dirty: bool,
+    *,
+    rev_a_input: str | None = None,
+    rev_b_input: str | None = None,
 ) -> dict[str, Any]:
     """Snapshot Side A and Side B cleanly from immutable git revisions (rejecting dirty B by default)."""
     wt_state = inspect_git_worktree_state(repo)
@@ -382,18 +402,29 @@ def prepare_ab_snapshots(
             f"dirty path(s): {preview}). Commit/stash changes or explicitly pass --allow-dirty."
         )
 
+    # Resolve both refs ONCE up-front to immutable 40-char commit SHAs (R7-06).
+    resolved_rev_a = resolve_git_commit_sha(repo, rev_a)
+    resolved_rev_b = resolve_git_commit_sha(repo, rev_b)
+
     repo_a = ab_root / "repo_A"
     repo_b = ab_root / "repo_B"
-    rev_a_full = snapshot_git_revision(repo, rev_a, repo_a)
+    rev_a_full, rev_a_archive_sha256 = snapshot_git_revision_with_digest(repo, resolved_rev_a, repo_a)
+    if rev_a_full != resolved_rev_a:
+        raise RuntimeError(
+            f"Side A snapshot SHA mismatch: resolved={resolved_rev_a} snapshotted={rev_a_full}"
+        )
+    snapshot_a_tree_sha256 = hash_directory_tree(repo_a)
 
     if wt_state["dirty"]:
-        rev_b_full = wt_state["head_rev"]
+        rev_b_full = wt_state["head_rev"].lower()
+        rev_b_archive_sha256: str | None = None
         shutil.copytree(
             repo,
             repo_b,
             symlinks=True,
             ignore=shutil.ignore_patterns(".git", "kova-out", "target", "__pycache__"),
         )
+        snapshot_b_tree_sha256 = hash_directory_tree(repo_b)
         diff_a_to_b_bytes = subprocess.run(
             ["git", "-C", str(repo), "diff", rev_a_full],
             capture_output=True,
@@ -404,7 +435,14 @@ def prepare_ab_snapshots(
         )
         rev_b_mode = "dirty_worktree_snapshot"
     else:
-        rev_b_full = snapshot_git_revision(repo, rev_b, repo_b)
+        rev_b_full, rev_b_archive_sha256 = snapshot_git_revision_with_digest(
+            repo, resolved_rev_b, repo_b
+        )
+        if rev_b_full != resolved_rev_b:
+            raise RuntimeError(
+                f"Side B snapshot SHA mismatch: resolved={resolved_rev_b} snapshotted={rev_b_full}"
+            )
+        snapshot_b_tree_sha256 = hash_directory_tree(repo_b)
         diff_a_to_b_bytes = subprocess.run(
             ["git", "-C", str(repo), "diff", rev_a_full, rev_b_full],
             capture_output=True,
@@ -413,18 +451,36 @@ def prepare_ab_snapshots(
         diff_a_to_b_sha256 = sha256_bytes(diff_a_to_b_bytes)
         rev_b_mode = "immutable_git_archive"
 
+    snapshot_provenance = {
+        "rev_A": rev_a_full,
+        "rev_B": rev_b_full,
+        "rev_A_archive_sha256": rev_a_archive_sha256,
+        "rev_B_archive_sha256": rev_b_archive_sha256,
+        "snapshot_A_tree_sha256": snapshot_a_tree_sha256,
+        "snapshot_B_tree_sha256": snapshot_b_tree_sha256,
+        "rev_B_mode": rev_b_mode,
+        "dirty": wt_state["dirty"],
+        "dirty_diff_sha256": wt_state["dirty_diff_sha256"],
+        "diff_A_to_B_sha256": diff_a_to_b_sha256,
+    }
+
     return {
         "repo_a": repo_a,
         "repo_b": repo_b,
-        "rev_a_input": rev_a,
+        "rev_a_input": rev_a_input if rev_a_input is not None else rev_a,
         "rev_a_full": rev_a_full,
-        "rev_b_input": rev_b,
+        "rev_a_archive_sha256": rev_a_archive_sha256,
+        "snapshot_a_tree_sha256": snapshot_a_tree_sha256,
+        "rev_b_input": rev_b_input if rev_b_input is not None else rev_b,
         "rev_b_full": rev_b_full,
         "rev_b_mode": rev_b_mode,
+        "rev_b_archive_sha256": rev_b_archive_sha256,
+        "snapshot_b_tree_sha256": snapshot_b_tree_sha256,
         "dirty": wt_state["dirty"],
         "dirty_diff_sha256": wt_state["dirty_diff_sha256"],
         "dirty_status_count": len(wt_state["status_lines"]),
         "diff_a_to_b_sha256": diff_a_to_b_sha256,
+        "snapshot_provenance": snapshot_provenance,
     }
 
 
@@ -701,12 +757,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(f"=== Workspace: {ab_root} ===", flush=True)
         try:
+            resolved_rev_a = resolve_git_commit_sha(repo_root, args.rev_a)
+            resolved_rev_b = resolve_git_commit_sha(repo_root, args.rev_b)
             snaps = prepare_ab_snapshots(
                 repo=repo_root,
                 ab_root=ab_root,
-                rev_a=args.rev_a,
-                rev_b=args.rev_b,
+                rev_a=resolved_rev_a,
+                rev_b=resolved_rev_b,
                 allow_dirty=args.allow_dirty,
+                rev_a_input=args.rev_a,
+                rev_b_input=args.rev_b,
             )
         except RuntimeError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
@@ -1176,6 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
                 "total_wall_ms": summarize([w["total_wall_ms"] for w in waves]),
                 "worker_p50_ms": summarize([w["worker_p50_ms"] for w in waves]),
                 "worker_p95_ms": summarize([w["worker_p95_ms"] for w in waves]),
+                "worker_max_ms": summarize([max(w["worker_latencies"]) for w in waves]),
                 "peak_concurrent_rss_mib": summarize([w["peak_concurrent_rss_mib"] for w in waves]),
                 "peak_concurrent_cpu_pct": summarize([w["peak_concurrent_cpu_pct"] for w in waves]),
                 "solver_runs_median": int(statistics.median([w["solver_runs_total"] for w in waves])),
@@ -1302,6 +1363,16 @@ def main(argv: list[str] | None = None) -> int:
                 "dirty_diff_sha256": snaps["dirty_diff_sha256"],
                 "dirty_status_count": snaps["dirty_status_count"],
                 "diff_A_to_B_sha256": snaps["diff_a_to_b_sha256"],
+                "snapshot_provenance": snaps["snapshot_provenance"],
+                "expected_reps": {
+                    "suite0_kprove_cold_build": 5,
+                    "suite1_regular_builds_tests": 5,
+                    "suite2_incremental_verify": 7,
+                    "suite3_parallel_8_worktrees": 3,
+                    "suite4_cold_startup": 15,
+                    "suite4_aq_pilot_full_workload": 5,
+                    "suite4_runtime_benchmarks": 7,
+                },
                 "kova_version": kova_ver,
                 "kova_bin_path": kova_bin_path,
                 "kova_bin_sha256": kova_bin_sha256,

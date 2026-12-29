@@ -15,10 +15,10 @@ Three-way conformance verification (in isolated auto-cleaned temp dirs):
      oracle-validated true properties (must be PROVED) AND oracle-witnessed false properties
      (concrete counterexamples verified by Python oracle first; must be REFUTED, never PROVED)
      spanning R1-01, R1-03, R3-01, R3-02, R4-03, R6-03 constants, and checked integers.
-  3. kprove --emit-tests Conformance (R6-03): emits property tests for all float constants
-     (MAX, MIN, MIN_POSITIVE, EPSILON, INF, NEG_INF, NAN) and predicates (.is_finite(),
-     .is_nan(), .is_infinite()), asserts 0 silent drops, and runs generated .test.kova under
-     BOTH `kova test --sanitize` AND `kova test --release`.
+  3. kprove --emit-tests Conformance (R6-03, R7-05, R8-06): checks scalar and optional
+     IEEE float contracts, hygienic collision-free float helpers, exact emitted source-function
+     inventory, and a negative property witness. All generated tests run fresh under BOTH
+     `kova test --sanitize` AND `kova test --release`.
 
 Optional `--verify-historical` mode builds archived historical revisions (e.g. 0cecc36 and
 567e93a via `git archive` into isolated temp dirs) to empirically prove the oracle catches
@@ -2930,7 +2930,7 @@ def run_kprove_smt_leg(
 
 
 # ==============================================================================
-# 6. Leg 3: kprove --emit-tests Conformance (R6-03)
+# 6. Leg 3: kprove --emit-tests Conformance (R6-03, R7-05, R8-06)
 # ==============================================================================
 
 R6_03_FLOAT_CONTRACTS = """\
@@ -3054,15 +3054,147 @@ def r6_03_native_compile_diagnostics(
     return diagnostics
 
 
+R7_05_OPT_FLOAT_CONTRACTS = """\
+//@ ensures result == null || result == f64.MAX
+pub fn ret_opt_f64_max(flag: bool) ?f64 {
+    if flag {
+        return f64.MAX
+    }
+    return null
+}
+
+//@ ensures result == f64.MAX
+pub fn always_some_f64_max() ?f64 {
+    return f64.MAX
+}
+
+//@ ensures result == f32.MAX
+pub fn always_some_f32_max() ?f32 {
+    return f32.MAX
+}
+
+//@ ensures result == null || result.is_finite()
+pub fn ret_opt_f64_finite(flag: bool) ?f64 {
+    if flag {
+        return 1.5
+    }
+    return null
+}
+
+//@ ensures result == null || result.is_finite()
+pub fn ret_opt_f32_finite(flag: bool) ?f32 {
+    if flag {
+        return 1.5
+    }
+    return null
+}
+
+//@ ensures result == null || result != result
+pub fn ret_opt_f64_nan_ne_self(flag: bool) ?f64 {
+    if flag {
+        return f64.NAN
+    }
+    return null
+}
+
+//@ requires x != null && x == f64.MAX
+//@ ensures result == f64.MAX && result == x
+pub fn take_opt_f64_max(x: ?f64) ?f64 {
+    return x
+}
+
+//@ requires x != null && x.is_finite()
+//@ ensures result != null && result.is_finite() && result == x
+pub fn id_opt_f64_finite(x: ?f64) ?f64 {
+    return x
+}
+
+//@ requires x != null && x.is_nan()
+//@ ensures result != null && result.is_nan() && result != result
+pub fn id_opt_f64_nan(x: ?f64) ?f64 {
+    return x
+}
+
+//@ requires x != null && x.is_infinite()
+//@ ensures result != null && result.is_infinite() && result == x
+pub fn id_opt_f64_inf(x: ?f64) ?f64 {
+    return x
+}
+
+//@ requires x == null
+//@ ensures result == null && result == x && !(result != x)
+pub fn id_opt_f64_null(x: ?f64) ?f64 {
+    return x
+}
+"""
+R7_05_EXPECTED_FN_COUNT = 11
+
+R8_06_HYGIENIC_CONTRACTS = """\
+//@ ensures result == (a == b)
+pub fn kprove_feq(a: u64, b: u64) bool {
+    return a == b
+}
+
+//@ ensures result == (a != b)
+pub fn kprove_fne(a: u64, b: u64) bool {
+    return a != b
+}
+
+//@ ensures result == (a == b)
+pub fn __kprove_gen_feq(a: u64, b: u64) bool {
+    return a == b
+}
+
+//@ ensures result == kprove_feq(a, b) && result == __kprove_gen_feq(a, b)
+pub fn call_user_feq(a: u64, b: u64) bool {
+    return kprove_feq(a, b)
+}
+
+//@ requires x.is_finite()
+//@ ensures result == x && result.is_finite()
+pub fn mixed_float_cmp(x: f64) f64 {
+    return x
+}
+"""
+R8_06_EXPECTED_FN_COUNT = 5
+
+
+def _ieee_opt_eq(a: Optional[IEEEFloat], b: Optional[IEEEFloat]) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return ieee_cmp(a, b, "==")
+
+
+def _ieee_opt_ne(a: Optional[IEEEFloat], b: Optional[IEEEFloat]) -> bool:
+    if a is None or b is None:
+        return (a is None) != (b is None)
+    return ieee_cmp(a, b, "!=")
+
+
 def run_emit_tests_leg(
     kprove_bin: Path,
     kova_bin: str,
     seed: int,
     timeout_sec: int,
     inject_mismatch: Optional[str] = None,
+    *,
+    src_code: str = R6_03_FLOAT_CONTRACTS,
+    expected_fn_count: int = R6_03_EXPECTED_FN_COUNT,
+    defect_tag: str = "R6-03",
+    file_stem: str = "float_consts",
+    run_smt: bool = True,
+    witness_meta: Optional[dict[str, Any]] = None,
+    extra_code_check: Optional[Callable[[str], tuple[bool, str]]] = None,
 ) -> tuple[list[OracleCaseResult], dict[str, Any]]:
     t0 = time.monotonic()
     cases: list[OracleCaseResult] = []
+
+    expected_functions = re.findall(r"^pub fn (\w+)\(", src_code, re.MULTILINE)
+    if len(expected_functions) != expected_fn_count or len(set(expected_functions)) != expected_fn_count:
+        raise ValueError(f"{defect_tag} source-function inventory differs from fixed count {expected_fn_count}")
+    expected_test_names = ["kprove_diff_generators_sanity"] + [f"kprove_diff_{name}" for name in expected_functions]
+    case_prefix = f"emit_tests:{defect_tag}"
+    witness_meta = witness_meta or {"constants": ["MAX", "MIN", "MIN_POSITIVE", "EPSILON", "INF", "NEG_INF", "NAN"]}
 
     # Oracle independently verifies the mathematical ordering in R6_03_FLOAT_CONTRACTS
     assert Fraction(0) < decode_ieee(BINARY64, F64_MIN_POSITIVE_BITS).exact < decode_ieee(BINARY64, F64_EPSILON_BITS).exact < Fraction(1)
@@ -3077,7 +3209,7 @@ def run_emit_tests_leg(
     rel_rc = -1
     san_passed: Optional[int] = None
     rel_passed: Optional[int] = None
-    smt_rc = -1
+    smt_rc = -1 if run_smt else None
     generated_sha256: Optional[str] = None
     invalid_native_tokens: set[str] = set()
     emitter_inventory: Optional[dict[str, int]] = None
@@ -3085,47 +3217,47 @@ def run_emit_tests_leg(
     generated_test_names: list[str] = []
     execution_by_mode: dict[str, dict[str, Any]] = {}
 
-    with tempfile.TemporaryDirectory(prefix="kprove_oracle_emit_") as td:
+    with tempfile.TemporaryDirectory(prefix=f"kprove_oracle_emit_{file_stem}_") as td:
         root = Path(td)
         (root / "src").mkdir()
-        (root / "kova.toml").write_text('name = "oracle_emit_r6_03"\nversion = "0.1.0"\n', encoding="utf-8")
-        src_path = root / "src" / "float_consts.kova"
-        out_test_path = root / "src" / "float_consts_prop.test.kova"
-        src_path.write_text(R6_03_FLOAT_CONTRACTS, encoding="utf-8")
+        (root / "kova.toml").write_text(f'name = "oracle_emit_{file_stem}"\nversion = "0.1.0"\n', encoding="utf-8")
+        src_path = root / "src" / f"{file_stem}.kova"
+        out_test_path = root / "src" / f"{file_stem}_prop.test.kova"
+        src_path.write_text(src_code, encoding="utf-8")
 
-        # Sub-check 1: SMT verify the full R6-03 float-constant contract suite under Z3 + cvc5
-        smt_rc, smt_out, smt_err, _ = run_cmd(
-            [str(kprove_bin), "--json", "--solver=both", "--no-cache", f"--timeout={timeout_sec}", str(src_path)],
-            timeout=max(30.0, float(timeout_sec) * 6.0),
-        )
-        smt_proved_n = 0
-        smt_ok = False
-        try:
-            smt_json = json.loads(smt_out.strip())
-            smt_proved_n = int(smt_json.get("summary", {}).get("smt_proved", 0))
-            expected_functions = set(R6_03_FUNCTION_NAMES)
-            smt_rows, smt_group_errors = parse_smt_group_receipt(smt_rc, smt_out, smt_err, expected_functions)
-            smt_ok = (
-                smt_rc == 0 and smt_proved_n == R6_03_EXPECTED_FN_COUNT
-                and len(expected_functions) == R6_03_EXPECTED_FN_COUNT and not smt_group_errors
-                and all(row.get("status") == "proved" and row.get("vc_kind") == "ok" for row in smt_rows.values())
+        if run_smt:
+            # Sub-check 1: SMT verify the full R6-03 float-constant contract suite under Z3 + cvc5
+            smt_rc, smt_out, smt_err, _ = run_cmd(
+                [str(kprove_bin), "--json", "--solver=both", "--no-cache", f"--timeout={timeout_sec}", str(src_path)],
+                timeout=max(30.0, float(timeout_sec) * 6.0),
             )
-        except Exception:
+            smt_proved_n = 0
             smt_ok = False
+            try:
+                smt_json = json.loads(smt_out.strip())
+                smt_proved_n = int(smt_json.get("summary", {}).get("smt_proved", 0))
+                smt_rows, smt_group_errors = parse_smt_group_receipt(smt_rc, smt_out, smt_err, set(expected_functions))
+                smt_ok = (
+                    smt_rc == 0 and smt_proved_n == expected_fn_count
+                    and len(expected_functions) == expected_fn_count and not smt_group_errors
+                    and all(row.get("status") == "proved" and row.get("vc_kind") == "ok" for row in smt_rows.values())
+                )
+            except Exception:
+                smt_ok = False
 
-        cases.append(
-            OracleCaseResult(
-                id="emit_tests:R6-03:smt_full_float_constants",
-                leg="emit_tests",
-                defect_tag="R6-03",
-                kind="true_property",
-                expected=f"PROVED ({R6_03_EXPECTED_FN_COUNT}/{R6_03_EXPECTED_FN_COUNT})",
-                actual=f"rc={smt_rc}, smt_proved={smt_proved_n}",
-                status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(smt_rc) else ("PASS" if smt_ok else "FAIL"),
-                oracle_witness={"constants": ["MAX", "MIN", "MIN_POSITIVE", "EPSILON", "INF", "NEG_INF", "NAN"]},
-                detail="" if smt_ok else (smt_out + smt_err).strip()[:400],
+            cases.append(
+                OracleCaseResult(
+                    id=f"{case_prefix}:smt_full_float_constants" if defect_tag == "R6-03" else f"{case_prefix}:smt_proved",
+                    leg="emit_tests",
+                    defect_tag=defect_tag,
+                    kind="true_property",
+                    expected=f"PROVED ({expected_fn_count}/{expected_fn_count})",
+                    actual=f"rc={smt_rc}, smt_proved={smt_proved_n}",
+                    status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(smt_rc) else ("PASS" if smt_ok else "FAIL"),
+                    oracle_witness=witness_meta,
+                    detail="" if smt_ok else (smt_out + smt_err).strip()[:400],
+                )
             )
-        )
 
         # Sub-check 2: Run --emit-tests and assert 0 silent drops
         emit_rc, emit_out, emit_err, _ = run_cmd(
@@ -3148,10 +3280,11 @@ def run_emit_tests_leg(
             skipped_fns = int(ej.get("skipped_fns", -1))
             emit_ok = (
                 emit_rc == 0
-                and ej.get("status") == "ok"
-                and type(ej.get("translated_assertions")) is int
-                and generated == R6_03_EXPECTED_FN_COUNT
-                and translated == R6_03_EXPECTED_FN_COUNT
+                and ej.get("mode") == "emit_tests" and ej.get("status") == "ok"
+                and ej.get("exit_code") == emit_rc
+                and all(type(ej.get(key)) is int for key in ("generated", "translated_assertions", "untranslated_assertions", "skipped_fns"))
+                and generated == expected_fn_count
+                and translated == expected_fn_count
                 and untranslated == 0
                 and skipped_fns == 0
                 and out_test_path.exists()
@@ -3173,9 +3306,14 @@ def run_emit_tests_leg(
             generated_source = out_test_path.read_text(encoding="utf-8")
             generated_test_names = re.findall(r'^test "([^"\n]+)"', generated_source, re.MULTILINE)
             invalid_native_tokens = set(R6_03_BAD_NATIVE_TOKEN.findall(generated_source))
-            if not exact_test_inventory(generated_test_names, R6_03_EXPECTED_TEST_NAMES):
+            if not exact_test_inventory(generated_test_names, expected_test_names):
                 emit_ok = False
                 emit_detail += "; emitted test names differ from source inventory"
+            if extra_code_check is not None:
+                code_ok, code_note = extra_code_check(generated_source)
+                if not code_ok:
+                    emit_ok = False
+                    emit_detail += "; " + code_note
             if invalid_native_tokens:
                 emit_ok = False
                 emit_detail += "; unsupported native float constants in generated source: " + ", ".join(sorted(invalid_native_tokens))
@@ -3186,20 +3324,20 @@ def run_emit_tests_leg(
 
         cases.append(
             OracleCaseResult(
-                id="emit_tests:R6-03:zero_silent_drops",
+                id=f"{case_prefix}:zero_silent_drops",
                 leg="emit_tests",
-                defect_tag="R6-03",
+                defect_tag=defect_tag,
                 kind="emit_tests",
-                expected=f"rc=0, generated=translated={R6_03_EXPECTED_FN_COUNT}, untranslated=0, skipped_fns=0, valid native constant spellings",
+                expected=f"rc=0, generated=translated={expected_fn_count}, untranslated=0, skipped_fns=0, valid native constant spellings",
                 actual=f"rc={emit_rc}, generated={generated}, untranslated={untranslated}, skipped_fns={skipped_fns}",
                 status="INFRASTRUCTURE_ERROR" if is_infrastructure_rc(emit_rc) else ("PASS" if emit_ok else "FAIL"),
-                oracle_witness={"seed": seed, "expected_fn_count": R6_03_EXPECTED_FN_COUNT, "generated_sha256": generated_sha256, "invalid_native_tokens": sorted(invalid_native_tokens)},
+                oracle_witness={"seed": seed, "expected_fn_count": expected_fn_count, "generated_sha256": generated_sha256, "invalid_native_tokens": sorted(invalid_native_tokens), **witness_meta},
                 detail=emit_detail,
             )
         )
 
         # Sub-check 3 & 4: Compile & execute generated .test.kova under --sanitize AND --release
-        expected_min_tests = R6_03_EXPECTED_FN_COUNT + 1  # +1 for the built-in sampler sanity test
+        expected_min_tests = expected_fn_count + 1  # +1 for the built-in sampler sanity test
         if out_test_path.exists() and out_test_path.stat().st_size > 0:
             san_rc, san_out, san_err, _ = run_cmd([kova_bin, "test", "--sanitize", "--no-cache"], cwd=root, timeout=120.0)
             rel_rc, rel_out, rel_err, _ = run_cmd([kova_bin, "test", "--release", "--no-cache"], cwd=root, timeout=120.0)
@@ -3224,18 +3362,18 @@ def run_emit_tests_leg(
                 and p_n is not None
                 and p_n == expected_min_tests
                 and f_n == 0
-                and len(R6_03_EXPECTED_TEST_NAMES) == expected_min_tests
-                and exact_test_inventory(generated_test_names, R6_03_EXPECTED_TEST_NAMES)
-                and kova_fresh_inventory_ok(execution_by_mode[mode], R6_03_EXPECTED_TEST_NAMES)
+                and len(expected_test_names) == expected_min_tests
+                and exact_test_inventory(generated_test_names, expected_test_names)
+                and kova_fresh_inventory_ok(execution_by_mode[mode], expected_test_names)
             )
             historical_r6_03_diagnostics[mode] = r6_03_native_compile_diagnostics(
                 rc, comb, out_test_path.name, invalid_native_tokens
             )
             cases.append(
                 OracleCaseResult(
-                    id=f"emit_tests:R6-03:kova_test_{mode}",
+                    id=f"{case_prefix}:kova_test_{mode}",
                     leg="emit_tests",
-                    defect_tag="R6-03",
+                    defect_tag=defect_tag,
                     kind="emit_tests",
                     expected=f"rc=0, {expected_min_tests} passed, 0 failed",
                     actual=f"rc={rc}, passed={p_n}, failed={f_n}",
@@ -3247,9 +3385,10 @@ def run_emit_tests_leg(
 
     dt_ms = int((time.monotonic() - t0) * 1000)
     summary = {
-        **summarize_case_execution(cases, 4),
+        **summarize_case_execution(cases, 4 if run_smt else 3),
         "smt_rc": smt_rc,
-        "emit_source_sha256": hashlib.sha256(R6_03_FLOAT_CONTRACTS.encode("utf-8")).hexdigest(),
+        "smt_required": run_smt,
+        "emit_source_sha256": hashlib.sha256(src_code.encode("utf-8")).hexdigest(),
         "emit_rc": emit_rc,
         "generated": generated,
         "translated_assertions": translated,
@@ -3260,7 +3399,7 @@ def run_emit_tests_leg(
         "sanitize_passed": san_passed,
         "release_passed": rel_passed,
         "generated_sha256": generated_sha256,
-        "expected_generated_test_names": R6_03_EXPECTED_TEST_NAMES,
+        "expected_generated_test_names": expected_test_names,
         "generated_test_names": generated_test_names,
         "native_execution": execution_by_mode,
         "invalid_native_tokens": sorted(invalid_native_tokens),
@@ -3364,22 +3503,95 @@ def run_negative_emit_tests_leg(
     }
 
 
+def _check_r7_05_code(code: str) -> tuple[bool, str]:
+    for bad_tok in (".is_finite(", ".is_nan(", ".is_infinite("):
+        if bad_tok in code:
+            return False, f"raw float method {bad_tok} leaked in optional-float generated test"
+    for req_tok in ("__kprove_gen_opt_feq", "__kprove_gen_opt_is_finite", "__kprove_gen_opt_is_nan", "__kprove_gen_opt_is_inf"):
+        if req_tok not in code:
+            return False, f"missing expected optional-float helper {req_tok}"
+    return True, "ok"
+
+def _check_r8_06_code(code: str) -> tuple[bool, str]:
+    if "fn kprove_feq<" in code:
+        return False, "legacy non-hygienic helper kprove_feq collided with user function"
+    if "fn __kprove_gen_feq_1<" not in code:
+        return False, "expected collision-avoiding suffixed helper __kprove_gen_feq_1"
+    return True, "ok"
+
+
 def run_emit_tests_conformance_leg(
     kprove_bin: Path, kova_bin: str, seed: int, timeout_sec: int, inject_mismatch: Optional[str]
 ) -> tuple[list[OracleCaseResult], dict[str, Any]]:
-    # Keep historical replay on the four original observations; only current
-    # assurance additionally requires the three assertion-enforcement checks.
-    positive, pos = run_independent_leg("emit_tests_positive", 4, run_emit_tests_leg, kprove_bin, kova_bin, seed, timeout_sec, inject_mismatch)
-    negative, neg = run_independent_leg("emit_tests_negative", 3, run_negative_emit_tests_leg, kprove_bin, kova_bin, seed)
-    cases = positive + negative
+    # Keep historical replay on the four R6 observations only. Current assurance
+    # requires three positive subsuites plus the negative assertion-enforcement suite.
+    t0 = time.monotonic()
+    def run_r7():
+        f64_max = decode_ieee(BINARY64, F64_MAX_BITS)
+        f64_nan = decode_ieee(BINARY64, F64_QNAN_BITS)
+        f64_inf = decode_ieee(BINARY64, F64_INF_BITS)
+        assert _ieee_opt_eq(None, None) and not _ieee_opt_eq(None, f64_max)
+        assert _ieee_opt_eq(f64_max, f64_max) and not _ieee_opt_eq(f64_nan, f64_nan)
+        assert _ieee_opt_ne(f64_nan, f64_nan) and not _ieee_opt_ne(None, None)
+        assert f64_max.is_finite and f64_nan.is_nan and f64_inf.is_infinite
+        return run_emit_tests_leg(
+            kprove_bin, kova_bin, seed, timeout_sec,
+            src_code=R7_05_OPT_FLOAT_CONTRACTS, expected_fn_count=R7_05_EXPECTED_FN_COUNT,
+            defect_tag="R7-05", file_stem="opt_floats",
+            witness_meta={"opt_null_eq_null": True, "opt_null_eq_max": False,
+                          "opt_nan_eq_nan": False, "opt_nan_ne_nan": True,
+                          "predicates": ["is_finite", "is_nan", "is_infinite"]},
+            extra_code_check=_check_r7_05_code,
+        )
+
+    def run_r8():
+        return run_emit_tests_leg(
+            kprove_bin, kova_bin, seed, timeout_sec,
+            src_code=R8_06_HYGIENIC_CONTRACTS, expected_fn_count=R8_06_EXPECTED_FN_COUNT,
+            defect_tag="R8-06", file_stem="hygienic_helpers", run_smt=False,
+            witness_meta={"colliding_user_fns": ["kprove_feq", "kprove_fne", "__kprove_gen_feq"]},
+            extra_code_check=_check_r8_06_code,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            "r6_03_scalar_floats": pool.submit(run_independent_leg, "emit_tests_r6", 4, run_emit_tests_leg, kprove_bin, kova_bin, seed, timeout_sec, inject_mismatch),
+            "r7_05_opt_floats": pool.submit(run_independent_leg, "emit_tests_r7", 4, run_r7),
+            "r8_06_hygienic_helpers": pool.submit(run_independent_leg, "emit_tests_r8", 3, run_r8),
+            "negative_property": pool.submit(run_independent_leg, "emit_tests_negative", 3, run_negative_emit_tests_leg, kprove_bin, kova_bin, seed),
+        }
+        results = {name: fut.result() for name, fut in futures.items()}
+
+    cases = [case for result, _ in results.values() for case in result]
+    summaries = {name: summary for name, (_, summary) in results.items()}
+    negative = summaries.pop("negative_property")
+    all_summaries = [*summaries.values(), negative]
     counts = {
-        name: pos[name] + neg[name]
-        for name in ("expected_cases", "actual_cases", "passed_cases", "failed_cases", "infrastructure_error_count", "duration_ms")
+        name: sum(summary[name] for summary in all_summaries)
+        for name in ("expected_cases", "actual_cases", "passed_cases", "failed_cases", "infrastructure_error_count")
     }
     status = "INFRASTRUCTURE_ERROR" if counts["infrastructure_error_count"] else (
-        "PASS" if pos["status"] == neg["status"] == "PASS" else "FAIL"
+        "PASS" if all(summary["status"] == "PASS" for summary in all_summaries) else "FAIL"
     )
-    return cases, {**pos, **counts, "status": status, "negative_property": neg}
+
+    def total(field):
+        values = [summary.get(field) for summary in summaries.values()]
+        return sum(values) if all(type(value) is int and value >= 0 for value in values) else -1
+
+    def combined_rc(field):
+        values = [summary.get(field, -1) for summary in summaries.values()]
+        return next((value for value in values if value not in (0, None)), 0)
+
+    return cases, {
+        **counts, "status": status,
+        "smt_rc": combined_rc("smt_rc"), "emit_rc": combined_rc("emit_rc"),
+        "sanitize_rc": combined_rc("sanitize_rc"), "release_rc": combined_rc("release_rc"),
+        "generated": total("generated"), "translated_assertions": total("translated_assertions"),
+        "untranslated_assertions": total("untranslated_assertions"), "skipped_fns": total("skipped_fns"),
+        "sanitize_passed": total("sanitize_passed"), "release_passed": total("release_passed"),
+        "subsuites": summaries, "negative_property": negative,
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+    }
 
 
 # ==============================================================================
@@ -3860,7 +4072,7 @@ def main(argv: list[str]) -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         f_native = pool.submit(run_independent_leg, "native_kova", 2, run_native_kova_leg, str(tool_paths["kova"]), args.seed, args.inject_mismatch)
         f_smt = pool.submit(run_independent_leg, "kprove_smt", 57, run_kprove_smt_leg, tool_paths["kprove"], args.timeout, args.inject_mismatch)
-        f_emit = pool.submit(run_independent_leg, "emit_tests", 7, run_emit_tests_conformance_leg, tool_paths["kprove"], str(tool_paths["kova"]), args.seed, args.timeout, args.inject_mismatch)
+        f_emit = pool.submit(run_independent_leg, "emit_tests", 14, run_emit_tests_conformance_leg, tool_paths["kprove"], str(tool_paths["kova"]), args.seed, args.timeout, args.inject_mismatch)
         c1, sum1 = f_native.result()
         c2, sum2 = f_smt.result()
         c3, sum3 = f_emit.result()

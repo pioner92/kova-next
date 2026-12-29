@@ -36,6 +36,7 @@ struct StartedTurnOutcome {
 struct QueueStartAttemptResult {
     started: bool,
     failed_permanently: bool,
+    compensation_pending: bool,
     turn: ?TurnRow,
     updated_item: ?QueueItemRow,
     events: List<JournalEventRow>,
@@ -44,6 +45,7 @@ struct QueueStartAttemptResult {
 struct QueueDrainOutcome {
     events: List<JournalEventRow>,
     updated_item: ?QueueItemRow,
+    compensation_pending: bool,
 }
 
 //@ effects c
@@ -323,6 +325,7 @@ fn make_pre_exec_turn_fail(
     compensate_pending: bool,
     prepared_exec_id: String,
     prepared_turn_id: String,
+    prepared_queue_item: own ?QueueItemRow,
 ) StartedTurnOutcome {
     return StartedTurnOutcome{
         kind: SpawnAttemptKind.DefinitePreExecFailure,
@@ -331,7 +334,7 @@ fn make_pre_exec_turn_fail(
         err_code: err_code.clone(),
         err_message: err_message.clone(),
         turn: null,
-        queue_item: null,
+        queue_item: own prepared_queue_item,
         events: List<JournalEventRow>.new(),
         compensate_pending: compensate_pending,
         prepared_exec_id: prepared_exec_id.clone(),
@@ -363,6 +366,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             false,
             "",
             "",
+            null,
         )
     }
 
@@ -379,6 +383,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             false,
             "",
             "",
+            null,
         )
     }
 
@@ -390,18 +395,19 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             false,
             "",
             "",
+            null,
         )
     }
 
     // Mint per-execution MCP bearer token (ONLY SHA-256 stored in SQLite; plaintext env-only).
     let rhex: ?String = net_random_hex(32)
     if rhex == null {
-        return make_pre_exec_turn_fail(500, "internal", "CSPRNG failure", false, "", "")
+        return make_pre_exec_turn_fail(500, "internal", "CSPRNG failure", false, "", "", null)
     }
     let token_plain: String = "aqmcp_${rhex}"
     let sha_opt: ?String = net_sha256_hex(token_plain)
     if sha_opt == null {
-        return make_pre_exec_turn_fail(500, "internal", "SHA-256 failure", false, "", "")
+        return make_pre_exec_turn_fail(500, "internal", "SHA-256 failure", false, "", "", null)
     }
     let token_sha256: String = own sha_opt
 
@@ -431,6 +437,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                 false,
                 "",
                 "",
+                null,
             )
         }
         return make_pre_exec_turn_fail(
@@ -440,6 +447,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             false,
             "",
             "",
+            null,
         )
     }
     let prepared: TurnStartPrepared = own prep_res
@@ -466,11 +474,13 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
             agent.id,
         )
         var comp_pending: bool = false
+        var auth_q_opt: ?QueueItemRow = null
         if ab.error != null {
             // Confirmed pre-exec refusal (pid == 0) whose compensating SQLite rollback failed
             // transiently (R1-07): track PendingPreExecCompensate to block new work on this agent
             // and retry compensation on every poll() tick until committed cleanly!
             comp_pending = true
+            auth_q_opt = own prepared.queue_item
             rt->upsert_pending_pre_exec_compensate(
                 PendingPreExecCompensate{
                     is_turn: true,
@@ -478,6 +488,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                     turn_id: prepared.turn.id.clone(),
                     queue_item_id: queue_item_id.clone(),
                     agent_id: agent.id.clone(),
+                    source_id: source_id.clone(),
                     has_queue_followup: false,
                     retry_count: 0,
                     retry_after_wall_ms: 0,
@@ -500,6 +511,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                     comp_pending,
                     peid,
                     ptid,
+                    own auth_q_opt,
                 )
             }
             ProcSpawnError.InvalidCwd => {
@@ -510,6 +522,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                     comp_pending,
                     peid,
                     ptid,
+                    own auth_q_opt,
                 )
             }
             ProcSpawnError.InvalidInput => {
@@ -520,6 +533,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                     comp_pending,
                     peid,
                     ptid,
+                    own auth_q_opt,
                 )
             }
             ProcSpawnError.SupervisorUnavailable => {
@@ -530,6 +544,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                     comp_pending,
                     peid,
                     ptid,
+                    own auth_q_opt,
                 )
             }
             ProcSpawnError.SystemError => {
@@ -540,6 +555,7 @@ fn (rt: mut EngineRuntime)->spawn_streaming_turn(
                     comp_pending,
                     peid,
                     ptid,
+                    own auth_q_opt,
                 )
             }
         }
@@ -1052,6 +1068,7 @@ pub fn (rt: mut EngineRuntime)->tick_pending_pre_exec_compensates(srv: mut NetSe
         let turn_id_p: String = p.turn_id.clone()
         let qid_p: ?String = p.queue_item_id.clone()
         let aid_p: String = p.agent_id.clone()
+        let src_p: ?String = p.source_id.clone()
         let has_fu_p: bool = p.has_queue_followup
         let rc_p: u32 = p.retry_count
         let rwall_p: u64 = p.retry_after_wall_ms
@@ -1083,6 +1100,7 @@ pub fn (rt: mut EngineRuntime)->tick_pending_pre_exec_compensates(srv: mut NetSe
                     turn_id: own turn_id_p,
                     queue_item_id: own qid_p,
                     agent_id: own aid_p,
+                    source_id: own src_p,
                     has_queue_followup: has_fu_p,
                     retry_count: rc_p,
                     retry_after_wall_ms: rwall_p,
@@ -1304,6 +1322,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
     let none = QueueStartAttemptResult{
         started: false,
         failed_permanently: false,
+        compensation_pending: false,
         turn: null,
         updated_item: null,
         events: List<JournalEventRow>.new(),
@@ -1382,6 +1401,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
             return QueueStartAttemptResult{
                 started: true,
                 failed_permanently: false,
+                compensation_pending: false,
                 turn: own started.turn,
                 updated_item: own started.queue_item,
                 events: own started.events,
@@ -1400,6 +1420,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
             return QueueStartAttemptResult{
                 started: false,
                 failed_permanently: false,
+                compensation_pending: false,
                 turn: null,
                 updated_item: own db_item,
                 events: own started.events,
@@ -1427,6 +1448,8 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
     // If compensating SQLite rollback failed transiently after confirmed pre-exec refusal (R1-07),
     // attach the retry/fail follow-up to PendingPreExecCompensate so poll() commits rollback FIRST
     // and then persists the queue retry/fail update cleanly without hitting status='running'!
+    // Also return the authoritative persisted SQLite row ('running') + compensation_pending=true
+    // so HTTP callers NEVER observe a fabricated 'queued' status that contradicts SQLite (R4-06).
     if started.compensate_pending {
         let now_w: u64 = rt.wall_now_ms()
         let now_m: u64 = rt.mono_now_ms()
@@ -1457,7 +1480,21 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
                 )
             }
         }
-        return none
+        var auth_item: ?QueueItemRow = null
+        let db_q_res: ?QueueItemRow!StoreError = rt.store->get_queue_item_by_id(item.id)
+        if db_q_res.error == null && db_q_res != null {
+            auth_item = own db_q_res
+        } else if started.queue_item != null {
+            auth_item = own started.queue_item
+        }
+        return QueueStartAttemptResult{
+            started: false,
+            failed_permanently: false,
+            compensation_pending: true,
+            turn: null,
+            updated_item: own auth_item,
+            events: List<JournalEventRow>.new(),
+        }
     }
 
     match dec.action {
@@ -1475,6 +1512,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
                 return QueueStartAttemptResult{
                     started: false,
                     failed_permanently: false,
+                    compensation_pending: false,
                     turn: null,
                     updated_item: own rec.item,
                     events: own revs,
@@ -1501,6 +1539,7 @@ fn (rt: mut EngineRuntime)->attempt_start_queued_item(
                 return QueueStartAttemptResult{
                     started: false,
                     failed_permanently: true,
+                    compensation_pending: false,
                     turn: null,
                     updated_item: own fres.item,
                     events: own fevs,
@@ -1537,7 +1576,11 @@ fn (rt: mut EngineRuntime)->try_drain_next_queued_turn_events(
     agent_id: String,
     srv: mut NetServer,
 ) QueueDrainOutcome {
-    let empty = QueueDrainOutcome{ events: List<JournalEventRow>.new(), updated_item: null }
+    let empty = QueueDrainOutcome{
+        events: List<JournalEventRow>.new(),
+        updated_item: null,
+        compensation_pending: false,
+    }
     if rt.agent_has_active_turn(agent_id) {
         return empty
     }
@@ -1562,7 +1605,11 @@ fn (rt: mut EngineRuntime)->try_drain_next_queued_turn_events(
     }
 
     let att: QueueStartAttemptResult = rt->attempt_start_queued_item(agent, item, mut srv)
-    return QueueDrainOutcome{ events: own att.events, updated_item: own att.updated_item }
+    return QueueDrainOutcome{
+        events: own att.events,
+        updated_item: own att.updated_item,
+        compensation_pending: att.compensation_pending,
+    }
 }
 
 /// Automatically claims and starts the next runnable `'queued'` item in `agent_queue` for an idle
@@ -1575,14 +1622,10 @@ pub fn (rt: mut EngineRuntime)->try_drain_next_queued_turn(agent_id: String, srv
     }
 }
 
-/// Periodic `poll()`-loop tick that:
-/// 1. Retries any pending pre-exec compensating rollbacks (R1-07).
-/// 2. Flushes any pending retry/fail SQLite metadata persists (R1-07).
-/// 3. Prunes stale in-memory retry deadlines for cancelled/paused/terminal rows (R3-06).
-/// 4. Drives every idle agent with runnable `'queued'` work (strictly skipping `'paused'` items, R4-04).
+/// Runs retry metadata persistence, stale timer pruning, and idle agent queue draining AFTER
+/// pending pre-exec compensations have already been ticked for this poll cycle.
 //@ effects c
-pub fn (rt: mut EngineRuntime)->tick_agent_queues(srv: mut NetServer) {
-    rt->tick_pending_pre_exec_compensates(mut srv)
+fn (rt: mut EngineRuntime)->tick_agent_queues_after_compensate(srv: mut NetServer) {
     rt->tick_pending_retry_persists(mut srv)
     rt->prune_stale_queue_retry_deadlines()
 
@@ -1598,6 +1641,28 @@ pub fn (rt: mut EngineRuntime)->tick_agent_queues(srv: mut NetServer) {
         }
         i += 1
     }
+}
+
+/// Centralized single-pass `poll()`-loop maintenance cycle ensuring pending pre-exec
+/// compensations are retried at most ONCE per poll iteration while preserving exact ordering:
+/// 1. Pending pre-exec compensating rollbacks (R1-07).
+/// 2. Pending terminal execution/turn finalizations (R1-08).
+/// 3. Monotonic execution timeout/kill escalations (R2-08).
+/// 4. Pending retry metadata persists, stale timer pruning, and runnable queue drains.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->tick_poll_cycle(srv: mut NetServer) {
+    rt->tick_pending_pre_exec_compensates(mut srv)
+    rt->tick_pending_finalizations(mut srv)
+    rt->tick_execution_timeouts(mut srv)
+    rt->tick_agent_queues_after_compensate(mut srv)
+}
+
+/// Standalone queue-tick entry point (for unit tests invoking queue maintenance directly):
+/// ticks pending pre-exec compensations once, then pending retry persists, pruning, and drain.
+//@ effects c
+pub fn (rt: mut EngineRuntime)->tick_agent_queues(srv: mut NetServer) {
+    rt->tick_pending_pre_exec_compensates(mut srv)
+    rt->tick_agent_queues_after_compensate(mut srv)
 }
 
 /// Finalizes an exited streaming turn process (R1-08):
@@ -1688,6 +1753,42 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_get(agent_id: String) Http
     return http_outcome(
         build_http_json_response(200, "{\"ok\":true,\"agent_id\":${aq},\"items\":${arr}}", null),
     )
+}
+
+/// Builds the retryable `503 Service Unavailable` response when a duplicate `source_id` hits an
+/// uncommitted provisional record whose pre-exec rollback is still pending compensation (R1-07).
+//@ effects c
+fn build_compensation_pending_response(
+    item_id: ?String,
+    turn_id: ?String,
+    source_id: String,
+) String {
+    var w: yyjson::JsonWriter!yyjson::JsonError = yyjson::JsonWriter.object()
+    if w.error != null {
+        return build_http_error_json(
+            503,
+            "compensation_pending",
+            "provisional rollback is pending compensation; retry shortly",
+        )
+    }
+    w->set_bool("ok", false)
+    w->set_str("code", "compensation_pending")
+    w->set_str("error", "compensation_pending")
+    w->set_str("message", "provisional rollback is pending compensation; retry shortly")
+    w->set_bool("retryable", true)
+    w->set_u64("retry_after_ms", QUEUE_RETRY_BASE_MS)
+    w->set_opt_str("item_id", item_id)
+    w->set_opt_str("turn_id", turn_id)
+    w->set_str("source_id", source_id)
+    let body_res: String!yyjson::JsonError = w.to_string()
+    if body_res.error != null {
+        return build_http_error_json(
+            503,
+            "compensation_pending",
+            "provisional rollback is pending compensation; retry shortly",
+        )
+    }
+    return build_http_json_response(503, body_res, "Retry-After: 1")
 }
 
 /// Resolves the authoritative committed `QueueItemRow` for a started turn response (R4-06).
@@ -1865,6 +1966,33 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
         }
     }
 
+    // R1-07: Check pending pre-exec compensation BEFORE acknowledging any `source_id` match as
+    // durable success. Attempt one immediate synchronous flush; if still blocked, return 503!
+    let pre_pend: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+        agent.id,
+        source_id,
+    )
+    if pre_pend != null {
+        rt->tick_pending_pre_exec_compensates(mut srv)
+        let still_pend: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+            agent.id,
+            source_id,
+        )
+        if still_pend != null {
+            var ptid_opt: ?String = null
+            if still_pend.turn_id.len() > 0 {
+                ptid_opt = still_pend.turn_id.clone()
+            }
+            return http_outcome(
+                build_compensation_pending_response(
+                    still_pend.queue_item_id.clone(),
+                    ptid_opt,
+                    source_id,
+                ),
+            )
+        }
+    }
+
     let enq_res: QueueEnqueueResult!StoreError = rt.store->enqueue_agent_queue_item(
         agent.id,
         source_id,
@@ -1881,7 +2009,52 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
             build_http_error_json(500, "store_error", "failed to enqueue queue item"),
         )
     }
-    let enq: QueueEnqueueResult = own enq_res
+    var enq: QueueEnqueueResult = own enq_res
+
+    // R1-07 authoritative check on DeduplicateExisting: if the matched row still has pending
+    // compensation or its turn is uncommitted `'starting'`, flush synchronously once and NEVER
+    // return `200` durable dedup while still provisional!
+    if enq.verdict == QueueEnqueueVerdict.DeduplicateExisting {
+        var dup_qid: ?String = null
+        var dup_tid: ?String = null
+        if enq.item != null {
+            dup_qid = enq.item.id.clone()
+            dup_tid = enq.item.turn_id.clone()
+        }
+        if dup_tid == null && enq.existing_turn != null {
+            dup_tid = enq.existing_turn.id.clone()
+        }
+        let match_pend: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_turn_or_queue(
+            agent.id,
+            dup_tid,
+            dup_qid,
+        )
+        let match_starting: bool = (
+            enq.existing_turn != null && enq.existing_turn.state == "starting"
+        )
+        if match_pend != null {
+            rt->tick_pending_pre_exec_compensates(mut srv)
+            let retry_enq: QueueEnqueueResult!StoreError = rt.store->enqueue_agent_queue_item(
+                agent.id,
+                source_id,
+                text_str,
+                delivery_mode,
+                cmd_ov,
+                cwd_ov,
+                bud_ov,
+                to_ov,
+                rt.wall_now_ms(),
+            )
+            if retry_enq.error != null {
+                return http_outcome(
+                    build_http_error_json(500, "store_error", "failed to enqueue queue item"),
+                )
+            }
+            enq = own retry_enq
+        } else if match_starting {
+            return http_outcome(build_compensation_pending_response(dup_qid, dup_tid, source_id))
+        }
+    }
 
     if enq.verdict == QueueEnqueueVerdict.RejectQueueFull {
         return http_outcome(
@@ -1893,6 +2066,32 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
         )
     }
     if enq.verdict == QueueEnqueueVerdict.DeduplicateExisting {
+        var dup_qid2: ?String = null
+        var dup_tid2: ?String = null
+        if enq.item != null {
+            dup_qid2 = enq.item.id.clone()
+            dup_tid2 = enq.item.turn_id.clone()
+        }
+        if dup_tid2 == null && enq.existing_turn != null {
+            dup_tid2 = enq.existing_turn.id.clone()
+        }
+        let still_pend2: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_turn_or_queue(
+            agent.id,
+            dup_tid2,
+            dup_qid2,
+        )
+        let turn_starting2: bool = (
+            enq.existing_turn != null && enq.existing_turn.state == "starting"
+        )
+        let dedup_v: SourceIdDedupVerdict = decide_source_id_dedup(
+            still_pend2 != null,
+            turn_starting2,
+            true,
+        )
+        if dedup_v == SourceIdDedupVerdict.RejectCompensationPending {
+            return http_outcome(build_compensation_pending_response(dup_qid2, dup_tid2, source_id))
+        }
+
         // Unified R2-03 deduplication across BOTH agent_queue and turns!
         if enq.item != null {
             let ex_item: QueueItemRow = own enq.item
@@ -1908,7 +2107,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
                 return http_outcome(
                     build_http_json_response(
                         200,
-                        "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"turn_id\":${tid_json},\"turn\":${tj},\"item\":${ij}}",
+                        "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"compensation_pending\":false,\"turn_id\":${tid_json},\"turn\":${tj},\"item\":${ij}}",
                         null,
                     ),
                 )
@@ -1916,7 +2115,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
             return http_outcome(
                 build_http_json_response(
                     200,
-                    "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"turn_id\":${tid_json},\"item\":${ij}}",
+                    "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"compensation_pending\":false,\"turn_id\":${tid_json},\"item\":${ij}}",
                     null,
                 ),
             )
@@ -1929,7 +2128,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
             return http_outcome(
                 build_http_json_response(
                     200,
-                    "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj},\"item\":null}",
+                    "{\"ok\":true,\"deduplicated\":true,\"started\":false,\"compensation_pending\":false,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj},\"item\":null}",
                     null,
                 ),
             )
@@ -1971,6 +2170,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
     )
 
     var out_item: QueueItemRow = own item
+    var comp_pending: bool = false
     if deliv_act == QueueDeliveryAction.StartImmediate {
         // Strictly honor FIFO + steer priority (R4-04): only start `out_item` immediately when it
         // IS the runnable head; otherwise drain the older runnable head cleanly while collecting
@@ -2015,7 +2215,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
                 let ij: String = running_item.format_queue_item_json()
                 let resp: String = build_http_json_response(
                     200,
-                    "{\"ok\":true,\"deduplicated\":false,\"started\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"item\":${ij},\"seq\":${seq_out}}",
+                    "{\"ok\":true,\"deduplicated\":false,\"started\":true,\"compensation_pending\":false,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"item\":${ij},\"seq\":${seq_out}}",
                     null,
                 )
                 return HttpDispatchOutcome{
@@ -2024,6 +2224,9 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
                     broadcast_sse_frame: own sse_frames,
                     sse_cursor_seq: 0,
                 }
+            }
+            if att.compensation_pending {
+                comp_pending = true
             }
             if att.updated_item != null {
                 out_item = own att.updated_item
@@ -2035,15 +2238,24 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_post(
                 all_events->push(drain.events[dei].clone_journal_event())
                 dei += 1
             }
+            if drain.compensation_pending {
+                comp_pending = true
+            }
         }
     }
 
     rt->sync_lifecycle_work_counts()
     let sse_frames: ?String = format_events_sse_frames_ordered(all_events)
     let ij: String = out_item.format_queue_item_json()
+    let cp_str: String
+    if comp_pending {
+        cp_str = "true"
+    } else {
+        cp_str = "false"
+    }
     let resp: String = build_http_json_response(
         200,
-        "{\"ok\":true,\"deduplicated\":false,\"started\":false,\"turn_id\":null,\"execution_id\":null,\"item\":${ij},\"seq\":${seq_out}}",
+        "{\"ok\":true,\"deduplicated\":false,\"started\":false,\"compensation_pending\":${cp_str},\"turn_id\":null,\"execution_id\":null,\"item\":${ij},\"seq\":${seq_out}}",
         null,
     )
     return HttpDispatchOutcome{
@@ -2135,6 +2347,7 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_resume_post(
         ei += 1
     }
 
+    var comp_pending: bool = false
     if resumed.resumed_count > 0 && !rt.agent_has_active_turn(agent.id) {
         let drain: QueueDrainOutcome = rt->try_drain_next_queued_turn_events(agent.id, mut srv)
         var di: usize = 0
@@ -2144,6 +2357,9 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_resume_post(
             }
             all_events->push(drain.events[di].clone_journal_event())
             di += 1
+        }
+        if drain.compensation_pending {
+            comp_pending = true
         }
         if drain.updated_item != null {
             let upd: QueueItemRow = own drain.updated_item
@@ -2162,9 +2378,15 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_queue_resume_post(
     let sse_frames: ?String = format_events_sse_frames_ordered(all_events)
     let arr: String = format_queue_items_array_json(resumed.items)
     let aq: String = json_quote(agent.id)
+    let cp_str: String
+    if comp_pending {
+        cp_str = "true"
+    } else {
+        cp_str = "false"
+    }
     let resp: String = build_http_json_response(
         200,
-        "{\"ok\":true,\"agent_id\":${aq},\"resumed\":${resumed.resumed_count},\"items\":${arr},\"seq\":${seq_out}}",
+        "{\"ok\":true,\"agent_id\":${aq},\"resumed\":${resumed.resumed_count},\"compensation_pending\":${cp_str},\"items\":${arr},\"seq\":${seq_out}}",
         null,
     )
     return HttpDispatchOutcome{
@@ -2378,36 +2600,129 @@ pub fn (rt: mut EngineRuntime)->handle_v1_agent_turns_post(
     }
 
     if source_id != null {
-        let ures: SourceIdLookupResult!StoreError = rt.store->lookup_source_id_unified(
+        // R1-07: Check pending pre-exec compensation BEFORE acknowledging any `source_id` match as
+        // durable `200` success. Attempt one immediate synchronous flush; if still blocked, return 503!
+        let pre_pend: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
             agent.id,
             source_id,
         )
-        if ures.error != null {
+        if pre_pend != null {
+            rt->tick_pending_pre_exec_compensates(mut srv)
+            let still_pend: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_source(
+                agent.id,
+                source_id,
+            )
+            if still_pend != null {
+                var ptid_opt: ?String = null
+                if still_pend.turn_id.len() > 0 {
+                    ptid_opt = still_pend.turn_id.clone()
+                }
+                return http_outcome(
+                    build_compensation_pending_response(
+                        still_pend.queue_item_id.clone(),
+                        ptid_opt,
+                        source_id,
+                    ),
+                )
+            }
+        }
+
+        let ures_res: SourceIdLookupResult!StoreError = rt.store->lookup_source_id_unified(
+            agent.id,
+            source_id,
+        )
+        if ures_res.error != null {
             return http_outcome(
                 build_http_error_json(500, "store_error", "failed to check source_id uniqueness"),
             )
         }
+        var ures: SourceIdLookupResult = own ures_res
+
+        var match_tid: ?String = null
+        var match_qid: ?String = null
         if ures.turn != null {
-            let ex: TurnRow = own ures.turn
-            let tj: String = ex.format_turn_json()
-            let tid_q: String = json_quote(ex.id)
-            let eid_q: String = json_quote(ex.execution_id)
-            return http_outcome(
-                build_http_json_response(
-                    200,
-                    "{\"ok\":true,\"deduplicated\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj}}",
-                    null,
-                ),
-            )
+            match_tid = ures.turn.id.clone()
         }
         if ures.queue_item != null {
-            return http_outcome(
-                build_http_error_json(
-                    409,
-                    "source_id_conflict",
-                    "source_id already exists in agent_queue",
-                ),
+            match_qid = ures.queue_item.id.clone()
+            if match_tid == null {
+                match_tid = ures.queue_item.turn_id.clone()
+            }
+        }
+        let mp: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_turn_or_queue(
+            agent.id,
+            match_tid,
+            match_qid,
+        )
+        if mp != null {
+            rt->tick_pending_pre_exec_compensates(mut srv)
+            let ures2_res: SourceIdLookupResult!StoreError = rt.store->lookup_source_id_unified(
+                agent.id,
+                source_id,
             )
+            if ures2_res.error != null {
+                return http_outcome(
+                    build_http_error_json(
+                        500,
+                        "store_error",
+                        "failed to check source_id uniqueness",
+                    ),
+                )
+            }
+            ures = own ures2_res
+            match_tid = null
+            match_qid = null
+            if ures.turn != null {
+                match_tid = ures.turn.id.clone()
+            }
+            if ures.queue_item != null {
+                match_qid = ures.queue_item.id.clone()
+                if match_tid == null {
+                    match_tid = ures.queue_item.turn_id.clone()
+                }
+            }
+        }
+
+        let mp2: ?PendingPreExecCompensate = rt.find_pending_pre_exec_compensate_for_turn_or_queue(
+            agent.id,
+            match_tid,
+            match_qid,
+        )
+        let turn_is_starting: bool = ures.turn != null && ures.turn.state == "starting"
+        let has_match: bool = ures.turn != null || ures.queue_item != null
+        let dedup_v: SourceIdDedupVerdict = decide_source_id_dedup(
+            mp2 != null,
+            turn_is_starting,
+            has_match,
+        )
+        if dedup_v == SourceIdDedupVerdict.RejectCompensationPending {
+            return http_outcome(
+                build_compensation_pending_response(match_qid, match_tid, source_id),
+            )
+        }
+        if dedup_v == SourceIdDedupVerdict.AllowDurableDedup {
+            if ures.turn != null {
+                let ex: TurnRow = own ures.turn
+                let tj: String = ex.format_turn_json()
+                let tid_q: String = json_quote(ex.id)
+                let eid_q: String = json_quote(ex.execution_id)
+                return http_outcome(
+                    build_http_json_response(
+                        200,
+                        "{\"ok\":true,\"deduplicated\":true,\"turn_id\":${tid_q},\"execution_id\":${eid_q},\"turn\":${tj}}",
+                        null,
+                    ),
+                )
+            }
+            if ures.queue_item != null {
+                return http_outcome(
+                    build_http_error_json(
+                        409,
+                        "source_id_conflict",
+                        "source_id already exists in agent_queue",
+                    ),
+                )
+            }
         }
     }
 

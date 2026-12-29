@@ -59,33 +59,359 @@ enum FloatExprKind implements std::Equality {
     Untyped,
     F32,
     F64,
+    OptF32,
+    OptF64,
 }
 
+fn (k: FloatExprKind).is_float() bool {
+    return k != FloatExprKind.NotFloat
+}
+
+fn (k: FloatExprKind).is_optional() bool {
+    return k == FloatExprKind.OptF32 || k == FloatExprKind.OptF64
+}
+
+fn (k: FloatExprKind).is_f32() bool {
+    return k == FloatExprKind.F32 || k == FloatExprKind.OptF32
+}
+
+fn (k: FloatExprKind).is_f64() bool {
+    return k == FloatExprKind.F64 || k == FloatExprKind.OptF64
+}
+
+fn (k: FloatExprKind).unwrap_opt() FloatExprKind {
+    match k {
+        FloatExprKind.OptF32 => return FloatExprKind.F32
+        FloatExprKind.OptF64 => return FloatExprKind.F64
+        _ => return k
+    }
+}
+
+fn (ty: Ktype).float_expr_kind() FloatExprKind {
+    match ty {
+        Ktype.Float => {
+            if ty.kind == FloatKind.F32 {
+                return FloatExprKind.F32
+            }
+            return FloatExprKind.F64
+        }
+        Ktype.Optional => {
+            match ty.inner {
+                OptInner.Float => {
+                    if ty.inner.kind == FloatKind.F32 {
+                        return FloatExprKind.OptF32
+                    }
+                    return FloatExprKind.OptF64
+                }
+                _ => return FloatExprKind.NotFloat
+            }
+        }
+        _ => return FloatExprKind.NotFloat
+    }
+}
+
+fn opt_float_expr_kind(fk: ?FloatExprKind) FloatExprKind {
+    if fk == null {
+        return FloatExprKind.NotFloat
+    }
+    return fk
+}
+
+// R8-06: Hygienic helper names allocated against all user symbols in the loaded unit.
+struct FloatHelperNames {
+    feq: String,
+    fne: String,
+    flt: String,
+    fle: String,
+    fgt: String,
+    fge: String,
+    opt_feq: String,
+    opt_fne: String,
+    opt_flt: String,
+    opt_fle: String,
+    opt_fgt: String,
+    opt_fge: String,
+    opt_f32_to_f64: String,
+    opt_is_finite: String,
+    opt_is_nan: String,
+    opt_is_inf: String,
+}
+
+// R8-06: Structural demand tracking (replaces fragile `out.contains(...)` substring scanning).
+struct FloatHelperDemand {
+    uses_math: bool = false,
+    uses_feq: bool = false,
+    uses_fne: bool = false,
+    uses_flt: bool = false,
+    uses_fle: bool = false,
+    uses_fgt: bool = false,
+    uses_fge: bool = false,
+    uses_opt_feq: bool = false,
+    uses_opt_fne: bool = false,
+    uses_opt_flt: bool = false,
+    uses_opt_fle: bool = false,
+    uses_opt_fgt: bool = false,
+    uses_opt_fge: bool = false,
+    uses_opt_f32_to_f64: bool = false,
+    uses_opt_is_finite: bool = false,
+    uses_opt_is_nan: bool = false,
+    uses_opt_is_inf: bool = false,
+}
+
+fn (d: FloatHelperDemand).uses_std_float() bool {
+    return (
+        d.uses_feq
+        || d.uses_fne
+        || d.uses_flt
+        || d.uses_fle
+        || d.uses_fgt
+        || d.uses_fge
+        || d.uses_opt_feq
+        || d.uses_opt_fne
+        || d.uses_opt_flt
+        || d.uses_opt_fle
+        || d.uses_opt_fgt
+        || d.uses_opt_fge
+        || d.uses_opt_is_finite
+        || d.uses_opt_is_nan
+        || d.uses_opt_is_inf
+    )
+}
+
+fn (d: FloatHelperDemand).uses_any_helper() bool {
+    return d.uses_std_float() || d.uses_opt_f32_to_f64
+}
+
+fn (d: mut FloatHelperDemand)->merge(other: FloatHelperDemand) {
+    if other.uses_math {
+        d.uses_math = true
+    }
+    if other.uses_feq {
+        d.uses_feq = true
+    }
+    if other.uses_fne {
+        d.uses_fne = true
+    }
+    if other.uses_flt {
+        d.uses_flt = true
+    }
+    if other.uses_fle {
+        d.uses_fle = true
+    }
+    if other.uses_fgt {
+        d.uses_fgt = true
+    }
+    if other.uses_fge {
+        d.uses_fge = true
+    }
+    if other.uses_opt_feq {
+        d.uses_opt_feq = true
+    }
+    if other.uses_opt_fne {
+        d.uses_opt_fne = true
+    }
+    if other.uses_opt_flt {
+        d.uses_opt_flt = true
+    }
+    if other.uses_opt_fle {
+        d.uses_opt_fle = true
+    }
+    if other.uses_opt_fgt {
+        d.uses_opt_fgt = true
+    }
+    if other.uses_opt_fge {
+        d.uses_opt_fge = true
+    }
+    if other.uses_opt_f32_to_f64 {
+        d.uses_opt_f32_to_f64 = true
+    }
+    if other.uses_opt_is_finite {
+        d.uses_opt_is_finite = true
+    }
+    if other.uses_opt_is_nan {
+        d.uses_opt_is_nan = true
+    }
+    if other.uses_opt_is_inf {
+        d.uses_opt_is_inf = true
+    }
+}
+
+fn record_if_gen_collision(name: String, used: mut Set<String>) {
+    let bs: []u8 = name.bytes()
+    var start: usize = 0
+    for i in 0..<bs.len() {
+        if bs[i] == 0 {
+            start = i + 1
+        }
+    }
+    let tail_len: usize = bs.len() - start
+    if tail_len >= 13 && name[start..<(start + 13)] == "__kprove_gen_" {
+        used->add(name[start..<bs.len()].clone())
+    }
+}
+
+fn alloc_hygienic_name(base: String, used: mut Set<String>) String {
+    if !used.contains(base) {
+        used->add(base.clone())
+        return base.clone()
+    }
+    var suffix: usize = 1
+    for {
+        let cand: String = "${base}_${suffix}"
+        if !used.contains(cand) {
+            used->add(cand.clone())
+            return cand
+        }
+        suffix += 1
+    }
+}
+
+fn build_float_helper_names(used: mut Set<String>) FloatHelperNames {
+    return FloatHelperNames{
+        feq: alloc_hygienic_name("__kprove_gen_feq", mut used),
+        fne: alloc_hygienic_name("__kprove_gen_fne", mut used),
+        flt: alloc_hygienic_name("__kprove_gen_flt", mut used),
+        fle: alloc_hygienic_name("__kprove_gen_fle", mut used),
+        fgt: alloc_hygienic_name("__kprove_gen_fgt", mut used),
+        fge: alloc_hygienic_name("__kprove_gen_fge", mut used),
+        opt_feq: alloc_hygienic_name("__kprove_gen_opt_feq", mut used),
+        opt_fne: alloc_hygienic_name("__kprove_gen_opt_fne", mut used),
+        opt_flt: alloc_hygienic_name("__kprove_gen_opt_flt", mut used),
+        opt_fle: alloc_hygienic_name("__kprove_gen_opt_fle", mut used),
+        opt_fgt: alloc_hygienic_name("__kprove_gen_opt_fgt", mut used),
+        opt_fge: alloc_hygienic_name("__kprove_gen_opt_fge", mut used),
+        opt_f32_to_f64: alloc_hygienic_name("__kprove_gen_opt_f32_to_f64", mut used),
+        opt_is_finite: alloc_hygienic_name("__kprove_gen_opt_is_finite", mut used),
+        opt_is_nan: alloc_hygienic_name("__kprove_gen_opt_is_nan", mut used),
+        opt_is_inf: alloc_hygienic_name("__kprove_gen_opt_is_inf", mut used),
+    }
+}
+
+// R8-07: Holds only per-function small maps; `unit_float_fns` is borrowed separately to avoid O(N^2) cloning.
 struct KovaEmitCtx {
     use_result_ident: String,
     struct_fields: Set<String>,
     struct_prefix: ?String,
     int_types: Map<String, IntKind>,
-    float_vars: Map<String, FloatKind>,
-    float_fields: Map<String, FloatKind>,
-    float_fns: Map<String, FloatKind>,
+    local_floats: Map<String, FloatExprKind>,
+    float_fields: Map<String, FloatExprKind>,
     struct_types: Map<String, String>,
-}
-
-fn float_kind_to_expr_kind(fk: ?FloatKind) FloatExprKind {
-    if fk == FloatKind.F32 {
-        return FloatExprKind.F32
-    }
-    if fk == FloatKind.F64 {
-        return FloatExprKind.F64
-    }
-    return FloatExprKind.NotFloat
 }
 
 fn (a: Carena).is_null_lit(id: usize) bool {
     match a.nodes[id] {
         Cexpr.NullLit => return true
         _ => return false
+    }
+}
+
+fn (a: Carena).narrow_path_key(id: usize, ctx: KovaEmitCtx) ?String {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.Result => return ctx.use_result_ident.clone()
+        Cexpr.Ident => {
+            if ctx.struct_prefix != null && ctx.struct_fields.contains(node.name) {
+                return "${ctx.struct_prefix}.${node.name}"
+            }
+            return node.name.clone()
+        }
+        Cexpr.Field => {
+            let base: Cexpr = a.nodes[node.target]
+            match base {
+                Cexpr.Result => return "${ctx.use_result_ident}.${node.field}"
+                Cexpr.Ident => {
+                    if ctx.struct_prefix != null && ctx.struct_fields.contains(base.name) {
+                        return null
+                    }
+                    if base.name == "f64" || base.name == "f32" {
+                        return null
+                    }
+                    return "${base.name}.${node.field}"
+                }
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (a: Carena).is_narrowed_nonnull(id: usize, ctx: KovaEmitCtx, narrowed: Set<String>) bool {
+    if narrowed.len() == 0 {
+        return false
+    }
+    let key: ?String = a.narrow_path_key(id, ctx)
+    if key == null {
+        return false
+    }
+    return narrowed.contains(key)
+}
+
+fn (a: Carena).collect_nonnull_when(
+    id: usize,
+    truth: bool,
+    ctx: KovaEmitCtx,
+    narrowed: mut Set<String>,
+    added: mut List<String>,
+) {
+    let node: Cexpr = a.nodes[id]
+    match node {
+        Cexpr.Unary => {
+            if node.op == CunOp.Not {
+                a.collect_nonnull_when(node.operand, !truth, ctx, mut narrowed, mut added)
+            }
+        }
+        Cexpr.Binary => {
+            match node.op {
+                CbinOp.Ne => {
+                    if truth {
+                        var key: ?String = null
+                        if a.is_null_lit(node.rhs) {
+                            key = a.narrow_path_key(node.lhs, ctx)
+                        } else if a.is_null_lit(node.lhs) {
+                            key = a.narrow_path_key(node.rhs, ctx)
+                        }
+                        if key != null && !narrowed.contains(key) {
+                            narrowed->add(key.clone())
+                            added->push(own key)
+                        }
+                    }
+                }
+                CbinOp.Eq => {
+                    if !truth {
+                        var key: ?String = null
+                        if a.is_null_lit(node.rhs) {
+                            key = a.narrow_path_key(node.lhs, ctx)
+                        } else if a.is_null_lit(node.lhs) {
+                            key = a.narrow_path_key(node.rhs, ctx)
+                        }
+                        if key != null && !narrowed.contains(key) {
+                            narrowed->add(key.clone())
+                            added->push(own key)
+                        }
+                    }
+                }
+                CbinOp.And => {
+                    if truth {
+                        a.collect_nonnull_when(node.lhs, true, ctx, mut narrowed, mut added)
+                        a.collect_nonnull_when(node.rhs, true, ctx, mut narrowed, mut added)
+                    }
+                }
+                CbinOp.Or => {
+                    if !truth {
+                        a.collect_nonnull_when(node.lhs, false, ctx, mut narrowed, mut added)
+                        a.collect_nonnull_when(node.rhs, false, ctx, mut narrowed, mut added)
+                    }
+                }
+                CbinOp.Imp => {
+                    if !truth {
+                        a.collect_nonnull_when(node.lhs, true, ctx, mut narrowed, mut added)
+                        a.collect_nonnull_when(node.rhs, false, ctx, mut narrowed, mut added)
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     }
 }
 
@@ -110,19 +436,23 @@ fn (a: Carena).expr_struct_type(id: usize, ctx: KovaEmitCtx) ?String {
     }
 }
 
-fn (a: Carena).expr_float_kind(id: usize, ctx: KovaEmitCtx) FloatExprKind {
+fn (a: Carena).expr_float_kind(
+    id: usize,
+    ctx: KovaEmitCtx,
+    unit_float_fns: Map<String, FloatExprKind>,
+) FloatExprKind {
     let node: Cexpr = a.nodes[id]
     match node {
         Cexpr.FloatLit => return FloatExprKind.Untyped
-        Cexpr.Result => return float_kind_to_expr_kind(ctx.float_vars.get(ctx.use_result_ident))
+        Cexpr.Result => return opt_float_expr_kind(ctx.local_floats.get(ctx.use_result_ident))
         Cexpr.Ident => {
             if ctx.struct_prefix != null && ctx.struct_fields.contains(node.name) {
                 let st: ?String = ctx.struct_types.get(ctx.struct_prefix)
                 if st != null {
-                    return float_kind_to_expr_kind(ctx.float_fields.get("${st}.${node.name}"))
+                    return opt_float_expr_kind(ctx.float_fields.get("${st}.${node.name}"))
                 }
             }
-            return float_kind_to_expr_kind(ctx.float_vars.get(node.name))
+            return opt_float_expr_kind(ctx.local_floats.get(node.name))
         }
         Cexpr.TypeBound => {
             if node.type_name == "f32" {
@@ -153,11 +483,11 @@ fn (a: Carena).expr_float_kind(id: usize, ctx: KovaEmitCtx) FloatExprKind {
             }
             let st: ?String = a.expr_struct_type(node.target, ctx)
             if st != null {
-                return float_kind_to_expr_kind(ctx.float_fields.get("${st}.${node.field}"))
+                return opt_float_expr_kind(ctx.float_fields.get("${st}.${node.field}"))
             }
             return FloatExprKind.NotFloat
         }
-        Cexpr.FnCall => return float_kind_to_expr_kind(ctx.float_fns.get(node.name))
+        Cexpr.FnCall => return opt_float_expr_kind(unit_float_fns.get(node.name))
         Cexpr.MethodCall => {
             if (
                 node.method == "is_finite"
@@ -168,8 +498,8 @@ fn (a: Carena).expr_float_kind(id: usize, ctx: KovaEmitCtx) FloatExprKind {
             }
             let st: ?String = a.expr_struct_type(node.target, ctx)
             if st != null {
-                let mk: FloatExprKind = float_kind_to_expr_kind(
-                    ctx.float_fns.get("${st}.${node.method}"),
+                let mk: FloatExprKind = opt_float_expr_kind(
+                    unit_float_fns.get("${st}.${node.method}"),
                 )
                 if mk != FloatExprKind.NotFloat {
                     return mk
@@ -179,22 +509,24 @@ fn (a: Carena).expr_float_kind(id: usize, ctx: KovaEmitCtx) FloatExprKind {
         }
         Cexpr.Unary => {
             if node.op == CunOp.Neg {
-                return a.expr_float_kind(node.operand, ctx)
+                return a.expr_float_kind(node.operand, ctx, unit_float_fns).unwrap_opt()
             }
             return FloatExprKind.NotFloat
         }
         Cexpr.Binary => {
             match node.op {
                 CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
-                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx)
-                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx)
-                    if lk == FloatExprKind.NotFloat && rk == FloatExprKind.NotFloat {
+                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx, unit_float_fns)
+                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx, unit_float_fns)
+                    if !lk.is_float() && !rk.is_float() {
                         return FloatExprKind.NotFloat
                     }
-                    if lk == FloatExprKind.F64 || rk == FloatExprKind.F64 {
+                    let lbase: FloatExprKind = lk.unwrap_opt()
+                    let rbase: FloatExprKind = rk.unwrap_opt()
+                    if lbase == FloatExprKind.F64 || rbase == FloatExprKind.F64 {
                         return FloatExprKind.F64
                     }
-                    if lk == FloatExprKind.F32 || rk == FloatExprKind.F32 {
+                    if lbase == FloatExprKind.F32 || rbase == FloatExprKind.F32 {
                         return FloatExprKind.F32
                     }
                     return FloatExprKind.Untyped
@@ -553,10 +885,19 @@ fn (a: Carena).collect_req_int_literals(id: usize, out: mut List<u64>, seen: mut
     }
 }
 
-// R6-03: Unified contract-to-Kova translator supporting exact float constants (`kova_const_expr`),
-// float predicates (`math::is_finite`/`is_nan`/`is_inf`), float comparisons (`kprove_f*`),
-// and R4-016 `i64`-widened integer math while failing closed (`null`) on unsupported constructs.
-fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
+// R6-03 / R7-05 / R8-06: Unified contract-to-Kova translator supporting exact float constants
+// (`kova_const_expr`), scalar & optional float predicates (`math::is_*` / optional helpers),
+// hygienic scalar & optional float comparisons with structural demand tracking, and R4-016
+// `i64`-widened integer math while failing closed (`null`) on unsupported constructs.
+fn (a: Carena).cexpr_to_kova_typed(
+    id: usize,
+    ctx: KovaEmitCtx,
+    unit_float_fns: Map<String, FloatExprKind>,
+    hnames: FloatHelperNames,
+    demand: mut FloatHelperDemand,
+    narrowed: mut Set<String>,
+    positive_bool: bool,
+) ?String {
     let node: Cexpr = a.nodes[id]
     match node {
         Cexpr.IntLit => return node.text.clone()
@@ -600,7 +941,15 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
         Cexpr.Old => return null
         Cexpr.Quant => return null
         Cexpr.Len => {
-            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
+            let t: ?String = a.cexpr_to_kova_typed(
+                node.target,
+                ctx,
+                unit_float_fns,
+                hnames,
+                mut demand,
+                mut narrowed,
+                false,
+            )
             if t == null {
                 return null
             }
@@ -624,18 +973,42 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
                 }
                 _ => {}
             }
-            if a.expr_float_kind(node.target, ctx) != FloatExprKind.NotFloat {
+            if a.expr_float_kind(node.target, ctx, unit_float_fns) != FloatExprKind.NotFloat {
                 return null
             }
-            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
+            let t: ?String = a.cexpr_to_kova_typed(
+                node.target,
+                ctx,
+                unit_float_fns,
+                hnames,
+                mut demand,
+                mut narrowed,
+                false,
+            )
             if t == null {
                 return null
             }
             return "${t}.${node.field}"
         }
         Cexpr.Index => {
-            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
-            let i: ?String = a.cexpr_to_kova_typed(node.index, ctx)
+            let t: ?String = a.cexpr_to_kova_typed(
+                node.target,
+                ctx,
+                unit_float_fns,
+                hnames,
+                mut demand,
+                mut narrowed,
+                false,
+            )
+            let i: ?String = a.cexpr_to_kova_typed(
+                node.index,
+                ctx,
+                unit_float_fns,
+                hnames,
+                mut demand,
+                mut narrowed,
+                false,
+            )
             if t == null || i == null {
                 return null
             }
@@ -647,7 +1020,15 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
                 if k > 0 {
                     out->append(", ")
                 }
-                let av: ?String = a.cexpr_to_kova_typed(a.arg_pool[node.arg_start + k], ctx)
+                let av: ?String = a.cexpr_to_kova_typed(
+                    a.arg_pool[node.arg_start + k],
+                    ctx,
+                    unit_float_fns,
+                    hnames,
+                    mut demand,
+                    mut narrowed,
+                    false,
+                )
                 if av == null {
                     return null
                 }
@@ -657,21 +1038,56 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
             return out
         }
         Cexpr.MethodCall => {
-            let t: ?String = a.cexpr_to_kova_typed(node.target, ctx)
+            let t: ?String = a.cexpr_to_kova_typed(
+                node.target,
+                ctx,
+                unit_float_fns,
+                hnames,
+                mut demand,
+                mut narrowed,
+                false,
+            )
             if t == null {
                 return null
             }
-            if a.expr_float_kind(node.target, ctx) != FloatExprKind.NotFloat {
-                if node.arg_count == 0 {
+            let target_fk: FloatExprKind = a.expr_float_kind(node.target, ctx, unit_float_fns)
+            if target_fk != FloatExprKind.NotFloat {
+                if node.arg_count != 0 {
+                    return null
+                }
+                if target_fk.is_optional() {
+                    let is_nar: bool = a.is_narrowed_nonnull(node.target, ctx, narrowed)
+                    if !is_nar && !positive_bool {
+                        return null
+                    }
                     if node.method == "is_finite" {
-                        return "math::is_finite(${t})"
+                        demand.uses_opt_is_finite = true
+                        demand.uses_math = true
+                        return "${hnames.opt_is_finite}(${t})"
                     }
                     if node.method == "is_nan" {
-                        return "math::is_nan(${t})"
+                        demand.uses_opt_is_nan = true
+                        demand.uses_math = true
+                        return "${hnames.opt_is_nan}(${t})"
                     }
                     if node.method == "is_infinite" {
-                        return "math::is_inf(${t})"
+                        demand.uses_opt_is_inf = true
+                        demand.uses_math = true
+                        return "${hnames.opt_is_inf}(${t})"
                     }
+                    return null
+                }
+                if node.method == "is_finite" {
+                    demand.uses_math = true
+                    return "math::is_finite(${t})"
+                }
+                if node.method == "is_nan" {
+                    demand.uses_math = true
+                    return "math::is_nan(${t})"
+                }
+                if node.method == "is_infinite" {
+                    demand.uses_math = true
+                    return "math::is_inf(${t})"
                 }
                 return null
             }
@@ -680,7 +1096,15 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
                 if k > 0 {
                     out->append(", ")
                 }
-                let av: ?String = a.cexpr_to_kova_typed(a.arg_pool[node.arg_start + k], ctx)
+                let av: ?String = a.cexpr_to_kova_typed(
+                    a.arg_pool[node.arg_start + k],
+                    ctx,
+                    unit_float_fns,
+                    hnames,
+                    mut demand,
+                    mut narrowed,
+                    false,
+                )
                 if av == null {
                     return null
                 }
@@ -690,27 +1114,153 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
             return out
         }
         Cexpr.Unary => {
-            let inner: ?String = a.cexpr_to_kova_typed(node.operand, ctx)
-            if inner == null {
-                return null
-            }
             match node.op {
-                CunOp.Not => return "(!(${inner}))"
-                CunOp.Neg => return "(-(${inner}))"
+                CunOp.Not => {
+                    let inner: ?String = a.cexpr_to_kova_typed(
+                        node.operand,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        !positive_bool,
+                    )
+                    if inner == null {
+                        return null
+                    }
+                    return "(!(${inner}))"
+                }
+                CunOp.Neg => {
+                    let op_fk: FloatExprKind = a.expr_float_kind(node.operand, ctx, unit_float_fns)
+                    if op_fk.is_optional() && !a.is_narrowed_nonnull(node.operand, ctx, narrowed) {
+                        return null
+                    }
+                    let inner: ?String = a.cexpr_to_kova_typed(
+                        node.operand,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        false,
+                    )
+                    if inner == null {
+                        return null
+                    }
+                    return "(-(${inner}))"
+                }
             }
         }
         Cexpr.Binary => {
             match node.op {
                 CbinOp.Eq, CbinOp.Ne, CbinOp.Lt, CbinOp.Le, CbinOp.Gt, CbinOp.Ge => {
-                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx)
-                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx)
+                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx, unit_float_fns)
+                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx, unit_float_fns)
                     let is_null_cmp: bool = a.is_null_lit(node.lhs) || a.is_null_lit(node.rhs)
                     if (
                         !is_null_cmp
                         && (lk != FloatExprKind.NotFloat || rk != FloatExprKind.NotFloat)
                     ) {
-                        let l_raw: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
-                        let r_raw: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
+                        let any_opt: bool = lk.is_optional() || rk.is_optional()
+                        if any_opt {
+                            if node.op != CbinOp.Eq && node.op != CbinOp.Ne {
+                                if (
+                                    (
+                                        lk.is_optional()
+                                        && !a.is_narrowed_nonnull(node.lhs, ctx, narrowed)
+                                    )
+                                    || (
+                                        rk.is_optional()
+                                        && !a.is_narrowed_nonnull(node.rhs, ctx, narrowed)
+                                    )
+                                ) {
+                                    return null
+                                }
+                            }
+                            let l_raw: ?String = a.cexpr_to_kova_typed(
+                                node.lhs,
+                                ctx,
+                                unit_float_fns,
+                                hnames,
+                                mut demand,
+                                mut narrowed,
+                                false,
+                            )
+                            let r_raw: ?String = a.cexpr_to_kova_typed(
+                                node.rhs,
+                                ctx,
+                                unit_float_fns,
+                                hnames,
+                                mut demand,
+                                mut narrowed,
+                                false,
+                            )
+                            if l_raw == null || r_raw == null {
+                                return null
+                            }
+                            var l: String = own l_raw
+                            var r: String = own r_raw
+                            if lk.is_f32() && rk.is_f64() {
+                                if lk == FloatExprKind.OptF32 {
+                                    demand.uses_opt_f32_to_f64 = true
+                                    l = "${hnames.opt_f32_to_f64}(${l})"
+                                } else {
+                                    l = "f64(${l})"
+                                }
+                            } else if lk.is_f64() && rk.is_f32() {
+                                if rk == FloatExprKind.OptF32 {
+                                    demand.uses_opt_f32_to_f64 = true
+                                    r = "${hnames.opt_f32_to_f64}(${r})"
+                                } else {
+                                    r = "f64(${r})"
+                                }
+                            }
+                            match node.op {
+                                CbinOp.Eq => {
+                                    demand.uses_opt_feq = true
+                                    return "${hnames.opt_feq}(${l}, ${r})"
+                                }
+                                CbinOp.Ne => {
+                                    demand.uses_opt_fne = true
+                                    return "${hnames.opt_fne}(${l}, ${r})"
+                                }
+                                CbinOp.Lt => {
+                                    demand.uses_opt_flt = true
+                                    return "${hnames.opt_flt}(${l}, ${r})"
+                                }
+                                CbinOp.Le => {
+                                    demand.uses_opt_fle = true
+                                    return "${hnames.opt_fle}(${l}, ${r})"
+                                }
+                                CbinOp.Gt => {
+                                    demand.uses_opt_fgt = true
+                                    return "${hnames.opt_fgt}(${l}, ${r})"
+                                }
+                                CbinOp.Ge => {
+                                    demand.uses_opt_fge = true
+                                    return "${hnames.opt_fge}(${l}, ${r})"
+                                }
+                                _ => return null
+                            }
+                        }
+                        let l_raw: ?String = a.cexpr_to_kova_typed(
+                            node.lhs,
+                            ctx,
+                            unit_float_fns,
+                            hnames,
+                            mut demand,
+                            mut narrowed,
+                            false,
+                        )
+                        let r_raw: ?String = a.cexpr_to_kova_typed(
+                            node.rhs,
+                            ctx,
+                            unit_float_fns,
+                            hnames,
+                            mut demand,
+                            mut narrowed,
+                            false,
+                        )
                         if l_raw == null || r_raw == null {
                             return null
                         }
@@ -722,12 +1272,30 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
                             r = "f64(${r})"
                         }
                         match node.op {
-                            CbinOp.Eq => return "kprove_feq(${l}, ${r})"
-                            CbinOp.Ne => return "kprove_fne(${l}, ${r})"
-                            CbinOp.Lt => return "kprove_flt(${l}, ${r})"
-                            CbinOp.Le => return "kprove_fle(${l}, ${r})"
-                            CbinOp.Gt => return "kprove_fgt(${l}, ${r})"
-                            CbinOp.Ge => return "kprove_fge(${l}, ${r})"
+                            CbinOp.Eq => {
+                                demand.uses_feq = true
+                                return "${hnames.feq}(${l}, ${r})"
+                            }
+                            CbinOp.Ne => {
+                                demand.uses_fne = true
+                                return "${hnames.fne}(${l}, ${r})"
+                            }
+                            CbinOp.Lt => {
+                                demand.uses_flt = true
+                                return "${hnames.flt}(${l}, ${r})"
+                            }
+                            CbinOp.Le => {
+                                demand.uses_fle = true
+                                return "${hnames.fle}(${l}, ${r})"
+                            }
+                            CbinOp.Gt => {
+                                demand.uses_fgt = true
+                                return "${hnames.fgt}(${l}, ${r})"
+                            }
+                            CbinOp.Ge => {
+                                demand.uses_fge = true
+                                return "${hnames.fge}(${l}, ${r})"
+                            }
                             _ => return null
                         }
                     }
@@ -771,8 +1339,24 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
                             _ => return null
                         }
                     }
-                    let l: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
-                    let r: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
+                    let l: ?String = a.cexpr_to_kova_typed(
+                        node.lhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        false,
+                    )
+                    let r: ?String = a.cexpr_to_kova_typed(
+                        node.rhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        false,
+                    )
                     if l == null || r == null {
                         return null
                     }
@@ -786,35 +1370,160 @@ fn (a: Carena).cexpr_to_kova_typed(id: usize, ctx: KovaEmitCtx) ?String {
                         _ => return null
                     }
                 }
-                CbinOp.And, CbinOp.Or, CbinOp.Imp, CbinOp.Iff => {
-                    let l: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
-                    let r: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
+                CbinOp.And => {
+                    let l: ?String = a.cexpr_to_kova_typed(
+                        node.lhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        positive_bool,
+                    )
+                    if l == null {
+                        return null
+                    }
+                    var added = List<String>.new()
+                    a.collect_nonnull_when(node.lhs, true, ctx, mut narrowed, mut added)
+                    let r: ?String = a.cexpr_to_kova_typed(
+                        node.rhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        positive_bool,
+                    )
+                    for ak in added {
+                        narrowed->remove(ak)
+                    }
+                    if r == null {
+                        return null
+                    }
+                    return "((${l}) && (${r}))"
+                }
+                CbinOp.Or => {
+                    let l: ?String = a.cexpr_to_kova_typed(
+                        node.lhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        positive_bool,
+                    )
+                    if l == null {
+                        return null
+                    }
+                    var added = List<String>.new()
+                    a.collect_nonnull_when(node.lhs, false, ctx, mut narrowed, mut added)
+                    let r: ?String = a.cexpr_to_kova_typed(
+                        node.rhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        positive_bool,
+                    )
+                    for ak in added {
+                        narrowed->remove(ak)
+                    }
+                    if r == null {
+                        return null
+                    }
+                    return "((${l}) || (${r}))"
+                }
+                CbinOp.Imp => {
+                    let l: ?String = a.cexpr_to_kova_typed(
+                        node.lhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        !positive_bool,
+                    )
+                    if l == null {
+                        return null
+                    }
+                    var added = List<String>.new()
+                    a.collect_nonnull_when(node.lhs, true, ctx, mut narrowed, mut added)
+                    let r: ?String = a.cexpr_to_kova_typed(
+                        node.rhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        positive_bool,
+                    )
+                    for ak in added {
+                        narrowed->remove(ak)
+                    }
+                    if r == null {
+                        return null
+                    }
+                    return "(!(${l}) || (${r}))"
+                }
+                CbinOp.Iff => {
+                    let l: ?String = a.cexpr_to_kova_typed(
+                        node.lhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        false,
+                    )
+                    let r: ?String = a.cexpr_to_kova_typed(
+                        node.rhs,
+                        ctx,
+                        unit_float_fns,
+                        hnames,
+                        mut demand,
+                        mut narrowed,
+                        false,
+                    )
                     if l == null || r == null {
                         return null
                     }
-                    match node.op {
-                        CbinOp.Iff => return "((${l}) == (${r}))"
-                        CbinOp.Imp => return "(!(${l}) || (${r}))"
-                        CbinOp.Or => return "((${l}) || (${r}))"
-                        CbinOp.And => return "((${l}) && (${r}))"
-                        _ => return null
-                    }
+                    return "((${l}) == (${r}))"
                 }
                 CbinOp.Add, CbinOp.Sub, CbinOp.Mul, CbinOp.Div, CbinOp.Rem => {
-                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx)
-                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx)
+                    let lk: FloatExprKind = a.expr_float_kind(node.lhs, ctx, unit_float_fns)
+                    let rk: FloatExprKind = a.expr_float_kind(node.rhs, ctx, unit_float_fns)
                     if lk != FloatExprKind.NotFloat || rk != FloatExprKind.NotFloat {
                         if node.op == CbinOp.Rem {
                             return null
                         }
                         if (
-                            (lk == FloatExprKind.F32 && rk == FloatExprKind.F64)
-                            || (lk == FloatExprKind.F64 && rk == FloatExprKind.F32)
+                            (lk.is_optional() && !a.is_narrowed_nonnull(node.lhs, ctx, narrowed))
+                            || (rk.is_optional() && !a.is_narrowed_nonnull(node.rhs, ctx, narrowed))
                         ) {
                             return null
                         }
-                        let l: ?String = a.cexpr_to_kova_typed(node.lhs, ctx)
-                        let r: ?String = a.cexpr_to_kova_typed(node.rhs, ctx)
+                        if (lk.is_f32() && rk.is_f64()) || (lk.is_f64() && rk.is_f32()) {
+                            return null
+                        }
+                        let l: ?String = a.cexpr_to_kova_typed(
+                            node.lhs,
+                            ctx,
+                            unit_float_fns,
+                            hnames,
+                            mut demand,
+                            mut narrowed,
+                            false,
+                        )
+                        let r: ?String = a.cexpr_to_kova_typed(
+                            node.rhs,
+                            ctx,
+                            unit_float_fns,
+                            hnames,
+                            mut demand,
+                            mut narrowed,
+                            false,
+                        )
                         if l == null || r == null {
                             return null
                         }
@@ -895,6 +1604,12 @@ fn (unit: LoadedUnit).sample_expr_for_param(pty: Ktype, idx_var: String) ?String
             match pty.inner {
                 OptInner.Str => return "kprove_sample_opt_str(${idx_var})"
                 OptInner.Bool => return "kprove_sample_opt_bool(${idx_var})"
+                OptInner.Float => {
+                    if pty.inner.kind == FloatKind.F64 {
+                        return "kprove_sample_opt_f64(${idx_var})"
+                    }
+                    return "kprove_sample_opt_f32(${idx_var})"
+                }
                 OptInner.Int => {
                     if pty.inner.kind == IntKind.Usize {
                         return "kprove_sample_opt_usize(${idx_var})"
@@ -999,6 +1714,7 @@ fn (k: Ktype).kova_type_spelling() ?String {
             match k.inner {
                 OptInner.Str => return "?String"
                 OptInner.Int => return "?${k.inner.kind.name()}"
+                OptInner.Float => return "?${k.inner.kind.name()}"
                 OptInner.Bool => return "?bool"
                 OptInner.Enum => return "?${k.inner.name}"
                 _ => return null
@@ -1200,6 +1916,16 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     helpers->append("    if (r % 3) == 0 { return null }\n")
     helpers->append("    return kprove_sample_u32(r / 3)\n")
     helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_opt_f64(r: u64) ?f64 {\n")
+    helpers->append("    let m: u64 = r % 17\n")
+    helpers->append("    if m == 16 { return null }\n")
+    helpers->append("    return kprove_sample_f64(m)\n")
+    helpers->append("}\n\n")
+    helpers->append("fn kprove_sample_opt_f32(r: u64) ?f32 {\n")
+    helpers->append("    let m: u64 = r % 17\n")
+    helpers->append("    if m == 16 { return null }\n")
+    helpers->append("    return kprove_sample_f32(m)\n")
+    helpers->append("}\n\n")
     helpers->append("fn kprove_sample_u8_list(r: u64) List<u8> {\n")
     helpers->append("    let m: u64 = r % 5\n")
     helpers->append("    if m == 0 { return List<u8>.new() }\n")
@@ -1238,6 +1964,10 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     helpers->append("    if o64 != null {\n        mix +%= o64\n    }\n")
     helpers->append("    let o32: ?u32 = kprove_sample_opt_u32(r)\n")
     helpers->append("    if o32 != null {\n        mix +%= u64(o32)\n    }\n")
+    helpers->append("    let of64: ?f64 = kprove_sample_opt_f64(r)\n")
+    helpers->append("    if of64 != null {\n        mix +%= f64.to_bits(of64)\n    }\n")
+    helpers->append("    let of32: ?f32 = kprove_sample_opt_f32(r)\n")
+    helpers->append("    if of32 != null {\n        mix +%= u64(f32.to_bits(of32))\n    }\n")
     helpers->append(
         "    mix +%= u64(kprove_sample_u8_list(r).len()) +% u64(kprove_sample_u32_list(r).len())\n",
     )
@@ -1250,27 +1980,60 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
     var rep = EmitTestsReport{ .. }
     var out = ""
     let all_fns: []checked::Function = unit.module.function_rows()
-    var unit_float_fns = Map<String, FloatKind>.new()
+    // R8-07: Build `unit_float_fns` ONCE per unit and borrow it across all functions (O(N), zero clones).
+    // R8-06: Collect colliding `__kprove_gen_*` user symbols across functions, types, and constants.
+    var unit_float_fns = Map<String, FloatExprKind>.new()
+    var used_gen_names = Set<String>.new()
     for uf in all_fns {
-        if uf.in_std || uf.generic || uf.ret == null {
+        if uf.in_std {
             continue
         }
-        let uret: Ktype = unit.classify_type(uf.ret)
-        match uret {
-            Ktype.Float => {
-                let uname: String = String.over(unit.module.text(uf.name)).clone()
-                if uf.owner != null {
-                    let uow: String = short_type_name(
-                        String.over(unit.module.text(uf.owner)).clone(),
-                    )
-                    unit_float_fns->put("${uow}.${uname}", uret.kind)
-                } else {
-                    unit_float_fns->put(own uname, uret.kind)
-                }
+        let raw_view: String = String.over(unit.module.text(uf.name))
+        record_if_gen_collision(raw_view, mut used_gen_names)
+        if uf.generic || uf.ret == null {
+            continue
+        }
+        let uret_fk: FloatExprKind = unit.classify_type(uf.ret).float_expr_kind()
+        if uret_fk != FloatExprKind.NotFloat {
+            let uname: String = raw_view.clone()
+            if uf.owner != null {
+                let uow: String = short_type_name(String.over(unit.module.text(uf.owner)).clone())
+                unit_float_fns->put("${uow}.${uname}", uret_fk)
+            } else {
+                unit_float_fns->put(own uname, uret_fk)
             }
-            _ => {}
         }
     }
+    for sl in unit.structs {
+        record_if_gen_collision(sl.name, mut used_gen_names)
+    }
+    for rf in unit.root_files {
+        for sl in rf.structs {
+            record_if_gen_collision(sl.name, mut used_gen_names)
+        }
+        for el in rf.enums {
+            record_if_gen_collision(el.name, mut used_gen_names)
+        }
+    }
+    for ef in unit.extra_files {
+        for sl in ef.structs {
+            record_if_gen_collision(sl.name, mut used_gen_names)
+        }
+        for el in ef.enums {
+            record_if_gen_collision(el.name, mut used_gen_names)
+        }
+    }
+    for ce in bound.const_vals.entries() {
+        record_if_gen_collision(ce.key, mut used_gen_names)
+    }
+    for ce in bound.file_const_vals.entries() {
+        record_if_gen_collision(ce.key, mut used_gen_names)
+    }
+    for ce in bound.module_const_vals.entries() {
+        record_if_gen_collision(ce.key, mut used_gen_names)
+    }
+    let helper_names: FloatHelperNames = build_float_helper_names(mut used_gen_names)
+    var unit_demand = FloatHelperDemand{ .. }
     for row_idx, f in all_fns {
         if f.in_std || f.loc == null || f.generic {
             continue
@@ -1316,22 +2079,23 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         var param_names = List<String>.new()
         var param_types = List<Ktype>.new()
         var int_types = Map<String, IntKind>.new()
-        var float_vars = Map<String, FloatKind>.new()
-        var float_fields = Map<String, FloatKind>.new()
+        var local_floats = Map<String, FloatExprKind>.new()
+        var float_fields = Map<String, FloatExprKind>.new()
         var struct_types = Map<String, String>.new()
+        let ret_fk: FloatExprKind = ret_ty.float_expr_kind()
+        if ret_fk != FloatExprKind.NotFloat {
+            local_floats->put("__res", ret_fk)
+        }
         match ret_ty {
             Ktype.Int => int_types->put("__res", ret_ty.kind)
-            Ktype.Float => float_vars->put("__res", ret_ty.kind)
             Ktype.Struct => {
                 struct_types->put("__res", ret_ty.name.clone())
                 let rfinfos: ?List<StructFieldInfo> = unit.struct_fields(ret_ty.type_raw)
                 if rfinfos != null {
                     for rfi in rfinfos {
-                        match rfi.ty {
-                            Ktype.Float => {
-                                float_fields->put("${ret_ty.name}.${rfi.name}", rfi.ty.kind)
-                            }
-                            _ => {}
+                        let rffk: FloatExprKind = rfi.ty.float_expr_kind()
+                        if rffk != FloatExprKind.NotFloat {
+                            float_fields->put("${ret_ty.name}.${rfi.name}", rffk)
                         }
                     }
                 }
@@ -1357,6 +2121,10 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 ok_params = false
                 break
             }
+            let pfk: FloatExprKind = pty.float_expr_kind()
+            if pfk != FloatExprKind.NotFloat {
+                local_floats->put(pname.clone(), pfk)
+            }
             match pty {
                 Ktype.Int => {
                     int_types->put(pname.clone(), pty.kind)
@@ -1364,7 +2132,6 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                         uses_usize_param = true
                     }
                 }
-                Ktype.Float => float_vars->put(pname.clone(), pty.kind)
                 Ktype.Struct => struct_types->put(pname.clone(), pty.name.clone())
                 _ => {}
             }
@@ -1380,14 +2147,15 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                     let finfos: ?List<StructFieldInfo> = unit.struct_fields(pty.type_raw)
                     if finfos != null {
                         for fi in finfos {
+                            let ffk: FloatExprKind = fi.ty.float_expr_kind()
+                            if ffk != FloatExprKind.NotFloat {
+                                float_fields->put("${pty.name}.${fi.name}", ffk)
+                            }
                             match fi.ty {
                                 Ktype.Int => {
                                     if fi.ty.kind == IntKind.Usize {
                                         uses_usize_param = true
                                     }
-                                }
-                                Ktype.Float => {
-                                    float_fields->put("${pty.name}.${fi.name}", fi.ty.kind)
                                 }
                                 Ktype.Optional => {
                                     match fi.ty.inner {
@@ -1419,6 +2187,9 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         var req_ok: bool = true
         var req_hints = List<u64>.new()
         var seen_hints = Set<u64>.new()
+        var fn_demand = FloatHelperDemand{ .. }
+        var req_narrowed = Set<String>.new()
+        var req_narrowed_tmp = List<String>.new()
         for pi in 0..<param_names.len() {
             let pty: Ktype = param_types[pi]
             match pty {
@@ -1437,17 +2208,31 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                             struct_fields: own fset,
                             struct_prefix: param_names[pi].clone(),
                             int_types: int_types.clone(),
-                            float_vars: float_vars.clone(),
+                            local_floats: local_floats.clone(),
                             float_fields: float_fields.clone(),
-                            float_fns: unit_float_fns.clone(),
                             struct_types: struct_types.clone(),
                         }
                         for inv in sc.invariants {
-                            let ki: ?String = bound.arena.cexpr_to_kova_typed(inv.expr, inv_ctx)
+                            let ki: ?String = bound.arena.cexpr_to_kova_typed(
+                                inv.expr,
+                                inv_ctx,
+                                unit_float_fns,
+                                helper_names,
+                                mut fn_demand,
+                                mut req_narrowed,
+                                true,
+                            )
                             if ki == null {
                                 req_ok = false
                                 break
                             }
+                            bound.arena.collect_nonnull_when(
+                                inv.expr,
+                                true,
+                                inv_ctx,
+                                mut req_narrowed,
+                                mut req_narrowed_tmp,
+                            )
                             req_exprs->push(own ki)
                         }
                     }
@@ -1463,19 +2248,33 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             struct_fields: Set<String>.new(),
             struct_prefix: null,
             int_types: own int_types,
-            float_vars: own float_vars,
+            local_floats: own local_floats,
             float_fields: own float_fields,
-            float_fns: unit_float_fns.clone(),
             struct_types: own struct_types,
         }
         if fcs != null && req_ok {
             for rq in fcs.requires {
                 bound.arena.collect_req_int_literals(rq.expr, mut req_hints, mut seen_hints)
-                let kr: ?String = bound.arena.cexpr_to_kova_typed(rq.expr, fn_ctx)
+                let kr: ?String = bound.arena.cexpr_to_kova_typed(
+                    rq.expr,
+                    fn_ctx,
+                    unit_float_fns,
+                    helper_names,
+                    mut fn_demand,
+                    mut req_narrowed,
+                    true,
+                )
                 if kr == null {
                     req_ok = false
                     break
                 }
+                bound.arena.collect_nonnull_when(
+                    rq.expr,
+                    true,
+                    fn_ctx,
+                    mut req_narrowed,
+                    mut req_narrowed_tmp,
+                )
                 req_exprs->push(own kr)
             }
         }
@@ -1498,7 +2297,15 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                 ens_untranslated = fcs.ensures.len()
             } else {
                 for en in fcs.ensures {
-                    let ke: ?String = bound.arena.cexpr_to_kova_typed(en.expr, fn_ctx)
+                    let ke: ?String = bound.arena.cexpr_to_kova_typed(
+                        en.expr,
+                        fn_ctx,
+                        unit_float_fns,
+                        helper_names,
+                        mut fn_demand,
+                        mut req_narrowed,
+                        true,
+                    )
                     if ke == null {
                         ens_untranslated += 1
                     } else {
@@ -1518,6 +2325,8 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
             )
             continue
         }
+
+        unit_demand->merge(fn_demand)
 
         rep.generated += 1
         let test_idx: usize = rep.generated
@@ -1807,16 +2616,33 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
                             out->append("                }\n")
                         }
                         Ktype.Optional => {
+                            let opt_needs_clone: bool
+                            match pty.inner {
+                                OptInner.Str => opt_needs_clone = true
+                                _ => opt_needs_clone = false
+                            }
                             out->append("                if __v_${pn} != null {\n")
-                            out->append(
-                                "                    let __orig_${pn}: ${tsp} = __v_${pn}.clone()\n",
-                            )
+                            if opt_needs_clone {
+                                out->append(
+                                    "                    let __orig_${pn}: ${tsp} = __v_${pn}.clone()\n",
+                                )
+                            } else {
+                                out->append(
+                                    "                    let __orig_${pn}: ${tsp} = __v_${pn}\n",
+                                )
+                            }
                             out->append("                    __v_${pn} = null\n")
                             out->append("                    if ${eval_call} == 2 {\n")
                             out->append("                        __shrink_steps += 1\n")
                             out->append("                        __shrunk_round = true\n")
                             out->append("                    } else {\n")
-                            out->append("                        __v_${pn} = own __orig_${pn}\n")
+                            if opt_needs_clone {
+                                out->append(
+                                    "                        __v_${pn} = own __orig_${pn}\n",
+                                )
+                            } else {
+                                out->append("                        __v_${pn} = __orig_${pn}\n")
+                            }
                             out->append("                    }\n")
                             out->append("                }\n")
                         }
@@ -1869,44 +2695,128 @@ pub fn (unit: LoadedUnit).emit_differential_tests(
         out->append("}\n\n")
     }
 
-    let uses_math: bool = out.contains("math::")
-    let uses_feq: bool = out.contains("kprove_feq(")
-    let uses_fne: bool = out.contains("kprove_fne(")
-    let uses_flt: bool = out.contains("kprove_flt(")
-    let uses_fle: bool = out.contains("kprove_fle(")
-    let uses_fgt: bool = out.contains("kprove_fgt(")
-    let uses_fge: bool = out.contains("kprove_fge(")
-    let uses_float_cmp: bool = uses_feq || uses_fne || uses_flt || uses_fle || uses_fgt || uses_fge
     var final_out = ""
     final_out->append(
         "// Auto-generated by `kprove --emit-tests` (seed=${seed}) with native shrinking & deterministic replay.\n",
     )
-    if uses_float_cmp {
+    if unit_demand.uses_std_float() {
         final_out->append("import std\n")
     }
-    if uses_math {
+    if unit_demand.uses_math {
         final_out->append("import std::math\n")
     }
     final_out->append("import std::testing\n\n")
-    if uses_feq {
-        final_out->append("fn kprove_feq<T: std::Float>(a: T, b: T) bool { return a == b }\n")
+    if unit_demand.uses_feq {
+        final_out->append(
+            "fn ${helper_names.feq}<T: std::Float>(a: T, b: T) bool { return a == b }\n",
+        )
     }
-    if uses_fne {
-        final_out->append("fn kprove_fne<T: std::Float>(a: T, b: T) bool { return a != b }\n")
+    if unit_demand.uses_fne {
+        final_out->append(
+            "fn ${helper_names.fne}<T: std::Float>(a: T, b: T) bool { return a != b }\n",
+        )
     }
-    if uses_flt {
-        final_out->append("fn kprove_flt<T: std::Float>(a: T, b: T) bool { return a < b }\n")
+    if unit_demand.uses_flt {
+        final_out->append(
+            "fn ${helper_names.flt}<T: std::Float>(a: T, b: T) bool { return a < b }\n",
+        )
     }
-    if uses_fle {
-        final_out->append("fn kprove_fle<T: std::Float>(a: T, b: T) bool { return a <= b }\n")
+    if unit_demand.uses_fle {
+        final_out->append(
+            "fn ${helper_names.fle}<T: std::Float>(a: T, b: T) bool { return a <= b }\n",
+        )
     }
-    if uses_fgt {
-        final_out->append("fn kprove_fgt<T: std::Float>(a: T, b: T) bool { return a > b }\n")
+    if unit_demand.uses_fgt {
+        final_out->append(
+            "fn ${helper_names.fgt}<T: std::Float>(a: T, b: T) bool { return a > b }\n",
+        )
     }
-    if uses_fge {
-        final_out->append("fn kprove_fge<T: std::Float>(a: T, b: T) bool { return a >= b }\n")
+    if unit_demand.uses_fge {
+        final_out->append(
+            "fn ${helper_names.fge}<T: std::Float>(a: T, b: T) bool { return a >= b }\n",
+        )
     }
-    if uses_float_cmp {
+    if unit_demand.uses_opt_feq {
+        final_out->append("fn ${helper_names.opt_feq}<T: std::Float>(a: ?T, b: ?T) bool {\n")
+        final_out->append("    if a == null || b == null {\n")
+        final_out->append("        return a == null && b == null\n")
+        final_out->append("    }\n")
+        final_out->append("    return a == b\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_fne {
+        final_out->append("fn ${helper_names.opt_fne}<T: std::Float>(a: ?T, b: ?T) bool {\n")
+        final_out->append("    if a == null || b == null {\n")
+        final_out->append("        return (a == null) != (b == null)\n")
+        final_out->append("    }\n")
+        final_out->append("    return a != b\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_flt {
+        final_out->append("fn ${helper_names.opt_flt}<T: std::Float>(a: ?T, b: ?T) bool {\n")
+        final_out->append("    if a == null || b == null {\n")
+        final_out->append("        return false\n")
+        final_out->append("    }\n")
+        final_out->append("    return a < b\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_fle {
+        final_out->append("fn ${helper_names.opt_fle}<T: std::Float>(a: ?T, b: ?T) bool {\n")
+        final_out->append("    if a == null || b == null {\n")
+        final_out->append("        return false\n")
+        final_out->append("    }\n")
+        final_out->append("    return a <= b\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_fgt {
+        final_out->append("fn ${helper_names.opt_fgt}<T: std::Float>(a: ?T, b: ?T) bool {\n")
+        final_out->append("    if a == null || b == null {\n")
+        final_out->append("        return false\n")
+        final_out->append("    }\n")
+        final_out->append("    return a > b\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_fge {
+        final_out->append("fn ${helper_names.opt_fge}<T: std::Float>(a: ?T, b: ?T) bool {\n")
+        final_out->append("    if a == null || b == null {\n")
+        final_out->append("        return false\n")
+        final_out->append("    }\n")
+        final_out->append("    return a >= b\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_f32_to_f64 {
+        final_out->append("fn ${helper_names.opt_f32_to_f64}(a: ?f32) ?f64 {\n")
+        final_out->append("    if a == null {\n")
+        final_out->append("        return null\n")
+        final_out->append("    }\n")
+        final_out->append("    return f64(a)\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_is_finite {
+        final_out->append("fn ${helper_names.opt_is_finite}<T: std::Float>(a: ?T) bool {\n")
+        final_out->append("    if a == null {\n")
+        final_out->append("        return false\n")
+        final_out->append("    }\n")
+        final_out->append("    return math::is_finite(a)\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_is_nan {
+        final_out->append("fn ${helper_names.opt_is_nan}<T: std::Float>(a: ?T) bool {\n")
+        final_out->append("    if a == null {\n")
+        final_out->append("        return false\n")
+        final_out->append("    }\n")
+        final_out->append("    return math::is_nan(a)\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_opt_is_inf {
+        final_out->append("fn ${helper_names.opt_is_inf}<T: std::Float>(a: ?T) bool {\n")
+        final_out->append("    if a == null {\n")
+        final_out->append("        return false\n")
+        final_out->append("    }\n")
+        final_out->append("    return math::is_inf(a)\n")
+        final_out->append("}\n")
+    }
+    if unit_demand.uses_any_helper() {
         final_out->append("\n")
     }
     final_out->append(helpers)

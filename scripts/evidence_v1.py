@@ -637,6 +637,7 @@ _CHILD_REQUIRED_CHECKS: dict[str, frozenset[str]] = {
     "quint_replay": frozenset("quint_replay.scenario_" + name for name in (
         "a_randomized_replay", "b_crash_restart_resume", "c_legacy_migrations",
         "d_sse_pagination_503", "e_pre_exec_failure_16_fields", "f_observed_model_trace",
+        "f_r107_r406_pending_compensation",
     )),
     "domain_property": frozenset({"domain_property_sanitize", "domain_property_release"}),
 }
@@ -644,9 +645,27 @@ _CHILD_REQUIRED_CHECKS: dict[str, frozenset[str]] = {
 # A missing numeric case or shortened seeded property run cannot lower this
 # denominator just by returning a smaller successful child report.
 CHILD_FIXED_COUNTS = {
-    "assurance_numeric_oracle": {"oracle_self_check": 4, "native_kova_vs_oracle": 2, "kprove_smt_vs_oracle": 57, "kprove_emit_tests_conformance": 7},
+    "assurance_numeric_oracle": {"oracle_self_check": 4, "native_kova_vs_oracle": 2, "kprove_smt_vs_oracle": 57, "kprove_emit_tests_conformance": 14},
+    "warm_cold_matrix": {
+        "M01_noop_hit_c_objc": 4, "M02_optional_header_create_remove_shadow": 5,
+        "M03_c_vs_objc_include_paths": 4, "M04_directive_splicing_and_timestamp": 15,
+        "M05_mixed_c_objc_archive_lazy_c": 7, "M06_unrelated_objc_archive_isolation": 6,
+        "M07_split_and_joined_linker_flags_dylib_first": 10, "M08_wrapper_cc_forward_and_inverse": 9,
+        "M09_kbind_deployment_target_and_objc_categories": 19, "M10_cert_and_output_tamper": 13,
+    },
+    "quint_replay": {
+        "quint_replay.scenario_b_crash_restart_resume": 4,
+        "quint_replay.scenario_c_legacy_migrations": 6,
+        "quint_replay.scenario_d_sse_pagination_503": 1,
+        "quint_replay.scenario_e_pre_exec_failure_16_fields": 2,
+        "quint_replay.scenario_f_observed_model_trace": 21,
+        "quint_replay.scenario_f_r107_r406_pending_compensation": 5,
+    },
     "domain_property": {"domain_property_sanitize": 2000, "domain_property_release": 2000},
 }
+# Random replay has a variable, independently planned final queue drain. Each
+# default seed must contribute 28 transitions plus its initial checkpoint.
+CHILD_MIN_COUNTS = {"quint_replay": {"quint_replay.scenario_a_randomized_replay": 3 * (28 + 1)}}
 
 _CHILD_TOOLS = {
     "assurance_numeric_oracle": {"kova": "kova", "kprove": "kprove", "z3": "z3", "cvc5": "cvc5"},
@@ -702,7 +721,39 @@ def validate_assurance_child(
             total = sum(inventory.values())
             cases = doc.get("cases")
             if doc.get("expected_cases") != total or doc.get("actual_cases") != total or doc.get("passed_cases") != total or doc.get("failed_cases") != 0 or not isinstance(cases, list) or len(cases) != total or not all(isinstance(c, dict) and c.get("status") == "PASS" for c in cases):
-                errors.append("numeric oracle receipt does not establish all 70 required successful cases")
+                errors.append(f"numeric oracle receipt does not establish all {total} required successful cases")
+    if require_pass and name == "quint_replay":
+        rows = doc.get("checks")
+        if isinstance(rows, list):
+            randomized_id = "quint_replay.scenario_a_randomized_replay"
+            row = next((r for r in rows if isinstance(r, dict) and r.get("id") == randomized_id), {})
+            count = row.get("expected_cases")
+            scenarios = doc.get("scenarios")
+            randomized = scenarios.get("scenario_a_randomized_replay") if isinstance(scenarios, dict) else None
+            per_seed = randomized.get("per_seed") if isinstance(randomized, dict) else None
+            seeds = [42, 1337, 9001]
+            if (not _is_strict_int(count) or count < CHILD_MIN_COUNTS[name][randomized_id]
+                or row.get("actual_cases") != count or doc.get("seeds") != seeds
+                or not isinstance(per_seed, list) or len(per_seed) != len(seeds)
+                or not all(isinstance(item, dict) and item.get("seed") == seed
+                           and _is_strict_int(item.get("steps")) and item["steps"] >= 28
+                           for item, seed in zip(per_seed, seeds))
+                or count != sum(item["steps"] + 1 for item in per_seed)):
+                errors.append("randomized replay receipt lacks all default seed checkpoints and planned final drains")
+    if require_pass and name == "domain_property":
+        scope = doc.get("scope")
+        summary = doc.get("summary")
+        if (not isinstance(scope, dict) or scope.get("allocation") != "mixed_explicit_automatic"
+            or scope.get("execution") != "sequential_cpu_model" or not isinstance(scope.get("not_checked"), list)
+            or not {"concurrent_allocator_calls", "duplicate_explicit_manual_ids", "direct_state_constructors", "live_gpu"}.issubset(
+                v for v in scope["not_checked"] if isinstance(v, str))
+            or not isinstance(summary, dict) or any(summary.get(k) != v for k, v in {
+                "seeds_count": 4, "explicit_allocators_per_seed": 2, "auto_allocators_per_seed": 4,
+                "ring_allocators_per_seed": 6, "owner_allocators_per_seed": 6,
+                "rings_per_seed": 12, "slot_tables_per_seed": 12, "domain_id_collisions": 0,
+                "validated_oracle_steps": 4000, "unvalidated_oracle_steps": 0,
+            }.items())):
+            errors.append("domain property receipt lacks default mixed-domain CPU model coverage or explicit scope limits")
     digests = doc.get("tool_digests", {})
     if isinstance(digests, dict):
         for child_name, gate_name in _CHILD_TOOLS.get(name, {}).items():

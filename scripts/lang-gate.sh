@@ -633,7 +633,9 @@ def assurance_step_metrics(evidence, step, result, input_identity, abi_scope, aq
                 metrics["expected_cases"] = sum(row["expected_cases"] for row in rows)
                 metrics["actual_cases"] = sum(row["actual_cases"] for row in rows)
             if sname in evidence.CHILD_FIXED_COUNTS:
-                metrics["expected_cases"] = sum(evidence.CHILD_FIXED_COUNTS[sname].values())
+                fixed = sum(evidence.CHILD_FIXED_COUNTS[sname].values())
+                lower_bounds = evidence.CHILD_MIN_COUNTS.get(sname)
+                metrics["expected_cases"] = max(metrics["expected_cases"], fixed + sum(lower_bounds.values())) if lower_bounds else fixed
             # Human summaries are not the machine evidence; keep the
             # canonical child record and its independently verifiable hash.
             metrics["raw_samples"] = None

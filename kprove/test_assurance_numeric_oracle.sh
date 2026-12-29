@@ -96,7 +96,7 @@ assert isinstance(ev["kprove_binary_sha256"], str) and len(ev["kprove_binary_sha
 assert ev["seed"] == want_seed, ev.get("seed")
 assert ev["inject_mismatch"] is None, ev.get("inject_mismatch")
 assert ev["overall_status"] == "pass", ev.get("overall_status")
-assert ev["expected_cases"] == 70, ev["expected_cases"]
+assert ev["expected_cases"] == 77, ev["expected_cases"]
 assert ev["actual_cases"] == ev["expected_cases"], (ev["actual_cases"], ev["expected_cases"])
 assert ev["passed_cases"] == ev["expected_cases"], (ev["passed_cases"], ev["expected_cases"])
 assert ev["failed_cases"] == 0, ev["failed_cases"]
@@ -139,13 +139,27 @@ assert ev["legs"]["native_kova_vs_oracle"]["sanitize_rc"] == 0
 assert ev["legs"]["native_kova_vs_oracle"]["release_rc"] == 0
 assert ev["legs"]["kprove_emit_tests_conformance"]["sanitize_rc"] == 0
 assert ev["legs"]["kprove_emit_tests_conformance"]["release_rc"] == 0
-neg = ev["legs"]["kprove_emit_tests_conformance"]["negative_property"]
+emit = ev["legs"]["kprove_emit_tests_conformance"]
+assert emit["expected_cases"] == emit["actual_cases"] == 14
+assert emit["generated"] == emit["translated_assertions"] == 29
+assert emit["sanitize_passed"] == emit["release_passed"] == 32
+subsuites = emit["subsuites"]
+expected_subsuites = {"r6_03_scalar_floats": (4, 14), "r7_05_opt_floats": (4, 12), "r8_06_hygienic_helpers": (3, 6)}
+assert set(subsuites) == set(expected_subsuites)
+for name, (case_count, native_count) in expected_subsuites.items():
+    sub = subsuites[name]
+    assert sub["status"] == "PASS" and sub["expected_cases"] == sub["actual_cases"] == case_count
+    assert len(set(sub["expected_generated_test_names"])) == native_count
+    assert sorted(sub["expected_generated_test_names"]) == sorted(sub["generated_test_names"])
+neg = emit["negative_property"]
 assert neg["status"] == "PASS" and neg["expected_cases"] == neg["actual_cases"] == 3
 for mode in ("sanitize", "release"):
     assert ev["legs"]["native_kova_vs_oracle"]["native_execution"][mode]["cached"] == 0
     assert ev["legs"]["native_kova_vs_oracle"]["native_execution"][mode]["fresh_passed"] == 18
-    assert ev["legs"]["kprove_emit_tests_conformance"]["native_execution"][mode]["cached"] == 0
-    assert ev["legs"]["kprove_emit_tests_conformance"]["native_execution"][mode]["fresh_passed"] == 14
+    for name, (_, native_count) in expected_subsuites.items():
+        execution = subsuites[name]["native_execution"][mode]
+        assert execution["cached"] == 0 and execution["fresh_passed"] == native_count
+        assert sorted(execution["observed_names"]) == sorted(subsuites[name]["expected_generated_test_names"])
     assert neg["native_execution"][mode]["rc"] == 1 and neg["native_execution"][mode]["cached"] == 0
     assert neg["native_execution"][mode]["fresh_passed"] == neg["native_execution"][mode]["fresh_failed"] == 1
 

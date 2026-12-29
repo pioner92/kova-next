@@ -447,6 +447,149 @@ test "R1-12 independent OwnerIdAllocator.new_unique instances never collide acro
     )
 }
 
+test "R1-12 disjoint explicit with_domain vs automatic new_unique namespaces never collide" {
+    testing::expect(AUTO_DOMAIN_BIT == 9223372036854775808)
+
+    // Explicit manual namespace rejects 0 and any value with high bit set (>= AUTO_DOMAIN_BIT).
+    testing::expect(OwnerIdAllocator.with_domain(0).error == SlotError.InvalidDomain)
+    testing::expect(OwnerIdAllocator.with_domain(AUTO_DOMAIN_BIT).error == SlotError.InvalidDomain)
+    testing::expect(
+        OwnerIdAllocator.with_domain(AUTO_DOMAIN_BIT + 1).error == SlotError.InvalidDomain,
+    )
+    testing::expect(OwnerIdAllocator.with_domain(u64.MAX).error == SlotError.InvalidDomain)
+
+    // Upper boundary of manual namespace succeeds cleanly.
+    let max_manual: OwnerIdAllocator = try OwnerIdAllocator.with_domain(AUTO_DOMAIN_BIT - 1)
+    testing::expect(
+        max_manual.domain_id == AUTO_DOMAIN_BIT - 1
+        && max_manual.domain_id < AUTO_DOMAIN_BIT
+        && max_manual.next_id == 1,
+    )
+
+    // Internal auto constructor rejects 0, manual IDs, and AUTO_DOMAIN_BIT itself.
+    testing::expect(OwnerIdAllocator.from_auto_domain(0).error == SlotError.IdExhausted)
+    testing::expect(OwnerIdAllocator.from_auto_domain(1).error == SlotError.IdExhausted)
+    testing::expect(
+        OwnerIdAllocator.from_auto_domain(AUTO_DOMAIN_BIT).error == SlotError.IdExhausted,
+    )
+
+    // Mix explicit with_domain(1), with_domain(2), and multiple new_unique() allocators in one process!
+    var exp_1: OwnerIdAllocator = try OwnerIdAllocator.with_domain(1)
+    var exp_2: OwnerIdAllocator = try OwnerIdAllocator.with_domain(2)
+    var auto_1: OwnerIdAllocator = try OwnerIdAllocator.new_unique()
+    var auto_2: OwnerIdAllocator = try OwnerIdAllocator.new_unique()
+    testing::expect(
+        exp_1.domain_id == 1
+        && exp_2.domain_id == 2
+        && exp_1.domain_id < AUTO_DOMAIN_BIT
+        && exp_2.domain_id < AUTO_DOMAIN_BIT
+        && auto_1.domain_id > AUTO_DOMAIN_BIT
+        && auto_2.domain_id > auto_1.domain_id,
+    )
+
+    var st_exp1: SlotTableState = try exp_1->alloc_table_state()
+    var st_exp2: SlotTableState = try exp_2->alloc_table_state()
+    var st_auto1: SlotTableState = try auto_1->alloc_table_state()
+    var st_auto2: SlotTableState = try auto_2->alloc_table_state()
+    testing::expect(
+        st_exp1.owner_id == 1
+        && st_exp2.owner_id == 1
+        && st_auto1.owner_id == 1
+        && st_auto2.owner_id == 1,
+    )
+
+    var ge1: [2]u32 = [2]u32.filled(0)
+    var oe1: [2]bool = [2]bool.filled(false)
+    var ne1: [2]u32 = [2]u32.filled(0)
+    var ge2: [2]u32 = [2]u32.filled(0)
+    var oe2: [2]bool = [2]bool.filled(false)
+    var ne2: [2]u32 = [2]u32.filled(0)
+    var ga1: [2]u32 = [2]u32.filled(0)
+    var oa1: [2]bool = [2]bool.filled(false)
+    var na1: [2]u32 = [2]u32.filled(0)
+    var ga2: [2]u32 = [2]u32.filled(0)
+    var oa2: [2]bool = [2]bool.filled(false)
+    var na2: [2]u32 = [2]u32.filled(0)
+    testing::expect(st_exp1->init_slot_table(mut ge1[0..], mut oe1[0..], mut ne1[0..]) == 0)
+    testing::expect(st_exp2->init_slot_table(mut ge2[0..], mut oe2[0..], mut ne2[0..]) == 0)
+    testing::expect(st_auto1->init_slot_table(mut ga1[0..], mut oa1[0..], mut na1[0..]) == 0)
+    testing::expect(st_auto2->init_slot_table(mut ga2[0..], mut oa2[0..], mut na2[0..]) == 0)
+
+    let he1_opt: ?SlotHandle = st_exp1->slot_alloc(ge1[0..], mut oe1[0..], ne1[0..])
+    let he2_opt: ?SlotHandle = st_exp2->slot_alloc(ge2[0..], mut oe2[0..], ne2[0..])
+    let ha1_opt: ?SlotHandle = st_auto1->slot_alloc(ga1[0..], mut oa1[0..], na1[0..])
+    let ha2_opt: ?SlotHandle = st_auto2->slot_alloc(ga2[0..], mut oa2[0..], na2[0..])
+    testing::expect(he1_opt != null && he2_opt != null && ha1_opt != null && ha2_opt != null)
+    if he1_opt != null && he2_opt != null && ha1_opt != null && ha2_opt != null {
+        let he1: SlotHandle = he1_opt
+        let he2: SlotHandle = he2_opt
+        let ha1: SlotHandle = ha1_opt
+        let ha2: SlotHandle = ha2_opt
+
+        // 100% cross-domain rejection between explicit and automatic allocators.
+        testing::expect(!he1.is_valid_in(st_auto1, ga1[0..], oa1[0..]))
+        testing::expect(!he1.is_valid_in(st_auto2, ga2[0..], oa2[0..]))
+        testing::expect(!he2.is_valid_in(st_auto1, ga1[0..], oa1[0..]))
+        testing::expect(!ha1.is_valid_in(st_exp1, ge1[0..], oe1[0..]))
+        testing::expect(!ha1.is_valid_in(st_exp2, ge2[0..], oe2[0..]))
+        testing::expect(!ha2.is_valid_in(st_exp1, ge1[0..], oe1[0..]))
+        testing::expect(st_auto1.slot_lookup_index(ga1[0..], oa1[0..], he1) == null)
+        testing::expect(st_exp1.slot_lookup_index(ge1[0..], oe1[0..], ha1) == null)
+        testing::expect(!st_auto1->slot_free(mut ga1[0..], mut oa1[0..], mut na1[0..], he1))
+        testing::expect(!st_exp1->slot_free(mut ge1[0..], mut oe1[0..], mut ne1[0..], ha1))
+        testing::expect(
+            st_exp1.live_count == 1
+            && st_exp2.live_count == 1
+            && st_auto1.live_count == 1
+            && st_auto2.live_count == 1,
+        )
+
+        // Own handles still free cleanly.
+        testing::expect(st_exp1->slot_free(mut ge1[0..], mut oe1[0..], mut ne1[0..], he1))
+        testing::expect(st_exp2->slot_free(mut ge2[0..], mut oe2[0..], mut ne2[0..], he2))
+        testing::expect(st_auto1->slot_free(mut ga1[0..], mut oa1[0..], mut na1[0..], ha1))
+        testing::expect(st_auto2->slot_free(mut ga2[0..], mut oa2[0..], mut na2[0..], ha2))
+        testing::expect(
+            st_exp1.live_count == 0
+            && st_exp2.live_count == 0
+            && st_auto1.live_count == 0
+            && st_auto2.live_count == 0,
+        )
+    }
+
+    // Exercise the Z3+cvc5 explicit-vs-auto disjointness theorem across boundary values.
+    var gm: [2]u32 = [2]u32.filled(0)
+    var om: [2]bool = [2]bool.filled(false)
+    var nm: [2]u32 = [2]u32.filled(0)
+    var ga: [2]u32 = [2]u32.filled(0)
+    var oa: [2]bool = [2]bool.filled(false)
+    var na: [2]u32 = [2]u32.filled(0)
+    testing::expect(
+        verify_explicit_and_auto_domains_disjoint(
+            1,
+            AUTO_DOMAIN_BIT + 1,
+            mut gm[0..],
+            mut om[0..],
+            mut nm[0..],
+            mut ga[0..],
+            mut oa[0..],
+            mut na[0..],
+        ),
+    )
+    testing::expect(
+        verify_explicit_and_auto_domains_disjoint(
+            AUTO_DOMAIN_BIT - 1,
+            u64.MAX,
+            mut gm[0..],
+            mut om[0..],
+            mut nm[0..],
+            mut ga[0..],
+            mut oa[0..],
+            mut na[0..],
+        ),
+    )
+}
+
 test "OwnerIdAllocator issues strictly increasing unique non-zero table IDs and rejects recreated-table handles" {
     var alloc: OwnerIdAllocator = try OwnerIdAllocator.with_domain(88)
     testing::expect(alloc.domain_id == 88 && alloc.next_id == 1)

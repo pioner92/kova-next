@@ -24,6 +24,11 @@ pub const MAX_IN_FLIGHT: usize = 3
 /// Metal constant-buffer offset/stride alignment in bytes on Apple Silicon.
 pub const METAL_BUFFER_ALIGN: usize = 256
 
+/// High bit (`1 << 63` = `0x8000_0000_0000_0000`) strictly partitioning the 64-bit `domain_id` space:
+/// - Explicit manual domains (`RingIdAllocator.with_domain`): `[1 ..< AUTO_DOMAIN_BIT]` (bit 63 == 0).
+/// - Automatic process-unique domains (`RingIdAllocator.new_unique`): `(AUTO_DOMAIN_BIT ..= u64.MAX]` (bit 63 == 1).
+pub const AUTO_DOMAIN_BIT: u64 = 9223372036854775808
+
 /// Pure domain-scoped monotonic allocator issuing strictly increasing unique non-zero `ring_id`
 /// values bound to a non-zero `domain_id` across `FrameRingState` lifetimes.
 pub struct RingIdAllocator implements std::Equality {
@@ -31,21 +36,114 @@ pub struct RingIdAllocator implements std::Equality {
     pub next_id: u64,
 }
 
-/// Constructs a fresh pure `RingIdAllocator` bound to an explicit non-zero `domain_id`,
-/// starting at `next_id = 1` (never issuing `0`).
+/// Constructs a fresh pure `RingIdAllocator` bound to an explicit manual `domain_id` in
+/// `[1 ..< AUTO_DOMAIN_BIT]` (`bit 63 == 0`), starting at `next_id = 1` (never issuing `0`).
 ///
-/// Returns `GpuError.InvalidToken` if `domain_id == 0`. For automatic process-unique domains
-/// across independent allocator instances, call `RingIdAllocator.new_unique()`.
+/// Returns `GpuError.InvalidToken` if `domain_id == 0` or `domain_id >= AUTO_DOMAIN_BIT`
+/// (the high-bit namespace is reserved exclusively for `RingIdAllocator.new_unique()`).
 //@ no_alloc
 //@ no_panic
 //@ effects pure
-//@ ensures domain_id == 0 ==> result.error == GpuError.InvalidToken
-//@ ensures domain_id > 0 ==> (result.error == null && result.domain_id == domain_id && result.next_id == 1)
+//@ ensures (domain_id == 0 || domain_id >= AUTO_DOMAIN_BIT) ==> result.error == GpuError.InvalidToken
+//@ ensures (domain_id >= 1 && domain_id < AUTO_DOMAIN_BIT) ==> (result.error == null && result.domain_id == domain_id && result.domain_id >= 1 && result.domain_id < AUTO_DOMAIN_BIT && result.next_id == 1)
+//@ ensures result.error == null ==> (result.domain_id >= 1 && result.domain_id < AUTO_DOMAIN_BIT)
 pub fn RingIdAllocator.with_domain(domain_id: u64) RingIdAllocator!GpuError {
-    if domain_id == 0 {
+    if domain_id == 0 || domain_id >= AUTO_DOMAIN_BIT {
         return GpuError.InvalidToken
     }
     return RingIdAllocator{ domain_id: domain_id, next_id: 1 }
+}
+
+/// Internal pure constructor for automatic process-unique domains (`domain_id > AUTO_DOMAIN_BIT`,
+/// bit 63 == 1) allocated by `RingIdAllocator.new_unique()`.
+///
+/// Returns `GpuError.IdExhausted` if `domain_id <= AUTO_DOMAIN_BIT` (including `0` on counter
+/// exhaustion or any manual-namespace value), statically guaranteeing strict disjointness from
+/// `RingIdAllocator.with_domain()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures domain_id <= AUTO_DOMAIN_BIT ==> result.error == GpuError.IdExhausted
+//@ ensures domain_id > AUTO_DOMAIN_BIT ==> (result.error == null && result.domain_id == domain_id && result.domain_id > AUTO_DOMAIN_BIT && result.domain_id >= AUTO_DOMAIN_BIT && result.next_id == 1)
+//@ ensures result.error == null ==> (result.domain_id > AUTO_DOMAIN_BIT && result.domain_id >= AUTO_DOMAIN_BIT)
+fn RingIdAllocator.from_auto_domain(domain_id: u64) RingIdAllocator!GpuError {
+    if domain_id <= AUTO_DOMAIN_BIT {
+        return GpuError.IdExhausted
+    }
+    return RingIdAllocator{ domain_id: domain_id, next_id: 1 }
+}
+
+/// Machine-checked R1-12 namespace-disjointness proof: ANY explicit allocator from
+/// `with_domain(manual_dom)` (`1 <= manual_dom < AUTO_DOMAIN_BIT`) and ANY automatic allocator
+/// from `from_auto_domain(auto_dom)` (`auto_dom > AUTO_DOMAIN_BIT`) ALWAYS receive strictly
+/// disjoint `domain_id`s (`manual.domain_id < AUTO_DOMAIN_BIT < auto.domain_id`), and their
+/// rings (even with identical `ring_id == 1`, `epoch == 1`, `slot == 0`, `gen == 1`) NEVER
+/// accept each other's slot completions.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (manual_dom >= 1 && manual_dom < AUTO_DOMAIN_BIT && auto_dom > AUTO_DOMAIN_BIT) ==> result
+pub fn verify_explicit_and_auto_domains_disjoint(manual_dom: u64, auto_dom: u64) bool {
+    let m_res: RingIdAllocator!GpuError = RingIdAllocator.with_domain(manual_dom)
+    let a_res: RingIdAllocator!GpuError = RingIdAllocator.from_auto_domain(auto_dom)
+    if m_res.error != null || a_res.error != null {
+        return false
+    }
+    var m_alloc: RingIdAllocator = m_res
+    var a_alloc: RingIdAllocator = a_res
+    if (
+        m_alloc.domain_id >= AUTO_DOMAIN_BIT
+        || a_alloc.domain_id <= AUTO_DOMAIN_BIT
+        || m_alloc.domain_id == a_alloc.domain_id
+    ) {
+        return false
+    }
+    let mr_res: FrameRingState!GpuError = m_alloc->alloc_frame_ring()
+    let ar_res: FrameRingState!GpuError = a_alloc->alloc_frame_ring()
+    if mr_res.error != null || ar_res.error != null {
+        return false
+    }
+    var m_ring: FrameRingState = mr_res
+    var a_ring: FrameRingState = ar_res
+    let ma_opt: ?AcquiredSlot = m_ring->acquire_frame_slot()
+    let aa_opt: ?AcquiredSlot = a_ring->acquire_frame_slot()
+    if ma_opt == null || aa_opt == null {
+        return false
+    }
+    let ma: AcquiredSlot = ma_opt
+    let aa: AcquiredSlot = aa_opt
+    let cross_ma: bool = m_ring->complete_frame_slot(
+        aa.domain_id,
+        aa.ring_id,
+        aa.epoch,
+        aa.slot,
+        aa.gen,
+    )
+    let cross_am: bool = a_ring->complete_frame_slot(
+        ma.domain_id,
+        ma.ring_id,
+        ma.epoch,
+        ma.slot,
+        ma.gen,
+    )
+    if cross_ma || cross_am || !m_ring.busy[0] || !a_ring.busy[0] {
+        return false
+    }
+    let ok_m: bool = m_ring->complete_frame_slot(
+        ma.domain_id,
+        ma.ring_id,
+        ma.epoch,
+        ma.slot,
+        ma.gen,
+    )
+    let ok_a: bool = a_ring->complete_frame_slot(
+        aa.domain_id,
+        aa.ring_id,
+        aa.epoch,
+        aa.slot,
+        aa.gen,
+    )
+    return ok_m && ok_a && !m_ring.busy[0] && !a_ring.busy[0]
 }
 
 /// Allocates the next strictly increasing unique non-zero `ring_id` in `alloc.domain_id`.

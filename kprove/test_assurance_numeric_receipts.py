@@ -135,6 +135,30 @@ class NumericAssuranceTests(unittest.TestCase):
         output = "\n".join(f'pass src/test.kova "{name}"' for name in renamed)
         self.assertFalse(oracle.kova_fresh_inventory_ok(oracle.kova_test_execution(output), expected))
 
+    def test_new_emit_subsuites_keep_fixed_independent_inventory(self):
+        fixtures = (
+            (oracle.R7_05_OPT_FLOAT_CONTRACTS, oracle.R7_05_EXPECTED_FN_COUNT, {
+                "ret_opt_f64_max", "always_some_f64_max", "always_some_f32_max",
+                "ret_opt_f64_finite", "ret_opt_f32_finite", "ret_opt_f64_nan_ne_self",
+                "take_opt_f64_max", "id_opt_f64_finite", "id_opt_f64_nan", "id_opt_f64_inf", "id_opt_f64_null",
+            }),
+            (oracle.R8_06_HYGIENIC_CONTRACTS, oracle.R8_06_EXPECTED_FN_COUNT, {
+                "kprove_feq", "kprove_fne", "__kprove_gen_feq", "call_user_feq", "mixed_float_cmp",
+            }),
+        )
+        import re
+        for source, fn_count, fixture_names in fixtures:
+            names = re.findall(r"^pub fn (\w+)\(", source, re.MULTILINE)
+            self.assertEqual(len(names), fn_count)
+            self.assertEqual(set(names), fixture_names)
+        with patch.object(oracle, "run_emit_tests_leg", side_effect=OSError("positive fixture unavailable")), \
+                patch.object(oracle, "run_negative_emit_tests_leg", side_effect=OSError("negative fixture unavailable")):
+            cases, summary = oracle.run_emit_tests_conformance_leg(Path("unused"), "unused", 1, 1, None)
+        self.assertEqual((summary["expected_cases"], summary["actual_cases"], summary["infrastructure_error_count"]), (14, 0, 4))
+        self.assertEqual(len(cases), 4)
+        self.assertEqual(summary["status"], "INFRASTRUCTURE_ERROR")
+        self.assertEqual(set(summary["subsuites"]), {"r6_03_scalar_floats", "r7_05_opt_floats", "r8_06_hygienic_helpers"})
+
     def test_owned_descendants_are_cleaned_on_success_timeout_and_outer_term(self):
         # The harmless descendant writes a marker only after receiving a file
         # handshake. It also exits independently after two seconds, even if a test

@@ -4,7 +4,7 @@
 Runs isolated SQLite/WAL + local daemon tests (only inert mock-CLI scripts and
 loopback HTTP/SSE) and a separate, actual Quint-exported deterministic trace.
 The randomized Python reference test is an independently authored scenario, NOT
-an exported Quint trace. Handwritten B–E scenarios check explicit landmarks.
+an exported Quint trace. Handwritten B–E and G scenarios check explicit landmarks.
 Scenario F imports an ITF trace from the same model's executable subset and
 compares expected/observed projected state after every transition. Neither
 bounded simulation nor the executable subset proves arbitrary daemon behavior.
@@ -18,15 +18,18 @@ Scenarios:
     -> authorized `POST /v1/agents/{id}/queue/resume` -> `queue_resumed` & clean completion.
   - Scenario C: Genuine legacy pre-`paused` SQLite DB migrations (v3 schema AND pre-`paused`
     v4 held-queue DB) -> old rows survive, held items migrate to `paused` with atomic
-    `queue_paused` events and never auto-run until explicit resume.
+    `queue_paused` events and never auto-run until explicit resume; also clock-jump
+    and already-paused-profile migrations (R4-04/R8-05).
   - Scenario D: Paginated SSE catch-up (`?once=1&after_seq=...&limit=...`) + `503
     replay_incomplete` verifying `resume_after_seq` NEVER skips undelivered events.
   - Scenario E: Pre-exec failure (`queue_failed` permanent + `queue_retry_scheduled`
     transient 429 + wrong-agent 404 preserving retry timer) full 16-field payload check.
   - Scenario F: Actual Quint-exported trace of 20 deterministic transitions,
     including child/daemon crash, restart, pause/resume and permanent pre-exec refusal.
-    SQLite rollback injection, arbitrary migration histories and the known R7/R8
-    residuals are outside the executable model replay's current coverage.
+    SQLite rollback injection and arbitrary migration histories are outside the
+    exported model trace's coverage.
+  - Scenario G: Handwritten local SQLite rollback-refusal fixture independently
+    checks pending compensation dedup and authoritative enqueue/resume responses.
 """
 
 from __future__ import annotations
@@ -69,6 +72,7 @@ INVARIANTS_LIST = [
     "inv_live_sse_ordered_and_complete",
     "inv_no_retry_on_unknown_or_terminal",
     "inv_paused_never_auto_runs",
+    "inv_compensate_state_consistent",
     "inv_db_matches_journal_transitions",
 ]
 
@@ -560,8 +564,9 @@ def check_all_quint_invariants(
     *,
     legacy_queue_ids: frozenset[str] = frozenset(),
     legacy_terminal_turn_ids: frozenset[str] = frozenset(),
+    legacy_paused_queue_ids: frozenset[str] = frozenset(),
 ) -> None:
-    """Checks the executable projection of the 7 model properties + richer payload/link consistency.
+    """Checks the executable projection of the model properties + richer payload/link consistency.
 
     Legacy exceptions are *explicit entity IDs* for the synthetic historical
     fixture's absent event fields/history. They never exempt newly created rows.
@@ -717,8 +722,13 @@ def check_all_quint_invariants(
         retries = item_event_seqs.get((qid, "queue_retry_scheduled"), [])
         assert len(enq) == 1, f"queue item {qid} must have exactly one enqueue event"
         assert all(seq > enq[0] for seq in starts + finishes + pauses + resumes + retries), f"queue {qid} transition before enqueue"
+        # R8-05 old profiles can carry a paused ROW marker with no historical
+        # pause event. Exempt only the exact seeded ID with no subsequent
+        # transitions; any present/new pause/resume/start still checks fully.
+        legacy_row_only_pause = (qid in legacy_paused_queue_ids and st == "paused"
+                                 and not (starts or finishes or pauses or resumes or retries))
         if st == "paused":
-            assert pauses and max(pauses) > max(resumes, default=0), f"paused {qid} missing/latest queue_paused"
+            assert legacy_row_only_pause or (pauses and max(pauses) > max(resumes, default=0)), f"paused {qid} missing/latest queue_paused"
         elif st in ("queued", "running", "completed") and pauses:
             assert max(resumes, default=0) > max(pauses), f"queue {qid} advanced without explicit resume"
         for start in starts:
@@ -744,7 +754,7 @@ def check_all_quint_invariants(
         explicit_starting = qid in linked and t_by_id[linked[qid]]["state"] == "starting"
         reconciled_orphan = st == "unknown_outcome" and qid not in linked
         legacy_terminal = q.get("turn_id") in legacy_terminal_turn_ids
-        if not explicit_starting and not reconciled_orphan and not legacy_terminal:
+        if not explicit_starting and not reconciled_orphan and not legacy_terminal and not (legacy_row_only_pause and last_kind == "queue_enqueued"):
             if last_kind == "turn_started":
                 assert st == "running", f"queue {qid}: latest event turn_started but status={st}"
             elif last_kind == "turn_finished":
@@ -1624,6 +1634,25 @@ def run_scenario_b_crash_restart_resume(engine_bin: Path, log) -> dict[str, Any]
     return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals}
 
 
+def seed_complete_terminal_event(conn: sqlite3.Connection, seq: int, tid: str) -> None:
+    """Complete a historical fixture's turn snapshot BEFORE starting migration.
+
+    Keep the deliberate causal event ordering and legacy queue payload shape,
+    but do not weaken the checker for a terminal event which is actually present.
+    This only constructs fixture input; expectations are checked after migration.
+    """
+    original = conn.execute("SELECT event_type, payload_json FROM journal_events WHERE seq = ?", (seq,)).fetchone()
+    assert original is not None and original[0] == "turn_finished" and json.loads(original[1])["id"] == tid
+    cursor = conn.execute("SELECT * FROM turns WHERE id = ?", (tid,))
+    row = cursor.fetchone()
+    assert row is not None
+    fields = dict(zip((column[0] for column in cursor.description), row))
+    payload = {field: fields[field] for field in sorted(TURN_EVENT_FIELDS)}
+    assert payload["spend_partial"] in (0, 1)
+    payload["spend_partial"] = bool(payload["spend_partial"])
+    conn.execute("UPDATE journal_events SET payload_json = ? WHERE seq = ?", (json.dumps(payload), seq))
+
+
 def run_scenario_c_legacy_migrations(engine_bin: Path, log) -> dict[str, Any]:
     """Scenario C: Genuine legacy v3 SQLite DB AND pre-`paused` v4 held-queue DB migrations."""
     steps = 0
@@ -1791,7 +1820,130 @@ def run_scenario_c_legacy_migrations(engine_bin: Path, log) -> dict[str, Any]:
             if proc2.poll() is None:
                 stop_failed_fixture(proc2, pdir / "gates")
 
-    log(f"  PASS [Scenario C legacy v3 & pre-paused v4 migrations] steps={steps} inv_checks={inv_evals}")
+    # --- C3: R4-04 backward wall-clock jump (completed T=2000 BEFORE unknown_outcome T=1500) ---
+    with tempfile.TemporaryDirectory(prefix="aq_qrep_c_r404_") as tmp:
+        pdir = Path(tmp)
+        work = pdir / "work"
+        work.mkdir(parents=True)
+        write_mock_scripts(work, pdir / "gates")
+        db_path = pdir / "state.db"
+
+        rconn = sqlite3.connect(str(db_path))
+        rconn.executescript(
+            f"""
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta VALUES ('schema_version', '4');
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_rel_path TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'idle', provider_cmd TEXT NOT NULL DEFAULT '', provider_cwd_rel TEXT NOT NULL DEFAULT '.', budget_cents INTEGER NOT NULL DEFAULT 0, timeout_ms INTEGER NOT NULL DEFAULT 30000, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE turns (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT NOT NULL, execution_id TEXT NOT NULL, queue_item_id TEXT, source_id TEXT, prompt TEXT NOT NULL, command_redacted TEXT NOT NULL, cwd_rel TEXT NOT NULL, state TEXT NOT NULL, assistant_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_cents INTEGER NOT NULL DEFAULT 0, spend_units INTEGER NOT NULL DEFAULT 0, spend_partial INTEGER NOT NULL DEFAULT 0, budget_cents INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER);
+            CREATE TABLE agent_queue (id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, agent_id TEXT NOT NULL REFERENCES agents(id), source_id TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, turn_id TEXT, cmd_override TEXT NOT NULL DEFAULT '', cwd_override TEXT NOT NULL DEFAULT '', budget_override INTEGER NOT NULL DEFAULT 0, timeout_override INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, started_at_ms INTEGER, finished_at_ms INTEGER, retry_count INTEGER NOT NULL DEFAULT 0, retry_after_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', UNIQUE(agent_id, source_id));
+            CREATE TABLE journal_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+            INSERT INTO projects VALUES ('proj-clk', 'Backward Clock Proj', 'work', 1000);
+            INSERT INTO agents VALUES ('ag-clk', 'proj-clk', 'Clock Bot', 'worker', 'idle', '{sys.executable} mock_fast.py', 'work', 0, 30000, 1001);
+            INSERT INTO turns VALUES ('t-clk-ok', 'ag-clk', 'proj-clk', 'e-clk-1', 'q-clk-ok', 'clk-ok', 'earlier ok', 'echo', 'work', 'completed', 'ok', 'ok', 0, 0, 0, 0, 0, 0, 1900, 2000);
+            INSERT INTO turns VALUES ('t-clk-uo', 'ag-clk', 'proj-clk', 'e-clk-2', 'q-clk-uo', 'clk-uo', 'later crash', 'echo', 'work', 'unknown_outcome', '', '', 0, 0, 0, 0, 0, 0, 1400, 1500);
+            INSERT INTO agent_queue VALUES ('q-clk-ok', 1, 'ag-clk', 'clk-ok', 'earlier ok', 'queue', 0, 'completed', 't-clk-ok', '', '', 0, 0, 1890, 1900, 2000, 0, 0, '');
+            INSERT INTO agent_queue VALUES ('q-clk-uo', 2, 'ag-clk', 'clk-uo', 'later crash', 'queue', 0, 'unknown_outcome', 't-clk-uo', '', '', 0, 0, 1390, 1400, 1500, 0, 0, '');
+            INSERT INTO agent_queue VALUES ('q-clk-held', 3, 'ag-clk', 'clk-held', 'held during crash', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1450, NULL, NULL, 0, 0, '');
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (1, 'queue_enqueued', '{{"id":"q-clk-ok","agent_id":"ag-clk"}}', 1890);
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (2, 'turn_finished', '{{"id":"t-clk-ok","agent_id":"ag-clk","queue_item_id":"q-clk-ok","state":"completed"}}', 2000);
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (3, 'queue_enqueued', '{{"id":"q-clk-uo","agent_id":"ag-clk"}}', 1390);
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (4, 'queue_enqueued', '{{"id":"q-clk-held","agent_id":"ag-clk"}}', 1450);
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (5, 'turn_finished', '{{"id":"t-clk-uo","agent_id":"ag-clk","queue_item_id":"q-clk-uo","state":"unknown_outcome"}}', 1500);
+            """
+        )
+        seed_complete_terminal_event(rconn, 2, "t-clk-ok")
+        seed_complete_terminal_event(rconn, 5, "t-clk-uo")
+        rconn.commit()
+        rconn.close()
+
+        proc3 = start_daemon(engine_bin, pdir, profile_name="qrep-c-r404")
+        try:
+            wait_for_ready(pdir, proc3)
+            time.sleep(0.22)
+            snap3 = query_sqlite_snapshot(db_path)
+            qmap3 = {r["id"]: r for r in snap3["queue"]}
+            assert qmap3["q-clk-held"]["status"] == "paused", f"R4-04 clock jump failed: {qmap3}"
+            pevs3 = [
+                json.loads(r["payload_json"])
+                for r in snap3["journal"]
+                if r["event_type"] == "queue_paused"
+            ]
+            assert len(pevs3) == 1 and pevs3[0]["queue_id"] == "q-clk-held"
+            check_all_quint_invariants(snap3, legacy_queue_ids=frozenset({"q-clk-ok", "q-clk-uo", "q-clk-held"}))
+            inv_evals += 1
+            steps += 2
+            stop_daemon_clean(proc3)
+        finally:
+            if proc3.poll() is None:
+                stop_failed_fixture(proc3, pdir / "gates")
+
+    # --- C4: R8-05 real 1007c95-shaped DB (older paused + newer queued after failure -> 0 spurious queue_paused) ---
+    with tempfile.TemporaryDirectory(prefix="aq_qrep_c_r805_") as tmp:
+        pdir = Path(tmp)
+        work = pdir / "work"
+        work.mkdir(parents=True)
+        write_mock_scripts(work, pdir / "gates")
+        db_path = pdir / "state.db"
+
+        kconn = sqlite3.connect(str(db_path))
+        kconn.executescript(
+            """
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta VALUES ('schema_version', '4');
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_rel_path TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'idle', provider_cmd TEXT NOT NULL DEFAULT '', provider_cwd_rel TEXT NOT NULL DEFAULT '.', budget_cents INTEGER NOT NULL DEFAULT 0, timeout_ms INTEGER NOT NULL DEFAULT 30000, created_at_ms INTEGER NOT NULL);
+            CREATE TABLE turns (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT NOT NULL, execution_id TEXT NOT NULL, queue_item_id TEXT, source_id TEXT, prompt TEXT NOT NULL, command_redacted TEXT NOT NULL, cwd_rel TEXT NOT NULL, state TEXT NOT NULL, assistant_text TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_cents INTEGER NOT NULL DEFAULT 0, spend_units INTEGER NOT NULL DEFAULT 0, spend_partial INTEGER NOT NULL DEFAULT 0, budget_cents INTEGER NOT NULL DEFAULT 0, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER);
+            CREATE TABLE agent_queue (id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, agent_id TEXT NOT NULL REFERENCES agents(id), source_id TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, turn_id TEXT, cmd_override TEXT NOT NULL DEFAULT '', cwd_override TEXT NOT NULL DEFAULT '', budget_override INTEGER NOT NULL DEFAULT 0, timeout_override INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, started_at_ms INTEGER, finished_at_ms INTEGER, retry_count INTEGER NOT NULL DEFAULT 0, retry_after_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', UNIQUE(agent_id, source_id));
+            CREATE TABLE journal_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+            INSERT INTO projects VALUES ('proj-1007', '1007c95 Proj', 'work', 1000);
+            INSERT INTO agents VALUES ('ag-1007', 'proj-1007', '1007c95 Bot', 'worker', 'idle', '', 'work', 0, 30000, 1001);
+            INSERT INTO turns VALUES ('t-1007-fail', 'ag-1007', 'proj-1007', 'e-1007-1', 'q-1007-fail', 's-1007-fail', 'old fail', 'echo', 'work', 'unknown_outcome', '', '', 0, 0, 0, 0, 0, 0, 1100, 1200);
+            INSERT INTO agent_queue VALUES ('q-1007-fail', 1, 'ag-1007', 's-1007-fail', 'old fail', 'queue', 0, 'unknown_outcome', 't-1007-fail', '', '', 0, 0, 1090, 1100, 1200, 0, 0, '');
+            INSERT INTO agent_queue VALUES ('q-1007-old', 2, 'ag-1007', 's-1007-old', 'older paused item', 'queue', 0, 'paused', NULL, '', '', 0, 0, 1150, NULL, NULL, 0, 0, '');
+            INSERT INTO agent_queue VALUES ('q-1007-new', 3, 'ag-1007', 's-1007-new', 'newer submitted item', 'queue', 0, 'queued', NULL, '', '', 0, 0, 1500, NULL, NULL, 0, 0, '');
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (1, 'queue_enqueued', '{"id":"q-1007-fail","agent_id":"ag-1007"}', 1090);
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (2, 'queue_enqueued', '{"id":"q-1007-old","agent_id":"ag-1007"}', 1150);
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (3, 'turn_finished', '{"id":"t-1007-fail","agent_id":"ag-1007","state":"unknown_outcome"}', 1200);
+            INSERT INTO journal_events(seq, event_type, payload_json, created_at_ms) VALUES (4, 'queue_enqueued', '{"id":"q-1007-new","agent_id":"ag-1007"}', 1500);
+            """
+        )
+        seed_complete_terminal_event(kconn, 3, "t-1007-fail")
+        kconn.commit()
+        kconn.close()
+        pre_migration = query_sqlite_snapshot(db_path)
+
+        proc4 = start_daemon(engine_bin, pdir, profile_name="qrep-c-r805")
+        try:
+            wait_for_ready(pdir, proc4)
+            time.sleep(0.18)
+            snap4 = query_sqlite_snapshot(db_path)
+            assert snap4["meta"].get("queue_paused_v1_migrated") == "1"
+            qmap4 = {r["id"]: r for r in snap4["queue"]}
+            assert qmap4["q-1007-old"]["status"] == "paused", f"R8-05 old status mismatch: {qmap4}"
+            assert qmap4["q-1007-new"]["status"] == "queued", f"R8-05 new item wrongly paused: {qmap4}"
+            spurious = [r for r in snap4["journal"] if r["event_type"] == "queue_paused"]
+            assert len(spurious) == 0, f"R8-05 emitted spurious queue_paused events: {spurious}"
+            # The old paused ROW (not any queue_paused event) is the migration
+            # marker. No historical or new journal entry may be altered.
+            assert snap4["journal"] == pre_migration["journal"]
+            assert snap4["queue"] == pre_migration["queue"] and snap4["turns"] == pre_migration["turns"]
+            check_all_quint_invariants(
+                snap4, legacy_queue_ids=frozenset({"q-1007-fail", "q-1007-old", "q-1007-new"}),
+                legacy_paused_queue_ids=frozenset({"q-1007-old"}),
+            )
+            inv_evals += 1
+            steps += 2
+            stop_daemon_clean(proc4)
+        finally:
+            if proc4.poll() is None:
+                stop_failed_fixture(proc4, pdir / "gates")
+
+    log(f"  PASS [Scenario C legacy v3, pre-paused v4, R4-04 clock-jump & R8-05 1007c95 migrations] steps={steps} inv_checks={inv_evals}")
     return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals}
 
 
@@ -2189,13 +2341,14 @@ def load_model_trace(path: Path) -> list[dict[str, Any]]:
         assert isinstance(action["qid"], int) and isinstance(action["tid"], int)
         assert action["qid"] >= 0 and action["tid"] >= 0
         assert isinstance(action["agent"], str) and isinstance(action["source_id"], str)
-        assert set(state["s"]) == {"queue", "turns", "journal", "live_sse_sent", "retry_timers", "pending_compensate", "next_qid", "next_tid", "daemon_crashed", "last_http_status"}
+        assert set(state["s"]) == {"queue", "turns", "journal", "live_sse_sent", "retry_timers", "pending_compensate", "next_qid", "next_tid", "daemon_crashed", "last_http_status", "last_compensation_pending", "last_duplicate_pending"}
+        assert not state["s"]["pending_compensate"], "observed executable trace contains unsupported compensation-failure transition"
         states.append(state)
     return states
 
 
 def export_observed_model_trace(quint_bin: Path, tmp: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    # The unmodified main module continues to run its manifest's independent
+    # The main model module continues to run its manifest's independent
     # 2,000-sample simulation. This second module exports one explicit executable
     # subset, using the same transition and invariant functions, not a Python model.
     args = [str(quint_bin), "run", str(QUINT_SPEC_PATH), "--main=aq_engine_queue_replay",
@@ -2471,6 +2624,289 @@ def run_scenario_f_observed_model_trace(engine_bin: Path, quint_bin: Path, log) 
             "expected_invariant_evaluations": len(MODEL_TRACE_ACTIONS), "trace": trace_receipt}
 
 
+def run_scenario_f_r107_r406_pending_compensation(engine_bin: Path, log) -> dict[str, Any]:
+    """Scenario G (retains upstream check ID): duplicate source_id during PendingPreExecCompensate returns 503
+    compensation_pending (never 200) and R4-06 returns authoritative SQLite running status +
+    compensation_pending=true on BOTH POST /queue AND POST /queue/resume."""
+    steps = 0
+    inv_evals = 0
+
+    with tempfile.TemporaryDirectory(prefix="aq_qrep_f_") as tmp:
+        pdir = Path(tmp)
+        work = pdir / "work"
+        work.mkdir(mode=0o700)
+        write_mock_scripts(work, pdir / "gates")
+        db_path = pdir / "state.db"
+
+        proc = start_daemon(engine_bin, pdir, profile_name="qrep-f-r107-r406")
+        try:
+            port = wait_for_ready(pdir, proc)
+            sc_p, _, b_p = raw_http_request(
+                port,
+                "POST",
+                "/v1/projects",
+                headers=XRW_HEADERS,
+                body=b'{"name":"Scenario G","workspace_rel_path":"work"}',
+            )
+            assert sc_p == 200
+            proj_id = json.loads(b_p.decode("utf-8"))["project"]["id"]
+
+            def mk_agent(name: str, cwd: str) -> str:
+                sc_a, _, b_a = raw_http_request(
+                    port,
+                    "POST",
+                    "/v1/agents",
+                    headers=XRW_HEADERS,
+                    body=json.dumps(
+                        {
+                            "project_id": proj_id,
+                            "name": name,
+                            "kind": "worker",
+                            "provider_cmd": f"{sys.executable} mock_fast.py",
+                            "provider_cwd_rel": cwd,
+                        }
+                    ).encode("utf-8"),
+                )
+                assert sc_a == 200
+                return json.loads(b_a.decode("utf-8"))["agent"]["id"]
+
+            ag_dir = mk_agent("FDirectBot", "work")
+            ag_enq = mk_agent("FEnqBot", "nonexistent_f_cwd")
+            ag_res = mk_agent("FResBot", "nonexistent_f_cwd")
+
+            def exec_sql(sql: str) -> None:
+                c = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    c.execute(sql)
+                    c.commit()
+                finally:
+                    c.close()
+
+            def checkpoint() -> dict[str, Any]:
+                nonlocal inv_evals
+                snap = query_sqlite_snapshot(db_path)
+                check_all_quint_invariants(snap)
+                inv_evals += 1
+                return snap
+
+            def check_authoritative_item(payload: dict[str, Any], snap: dict[str, Any], item_id: str) -> None:
+                row = next(q for q in snap["queue"] if q["id"] == item_id)
+                assert QUEUE_EVENT_FIELDS <= payload.keys()
+                assert all(type(payload[k]) is type(row[k]) and payload[k] == row[k] for k in QUEUE_EVENT_FIELDS), "pending compensation API item differs from SQLite"
+                turn = next(t for t in snap["turns"] if t["id"] == row["turn_id"])
+                assert row["status"] == "running" and turn["state"] == "starting"
+
+            # Enqueue a real item on ag_res (fails pre-exec cleanly to 'failed'), then park it
+            # in 'paused' with a valid atomic queue_paused event so POST /queue/resume can test R4-06.
+            sc_rq_ok, _, b_rq_ok = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_res}/queue",
+                headers=XRW_HEADERS,
+                body=b'{"text":"resume target","source_id":"f-res-target","cwd_rel":"nonexistent_f_cwd"}',
+            )
+            assert sc_rq_ok == 200
+            res_qid = json.loads(b_rq_ok.decode("utf-8"))["item"]["id"]
+            deadline_s2 = time.monotonic() + 3.0
+            while time.monotonic() < deadline_s2:
+                sn = query_sqlite_snapshot(db_path)
+                qm = {r["id"]: r for r in sn["queue"]}
+                if qm[res_qid]["status"] == "failed":
+                    break
+                time.sleep(0.02)
+            assert qm[res_qid]["status"] == "failed", "resume fault fixture did not settle to expected pre-exec failure"
+            c_prep = sqlite3.connect(str(db_path), timeout=5.0)
+            c_prep.execute(
+                "UPDATE agent_queue SET status = 'paused', finished_at_ms = NULL, retry_count = 0, retry_after_ms = 0, last_error = '' WHERE id = ?",
+                (res_qid,),
+            )
+            row_r = c_prep.execute(
+                "SELECT id, seq, agent_id, source_id, text, delivery, priority, created_at_ms FROM agent_queue WHERE id = ?",
+                (res_qid,),
+            ).fetchone()
+            paused_payload = json.dumps(
+                {
+                    "id": row_r[0],
+                    "queue_id": row_r[0],
+                    "seq": row_r[1],
+                    "agent_id": row_r[2],
+                    "source_id": row_r[3],
+                    "text": row_r[4],
+                    "delivery": row_r[5],
+                    "priority": row_r[6],
+                    "status": "paused",
+                    "turn_id": None,
+                    "created_at_ms": row_r[7],
+                    "started_at_ms": None,
+                    "finished_at_ms": None,
+                    "retry_count": 0,
+                    "retry_after_ms": 0,
+                    "last_error": "",
+                    "reason": "test_setup_pause",
+                }
+            )
+            c_prep.execute(
+                "INSERT INTO journal_events(event_type, payload_json, created_at_ms) VALUES ('queue_paused', ?, 1700000000500)",
+                (paused_payload,),
+            )
+            c_prep.commit()
+            c_prep.close()
+            assert next(q for q in checkpoint()["queue"] if q["id"] == res_qid)["status"] == "paused"
+
+            # Install transient rollback fault trigger on DELETE FROM turns!
+            exec_sql(
+                "CREATE TRIGGER inject_abort_fail BEFORE DELETE ON turns BEGIN SELECT RAISE(ABORT, 'injected rollback fault'); END;"
+            )
+
+            # F1. Direct turn pre-exec failure + blocked rollback -> duplicate /turns & /queue MUST return 503!
+            sc_d1, _, _ = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_dir}/turns",
+                headers=XRW_HEADERS,
+                body=json.dumps(
+                    {
+                        "prompt": "f direct comp",
+                        "cmd": f"{sys.executable} mock_fast.py",
+                        "cwd_rel": "nonexistent_f_cwd",
+                        "source_id": "f-dir-comp-1",
+                    }
+                ).encode("utf-8"),
+            )
+            assert sc_d1 == 400
+            sc_d_dup, _, b_d_dup = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_dir}/turns",
+                headers=XRW_HEADERS,
+                body=json.dumps(
+                    {
+                        "prompt": "f direct comp",
+                        "cmd": f"{sys.executable} mock_fast.py",
+                        "cwd_rel": "work",
+                        "source_id": "f-dir-comp-1",
+                    }
+                ).encode("utf-8"),
+            )
+            j_d_dup = json.loads(b_d_dup.decode("utf-8"))
+            assert sc_d_dup == 503 and j_d_dup["error"] == "compensation_pending" and j_d_dup["retryable"] is True
+            assert j_d_dup["source_id"] == "f-dir-comp-1"
+
+            sc_dq_dup, _, b_dq_dup = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_dir}/queue",
+                headers=XRW_HEADERS,
+                body=b'{"text":"f cross dup","source_id":"f-dir-comp-1"}',
+            )
+            j_dq_dup = json.loads(b_dq_dup.decode("utf-8"))
+            assert sc_dq_dup == 503 and j_dq_dup["error"] == "compensation_pending" and j_dq_dup["retryable"] is True
+            direct_pending = checkpoint()
+            direct_rows = [t for t in direct_pending["turns"] if t["agent_id"] == ag_dir]
+            assert len(direct_rows) == 1 and direct_rows[0]["source_id"] == "f-dir-comp-1" and direct_rows[0]["state"] == "starting"
+            assert not any(q["agent_id"] == ag_dir for q in direct_pending["queue"])
+            steps += 3
+
+            # F2. R4-06 on POST /queue: failed start with pending compensation returns authoritative running + compensation_pending=true!
+            sc_eq, _, b_eq = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_enq}/queue",
+                headers=XRW_HEADERS,
+                body=b'{"text":"f enq comp","source_id":"f-enq-comp-1"}',
+            )
+            j_eq = json.loads(b_eq.decode("utf-8"))
+            assert sc_eq == 200 and j_eq["started"] is False
+            assert j_eq["compensation_pending"] is True, f"R4-06 enqueue missing compensation_pending=true: {j_eq}"
+            assert j_eq["item"]["status"] == "running" and j_eq["item"]["turn_id"] is not None, (
+                f"R4-06 enqueue fabricated non-running status: {j_eq}"
+            )
+            eq_qid = j_eq["item"]["id"]
+
+            # Duplicate POST /queue on same source_id while pending -> 503 compensation_pending!
+            sc_eq_dup, _, b_eq_dup = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_enq}/queue",
+                headers=XRW_HEADERS,
+                body=b'{"text":"f enq comp","source_id":"f-enq-comp-1"}',
+            )
+            j_eq_dup = json.loads(b_eq_dup.decode("utf-8"))
+            assert sc_eq_dup == 503 and j_eq_dup["error"] == "compensation_pending"
+            assert j_eq_dup["item_id"] == eq_qid and j_eq_dup["source_id"] == "f-enq-comp-1"
+            check_authoritative_item(j_eq["item"], checkpoint(), eq_qid)
+            steps += 2
+
+            # F3. R4-06 on POST /queue/resume: failed start with pending compensation returns authoritative running + compensation_pending=true!
+            sc_rs, _, b_rs = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_res}/queue/resume",
+                headers=XRW_HEADERS,
+            )
+            j_rs = json.loads(b_rs.decode("utf-8"))
+            assert sc_rs == 200 and j_rs["resumed"] == 1
+            assert j_rs["compensation_pending"] is True, f"R4-06 resume missing compensation_pending=true: {j_rs}"
+            assert len(j_rs["items"]) == 1 and j_rs["items"][0]["id"] == res_qid
+            assert j_rs["items"][0]["status"] == "running" and j_rs["items"][0]["turn_id"] is not None, (
+                f"R4-06 resume fabricated non-running status: {j_rs}"
+            )
+            check_authoritative_item(j_rs["items"][0], checkpoint(), res_qid)
+            steps += 1
+
+            # Drop rollback fault trigger -> verify synchronous flush on direct turn retry + poll settlement!
+            exec_sql("DROP TRIGGER inject_abort_fail;")
+            sc_d2, _, b_d2 = raw_http_request(
+                port,
+                "POST",
+                f"/v1/agents/{ag_dir}/turns",
+                headers=XRW_HEADERS,
+                body=json.dumps(
+                    {
+                        "prompt": "f direct settled",
+                        "cmd": f"{sys.executable} mock_fast.py",
+                        "cwd_rel": "work",
+                        "source_id": "f-dir-comp-1",
+                    }
+                ).encode("utf-8"),
+            )
+            j_d2 = json.loads(b_d2.decode("utf-8"))
+            assert sc_d2 == 200 and j_d2["deduplicated"] is False
+            d2_tid = j_d2["turn_id"]
+
+            deadline_f = time.monotonic() + 5.0
+            while time.monotonic() < deadline_f:
+                snap_f = query_sqlite_snapshot(db_path)
+                qm_f = {r["id"]: r for r in snap_f["queue"]}
+                tm_f = {r["id"]: r for r in snap_f["turns"]}
+                if (
+                    tm_f.get(d2_tid, {}).get("state") == "completed"
+                    and qm_f.get(eq_qid, {}).get("status") == "failed"
+                    and qm_f.get(res_qid, {}).get("status") == "failed"
+                ):
+                    break
+                time.sleep(0.025)
+
+            snap_f = checkpoint()
+            qm_f = {r["id"]: r for r in snap_f["queue"]}
+            tm_f = {r["id"]: r for r in snap_f["turns"]}
+            assert tm_f[d2_tid]["state"] == "completed"
+            assert qm_f[eq_qid]["status"] == "failed" and qm_f[eq_qid]["turn_id"] is None
+            assert qm_f[res_qid]["status"] == "failed" and qm_f[res_qid]["turn_id"] is None
+            assert not any(t["state"] == "starting" for t in snap_f["turns"])
+            steps += 2
+
+            assert wait_connected_clients(port, 0) == 0
+            assert count_zombies(proc.pid) == 0
+            stop_daemon_clean(proc)
+        finally:
+            if proc.poll() is None:
+                stop_failed_fixture(proc, pdir / "gates")
+
+    log(f"  PASS [Scenario G R1-07 duplicate source_id 503 & R4-06 authoritative pending-compensation] steps={steps} inv_checks={inv_evals}")
+    return {"status": "PASS", "steps": steps, "invariant_evaluations": inv_evals}
+
+
 def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Real SQLite + local daemon Quint trace replay suite")
     p.add_argument(
@@ -2568,7 +3004,7 @@ def main(argv: list[str] | None = None) -> int:
          "handwritten child & daemon SIGKILL + restart reconciliation + authorized resume", 4,
          lambda: run_scenario_b_crash_restart_resume(engine_bin, log)),
         ("scenario_c_legacy_migrations", "quint_replay.scenario_c_legacy_migrations",
-         "handwritten legacy v3/held v4 SQLite fixtures (migration histories not in model)", 4,
+         "handwritten v3/v4/clock-jump/post-paused SQLite migration fixtures (not modeled by Quint)", 6,
          lambda: run_scenario_c_legacy_migrations(engine_bin, log)),
         ("scenario_d_sse_pagination_503", "quint_replay.scenario_d_sse_pagination_503",
          "handwritten paginated catch-up + 503 replay_incomplete", 1,
@@ -2579,6 +3015,9 @@ def main(argv: list[str] | None = None) -> int:
         ("scenario_f_observed_model_trace", "quint_replay.scenario_f_observed_model_trace",
          "actual Quint-exported ITF trace; observed model actions + expected state vs real SQLite/daemon", len(MODEL_TRACE_ACTIONS),
          lambda: run_scenario_f_observed_model_trace(engine_bin, quint_bin, log)),
+        ("scenario_f_r107_r406_pending_compensation", "quint_replay.scenario_f_r107_r406_pending_compensation",
+         "handwritten isolated rollback refusal; pending-compensation 503 dedup and authoritative enqueue/resume rows", 5,
+         lambda: run_scenario_f_r107_r406_pending_compensation(engine_bin, log)),
     ]
     required_checks = [cid for _, cid, _, _, _ in scenario_specs]
     check_records = []
@@ -2670,7 +3109,7 @@ def main(argv: list[str] | None = None) -> int:
         "invariant_evaluations": total_inv_evals,
         "expected_invariant_evaluations": sum(rec["expected_cases"] for rec in check_records),
         "scenarios": scenarios,
-        "coverage_scope": {"python_scenarios": "A–E handwritten, not exported model traces", "quint_trace": "F actual exported deterministic executable subset", "not_covered_by_replay": ["SQLite rollback/I/O injection", "arbitrary legacy migration histories", "R7/R8 pending compensation and migration residuals"]},
+        "coverage_scope": {"python_scenarios": "A–E and G handwritten, not exported model traces", "quint_trace": "F actual exported deterministic executable subset", "compensation_scope": "G checks one local rollback-refusal path and persisted/HTTP parity; model pending-compensation map is abstract", "not_covered_by_replay": ["arbitrary SQLite failure modes or arbitrary legacy migration histories", "compensation failure and legacy migrations in exported ITF trace"]},
         "resource_hygiene": {
             "scope": "scenario_a only; null means unavailable after failing scenario",
             "fd_leaks_detected": fd_leaks,

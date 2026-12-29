@@ -83,7 +83,7 @@ doc = ev.build_evidence(mode='assurance', git_sha=sha, dirty=dirty,
     checks=[])
 for i in ids:
     role = ({'native_kova_vs_oracle':'kova', 'kprove_smt_vs_oracle':'kprove', 'kprove_emit_tests_conformance':'kprove'}.get(i) if name == 'assurance_numeric_oracle' else {'warm_cold_matrix':'kova_proved', 'quint_replay':'aq_engine_slice', 'domain_property':'kova'}.get(name))
-    count = ev.CHILD_FIXED_COUNTS.get(name, {}).get(i, 1)
+    count = ev.CHILD_FIXED_COUNTS.get(name, {}).get(i, ev.CHILD_MIN_COUNTS.get(name, {}).get(i, 1))
     doc['checks'].append(ev.make_check_record(check_id=i, status='pass', duration_ms=1,
         expected_cases=count, actual_cases=count, oracle='isolated-unit-fixture', requires_binary=bool(role), binary_sha256=digests.get(role)))
 doc['overall_status'] = ev.infer_overall_status(doc['mode'], doc['required_checks'], doc['checks'])
@@ -92,6 +92,11 @@ if name == 'domain_property':
     doc['cache_policy'] = 'no_cache' if a.no_cache else 'default'
     for row in doc['checks']:
         row.update(fresh_cases=row['actual_cases'], cached_cases=0)
+    doc['scope'] = {'allocation':'mixed_explicit_automatic', 'execution':'sequential_cpu_model',
+        'not_checked':['concurrent_allocator_calls','duplicate_explicit_manual_ids','direct_state_constructors','live_gpu']}
+    doc['summary'] = dict(seeds_count=4, explicit_allocators_per_seed=2, auto_allocators_per_seed=4,
+        ring_allocators_per_seed=6, owner_allocators_per_seed=6, rings_per_seed=12, slot_tables_per_seed=12,
+        domain_id_collisions=0, validated_oracle_steps=4000, unvalidated_oracle_steps=0)
 elif name == 'warm_cold_matrix':
     doc['cache_policy'] = 'deliberate-warm-and-no-cache-comparison'
 elif name == 'assurance_numeric_oracle':
@@ -99,6 +104,8 @@ elif name == 'assurance_numeric_oracle':
     count = sum(ev.CHILD_FIXED_COUNTS[name].values())
     doc.update(expected_cases=count, actual_cases=count, passed_cases=count, failed_cases=0, cases=[{'id':i,'status':'PASS'} for i in range(count)])
 if name == 'quint_replay':
+    doc['seeds'] = [42, 1337, 9001]
+    doc['scenarios'] = {'scenario_a_randomized_replay': {'per_seed': [{'seed': seed, 'steps': 28} for seed in doc['seeds']]}}
     q = root / 'specs/aq_engine_queue.qnt'
     doc['quint_spec'] = {'path': str(q), 'sha256': ev.compute_file_sha256(q), 'manifest_sha256': ev.compute_file_sha256(root / 'specs/quint-manifest.tsv')}
     if mode == 'model-context-mismatch':
@@ -181,6 +188,24 @@ class TestAssuranceGate(unittest.TestCase):
         self.assertEqual(rows["abi_manifest"]["child_evidence"]["reference_status"], "not_checked")
         self.assertIn("model_receipt", rows["quint_manifest"])
         self.assertEqual(rows["warm_cold_matrix"]["child_evidence"]["tool_digests"]["kova_proved"], doc["tool_digests"]["kova_proved"])
+        self.assertEqual(rows["assurance_numeric_oracle"]["expected_cases"], 77)
+        self.assertEqual(rows["warm_cold_matrix"]["expected_cases"], 92)
+        self.assertEqual(len(rows["quint_replay"]["child_evidence"]["required_checks"]), 7)
+        self.assertEqual(rows["quint_replay"]["expected_cases"], 126)  # minimum, no extra fixture drain
+        self.assertEqual(rows["domain_property"]["expected_cases"], 4000)
+        # Each canonical expansion is mandatory: a passing receipt from the
+        # old, smaller inventory is not evidence that the new cases ran.
+        for name, field, value in (("assurance_numeric_oracle", "kprove_emit_tests_conformance", 7),
+                                   ("warm_cold_matrix", "M05_mixed_c_objc_archive_lazy_c", 5),
+                                   ("quint_replay", "quint_replay.scenario_c_legacy_migrations", 4)):
+            child = json.loads(json.dumps(rows[name]["child_evidence"]))
+            record = next(c for c in child["checks"] if c["id"] == field)
+            record.update(expected_cases=value, actual_cases=value)
+            validation = ev.validate_assurance_child(name, child, expected_sha=doc["git_sha"],
+                expected_dirty=doc["dirty"], target=doc["target"], expected_digests=doc["tool_digests"],
+                abi_scope="local", aq_rev=None, require_pass=True)
+            self.assertFalse(validation.ok, name)
+            self.assertTrue(any("default case inventory mismatch" in err for err in validation.errors), validation.errors)
 
     def test_missing_receipt_and_failed_step_keep_independent_execution(self):
         for mode in ("missing-receipt", "ordinary-failure"):

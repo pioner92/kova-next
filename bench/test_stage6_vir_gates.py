@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Unit and CLI smoke tests for R1-15, R1-16, R1-30, and R2-10 in Stage 6 VIR bench scripts."""
+"""Unit and CLI smoke tests for R1-15, R1-16, R1-30, R2-10, R6, and R7-06 in Stage 6 VIR bench scripts."""
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import statistics
 import struct
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR))
@@ -1198,6 +1201,572 @@ class Stage6VirGatesTest(unittest.TestCase):
             p4.write_text(json.dumps(r4), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "total_runs_verified mismatch"):
                 ab.verify_full_report(p4)
+
+    def _build_consistent_elseif_report(
+        self,
+        rev_a: str,
+        rev_b: str,
+        *,
+        reps: int = 4,
+        snaps: dict[str, object] | None = None,
+        kova_sha: str = "a" * 64,
+        z3_sha: str = "a" * 64,
+        cvc5_sha: str = "b" * 64,
+    ) -> dict[str, object]:
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        sha_c = "c" * 64
+        if snaps is not None:
+            sp = copy.deepcopy(snaps["snapshot_provenance"])
+            diff_sha = str(snaps["diff_a_to_b_sha256"])
+            dirty = bool(snaps["dirty"])
+            dirty_diff = snaps["dirty_diff_sha256"]
+            rev_b_mode = str(snaps["rev_b_mode"])
+        else:
+            diff_sha = sha_c
+            dirty = False
+            dirty_diff = None
+            rev_b_mode = "immutable_git_archive"
+            sp = {
+                "rev_A": rev_a,
+                "rev_B": rev_b,
+                "rev_A_archive_sha256": sha_a,
+                "rev_B_archive_sha256": sha_b,
+                "snapshot_A_tree_sha256": sha_a,
+                "snapshot_B_tree_sha256": sha_b,
+                "rev_B_mode": rev_b_mode,
+                "dirty": dirty,
+                "dirty_diff_sha256": dirty_diff,
+                "diff_A_to_B_sha256": diff_sha,
+            }
+
+        def mk_ab(base: float, step: float) -> dict[str, object]:
+            a_vals = [round(base + i * step, 2) for i in range(reps)]
+            b_vals = [round(base * 0.95 + i * step, 2) for i in range(reps)]
+            sa = ab.summarize(a_vals)
+            sb = ab.summarize(b_vals)
+            return {"A": sa, "B": sb, "delta_pct": ab.pct_delta(sb["p50"], sa["p50"])}
+
+        branches = {}
+        for k in ab.REQUIRED_ELSEIF_BRANCHES:
+            branches[k] = {
+                "smt": {
+                    "A": {"smt_bytes": 4000, "declare_const_count": 10, "assert_count": 20},
+                    "B": {"smt_bytes": 3200, "declare_const_count": 8, "assert_count": 16},
+                    "bytes_delta_pct": -20.0,
+                },
+                "wall_ms": mk_ab(50.0, 0.5),
+                "verify_ms": mk_ab(20.0, 0.2),
+                "rss_mib": mk_ab(32.0, 0.1),
+                "z3_cvc5_both_proved": True,
+            }
+        return {
+            "meta": {
+                "rev_A": rev_a,
+                "rev_A_input": rev_a[:7],
+                "rev_B": rev_b,
+                "rev_B_input": "candidate",
+                "rev_B_mode": rev_b_mode,
+                "dirty": dirty,
+                "dirty_diff_sha256": dirty_diff,
+                "dirty_status_count": 0 if not dirty else 1,
+                "diff_A_to_B_sha256": diff_sha,
+                "snapshot_provenance": sp,
+                "kprove_A_sha256": sha_a,
+                "kprove_B_sha256": sha_b,
+                "kova_version": "kova 0.3.1",
+                "kova_bin_sha256": kova_sha,
+                "z3_version": "Z3 version 5.5.0",
+                "z3_bin_sha256": z3_sha,
+                "cvc5_version": "cvc5 1.5.0",
+                "cvc5_bin_sha256": cvc5_sha,
+                "reps_per_side": reps,
+                "order": "ABBA counterbalanced",
+            },
+            "branches": branches,
+        }
+
+    def test_r7_06_mutable_branch_ref_race_and_provenance_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            rev_a, rev_b1 = init_temp_git_repo(repo)
+            # Create mutable branch `candidate` pointing at rev_b1, then add a 3rd commit rev_b2.
+            subprocess.run(["git", "-C", str(repo), "branch", "candidate", rev_b1], check=True)
+            (repo / "a.txt").write_text("rev-B2-moved\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "B2"], check=True, capture_output=True)
+            rev_b2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            self.assertNotEqual(rev_b1, rev_b2)
+
+            # Establish real snapshot provenance for (rev_a, rev_b1).
+            ref_snaps = fg.prepare_ab_snapshots(repo, root / "ref_snap", rev_a, "candidate", allow_dirty=False)
+            self.assertEqual(ref_snaps["rev_b_full"], rev_b1)
+            self.assertEqual(len(ref_snaps["rev_a_archive_sha256"]), 64)
+            self.assertEqual(len(ref_snaps["rev_b_archive_sha256"]), 64)
+
+            full_rep = self._build_consistent_full_report(rev_a, rev_b1)
+            full_rep["meta"]["diff_A_to_B_sha256"] = ref_snaps["diff_a_to_b_sha256"]  # type: ignore[index]
+            full_rep["meta"]["snapshot_provenance"] = copy.deepcopy(ref_snaps["snapshot_provenance"])  # type: ignore[index]
+            full_path = root / "full.json"
+            full_path.write_text(json.dumps(full_rep), encoding="utf-8")
+            elseif_out = root / "elseif.json"
+
+            observed: dict[str, object] = {}
+
+            def fake_run_elseif_ab(
+                base_rev: str,
+                reps: int,
+                out_path: Path,
+                *,
+                rev_b: str = ab.DEFAULT_REV_B,
+                repo: Path = ab.LANG_ROOT,
+                allow_dirty: bool = False,
+                rev_a_input: str | None = None,
+                rev_b_input: str | None = None,
+            ) -> dict[str, object]:
+                observed["base_rev"] = base_rev
+                observed["rev_b"] = rev_b
+                observed["rev_b_input"] = rev_b_input
+                # Move the mutable branch `candidate` to rev_b2 BEFORE snapshotting!
+                subprocess.run(["git", "-C", str(repo), "branch", "-f", "candidate", rev_b2], check=True)
+                live_snaps = ab.prepare_elseif_snapshots(
+                    repo=repo,
+                    ab_root=root / "live_snap",
+                    rev_a=base_rev,
+                    rev_b=rev_b,
+                    allow_dirty=allow_dirty,
+                    rev_a_input=rev_a_input,
+                    rev_b_input=rev_b_input,
+                )
+                observed["snap_b_text"] = (live_snaps["repo_b"] / "a.txt").read_text(encoding="utf-8")
+                observed["snap_b_full"] = live_snaps["rev_b_full"]
+                res = self._build_consistent_elseif_report(
+                    live_snaps["rev_a_full"],
+                    live_snaps["rev_b_full"],
+                    reps=reps,
+                    snaps=live_snaps,
+                )
+                out_path.write_text(json.dumps(res), encoding="utf-8")
+                ab.verify_elseif_report(
+                    out_path,
+                    expected_rev_a=live_snaps["rev_a_full"],
+                    expected_rev_b=live_snaps["rev_b_full"],
+                    allow_dirty=allow_dirty,
+                    expected_reps=reps,
+                )
+                return res
+
+            with (
+                mock.patch.object(ab, "run_elseif_ab", side_effect=fake_run_elseif_ab),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = ab.main(
+                    [
+                        "--mode",
+                        "all",
+                        "--repo",
+                        str(repo),
+                        "--rev-a",
+                        rev_a,
+                        "--rev-b",
+                        "candidate",
+                        "--reps",
+                        "4",
+                        "--out",
+                        str(elseif_out),
+                        "--full-report",
+                        str(full_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            # Runner MUST have received immutable 40-char rev_b1, NOT mutable "candidate" or moved rev_b2!
+            self.assertEqual(observed["base_rev"], rev_a)
+            self.assertEqual(observed["rev_b"], rev_b1)
+            self.assertEqual(observed["rev_b_input"], "candidate")
+            self.assertEqual(observed["snap_b_full"], rev_b1)
+            self.assertEqual(observed["snap_b_text"], "rev-B\n")
+
+            # Reset `candidate` back to rev_b1 and verify tampering snapshot provenance is rejected.
+            subprocess.run(["git", "-C", str(repo), "branch", "-f", "candidate", rev_b1], check=True)
+
+            # 1. Forged runner reporting rev_b2 while CLI resolved rev_b1 MUST fail!
+            def rogue_runner(*_args: object, **_kwargs: object) -> dict[str, object]:
+                return self._build_consistent_elseif_report(rev_a, rev_b2, reps=4)
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(ab, "run_elseif_ab", side_effect=rogue_runner),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc_rogue = ab.main(
+                    [
+                        "--mode",
+                        "all",
+                        "--repo",
+                        str(repo),
+                        "--rev-a",
+                        rev_a,
+                        "--rev-b",
+                        "candidate",
+                        "--reps",
+                        "4",
+                        "--out",
+                        str(elseif_out),
+                        "--full-report",
+                        str(full_path),
+                    ]
+                )
+            self.assertNotEqual(rc_rogue, 0)
+            self.assertIn("snapshot revision mismatch", err_buf.getvalue())
+
+            # 1b. Post-run full report provenance mismatch (diff_A_to_B_sha256 differs from live runner) MUST fail!
+            stale_diff_rep = copy.deepcopy(full_rep)
+            stale_diff_rep["meta"]["diff_A_to_B_sha256"] = "e" * 64  # type: ignore[index]
+            stale_diff_rep["meta"]["snapshot_provenance"]["diff_A_to_B_sha256"] = "e" * 64  # type: ignore[index]
+            stale_diff_path = root / "stale_diff_full.json"
+            stale_diff_path.write_text(json.dumps(stale_diff_rep), encoding="utf-8")
+            err_buf2 = io.StringIO()
+            with (
+                mock.patch.object(ab, "run_elseif_ab", side_effect=fake_run_elseif_ab),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err_buf2),
+            ):
+                rc_diff = ab.main(
+                    [
+                        "--mode",
+                        "all",
+                        "--repo",
+                        str(repo),
+                        "--rev-a",
+                        rev_a,
+                        "--rev-b",
+                        "candidate",
+                        "--reps",
+                        "4",
+                        "--out",
+                        str(elseif_out),
+                        "--full-report",
+                        str(stale_diff_path),
+                    ]
+                )
+            self.assertNotEqual(rc_diff, 0)
+            self.assertIn("diff_A_to_B_sha256", err_buf2.getvalue())
+
+            # 2. Internal snapshot_provenance.rev_B disagreeing with meta.rev_B MUST be rejected!
+            bad_sp = copy.deepcopy(full_rep)
+            bad_sp["meta"]["snapshot_provenance"]["rev_B"] = rev_b2  # type: ignore[index]
+            bad_sp_path = root / "bad_sp.json"
+            bad_sp_path.write_text(json.dumps(bad_sp), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "snapshot provenance mismatch"):
+                ab.verify_full_report(bad_sp_path, expected_rev_a=rev_a, expected_rev_b=rev_b1)
+
+            # 3. Full report with mismatched archive SHA-256 vs actual runner provenance MUST be rejected!
+            bad_arch = copy.deepcopy(full_rep)
+            bad_arch["meta"]["snapshot_provenance"]["rev_B_archive_sha256"] = "f" * 64  # type: ignore[index]
+            bad_arch_path = root / "bad_arch.json"
+            bad_arch_path.write_text(json.dumps(bad_arch), encoding="utf-8")
+            runner_meta = self._build_consistent_elseif_report(rev_a, rev_b1, reps=4, snaps=ref_snaps)["meta"]
+            with self.assertRaisesRegex(ValueError, "rev_B_archive_sha256"):
+                ab.verify_full_report(
+                    bad_arch_path,
+                    expected_rev_a=rev_a,
+                    expected_rev_b=rev_b1,
+                    expected_provenance=runner_meta,  # type: ignore[arg-type]
+                )
+
+    def test_r1_30_exact_sample_cardinality_rejects_missing_timed_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rev_a = "1" * 40
+            rev_b = "2" * 40
+
+            def write_and_check(mut_fn, pattern: str, name: str) -> None:
+                rep = self._build_consistent_full_report(rev_a, rev_b)
+                mut_fn(rep)
+                p = root / f"{name}.json"
+                p.write_text(json.dumps(rep), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, pattern):
+                    ab.verify_full_report(p)
+
+            # 1. Missing 1 timed run on Side B in suite0
+            def drop_s0_b(rep: dict[str, object]) -> None:
+                s0 = rep["suite0_kprove_toolchain"]["kprove_cold_build_ms"]  # type: ignore[index]
+                s0["B"] = fg.summarize([6800.0])  # A has 2, B has 1
+                s0["delta_pct"] = fg.pct_delta(6800.0, s0["A"]["p50"])
+
+            write_and_check(drop_s0_b, "unbalanced A/B sample count", "drop_s0_b")
+
+            # 2. Missing 1 timed run on Side B in suite1 wall_ms
+            def drop_s1_b(rep: dict[str, object]) -> None:
+                w = rep["suite1_regular_builds_tests"]["cold_check"]["wall_ms"]  # type: ignore[index]
+                w["B"] = fg.summarize([50.0])
+                w["delta_pct"] = fg.pct_delta(50.0, w["A"]["p50"])
+
+            write_and_check(drop_s1_b, "unbalanced A/B sample count", "drop_s1_b")
+
+            # 3. Missing 1 sample in suite1 rss_mib relative to wall_ms
+            def drop_s1_rss(rep: dict[str, object]) -> None:
+                r = rep["suite1_regular_builds_tests"]["cold_check"]["rss_mib"]  # type: ignore[index]
+                r["A"] = fg.summarize([60.0])
+                r["B"] = fg.summarize([60.0])
+                r["delta_pct"] = 0.0
+
+            write_and_check(drop_s1_rss, "sample count mismatch", "drop_s1_rss")
+
+            # 4. Missing 1 timed run on Side A in suite2
+            def drop_s2_a(rep: dict[str, object]) -> None:
+                pm = rep["suite2_incremental_verify"]["leaf_edit_send_guard"]["prove_ms"]  # type: ignore[index]
+                pm["A"] = fg.summarize([35.0])
+                pm["delta_pct"] = fg.pct_delta(pm["B"]["p50"], 35.0)
+
+            write_and_check(drop_s2_a, "unbalanced A/B sample count", "drop_s2_a")
+
+            # 5. Missing 1 wave run on Side B in suite3 (A=3 waves, B=2 waves)
+            def drop_s3_wave_b(rep: dict[str, object]) -> None:
+                wb = rep["suite3_parallel_8_worktrees"]["cold_8wt"]["B"]  # type: ignore[index]
+                wb["worker_latencies_per_wave"] = wb["worker_latencies_per_wave"][:2]
+                wb["total_wall_ms"] = fg.summarize([600.0, 610.0])
+                wp50 = [round(statistics.median(x), 2) for x in wb["worker_latencies_per_wave"]]
+                wp95 = [round(fg.percentile(x, 95), 2) for x in wb["worker_latencies_per_wave"]]
+                wb["worker_p50_ms"] = fg.summarize(wp50)
+                wb["worker_p95_ms"] = fg.summarize(wp95)
+                wb["peak_concurrent_rss_mib"] = fg.summarize([320.0, 330.0])
+                wb["peak_concurrent_cpu_pct"] = fg.summarize([95.0, 96.0])
+                rep["suite3_parallel_8_worktrees"]["cold_8wt"]["wall_delta_pct"] = fg.pct_delta(  # type: ignore[index]
+                    wb["total_wall_ms"]["p50"],
+                    rep["suite3_parallel_8_worktrees"]["cold_8wt"]["A"]["total_wall_ms"]["p50"],  # type: ignore[index]
+                )
+
+            write_and_check(drop_s3_wave_b, "unbalanced A/B sample count", "drop_s3_wave_b")
+
+            # 6. Missing 1 sample on Side B in suite4 cold_startup
+            def drop_s4_startup(rep: dict[str, object]) -> None:
+                w = rep["suite4_user_binary_and_runtime"]["cold_startup_stage4_bench"]["wall_ms"]  # type: ignore[index]
+                w["B"] = fg.summarize([5.4])
+                w["delta_pct"] = fg.pct_delta(5.4, w["A"]["p50"])
+
+            write_and_check(drop_s4_startup, "unbalanced A/B sample count", "drop_s4_startup")
+
+            # 7. Missing 1 sample on Side B in suite4 runtime_benchmarks (A=7, B=6)
+            def drop_s4_rt(rep: dict[str, object]) -> None:
+                m = rep["suite4_user_binary_and_runtime"]["runtime_benchmarks"]["dot-simd"]  # type: ignore[index]
+                m["timed_runs_verified"] = {"A": 7, "B": 6}
+                m["total_runs_verified"] = 15
+                b_vals = [12.9, 13.0, 13.1, 13.2, 13.3, 13.4]
+                m["wall_ms"]["B"] = fg.summarize(b_vals)
+                m["wall_ms"]["delta_pct"] = fg.pct_delta(m["wall_ms"]["B"]["p50"], m["wall_ms"]["A"]["p50"])
+                m["rss_mib"]["B"] = fg.summarize([9.22] * 6)
+
+            write_and_check(drop_s4_rt, "timed_runs_verified unbalanced", "drop_s4_rt")
+
+            # 8. Declared meta.expected_reps disagrees with actual sample count
+            def mismatch_expected_reps(rep: dict[str, object]) -> None:
+                rep["meta"]["expected_reps"] = {"suite1_regular_builds_tests": 5}  # type: ignore[index]
+
+            write_and_check(mismatch_expected_reps, "sample count mismatch", "mismatch_exp_reps")
+
+            # 9. Elseif report missing 1 timed sample on Side B MUST be rejected!
+            es = self._build_consistent_elseif_report(rev_a, rev_b, reps=4)
+            es_b = es["branches"]["24"]["wall_ms"]  # type: ignore[index]
+            es_b["B"] = ab.summarize([47.5, 48.0, 48.5])  # 3 samples instead of 4!
+            es_b["delta_pct"] = ab.pct_delta(es_b["B"]["p50"], es_b["A"]["p50"])
+            p_es = root / "bad_elseif_n.json"
+            p_es.write_text(json.dumps(es), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unbalanced A/B sample count"):
+                ab.verify_elseif_report(p_es, expected_rev_a=rev_a, expected_rev_b=rev_b, expected_reps=4)
+
+    def test_r1_30_parallel_wave_temporal_consistency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rev_a = "1" * 40
+            rev_b = "2" * 40
+
+            # 1. Physically impossible: wave total wall_ms=100 ms while a worker took 250 ms!
+            r1 = self._build_consistent_full_report(rev_a, rev_b)
+            w_a = r1["suite3_parallel_8_worktrees"]["cold_8wt"]["A"]  # type: ignore[index]
+            w_a["worker_latencies_per_wave"][0] = [200.0, 210.0, 215.0, 220.0, 225.0, 230.0, 240.0, 250.0]
+            wp50 = [round(statistics.median(x), 2) for x in w_a["worker_latencies_per_wave"]]
+            wp95 = [round(fg.percentile(x, 95), 2) for x in w_a["worker_latencies_per_wave"]]
+            w_a["worker_p50_ms"] = fg.summarize(wp50)
+            w_a["worker_p95_ms"] = fg.summarize(wp95)
+            w_a["total_wall_ms"] = fg.summarize([100.0, 610.0, 620.0])
+            r1["suite3_parallel_8_worktrees"]["cold_8wt"]["wall_delta_pct"] = fg.pct_delta(  # type: ignore[index]
+                r1["suite3_parallel_8_worktrees"]["cold_8wt"]["B"]["total_wall_ms"]["p50"],  # type: ignore[index]
+                w_a["total_wall_ms"]["p50"],
+            )
+            p1 = root / "wave_impossible_100_vs_250.json"
+            p1.write_text(json.dumps(r1), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "temporally inconsistent parallel wave"):
+                ab.verify_full_report(p1)
+
+            # 2. Subtle impossibility: wave total wall_ms=590.0 < max_worker=596.0!
+            r2 = self._build_consistent_full_report(rev_a, rev_b)
+            w_b = r2["suite3_parallel_8_worktrees"]["warm_8wt"]["B"]  # type: ignore[index]
+            w_b["total_wall_ms"] = fg.summarize([590.0, 610.0, 620.0])
+            r2["suite3_parallel_8_worktrees"]["warm_8wt"]["wall_delta_pct"] = fg.pct_delta(  # type: ignore[index]
+                w_b["total_wall_ms"]["p50"],
+                r2["suite3_parallel_8_worktrees"]["warm_8wt"]["A"]["total_wall_ms"]["p50"],  # type: ignore[index]
+            )
+            p2 = root / "wave_subtle_590_vs_596.json"
+            p2.write_text(json.dumps(r2), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "temporally inconsistent parallel wave"):
+                ab.verify_full_report(p2)
+
+            # 3. Tiny sub-0.05 ms clock rounding tolerance (595.99 vs 596.0) is accepted.
+            r3 = self._build_consistent_full_report(rev_a, rev_b)
+            w_ok = r3["suite3_parallel_8_worktrees"]["divergent_8wt"]["A"]  # type: ignore[index]
+            w_ok["total_wall_ms"] = fg.summarize([595.99, 610.0, 620.0])
+            w_ok["worker_max_ms"] = fg.summarize([596.0, 606.0, 616.0])
+            p3 = root / "wave_tiny_tol_ok.json"
+            p3.write_text(json.dumps(r3), encoding="utf-8")
+            info3 = ab.verify_full_report(p3)
+            self.assertEqual(info3["meta"]["rev_A"], rev_a)
+
+            # 4. Tampered worker_max_ms disagreeing with worker_latencies_per_wave MUST be rejected!
+            r4 = copy.deepcopy(r3)
+            r4["suite3_parallel_8_worktrees"]["divergent_8wt"]["A"]["worker_max_ms"] = fg.summarize([580.0, 606.0, 616.0])  # type: ignore[index]
+            p4 = root / "wave_bad_max.json"
+            p4.write_text(json.dumps(r4), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "inconsistent .*worker_max_ms"):
+                ab.verify_full_report(p4)
+
+    def test_r1_30_dirty_provenance_rejected_in_clean_context(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            rev_a, rev_b = init_temp_git_repo(repo)
+
+            # Dirty report for the EXACT same commit SHAs (rev_a, rev_b).
+            dirty_rep = self._build_consistent_full_report(rev_a, rev_b)
+            dirty_rep["meta"]["dirty"] = True  # type: ignore[index]
+            dirty_rep["meta"]["dirty_diff_sha256"] = "d" * 64  # type: ignore[index]
+            dirty_rep["meta"]["dirty_status_count"] = 1  # type: ignore[index]
+            dirty_rep["meta"]["rev_B_mode"] = "dirty_worktree_snapshot"  # type: ignore[index]
+            dirty_path = root / "dirty.json"
+            dirty_path.write_text(json.dumps(dirty_rep), encoding="utf-8")
+
+            # 1. Default clean validation MUST reject dirty report even though commit SHAs match!
+            with self.assertRaisesRegex(ValueError, "dirty working tree"):
+                ab.verify_full_report(dirty_path, expected_rev_a=rev_a, expected_rev_b=rev_b, repo=repo)
+
+            # 2. Default CLI `--mode all` without `--allow-dirty` MUST reject dirty report!
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BENCH_DIR / "stage6_vir_ab.py"),
+                    "--mode",
+                    "all",
+                    "--repo",
+                    str(repo),
+                    "--rev-a",
+                    rev_a,
+                    "--rev-b",
+                    rev_b,
+                    "--full-report",
+                    str(dirty_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("dirty working tree", proc.stderr)
+
+            # 3. Explicit allow_dirty=True accepts valid dirty report.
+            info_dirty = ab.verify_full_report(
+                dirty_path,
+                expected_rev_a=rev_a,
+                expected_rev_b=rev_b,
+                repo=repo,
+                allow_dirty=True,
+            )
+            self.assertTrue(info_dirty["meta"]["dirty"])
+
+            # 4. Forged "clean" report carrying a non-empty dirty_diff_sha256 MUST be rejected (even with allow_dirty=True)!
+            forged_clean_diff = self._build_consistent_full_report(rev_a, rev_b)
+            forged_clean_diff["meta"]["dirty"] = False  # type: ignore[index]
+            forged_clean_diff["meta"]["dirty_diff_sha256"] = "d" * 64  # type: ignore[index]
+            p_fcd = root / "forged_clean_diff.json"
+            p_fcd.write_text(json.dumps(forged_clean_diff), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-empty working-tree diff fingerprint"):
+                ab.verify_full_report(p_fcd, allow_dirty=True)
+
+            # 5. Forged "clean" report with dirty rev_B_mode or non-zero dirty_status_count MUST be rejected!
+            forged_clean_mode = self._build_consistent_full_report(rev_a, rev_b)
+            forged_clean_mode["meta"]["rev_B_mode"] = "dirty_worktree_snapshot"  # type: ignore[index]
+            p_fcm = root / "forged_clean_mode.json"
+            p_fcm.write_text(json.dumps(forged_clean_mode), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-immutable meta.rev_B_mode"):
+                ab.verify_full_report(p_fcm)
+
+            # 6. Dirty report claiming rev_B_mode=immutable_git_archive or missing dirty_diff_sha256 MUST be rejected!
+            forged_dirty_mode = copy.deepcopy(dirty_rep)
+            forged_dirty_mode["meta"]["rev_B_mode"] = "immutable_git_archive"  # type: ignore[index]
+            p_fdm = root / "forged_dirty_mode.json"
+            p_fdm.write_text(json.dumps(forged_dirty_mode), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "inconsistent dirty provenance"):
+                ab.verify_full_report(p_fdm, allow_dirty=True)
+
+    def test_r7_06_r1_30_tool_binary_provenance_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rev_a = "1" * 40
+            rev_b = "2" * 40
+
+            # 1. Missing or malformed tool binary digest MUST be rejected.
+            for tool_key in ("kova_bin_sha256", "kova_proved_bin_sha256", "z3_bin_sha256", "cvc5_bin_sha256"):
+                bad = self._build_consistent_full_report(rev_a, rev_b)
+                bad["meta"][tool_key] = "short123"  # type: ignore[index]
+                p = root / f"bad_{tool_key}.json"
+                p.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, f"meta.{tool_key}"):
+                    ab.verify_full_report(p)
+
+            # 2. Mismatched expected_tool_digests MUST be rejected.
+            valid = self._build_consistent_full_report(rev_a, rev_b)
+            p_valid = root / "valid_tools.json"
+            p_valid.write_text(json.dumps(valid), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "tool binary provenance mismatch"):
+                ab.verify_full_report(
+                    p_valid,
+                    expected_tool_digests={"z3": "e" * 64},
+                )
+            with self.assertRaisesRegex(ValueError, "tool binary provenance mismatch"):
+                ab.verify_full_report(
+                    p_valid,
+                    expected_tool_digests={"kova_proved": "e" * 64},
+                )
+
+            # 3. Matching expected_tool_digests passes cleanly.
+            info_ok = ab.verify_full_report(
+                p_valid,
+                expected_tool_digests={
+                    "kova": "a" * 64,
+                    "kova_proved": "b" * 64,
+                    "z3": "a" * 64,
+                    "cvc5": "b" * 64,
+                },
+            )
+            self.assertEqual(info_ok["meta"]["z3_bin_sha256"], "a" * 64)
+
+            # 4. Mismatched tool binary digest in expected_provenance (cross-runner check) MUST be rejected!
+            runner_meta = self._build_consistent_elseif_report(
+                rev_a,
+                rev_b,
+                reps=4,
+                kova_sha="a" * 64,
+                z3_sha="a" * 64,
+                cvc5_sha="f" * 64,  # differs from valid report's "b"*64!
+            )["meta"]
+            with self.assertRaisesRegex(ValueError, "tool binary provenance mismatch.*cvc5_bin_sha256"):
+                ab.verify_full_report(
+                    p_valid,
+                    expected_rev_a=rev_a,
+                    expected_rev_b=rev_b,
+                    expected_provenance=runner_meta,  # type: ignore[arg-type]
+                )
 
 
 if __name__ == "__main__":
