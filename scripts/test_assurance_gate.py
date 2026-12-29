@@ -41,6 +41,43 @@ import evidence_v1 as ev
 import json
 name = Path(__file__).stem
 mode = os.environ.get('FIXTURE_MODE','')
+if mode in ('parallel-overlap', 'parallel-failures', 'parallel-timeouts', 'parallel-signal') and name in ('assurance_numeric_oracle', 'warm_cold_matrix'):
+    import signal, subprocess, time
+    marker = Path(os.environ['FIXTURE_CHILD_PID_FILE'] + '.' + name)
+    peer_name = 'warm_cold_matrix' if name == 'assurance_numeric_oracle' else 'assurance_numeric_oracle'
+    peer = Path(os.environ['FIXTURE_CHILD_PID_FILE'] + '.' + peer_name)
+    if mode == 'parallel-signal':
+        # A detached grandchild can be stopped only via the inner runner's
+        # cooperative handler, not by signalling the outer step group alone.
+        child = subprocess.Popen([sys.executable, '-c', 'import time, pathlib, sys; time.sleep(2); pathlib.Path(sys.argv[1]).write_text("survived")', str(marker) + '.survived'], start_new_session=True)
+        def on_term(signum, _frame):
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=2)
+            Path(str(marker) + '.cleaned').write_text('cleaned')
+            sys.exit(128 + signum)
+        signal.signal(signal.SIGTERM, on_term)
+        marker.write_text('ready')
+        time.sleep(20)
+    elif mode == 'parallel-timeouts':
+        subprocess.Popen([sys.executable, '-c', 'import time, pathlib, sys; time.sleep(1.5); pathlib.Path(sys.argv[1]).write_text("survived")', str(marker) + '.survived'])
+        marker.write_text('ready')
+        time.sleep(20)
+    else:
+        # Deterministic rendezvous: each independent command must see the
+        # other running before either completes. A serial gate cannot pass.
+        marker.write_text('ready')
+        deadline = time.monotonic() + 3
+        while not peer.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        if not peer.exists():
+            sys.exit(2)
+        if mode == 'parallel-failures':
+            if name == 'assurance_numeric_oracle':
+                time.sleep(.2)
+                sys.exit(41)
+            sys.exit(51)
+        if name == 'warm_cold_matrix':
+            time.sleep(.2)
 if name == 'assurance_numeric_oracle' and mode == 'missing-receipt':
     # A runner that completed without writing its required receipt.
     print('fixture completed')
@@ -99,6 +136,8 @@ if name == 'domain_property':
         domain_id_collisions=0, validated_oracle_steps=4000, unvalidated_oracle_steps=0)
 elif name == 'warm_cold_matrix':
     doc['cache_policy'] = 'deliberate-warm-and-no-cache-comparison'
+    jobs = int(os.environ.get('WARM_COLD_MATRIX_JOBS', '1'))
+    doc['options'] = {'jobs': 2 if mode == 'matrix-job-mismatch' else jobs}
 elif name == 'assurance_numeric_oracle':
     doc['cache_policy'] = 'always-fresh-native-and-solver'
     count = sum(ev.CHILD_FIXED_COUNTS[name].values())
@@ -124,6 +163,8 @@ print(json.dumps(doc))
 if name == 'domain_property' and mode == 'source-drift':
     # Simulate an ordinary edit concurrent with a long-running developer check.
     (root / 'aq_pilot/core/src/f.kova').write_text('pub fn f() u32 { return 2 }\n')
+if name == 'domain_property' and mode == 'tool-drift':
+    (root / 'tools/kova').write_text('#!/bin/sh\necho changed\n')
 '''
 
 
@@ -144,6 +185,7 @@ class TestAssuranceGate(unittest.TestCase):
         (self.root / "specs/aq_engine_queue.qnt").write_text("// hermetic model runner fixture\n")
         (self.root / "specs/quint-manifest.tsv").write_text("aq_engine_queue.qnt\tall_invariants\t" + ",".join(sorted(ev.QUEUE_MODEL_TESTS)) + "\t2000\t25\n")
         self.env = os.environ.copy()
+        self.env["WARM_COLD_MATRIX_JOBS"] = "1"
         self.env["FIXTURE_CHILD_PID_FILE"] = str(self.tmp / "child.pid")
         self.env["PATH"] = str(self.root / "tools") + os.pathsep + self.env.get("PATH", "")
         for name in ("kova", "kprove", "kova_proved", "quint", "z3", "cvc5", "clang", "libtool", "nm", "aq_engine_slice", "other-kova"):
@@ -181,10 +223,13 @@ class TestAssuranceGate(unittest.TestCase):
         self.assertEqual(result.returncode, 0, gate.get("evidence_validation_error"))
         self.assertEqual(doc["runner_scope"], "custom-checks")
         self.assertEqual(doc["abi_scope"], "local")
+        self.assertEqual(doc["assurance_jobs"], 1)
+        self.assertEqual(doc["warm_cold_matrix_jobs"], 1)
         self.assertEqual(set(doc["required_checks"]), ev.ASSURANCE_GATE_CHECKS)
         self.assertEqual(doc["input_identity"]["before"], doc["input_identity"]["after"])
         self.assertTrue(ev.validate_evidence(doc).ok)
         rows = {r["id"]: r for r in doc["checks"]}
+        self.assertEqual(rows["warm_cold_matrix"]["child_evidence"]["options"]["jobs"], 1)
         self.assertEqual(rows["abi_manifest"]["child_evidence"]["reference_status"], "not_checked")
         self.assertIn("model_receipt", rows["quint_manifest"])
         self.assertEqual(rows["warm_cold_matrix"]["child_evidence"]["tool_digests"]["kova_proved"], doc["tool_digests"]["kova_proved"])
@@ -206,6 +251,24 @@ class TestAssuranceGate(unittest.TestCase):
                 abi_scope="local", aq_rev=None, require_pass=True)
             self.assertFalse(validation.ok, name)
             self.assertTrue(any("default case inventory mismatch" in err for err in validation.errors), validation.errors)
+        # Backwards compatibility is limited to receipts that predate both
+        # parent metadata and the matrix child jobs option.
+        legacy = json.loads(json.dumps(doc))
+        legacy.pop("assurance_jobs")
+        legacy.pop("warm_cold_matrix_jobs")
+        self.assertFalse(ev.validate_evidence(legacy).ok)
+        legacy_matrix = next(row for row in legacy["checks"] if row["id"] == "warm_cold_matrix")
+        legacy_matrix["child_evidence"]["options"].pop("jobs")
+        legacy_matrix["artifact_sha256"] = ev.receipt_digest(legacy_matrix["child_evidence"])
+        self.assertTrue(ev.validate_evidence(legacy).ok)
+        for field, value in (("assurance_jobs", True), ("warm_cold_matrix_jobs", 2)):
+            bad = dict(doc, **{field: value})
+            self.assertFalse(ev.validate_evidence(bad).ok)
+        partial = dict(doc)
+        partial.pop("warm_cold_matrix_jobs")
+        self.assertFalse(ev.validate_evidence(partial).ok)
+        nested = dict(doc, assurance_jobs=2, warm_cold_matrix_jobs=2)
+        self.assertFalse(ev.validate_evidence(nested).ok)
 
     def test_missing_receipt_and_failed_step_keep_independent_execution(self):
         for mode in ("missing-receipt", "ordinary-failure"):
@@ -307,6 +370,163 @@ class TestAssuranceGate(unittest.TestCase):
         merged = subprocess.run([sys.executable, str(SCRIPTS / "evidence_v1.py"), "emit", "--merge", str(self.tmp / "result.json"), "--validate"], text=True, capture_output=True)
         self.assertEqual(merged.returncode, 0, merged.stderr)
         self.assertEqual(json.loads(merged.stdout), doc)
+
+    def test_parallel_runs_independent_steps_and_reduces_in_plan_order(self):
+        result, gate, doc = self.run_gate("parallel-overlap", extra=["--assurance-jobs=2"])
+        self.assertEqual(result.returncode, 0, gate.get("evidence_validation_error"))
+        self.assertEqual(gate["assurance_jobs"], 2)
+        self.assertEqual(gate["warm_cold_matrix_jobs"], 1)
+        self.assertEqual(doc["assurance_jobs"], 2)
+        self.assertEqual(doc["warm_cold_matrix_jobs"], 1)
+        order = ["quint_manifest", "assurance_numeric_oracle", "abi_manifest", "warm_cold_matrix", "quint_replay", "domain_property"]
+        self.assertEqual([row["name"] for row in gate["steps"]], order)
+        self.assertEqual(doc["required_checks"], order)
+        self.assertEqual([row["id"] for row in doc["checks"]], order)
+        self.assertTrue(ev.validate_evidence(doc).ok)
+
+    def test_parallel_failure_uses_plan_order_and_runs_remaining_steps(self):
+        result, gate, doc = self.run_gate("parallel-failures", extra=["--assurance-jobs", "2"])
+        # The matrix (51) fails first in wall-clock time, but the numeric
+        # oracle (41) precedes it in the canonical plan.
+        self.assertEqual(result.returncode, 41)
+        self.assertEqual(gate["failed_steps"], ["assurance_numeric_oracle", "warm_cold_matrix"])
+        self.assertEqual(len(gate["steps"]), 6)
+        self.assertEqual(doc["overall_status"], "fail")
+        self.assertTrue(any(row["name"] == "domain_property" and row["status"] == "pass" for row in gate["steps"]))
+
+    def test_parallel_timeouts_clean_groups(self):
+        import time
+        result, gate, doc = self.run_gate("parallel-timeouts", extra=["--assurance-jobs=2", "--assurance-timeout=1"])
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(len(gate["steps"]), 6)
+        for name in ("assurance_numeric_oracle", "warm_cold_matrix"):
+            step = next(row for row in gate["steps"] if row["name"] == name)
+            self.assertTrue(step["timed_out"])
+            self.assertEqual(step["status"], "infrastructure_error")
+        self.assertEqual(doc["overall_status"], "fail")
+        self.assertTrue(any(row["name"] == "domain_property" and row["status"] == "pass" for row in gate["steps"]))
+        time.sleep(1.6)
+        self.assertFalse(list(self.tmp.glob("child.pid.*.survived")))
+
+    def test_parallel_cancellation_cleans_nested_children_without_publishing(self):
+        import signal
+        import time
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signum=signum):
+                for marker in self.tmp.glob("child.pid.*"):
+                    marker.unlink()
+                output = self.tmp / "interrupted.json"
+                env = dict(self.env, FIXTURE_MODE="parallel-signal")
+                # The unrelated process must remain outside both gate-owned groups.
+                unrelated = self.tmp / "unrelated.marker"
+                control = subprocess.Popen([sys.executable, "-c", "import time, pathlib, sys; time.sleep(.3); pathlib.Path(sys.argv[1]).write_text('alive')", str(unrelated)], start_new_session=True)
+                proc = subprocess.Popen(["bash", str(self.root / "scripts/lang-gate.sh"), "--assurance", "--assurance-jobs=2", "--require-clean", "--evidence-out", str(output), "--json"], cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                names = ("assurance_numeric_oracle", "warm_cold_matrix")
+                ready = [Path(self.env["FIXTURE_CHILD_PID_FILE"] + "." + name) for name in names]
+                try:
+                    deadline = time.monotonic() + 6
+                    while not all(marker.exists() for marker in ready) and time.monotonic() < deadline:
+                        if proc.poll() is not None:
+                            self.fail(f"gate exited before simultaneous launch: {proc.communicate()}")
+                        time.sleep(.02)
+                    self.assertTrue(all(marker.exists() for marker in ready))
+                    proc.send_signal(signum)
+                    out, err = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 128 + signum, out + err)
+                    self.assertFalse(output.exists(), "interrupted gate published evidence")
+                    self.assertTrue(all(Path(str(marker) + ".cleaned").exists() for marker in ready))
+                    self.assertEqual(control.wait(timeout=3), 0)
+                    self.assertEqual(unrelated.read_text(), "alive")
+                    time.sleep(2.1)
+                    self.assertFalse(list(self.tmp.glob("child.pid.*.survived")))
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.communicate(timeout=10)
+                    if control.poll() is None:
+                        control.terminate()
+                        control.wait(timeout=3)
+
+    def test_parallel_rejects_missing_receipts_and_source_tool_drift(self):
+        for mode, error in (("missing-receipt", "assurance_numeric_oracle"), ("different-compiler", "assurance_numeric_oracle"), ("source-drift", "input identity changed during gate: source")):
+            with self.subTest(mode=mode):
+                result, gate, doc = self.run_gate(mode, extra=["--assurance-jobs=2"])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(doc["overall_status"], "fail")
+                self.assertEqual(len(gate["steps"]), 6)
+                if mode == "source-drift":
+                    self.assertIn(error, gate["evidence_validation_error"])
+                else:
+                    self.assertIn(error, gate["failed_steps"])
+
+    def test_parallel_rejects_actual_tool_mutation(self):
+        result, gate, doc = self.run_gate("tool-drift", extra=["--assurance-jobs=2"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("input identity changed during gate: tools", gate["evidence_validation_error"])
+        self.assertEqual(doc["overall_status"], "fail")
+
+    def test_matrix_job_settings_are_forwarded_and_receipt_bound(self):
+        self.env["WARM_COLD_MATRIX_JOBS"] = "4"
+        result, gate, doc = self.run_gate()
+        self.assertEqual(result.returncode, 0, gate.get("evidence_validation_error"))
+        self.assertEqual(doc["assurance_jobs"], 1)
+        self.assertEqual(doc["warm_cold_matrix_jobs"], 4)
+        child = next(row for row in doc["checks"] if row["id"] == "warm_cold_matrix")["child_evidence"]
+        self.assertEqual(child["options"]["jobs"], 4)
+        self.assertTrue(ev.validate_evidence(doc).ok)
+        # A successful child with the wrong actual job count may not pass,
+        # and fail-fast must stop before subsequent independent checks.
+        bad, gate, doc = self.run_gate("matrix-job-mismatch", extra=["--fail-fast"])
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(len(gate["steps"]), 4)
+        self.assertEqual(gate["steps"][-1]["status"], "fail")
+        self.assertIn("matrix receipt job count differs", gate["steps"][-1]["stderr"])
+        self.assertEqual(doc["overall_status"], "fail")
+
+    def test_parallel_no_cache_and_model_context_fail_closed(self):
+        good, gate, doc = self.run_gate(extra=["--assurance-jobs=2", "--no-cache"])
+        self.assertEqual(good.returncode, 0, gate.get("evidence_validation_error"))
+        for name in ("quint_manifest", "domain_property"):
+            self.assertIn("--no-cache", next(row["cmd"] for row in gate["steps"] if row["name"] == name))
+        for mode, extra in (("cached-model", ["--no-cache"]), ("model-context-mismatch", [])):
+            bad, gate, doc = self.run_gate(mode, extra=["--assurance-jobs=2", *extra])
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(len(gate["steps"]), 6)
+            self.assertEqual(doc["overall_status"], "fail")
+            self.assertFalse(ev.validate_evidence(doc).ok)
+
+    def test_lost_group_leader_is_never_signalled(self):
+        from unittest import mock
+        source = (SCRIPTS / "lang-gate.sh").read_text().split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        namespace = {"__name__": "assurance_step_unit"}
+        exec(compile(source, "lang-gate.sh", "exec"), namespace)
+        # A mocked already-reaped child must fail closed without a group kill;
+        # the numeric PID could now belong to an entirely unrelated process.
+        with mock.patch.object(subprocess, "Popen", return_value=mock.Mock(pid=1234)), \
+             mock.patch.object(os, "waitid", side_effect=ChildProcessError("fixture")), \
+             mock.patch.object(os, "killpg") as kill:
+            with self.assertRaisesRegex(OSError, "lost owned assurance child"):
+                namespace["run_assurance_step"](["unused"], str(self.root), self.env, 1)
+            kill.assert_not_called()
+
+    def test_parallel_flag_scope_and_nested_budget(self):
+        cmd = ["bash", str(self.root / "scripts/lang-gate.sh"), "--json", "--dry-run"]
+        bad_options = [(["--fast", "--assurance-jobs=2"], self.env),
+                       (["--assurance", "--fail-fast", "--assurance-jobs=2"], self.env),
+                       (["--assurance", "--assurance-jobs=3"], self.env),
+                       (["--assurance", "--assurance-jobs=2"], dict(self.env, WARM_COLD_MATRIX_JOBS="2")),
+                       (["--assurance"], dict(self.env, WARM_COLD_MATRIX_JOBS="5"))]
+        for args, env in bad_options:
+            result = subprocess.run(cmd + args, cwd=self.root, env=env, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        good = subprocess.run(cmd + ["--assurance", "--assurance-jobs=1"], cwd=self.root, env=self.env, text=True, capture_output=True, timeout=5)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        self.assertEqual(json.loads(good.stdout)["assurance_jobs"], 1)
+        self.assertEqual(json.loads(good.stdout)["warm_cold_matrix_jobs"], 1)
+        fast = subprocess.run(cmd + ["--fast"], cwd=self.root, env=dict(self.env, WARM_COLD_MATRIX_JOBS="ignored"), text=True, capture_output=True, timeout=5)
+        self.assertEqual(fast.returncode, 0, fast.stdout + fast.stderr)
+        self.assertNotIn("assurance_jobs", json.loads(fast.stdout))
+        self.assertNotIn("warm_cold_matrix_jobs", json.loads(fast.stdout))
 
 
 if __name__ == "__main__":
