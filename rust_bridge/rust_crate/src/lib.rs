@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 23;
+pub const EXPECTED_ABI_VERSION: u32 = 24;
 
 mod ffi {
     use std::ffi::c_char;
@@ -4305,6 +4305,82 @@ mod ffi {
         pub fn aq_bridge_cli_stop_response_exit_code(transport_ok: bool, resp_ok: bool, err_is_confirmation_required: bool) -> i32;
         pub fn aq_bridge_cli_pair_validate_ttl_secs(ttl_secs: u64) -> bool;
         pub fn aq_bridge_cli_pair_response_exit_code(transport_ok: bool, resp_ok: bool, has_code: bool, code: *const u8, code_len: usize) -> i32;
+
+
+        // Batch Kova-21 (ABI v24): outside-mcp, browser, voice-driver-api, voice-gemini
+        pub fn aq_bridge_outside_mcp_failure_tag(code: *const u8, code_len: usize) -> u8;
+        pub fn aq_bridge_outside_mcp_parse_id_number(raw: *const u8, raw_len: usize, out_id: *mut i64, out_id_len: usize) -> bool;
+        pub fn aq_bridge_outside_mcp_validate_id_string(id: *const u8, id_len: usize) -> bool;
+        pub fn aq_bridge_outside_mcp_session_admit_frame(frames: usize, frame_len: usize, last_second: u64, cur_second: u64, in_second: usize, out_state: *mut u64, out_state_len: usize) -> u8;
+        pub fn aq_bridge_outside_mcp_dispatch_method(state_tag: u8, method: *const u8, method_len: usize, has_id: bool, limited: bool, dup_id: bool, params_ok: bool, method_params_ok: bool, init_valid: bool, tool_name: *const u8, tool_name_len: usize) -> u8;
+        pub fn aq_bridge_outside_mcp_validate_init_fields(proto_ver: *const u8, proto_ver_len: usize, caps_is_obj: bool, client_info_is_obj: bool, client_name: *const u8, client_name_len: usize, client_ver: *const u8, client_ver_len: usize, meta_ok: bool) -> bool;
+        pub fn aq_bridge_outside_mcp_valid_wire_frame(len: usize, kind_tag: u8) -> bool;
+        pub fn aq_bridge_outside_mcp_next_occurrence(cur: u64) -> u64;
+        pub fn aq_bridge_outside_mcp_distinct_pipes(dev0: u64, ino0: u64, dev1: u64, ino1: u64, dev2: u64, ino2: u64) -> bool;
+        pub fn aq_bridge_outside_mcp_poll_terminal(in_err: bool, in_nval: bool, out_hup: bool, out_err: bool, out_nval: bool) -> bool;
+        pub fn aq_bridge_outside_mcp_write_failure_tag(submitted: bool, raw_failure_tag: u8) -> u8;
+        pub fn aq_bridge_outside_mcp_bootstrap_step(offset: usize, read_n: usize, is_eof: bool) -> u8;
+        pub fn aq_bridge_outside_mcp_validate_socket_path(path: *const u8, path_len: usize) -> bool;
+        pub fn aq_bridge_browser_fence_tool_id(tool: *const u8, tool_len: usize) -> u8;
+        pub fn aq_bridge_browser_fence_field_kind(tool_id: u8, field: *const u8, field_len: usize) -> u8;
+        pub fn aq_bridge_browser_fence_classify_client_method(method: *const u8, method_len: usize, has_id: bool, id_is_null: bool) -> u8;
+        pub fn aq_bridge_browser_fence_classify_server_notification(method: *const u8, method_len: usize, has_id: bool) -> bool;
+        pub fn aq_bridge_browser_fence_validate_id(is_string: bool, str_len: usize, has_nul_or_ctrl: bool, is_i64: bool, num_val: i64, pending_count: usize) -> bool;
+        pub fn aq_bridge_browser_fence_is_loopback_bare_host(said: *const u8, said_len: usize) -> bool;
+        pub fn aq_bridge_browser_fence_names_a_port(said: *const u8, said_len: usize) -> bool;
+        pub fn aq_bridge_browser_fence_classify_address(said: *const u8, said_len: usize) -> u8;
+        pub fn aq_bridge_browser_paths_validate_saved_name(name: *const u8, name_len: usize, saves_prefix: *const u8, saves_prefix_len: usize) -> bool;
+        pub fn aq_bridge_browser_paths_is_git_component(within: *const u8, within_len: usize) -> bool;
+        pub fn aq_bridge_browser_paths_next_upload_seq(copied: usize) -> usize;
+        pub fn aq_bridge_browser_left_is_stale_marker(suffix: *const u8, suffix_len: usize, self_pid: u32, pid_alive: bool, out_pid: *mut u32, out_pid_len: usize) -> bool;
+        pub fn aq_bridge_browser_node_version_check(raw: *const u8, raw_len: usize, out_major: *mut u32, out_major_len: usize) -> u8;
+        pub fn aq_bridge_browser_places_package_match(name: *const u8, name_len: usize, version: *const u8, version_len: usize) -> u8;
+        pub fn aq_bridge_browser_relay_env_allowed(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_browser_relay_args_mode(argc: usize, arg1: *const u8, arg1_len: usize) -> u8;
+        pub fn aq_bridge_browser_spec_names_saves_of_browser(text: *const u8, text_len: usize) -> bool;
+        pub fn aq_bridge_browser_spec_lack_remediation(lack_tag: u8) -> u8;
+        pub fn aq_bridge_browser_spec_eval_status(group_allowed: bool, has_driver: bool, takes_browser: bool, lacks_count: usize) -> u8;
+        pub fn aq_bridge_browser_module_is_save_expired(now_ms: u64, modified_ms: u64) -> bool;
+        pub fn aq_bridge_browser_typed_parse_tool(full_name: *const u8, full_name_len: usize) -> u8;
+        pub fn aq_bridge_browser_typed_key_is_letter(key: *const u8, key_len: usize) -> bool;
+        pub fn aq_bridge_browser_typed_match_percent_prefix(text: *const u8, text_len: usize, typed: *const u8, typed_len: usize, out_len: *mut usize, out_len_len: usize) -> bool;
+        pub fn aq_bridge_browser_typed_code_has_typing_tool(code: *const u8, code_len: usize) -> bool;
+        pub fn aq_bridge_voice_billing_validate_quality(kind_tag: u8, p1: f64, p2: f64) -> bool;
+        pub fn aq_bridge_voice_billing_supports_strict_cap(kind_tag: u8) -> bool;
+        pub fn aq_bridge_voice_billing_initial_reservation_micros(kind_tag: u8, p1_micros: u64, p2_micros: u64, stop_buffer_ms: u64) -> u64;
+        pub fn aq_bridge_voice_billing_validate_driver(is_paid: bool, quality_tag: u8, p1: f64, p2: f64, pricing_version: *const u8, pricing_version_len: usize) -> bool;
+        pub fn aq_bridge_voice_billing_validate_usage_report(provider_id: *const u8, provider_id_len: usize, model_id: *const u8, model_id_len: usize, report_pricing_ver: *const u8, report_pricing_ver_len: usize, is_paid: bool, quality_tag: u8, p1: f64, p2: f64, billing_pricing_ver: *const u8, billing_pricing_ver_len: usize, meas_quality_tag: u8, mode_tag: u8, has_cost: bool, cost_usd: f64) -> bool;
+        pub fn aq_bridge_voice_media_config_is_valid(format_tag: u8, sample_rate_hz: u32, channels: u8) -> bool;
+        pub fn aq_bridge_voice_media_bytes_per_frame(format_tag: u8, channels: u8) -> usize;
+        pub fn aq_bridge_voice_media_bytes_per_ms(format_tag: u8, sample_rate_hz: u32, channels: u8) -> usize;
+        pub fn aq_bridge_voice_media_duration_ms(byte_len: u64, format_tag: u8, sample_rate_hz: u32, channels: u8) -> u64;
+        pub fn aq_bridge_voice_capabilities_validate(topology_tag: u8, turn_end_tag: u8, transcript_mode_tag: u8, input_count: usize, all_inputs_valid: bool, output_count: usize, all_outputs_valid: bool) -> bool;
+        pub fn aq_bridge_voice_descriptor_is_valid_identifier(id: *const u8, id_len: usize) -> bool;
+        pub fn aq_bridge_voice_descriptor_is_valid_secret_slot(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_voice_descriptor_parse_locality(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_voice_descriptor_validate_option_schema(kind_tag: u8, int_min: i64, int_max: i64, max_chars: usize, choices_count: usize, choices_unique_nonempty: bool, max_items: usize) -> bool;
+        pub fn aq_bridge_voice_descriptor_validate_option_int(min_val: i64, max_val: i64, val: i64) -> bool;
+        pub fn aq_bridge_voice_descriptor_validate_option_text(max_chars: usize, text: *const u8, text_len: usize) -> bool;
+        pub fn aq_bridge_voice_descriptor_validate_locality_rules(locality_tag: u8, recipients_count: usize, all_recipients_nonempty: bool, is_free_local_billing: bool) -> bool;
+        pub fn aq_bridge_voice_descriptor_validate_header(provider_id: *const u8, provider_id_len: usize, display_name: *const u8, display_name_len: usize, retention_policy: *const u8, retention_policy_len: usize, models_count: usize, options_count: usize) -> bool;
+        pub fn aq_bridge_voice_gemini_lookup_model_tier(model_id: *const u8, model_id_len: usize) -> u8;
+        pub fn aq_bridge_voice_gemini_total_tokens(audio_in: u64, audio_out: u64, text_in: u64, text_out: u64, reasoning: u64) -> u64;
+        pub fn aq_bridge_voice_gemini_cost_nanodollars(model_tier: u8, audio_in: u64, audio_out: u64, text_in: u64, text_out: u64, reasoning: u64, out_nanos: *mut u64, out_nanos_len: usize) -> bool;
+        pub fn aq_bridge_voice_gemini_parse_go_away_duration_ms(raw: *const u8, raw_len: usize, out_ms: *mut u64, out_ms_len: usize) -> bool;
+        pub fn aq_bridge_voice_gemini_parse_modality(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_voice_gemini_is_audio_mime(mime: *const u8, mime_len: usize) -> bool;
+        pub fn aq_bridge_voice_gemini_parse_thinking_level(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_voice_gemini_clamp_compression(has_trigger: bool, raw_trigger: i64, has_target: bool, raw_target: i64, out_pair: *mut i64, out_pair_len: usize) -> bool;
+        pub fn aq_bridge_voice_gemini_normalize_language_tag(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_voice_gemini_audio_frame_valid(pcm_len: usize, sample_rate_hz: u32, out_json_len: *mut usize, out_json_len_len: usize) -> bool;
+        pub fn aq_bridge_voice_gemini_is_loopback_host(host: *const u8, host_len: usize) -> bool;
+        pub fn aq_bridge_voice_gemini_validate_ws_endpoint(url: *const u8, url_len: usize, allow_loopback_plaintext: bool, out_port: *mut u32, out_port_len: usize) -> u8;
+        pub fn aq_bridge_voice_gemini_classify_http_handshake_status(status: u16) -> u8;
+        pub fn aq_bridge_voice_gemini_ws_close_is_clean(code: u16) -> bool;
+        pub fn aq_bridge_voice_gemini_scrub_prefix_len(cleaned_utf8: *const u8, cleaned_utf8_len: usize) -> usize;
+        pub fn aq_bridge_voice_gemini_transcript_append_len(buf_len: usize, chunk: *const u8, chunk_len: usize) -> usize;
+        pub fn aq_bridge_voice_gemini_drain_deadline_ms(has_time_left: bool, time_left_ms: u64) -> u64;
+        pub fn aq_bridge_voice_gemini_cancelled_ids_next_len(cur_len: usize, already_present: bool) -> usize;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -16297,4 +16373,319 @@ pub fn cli_pair_validate_ttl_secs(ttl_secs: u64) -> bool {
 
 pub fn cli_pair_response_exit_code(transport_ok: bool, resp_ok: bool, has_code: bool, code: &[u8]) -> i32 {
     unsafe { ffi::aq_bridge_cli_pair_response_exit_code(transport_ok, resp_ok, has_code, code.as_ptr(), code.len()) }
+}
+
+// ── Batch Kova-21 (ABI v24): outside-mcp, browser, voice-driver-api, voice-gemini ───────────
+pub fn outside_mcp_failure_tag(code: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_outside_mcp_failure_tag(code.as_ptr(), code.len()) }
+}
+
+pub fn outside_mcp_parse_id_number(raw: &[u8]) -> Option<i64> {
+    let mut out = [0i64; 1];
+    let ok = unsafe { ffi::aq_bridge_outside_mcp_parse_id_number(raw.as_ptr(), raw.len(), out.as_mut_ptr(), out.len()) };
+    ok.then_some(out[0])
+}
+
+pub fn outside_mcp_validate_id_string(id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_outside_mcp_validate_id_string(id.as_ptr(), id.len()) }
+}
+
+pub fn outside_mcp_session_admit_frame(frames: usize, frame_len: usize, last_second: u64, cur_second: u64, in_second: usize) -> (u8, u64, u64, u64) {
+    let mut out = [0u64; 3];
+    let tag = unsafe { ffi::aq_bridge_outside_mcp_session_admit_frame(frames, frame_len, last_second, cur_second, in_second, out.as_mut_ptr(), out.len()) };
+    (tag, out[0], out[1], out[2])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn outside_mcp_dispatch_method(state_tag: u8, method: &[u8], has_id: bool, limited: bool, dup_id: bool, params_ok: bool, method_params_ok: bool, init_valid: bool, tool_name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_outside_mcp_dispatch_method(state_tag, method.as_ptr(), method.len(), has_id, limited, dup_id, params_ok, method_params_ok, init_valid, tool_name.as_ptr(), tool_name.len()) }
+}
+
+pub fn outside_mcp_validate_init_fields(proto_ver: &[u8], caps_is_obj: bool, client_info_is_obj: bool, client_name: &[u8], client_ver: &[u8], meta_ok: bool) -> bool {
+    unsafe { ffi::aq_bridge_outside_mcp_validate_init_fields(proto_ver.as_ptr(), proto_ver.len(), caps_is_obj, client_info_is_obj, client_name.as_ptr(), client_name.len(), client_ver.as_ptr(), client_ver.len(), meta_ok) }
+}
+
+pub fn outside_mcp_valid_wire_frame(len: usize, kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_outside_mcp_valid_wire_frame(len, kind_tag) }
+}
+
+pub fn outside_mcp_next_occurrence(cur: u64) -> u64 {
+    unsafe { ffi::aq_bridge_outside_mcp_next_occurrence(cur) }
+}
+
+pub fn outside_mcp_distinct_pipes(dev0: u64, ino0: u64, dev1: u64, ino1: u64, dev2: u64, ino2: u64) -> bool {
+    unsafe { ffi::aq_bridge_outside_mcp_distinct_pipes(dev0, ino0, dev1, ino1, dev2, ino2) }
+}
+
+pub fn outside_mcp_poll_terminal(in_err: bool, in_nval: bool, out_hup: bool, out_err: bool, out_nval: bool) -> bool {
+    unsafe { ffi::aq_bridge_outside_mcp_poll_terminal(in_err, in_nval, out_hup, out_err, out_nval) }
+}
+
+pub fn outside_mcp_write_failure_tag(submitted: bool, raw_failure_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_outside_mcp_write_failure_tag(submitted, raw_failure_tag) }
+}
+
+pub fn outside_mcp_bootstrap_step(offset: usize, read_n: usize, is_eof: bool) -> u8 {
+    unsafe { ffi::aq_bridge_outside_mcp_bootstrap_step(offset, read_n, is_eof) }
+}
+
+pub fn outside_mcp_validate_socket_path(path: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_outside_mcp_validate_socket_path(path.as_ptr(), path.len()) }
+}
+
+pub fn browser_fence_tool_id(tool: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_browser_fence_tool_id(tool.as_ptr(), tool.len()) }
+}
+
+pub fn browser_fence_field_kind(tool_id: u8, field: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_browser_fence_field_kind(tool_id, field.as_ptr(), field.len()) }
+}
+
+pub fn browser_fence_classify_client_method(method: &[u8], has_id: bool, id_is_null: bool) -> u8 {
+    unsafe { ffi::aq_bridge_browser_fence_classify_client_method(method.as_ptr(), method.len(), has_id, id_is_null) }
+}
+
+pub fn browser_fence_classify_server_notification(method: &[u8], has_id: bool) -> bool {
+    unsafe { ffi::aq_bridge_browser_fence_classify_server_notification(method.as_ptr(), method.len(), has_id) }
+}
+
+pub fn browser_fence_validate_id(is_string: bool, str_len: usize, has_nul_or_ctrl: bool, is_i64: bool, num_val: i64, pending_count: usize) -> bool {
+    unsafe { ffi::aq_bridge_browser_fence_validate_id(is_string, str_len, has_nul_or_ctrl, is_i64, num_val, pending_count) }
+}
+
+pub fn browser_fence_is_loopback_bare_host(said: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_fence_is_loopback_bare_host(said.as_ptr(), said.len()) }
+}
+
+pub fn browser_fence_names_a_port(said: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_fence_names_a_port(said.as_ptr(), said.len()) }
+}
+
+pub fn browser_fence_classify_address(said: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_browser_fence_classify_address(said.as_ptr(), said.len()) }
+}
+
+pub fn browser_paths_validate_saved_name(name: &[u8], saves_prefix: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_paths_validate_saved_name(name.as_ptr(), name.len(), saves_prefix.as_ptr(), saves_prefix.len()) }
+}
+
+pub fn browser_paths_is_git_component(within: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_paths_is_git_component(within.as_ptr(), within.len()) }
+}
+
+pub fn browser_paths_next_upload_seq(copied: usize) -> usize {
+    unsafe { ffi::aq_bridge_browser_paths_next_upload_seq(copied) }
+}
+
+pub fn browser_left_is_stale_marker(suffix: &[u8], self_pid: u32, pid_alive: bool) -> (bool, u32) {
+    let mut out = [0u32; 1];
+    let ok = unsafe { ffi::aq_bridge_browser_left_is_stale_marker(suffix.as_ptr(), suffix.len(), self_pid, pid_alive, out.as_mut_ptr(), out.len()) };
+    (ok, out[0])
+}
+
+pub fn browser_node_version_check(raw: &[u8]) -> (u8, u32) {
+    let mut out = [0u32; 1];
+    let tag = unsafe { ffi::aq_bridge_browser_node_version_check(raw.as_ptr(), raw.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn browser_places_package_match(name: &[u8], version: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_browser_places_package_match(name.as_ptr(), name.len(), version.as_ptr(), version.len()) }
+}
+
+pub fn browser_relay_env_allowed(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_relay_env_allowed(name.as_ptr(), name.len()) }
+}
+
+pub fn browser_relay_args_mode(argc: usize, arg1: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_browser_relay_args_mode(argc, arg1.as_ptr(), arg1.len()) }
+}
+
+pub fn browser_spec_names_saves_of_browser(text: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_spec_names_saves_of_browser(text.as_ptr(), text.len()) }
+}
+
+pub fn browser_spec_lack_remediation(lack_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_browser_spec_lack_remediation(lack_tag) }
+}
+
+pub fn browser_spec_eval_status(group_allowed: bool, has_driver: bool, takes_browser: bool, lacks_count: usize) -> u8 {
+    unsafe { ffi::aq_bridge_browser_spec_eval_status(group_allowed, has_driver, takes_browser, lacks_count) }
+}
+
+pub fn browser_module_is_save_expired(now_ms: u64, modified_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_browser_module_is_save_expired(now_ms, modified_ms) }
+}
+
+pub fn browser_typed_parse_tool(full_name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_browser_typed_parse_tool(full_name.as_ptr(), full_name.len()) }
+}
+
+pub fn browser_typed_key_is_letter(key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_typed_key_is_letter(key.as_ptr(), key.len()) }
+}
+
+pub fn browser_typed_match_percent_prefix(text: &[u8], typed: &[u8]) -> Option<usize> {
+    let mut out = [0usize; 1];
+    let ok = unsafe { ffi::aq_bridge_browser_typed_match_percent_prefix(text.as_ptr(), text.len(), typed.as_ptr(), typed.len(), out.as_mut_ptr(), out.len()) };
+    ok.then_some(out[0])
+}
+
+pub fn browser_typed_code_has_typing_tool(code: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_browser_typed_code_has_typing_tool(code.as_ptr(), code.len()) }
+}
+
+pub fn voice_billing_validate_quality(kind_tag: u8, p1: f64, p2: f64) -> bool {
+    unsafe { ffi::aq_bridge_voice_billing_validate_quality(kind_tag, p1, p2) }
+}
+
+pub fn voice_billing_supports_strict_cap(kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_voice_billing_supports_strict_cap(kind_tag) }
+}
+
+pub fn voice_billing_initial_reservation_micros(kind_tag: u8, p1_micros: u64, p2_micros: u64, stop_buffer_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_voice_billing_initial_reservation_micros(kind_tag, p1_micros, p2_micros, stop_buffer_ms) }
+}
+
+pub fn voice_billing_validate_driver(is_paid: bool, quality_tag: u8, p1: f64, p2: f64, pricing_version: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_billing_validate_driver(is_paid, quality_tag, p1, p2, pricing_version.as_ptr(), pricing_version.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_billing_validate_usage_report(provider_id: &[u8], model_id: &[u8], report_pricing_ver: &[u8], is_paid: bool, quality_tag: u8, p1: f64, p2: f64, billing_pricing_ver: &[u8], meas_quality_tag: u8, mode_tag: u8, has_cost: bool, cost_usd: f64) -> bool {
+    unsafe { ffi::aq_bridge_voice_billing_validate_usage_report(provider_id.as_ptr(), provider_id.len(), model_id.as_ptr(), model_id.len(), report_pricing_ver.as_ptr(), report_pricing_ver.len(), is_paid, quality_tag, p1, p2, billing_pricing_ver.as_ptr(), billing_pricing_ver.len(), meas_quality_tag, mode_tag, has_cost, cost_usd) }
+}
+
+pub fn voice_media_config_is_valid(format_tag: u8, sample_rate_hz: u32, channels: u8) -> bool {
+    unsafe { ffi::aq_bridge_voice_media_config_is_valid(format_tag, sample_rate_hz, channels) }
+}
+
+pub fn voice_media_bytes_per_frame(format_tag: u8, channels: u8) -> usize {
+    unsafe { ffi::aq_bridge_voice_media_bytes_per_frame(format_tag, channels) }
+}
+
+pub fn voice_media_bytes_per_ms(format_tag: u8, sample_rate_hz: u32, channels: u8) -> usize {
+    unsafe { ffi::aq_bridge_voice_media_bytes_per_ms(format_tag, sample_rate_hz, channels) }
+}
+
+pub fn voice_media_duration_ms(byte_len: u64, format_tag: u8, sample_rate_hz: u32, channels: u8) -> u64 {
+    unsafe { ffi::aq_bridge_voice_media_duration_ms(byte_len, format_tag, sample_rate_hz, channels) }
+}
+
+pub fn voice_capabilities_validate(topology_tag: u8, turn_end_tag: u8, transcript_mode_tag: u8, input_count: usize, all_inputs_valid: bool, output_count: usize, all_outputs_valid: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_capabilities_validate(topology_tag, turn_end_tag, transcript_mode_tag, input_count, all_inputs_valid, output_count, all_outputs_valid) }
+}
+
+pub fn voice_descriptor_is_valid_identifier(id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_descriptor_is_valid_identifier(id.as_ptr(), id.len()) }
+}
+
+pub fn voice_descriptor_is_valid_secret_slot(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_descriptor_is_valid_secret_slot(name.as_ptr(), name.len()) }
+}
+
+pub fn voice_descriptor_parse_locality(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_descriptor_parse_locality(raw.as_ptr(), raw.len()) }
+}
+
+pub fn voice_descriptor_validate_option_schema(kind_tag: u8, int_min: i64, int_max: i64, max_chars: usize, choices_count: usize, choices_unique_nonempty: bool, max_items: usize) -> bool {
+    unsafe { ffi::aq_bridge_voice_descriptor_validate_option_schema(kind_tag, int_min, int_max, max_chars, choices_count, choices_unique_nonempty, max_items) }
+}
+
+pub fn voice_descriptor_validate_option_int(min_val: i64, max_val: i64, val: i64) -> bool {
+    unsafe { ffi::aq_bridge_voice_descriptor_validate_option_int(min_val, max_val, val) }
+}
+
+pub fn voice_descriptor_validate_option_text(max_chars: usize, text: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_descriptor_validate_option_text(max_chars, text.as_ptr(), text.len()) }
+}
+
+pub fn voice_descriptor_validate_locality_rules(locality_tag: u8, recipients_count: usize, all_recipients_nonempty: bool, is_free_local_billing: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_descriptor_validate_locality_rules(locality_tag, recipients_count, all_recipients_nonempty, is_free_local_billing) }
+}
+
+pub fn voice_descriptor_validate_header(provider_id: &[u8], display_name: &[u8], retention_policy: &[u8], models_count: usize, options_count: usize) -> bool {
+    unsafe { ffi::aq_bridge_voice_descriptor_validate_header(provider_id.as_ptr(), provider_id.len(), display_name.as_ptr(), display_name.len(), retention_policy.as_ptr(), retention_policy.len(), models_count, options_count) }
+}
+
+pub fn voice_gemini_lookup_model_tier(model_id: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_gemini_lookup_model_tier(model_id.as_ptr(), model_id.len()) }
+}
+
+pub fn voice_gemini_total_tokens(audio_in: u64, audio_out: u64, text_in: u64, text_out: u64, reasoning: u64) -> u64 {
+    unsafe { ffi::aq_bridge_voice_gemini_total_tokens(audio_in, audio_out, text_in, text_out, reasoning) }
+}
+
+pub fn voice_gemini_cost_nanodollars(model_tier: u8, audio_in: u64, audio_out: u64, text_in: u64, text_out: u64, reasoning: u64) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_voice_gemini_cost_nanodollars(model_tier, audio_in, audio_out, text_in, text_out, reasoning, out.as_mut_ptr(), out.len()) };
+    ok.then_some(out[0])
+}
+
+pub fn voice_gemini_parse_go_away_duration_ms(raw: &[u8]) -> Option<u64> {
+    let mut out = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_voice_gemini_parse_go_away_duration_ms(raw.as_ptr(), raw.len(), out.as_mut_ptr(), out.len()) };
+    ok.then_some(out[0])
+}
+
+pub fn voice_gemini_parse_modality(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_gemini_parse_modality(raw.as_ptr(), raw.len()) }
+}
+
+pub fn voice_gemini_is_audio_mime(mime: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_gemini_is_audio_mime(mime.as_ptr(), mime.len()) }
+}
+
+pub fn voice_gemini_parse_thinking_level(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_gemini_parse_thinking_level(raw.as_ptr(), raw.len()) }
+}
+
+pub fn voice_gemini_clamp_compression(has_trigger: bool, raw_trigger: i64, has_target: bool, raw_target: i64) -> Option<(i64, i64)> {
+    let mut out = [0i64; 2];
+    let ok = unsafe { ffi::aq_bridge_voice_gemini_clamp_compression(has_trigger, raw_trigger, has_target, raw_target, out.as_mut_ptr(), out.len()) };
+    ok.then_some((out[0], out[1]))
+}
+
+pub fn voice_gemini_normalize_language_tag(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_gemini_normalize_language_tag(raw.as_ptr(), raw.len()) }
+}
+
+pub fn voice_gemini_audio_frame_valid(pcm_len: usize, sample_rate_hz: u32) -> Option<usize> {
+    let mut out = [0usize; 1];
+    let ok = unsafe { ffi::aq_bridge_voice_gemini_audio_frame_valid(pcm_len, sample_rate_hz, out.as_mut_ptr(), out.len()) };
+    ok.then_some(out[0])
+}
+
+pub fn voice_gemini_is_loopback_host(host: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_gemini_is_loopback_host(host.as_ptr(), host.len()) }
+}
+
+pub fn voice_gemini_validate_ws_endpoint(url: &[u8], allow_loopback_plaintext: bool) -> (u8, u32) {
+    let mut out = [0u32; 1];
+    let tag = unsafe { ffi::aq_bridge_voice_gemini_validate_ws_endpoint(url.as_ptr(), url.len(), allow_loopback_plaintext, out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn voice_gemini_classify_http_handshake_status(status: u16) -> u8 {
+    unsafe { ffi::aq_bridge_voice_gemini_classify_http_handshake_status(status) }
+}
+
+pub fn voice_gemini_ws_close_is_clean(code: u16) -> bool {
+    unsafe { ffi::aq_bridge_voice_gemini_ws_close_is_clean(code) }
+}
+
+pub fn voice_gemini_scrub_prefix_len(cleaned_utf8: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_voice_gemini_scrub_prefix_len(cleaned_utf8.as_ptr(), cleaned_utf8.len()) }
+}
+
+pub fn voice_gemini_transcript_append_len(buf_len: usize, chunk: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_voice_gemini_transcript_append_len(buf_len, chunk.as_ptr(), chunk.len()) }
+}
+
+pub fn voice_gemini_drain_deadline_ms(has_time_left: bool, time_left_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_voice_gemini_drain_deadline_ms(has_time_left, time_left_ms) }
+}
+
+pub fn voice_gemini_cancelled_ids_next_len(cur_len: usize, already_present: bool) -> usize {
+    unsafe { ffi::aq_bridge_voice_gemini_cancelled_ids_next_len(cur_len, already_present) }
 }

@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 23);
+    assert_eq!(EXPECTED_ABI_VERSION, 24);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3393,7 +3393,7 @@ fn batch18_abi_v21_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 23);
+    assert_eq!(EXPECTED_ABI_VERSION, 24);
 
     // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
 
@@ -3924,7 +3924,7 @@ fn batch19_abi_v22_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 23);
+    assert_eq!(EXPECTED_ABI_VERSION, 24);
 
     // ── Part A (1..9) ───────────────────────────────────────────────────────────────────────
 
@@ -4469,7 +4469,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 23);
+    assert_eq!(EXPECTED_ABI_VERSION, 24);
 
     // ── Part A: crates/profile/src/ (22 functions) ──────────────────────────────────────────
 
@@ -5159,4 +5159,1266 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
         cli_pair_response_exit_code(true, false, true, b"pair_code_123"),
         1
     );
+}
+
+#[test]
+fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), 24);
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART A: crates/outside-mcp/src/ (13 exports, Bug Fixes #1..#4)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // 1. Failure::code tag parser
+    for (code, expected) in [
+        (&b"unsupported_descriptor"[..], 0u8),
+        (b"bootstrap_unavailable", 1),
+        (b"transport_unavailable", 2),
+        (b"frame_timeout", 3),
+        (b"write_timeout", 4),
+        (b"local_timeout", 5),
+        (b"delivery_unknown", 6),
+        (b"", 255),
+        (b"other", 255),
+    ] {
+        assert_eq!(outside_mcp_failure_tag(code), expected);
+    }
+
+    // 2. Bug Fix #1: exact JSON-RPC numeric ID parser (RFC 8259 WS + arbitrary-exp zero)
+    for token in [&b"2"[..], b"2e0", b"2.000", b"200e-2", b" \t2\r\n "] {
+        assert_eq!(outside_mcp_parse_id_number(token), Some(2));
+    }
+    assert_eq!(outside_mcp_parse_id_number(b"-0.000"), Some(0));
+    assert_eq!(
+        outside_mcp_parse_id_number(b"0e99999999999999999999999"),
+        Some(0)
+    );
+    assert_eq!(
+        outside_mcp_parse_id_number(b"0.000000000000000000000001e+24"),
+        Some(1)
+    );
+    assert_eq!(
+        outside_mcp_parse_id_number(b"9007199254740991"),
+        Some(9_007_199_254_740_991)
+    );
+    assert_eq!(
+        outside_mcp_parse_id_number(b"-9007199254740991"),
+        Some(-9_007_199_254_740_991)
+    );
+    for bad in [
+        &b"9007199254740992"[..],
+        b"-9007199254740992",
+        b"2.000000000000000000000001",
+        b"1e300",
+        b"0.001",
+        b"null",
+        b"{}",
+        b"+2",
+        b"01",
+        b"1.",
+        b"0e+",
+        b"\x0b2",
+        b"\xc2\xa02",
+        b"",
+    ] {
+        assert_eq!(outside_mcp_parse_id_number(bad), None, "{bad:?}");
+    }
+
+    // 3. Bug Fix #2: string ID rejects empty, NUL, control bytes, >128
+    assert!(outside_mcp_validate_id_string(b"req-01"));
+    assert!(outside_mcp_validate_id_string(&[b'a'; 128]));
+    assert!(!outside_mcp_validate_id_string(b""));
+    assert!(!outside_mcp_validate_id_string(&[b'a'; 129]));
+    assert!(!outside_mcp_validate_id_string(b"req\x001"));
+    assert!(!outside_mcp_validate_id_string(b"req\n1"));
+    assert!(!outside_mcp_validate_id_string(b"req\x7f1"));
+
+    // 4. Bug Fix #3: McpSession frame/rate/monotonic clock (non-mutating on close)
+    assert_eq!(outside_mcp_session_admit_frame(0, 50, 0, 1, 0), (0, 1, 1, 1));
+    assert_eq!(
+        outside_mcp_session_admit_frame(63, 50, 1, 1, 63),
+        (0, 64, 1, 64)
+    );
+    assert_eq!(
+        outside_mcp_session_admit_frame(64, 50, 1, 1, 64),
+        (1, 65, 1, 65)
+    );
+    // New second resets per-second counter
+    assert_eq!(
+        outside_mcp_session_admit_frame(65, 50, 1, 2, 65),
+        (0, 66, 2, 1)
+    );
+    // Closing conditions do NOT increment counters
+    assert_eq!(
+        outside_mcp_session_admit_frame(256, 50, 2, 2, 1),
+        (2, 256, 2, 1)
+    );
+    assert_eq!(
+        outside_mcp_session_admit_frame(usize::MAX, 50, 2, 2, 1),
+        (2, usize::MAX as u64, 2, 1)
+    );
+    assert_eq!(
+        outside_mcp_session_admit_frame(1, 16_385, 2, 2, 1),
+        (2, 1, 2, 1)
+    );
+    assert_eq!(
+        outside_mcp_session_admit_frame(1, 10, 5, 4, 1),
+        (2, 1, 5, 1)
+    );
+
+    // 5. McpSession method state machine (P2-7: explicit method_params_ok & state-before-params precedence)
+    assert_eq!(
+        outside_mcp_dispatch_method(0, b"initialize", true, false, false, true, true, true, b""),
+        2
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(0, b"initialize", true, false, false, true, true, false, b""),
+        12
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(0, b"initialize", true, false, false, true, false, true, b""),
+        12
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            1,
+            b"initialize",
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            b""
+        ),
+        13
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            1,
+            b"notifications/initialized",
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+            b""
+        ),
+        1
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            1,
+            b"notifications/initialized",
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            b""
+        ),
+        0
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            1,
+            b"notifications/initialized",
+            false,
+            true,
+            false,
+            true,
+            true,
+            false,
+            b""
+        ),
+        0
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(0, b"ping", true, false, false, true, true, false, b""),
+        3
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(0, b"ping", true, false, false, true, false, false, b""),
+        12
+    );
+    // P2-7 regression: tools/list in New state with params_ok=true, method_params_ok=false -> 14 (-32001 before -32602)
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            0,
+            b"tools/list",
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            b""
+        ),
+        14
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            1,
+            b"tools/list",
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            b""
+        ),
+        14
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            2,
+            b"tools/list",
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            b""
+        ),
+        4
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            2,
+            b"tools/list",
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            b""
+        ),
+        12
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            2,
+            b"tools/call",
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            b"projects.list"
+        ),
+        5
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            2,
+            b"tools/call",
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            b"projects.list"
+        ),
+        12
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            2,
+            b"tools/call",
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            b"threads.list"
+        ),
+        15
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(
+            2,
+            b"bogus/method",
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            b""
+        ),
+        16
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(2, b"ping", true, false, true, true, true, false, b""),
+        10
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(2, b"ping", true, true, false, true, true, false, b""),
+        11
+    );
+    assert_eq!(
+        outside_mcp_dispatch_method(9, b"ping", true, false, false, true, true, false, b""),
+        255
+    );
+
+    // 6-13. Init fields, wire frame bounds, occurrence, pipes, poll, write failure, bootstrap, socket path
+    assert!(outside_mcp_validate_init_fields(
+        b"2025-11-25",
+        true,
+        true,
+        b"fixture",
+        b"1.0",
+        true
+    ));
+    assert!(!outside_mcp_validate_init_fields(
+        b"   ",
+        true,
+        true,
+        b"fixture",
+        b"1.0",
+        true
+    ));
+    assert!(!outside_mcp_validate_init_fields(
+        b"2025-11-25",
+        true,
+        false,
+        b"fixture",
+        b"1.0",
+        true
+    ));
+    assert!(outside_mcp_valid_wire_frame(1, 0));
+    assert!(outside_mcp_valid_wire_frame(4096, 0));
+    assert!(!outside_mcp_valid_wire_frame(4097, 0));
+    assert!(outside_mcp_valid_wire_frame(16384, 1));
+    assert!(!outside_mcp_valid_wire_frame(16385, 1));
+    assert!(outside_mcp_valid_wire_frame(204_800, 2));
+    assert!(!outside_mcp_valid_wire_frame(1, 2));
+    assert!(outside_mcp_valid_wire_frame(16384, 3));
+    assert!(!outside_mcp_valid_wire_frame(1, 9));
+
+    assert_eq!(outside_mcp_next_occurrence(1), 2);
+    assert_eq!(outside_mcp_next_occurrence(0), 0);
+    assert_eq!(outside_mcp_next_occurrence(u64::MAX), 0);
+
+    assert!(outside_mcp_distinct_pipes(1, 10, 1, 11, 1, 12));
+    assert!(!outside_mcp_distinct_pipes(1, 10, 1, 10, 1, 12));
+    assert!(!outside_mcp_distinct_pipes(1, 10, 2, 20, 1, 10));
+    assert!(!outside_mcp_distinct_pipes(1, 10, 2, 20, 2, 20));
+
+    assert!(!outside_mcp_poll_terminal(false, false, false, false, false));
+    assert!(outside_mcp_poll_terminal(true, false, false, false, false));
+    assert!(outside_mcp_poll_terminal(false, false, true, false, false));
+
+    assert_eq!(outside_mcp_write_failure_tag(false, 4), 4);
+    assert_eq!(outside_mcp_write_failure_tag(true, 4), 6);
+    assert_eq!(outside_mcp_write_failure_tag(false, 99), 255);
+
+    assert_eq!(outside_mcp_bootstrap_step(0, 32, false), 0);
+    assert_eq!(outside_mcp_bootstrap_step(32, 0, true), 1);
+    assert_eq!(outside_mcp_bootstrap_step(31, 0, true), 2);
+    assert_eq!(outside_mcp_bootstrap_step(32, 1, false), 2);
+    assert_eq!(outside_mcp_bootstrap_step(20, 13, false), 2);
+
+    // Bug Fix #4: socket path length/traversal/NUL
+    assert!(outside_mcp_validate_socket_path(b"/tmp/aq-c3/socket"));
+    assert!(!outside_mcp_validate_socket_path(b"relative/socket"));
+    assert!(!outside_mcp_validate_socket_path(b"/tmp/../etc/socket"));
+    assert!(!outside_mcp_validate_socket_path(b"/tmp/./socket"));
+    assert!(!outside_mcp_validate_socket_path(b"/tmp/sock\x00x"));
+    assert!(!outside_mcp_validate_socket_path(b"/tmp/dir/"));
+    let long_sock = format!("/tmp/{}", "a".repeat(99));
+    assert_eq!(long_sock.len(), 104);
+    assert!(!outside_mcp_validate_socket_path(long_sock.as_bytes()));
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART B: crates/browser/src/ (24 exports, Bug Fixes #5..#13)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // 14-15. All 24 allowed browser tools & denied unsafe tools
+    let allowed_tools = [
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_tabs",
+        "browser_close",
+        "browser_resize",
+        "browser_emulate_media",
+        "browser_snapshot",
+        "browser_take_screenshot",
+        "browser_find",
+        "browser_click",
+        "browser_hover",
+        "browser_drag",
+        "browser_drop",
+        "browser_select_option",
+        "browser_type",
+        "browser_fill_form",
+        "browser_press_key",
+        "browser_file_upload",
+        "browser_handle_dialog",
+        "browser_wait_for",
+        "browser_console_messages",
+        "browser_network_requests",
+        "browser_network_request",
+        "browser_evaluate",
+    ];
+    for (idx, t) in allowed_tools.iter().enumerate() {
+        assert_eq!(browser_fence_tool_id(t.as_bytes()), idx as u8);
+    }
+    for blocked in [
+        "browser_run_code_unsafe",
+        "browser_run_code",
+        "browser_install",
+        "browser_shell",
+        "",
+    ] {
+        assert_eq!(browser_fence_tool_id(blocked.as_bytes()), 255);
+    }
+    assert_eq!(browser_fence_field_kind(0, b"url"), 1); // Address
+    assert_eq!(browser_fence_field_kind(2, b"url"), 1); // Address
+    assert_eq!(browser_fence_field_kind(2, b"action"), 0); // Plain
+    assert_eq!(browser_fence_field_kind(7, b"filename"), 2); // SavedFile
+    assert_eq!(browser_fence_field_kind(12, b"paths"), 3); // Uploads
+    assert_eq!(browser_fence_field_kind(17, b"paths"), 3); // Uploads
+    assert_eq!(browser_fence_field_kind(9, b"script"), 255); // Denied
+    assert_eq!(browser_fence_field_kind(3, b"x"), 255);
+
+    // 16-18. Bug Fixes #5 & #6: `"id": null` rejection + bounded string ID & pending cap
+    assert_eq!(
+        browser_fence_classify_client_method(b"notifications/initialized", false, false),
+        0
+    );
+    assert_eq!(
+        browser_fence_classify_client_method(b"notifications/cancelled", false, false),
+        0
+    );
+    assert_eq!(
+        browser_fence_classify_client_method(b"notifications/roots/list_changed", false, false),
+        1
+    );
+    // Explicit `"id": null` is NOT a notification -> rejected as InvalidRequest (6)
+    assert_eq!(
+        browser_fence_classify_client_method(b"notifications/initialized", true, true),
+        6
+    );
+    assert_eq!(
+        browser_fence_classify_client_method(b"ping", true, false),
+        2
+    );
+    assert_eq!(
+        browser_fence_classify_client_method(b"tools/list", true, false),
+        3
+    );
+    assert_eq!(
+        browser_fence_classify_client_method(b"initialize", true, false),
+        4
+    );
+    assert_eq!(
+        browser_fence_classify_client_method(b"tools/call", true, false),
+        5
+    );
+    assert_eq!(
+        browser_fence_classify_client_method(b"resources/read", true, false),
+        7
+    );
+    assert!(browser_fence_classify_server_notification(
+        b"notifications/progress",
+        false
+    ));
+    assert!(browser_fence_classify_server_notification(
+        b"notifications/message",
+        false
+    ));
+    assert!(!browser_fence_classify_server_notification(
+        b"notifications/progress",
+        true
+    ));
+    assert!(!browser_fence_classify_server_notification(
+        b"notifications/tools/list_changed",
+        false
+    ));
+
+    assert!(browser_fence_validate_id(true, 8, false, false, 0, 0));
+    assert!(!browser_fence_validate_id(true, 0, false, false, 0, 0));
+    assert!(!browser_fence_validate_id(true, 129, false, false, 0, 0));
+    assert!(!browser_fence_validate_id(true, 8, true, false, 0, 0));
+    assert!(browser_fence_validate_id(
+        false,
+        0,
+        false,
+        true,
+        9_007_199_254_740_991,
+        255
+    ));
+    assert!(!browser_fence_validate_id(
+        false,
+        0,
+        false,
+        true,
+        9_007_199_254_740_992,
+        0
+    ));
+    assert!(!browser_fence_validate_id(false, 0, false, true, 1, 256));
+
+    // 19-21. Bug Fixes #7 & #8: loopback boundary check, scheme-bypass port check, full address classifier
+    assert!(browser_fence_is_loopback_bare_host(b"localhost:3000/page"));
+    assert!(browser_fence_is_loopback_bare_host(b"LOCALHOST:3000"));
+    assert!(browser_fence_is_loopback_bare_host(b"127.0.0.1:8080"));
+    assert!(browser_fence_is_loopback_bare_host(b"[::1]:3000/app"));
+    assert!(browser_fence_is_loopback_bare_host(b"0.0.0.0:8080"));
+    // Bug Fix #7: external lookalike domains must NOT match loopback
+    assert!(!browser_fence_is_loopback_bare_host(b"localhost.evil.com"));
+    assert!(!browser_fence_is_loopback_bare_host(b"127.evil.com"));
+    assert!(!browser_fence_is_loopback_bare_host(b"0.0.0.0.evil.com"));
+    assert!(!browser_fence_is_loopback_bare_host(b"127.0.0.256"));
+
+    assert!(browser_fence_names_a_port(b"localhost:3000/page"));
+    assert!(browser_fence_names_a_port(b"[::1]:3000/page"));
+    assert!(browser_fence_names_a_port(b"example.test:8443/x"));
+    // Bug Fix #8: forbidden schemes with numeric payloads & bad ports rejected
+    for bypass in [
+        &b"javascript:12345"[..],
+        b"file:80/etc/passwd",
+        b"data:80",
+        b"about:80",
+        b"blob:80",
+        b"chrome:80",
+        b"view-source:80",
+        b"mailto:80",
+        b"example.test:0",
+        b"example.test:65536",
+        b"user@example.test:80",
+        // P1-2: strict RFC 4291 IPv6 negatives
+        b"[..::..]:80",
+        b"[1:2:3:4:5:6:7:8:9]:80",
+        b"[1234567890::1]:80",
+        b"[1::2:3:4:5:6:7:8]:80",
+        b"[::ffff:999.999.999.999]:80",
+        // P2-6: invalid all-numeric final-label IPv4
+        b"127.0.0.999:80",
+        b"999.999.999.999:80",
+    ] {
+        assert!(!browser_fence_names_a_port(bypass), "{bypass:?}");
+    }
+
+    assert_eq!(browser_fence_classify_address(b"about:blank"), 0);
+    assert_eq!(browser_fence_classify_address(b" http://127.0.0.1:3000 "), 1);
+    assert_eq!(
+        browser_fence_classify_address(b"https://example.test/a?b#c"),
+        2
+    );
+    assert_eq!(browser_fence_classify_address(b"localhost:3000/page"), 3);
+    assert_eq!(browser_fence_classify_address(b"127.0.0.1:8080"), 3);
+    assert_eq!(browser_fence_classify_address(b"[::1]:3000/page"), 3);
+    assert_eq!(browser_fence_classify_address(b"example.test"), 4);
+    assert_eq!(browser_fence_classify_address(b"example.test:8443/x"), 4);
+    // Bug Fix #7: external lookalike stays PrependHttps (4), never downgraded to PrependHttp (3)
+    assert_eq!(browser_fence_classify_address(b"localhost.evil.com"), 4);
+    assert_eq!(browser_fence_classify_address(b"127.evil.com"), 4);
+    assert_eq!(browser_fence_classify_address(b"0.0.0.0.evil.com"), 4);
+    for rejected in [
+        &b"file:///etc/hosts"[..],
+        b"FILE:/etc/hosts",
+        b"fi\nle:///etc/hosts",
+        b" \x01file:///etc/hosts",
+        b"view-source:file:///etc/hosts",
+        b"view-source:https://example.test",
+        b"chrome://version",
+        b"data:text/html,x",
+        b"javascript:alert(1)",
+        b"javascript:12345",
+        b"file:80/etc/passwd",
+        b"blob:https://example.test/1",
+        b"about:about",
+        b"/etc/hosts",
+        b"http://",
+        b"http://example.test:0",
+        b"[::1::2]:3000",
+        // P1-2: strict RFC 4291 IPv6 counterexamples
+        b"http://[..::..]:80/",
+        b"http://[1:2:3:4:5:6:7:8:9]/",
+        b"http://[1234567890::1]/",
+        b"http://[1::2:3:4:5:6:7:8]/",
+        b"http://[::ffff:999.999.999.999]/",
+        b"[..::..]:80",
+        b"[1:2:3:4:5:6:7:8:9]:80",
+        b"[1234567890::1]:80",
+        b"[1::2:3:4:5:6:7:8]:80",
+        b"[::ffff:999.999.999.999]:80",
+        // P2-6: invalid all-numeric final-label IPv4
+        b"http://127.0.0.999",
+        b"999.999.999.999",
+        b"http://foo.123/",
+        b"",
+    ] {
+        assert_eq!(
+            browser_fence_classify_address(rejected),
+            255,
+            "should reject {rejected:?}"
+        );
+    }
+    assert_eq!(
+        browser_fence_classify_address(b"http://[::ffff:192.0.2.1]:80/"),
+        1
+    );
+    assert_eq!(
+        browser_fence_classify_address(b"https://[2001:db8::1]/"),
+        2
+    );
+
+    // 22-33. paths (Bug Fix #9), left (Bug Fix #10), node (Bug Fix #11), places, relay, spec, module
+    assert!(browser_paths_validate_saved_name(b"shot.png", b"/tmp/saves"));
+    assert!(browser_paths_validate_saved_name(
+        b"./shot.png",
+        b"/tmp/saves"
+    ));
+    assert!(browser_paths_validate_saved_name(
+        b"/tmp/saves/shot.png",
+        b"/tmp/saves"
+    ));
+    assert!(!browser_paths_validate_saved_name(
+        b"/tmp/saves-other/shot.png",
+        b"/tmp/saves"
+    ));
+    assert!(!browser_paths_validate_saved_name(
+        b"../work/a.md",
+        b"/tmp/saves"
+    ));
+    assert!(!browser_paths_validate_saved_name(
+        b"sub/a.png",
+        b"/tmp/saves"
+    ));
+    assert!(!browser_paths_validate_saved_name(b"..", b"/tmp/saves"));
+    assert!(!browser_paths_validate_saved_name(b".", b"/tmp/saves"));
+    assert!(!browser_paths_validate_saved_name(b"", b"/tmp/saves"));
+    assert!(browser_paths_is_git_component(b".git/config"));
+    assert!(browser_paths_is_git_component(b"sub\\.GIT\\HEAD"));
+    assert!(browser_paths_is_git_component(b"a\x00b"));
+    assert!(!browser_paths_is_git_component(b"docs/gitignore"));
+    assert_eq!(browser_paths_next_upload_seq(0), 1);
+    assert_eq!(browser_paths_next_upload_seq(usize::MAX), 0);
+
+    // Bug Fix #10: left marker suffix validation
+    assert_eq!(
+        browser_left_is_stale_marker(b"4242-01ab23cd-0", 4242, true),
+        (true, 4242)
+    );
+    assert_eq!(
+        browser_left_is_stale_marker(b"4242-01ab23cd-0", 9999, false),
+        (true, 4242)
+    );
+    assert_eq!(
+        browser_left_is_stale_marker(b"4242-01ab23cd-0", 9999, true),
+        (false, 4242)
+    );
+    assert_eq!(
+        browser_left_is_stale_marker(b"0-../../etc-0", 9999, false),
+        (false, 0)
+    );
+    assert_eq!(
+        browser_left_is_stale_marker(b"+4242-01ab23cd-0", 9999, false),
+        (false, 0)
+    );
+    assert_eq!(
+        browser_left_is_stale_marker(b"2147483648-01ab23cd-0", 9999, false),
+        (false, 0)
+    );
+
+    // Bug Fix #11: Node.js semver check
+    assert_eq!(browser_node_version_check(b"v20.11.1\n"), (0, 20));
+    assert_eq!(browser_node_version_check(b"22.0.0-nightly.1"), (0, 22));
+    assert_eq!(browser_node_version_check(b"v18.20.0"), (1, 18));
+    assert_eq!(browser_node_version_check(b"vvvv20.0.0"), (2, 0));
+    assert_eq!(browser_node_version_check(b"+20.0.0"), (2, 0));
+    assert_eq!(browser_node_version_check(b"20.garbage"), (2, 0));
+    assert_eq!(browser_node_version_check(b"20"), (2, 0));
+
+    assert_eq!(
+        browser_places_package_match(b"@playwright/mcp", b"0.0.82"),
+        0
+    );
+    assert_eq!(
+        browser_places_package_match(b"@playwright/mcp", b"0.0.99"),
+        1
+    );
+    assert_eq!(browser_places_package_match(b"other", b"0.0.82"), 2);
+    for env in [&b"PATH"[..], b"HOME", b"USER", b"LANG", b"LC_ALL", b"LC_CTYPE"] {
+        assert!(browser_relay_env_allowed(env));
+    }
+    assert!(!browser_relay_env_allowed(b"PLAYWRIGHT_MCP_USER_DATA_DIR"));
+    assert!(!browser_relay_env_allowed(b"GEMINI_API_KEY"));
+    assert_eq!(browser_relay_args_mode(6, b"browser-relay"), 1);
+    assert_eq!(browser_relay_args_mode(5, b"browser-relay"), 2);
+    assert_eq!(browser_relay_args_mode(6, b"daemon"), 0);
+    assert!(browser_spec_names_saves_of_browser(
+        b"/data/browser/550e8400-e29b-41d4-a716-446655440000/shot.png"
+    ));
+    assert!(!browser_spec_names_saves_of_browser(
+        b"/data/browser/short/shot.png"
+    ));
+    assert_eq!(browser_spec_lack_remediation(0), 1);
+    assert_eq!(browser_spec_lack_remediation(1), 1);
+    assert_eq!(browser_spec_lack_remediation(2), 2);
+    assert_eq!(browser_spec_lack_remediation(3), 2);
+    assert_eq!(browser_spec_lack_remediation(4), 3);
+    assert_eq!(browser_spec_lack_remediation(5), 255);
+    assert_eq!(browser_spec_eval_status(false, true, true, 0), 0);
+    assert_eq!(browser_spec_eval_status(true, true, false, 0), 1);
+    assert_eq!(browser_spec_eval_status(true, true, true, 2), 2);
+    assert_eq!(browser_spec_eval_status(true, true, true, 0), 3);
+    assert!(browser_module_is_save_expired(700_000_000, 1000));
+    assert!(!browser_module_is_save_expired(700_000_000, 600_000_000));
+
+    // 34-37. typed.rs (Bug Fixes #12 & #13)
+    assert_eq!(
+        browser_typed_parse_tool(b"mcp__agentsquarters-browser__browser_type"),
+        1
+    );
+    assert_eq!(
+        browser_typed_parse_tool(b"mcp__agentsquarters-browser__browser_handle_dialog"),
+        2
+    );
+    assert_eq!(
+        browser_typed_parse_tool(b"mcp__agentsquarters-browser__browser_press_key"),
+        3
+    );
+    assert_eq!(
+        browser_typed_parse_tool(b"mcp__agentsquarters-browser__browser_drop"),
+        4
+    );
+    assert_eq!(
+        browser_typed_parse_tool(b"mcp__agentsquarters-browser__browser_fill_form"),
+        5
+    );
+    assert_eq!(
+        browser_typed_parse_tool(b"mcp__agentsquarters-browser__browser_snapshot"),
+        6
+    );
+    assert_eq!(
+        browser_typed_parse_tool(b"mcp__agentsquarters-browser-2__browser_type"),
+        0
+    );
+    // Bug Fix #12: case-insensitive Shift+ + single UTF-8 scalar
+    assert!(browser_typed_key_is_letter(b"a"));
+    assert!(browser_typed_key_is_letter("é".as_bytes()));
+    assert!(browser_typed_key_is_letter(b"Shift+A"));
+    assert!(browser_typed_key_is_letter(b"shift+a"));
+    assert!(browser_typed_key_is_letter(b"SHIFT+!"));
+    assert!(!browser_typed_key_is_letter(b"Enter"));
+    assert!(!browser_typed_key_is_letter(b"Control+a"));
+    assert!(!browser_typed_key_is_letter(&[0xFF]));
+    // Bug Fix #13: empty typed rejected (no infinite loop) & %+a rejected (no + hex sign)
+    assert_eq!(
+        browser_typed_match_percent_prefix(b"correct+horse%21tail", b"correct horse!"),
+        Some(16)
+    );
+    assert_eq!(browser_typed_match_percent_prefix(b"hello", b""), None);
+    assert_eq!(browser_typed_match_percent_prefix(b"%+a", b"\n"), None);
+    assert!(browser_typed_code_has_typing_tool(
+        b"await tools.b.browser_fill_form(x)"
+    ));
+    assert!(!browser_typed_code_has_typing_tool(
+        b"await tools.b.browser_snapshot({})"
+    ));
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART C: crates/voice-driver-api/src/ (18 exports, Bug Fixes #14..#17)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    assert!(voice_billing_validate_quality(0, 0.0, 0.0));
+    assert!(voice_billing_validate_quality(1, 0.50, 0.0));
+    assert!(!voice_billing_validate_quality(1, f64::NAN, 0.0));
+    assert!(!voice_billing_validate_quality(1, -1.0, 0.0));
+    assert!(voice_billing_validate_quality(2, 0.20, 0.10));
+    assert!(!voice_billing_validate_quality(2, f64::INFINITY, 0.10));
+    assert!(voice_billing_validate_quality(3, 0.0, 0.0));
+    assert!(voice_billing_validate_quality(4, 0.0, 0.0));
+    assert!(!voice_billing_validate_quality(5, 0.0, 0.0));
+    assert!(voice_billing_supports_strict_cap(0));
+    assert!(voice_billing_supports_strict_cap(1));
+    assert!(voice_billing_supports_strict_cap(2));
+    assert!(!voice_billing_supports_strict_cap(3));
+    assert!(!voice_billing_supports_strict_cap(4));
+
+    // Bug Fix #14: exact micro-dollar pre-admission reservation
+    assert_eq!(
+        voice_billing_initial_reservation_micros(0, 0, 0, 30_000),
+        10_000
+    );
+    assert_eq!(
+        voice_billing_initial_reservation_micros(1, 250_000, 0, 30_000),
+        250_000
+    );
+    assert_eq!(
+        voice_billing_initial_reservation_micros(1, 0, 0, 30_000),
+        0
+    );
+    assert_eq!(
+        voice_billing_initial_reservation_micros(2, 200_000, 100_000, 30_000),
+        100_000
+    );
+    assert_eq!(
+        voice_billing_initial_reservation_micros(2, 100_000, 40_000, 30_000),
+        50_000
+    );
+    assert_eq!(
+        voice_billing_initial_reservation_micros(2, 0, 40_000, 30_000),
+        0
+    );
+    assert_eq!(
+        voice_billing_initial_reservation_micros(2, u64::MAX, 1, 120_000),
+        0
+    );
+
+    assert!(voice_billing_validate_driver(false, 4, 0.0, 0.0, b""));
+    assert!(voice_billing_validate_driver(
+        true,
+        2,
+        0.20,
+        0.10,
+        b"gemini-live-2026-12"
+    ));
+    assert!(!voice_billing_validate_driver(
+        true, 2, 0.20, 0.10, b"   "
+    ));
+
+    // Bug Fix #15: VoiceUsageReport validates pricing_version parity, BoundedUpper cost, IDs
+    assert!(voice_billing_validate_usage_report(
+        b"gemini_live",
+        b"gemini-live-1",
+        b"v1",
+        true,
+        2,
+        0.20,
+        0.10,
+        b"v1",
+        0,
+        1,
+        true,
+        1.30
+    ));
+    assert!(!voice_billing_validate_usage_report(
+        b"gemini_live",
+        b"gemini-live-1",
+        b"v2", // mismatched pricing_version!
+        true,
+        2,
+        0.20,
+        0.10,
+        b"v1",
+        0,
+        1,
+        true,
+        1.30
+    ));
+    assert!(!voice_billing_validate_usage_report(
+        b"gemini_live",
+        b"gemini-live-1",
+        b"v1",
+        true,
+        1,
+        1.0,
+        0.0,
+        b"v1",
+        1, // BoundedUpper without cost_usd!
+        1,
+        false,
+        0.0
+    ));
+    assert!(!voice_billing_validate_usage_report(
+        b"local_fake",
+        b"local-1",
+        b"free",
+        false,
+        0,
+        0.0,
+        0.0,
+        b"",
+        0,
+        0,
+        true,
+        0.01 // FreeLocal with positive cost!
+    ));
+    assert!(!voice_billing_validate_usage_report(
+        b"gemini_live",
+        b"gemini-live-1",
+        b"v1",
+        true,
+        0,
+        0.0,
+        0.0,
+        b"v1",
+        0,
+        1,
+        true,
+        f64::NAN
+    ));
+
+    // Capabilities & Bug Fix #16 (exact 44.1 kHz duration without bytes_per_ms truncation drift)
+    assert!(voice_media_config_is_valid(0, 16_000, 1));
+    assert!(voice_media_config_is_valid(0, 24_000, 1));
+    assert!(voice_media_config_is_valid(0, 44_100, 2));
+    assert!(!voice_media_config_is_valid(1, 16_000, 1));
+    assert!(!voice_media_config_is_valid(0, 7_999, 1));
+    assert!(!voice_media_config_is_valid(0, 16_000, 3));
+    assert_eq!(voice_media_bytes_per_frame(0, 1), 2);
+    assert_eq!(voice_media_bytes_per_frame(0, 2), 4);
+    assert_eq!(voice_media_bytes_per_frame(0, 0), 0);
+    assert_eq!(voice_media_bytes_per_ms(0, 16_000, 1), 32);
+    assert_eq!(voice_media_bytes_per_ms(0, 24_000, 1), 48);
+    assert_eq!(voice_media_duration_ms(88_200, 0, 44_100, 1), 1_000);
+    assert_eq!(voice_media_duration_ms(32_000, 0, 16_000, 1), 1_000);
+    assert_eq!(voice_media_duration_ms(0, 0, 16_000, 1), 0);
+    assert!(voice_capabilities_validate(0, 0, 1, 1, true, 1, true));
+    assert!(!voice_capabilities_validate(2, 0, 1, 1, true, 1, true));
+
+    // Descriptor & Bug Fix #17
+    assert!(voice_descriptor_is_valid_identifier(b"gemini_live"));
+    assert!(!voice_descriptor_is_valid_identifier(b"1bad"));
+    assert!(voice_descriptor_is_valid_secret_slot(b"GEMINI_API_KEY"));
+    assert!(!voice_descriptor_is_valid_secret_slot(b"lowercase_bad"));
+    assert_eq!(voice_descriptor_parse_locality(b"local_only"), 0);
+    assert_eq!(voice_descriptor_parse_locality(b"hybrid"), 1);
+    assert_eq!(voice_descriptor_parse_locality(b"cloud"), 2);
+    assert_eq!(voice_descriptor_parse_locality(b"remote"), 255);
+    assert!(voice_descriptor_validate_option_schema(
+        0, 0, 0, 0, 0, false, 0
+    ));
+    assert!(voice_descriptor_validate_option_schema(
+        1, 0, 20, 0, 0, false, 0
+    ));
+    assert!(!voice_descriptor_validate_option_schema(
+        1, 20, 0, 0, 0, false, 0
+    ));
+    assert!(voice_descriptor_validate_option_schema(
+        2, 0, 0, 512, 0, false, 0
+    ));
+    assert!(!voice_descriptor_validate_option_schema(
+        2, 0, 0, 513, 0, false, 0
+    ));
+    assert!(voice_descriptor_validate_option_schema(
+        3, 0, 0, 0, 3, true, 0
+    ));
+    assert!(voice_descriptor_validate_option_schema(
+        4, 0, 0, 24, 0, false, 4
+    ));
+    assert!(voice_descriptor_validate_option_int(0, 20, 7));
+    assert!(!voice_descriptor_validate_option_int(20, 0, 7));
+    assert!(voice_descriptor_validate_option_text(3, "aé!".as_bytes()));
+    assert!(!voice_descriptor_validate_option_text(2, "aé!".as_bytes()));
+    assert!(!voice_descriptor_validate_option_text(5, &[0xFF]));
+    assert!(voice_descriptor_validate_locality_rules(0, 0, true, true));
+    assert!(!voice_descriptor_validate_locality_rules(0, 1, true, true));
+    assert!(voice_descriptor_validate_locality_rules(2, 1, true, false));
+    // Bug Fix #17: whitespace-only data_recipient rejected on Cloud/Hybrid
+    assert!(!voice_descriptor_validate_locality_rules(
+        2, 1, false, false
+    ));
+    assert!(!voice_descriptor_validate_locality_rules(1, 1, true, true));
+    assert!(voice_descriptor_validate_header(
+        b"gemini_live",
+        b"Gemini Live",
+        b"Google LLC policy",
+        1,
+        3
+    ));
+    assert!(!voice_descriptor_validate_header(
+        b"gemini_live",
+        b"   ",
+        b"Google LLC policy",
+        1,
+        3
+    ));
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART D: crates/voice-gemini/src/ (18 exports, Bug Fixes #18..#26)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // Bug Fix #18: ASCII-CI models/ prefix stripping
+    assert_eq!(voice_gemini_lookup_model_tier(b"gemini-live-1"), 1);
+    assert_eq!(voice_gemini_lookup_model_tier(b"models/gemini-live-1"), 1);
+    assert_eq!(
+        voice_gemini_lookup_model_tier(b"  MODELS/GEMINI-LIVE-1  "),
+        1
+    );
+    assert_eq!(voice_gemini_lookup_model_tier(b"gemini-unknown"), 0);
+
+    // 57-58. Bug Fix #19: exact nanodollar 4-rate billing with overflow check
+    assert_eq!(
+        voice_gemini_total_tokens(100_000, 50_000, 200_000, 100_000, 50_000),
+        500_000
+    );
+    assert_eq!(
+        voice_gemini_total_tokens(u64::MAX, 1, 0, 0, 0),
+        u64::MAX
+    );
+    assert_eq!(
+        voice_gemini_cost_nanodollars(1, 100_000, 50_000, 200_000, 100_000, 50_000),
+        Some(1_300_000_000)
+    );
+    assert_eq!(voice_gemini_cost_nanodollars(0, 100, 0, 0, 0, 0), None);
+    assert_eq!(
+        voice_gemini_cost_nanodollars(1, u64::MAX, 0, 0, 0, 0),
+        None
+    );
+
+    // 59. Bug Fix #20: exact integer protobuf goAway duration parser
+    assert_eq!(
+        voice_gemini_parse_go_away_duration_ms(b"12.5s"),
+        Some(12_500)
+    );
+    assert_eq!(voice_gemini_parse_go_away_duration_ms(b"0s"), Some(0));
+    assert_eq!(
+        voice_gemini_parse_go_away_duration_ms(b"9.25s"),
+        Some(9_250)
+    );
+    assert_eq!(
+        voice_gemini_parse_go_away_duration_ms(b"0.0005s"),
+        Some(1)
+    );
+    assert_eq!(
+        voice_gemini_parse_go_away_duration_ms(b"0.0004s"),
+        Some(0)
+    );
+    assert_eq!(
+        voice_gemini_parse_go_away_duration_ms(b"1.9999s"),
+        Some(2_000)
+    );
+    for bad in [
+        &b"-1s"[..],
+        b"-0s",
+        b"+1s",
+        b"NaNs",
+        b"infs",
+        b"1e308s",
+        b"18446744073709552s",
+        b"12.s",
+        b".5s",
+        b"invalid",
+        b"",
+    ] {
+        assert_eq!(voice_gemini_parse_go_away_duration_ms(bad), None, "{bad:?}");
+    }
+
+    // 60-65. Bug Fixes #21, #22, #23
+    assert_eq!(voice_gemini_parse_modality(b"AUDIO"), 1);
+    assert_eq!(voice_gemini_parse_modality(b"audio"), 1);
+    assert_eq!(voice_gemini_parse_modality(b"TEXT"), 0);
+    assert!(voice_gemini_is_audio_mime(b"audio/pcm;rate=24000"));
+    assert!(voice_gemini_is_audio_mime(b"AUDIO/PCM;rate=24000"));
+    assert!(!voice_gemini_is_audio_mime(b"audio/"));
+    assert!(!voice_gemini_is_audio_mime(b"text/plain"));
+
+    assert_eq!(voice_gemini_parse_thinking_level(b"MINIMAL"), 0);
+    assert_eq!(voice_gemini_parse_thinking_level(b" LOW "), 1);
+    assert_eq!(voice_gemini_parse_thinking_level(b"MEDIUM"), 2);
+    assert_eq!(voice_gemini_parse_thinking_level(b"HIGH"), 0);
+
+    assert_eq!(
+        voice_gemini_clamp_compression(false, 0, false, 0),
+        Some((25_000, 8_000))
+    );
+    assert_eq!(
+        voice_gemini_clamp_compression(true, 18_000, true, 6_000),
+        Some((18_000, 6_000))
+    );
+    assert_eq!(
+        voice_gemini_clamp_compression(true, 100, true, 99_999),
+        Some((4_000, 4_000))
+    );
+
+    // Bug Fix #22: strict BCP-47 language validation
+    assert_eq!(voice_gemini_normalize_language_tag(b""), 0);
+    assert_eq!(voice_gemini_normalize_language_tag(b"AUTO"), 0);
+    assert_eq!(voice_gemini_normalize_language_tag(b"ru"), 1);
+    assert_eq!(voice_gemini_normalize_language_tag(b"en"), 2);
+    assert_eq!(voice_gemini_normalize_language_tag(b"de"), 3);
+    assert_eq!(voice_gemini_normalize_language_tag(b"es"), 4);
+    assert_eq!(voice_gemini_normalize_language_tag(b"fr"), 5);
+    assert_eq!(voice_gemini_normalize_language_tag(b"ja"), 6);
+    assert_eq!(voice_gemini_normalize_language_tag(b"en-US"), 7);
+    assert_eq!(voice_gemini_normalize_language_tag(b"zh-Hans-CN"), 7);
+    for bad_lang in [&b"-"[..], b"en-", b"-US", b"en-US; drop", b"12-US"] {
+        assert_eq!(voice_gemini_normalize_language_tag(bad_lang), 255);
+    }
+
+    // Bug Fix #23 + P1-1: even-byte PCM16LE + valid sample rate + exact JSON length <= 8 MiB
+    const AUDIO_PREFIX: &str = r#"{"realtimeInput":{"audio":{"data":""#;
+    const AUDIO_MID: &str = r#"","mimeType":"audio/pcm;rate="#;
+    const AUDIO_SUFFIX: &str = r#""}}}"#;
+    assert_eq!(AUDIO_PREFIX.len(), 35);
+    assert_eq!(AUDIO_MID.len(), 29);
+    assert_eq!(AUDIO_SUFFIX.len(), 4);
+    for (pcm_len, rate) in [(640usize, 16_000u32), (2, 8_000), (6_291_398, 96_000)] {
+        let b64_len = pcm_len.div_ceil(3) * 4;
+        let rate_str = rate.to_string();
+        let expected_len =
+            AUDIO_PREFIX.len() + b64_len + AUDIO_MID.len() + rate_str.len() + AUDIO_SUFFIX.len();
+        assert!(expected_len <= 8 * 1024 * 1024);
+        assert_eq!(
+            voice_gemini_audio_frame_valid(pcm_len, rate),
+            Some(expected_len)
+        );
+    }
+    assert_eq!(voice_gemini_audio_frame_valid(640, 16_000), Some(929));
+    assert_eq!(voice_gemini_audio_frame_valid(6_291_400, 16_000), None);
+    assert_eq!(voice_gemini_audio_frame_valid(641, 16_000), None);
+    assert_eq!(voice_gemini_audio_frame_valid(0, 16_000), None);
+    assert_eq!(voice_gemini_audio_frame_valid(640, 0), None);
+    assert_eq!(voice_gemini_audio_frame_valid(usize::MAX, 16_000), None);
+
+    // 66-73. Bug Fixes #24, #25, #26
+    assert!(voice_gemini_is_loopback_host(b"localhost"));
+    assert!(voice_gemini_is_loopback_host(b"LOCALHOST"));
+    assert!(voice_gemini_is_loopback_host(b"127.0.0.1"));
+    assert!(voice_gemini_is_loopback_host(b"127.12.34.56"));
+    assert!(voice_gemini_is_loopback_host(b"::1"));
+    assert!(voice_gemini_is_loopback_host(b"[::1]"));
+    assert!(voice_gemini_is_loopback_host(b"[0:0:0:0:0:0:0:1]"));
+    // Bug Fix #24: brackets strictly for IPv6
+    assert!(!voice_gemini_is_loopback_host(b"[localhost]"));
+    assert!(!voice_gemini_is_loopback_host(b"[127.0.0.1]"));
+    assert!(!voice_gemini_is_loopback_host(b"localhost.evil.com"));
+    assert!(!voice_gemini_is_loopback_host(b"[::]"));
+
+    // Bug Fix #25: WS endpoint validator
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(
+            b"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            false
+        ),
+        (0, 443)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(
+            b"WSS://generativelanguage.googleapis.com:8443/ws",
+            false
+        ),
+        (0, 8443)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(b"ws://127.0.0.1:9999/ws", true),
+        (1, 9999)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(b"ws://[::1]:9999/ws", true),
+        (1, 9999)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(b"ws://127.0.0.1:9999/ws", false),
+        (2, 0)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(b"ws://example.com:80/ws", true),
+        (3, 0)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(b"wss://generativelanguage.googleapis.com:0/ws", false),
+        (4, 0)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(b"ws://[localhost]:9999/ws", true),
+        (4, 0)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(
+            b"wss://generativelanguage.googleapis.com/ws#frag",
+            false
+        ),
+        (4, 0)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(
+            b"wss://generativelanguage.googleapis.com/ws?key=AIzaSecret",
+            false
+        ),
+        (5, 0)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(
+            b"wss://generativelanguage.googleapis.com/ws?foo=1&API_KEY=secret",
+            false
+        ),
+        (5, 0)
+    );
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(
+            b"wss://user:pass@generativelanguage.googleapis.com/ws",
+            false
+        ),
+        (5, 0)
+    );
+    // P1-2 & P2-6: strict RFC 4291 IPv6 & canonical IPv4 checks in WS endpoint
+    for bad_ws in [
+        &b"wss://[..::..]/ws"[..],
+        b"wss://[1:2:3:4:5:6:7:8:9]/ws",
+        b"wss://[1234567890::1]/ws",
+        b"wss://[1::2:3:4:5:6:7:8]/ws",
+        b"wss://[::ffff:999.999.999.999]/ws",
+        b"wss://999.999.999.999/ws",
+        b"wss://127.0.0.999/ws",
+    ] {
+        assert_eq!(
+            voice_gemini_validate_ws_endpoint(bad_ws, false),
+            (4, 0),
+            "should reject {bad_ws:?}"
+        );
+    }
+    assert_eq!(
+        voice_gemini_validate_ws_endpoint(b"wss://[::ffff:192.0.2.1]/ws", false),
+        (0, 443)
+    );
+
+    assert_eq!(voice_gemini_classify_http_handshake_status(429), 1);
+    assert_eq!(voice_gemini_classify_http_handshake_status(401), 2);
+    assert_eq!(voice_gemini_classify_http_handshake_status(403), 2);
+    assert_eq!(voice_gemini_classify_http_handshake_status(500), 3);
+    assert!(voice_gemini_ws_close_is_clean(1000));
+    assert!(voice_gemini_ws_close_is_clean(1001));
+    assert!(!voice_gemini_ws_close_is_clean(1006));
+
+    // Bug Fix #26 + P2-4: scrub prefix len caps prefix at 253 scalars when >256 OR malformed UTF-8 at 254/255/256
+    let exact_256 = "a".repeat(256);
+    assert_eq!(voice_gemini_scrub_prefix_len(exact_256.as_bytes()), 256);
+    let over_257 = "a".repeat(257);
+    assert_eq!(voice_gemini_scrub_prefix_len(over_257.as_bytes()), 253);
+    let utf8_over = "é".repeat(260);
+    assert_eq!(voice_gemini_scrub_prefix_len(utf8_over.as_bytes()), 253 * 2);
+    for malformed_prefix in [254usize, 255, 256] {
+        let mut buf = vec![b'a'; malformed_prefix];
+        buf.push(0xFF);
+        assert_eq!(
+            voice_gemini_scrub_prefix_len(&buf),
+            253,
+            "malformed UTF-8 after {malformed_prefix} scalars must cap at 253 so +\"...\" <= 256"
+        );
+    }
+    let mut short_malformed = vec![b'a'; 253];
+    short_malformed.push(0xFF);
+    assert_eq!(voice_gemini_scrub_prefix_len(&short_malformed), 253);
+
+    assert_eq!(
+        voice_gemini_transcript_append_len(65_534, "aé".as_bytes()),
+        1
+    );
+    assert_eq!(
+        voice_gemini_transcript_append_len(65_536, b"hello"),
+        0
+    );
+    assert_eq!(voice_gemini_drain_deadline_ms(false, 0), 10_000);
+    assert_eq!(voice_gemini_drain_deadline_ms(true, 4_200), 4_200);
+    assert_eq!(voice_gemini_cancelled_ids_next_len(0, false), 1);
+    assert_eq!(voice_gemini_cancelled_ids_next_len(127, false), 128);
+    assert_eq!(voice_gemini_cancelled_ids_next_len(128, false), 128);
+    assert_eq!(voice_gemini_cancelled_ids_next_len(50, true), 50);
 }

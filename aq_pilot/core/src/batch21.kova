@@ -1,0 +1,4168 @@
+//! Verified Batch Kova-21 domain policies (ABI v24 — second post-`aq-core` migration wave
+//! covering pure logic across `crates/outside-mcp`, `crates/browser`, `crates/voice-driver-api`,
+//! and `crates/voice-gemini`, with 26 audited Rust boundary/security/validation bugs fixed cleanly
+//! in Kova Next):
+//!
+//!   Part A (`crates/outside-mcp/src/` — 13 exported functions):
+//!     1. `outside-mcp/lib.rs`: `Failure::code` canonical tag parser (`0..=6`).
+//!     2. `outside-mcp/mcp.rs`: overflow-proof exact mathematical integer JSON-RPC ID parser
+//!        (`|n| <= 2^53 - 1`, strict RFC 8259 whitespace & arbitrary-magnitude zero exponent,
+//!        Bug Fix #1), non-empty non-control string ID validator (`1..=128`, Bug Fix #2),
+//!        bounded frame/rate/monotonic-clock session admission step (`MAX_FRAMES=256`,
+//!        `MAX_FRAME=16384`, `64/sec`, overflow-safe & non-mutating on reject, Bug Fix #3),
+//!        complete protocol state machine dispatcher (`New`/`AwaitingInitialized`/`Ready`,
+//!        singleton `projects.list` tool), and strict `Init` parameter validator.
+//!     3. `outside-mcp/local.rs` & `stdio.rs`: bounded wire frame length validator (request,
+//!        response, stdout line, stdin line), checked `u64` occurrence increment, pairwise
+//!        distinct `(dev, ino)` pipe descriptor check, non-blocking poll terminal flag classifier,
+//!        at-most-once `write_line` failure mapping (`submitted => DeliveryUnknown`), exact
+//!        32-byte-then-EOF bootstrap state step, and POSIX/Darwin `sun_path`-safe absolute socket
+//!        path validator (Bug Fix #4).
+//!
+//!   Part B (`crates/browser/src/` — 24 exported functions):
+//!     4. `browser/fence.rs` (BW-14/BW-15): closed 24-tool allowlist (`0..=23`), per-tool field
+//!        allowlist & classifier (`Plain`/`Address`/`SavedFile`/`Uploads`), JSON-RPC client method
+//!        classifier (rejects `"id": null` instead of misclassifying as notification, Bug Fix #5),
+//!        server notification allowlist, bounded request ID & pending-map validator (`<= 256`
+//!        in-flight & `1..=128` string ID, Bug Fix #6), boundary-checked loopback bare host
+//!        detector (fixes `localhost.evil.com` / `127.evil.com` HTTPS downgrade, Bug Fix #7),
+//!        strict `host:port` detector (fixes `javascript:12345` / `file:80` scheme bypass, IPv6
+//!        `[::1]:port`, and port `1..=65535` range, Bug Fix #8), and full URL address classifier.
+//!     5. `browser/paths.rs`, `left.rs`, `node.rs`, `places.rs`, `relay.rs`, `spec.rs`,
+//!        `module.rs`: saved-file name validator, case-insensitive `.git` path blocker (both `/`
+//!        and `\`, Bug Fix #9), checked upload sequence counter, strict `<pid>-<hex>-<seq>` stale
+//!        marker validator (fixes `pid=0`/`+123` & path traversal, Bug Fix #10), strict Node.js
+//!        semver parser (fixes `vvvv20`, `+20`, and `20.garbage`, Bug Fix #11), `@playwright/mcp`
+//!        version matcher, 6-var relay environment allowlist, relay argv validator, `/browser/<uuid>`
+//!        path scanner, `BrowserLack` remediation classifier, capability status evaluator, and
+//!        7-day save expiry check.
+//!     6. `browser/typed.rs` (BW-16): browser tool prefix & typing-tool classifier, ASCII-CI
+//!        `Shift+` + valid UTF-8 single-scalar letter key detector (Bug Fix #12), strict RFC 3986
+//!        percent/`+` typed-secret prefix matcher (fixes infinite loop on empty `typed` & `of_hex`
+//!        accepting `"+a"`, Bug Fix #13), and code-tool typing scanner.
+//!
+//!   Part C (`crates/voice-driver-api/src/` — 18 exported functions):
+//!     7. `voice-driver-api/billing.rs`: `BillingQuality` validator & `strict_cap` predicate,
+//!        hardened zero-`f64` pre-admission `initial_reservation_micros` (fixes `NaN`/negative
+//!        bypass & rounding drift in `BoundedUpper` & `ConservativeReservation`, Bug Fix #14), `DriverBilling` validator,
+//!        and hardened `VoiceUsageReport` validator (validates `pricing_version` parity, requires
+//!        `cost_usd` for `BoundedUpper`, enforces ID bounds, Bug Fix #15).
+//!     8. `voice-driver-api/capabilities.rs`: `VoiceMediaConfig` validator, `bytes_per_frame`,
+//!        `bytes_per_ms`, overflow-safe exact PCM duration calculation avoiding 44.1 kHz truncation
+//!        drift (Bug Fix #16), and `VoiceCapabilities` validator.
+//!     9. `voice-driver-api/descriptor.rs`: identifier & SecretVault slot validators, locality
+//!        parser, flat `ProviderOptionKind` schema/int/text validators, locality/recipient/billing
+//!        disclosure rules (rejects whitespace-only `data_recipients`, Bug Fix #17), and
+//!        descriptor header validator.
+//!
+//!   Part D (`crates/voice-gemini/src/` — 18 exported functions):
+//!    10. `voice-gemini/pricing.rs`: ASCII-CI `models/`-stripped model tier lookup (Bug Fix #18),
+//!        saturating 5-modality token sum, and exact overflow-checked integer nanodollar 4-rate
+//!        cost calculation (Bug Fix #19).
+//!    11. `voice-gemini/wire_decode.rs` & `wire_encode.rs`: exact integer protobuf `Duration`
+//!        parser for `goAway.timeLeft` (fixes `f64` overflow saturation, scientific notation &
+//!        `-0s`, Bug Fix #20), ASCII-CI `AUDIO` modality & `audio/` MIME classifiers (Bug Fix #21),
+//!        thinking-level normalizer, sliding-window compression bounds clamp, strict BCP-47
+//!        language tag validator (Bug Fix #22), and PCM16LE audio frame precheck & base64 JSON
+//!        length calculation (fixes odd-byte PCM, invalid rate, & overflow, Bug Fix #23).
+//!    12. `voice-gemini/transport.rs`, `session.rs`, `events.rs`, `session_sink.rs`: strict
+//!        loopback host predicate (forbids `[localhost]`/`[127.0.0.1]`, Bug Fix #24), hardened
+//!        `wss://`/`ws://` endpoint validator (forbids port `0`, userinfo `@`, `?key=` credential
+//!        leaks, and `#fragment`, Bug Fix #25), HTTP handshake status & WebSocket close-code
+//!        classifiers, exact `<= 256`-scalar error scrub truncation offset (fixes 259-char overflow
+//!        with `"..."`, Bug Fix #26), UTF-8 safe 64 KiB transcript append bound, `goAway` drain
+//!        deadline resolver, and bounded cancelled-tool-ID ring invariant (`MAX = 128`).
+
+// ── Shared pure constants & helpers (no_alloc, no_panic, pure, zero requires) ────────────────
+
+const B21_USIZE_MAX: usize = 18446744073709551615
+const B21_U64_MAX: u64 = 18446744073709551615
+const B21_POSIX_PID_MAX: u32 = 2147483647
+const B21_JS_SAFE_INT_MAX: u64 = 9007199254740991
+const B21_SUN_PATH_MAX_DARWIN: usize = 103
+
+const B21_OMCP_MAX_FRAME: usize = 16384
+const B21_OMCP_MAX_FRAMES: usize = 256
+const B21_OMCP_FRAMES_PER_SECOND: usize = 64
+const B21_OMCP_MAX_WIRE_RESPONSE: usize = 204800
+const B21_OMCP_STATUS_REQUEST_BYTES: usize = 4096
+const B21_OMCP_STATUS_RESPONSE_BYTES: usize = 16384
+const B21_OMCP_MAX_ID_STR: usize = 128
+const B21_OMCP_BOOTSTRAP_LEN: usize = 32
+
+const B21_BROWSER_OLDEST_NODE: u32 = 20
+const B21_BROWSER_KEPT_MS: u64 = 604800000
+const B21_BROWSER_MAX_PENDING: usize = 256
+
+const B21_VOICE_MAX_ID_LEN: usize = 64
+const B21_VOICE_MAX_PROVIDER_ID_LEN: usize = 32
+const B21_VOICE_MAX_MODEL_ID_LEN: usize = 128
+const B21_VOICE_MAX_OPTIONS: usize = 16
+const B21_VOICE_MIN_SAMPLE_RATE: u32 = 8000
+const B21_VOICE_MAX_SAMPLE_RATE: u32 = 96000
+
+const B21_GEMINI_RATE_AUDIO_IN_NANO: u64 = 3000
+const B21_GEMINI_RATE_AUDIO_OUT_NANO: u64 = 12000
+const B21_GEMINI_RATE_TEXT_IN_NANO: u64 = 500
+const B21_GEMINI_RATE_TEXT_OUT_NANO: u64 = 2000
+const B21_GEMINI_MAX_AUDIO_PCM_BYTES: usize = 6291398
+const B21_GEMINI_MAX_ERROR_CHARS: usize = 256
+const B21_GEMINI_MAX_TRANSCRIPT_BYTES: usize = 65536
+const B21_GEMINI_DEFAULT_DRAIN_MS: u64 = 10000
+const B21_GEMINI_MAX_CANCELLED_IDS: usize = 128
+const B21_GEMINI_MAX_WS_URL_BYTES: usize = 2048
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b21_is_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b21_is_alpha(b: u8) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b21_is_alpha(b) || b21_is_digit(b))
+fn b21_is_alnum(b: u8) bool {
+    return b21_is_alpha(b) || b21_is_digit(b)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 97 && b <= 122)
+fn b21_is_lower(b: u8) bool {
+    return b >= 97 && b <= 122
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 65 && b <= 90)
+fn b21_is_upper(b: u8) bool {
+    return b >= 65 && b <= 90
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+fn b21_is_hex(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15
+fn b21_hex_val(b: u8) u8 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 9 || b == 10 || b == 13 || b == 32)
+fn b21_is_json_ws(b: u8) bool {
+    return b == 9 || b == 10 || b == 13 || b == 32
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 9 || b == 10 || b == 11 || b == 12 || b == 13 || b == 32)
+fn b21_is_ascii_ws(b: u8) bool {
+    return b == 9 || b == 10 || b == 11 || b == 12 || b == 13 || b == 32
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b < 32 || b == 127)
+fn b21_is_ascii_ctrl(b: u8) bool {
+    return b < 32 || b == 127
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b21_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> x.is_finite()
+fn b21_f64_is_finite(x: f64) bool {
+    return (x - x) == 0.0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 128 && b <= 191)
+fn b21_is_utf8_cont(b: u8) bool {
+    return b >= 128 && b <= 191
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b21_eq_bytes(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= a.len()
+    //@ decreases a.len() - i
+    for i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > a.len()) ==> !result
+//@ ensures (lo <= hi && hi <= a.len() && hi - lo != b.len()) ==> !result
+fn b21_eq_range(a: []u8, lo: usize, hi: usize, b: []u8) bool {
+    if lo > hi || hi > a.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= len
+    //@ decreases len - i
+    for i < len {
+        if a[lo + i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > a.len()) ==> !result
+//@ ensures (lo <= hi && hi <= a.len() && hi - lo != b.len()) ==> !result
+fn b21_eq_range_ci(a: []u8, lo: usize, hi: usize, b: []u8) bool {
+    if lo > hi || hi > a.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= len
+    //@ decreases len - i
+    for i < len {
+        if b21_to_lower(a[lo + i]) != b21_to_lower(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > a.len()) ==> !result
+//@ ensures (lo <= hi && hi <= a.len() && hi - lo < prefix.len()) ==> !result
+fn b21_starts_with_range_ci(a: []u8, lo: usize, hi: usize, prefix: []u8) bool {
+    if lo > hi || hi > a.len() {
+        return false
+    }
+    if hi - lo < prefix.len() {
+        return false
+    }
+    return b21_eq_range_ci(a, lo, lo + prefix.len(), prefix)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (needle.len() == 0) ==> result
+//@ ensures (needle.len() > hay.len()) ==> !result
+fn b21_contains_bytes(hay: []u8, needle: []u8) bool {
+    let n: usize = hay.len()
+    let m: usize = needle.len()
+    if m == 0 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    let limit: usize = n - m + 1
+    var i: usize = 0
+    //@ invariant i <= limit
+    //@ decreases limit - i
+    for i < limit {
+        if b21_eq_range(hay, i, i + m, needle) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Checks that `s` has at least one non-ASCII-whitespace byte and contains no ASCII control bytes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() == 0 ==> !result
+fn b21_has_non_ws_no_ctrl(s: []u8) bool {
+    let n: usize = s.len()
+    if n == 0 {
+        return false
+    }
+    var has_non_ws: bool = false
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = s[i]
+        if b21_is_ascii_ctrl(b) && !b21_is_ascii_ws(b) {
+            return false
+        }
+        if !b21_is_ascii_ws(b) {
+            has_non_ws = true
+        }
+        i += 1
+    }
+    return has_non_ws
+}
+
+/// Checks that `s` has at least one non-whitespace byte and zero ASCII control bytes (`< 32` or `127`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() == 0 ==> !result
+fn b21_non_ws_strict_printable(s: []u8) bool {
+    let n: usize = s.len()
+    if n == 0 {
+        return false
+    }
+    var has_non_ws: bool = false
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = s[i]
+        if b21_is_ascii_ctrl(b) {
+            return false
+        }
+        if b != 32 {
+            has_non_ws = true
+        }
+        i += 1
+    }
+    return has_non_ws
+}
+
+/// Validates strict RFC 3629 UTF-8 at `s[pos]`, returning scalar byte width `1..=4` or `0` if invalid/EOF.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures pos >= s.len() ==> result == 0
+//@ ensures result <= 4
+//@ ensures result > 0 ==> pos + result <= s.len()
+fn b21_utf8_char_width(s: []u8, pos: usize) usize {
+    let n: usize = s.len()
+    if pos >= n {
+        return 0
+    }
+    let rem: usize = n - pos
+    let b0: u8 = s[pos]
+    if b0 < 128 {
+        return 1
+    }
+    if b0 >= 194 && b0 <= 223 && rem >= 2 && b21_is_utf8_cont(s[pos + 1]) {
+        return 2
+    }
+    if (
+        b0 >= 224
+        && b0 <= 239
+        && rem >= 3
+        && b21_is_utf8_cont(s[pos + 1])
+        && b21_is_utf8_cont(s[pos + 2])
+    ) {
+        let b1: u8 = s[pos + 1]
+        if (b0 == 224 && b1 >= 160) || (b0 == 237 && b1 <= 159) || (b0 != 224 && b0 != 237) {
+            return 3
+        }
+    }
+    if (
+        b0 >= 240
+        && b0 <= 244
+        && rem >= 4
+        && b21_is_utf8_cont(s[pos + 1])
+        && b21_is_utf8_cont(s[pos + 2])
+        && b21_is_utf8_cont(s[pos + 3])
+    ) {
+        let b1: u8 = s[pos + 1]
+        if (b0 == 240 && b1 >= 144) || (b0 == 244 && b1 <= 143) || (b0 > 240 && b0 < 244) {
+            return 4
+        }
+    }
+    return 0
+}
+
+/// Parses exact decimal TCP port `1..=65535` from `s[lo..hi]` with no leading zeros. Returns `0` on invalid.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> result == 0
+fn b21_parse_nonzero_port(s: []u8, lo: usize, hi: usize) u16 {
+    if lo >= hi || hi > s.len() {
+        return 0
+    }
+    let len: usize = hi - lo
+    if len > 5 || s[lo] == 48 {
+        return 0
+    }
+    var acc: u32 = 0
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi && acc <= 65535
+    //@ decreases hi - i
+    for i < hi {
+        let b: u8 = s[i]
+        if !b21_is_digit(b) {
+            return 0
+        }
+        let next: u32 = acc * 10 + u32(b - 48)
+        if next > 65535 {
+            return 0
+        }
+        acc = next
+        i += 1
+    }
+    if acc == 0 {
+        return 0
+    }
+    return u16(acc)
+}
+
+/// Parses exact decimal IPv4 `127.x.x.x` (4 canonical octets `0..=255`, no leading zeros) in `s[lo..hi]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b21_is_ipv4_loopback_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    if hi - lo < 7 || hi - lo > 15 {
+        return false
+    }
+    if s[lo] == 46 || s[hi - 1] == 46 {
+        return false
+    }
+    var i: usize = lo
+    var count: usize = 0
+    var first_oct: u32 = 0
+    //@ invariant lo <= i && i <= hi && count <= 4
+    //@ decreases hi - i
+    for i < hi {
+        if count >= 4 {
+            return false
+        }
+        let start: usize = i
+        var val: u32 = 0
+        //@ invariant start <= i && i <= hi && val <= 255
+        //@ decreases hi - i
+        for i < hi && s[i] != 46 {
+            let b: u8 = s[i]
+            if !b21_is_digit(b) {
+                return false
+            }
+            let next: u32 = val * 10 + u32(b - 48)
+            if next > 255 {
+                return false
+            }
+            val = next
+            i += 1
+        }
+        let dlen: usize = i - start
+        if dlen == 0 || (dlen > 1 && s[start] == 48) {
+            return false
+        }
+        if count == 0 {
+            first_oct = val
+        }
+        count += 1
+        if i < hi {
+            i += 1
+        }
+    }
+    return count == 4 && first_oct == 127
+}
+
+/// Checks whether `s[lo..hi]` is an IPv6 loopback literal body (`::1`, `0:0:0:0:0:0:0:1`,
+/// `::0001`, etc., strictly 8 segments with `segs[0..7] == 0` and `segs[7] == 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b21_is_ipv6_loopback_body(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len < 3 || len > 39 {
+        return false
+    }
+    var left_count: usize = 0
+    var right_count: usize = 0
+    var saw_dc: bool = false
+    var last_val: u32 = 0
+    var any_nonlast_nonzero: bool = false
+    var i: usize = lo
+    if s[i] == 58 {
+        if i + 1 >= hi || s[i + 1] != 58 {
+            return false
+        }
+        saw_dc = true
+        i += 2
+        if i == hi || s[i] == 58 {
+            return false
+        }
+    }
+    //@ invariant lo <= i && i <= hi && left_count <= 8 && right_count <= 8
+    //@ decreases hi - i
+    for i < hi {
+        if left_count + right_count >= 8 {
+            return false
+        }
+        let start: usize = i
+        var val: u32 = 0
+        //@ invariant start <= i && i <= hi && val <= 65535
+        //@ decreases hi - i
+        for i < hi && s[i] != 58 {
+            let b: u8 = s[i]
+            if !b21_is_hex(b) || i - start >= 4 || val > 4095 {
+                return false
+            }
+            val = val * 16 + u32(b21_hex_val(b))
+            i += 1
+        }
+        if i == start {
+            return false
+        }
+        let is_end: bool = i == hi
+        if !is_end {
+            if val != 0 {
+                any_nonlast_nonzero = true
+            }
+        } else {
+            last_val = val
+        }
+        if saw_dc {
+            right_count += 1
+        } else {
+            left_count += 1
+        }
+        if i < hi {
+            if i + 1 < hi && s[i + 1] == 58 {
+                if saw_dc {
+                    return false
+                }
+                saw_dc = true
+                i += 2
+                if i == hi {
+                    // Trailing `::` means final segment is 0, so not `::1`.
+                    return false
+                }
+                if s[i] == 58 {
+                    return false
+                }
+            } else {
+                i += 1
+                if i == hi {
+                    return false
+                }
+            }
+        }
+    }
+    if saw_dc {
+        if left_count + right_count >= 8 {
+            return false
+        }
+        if right_count == 0 {
+            return false
+        }
+    } else {
+        if left_count != 8 {
+            return false
+        }
+    }
+    return !any_nonlast_nonzero && last_val == 1
+}
+
+/// Parses exact canonical 4-octet decimal IPv4 (`0..=255` per octet, no leading zeros) in `s[lo..hi]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b21_is_canonical_ipv4_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    if hi - lo < 7 || hi - lo > 15 {
+        return false
+    }
+    if s[lo] == 46 || s[hi - 1] == 46 {
+        return false
+    }
+    var i: usize = lo
+    var count: usize = 0
+    //@ invariant lo <= i && i <= hi && count <= 4
+    //@ decreases hi - i
+    for i < hi {
+        if count >= 4 {
+            return false
+        }
+        let start: usize = i
+        var val: u32 = 0
+        //@ invariant start <= i && i <= hi && val <= 255
+        //@ decreases hi - i
+        for i < hi && s[i] != 46 {
+            let b: u8 = s[i]
+            if !b21_is_digit(b) {
+                return false
+            }
+            let next: u32 = val * 10 + u32(b - 48)
+            if next > 255 {
+                return false
+            }
+            val = next
+            i += 1
+        }
+        let dlen: usize = i - start
+        if dlen == 0 || (dlen > 1 && s[start] == 48) {
+            return false
+        }
+        count += 1
+        if i < hi {
+            i += 1
+        }
+    }
+    return count == 4
+}
+
+/// Checks that `s[lo..hi]` is a syntactically valid DNS or canonical IPv4 host (`1..=253`,
+/// labels `1..=63`, `[A-Za-z0-9-]`, no leading/trailing `.` or `-`, no empty labels).
+/// Per RFC 1123 / WHATWG URL: if the final label is all ASCII digits, the entire host MUST be
+/// a strict 4-octet canonical decimal IPv4 (`0..=255`, no leading zeros).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b21_is_valid_host_chars(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len > 253 {
+        return false
+    }
+    if s[lo] == 46 || s[hi - 1] == 46 {
+        return false
+    }
+    var i: usize = lo
+    var last_all_digits: bool = false
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let start: usize = i
+        var lbl_all_digits: bool = true
+        //@ invariant start <= i && i <= hi
+        //@ decreases hi - i
+        for i < hi && s[i] != 46 {
+            let b: u8 = s[i]
+            if !b21_is_alnum(b) && b != 45 {
+                return false
+            }
+            if !b21_is_digit(b) {
+                lbl_all_digits = false
+            }
+            i += 1
+        }
+        let lbl_len: usize = i - start
+        if lbl_len == 0 || lbl_len > 63 {
+            return false
+        }
+        if s[start] == 45 || s[i - 1] == 45 {
+            return false
+        }
+        last_all_digits = lbl_all_digits
+        if i < hi {
+            i += 1
+        }
+    }
+    if last_all_digits {
+        return b21_is_canonical_ipv4_range(s, lo, hi)
+    }
+    return true
+}
+
+/// Strict RFC 4291 / RFC 3986 IPv6 literal body validator inside `[...]`:
+///   - `1..=4` ASCII hex digits per group separated by `:`, at most one `::`
+///   - optional canonical 4-octet decimal IPv4 suffix (`0..=255`, no leading zeros) only at the
+///     very end (contributing 2 groups)
+///   - requires `groups == 8` when `!saw_dc`, and `groups <= 7` when `saw_dc` (allowing bare `::`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b21_is_valid_ipv6_body_syntax(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len < 2 || len > 45 {
+        return false
+    }
+    var groups: usize = 0
+    var saw_dc: bool = false
+    var i: usize = lo
+    if s[i] == 58 {
+        if i + 1 >= hi || s[i + 1] != 58 {
+            return false
+        }
+        saw_dc = true
+        i += 2
+        if i == hi {
+            // Bare `::` (RFC 4291 unspecified address syntax).
+            return true
+        }
+        if s[i] == 58 {
+            return false
+        }
+    }
+    //@ invariant lo <= i && i <= hi && groups <= 8
+    //@ decreases hi - i
+    for i < hi {
+        let seg_start: usize = i
+        var has_dot: bool = false
+        //@ invariant seg_start <= i && i <= hi
+        //@ decreases hi - i
+        for i < hi && s[i] != 58 {
+            if s[i] == 46 {
+                has_dot = true
+            }
+            i += 1
+        }
+        let seg_len: usize = i - seg_start
+        if seg_len == 0 {
+            return false
+        }
+        if has_dot {
+            // IPv4 suffix is valid strictly at the end and contributes 2 16-bit groups.
+            if i != hi || groups > 6 {
+                return false
+            }
+            if !b21_is_canonical_ipv4_range(s, seg_start, hi) {
+                return false
+            }
+            groups += 2
+            break
+        }
+        if seg_len > 4 || groups >= 8 {
+            return false
+        }
+        var k: usize = seg_start
+        //@ invariant seg_start <= k && k <= i
+        //@ decreases i - k
+        for k < i {
+            if !b21_is_hex(s[k]) {
+                return false
+            }
+            k += 1
+        }
+        groups += 1
+        if i < hi {
+            if i + 1 < hi && s[i + 1] == 58 {
+                if saw_dc {
+                    return false
+                }
+                saw_dc = true
+                i += 2
+                if i == hi {
+                    break
+                }
+                if s[i] == 58 {
+                    return false
+                }
+            } else {
+                i += 1
+                if i == hi {
+                    return false
+                }
+            }
+        }
+    }
+    if saw_dc {
+        return groups <= 7
+    }
+    return groups == 8
+}
+
+/// Checks whether `s[lo..hi]` is a forbidden non-web scheme name (`javascript`, `data`, `file`,
+/// `about`, `blob`, `chrome`, `edge`, `vbscript`, `view-source`, `mailto`, `tel`, `sms`, `urn`,
+/// `ftp`, `ws`, `wss`, `http`, `https`, `filesystem`, `devtools`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b21_is_forbidden_scheme_name(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    if b21_eq_range_ci(s, lo, hi, "http".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "https".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "ws".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "wss".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "ftp".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "file".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "data".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "javascript".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "vbscript".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "about".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "blob".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "chrome".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "edge".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "view-source".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "mailto".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "tel".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "sms".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "urn".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "filesystem".bytes()) {
+        return true
+    }
+    if b21_eq_range_ci(s, lo, hi, "devtools".bytes()) {
+        return true
+    }
+    return false
+}
+
+/// Checks whether `s[lo..hi]` is a valid loopback host (strictly for `voice_gemini_is_loopback_host`
+/// and `voice_gemini_validate_ws_endpoint`): `localhost` (ASCII-CI), valid `127.x.x.x`, or
+/// bracketed/unbracketed IPv6 loopback (`::1` / `0:0:0:0:0:0:0:1`), rejecting `[localhost]` and
+/// `[127.0.0.1]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b21_is_loopback_host_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    if s[lo] == 91 {
+        // Bracketed literal: strictly IPv6 loopback only (Bug Fix #24).
+        if hi - lo < 5 || s[hi - 1] != 93 {
+            return false
+        }
+        return b21_is_ipv6_loopback_body(s, lo + 1, hi - 1)
+    }
+    if b21_eq_range_ci(s, lo, hi, "localhost".bytes()) {
+        return true
+    }
+    if b21_is_ipv4_loopback_range(s, lo, hi) {
+        return true
+    }
+    return b21_is_ipv6_loopback_body(s, lo, hi)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// PART A: crates/outside-mcp/src/ (13 exported functions)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// 1. `outside-mcp/lib.rs`: maps `Failure::code` wire string to canonical tag `0..=6`, or `255`.
+///   `0="unsupported_descriptor"`, `1="bootstrap_unavailable"`, `2="transport_unavailable"`,
+///   `3="frame_timeout"`, `4="write_timeout"`, `5="local_timeout"`, `6="delivery_unknown"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+//@ ensures code.len() == 0 ==> result == 255
+pub fn outside_mcp_failure_tag(code: []u8) u8 {
+    if b21_eq_bytes(code, "unsupported_descriptor".bytes()) {
+        return 0
+    }
+    if b21_eq_bytes(code, "bootstrap_unavailable".bytes()) {
+        return 1
+    }
+    if b21_eq_bytes(code, "transport_unavailable".bytes()) {
+        return 2
+    }
+    if b21_eq_bytes(code, "frame_timeout".bytes()) {
+        return 3
+    }
+    if b21_eq_bytes(code, "write_timeout".bytes()) {
+        return 4
+    }
+    if b21_eq_bytes(code, "local_timeout".bytes()) {
+        return 5
+    }
+    if b21_eq_bytes(code, "delivery_unknown".bytes()) {
+        return 6
+    }
+    return 255
+}
+
+/// 2. Bug Fix #1 (`outside-mcp/mcp.rs` `Id::parse` numeric path):
+/// Overflow-proof single-pass RFC 8259 mathematical integer parser for JSON-RPC numeric IDs
+/// (`|n| <= 9_007_199_254_740_991`, equating `2`, `2.0`, `2e0`, `200e-2` and `-0.000 == 0`).
+/// Fixes Rust's `str::trim()` (which accepted non-JSON Unicode whitespace) and `e.parse::<i32>()`
+/// (which rejected mathematically exact zero forms with large exponents like `0e99999999999`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_id.len() < 1 ==> !result
+//@ ensures raw.len() == 0 ==> !result
+//@ ensures result ==> (out_id.len() >= 1 && out_id[0] >= -9007199254740991 && out_id[0] <= 9007199254740991)
+pub fn outside_mcp_parse_id_number(raw: []u8, out_id: mut []i64) bool {
+    if out_id.len() < 1 {
+        return false
+    }
+    out_id[0] = 0
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b21_is_json_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b21_is_json_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if lo >= hi {
+        return false
+    }
+    var i: usize = lo
+    var negative: bool = false
+    if raw[i] == 45 {
+        negative = true
+        i += 1
+    }
+    if i >= hi || !b21_is_digit(raw[i]) {
+        return false
+    }
+    let int_start: usize = i
+    var total_digits: usize = 0
+    var frac_digits: usize = 0
+    var has_nonzero: bool = false
+    var first_nz: usize = 0
+    var last_nz: usize = 0
+    var sig_buf: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    //@ invariant int_start <= i && i <= hi && total_digits == i - int_start && (!has_nonzero || (first_nz <= last_nz && last_nz < total_digits))
+    //@ decreases hi - i
+    for i < hi && b21_is_digit(raw[i]) {
+        let val: u8 = raw[i] - 48
+        if !has_nonzero {
+            if val != 0 {
+                has_nonzero = true
+                first_nz = total_digits
+                last_nz = total_digits
+                sig_buf[0] = val
+            }
+        } else {
+            let offset: usize = total_digits - first_nz
+            if offset < 16 {
+                sig_buf[offset] = val
+            }
+            if val != 0 {
+                last_nz = total_digits
+            }
+        }
+        total_digits += 1
+        i += 1
+    }
+    if total_digits == 0 || (total_digits > 1 && raw[int_start] == 48) {
+        return false
+    }
+    if i < hi && raw[i] == 46 {
+        i += 1
+        //@ invariant int_start <= i && i <= hi && total_digits <= i - int_start && frac_digits <= total_digits && (!has_nonzero || (first_nz <= last_nz && last_nz < total_digits))
+        //@ decreases hi - i
+        for i < hi && b21_is_digit(raw[i]) {
+            let val: u8 = raw[i] - 48
+            if !has_nonzero {
+                if val != 0 {
+                    has_nonzero = true
+                    first_nz = total_digits
+                    last_nz = total_digits
+                    sig_buf[0] = val
+                }
+            } else {
+                let offset: usize = total_digits - first_nz
+                if offset < 16 {
+                    sig_buf[offset] = val
+                }
+                if val != 0 {
+                    last_nz = total_digits
+                }
+            }
+            total_digits += 1
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 {
+            return false
+        }
+    }
+    var exp_neg: bool = false
+    var exp_abs: usize = 0
+    var exp_overflow: bool = false
+    let max_before_mul: usize = (B21_USIZE_MAX - 9) / 10
+    if i < hi && (raw[i] == 101 || raw[i] == 69) {
+        i += 1
+        if i < hi && (raw[i] == 43 || raw[i] == 45) {
+            exp_neg = raw[i] == 45
+            i += 1
+        }
+        let exp_start: usize = i
+        //@ invariant exp_start <= i && i <= hi
+        //@ decreases hi - i
+        for i < hi && b21_is_digit(raw[i]) {
+            if !exp_overflow {
+                if exp_abs > max_before_mul {
+                    exp_overflow = true
+                } else {
+                    exp_abs = exp_abs * 10 + usize(raw[i] - 48)
+                    if exp_abs > 15 && exp_abs - 15 > total_digits {
+                        exp_overflow = true
+                    }
+                }
+            }
+            i += 1
+        }
+        if i == exp_start {
+            return false
+        }
+    }
+    if i != hi {
+        return false
+    }
+    if !has_nonzero {
+        out_id[0] = 0
+        return true
+    }
+    if exp_overflow {
+        return false
+    }
+    let significant: usize = last_nz - first_nz + 1
+    if significant > 16 {
+        return false
+    }
+    let trailing: usize = total_digits - 1 - last_nz
+    var scale: usize = 0
+    if !exp_neg {
+        if trailing >= frac_digits {
+            let net: usize = trailing - frac_digits
+            if exp_abs > 15 || net > 15 || exp_abs + net > 15 {
+                return false
+            }
+            scale = exp_abs + net
+        } else {
+            let deficit: usize = frac_digits - trailing
+            if exp_abs < deficit || exp_abs - deficit > 15 {
+                return false
+            }
+            scale = exp_abs - deficit
+        }
+    } else {
+        if trailing < frac_digits {
+            return false
+        }
+        let net: usize = trailing - frac_digits
+        if net < exp_abs || net - exp_abs > 15 {
+            return false
+        }
+        scale = net - exp_abs
+    }
+    if significant + scale > 16 {
+        return false
+    }
+    var acc: u64 = 0
+    var k: usize = 0
+    //@ invariant k <= significant && acc <= 9999999999999999
+    //@ decreases significant - k
+    for k < significant {
+        let d: u8 = sig_buf[k]
+        if d > 9 || acc > 999999999999999 {
+            return false
+        }
+        acc = acc * 10 + u64(d)
+        k += 1
+    }
+    if acc > B21_JS_SAFE_INT_MAX {
+        return false
+    }
+    var s_idx: usize = 0
+    //@ invariant s_idx <= scale && acc <= B21_JS_SAFE_INT_MAX
+    //@ decreases scale - s_idx
+    for s_idx < scale {
+        if acc > B21_JS_SAFE_INT_MAX / 10 {
+            return false
+        }
+        acc = acc * 10
+        s_idx += 1
+    }
+    let signed_val: i64 = i64(acc)
+    if negative {
+        out_id[0] = 0 - signed_val
+    } else {
+        out_id[0] = signed_val
+    }
+    return true
+}
+
+/// 3. Bug Fix #2 (`outside-mcp/mcp.rs` `Id::parse` string path):
+/// Validates a decoded JSON-RPC string ID (`1..=128` bytes, no ASCII control bytes `< 32` or `127`).
+/// Closes Rust's acceptance of empty `""` and embedded NUL/control characters in request IDs.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (id.len() == 0 || id.len() > B21_OMCP_MAX_ID_STR) ==> !result
+pub fn outside_mcp_validate_id_string(id: []u8) bool {
+    let n: usize = id.len()
+    if n == 0 || n > B21_OMCP_MAX_ID_STR {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if b21_is_ascii_ctrl(id[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// 4. Bug Fix #3 (`outside-mcp/mcp.rs` `McpSession::handle` frame/rate/clock admission):
+/// Checks frame count (`< 256`), frame length (`<= 16384`), monotonic clock (`cur_second >= last_second`),
+/// and per-second rate limit (`<= 64/sec`) WITHOUT mutating or overflowing counters on rejection.
+/// Writes `[next_frames, next_second, next_in_second]` into `out_state[0..3]`.
+/// Returns: `0=Admit`, `1=RateLimited`, `2=Close`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures out_state.len() < 3 ==> result == 2
+//@ ensures (out_state.len() >= 3 && (frames >= B21_OMCP_MAX_FRAMES || frame_len > B21_OMCP_MAX_FRAME || cur_second < last_second)) ==> result == 2
+//@ ensures (out_state.len() >= 3 && result <= 1) ==> (out_state[0] <= 256 && out_state[1] == cur_second)
+pub fn outside_mcp_session_admit_frame(
+    frames: usize,
+    frame_len: usize,
+    last_second: u64,
+    cur_second: u64,
+    in_second: usize,
+    out_state: mut []u64,
+) u8 {
+    if out_state.len() < 3 {
+        return 2
+    }
+    out_state[0] = u64(frames)
+    out_state[1] = last_second
+    out_state[2] = u64(in_second)
+    if frames >= B21_OMCP_MAX_FRAMES || frame_len > B21_OMCP_MAX_FRAME || cur_second < last_second {
+        return 2
+    }
+    let next_frames: usize = frames + 1
+    var next_in_sec: usize = 1
+    if cur_second == last_second {
+        if in_second >= B21_OMCP_MAX_FRAMES {
+            next_in_sec = B21_OMCP_MAX_FRAMES
+        } else {
+            next_in_sec = in_second + 1
+        }
+    }
+    out_state[0] = u64(next_frames)
+    out_state[1] = cur_second
+    out_state[2] = u64(next_in_sec)
+    if next_in_sec > B21_OMCP_FRAMES_PER_SECOND {
+        return 1
+    }
+    return 0
+}
+
+/// 5. `outside-mcp/mcp.rs` `McpSession::handle` protocol state machine & method dispatcher:
+///   `state_tag`: `0=New`, `1=AwaitingInitialized`, `2=Ready`.
+///   `params_ok`: top-level `params` is absent or a JSON object (`object(params)`).
+///   `method_params_ok`: per-method typed params check (`MetaOnly` / `Init` / `Call` + `meta_ok` +
+///     `arguments` object), checked strictly AFTER state guards (`state != New` -> `-32600`,
+///     `state != Ready` -> `-32001`), matching `mcp.rs` exact precedence.
+///   Returns:
+///     `0=Silent`, `1=TransitionReadySilent` (`notifications/initialized` in `AwaitingInitialized`),
+///     `2=ReplyInitOk` (transitions `New -> AwaitingInitialized`), `3=ReplyPingOk`,
+///     `4=ReplyToolsList`, `5=DispatchProjectsList`,
+///     `10=ErrDuplicateId(-32600)`, `11=ErrRateLimited(-32000)`, `12=ErrInvalidParams(-32602)`,
+///     `13=ErrAlreadyInitialized(-32600)`, `14=ErrNotInitialized(-32001)`,
+///     `15=ErrUnknownTool(-32602)`, `16=ErrMethodNotFound(-32601)`, `255=InvalidState`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag > 2 ==> result == 255
+//@ ensures (state_tag <= 2 && !has_id) ==> (result == 0 || result == 1)
+//@ ensures (state_tag <= 2 && has_id && dup_id) ==> result == 10
+//@ ensures (state_tag <= 2 && has_id && !dup_id && limited) ==> result == 11
+//@ ensures (state_tag <= 2 && has_id && !dup_id && !limited && !params_ok) ==> result == 12
+pub fn outside_mcp_dispatch_method(
+    state_tag: u8,
+    method: []u8,
+    has_id: bool,
+    limited: bool,
+    dup_id: bool,
+    params_ok: bool,
+    method_params_ok: bool,
+    init_valid: bool,
+    tool_name: []u8,
+) u8 {
+    if state_tag > 2 {
+        return 255
+    }
+    if !has_id {
+        if (
+            !limited
+            && state_tag == 1
+            && params_ok
+            && method_params_ok
+            && b21_eq_bytes(method, "notifications/initialized".bytes())
+        ) {
+            return 1
+        }
+        return 0
+    }
+    if dup_id {
+        return 10
+    }
+    if limited {
+        return 11
+    }
+    if !params_ok {
+        return 12
+    }
+    if b21_eq_bytes(method, "initialize".bytes()) {
+        if state_tag != 0 {
+            return 13
+        }
+        if !method_params_ok || !init_valid {
+            return 12
+        }
+        return 2
+    }
+    if b21_eq_bytes(method, "ping".bytes()) {
+        if !method_params_ok {
+            return 12
+        }
+        return 3
+    }
+    if state_tag != 2 {
+        return 14
+    }
+    if b21_eq_bytes(method, "tools/list".bytes()) {
+        if !method_params_ok {
+            return 12
+        }
+        return 4
+    }
+    if b21_eq_bytes(method, "tools/call".bytes()) {
+        if !method_params_ok {
+            return 12
+        }
+        if !b21_eq_bytes(tool_name, "projects.list".bytes()) {
+            return 15
+        }
+        return 5
+    }
+    return 16
+}
+
+/// 6. `outside-mcp/mcp.rs` `Init::valid()` hardened validator:
+/// Requires object `capabilities`/`clientInfo`, optional object `_meta`, and non-empty printable
+/// bounded (`1..=128`) `protocolVersion`, `clientInfo.name`, and `clientInfo.version`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!caps_is_obj || !client_info_is_obj || !meta_ok) ==> !result
+//@ ensures (proto_ver.len() == 0 || client_name.len() == 0 || client_ver.len() == 0) ==> !result
+pub fn outside_mcp_validate_init_fields(
+    proto_ver: []u8,
+    caps_is_obj: bool,
+    client_info_is_obj: bool,
+    client_name: []u8,
+    client_ver: []u8,
+    meta_ok: bool,
+) bool {
+    if !caps_is_obj || !client_info_is_obj || !meta_ok {
+        return false
+    }
+    if proto_ver.len() > 128 || client_name.len() > 128 || client_ver.len() > 128 {
+        return false
+    }
+    return (
+        b21_non_ws_strict_printable(proto_ver)
+        && b21_non_ws_strict_printable(client_name)
+        && b21_non_ws_strict_printable(client_ver)
+    )
+}
+
+/// 7. `outside-mcp/{local,mcp,stdio}.rs` wire frame length validator:
+///   `kind_tag=0`: local request (`1..=4096`)
+///   `kind_tag=1`: local response (`1..=16384`)
+///   `kind_tag=2`: stdout JSON-RPC line including `\n` (`2..=204800`)
+///   `kind_tag=3`: stdin JSON-RPC line without `\n` (`1..=16384`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 3 ==> !result
+//@ ensures len == 0 ==> !result
+//@ ensures kind_tag == 0 ==> (result <==> (len >= 1 && len <= B21_OMCP_STATUS_REQUEST_BYTES))
+//@ ensures kind_tag == 1 ==> (result <==> (len >= 1 && len <= B21_OMCP_STATUS_RESPONSE_BYTES))
+//@ ensures kind_tag == 2 ==> (result <==> (len >= 2 && len <= B21_OMCP_MAX_WIRE_RESPONSE))
+//@ ensures kind_tag == 3 ==> (result <==> (len >= 1 && len <= B21_OMCP_MAX_FRAME))
+pub fn outside_mcp_valid_wire_frame(len: usize, kind_tag: u8) bool {
+    if kind_tag == 0 {
+        return len >= 1 && len <= B21_OMCP_STATUS_REQUEST_BYTES
+    }
+    if kind_tag == 1 {
+        return len >= 1 && len <= B21_OMCP_STATUS_RESPONSE_BYTES
+    }
+    if kind_tag == 2 {
+        return len >= 2 && len <= B21_OMCP_MAX_WIRE_RESPONSE
+    }
+    if kind_tag == 3 {
+        return len >= 1 && len <= B21_OMCP_MAX_FRAME
+    }
+    return false
+}
+
+/// 8. `outside-mcp/local.rs` `LocalClient::request` checked occurrence counter:
+/// Returns `cur + 1` when `cur >= 1 && cur < u64::MAX`, else `0` (exhausted / invalid).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (cur == 0 || cur == B21_U64_MAX) ==> result == 0
+//@ ensures (cur >= 1 && cur < B21_U64_MAX) ==> result == cur + 1
+pub fn outside_mcp_next_occurrence(cur: u64) u64 {
+    if cur == 0 || cur == B21_U64_MAX {
+        return 0
+    }
+    return cur + 1
+}
+
+/// 9. `outside-mcp/stdio.rs` `distinct_pipes`: pairwise distinct `(st_dev, st_ino)` across 3 FDs.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> !((dev0 == dev1 && ino0 == ino1) || (dev0 == dev2 && ino0 == ino2) || (dev1 == dev2 && ino1 == ino2))
+pub fn outside_mcp_distinct_pipes(
+    dev0: u64,
+    ino0: u64,
+    dev1: u64,
+    ino1: u64,
+    dev2: u64,
+    ino2: u64,
+) bool {
+    if dev0 == dev1 && ino0 == ino1 {
+        return false
+    }
+    if dev0 == dev2 && ino0 == ino2 {
+        return false
+    }
+    if dev1 == dev2 && ino1 == ino2 {
+        return false
+    }
+    return true
+}
+
+/// 10. `outside-mcp/stdio.rs` `terminal(input, output)` poll revents classifier.
+/// Intentionally keeps `input HUP` non-terminal so buffered unread bytes drain cleanly.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (out_hup || out_err || out_nval || in_err || in_nval)
+pub fn outside_mcp_poll_terminal(
+    in_err: bool,
+    in_nval: bool,
+    out_hup: bool,
+    out_err: bool,
+    out_nval: bool,
+) bool {
+    return out_hup || out_err || out_nval || in_err || in_nval
+}
+
+/// 11. `outside-mcp/stdio.rs` `Reactor::write_line` at-most-once failure mapping:
+/// Once `submitted == true`, every failure becomes `DeliveryUnknown (6)` so no reply is replayed.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures submitted ==> result == 6
+//@ ensures (!submitted && raw_failure_tag <= 6) ==> result == raw_failure_tag
+//@ ensures (!submitted && raw_failure_tag > 6) ==> result == 255
+pub fn outside_mcp_write_failure_tag(submitted: bool, raw_failure_tag: u8) u8 {
+    if submitted {
+        return 6
+    }
+    if raw_failure_tag <= 6 {
+        return raw_failure_tag
+    }
+    return 255
+}
+
+/// 12. `outside-mcp/stdio.rs` `read_bootstrap` exact-32-byte-then-EOF state step:
+///   `0=Continue` (valid partial progress), `1=Complete` (`offset == 32 && is_eof`),
+///   `2=Reject` (short EOF, excess byte after 32, or overflow).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (offset == B21_OMCP_BOOTSTRAP_LEN && is_eof) ==> result == 1
+//@ ensures (offset > B21_OMCP_BOOTSTRAP_LEN) ==> result == 2
+//@ ensures (offset == B21_OMCP_BOOTSTRAP_LEN && !is_eof) ==> result == 2
+//@ ensures (offset < B21_OMCP_BOOTSTRAP_LEN && is_eof) ==> result == 2
+pub fn outside_mcp_bootstrap_step(offset: usize, read_n: usize, is_eof: bool) u8 {
+    if offset > B21_OMCP_BOOTSTRAP_LEN {
+        return 2
+    }
+    if is_eof {
+        if offset == B21_OMCP_BOOTSTRAP_LEN {
+            return 1
+        }
+        return 2
+    }
+    if offset == B21_OMCP_BOOTSTRAP_LEN {
+        return 2
+    }
+    if read_n == 0 || read_n > B21_OMCP_BOOTSTRAP_LEN - offset {
+        return 2
+    }
+    return 0
+}
+
+/// 13. Bug Fix #4 (`outside-mcp/local.rs` `LocalClient::connect` socket path validator):
+/// Requires absolute path (`/..`), `<= 103` bytes (Darwin `sun_path`), no NUL/control bytes,
+/// not ending with `/`, and no `.` or `..` traversal components.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (path.len() < 2 || path.len() > B21_SUN_PATH_MAX_DARWIN) ==> !result
+//@ ensures (path.len() >= 1 && path[0] != 47) ==> !result
+pub fn outside_mcp_validate_socket_path(path: []u8) bool {
+    let n: usize = path.len()
+    if n < 2 || n > B21_SUN_PATH_MAX_DARWIN {
+        return false
+    }
+    if path[0] != 47 || path[n - 1] == 47 {
+        return false
+    }
+    var i: usize = 1
+    //@ invariant 1 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        if path[i] == 47 {
+            i += 1
+            continue
+        }
+        let seg_start: usize = i
+        //@ invariant seg_start <= i && i <= n
+        //@ decreases n - i
+        for i < n && path[i] != 47 {
+            if b21_is_ascii_ctrl(path[i]) {
+                return false
+            }
+            i += 1
+        }
+        let seg_len: usize = i - seg_start
+        if seg_len == 1 && path[seg_start] == 46 {
+            return false
+        }
+        if seg_len == 2 && path[seg_start] == 46 && path[seg_start + 1] == 46 {
+            return false
+        }
+    }
+    return true
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// PART B: crates/browser/src/ (24 exported functions)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// 14. `browser/fence.rs` `TOOLS`: exact 24-entry closed browser tool allowlist (`0..=23`, else `255`).
+/// Refuses `browser_run_code_unsafe`, `browser_run_code`, `browser_install`, etc. unconditionally.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 23 || result == 255
+//@ ensures tool.len() == 0 ==> result == 255
+pub fn browser_fence_tool_id(tool: []u8) u8 {
+    if b21_eq_bytes(tool, "browser_navigate".bytes()) {
+        return 0
+    }
+    if b21_eq_bytes(tool, "browser_navigate_back".bytes()) {
+        return 1
+    }
+    if b21_eq_bytes(tool, "browser_tabs".bytes()) {
+        return 2
+    }
+    if b21_eq_bytes(tool, "browser_close".bytes()) {
+        return 3
+    }
+    if b21_eq_bytes(tool, "browser_resize".bytes()) {
+        return 4
+    }
+    if b21_eq_bytes(tool, "browser_emulate_media".bytes()) {
+        return 5
+    }
+    if b21_eq_bytes(tool, "browser_snapshot".bytes()) {
+        return 6
+    }
+    if b21_eq_bytes(tool, "browser_take_screenshot".bytes()) {
+        return 7
+    }
+    if b21_eq_bytes(tool, "browser_find".bytes()) {
+        return 8
+    }
+    if b21_eq_bytes(tool, "browser_click".bytes()) {
+        return 9
+    }
+    if b21_eq_bytes(tool, "browser_hover".bytes()) {
+        return 10
+    }
+    if b21_eq_bytes(tool, "browser_drag".bytes()) {
+        return 11
+    }
+    if b21_eq_bytes(tool, "browser_drop".bytes()) {
+        return 12
+    }
+    if b21_eq_bytes(tool, "browser_select_option".bytes()) {
+        return 13
+    }
+    if b21_eq_bytes(tool, "browser_type".bytes()) {
+        return 14
+    }
+    if b21_eq_bytes(tool, "browser_fill_form".bytes()) {
+        return 15
+    }
+    if b21_eq_bytes(tool, "browser_press_key".bytes()) {
+        return 16
+    }
+    if b21_eq_bytes(tool, "browser_file_upload".bytes()) {
+        return 17
+    }
+    if b21_eq_bytes(tool, "browser_handle_dialog".bytes()) {
+        return 18
+    }
+    if b21_eq_bytes(tool, "browser_wait_for".bytes()) {
+        return 19
+    }
+    if b21_eq_bytes(tool, "browser_console_messages".bytes()) {
+        return 20
+    }
+    if b21_eq_bytes(tool, "browser_network_requests".bytes()) {
+        return 21
+    }
+    if b21_eq_bytes(tool, "browser_network_request".bytes()) {
+        return 22
+    }
+    if b21_eq_bytes(tool, "browser_evaluate".bytes()) {
+        return 23
+    }
+    return 255
+}
+
+/// 15. `browser/fence.rs` `TOOLS`: per-tool argument allowlist & field policy classifier:
+///   `0=Plain`, `1=Address`, `2=SavedFile`, `3=Uploads`, `255=Denied`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+//@ ensures (tool_id > 23 || field.len() == 0) ==> result == 255
+//@ ensures (tool_id == 1 || tool_id == 3) ==> result == 255
+pub fn browser_fence_field_kind(tool_id: u8, field: []u8) u8 {
+    if tool_id > 23 || field.len() == 0 {
+        return 255
+    }
+    if tool_id == 0 {
+        if b21_eq_bytes(field, "url".bytes()) {
+            return 1
+        }
+        return 255
+    }
+    if tool_id == 1 || tool_id == 3 {
+        return 255
+    }
+    if tool_id == 2 {
+        if b21_eq_bytes(field, "action".bytes()) || b21_eq_bytes(field, "index".bytes()) {
+            return 0
+        }
+        if b21_eq_bytes(field, "url".bytes()) {
+            return 1
+        }
+        return 255
+    }
+    if tool_id == 4 {
+        if b21_eq_bytes(field, "width".bytes()) || b21_eq_bytes(field, "height".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 5 {
+        if (
+            b21_eq_bytes(field, "colorScheme".bytes())
+            || b21_eq_bytes(field, "reducedMotion".bytes())
+            || b21_eq_bytes(field, "forcedColors".bytes())
+            || b21_eq_bytes(field, "contrast".bytes())
+            || b21_eq_bytes(field, "media".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 6 {
+        if (
+            b21_eq_bytes(field, "target".bytes())
+            || b21_eq_bytes(field, "depth".bytes())
+            || b21_eq_bytes(field, "boxes".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 7 {
+        if b21_eq_bytes(field, "filename".bytes()) {
+            return 2
+        }
+        if (
+            b21_eq_bytes(field, "element".bytes())
+            || b21_eq_bytes(field, "target".bytes())
+            || b21_eq_bytes(field, "type".bytes())
+            || b21_eq_bytes(field, "fullPage".bytes())
+            || b21_eq_bytes(field, "scale".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 8 {
+        if b21_eq_bytes(field, "text".bytes()) || b21_eq_bytes(field, "regex".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 9 {
+        if (
+            b21_eq_bytes(field, "element".bytes())
+            || b21_eq_bytes(field, "target".bytes())
+            || b21_eq_bytes(field, "doubleClick".bytes())
+            || b21_eq_bytes(field, "button".bytes())
+            || b21_eq_bytes(field, "modifiers".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 10 {
+        if b21_eq_bytes(field, "element".bytes()) || b21_eq_bytes(field, "target".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 11 {
+        if (
+            b21_eq_bytes(field, "startElement".bytes())
+            || b21_eq_bytes(field, "startTarget".bytes())
+            || b21_eq_bytes(field, "endElement".bytes())
+            || b21_eq_bytes(field, "endTarget".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 12 {
+        if b21_eq_bytes(field, "paths".bytes()) {
+            return 3
+        }
+        if (
+            b21_eq_bytes(field, "element".bytes())
+            || b21_eq_bytes(field, "target".bytes())
+            || b21_eq_bytes(field, "data".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 13 {
+        if (
+            b21_eq_bytes(field, "element".bytes())
+            || b21_eq_bytes(field, "target".bytes())
+            || b21_eq_bytes(field, "values".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 14 {
+        if (
+            b21_eq_bytes(field, "element".bytes())
+            || b21_eq_bytes(field, "target".bytes())
+            || b21_eq_bytes(field, "text".bytes())
+            || b21_eq_bytes(field, "submit".bytes())
+            || b21_eq_bytes(field, "slowly".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 15 {
+        if b21_eq_bytes(field, "fields".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 16 {
+        if b21_eq_bytes(field, "key".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 17 {
+        if b21_eq_bytes(field, "paths".bytes()) {
+            return 3
+        }
+        return 255
+    }
+    if tool_id == 18 {
+        if b21_eq_bytes(field, "accept".bytes()) || b21_eq_bytes(field, "promptText".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 19 {
+        if (
+            b21_eq_bytes(field, "time".bytes())
+            || b21_eq_bytes(field, "text".bytes())
+            || b21_eq_bytes(field, "textGone".bytes())
+        ) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 20 {
+        if b21_eq_bytes(field, "level".bytes()) || b21_eq_bytes(field, "all".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 21 {
+        if b21_eq_bytes(field, "static".bytes()) || b21_eq_bytes(field, "filter".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if tool_id == 22 {
+        if b21_eq_bytes(field, "index".bytes()) || b21_eq_bytes(field, "part".bytes()) {
+            return 0
+        }
+        return 255
+    }
+    if (
+        b21_eq_bytes(field, "element".bytes())
+        || b21_eq_bytes(field, "target".bytes())
+        || b21_eq_bytes(field, "function".bytes())
+    ) {
+        return 0
+    }
+    return 255
+}
+
+/// 16. Bug Fix #5 (`browser/fence.rs` `Fence::ask` JSON-RPC method & `"id": null` classifier):
+/// Distinguishes true notifications (`!has_id`) from explicit `"id": null` requests (which JSON-RPC
+/// 2.0 forbids as notifications and rejects as `InvalidRequest`).
+/// Returns:
+///   `0=PassNotification`, `1=DropNotification`, `2=PassPing`, `3=PassToolsList`,
+///   `4=PassInitializeStripCaps`, `5=InspectToolsCall`, `6=RejectInvalidRequestIdNull(-32600)`,
+///   `7=RejectNoSuchMethod(-32601)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7
+//@ ensures (!has_id) ==> (result == 0 || result == 1)
+//@ ensures (has_id && id_is_null) ==> result == 6
+pub fn browser_fence_classify_client_method(method: []u8, has_id: bool, id_is_null: bool) u8 {
+    if !has_id {
+        if (
+            b21_eq_bytes(method, "notifications/initialized".bytes())
+            || b21_eq_bytes(method, "notifications/cancelled".bytes())
+        ) {
+            return 0
+        }
+        return 1
+    }
+    if id_is_null {
+        return 6
+    }
+    if b21_eq_bytes(method, "ping".bytes()) {
+        return 2
+    }
+    if b21_eq_bytes(method, "tools/list".bytes()) {
+        return 3
+    }
+    if b21_eq_bytes(method, "initialize".bytes()) {
+        return 4
+    }
+    if b21_eq_bytes(method, "tools/call".bytes()) {
+        return 5
+    }
+    return 7
+}
+
+/// 17. `browser/fence.rs` `Fence::answer` server notification allowlist:
+/// Strictly `notifications/progress` or `notifications/message` with no `id` (`!has_id`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures has_id ==> !result
+pub fn browser_fence_classify_server_notification(method: []u8, has_id: bool) bool {
+    if has_id {
+        return false
+    }
+    return (
+        b21_eq_bytes(method, "notifications/progress".bytes())
+        || b21_eq_bytes(method, "notifications/message".bytes())
+    )
+}
+
+/// 18. Bug Fix #6 (`browser/fence.rs` `is_number_of_one` + pending map DoS guard):
+/// Enforces in-flight pending cap (`pending_count < 256`), bounded non-empty printable string IDs
+/// (`1..=128`), or JS-safe signed integer IDs (`|num_val| <= 2^53 - 1`), rejecting mixed/neither.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures pending_count >= B21_BROWSER_MAX_PENDING ==> !result
+//@ ensures (is_string && is_i64) ==> !result
+//@ ensures (!is_string && !is_i64) ==> !result
+pub fn browser_fence_validate_id(
+    is_string: bool,
+    str_len: usize,
+    has_nul_or_ctrl: bool,
+    is_i64: bool,
+    num_val: i64,
+    pending_count: usize,
+) bool {
+    if pending_count >= B21_BROWSER_MAX_PENDING {
+        return false
+    }
+    if is_string && is_i64 {
+        return false
+    }
+    if is_string {
+        return str_len >= 1 && str_len <= B21_OMCP_MAX_ID_STR && !has_nul_or_ctrl
+    }
+    if is_i64 {
+        return num_val >= -9007199254740991 && num_val <= 9007199254740991
+    }
+    return false
+}
+
+/// 19. Bug Fix #7 (`browser/fence.rs` `address` `is_here` prefix-match HTTPS downgrade fix):
+/// Checks whether schemeless `said` addresses a bare loopback host (`localhost`, exact 4-octet
+/// `127.x.x.x`, `[::1]`, or `0.0.0.0`, ASCII case-insensitively) strictly bounded by end-of-slice
+/// or `:`, `/`, `?`, `#` — never downgrading `localhost.evil.com`, `127.evil.com`, or `0.0.0.0.evil.com`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures said.len() == 0 ==> !result
+pub fn browser_fence_is_loopback_bare_host(said: []u8) bool {
+    let n: usize = said.len()
+    if n == 0 {
+        return false
+    }
+    if said[0] == 91 {
+        var close: usize = 1
+        //@ invariant 1 <= close && close <= n
+        //@ decreases n - close
+        for close < n && said[close] != 93 {
+            close += 1
+        }
+        if close >= n {
+            return false
+        }
+        let after: usize = close + 1
+        if after < n {
+            let d: u8 = said[after]
+            if d != 58 && d != 47 && d != 63 && d != 35 {
+                return false
+            }
+        }
+        return b21_is_ipv6_loopback_body(said, 1, close)
+    }
+    var host_end: usize = 0
+    //@ invariant host_end <= n
+    //@ decreases n - host_end
+    for host_end < n {
+        let b: u8 = said[host_end]
+        if b == 58 || b == 47 || b == 63 || b == 35 {
+            break
+        }
+        host_end += 1
+    }
+    if host_end == 0 {
+        return false
+    }
+    if b21_eq_range_ci(said, 0, host_end, "localhost".bytes()) {
+        return true
+    }
+    if b21_eq_range(said, 0, host_end, "0.0.0.0".bytes()) {
+        return true
+    }
+    return b21_is_ipv4_loopback_range(said, 0, host_end)
+}
+
+/// 20. Bug Fix #8 (`browser/fence.rs` `names_a_port` scheme bypass, IPv6 & port range fix):
+/// Recognizes schemeless `host:port[/...]` (including `[::1]:3000`) while rejecting forbidden
+/// schemes (`javascript:12345`, `data:80`, `file:80/etc/passwd`, `about:80`, `blob:80`,
+/// `chrome:80`, `view-source:80`), paths, control/space bytes, userinfo `@`, and invalid ports
+/// (`0` or `> 65535`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures said.len() < 3 ==> !result
+pub fn browser_fence_names_a_port(said: []u8) bool {
+    let n: usize = said.len()
+    if n < 3 {
+        return false
+    }
+    if said[0] == 47 || said[0] == 92 || said[0] == 46 {
+        return false
+    }
+    var c: usize = 0
+    //@ invariant c <= n
+    //@ decreases n - c
+    for c < n {
+        if said[c] <= 32 || said[c] == 127 {
+            return false
+        }
+        c += 1
+    }
+    var colon_pos: usize = 0
+    if said[0] == 91 {
+        var close: usize = 1
+        //@ invariant 1 <= close && close <= n
+        //@ decreases n - close
+        for close < n && said[close] != 93 {
+            close += 1
+        }
+        if close >= n || close + 1 >= n || said[close + 1] != 58 {
+            return false
+        }
+        if !b21_is_valid_ipv6_body_syntax(said, 1, close) {
+            return false
+        }
+        colon_pos = close + 1
+    } else {
+        var i: usize = 0
+        //@ invariant i <= n
+        //@ decreases n - i
+        for i < n {
+            let b: u8 = said[i]
+            if b == 58 {
+                break
+            }
+            if b == 47 || b == 63 || b == 35 || b == 64 {
+                return false
+            }
+            i += 1
+        }
+        if i == 0 || i >= n {
+            return false
+        }
+        if b21_is_forbidden_scheme_name(said, 0, i) {
+            return false
+        }
+        if !b21_is_valid_host_chars(said, 0, i) {
+            return false
+        }
+        colon_pos = i
+    }
+    let port_start: usize = colon_pos + 1
+    var port_end: usize = port_start
+    //@ invariant port_start <= port_end && port_end <= n
+    //@ decreases n - port_end
+    for port_end < n {
+        let b: u8 = said[port_end]
+        if b == 47 || b == 63 || b == 35 {
+            break
+        }
+        port_end += 1
+    }
+    return b21_parse_nonzero_port(said, port_start, port_end) != 0
+}
+
+/// Validates authority `[auth_lo..auth_hi]` of an explicit `http://` or `https://` URL:
+/// non-empty host (DNS/IPv4 or `[IPv6]`), no `@` userinfo, optional valid port `1..=65535`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (auth_lo >= auth_hi || auth_hi > s.len()) ==> !result
+fn b21_valid_http_authority(s: []u8, auth_lo: usize, auth_hi: usize) bool {
+    if auth_lo >= auth_hi || auth_hi > s.len() {
+        return false
+    }
+    var scan: usize = auth_lo
+    //@ invariant auth_lo <= scan && scan <= auth_hi
+    //@ decreases auth_hi - scan
+    for scan < auth_hi {
+        if s[scan] == 64 {
+            return false
+        }
+        scan += 1
+    }
+    if s[auth_lo] == 91 {
+        var close: usize = auth_lo + 1
+        //@ invariant auth_lo + 1 <= close && close <= auth_hi
+        //@ decreases auth_hi - close
+        for close < auth_hi && s[close] != 93 {
+            close += 1
+        }
+        if close >= auth_hi {
+            return false
+        }
+        if !b21_is_valid_ipv6_body_syntax(s, auth_lo + 1, close) {
+            return false
+        }
+        if close + 1 == auth_hi {
+            return true
+        }
+        if s[close + 1] != 58 {
+            return false
+        }
+        return b21_parse_nonzero_port(s, close + 2, auth_hi) != 0
+    }
+    var colon: usize = auth_lo
+    //@ invariant auth_lo <= colon && colon <= auth_hi
+    //@ decreases auth_hi - colon
+    for colon < auth_hi && s[colon] != 58 {
+        colon += 1
+    }
+    if !b21_is_valid_host_chars(s, auth_lo, colon) {
+        return false
+    }
+    if colon == auth_hi {
+        return true
+    }
+    return b21_parse_nonzero_port(s, colon + 1, auth_hi) != 0
+}
+
+/// 21. `browser/fence.rs` `address` full URL admission & scheme-selection classifier:
+///   `0=AboutBlank`, `1=DirectHttp`, `2=DirectHttps`, `3=PrependHttp` (bare loopback),
+///   `4=PrependHttps` (bare non-loopback), `255=Rejected`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+//@ ensures said.len() == 0 ==> result == 255
+pub fn browser_fence_classify_address(said: []u8) u8 {
+    let n: usize = said.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b21_is_ascii_ws(said[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b21_is_ascii_ws(said[hi - 1]) {
+        hi -= 1
+    }
+    if lo >= hi {
+        return 255
+    }
+    var c: usize = lo
+    //@ invariant lo <= c && c <= hi
+    //@ decreases hi - c
+    for c < hi {
+        if said[c] <= 32 || said[c] == 127 {
+            return 255
+        }
+        c += 1
+    }
+    if b21_eq_range_ci(said, lo, hi, "about:blank".bytes()) {
+        return 0
+    }
+    let has_http: bool = b21_starts_with_range_ci(said, lo, hi, "http://".bytes())
+    let has_https: bool = b21_starts_with_range_ci(said, lo, hi, "https://".bytes())
+    if has_http || has_https {
+        var auth_lo: usize = lo + 7
+        if has_https {
+            auth_lo = lo + 8
+        }
+        var auth_hi: usize = auth_lo
+        //@ invariant auth_lo <= auth_hi && auth_hi <= hi
+        //@ decreases hi - auth_hi
+        for auth_hi < hi {
+            let b: u8 = said[auth_hi]
+            if b == 47 || b == 63 || b == 35 {
+                break
+            }
+            auth_hi += 1
+        }
+        if !b21_valid_http_authority(said, auth_lo, auth_hi) {
+            return 255
+        }
+        if has_http {
+            return 1
+        }
+        return 2
+    }
+    // Reject paths (`/`, `\`, `.`) without scheme.
+    if said[lo] == 47 || said[lo] == 92 || said[lo] == 46 {
+        return 255
+    }
+    // Find authority end for schemeless host[:port][/path].
+    var auth_hi: usize = lo
+    //@ invariant lo <= auth_hi && auth_hi <= hi
+    //@ decreases hi - auth_hi
+    for auth_hi < hi {
+        let b: u8 = said[auth_hi]
+        if b == 47 || b == 63 || b == 35 {
+            break
+        }
+        auth_hi += 1
+    }
+    let trimmed: []u8 = said[lo..<hi]
+    // Check if there is a colon inside authority outside `[...]`.
+    var has_colon_outside_brackets: bool = false
+    if said[lo] == 91 {
+        var close: usize = lo + 1
+        //@ invariant lo + 1 <= close && close <= auth_hi
+        //@ decreases auth_hi - close
+        for close < auth_hi && said[close] != 93 {
+            close += 1
+        }
+        if close >= auth_hi {
+            return 255
+        }
+        if !b21_is_valid_ipv6_body_syntax(said, lo + 1, close) {
+            return 255
+        }
+        if close + 1 < auth_hi {
+            if said[close + 1] != 58 || b21_parse_nonzero_port(said, close + 2, auth_hi) == 0 {
+                return 255
+            }
+        }
+    } else {
+        var k: usize = lo
+        //@ invariant lo <= k && k <= auth_hi
+        //@ decreases auth_hi - k
+        for k < auth_hi {
+            if said[k] == 64 {
+                return 255
+            }
+            if said[k] == 58 {
+                has_colon_outside_brackets = true
+                break
+            }
+            k += 1
+        }
+        if has_colon_outside_brackets {
+            if !browser_fence_names_a_port(trimmed) {
+                return 255
+            }
+        } else {
+            if !b21_is_valid_host_chars(said, lo, auth_hi) {
+                return 255
+            }
+        }
+    }
+    if browser_fence_is_loopback_bare_host(trimmed) {
+        return 3
+    }
+    return 4
+}
+
+/// 22. `browser/paths.rs` `Folders::saved` filename validator:
+/// Optionally strips exact `saves_prefix` + `/` (if non-empty) and leading `./` segments, then
+/// requires a single normal filename (`1..=255` bytes, no `/`, `\`, NUL/control, not `.` or `..`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() == 0 ==> !result
+pub fn browser_paths_validate_saved_name(name: []u8, saves_prefix: []u8) bool {
+    let n: usize = name.len()
+    if n == 0 {
+        return false
+    }
+    var pos: usize = 0
+    let plen: usize = saves_prefix.len()
+    if plen > 0 && n > plen && b21_eq_range(name, 0, plen, saves_prefix) {
+        if saves_prefix[plen - 1] == 47 {
+            pos = plen
+        } else if name[plen] == 47 {
+            pos = plen + 1
+        }
+    }
+    // Skip any leading `./` segments without overflowing `pos + 2`.
+    //@ invariant pos <= n
+    //@ decreases n - pos
+    for n - pos >= 2 && name[pos] == 46 && name[pos + 1] == 47 {
+        pos += 2
+    }
+    if pos >= n {
+        return false
+    }
+    let flen: usize = n - pos
+    if flen > 255 {
+        return false
+    }
+    if flen == 1 && name[pos] == 46 {
+        return false
+    }
+    if flen == 2 && name[pos] == 46 && name[pos + 1] == 46 {
+        return false
+    }
+    var i: usize = pos
+    //@ invariant pos <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = name[i]
+        if b == 47 || b == 92 || b21_is_ascii_ctrl(b) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// 23. Bug Fix #9 (`browser/paths.rs` `Folders::upload` `.git` blocker):
+/// Returns `true` if `within` contains a `.git` path component (ASCII case-insensitive) split on
+/// either `/` or `\`, or contains a NUL byte (fail-closed).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures within.len() == 0 ==> !result
+pub fn browser_paths_is_git_component(within: []u8) bool {
+    let n: usize = within.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if within[i] == 0 {
+            return true
+        }
+        if within[i] == 47 || within[i] == 92 {
+            i += 1
+            continue
+        }
+        let seg_start: usize = i
+        //@ invariant seg_start <= i && i <= n
+        //@ decreases n - i
+        for i < n && within[i] != 47 && within[i] != 92 {
+            if within[i] == 0 {
+                return true
+            }
+            i += 1
+        }
+        if b21_eq_range_ci(within, seg_start, i, ".git".bytes()) {
+            return true
+        }
+    }
+    return false
+}
+
+/// 24. `browser/paths.rs` `Folders::copy` checked upload sequence increment:
+/// Returns `copied + 1` if `copied < usize::MAX`, else `0` (exhausted).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures copied == B21_USIZE_MAX ==> result == 0
+//@ ensures copied < B21_USIZE_MAX ==> result == copied + 1
+pub fn browser_paths_next_upload_seq(copied: usize) usize {
+    if copied == B21_USIZE_MAX {
+        return 0
+    }
+    return copied + 1
+}
+
+/// 25. Bug Fix #10 (`browser/left.rs` `end_left_browsers` marker suffix parser & stale-owner check):
+/// Strictly parses `<pid>-<hex8>-<seq>` (ASCII decimal PID `1..=i32::MAX`, no `+` sign, no `/`,
+/// `\`, `..`, or NUL), writes `out_pid[0] = pid`, and returns `true` iff valid AND
+/// `(pid == self_pid || !pid_alive)`. Closes Rust's acceptance of `pid=0`, `+123`, and traversal
+/// suffixes like `0-../../etc`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_pid.len() < 1 ==> !result
+//@ ensures suffix.len() == 0 ==> !result
+//@ ensures result ==> (out_pid.len() >= 1 && out_pid[0] >= 1 && out_pid[0] <= B21_POSIX_PID_MAX && (out_pid[0] == self_pid || !pid_alive))
+pub fn browser_left_is_stale_marker(
+    suffix: []u8,
+    self_pid: u32,
+    pid_alive: bool,
+    out_pid: mut []u32,
+) bool {
+    if out_pid.len() < 1 {
+        return false
+    }
+    out_pid[0] = 0
+    let n: usize = suffix.len()
+    if n < 5 || n > 64 {
+        return false
+    }
+    // Parse strict decimal PID `1..=2147483647` before first `-`.
+    var i: usize = 0
+    if !b21_is_digit(suffix[0]) || suffix[0] == 48 {
+        return false
+    }
+    var pid_acc: u64 = 0
+    //@ invariant i <= n && pid_acc <= 2147483647
+    //@ decreases n - i
+    for i < n && suffix[i] != 45 {
+        if !b21_is_digit(suffix[i]) {
+            return false
+        }
+        let next: u64 = pid_acc * 10 + u64(suffix[i] - 48)
+        if next > u64(B21_POSIX_PID_MAX) {
+            return false
+        }
+        pid_acc = next
+        i += 1
+    }
+    if i == 0 || i >= n || suffix[i] != 45 || pid_acc == 0 {
+        return false
+    }
+    i += 1
+    // Require `<hex>-<seq>` where `<hex>` is 1..=32 ASCII hex digits and `<seq>` is 1..=20 ASCII digits.
+    let hex_start: usize = i
+    //@ invariant hex_start <= i && i <= n
+    //@ decreases n - i
+    for i < n && suffix[i] != 45 {
+        if !b21_is_hex(suffix[i]) {
+            return false
+        }
+        i += 1
+    }
+    let hex_len: usize = i - hex_start
+    if hex_len == 0 || hex_len > 32 || i >= n || suffix[i] != 45 {
+        return false
+    }
+    i += 1
+    let seq_start: usize = i
+    //@ invariant seq_start <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        if !b21_is_digit(suffix[i]) {
+            return false
+        }
+        i += 1
+    }
+    let seq_len: usize = i - seq_start
+    if seq_len == 0 || seq_len > 20 {
+        return false
+    }
+    let pid: u32 = u32(pid_acc)
+    out_pid[0] = pid
+    return pid == self_pid || !pid_alive
+}
+
+/// 26. Bug Fix #11 (`browser/node.rs` `new_enough` + `ask` Node.js semver parser):
+/// Trims ASCII whitespace, strips at most ONE optional `v`/`V`, requires strict `MAJOR.MINOR.PATCH`
+/// ASCII digits (optional `-prerelease` / `+build` printable suffix), writes `out_major[0]`, and
+/// checks `major >= 20`. Fixes Rust's multi-`v` strip (`vvvv20`), `+20` sign, and `20.garbage`.
+/// Returns: `0=Ok(>=20)`, `1=OldNode(<20)`, `2=Invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures out_major.len() < 1 ==> result == 2
+//@ ensures result == 0 ==> (out_major.len() >= 1 && out_major[0] >= B21_BROWSER_OLDEST_NODE)
+//@ ensures result == 1 ==> (out_major.len() >= 1 && out_major[0] < B21_BROWSER_OLDEST_NODE)
+pub fn browser_node_version_check(raw: []u8, out_major: mut []u32) u8 {
+    if out_major.len() < 1 {
+        return 2
+    }
+    out_major[0] = 0
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b21_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b21_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if lo >= hi {
+        return 2
+    }
+    var i: usize = lo
+    if raw[i] == 118 || raw[i] == 86 {
+        i += 1
+    }
+    if i >= hi || !b21_is_digit(raw[i]) {
+        return 2
+    }
+    // Parse MAJOR.
+    let maj_start: usize = i
+    var maj: u64 = 0
+    //@ invariant maj_start <= i && i <= hi && maj <= 4294967295
+    //@ decreases hi - i
+    for i < hi && raw[i] != 46 {
+        if !b21_is_digit(raw[i]) {
+            return 2
+        }
+        let next: u64 = maj * 10 + u64(raw[i] - 48)
+        if next > 4294967295 {
+            return 2
+        }
+        maj = next
+        i += 1
+    }
+    if i == maj_start || (i - maj_start > 1 && raw[maj_start] == 48) || i >= hi || raw[i] != 46 {
+        return 2
+    }
+    i += 1
+    // Parse MINOR (1+ digits, no leading zero if >1).
+    let min_start: usize = i
+    //@ invariant min_start <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi && raw[i] != 46 {
+        if !b21_is_digit(raw[i]) {
+            return 2
+        }
+        i += 1
+    }
+    if i == min_start || (i - min_start > 1 && raw[min_start] == 48) || i >= hi || raw[i] != 46 {
+        return 2
+    }
+    i += 1
+    // Parse PATCH (1+ digits up to end or `-`/`+`).
+    let pat_start: usize = i
+    //@ invariant pat_start <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi && raw[i] != 45 && raw[i] != 43 {
+        if !b21_is_digit(raw[i]) {
+            return 2
+        }
+        i += 1
+    }
+    if i == pat_start || (i - pat_start > 1 && raw[pat_start] == 48) {
+        return 2
+    }
+    // Optional prerelease/build suffix: must be non-empty safe ASCII `[A-Za-z0-9.+-]`.
+    if i < hi {
+        i += 1
+        if i == hi {
+            return 2
+        }
+        //@ invariant i <= hi
+        //@ decreases hi - i
+        for i < hi {
+            let b: u8 = raw[i]
+            if !b21_is_alnum(b) && b != 46 && b != 45 && b != 43 {
+                return 2
+            }
+            i += 1
+        }
+    }
+    let maj32: u32 = u32(maj)
+    out_major[0] = maj32
+    if maj32 >= B21_BROWSER_OLDEST_NODE {
+        return 0
+    }
+    return 1
+}
+
+/// 27. `browser/places.rs` `script_of` package.json matcher:
+///   `0=Ok` (`@playwright/mcp` == `0.0.82`), `1=OtherVersion`, `2=MissingPackage`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (name.len() == 0 || version.len() == 0) ==> result == 2
+pub fn browser_places_package_match(name: []u8, version: []u8) u8 {
+    if !b21_eq_bytes(name, "@playwright/mcp".bytes()) || version.len() == 0 {
+        return 2
+    }
+    if b21_eq_bytes(version, "0.0.82".bytes()) {
+        return 0
+    }
+    return 1
+}
+
+/// 28. `browser/relay.rs` `PASSED_ON` exact 6-variable relay environment allowlist.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures name.len() == 0 ==> !result
+pub fn browser_relay_env_allowed(name: []u8) bool {
+    if b21_eq_bytes(name, "PATH".bytes()) {
+        return true
+    }
+    if b21_eq_bytes(name, "HOME".bytes()) {
+        return true
+    }
+    if b21_eq_bytes(name, "USER".bytes()) {
+        return true
+    }
+    if b21_eq_bytes(name, "LANG".bytes()) {
+        return true
+    }
+    if b21_eq_bytes(name, "LC_ALL".bytes()) {
+        return true
+    }
+    if b21_eq_bytes(name, "LC_CTYPE".bytes()) {
+        return true
+    }
+    return false
+}
+
+/// 29. `browser/relay.rs` `browser_relay_asked` argv gate:
+///   `0=NotRelay` (`argc < 2 || arg1 != "browser-relay"`),
+///   `1=ValidRelay` (`arg1 == "browser-relay" && argc >= 6`: prog, relay, temp, saves, work, server),
+///   `2=MissingRelayArgs` (`arg1 == "browser-relay" && argc < 6`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures argc < 2 ==> result == 0
+pub fn browser_relay_args_mode(argc: usize, arg1: []u8) u8 {
+    if argc < 2 || !b21_eq_bytes(arg1, "browser-relay".bytes()) {
+        return 0
+    }
+    if argc < 6 {
+        return 2
+    }
+    return 1
+}
+
+/// 30. `browser/spec.rs` `names_saves_of_browser`:
+/// Scans `text` for `/browser/<uuid-36>` where `<uuid-36>` matches `8-4-4-4-12` ASCII hex + `-`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures text.len() < 45 ==> !result
+pub fn browser_spec_names_saves_of_browser(text: []u8) bool {
+    let n: usize = text.len()
+    // `/browser/` is 9 bytes + 36-byte UUID = 45 bytes minimum.
+    if n < 45 {
+        return false
+    }
+    let limit: usize = n - 45 + 1
+    var i: usize = 0
+    //@ invariant i <= limit
+    //@ decreases limit - i
+    for i < limit {
+        if b21_eq_range(text, i, i + 9, "/browser/".bytes()) {
+            let base: usize = i + 9
+            var ok: bool = true
+            var k: usize = 0
+            //@ invariant k <= 36
+            //@ decreases 36 - k
+            for k < 36 {
+                let b: u8 = text[base + k]
+                if k == 8 || k == 13 || k == 18 || k == 23 {
+                    if b != 45 {
+                        ok = false
+                        break
+                    }
+                } else {
+                    if !b21_is_hex(b) {
+                        ok = false
+                        break
+                    }
+                }
+                k += 1
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+/// 31. `browser/spec.rs` `BrowserLack::told` remediation category:
+///   `lack_tag`: `0=Package`, `1=OtherVersion`, `2=Node`, `3=OldNode`, `4=Chrome`.
+///   Returns: `1=NpmInstallCommand`, `2=InstallNode`, `3=InstallChrome`, `255=Invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures lack_tag <= 1 ==> result == 1
+//@ ensures (lack_tag == 2 || lack_tag == 3) ==> result == 2
+//@ ensures lack_tag == 4 ==> result == 3
+//@ ensures lack_tag > 4 ==> result == 255
+pub fn browser_spec_lack_remediation(lack_tag: u8) u8 {
+    if lack_tag == 0 || lack_tag == 1 {
+        return 1
+    }
+    if lack_tag == 2 || lack_tag == 3 {
+        return 2
+    }
+    if lack_tag == 4 {
+        return 3
+    }
+    return 255
+}
+
+/// 32. `browser/module.rs` `BrowserCapabilityProvider::evaluate` / `status_for_turn`:
+///   `0=Disabled(Closed)`, `1=UnsupportedByProvider(NotTaken)`, `2=Unavailable(Lacking)`, `3=Ready`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures !group_allowed ==> result == 0
+//@ ensures (group_allowed && has_driver && !takes_browser) ==> result == 1
+//@ ensures (group_allowed && (!has_driver || takes_browser) && lacks_count > 0) ==> result == 2
+//@ ensures (group_allowed && (!has_driver || takes_browser) && lacks_count == 0) ==> result == 3
+pub fn browser_spec_eval_status(
+    group_allowed: bool,
+    has_driver: bool,
+    takes_browser: bool,
+    lacks_count: usize,
+) u8 {
+    if !group_allowed {
+        return 0
+    }
+    if has_driver && !takes_browser {
+        return 1
+    }
+    if lacks_count > 0 {
+        return 2
+    }
+    return 3
+}
+
+/// 33. `browser/module.rs` `sweep_saves`: 7-day (`604_800_000` ms) screenshot expiry predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures now_ms <= B21_BROWSER_KEPT_MS ==> !result
+//@ ensures now_ms > B21_BROWSER_KEPT_MS ==> (result <==> modified_ms < now_ms - B21_BROWSER_KEPT_MS)
+pub fn browser_module_is_save_expired(now_ms: u64, modified_ms: u64) bool {
+    if now_ms <= B21_BROWSER_KEPT_MS {
+        return false
+    }
+    let cutoff: u64 = now_ms - B21_BROWSER_KEPT_MS
+    return modified_ms < cutoff
+}
+
+/// 34. `browser/typed.rs` `tool_of_browser` + sensitive typing tool dispatcher:
+/// Parses exact `mcp__agentsquarters-browser__<tool>`:
+///   `0=NonBrowser`, `1=browser_type`, `2=browser_handle_dialog`, `3=browser_press_key`,
+///   `4=browser_drop`, `5=browser_fill_form`, `6=OtherBrowserTool`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures full_name.len() < 30 ==> result == 0
+pub fn browser_typed_parse_tool(full_name: []u8) u8 {
+    let prefix: []u8 = "mcp__agentsquarters-browser__".bytes()
+    let plen: usize = prefix.len()
+    if full_name.len() <= plen {
+        return 0
+    }
+    if !b21_eq_range(full_name, 0, plen, prefix) {
+        return 0
+    }
+    let hi: usize = full_name.len()
+    if b21_eq_range(full_name, plen, hi, "browser_type".bytes()) {
+        return 1
+    }
+    if b21_eq_range(full_name, plen, hi, "browser_handle_dialog".bytes()) {
+        return 2
+    }
+    if b21_eq_range(full_name, plen, hi, "browser_press_key".bytes()) {
+        return 3
+    }
+    if b21_eq_range(full_name, plen, hi, "browser_drop".bytes()) {
+        return 4
+    }
+    if b21_eq_range(full_name, plen, hi, "browser_fill_form".bytes()) {
+        return 5
+    }
+    return 6
+}
+
+/// 35. Bug Fix #12 (`browser/typed.rs` `types_a_letter` case-insensitive `Shift+` + UTF-8 check):
+/// Detects keys that type a single character (`a`, `é`, `Shift+A`, `shift+a`, `SHIFT+!`), while
+/// leaving control/navigation keys (`Enter`, `Control+a`) untouched. Fixes Rust's case-sensitive
+/// `strip_prefix("Shift+")` bypass that leaked `shift+a` keystrokes into history.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures key.len() == 0 ==> !result
+pub fn browser_typed_key_is_letter(key: []u8) bool {
+    let n: usize = key.len()
+    if n == 0 {
+        return false
+    }
+    var pos: usize = 0
+    if b21_starts_with_range_ci(key, 0, n, "shift+".bytes()) {
+        pos = 6
+    }
+    if pos >= n {
+        return false
+    }
+    let w: usize = b21_utf8_char_width(key, pos)
+    return w > 0 && pos + w == n
+}
+
+/// 36. Bug Fix #13 (`browser/typed.rs` `says` + `of_hex` percent/`+` secret matcher):
+/// Matches `typed` against a prefix of `text` allowing literal byte match, `+` matching space,
+/// or strict RFC 3986 `%XX` (`[0-9A-Fa-f]{2}`) hex match. Fixes Rust's infinite loop when
+/// `typed` is empty (`Some(0)`) and `of_hex`'s `u8::from_str_radix("+a", 16)` bug.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_len.len() < 1 || typed.len() == 0 || text.len() == 0) ==> !result
+//@ ensures result ==> (out_len.len() >= 1 && out_len[0] >= typed.len() && out_len[0] <= text.len())
+pub fn browser_typed_match_percent_prefix(text: []u8, typed: []u8, out_len: mut []usize) bool {
+    if out_len.len() < 1 {
+        return false
+    }
+    out_len[0] = 0
+    let m: usize = typed.len()
+    let n: usize = text.len()
+    if m == 0 || n == 0 {
+        return false
+    }
+    var ti: usize = 0
+    var at: usize = 0
+    //@ invariant ti <= m && at <= n && at >= ti
+    //@ decreases m - ti
+    for ti < m {
+        if at >= n {
+            return false
+        }
+        let here: u8 = text[at]
+        let want: u8 = typed[ti]
+        var matched_pct: bool = false
+        if here == 37 && n - at >= 3 {
+            let h0: u8 = text[at + 1]
+            let h1: u8 = text[at + 2]
+            if b21_is_hex(h0) && b21_is_hex(h1) {
+                let decoded: u8 = b21_hex_val(h0) * 16 + b21_hex_val(h1)
+                if decoded == want {
+                    at += 3
+                    matched_pct = true
+                }
+            }
+        }
+        if !matched_pct {
+            if here == want || (here == 43 && want == 32) {
+                at += 1
+            } else {
+                return false
+            }
+        }
+        ti += 1
+    }
+    out_len[0] = at
+    return true
+}
+
+/// 37. `browser/typed.rs` `without_code_that_types`: returns `true` iff `code` references any of
+/// the 5 browser typing tools (`browser_type`, `browser_handle_dialog`, `browser_press_key`,
+/// `browser_drop`, `browser_fill_form`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures code.len() < 12 ==> !result
+pub fn browser_typed_code_has_typing_tool(code: []u8) bool {
+    if code.len() < 12 {
+        return false
+    }
+    if b21_contains_bytes(code, "browser_type".bytes()) {
+        return true
+    }
+    if b21_contains_bytes(code, "browser_drop".bytes()) {
+        return true
+    }
+    if b21_contains_bytes(code, "browser_fill_form".bytes()) {
+        return true
+    }
+    if b21_contains_bytes(code, "browser_press_key".bytes()) {
+        return true
+    }
+    if b21_contains_bytes(code, "browser_handle_dialog".bytes()) {
+        return true
+    }
+    return false
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// PART C: crates/voice-driver-api/src/ (18 exported functions)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// 38. `voice-driver-api/billing.rs` `BillingQuality::validate`:
+///   `0=Exact`, `1=BoundedUpper(p1 > 0 finite)`, `2=ConservativeReservation(p1,p2 > 0 finite)`,
+///   `3=Estimate`, `4=Unknown`, `>4=Invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 4 ==> !result
+//@ ensures (kind_tag == 0 || kind_tag == 3 || kind_tag == 4) ==> result
+//@ ensures kind_tag == 1 ==> (result <==> (p1.is_finite() && p1 > 0.0))
+//@ ensures kind_tag == 2 ==> (result <==> (p1.is_finite() && p1 > 0.0 && p2.is_finite() && p2 > 0.0))
+pub fn voice_billing_validate_quality(kind_tag: u8, p1: f64, p2: f64) bool {
+    if kind_tag == 0 || kind_tag == 3 || kind_tag == 4 {
+        return true
+    }
+    if kind_tag == 1 {
+        return b21_f64_is_finite(p1) && p1 > 0.0
+    }
+    if kind_tag == 2 {
+        return b21_f64_is_finite(p1) && p1 > 0.0 && b21_f64_is_finite(p2) && p2 > 0.0
+    }
+    return false
+}
+
+/// 39. `voice-driver-api/billing.rs` `BillingQuality::supports_strict_cap`:
+/// Returns `true` iff `kind_tag` is `Exact(0)`, `BoundedUpper(1)`, or `ConservativeReservation(2)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> kind_tag <= 2
+pub fn voice_billing_supports_strict_cap(kind_tag: u8) bool {
+    return kind_tag <= 2
+}
+
+/// 40. Bug Fix #14 (`voice-driver-api/billing.rs` `BillingQuality::initial_reservation_usd`):
+/// Exact zero-`f64` conservative pre-admission reservation in micro-dollars (`1 USD = 1_000_000`)
+/// using `stop_buffer_ms` (`1 min = 60_000 ms`), returning `0` for `None` (invalid/overflow/unbounded).
+/// Eliminates Rust's unvalidated `BoundedUpper` `NaN`/`<= 0` passthrough, `ConservativeReservation`
+/// `f64::NAN.max(turn) == turn` bypass, and binary float rounding drift (uses conservative ceiling
+/// division so fractional micro-dollars never under-reserve).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures stop_buffer_ms == 0 ==> result == 0
+//@ ensures kind_tag >= 3 ==> result == 0
+//@ ensures (kind_tag == 0 && stop_buffer_ms > 0) ==> result == 10000
+//@ ensures (kind_tag == 1 && stop_buffer_ms > 0) ==> result == p1_micros
+//@ ensures (kind_tag == 2 && (p1_micros == 0 || p2_micros == 0)) ==> result == 0
+//@ ensures (kind_tag == 2 && result > 0) ==> result >= p2_micros
+pub fn voice_billing_initial_reservation_micros(
+    kind_tag: u8,
+    p1_micros: u64,
+    p2_micros: u64,
+    stop_buffer_ms: u64,
+) u64 {
+    if stop_buffer_ms == 0 {
+        return 0
+    }
+    if kind_tag == 0 {
+        return 10000
+    }
+    if kind_tag == 1 {
+        return p1_micros
+    }
+    if kind_tag == 2 {
+        if p1_micros == 0 || p2_micros == 0 {
+            return 0
+        }
+        let whole_mins: u64 = stop_buffer_ms / 60000
+        let rem_ms: u64 = stop_buffer_ms % 60000
+        var part1: u64 = 0
+        if whole_mins > 0 {
+            if p1_micros > B21_U64_MAX / whole_mins {
+                return 0
+            }
+            part1 = p1_micros * whole_mins
+        }
+        let p_q: u64 = p1_micros / 60000
+        let p_r: u64 = p1_micros % 60000
+        var part2: u64 = 0
+        if rem_ms > 0 {
+            if p_q > B21_U64_MAX / rem_ms {
+                return 0
+            }
+            let hi_term: u64 = p_q * rem_ms
+            let lo_prod: u64 = p_r * rem_ms
+            let lo_q: u64 = lo_prod / 60000
+            var lo_ceil: u64 = lo_q
+            if lo_prod % 60000 != 0 {
+                lo_ceil += 1
+            }
+            if hi_term > B21_U64_MAX - lo_ceil {
+                return 0
+            }
+            part2 = hi_term + lo_ceil
+        }
+        if part1 > B21_U64_MAX - part2 {
+            return 0
+        }
+        let scaled: u64 = part1 + part2
+        if scaled > p2_micros {
+            return scaled
+        }
+        return p2_micros
+    }
+    return 0
+}
+
+/// 41. `voice-driver-api/billing.rs` `DriverBilling::validate`:
+/// `FreeLocal` (`!is_paid`) is valid; `Paid` requires non-empty printable `pricing_version`
+/// (`<= 64` bytes) and valid `BillingQuality`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !is_paid ==> result
+//@ ensures (is_paid && (pricing_version.len() == 0 || pricing_version.len() > 64)) ==> !result
+pub fn voice_billing_validate_driver(
+    is_paid: bool,
+    quality_tag: u8,
+    p1: f64,
+    p2: f64,
+    pricing_version: []u8,
+) bool {
+    if !is_paid {
+        return true
+    }
+    if pricing_version.len() > 64 || !b21_non_ws_strict_printable(pricing_version) {
+        return false
+    }
+    return voice_billing_validate_quality(quality_tag, p1, p2)
+}
+
+/// 42. Bug Fix #15 (`voice-driver-api/billing.rs` `VoiceUsageReport::validate`):
+/// Validates `provider_id` (`is_valid_identifier && len <= 32`), `model_id` (`1..=128` printable),
+/// `report_pricing_ver` (`1..=64` printable, matching `billing_pricing_ver` when `is_paid`),
+/// closed `meas_quality_tag` (`0=Exact`, `1=BoundedUpper`, `2=Estimate`, `3=Unknown`) and
+/// `mode_tag` (`0=Cumulative`, `1=Delta`), finite `cost_usd >= 0.0`, `FreeLocal => cost == 0`,
+/// and both `Exact` and `BoundedUpper` requiring `has_cost`.
+/// Coordination note: AQ's `crates/voice/tests/voice_budget_and_migrations.rs:358` fixture uses
+/// stale `"v1"` against `"2026-12-01"` and must be aligned when Batch Kova-21 is wired into AQ.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (meas_quality_tag > 3 || mode_tag > 1) ==> !result
+//@ ensures (provider_id.len() == 0 || model_id.len() == 0 || report_pricing_ver.len() == 0) ==> !result
+//@ ensures ((meas_quality_tag == 0 || meas_quality_tag == 1) && !has_cost) ==> !result
+//@ ensures (has_cost && (!cost_usd.is_finite() || cost_usd < 0.0)) ==> !result
+//@ ensures (!is_paid && has_cost && cost_usd > 0.0) ==> !result
+pub fn voice_billing_validate_usage_report(
+    provider_id: []u8,
+    model_id: []u8,
+    report_pricing_ver: []u8,
+    is_paid: bool,
+    quality_tag: u8,
+    p1: f64,
+    p2: f64,
+    billing_pricing_ver: []u8,
+    meas_quality_tag: u8,
+    mode_tag: u8,
+    has_cost: bool,
+    cost_usd: f64,
+) bool {
+    if meas_quality_tag > 3 || mode_tag > 1 {
+        return false
+    }
+    if (
+        provider_id.len() > B21_VOICE_MAX_PROVIDER_ID_LEN
+        || !voice_descriptor_is_valid_identifier(provider_id)
+    ) {
+        return false
+    }
+    if model_id.len() > B21_VOICE_MAX_MODEL_ID_LEN || !b21_non_ws_strict_printable(model_id) {
+        return false
+    }
+    if report_pricing_ver.len() > 64 || !b21_non_ws_strict_printable(report_pricing_ver) {
+        return false
+    }
+    if !voice_billing_validate_driver(is_paid, quality_tag, p1, p2, billing_pricing_ver) {
+        return false
+    }
+    if is_paid && !b21_eq_bytes(report_pricing_ver, billing_pricing_ver) {
+        return false
+    }
+    if has_cost {
+        if !b21_f64_is_finite(cost_usd) || cost_usd < 0.0 {
+            return false
+        }
+        if !is_paid && cost_usd > 0.0 {
+            return false
+        }
+    } else {
+        if meas_quality_tag == 0 || meas_quality_tag == 1 {
+            return false
+        }
+    }
+    return true
+}
+
+/// 43. `voice-driver-api/capabilities.rs` `VoiceMediaConfig::is_valid`:
+/// `format_tag == 0 (Pcm16Le)`, `8_000 <= sample_rate_hz <= 96_000`, `1 <= channels <= 2`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (format_tag == 0 && sample_rate_hz >= B21_VOICE_MIN_SAMPLE_RATE && sample_rate_hz <= B21_VOICE_MAX_SAMPLE_RATE && channels >= 1 && channels <= 2)
+pub fn voice_media_config_is_valid(format_tag: u8, sample_rate_hz: u32, channels: u8) bool {
+    return (
+        format_tag == 0
+        && sample_rate_hz >= B21_VOICE_MIN_SAMPLE_RATE
+        && sample_rate_hz <= B21_VOICE_MAX_SAMPLE_RATE
+        && channels >= 1
+        && channels <= 2
+    )
+}
+
+/// 44. `voice-driver-api/capabilities.rs` `VoiceMediaConfig::bytes_per_frame`:
+/// Returns `2 * channels` (`2` or `4`) for valid `Pcm16Le` & `channels in 1..=2`, else `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (format_tag == 0 && channels == 1) ==> result == 2
+//@ ensures (format_tag == 0 && channels == 2) ==> result == 4
+//@ ensures (format_tag != 0 || channels == 0 || channels > 2) ==> result == 0
+pub fn voice_media_bytes_per_frame(format_tag: u8, channels: u8) usize {
+    if format_tag != 0 || channels < 1 || channels > 2 {
+        return 0
+    }
+    return 2 * usize(channels)
+}
+
+/// 45. `voice-driver-api/capabilities.rs` `VoiceMediaConfig::bytes_per_ms`:
+/// Returns `(sample_rate_hz * 2 * channels) / 1000` (`>= 16`) for valid media config, else `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !voice_media_config_is_valid(format_tag, sample_rate_hz, channels) ==> result == 0
+//@ ensures voice_media_config_is_valid(format_tag, sample_rate_hz, channels) ==> (result >= 16 && result <= 384)
+pub fn voice_media_bytes_per_ms(format_tag: u8, sample_rate_hz: u32, channels: u8) usize {
+    if !voice_media_config_is_valid(format_tag, sample_rate_hz, channels) {
+        return 0
+    }
+    let bpf: usize = 2 * usize(channels)
+    return (usize(sample_rate_hz) * bpf) / 1000
+}
+
+/// 46. Bug Fix #16 (`voice-driver-api/capabilities.rs` exact PCM byte-to-ms duration):
+/// Overflow-safe exact calculation `(byte_len * 1000) / bytes_per_sec` via quotient/remainder
+/// decomposition, eliminating the 44.1 kHz / 22.05 kHz truncation drift of `bytes / bytes_per_ms()`.
+/// Returns `0` on invalid config; saturates to `u64::MAX` only if duration exceeds `u64::MAX` ms.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !voice_media_config_is_valid(format_tag, sample_rate_hz, channels) ==> result == 0
+//@ ensures byte_len == 0 ==> result == 0
+pub fn voice_media_duration_ms(
+    byte_len: u64,
+    format_tag: u8,
+    sample_rate_hz: u32,
+    channels: u8,
+) u64 {
+    if !voice_media_config_is_valid(format_tag, sample_rate_hz, channels) || byte_len == 0 {
+        return 0
+    }
+    let bps: u64 = u64(sample_rate_hz) * u64(channels) * 2
+    let whole_secs: u64 = byte_len / bps
+    let rem_bytes: u64 = byte_len % bps
+    let frac_ms: u64 = (rem_bytes * 1000) / bps
+    let max_secs: u64 = B21_U64_MAX / 1000
+    if whole_secs > max_secs {
+        return B21_U64_MAX
+    }
+    let base_ms: u64 = whole_secs * 1000
+    if frac_ms > B21_U64_MAX - base_ms {
+        return B21_U64_MAX
+    }
+    return base_ms + frac_ms
+}
+
+/// 47. `voice-driver-api/capabilities.rs` `VoiceCapabilities::validate`:
+/// Validates closed enum tags (`topology <= 1`, `turn_end <= 1`, `transcript_mode <= 2`) and
+/// non-empty all-valid input/output media lists.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (topology_tag <= 1 && turn_end_tag <= 1 && transcript_mode_tag <= 2 && input_count > 0 && all_inputs_valid && output_count > 0 && all_outputs_valid)
+pub fn voice_capabilities_validate(
+    topology_tag: u8,
+    turn_end_tag: u8,
+    transcript_mode_tag: u8,
+    input_count: usize,
+    all_inputs_valid: bool,
+    output_count: usize,
+    all_outputs_valid: bool,
+) bool {
+    return (
+        topology_tag <= 1
+        && turn_end_tag <= 1
+        && transcript_mode_tag <= 2
+        && input_count > 0
+        && all_inputs_valid
+        && output_count > 0
+        && all_outputs_valid
+    )
+}
+
+/// 48. `voice-driver-api/descriptor.rs` `is_valid_identifier`: `^[a-z][a-z0-9_-]{0,63}$`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (id.len() == 0 || id.len() > B21_VOICE_MAX_ID_LEN) ==> !result
+pub fn voice_descriptor_is_valid_identifier(id: []u8) bool {
+    let n: usize = id.len()
+    if n == 0 || n > B21_VOICE_MAX_ID_LEN {
+        return false
+    }
+    if !b21_is_lower(id[0]) {
+        return false
+    }
+    var i: usize = 1
+    //@ invariant 1 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = id[i]
+        if !b21_is_lower(b) && !b21_is_digit(b) && b != 95 && b != 45 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// 49. `voice-driver-api/descriptor.rs` `is_valid_secret_slot_name`: `^[A-Z][A-Z0-9_]{1,63}$`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (name.len() < 2 || name.len() > B21_VOICE_MAX_ID_LEN) ==> !result
+pub fn voice_descriptor_is_valid_secret_slot(name: []u8) bool {
+    let n: usize = name.len()
+    if n < 2 || n > B21_VOICE_MAX_ID_LEN {
+        return false
+    }
+    if !b21_is_upper(name[0]) {
+        return false
+    }
+    var i: usize = 1
+    //@ invariant 1 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = name[i]
+        if !b21_is_upper(b) && !b21_is_digit(b) && b != 95 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// 50. `voice-driver-api/descriptor.rs` `VoiceLocality` parser:
+///   `0="local_only"`, `1="hybrid"`, `2="cloud"`, `255=invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2 || result == 255
+//@ ensures raw.len() == 0 ==> result == 255
+pub fn voice_descriptor_parse_locality(raw: []u8) u8 {
+    if b21_eq_bytes(raw, "local_only".bytes()) {
+        return 0
+    }
+    if b21_eq_bytes(raw, "hybrid".bytes()) {
+        return 1
+    }
+    if b21_eq_bytes(raw, "cloud".bytes()) {
+        return 2
+    }
+    return 255
+}
+
+/// 51. `voice-driver-api/descriptor.rs` `ProviderOptionKind::validate_schema`:
+///   `0=Bool`, `1=IntRange(min<=max)`, `2=Text(1..=512)`,
+///   `3=OneOf(1..=32 unique non-empty)`, `4=StringList(max_items 1..=16, max_chars 1..=128)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 4 ==> !result
+//@ ensures kind_tag == 0 ==> result
+//@ ensures kind_tag == 1 ==> (result <==> int_min <= int_max)
+//@ ensures kind_tag == 2 ==> (result <==> (max_chars >= 1 && max_chars <= 512))
+//@ ensures kind_tag == 3 ==> (result <==> (choices_count >= 1 && choices_count <= 32 && choices_unique_nonempty))
+//@ ensures kind_tag == 4 ==> (result <==> (max_items >= 1 && max_items <= 16 && max_chars >= 1 && max_chars <= 128))
+pub fn voice_descriptor_validate_option_schema(
+    kind_tag: u8,
+    int_min: i64,
+    int_max: i64,
+    max_chars: usize,
+    choices_count: usize,
+    choices_unique_nonempty: bool,
+    max_items: usize,
+) bool {
+    if kind_tag == 0 {
+        return true
+    }
+    if kind_tag == 1 {
+        return int_min <= int_max
+    }
+    if kind_tag == 2 {
+        return max_chars >= 1 && max_chars <= 512
+    }
+    if kind_tag == 3 {
+        return choices_count >= 1 && choices_count <= 32 && choices_unique_nonempty
+    }
+    if kind_tag == 4 {
+        return max_items >= 1 && max_items <= 16 && max_chars >= 1 && max_chars <= 128
+    }
+    return false
+}
+
+/// 52. `voice-driver-api/descriptor.rs` `ProviderOptionKind::IntRange` value check (enforces `min <= max`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (min_val <= max_val && val >= min_val && val <= max_val)
+pub fn voice_descriptor_validate_option_int(min_val: i64, max_val: i64, val: i64) bool {
+    return min_val <= max_val && val >= min_val && val <= max_val
+}
+
+/// 53. `voice-driver-api/descriptor.rs` `ProviderOptionKind::Text` value check:
+/// Enforces schema bound `1 <= max_chars <= 512`, strict RFC 3629 UTF-8, and scalar count `<= max_chars`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (max_chars == 0 || max_chars > 512) ==> !result
+//@ ensures (max_chars >= 1 && max_chars <= 512 && text.len() == 0) ==> result
+pub fn voice_descriptor_validate_option_text(max_chars: usize, text: []u8) bool {
+    if max_chars == 0 || max_chars > 512 {
+        return false
+    }
+    let n: usize = text.len()
+    var pos: usize = 0
+    var chars: usize = 0
+    //@ invariant pos <= n && chars <= max_chars
+    //@ decreases n - pos
+    for pos < n {
+        let w: usize = b21_utf8_char_width(text, pos)
+        if w == 0 {
+            return false
+        }
+        if chars >= max_chars {
+            return false
+        }
+        chars += 1
+        pos += w
+    }
+    return true
+}
+
+/// 54. Bug Fix #17 (`voice-driver-api/descriptor.rs` locality/recipient/billing rules, B6):
+/// Enforces `LocalOnly(0)` => `recipients_count == 0`, and `Hybrid(1)`/`Cloud(2)` =>
+/// `recipients_count >= 1 && all_recipients_nonempty && !is_free_local_billing`.
+/// Fixes Rust's acceptance of whitespace-only `data_recipients` entries on Cloud/Hybrid drivers.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures locality_tag > 2 ==> !result
+//@ ensures locality_tag == 0 ==> (result <==> recipients_count == 0)
+//@ ensures (locality_tag == 1 || locality_tag == 2) ==> (result <==> (recipients_count > 0 && all_recipients_nonempty && !is_free_local_billing))
+pub fn voice_descriptor_validate_locality_rules(
+    locality_tag: u8,
+    recipients_count: usize,
+    all_recipients_nonempty: bool,
+    is_free_local_billing: bool,
+) bool {
+    if locality_tag == 0 {
+        return recipients_count == 0
+    }
+    if locality_tag == 1 || locality_tag == 2 {
+        return recipients_count > 0 && all_recipients_nonempty && !is_free_local_billing
+    }
+    return false
+}
+
+/// 55. `voice-driver-api/descriptor.rs` `VoiceDriverDescriptor::validate` header bounds:
+/// `is_valid_identifier(provider_id) && len <= 32`, non-empty `display_name` & `retention_policy`,
+/// `models_count >= 1`, `options_count <= 16`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (provider_id.len() == 0 || provider_id.len() > B21_VOICE_MAX_PROVIDER_ID_LEN) ==> !result
+//@ ensures (models_count == 0 || options_count > B21_VOICE_MAX_OPTIONS) ==> !result
+pub fn voice_descriptor_validate_header(
+    provider_id: []u8,
+    display_name: []u8,
+    retention_policy: []u8,
+    models_count: usize,
+    options_count: usize,
+) bool {
+    if (
+        provider_id.len() > B21_VOICE_MAX_PROVIDER_ID_LEN
+        || !voice_descriptor_is_valid_identifier(provider_id)
+    ) {
+        return false
+    }
+    if models_count == 0 || options_count > B21_VOICE_MAX_OPTIONS {
+        return false
+    }
+    return b21_has_non_ws_no_ctrl(display_name) && b21_has_non_ws_no_ctrl(retention_policy)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// PART D: crates/voice-gemini/src/ (18 exported functions)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// 56. Bug Fix #18 (`voice-gemini/pricing.rs` `lookup_rates` model tier matcher):
+/// Trims ASCII whitespace, strips optional `"models/"` prefix ASCII CASE-INSENSITIVELY, and
+/// matches `"gemini-live-1"` ASCII case-insensitively (`1=GeminiLive1`, `0=Unknown`).
+/// Fixes Rust's case-sensitive `.strip_prefix("models/")` before `.to_ascii_lowercase()`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+//@ ensures model_id.len() == 0 ==> result == 0
+pub fn voice_gemini_lookup_model_tier(model_id: []u8) u8 {
+    let n: usize = model_id.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b21_is_ascii_ws(model_id[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b21_is_ascii_ws(model_id[hi - 1]) {
+        hi -= 1
+    }
+    if b21_starts_with_range_ci(model_id, lo, hi, "models/".bytes()) {
+        lo += 7
+    }
+    if b21_eq_range_ci(model_id, lo, hi, "gemini-live-1".bytes()) {
+        return 1
+    }
+    return 0
+}
+
+/// Helper: saturating `u64` addition.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a <= B21_U64_MAX - b ==> result == a + b
+//@ ensures a > B21_U64_MAX - b ==> result == B21_U64_MAX
+fn b21_sat_add_u64(a: u64, b: u64) u64 {
+    if a > B21_U64_MAX - b {
+        return B21_U64_MAX
+    }
+    return a + b
+}
+
+/// 57. `voice-gemini/pricing.rs` `GeminiTokenBreakdown::total_tokens`:
+/// Overflow-free saturating sum of all 5 token modalities.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= audio_in && result >= audio_out && result >= text_in && result >= text_out && result >= reasoning
+pub fn voice_gemini_total_tokens(
+    audio_in: u64,
+    audio_out: u64,
+    text_in: u64,
+    text_out: u64,
+    reasoning: u64,
+) u64 {
+    var total: u64 = b21_sat_add_u64(audio_in, audio_out)
+    total = b21_sat_add_u64(total, text_in)
+    total = b21_sat_add_u64(total, text_out)
+    total = b21_sat_add_u64(total, reasoning)
+    return total
+}
+
+/// 58. Bug Fix #19 (`voice-gemini/pricing.rs` exact integer nanodollar 4-rate cost):
+/// Computes exact cost in nanodollars (`1 USD = 1_000_000_000 nUSD`) for `model_tier == 1`
+/// (`gemini-live-1`: audio_in=3000, audio_out=12000, text_in=500, text_out+reasoning=2000 nUSD/tok)
+/// with overflow checking (zero `f64` precision loss above `2^53` and zero negative/NaN rate risk).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_nanos.len() < 1 || model_tier != 1) ==> !result
+pub fn voice_gemini_cost_nanodollars(
+    model_tier: u8,
+    audio_in: u64,
+    audio_out: u64,
+    text_in: u64,
+    text_out: u64,
+    reasoning: u64,
+    out_nanos: mut []u64,
+) bool {
+    if out_nanos.len() < 1 {
+        return false
+    }
+    out_nanos[0] = 0
+    if model_tier != 1 {
+        return false
+    }
+    if text_out > B21_U64_MAX - reasoning {
+        return false
+    }
+    let text_and_think: u64 = text_out + reasoning
+    if (
+        audio_in > B21_U64_MAX / B21_GEMINI_RATE_AUDIO_IN_NANO
+        || audio_out > B21_U64_MAX / B21_GEMINI_RATE_AUDIO_OUT_NANO
+        || text_in > B21_U64_MAX / B21_GEMINI_RATE_TEXT_IN_NANO
+        || text_and_think > B21_U64_MAX / B21_GEMINI_RATE_TEXT_OUT_NANO
+    ) {
+        return false
+    }
+    let c0: u64 = audio_in * B21_GEMINI_RATE_AUDIO_IN_NANO
+    let c1: u64 = audio_out * B21_GEMINI_RATE_AUDIO_OUT_NANO
+    let c2: u64 = text_in * B21_GEMINI_RATE_TEXT_IN_NANO
+    let c3: u64 = text_and_think * B21_GEMINI_RATE_TEXT_OUT_NANO
+    if c0 > B21_U64_MAX - c1 {
+        return false
+    }
+    let s01: u64 = c0 + c1
+    if s01 > B21_U64_MAX - c2 {
+        return false
+    }
+    let s012: u64 = s01 + c2
+    if s012 > B21_U64_MAX - c3 {
+        return false
+    }
+    out_nanos[0] = s012 + c3
+    return true
+}
+
+/// 59. Bug Fix #20 (`voice-gemini/wire_decode.rs` `parse_go_away_duration_ms`):
+/// Exact integer protobuf `Duration` parser (`^\d+(\.\d{1,9})?s$` after ASCII trim) with
+/// half-away-from-zero millisecond rounding and checked `u64` overflow rejection.
+/// Fixes Rust's `f64` overflow saturation (`"1e308s"` -> `u64::MAX`), `"-0s"`, and `"+1s"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_ms.len() < 1 || raw.len() < 2) ==> !result
+pub fn voice_gemini_parse_go_away_duration_ms(raw: []u8, out_ms: mut []u64) bool {
+    if out_ms.len() < 1 {
+        return false
+    }
+    out_ms[0] = 0
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b21_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b21_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if hi - lo < 2 || raw[hi - 1] != 115 {
+        return false
+    }
+    let end: usize = hi - 1
+    var i: usize = lo
+    if !b21_is_digit(raw[i]) {
+        return false
+    }
+    let max_secs: u64 = B21_U64_MAX / 1000
+    var secs: u64 = 0
+    let int_start: usize = i
+    //@ invariant int_start <= i && i <= end && secs <= max_secs
+    //@ decreases end - i
+    for i < end && raw[i] != 46 {
+        if !b21_is_digit(raw[i]) {
+            return false
+        }
+        let d: u64 = u64(raw[i] - 48)
+        if secs > (max_secs - d) / 10 {
+            return false
+        }
+        secs = secs * 10 + d
+        i += 1
+    }
+    if i == int_start {
+        return false
+    }
+    var frac_ms: u64 = 0
+    var round_up: bool = false
+    if i < end {
+        // Must be `.` followed by `1..=9` ASCII digits.
+        if raw[i] != 46 {
+            return false
+        }
+        i += 1
+        var frac_count: usize = 0
+        //@ invariant i <= end && frac_count <= 9 && (frac_count == 0 ==> frac_ms == 0) && (frac_count == 1 ==> frac_ms <= 900) && (frac_count == 2 ==> frac_ms <= 990) && frac_ms <= 999
+        //@ decreases end - i
+        for i < end {
+            if !b21_is_digit(raw[i]) || frac_count >= 9 {
+                return false
+            }
+            let d: u64 = u64(raw[i] - 48)
+            if frac_count == 0 {
+                frac_ms += d * 100
+            } else if frac_count == 1 {
+                frac_ms += d * 10
+            } else if frac_count == 2 {
+                frac_ms += d
+            } else if frac_count == 3 {
+                if d >= 5 {
+                    round_up = true
+                }
+            }
+            frac_count += 1
+            i += 1
+        }
+        if frac_count == 0 {
+            return false
+        }
+    }
+    var add_ms: u64 = frac_ms
+    if round_up {
+        add_ms += 1
+    }
+    let base_ms: u64 = secs * 1000
+    if add_ms > B21_U64_MAX - base_ms {
+        return false
+    }
+    out_ms[0] = base_ms + add_ms
+    return true
+}
+
+/// 60. Bug Fix #21a (`voice-gemini/wire_decode.rs` `parse_usage_metadata` modality classifier):
+/// ASCII case-insensitive `"AUDIO"` -> `1 (Audio)`, else `0 (Text)`. Prevents lowercase `"audio"`
+/// tokens from being mispriced at 6x-cheaper text rates.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+//@ ensures raw.len() != 5 ==> result == 0
+pub fn voice_gemini_parse_modality(raw: []u8) u8 {
+    if b21_eq_range_ci(raw, 0, raw.len(), "AUDIO".bytes()) {
+        return 1
+    }
+    return 0
+}
+
+/// 61. Bug Fix #21b (`voice-gemini/wire_decode.rs` `parse_server_message` MIME check):
+/// ASCII case-insensitive `"audio/"` prefix with non-empty printable subtype (RFC 2045).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures mime.len() < 7 ==> !result
+pub fn voice_gemini_is_audio_mime(mime: []u8) bool {
+    let n: usize = mime.len()
+    if n < 7 || n > 128 {
+        return false
+    }
+    if !b21_starts_with_range_ci(mime, 0, n, "audio/".bytes()) {
+        return false
+    }
+    var i: usize = 6
+    var has_subtype_char: bool = false
+    //@ invariant 6 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = mime[i]
+        if b21_is_ascii_ctrl(b) {
+            return false
+        }
+        if b != 32 && b != 59 {
+            has_subtype_char = true
+        }
+        i += 1
+    }
+    return has_subtype_char && mime[6] != 59 && mime[6] != 32
+}
+
+/// 62. `voice-gemini/wire_encode.rs` `build_setup_frame` thinking-level normalizer:
+/// Trimmed `"MINIMAL"` -> `0`, `"LOW"` -> `1`, `"MEDIUM"` -> `2`, default/other -> `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures raw.len() == 0 ==> result == 0
+pub fn voice_gemini_parse_thinking_level(raw: []u8) u8 {
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b21_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b21_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if b21_eq_range(raw, lo, hi, "LOW".bytes()) {
+        return 1
+    }
+    if b21_eq_range(raw, lo, hi, "MEDIUM".bytes()) {
+        return 2
+    }
+    return 0
+}
+
+/// 63. `voice-gemini/wire_encode.rs` `build_setup_frame` sliding-window compression bounds clamp:
+/// Clamps `trigger` to `4_000..=64_000` (default `25_000`) and `target` to `2_000..=32_000`
+/// (default `8_000`), further enforcing `target <= trigger`. Writes `[trigger, target]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_pair.len() < 2 ==> !result
+//@ ensures result ==> (out_pair.len() >= 2 && out_pair[0] >= 4000 && out_pair[0] <= 64000 && out_pair[1] >= 2000 && out_pair[1] <= 32000 && out_pair[1] <= out_pair[0])
+pub fn voice_gemini_clamp_compression(
+    has_trigger: bool,
+    raw_trigger: i64,
+    has_target: bool,
+    raw_target: i64,
+    out_pair: mut []i64,
+) bool {
+    if out_pair.len() < 2 {
+        return false
+    }
+    var trigger: i64 = 25000
+    if has_trigger {
+        if raw_trigger < 4000 {
+            trigger = 4000
+        } else if raw_trigger > 64000 {
+            trigger = 64000
+        } else {
+            trigger = raw_trigger
+        }
+    }
+    var target: i64 = 8000
+    if has_target {
+        if raw_target < 2000 {
+            target = 2000
+        } else if raw_target > 32000 {
+            target = 32000
+        } else {
+            target = raw_target
+        }
+    }
+    if target > trigger {
+        target = trigger
+    }
+    out_pair[0] = trigger
+    out_pair[1] = target
+    return true
+}
+
+/// 64. Bug Fix #22 (`voice-gemini/wire_encode.rs` `normalize_language_code` BCP-47 validator):
+/// Classifies trimmed language input:
+///   `0=AutoOrEmpty`, `1=MapRu("ru-RU")`, `2=MapEn("en-US")`, `3=MapDe("de-DE")`,
+///   `4=MapEs("es-ES")`, `5=MapFr("fr-FR")`, `6=MapJa("ja-JP")`, `7=ValidBcp47Passthrough`,
+///   `255=Invalid`.
+/// Fixes Rust's unvalidated passthrough of arbitrary `'-'`-containing strings (`"-"`, `"en-"`,
+/// `"en-US; inject"`, control chars, huge inputs) into `speechConfig.languageCode`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7 || result == 255
+//@ ensures raw.len() == 0 ==> result == 0
+pub fn voice_gemini_normalize_language_tag(raw: []u8) u8 {
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b21_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b21_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if lo >= hi || b21_eq_range_ci(raw, lo, hi, "auto".bytes()) {
+        return 0
+    }
+    if b21_eq_range_ci(raw, lo, hi, "ru".bytes()) {
+        return 1
+    }
+    if b21_eq_range_ci(raw, lo, hi, "en".bytes()) {
+        return 2
+    }
+    if b21_eq_range_ci(raw, lo, hi, "de".bytes()) {
+        return 3
+    }
+    if b21_eq_range_ci(raw, lo, hi, "es".bytes()) {
+        return 4
+    }
+    if b21_eq_range_ci(raw, lo, hi, "fr".bytes()) {
+        return 5
+    }
+    if b21_eq_range_ci(raw, lo, hi, "ja".bytes()) {
+        return 6
+    }
+    let len: usize = hi - lo
+    if len < 2 || len > 35 {
+        return 255
+    }
+    if raw[lo] == 45 || raw[hi - 1] == 45 {
+        return 255
+    }
+    var i: usize = lo
+    var subtag_idx: usize = 0
+    //@ invariant lo <= i && i <= hi && subtag_idx <= 35
+    //@ decreases hi - i
+    for i < hi {
+        let start: usize = i
+        //@ invariant start <= i && i <= hi
+        //@ decreases hi - i
+        for i < hi && raw[i] != 45 {
+            let b: u8 = raw[i]
+            if subtag_idx == 0 {
+                if !b21_is_alpha(b) {
+                    return 255
+                }
+            } else {
+                if !b21_is_alnum(b) {
+                    return 255
+                }
+            }
+            i += 1
+        }
+        let slen: usize = i - start
+        if subtag_idx == 0 {
+            if slen < 2 || slen > 3 {
+                return 255
+            }
+        } else {
+            if slen < 1 || slen > 8 {
+                return 255
+            }
+        }
+        if subtag_idx < 35 {
+            subtag_idx += 1
+        }
+        if i < hi {
+            i += 1
+        }
+    }
+    return 7
+}
+
+/// 65. Bug Fix #23 (`voice-gemini/wire_encode.rs` `encode_audio_frame_json` precheck & exact length):
+/// Validates non-empty even-byte PCM16LE payload (`2..=6_291_398`, exact largest even payload
+/// fitting strictly within 8 MiB `8_388_608` WS message cap after base64 + JSON framing) and
+/// valid sample rate (`8_000..=96_000`), computing exact JSON frame length without overflow.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_json_len.len() < 1 || pcm_len == 0 || pcm_len % 2 != 0 || pcm_len > B21_GEMINI_MAX_AUDIO_PCM_BYTES) ==> !result
+//@ ensures (sample_rate_hz < B21_VOICE_MIN_SAMPLE_RATE || sample_rate_hz > B21_VOICE_MAX_SAMPLE_RATE) ==> !result
+//@ ensures result ==> (out_json_len.len() >= 1 && out_json_len[0] > pcm_len && out_json_len[0] <= 8388608)
+pub fn voice_gemini_audio_frame_valid(
+    pcm_len: usize,
+    sample_rate_hz: u32,
+    out_json_len: mut []usize,
+) bool {
+    if out_json_len.len() < 1 {
+        return false
+    }
+    out_json_len[0] = 0
+    if pcm_len == 0 || pcm_len % 2 != 0 || pcm_len > B21_GEMINI_MAX_AUDIO_PCM_BYTES {
+        return false
+    }
+    if sample_rate_hz < B21_VOICE_MIN_SAMPLE_RATE || sample_rate_hz > B21_VOICE_MAX_SAMPLE_RATE {
+        return false
+    }
+    // `{"realtimeInput":{"audio":{"data":"` (35) + b64 + `","mimeType":"audio/pcm;rate=` (29) + rate_digits + `"}}}` (4)
+    let b64_len: usize = ((pcm_len + 2) / 3) * 4
+    var rate_digits: usize = 5
+    if sample_rate_hz < 10000 {
+        rate_digits = 4
+    }
+    out_json_len[0] = 35 + b64_len + 29 + rate_digits + 4
+    return true
+}
+
+/// 66. Bug Fix #24 (`voice-gemini/transport.rs` `is_loopback_host`):
+/// Matches `localhost` (ASCII-CI), valid IPv4 `127.x.x.x`, or bracketed/unbracketed IPv6 loopback
+/// (`::1` / `0:0:0:0:0:0:0:1`), strictly rejecting bracketed non-IPv6 `[localhost]` and `[127.0.0.1]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures host.len() == 0 ==> !result
+pub fn voice_gemini_is_loopback_host(host: []u8) bool {
+    return b21_is_loopback_host_range(host, 0, host.len())
+}
+
+/// Checks whether a query string `url[q_lo..q_hi]` contains a forbidden credential parameter
+/// (`key=`, `api_key=`, `access_token=`, ASCII case-insensitive).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (q_lo >= q_hi || q_hi > url.len()) ==> !result
+fn b21_query_has_credential_param(url: []u8, q_lo: usize, q_hi: usize) bool {
+    if q_lo >= q_hi || q_hi > url.len() {
+        return false
+    }
+    var i: usize = q_lo
+    //@ invariant q_lo <= i && i <= q_hi
+    //@ decreases q_hi - i
+    for i < q_hi {
+        let start: usize = i
+        //@ invariant start <= i && i <= q_hi
+        //@ decreases q_hi - i
+        for i < q_hi && url[i] != 38 {
+            i += 1
+        }
+        if (
+            b21_starts_with_range_ci(url, start, i, "key=".bytes())
+            || b21_starts_with_range_ci(url, start, i, "api_key=".bytes())
+            || b21_starts_with_range_ci(url, start, i, "access_token=".bytes())
+        ) {
+            return true
+        }
+        if i < q_hi {
+            i += 1
+        }
+    }
+    return false
+}
+
+/// 67. Bug Fix #25 (`voice-gemini/transport.rs` `parse_ws_target` hardened endpoint validator):
+/// Validates `wss://` or loopback-only `ws://` endpoint URLs with ASCII-CI scheme matching,
+/// rejecting port `0`, userinfo `@`, `?key=`/`&key=`/`api_key=`/`access_token=` query credentials,
+/// `#fragment`, and non-ASCII/control chars. Writes effective port (`443`/`80` default) into `out_port[0]`.
+/// Returns:
+///   `0=UseTls`, `1=PlainLoopback`, `2=PlaintextDenied`, `3=PlaintextNonLoopback`,
+///   `4=InvalidUrl`, `5=CredentialInUrl`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures out_port.len() < 1 ==> result == 4
+//@ ensures (result == 0 || result == 1) ==> (out_port.len() >= 1 && out_port[0] >= 1 && out_port[0] <= 65535)
+//@ ensures (!allow_loopback_plaintext) ==> result != 1
+pub fn voice_gemini_validate_ws_endpoint(
+    url: []u8,
+    allow_loopback_plaintext: bool,
+    out_port: mut []u32,
+) u8 {
+    if out_port.len() < 1 {
+        return 4
+    }
+    out_port[0] = 0
+    let n: usize = url.len()
+    if n < 6 || n > B21_GEMINI_MAX_WS_URL_BYTES {
+        return 4
+    }
+    var scan: usize = 0
+    //@ invariant scan <= n
+    //@ decreases n - scan
+    for scan < n {
+        let b: u8 = url[scan]
+        if b <= 32 || b >= 127 || b == 35 {
+            return 4
+        }
+        scan += 1
+    }
+    var use_tls: bool = false
+    var auth_lo: usize = 0
+    if b21_starts_with_range_ci(url, 0, n, "wss://".bytes()) {
+        use_tls = true
+        auth_lo = 6
+    } else if b21_starts_with_range_ci(url, 0, n, "ws://".bytes()) {
+        use_tls = false
+        auth_lo = 5
+    } else {
+        return 4
+    }
+    var auth_hi: usize = auth_lo
+    //@ invariant auth_lo <= auth_hi && auth_hi <= n
+    //@ decreases n - auth_hi
+    for auth_hi < n && url[auth_hi] != 47 && url[auth_hi] != 63 {
+        if url[auth_hi] == 64 {
+            return 5
+        }
+        auth_hi += 1
+    }
+    if auth_hi <= auth_lo {
+        return 4
+    }
+    // Check query string (if present) for API key credential leak in URL.
+    var q_pos: usize = auth_hi
+    //@ invariant auth_hi <= q_pos && q_pos <= n
+    //@ decreases n - q_pos
+    for q_pos < n && url[q_pos] != 63 {
+        q_pos += 1
+    }
+    if q_pos < n && b21_query_has_credential_param(url, q_pos + 1, n) {
+        return 5
+    }
+    let host_lo: usize = auth_lo
+    var host_hi: usize = auth_hi
+    var port: u16 = 80
+    if use_tls {
+        port = 443
+    }
+    if url[auth_lo] == 91 {
+        var close: usize = auth_lo + 1
+        //@ invariant auth_lo + 1 <= close && close <= auth_hi
+        //@ decreases auth_hi - close
+        for close < auth_hi && url[close] != 93 {
+            close += 1
+        }
+        if close >= auth_hi {
+            return 4
+        }
+        if !b21_is_valid_ipv6_body_syntax(url, auth_lo + 1, close) {
+            return 4
+        }
+        host_hi = close + 1
+        if close + 1 < auth_hi {
+            if url[close + 1] != 58 {
+                return 4
+            }
+            let parsed_port: u16 = b21_parse_nonzero_port(url, close + 2, auth_hi)
+            if parsed_port == 0 {
+                return 4
+            }
+            port = parsed_port
+        }
+    } else {
+        var colon: usize = auth_lo
+        //@ invariant auth_lo <= colon && colon <= auth_hi
+        //@ decreases auth_hi - colon
+        for colon < auth_hi && url[colon] != 58 {
+            colon += 1
+        }
+        if !b21_is_valid_host_chars(url, auth_lo, colon) {
+            return 4
+        }
+        host_hi = colon
+        if colon < auth_hi {
+            let parsed_port: u16 = b21_parse_nonzero_port(url, colon + 1, auth_hi)
+            if parsed_port == 0 {
+                return 4
+            }
+            port = parsed_port
+        }
+    }
+    if !use_tls {
+        if !allow_loopback_plaintext {
+            return 2
+        }
+        if !b21_is_loopback_host_range(url, host_lo, host_hi) {
+            return 3
+        }
+        out_port[0] = u32(port)
+        return 1
+    }
+    out_port[0] = u32(port)
+    return 0
+}
+
+/// 68. `voice-gemini/transport.rs` `map_ws_handshake_error` HTTP status classifier:
+///   `1=RateLimited(429)`, `2=FatalAuth(401/403)`, `3=TransientTransport(other)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= 3
+//@ ensures status == 429 ==> result == 1
+//@ ensures (status == 401 || status == 403) ==> result == 2
+//@ ensures (status != 429 && status != 401 && status != 403) ==> result == 3
+pub fn voice_gemini_classify_http_handshake_status(status: u16) u8 {
+    if status == 429 {
+        return 1
+    }
+    if status == 401 || status == 403 {
+        return 2
+    }
+    return 3
+}
+
+/// 69. `voice-gemini/session.rs` WebSocket close-code cleanliness check:
+/// Returns `true` strictly for `1000 (Normal)` or `1001 (Away)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (code == 1000 || code == 1001)
+pub fn voice_gemini_ws_close_is_clean(code: u16) bool {
+    return code == 1000 || code == 1001
+}
+
+/// 70. Bug Fix #26 (`voice-gemini/transport.rs` `scrub_secret` safe truncation offset):
+/// Computes the exact UTF-8 char-boundary prefix byte length of `cleaned_utf8`:
+///   - If total valid scalars `<= 256`, returns `cleaned_utf8.len()` (no truncation needed).
+///   - If total scalars `> 256`, returns the byte offset of the first `253` scalars so appending
+///     `"..."` yields strictly `<= 256` scalars (fixing Rust's 259-char overflow beyond `MAX_ERROR_LEN`).
+///   - Stops before any invalid UTF-8 byte sequence (fail-closed on malformed UTF-8).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= cleaned_utf8.len()
+//@ ensures cleaned_utf8.len() == 0 ==> result == 0
+pub fn voice_gemini_scrub_prefix_len(cleaned_utf8: []u8) usize {
+    let n: usize = cleaned_utf8.len()
+    var pos: usize = 0
+    var chars: usize = 0
+    var pos_253: usize = 0
+    //@ invariant pos <= n && pos_253 <= pos && chars <= B21_GEMINI_MAX_ERROR_CHARS
+    //@ decreases n - pos
+    for pos < n {
+        let w: usize = b21_utf8_char_width(cleaned_utf8, pos)
+        if w == 0 {
+            if chars > B21_GEMINI_MAX_ERROR_CHARS - 3 {
+                return pos_253
+            }
+            return pos
+        }
+        if chars == B21_GEMINI_MAX_ERROR_CHARS {
+            return pos_253
+        }
+        pos += w
+        chars += 1
+        if chars == B21_GEMINI_MAX_ERROR_CHARS - 3 {
+            pos_253 = pos
+        }
+    }
+    return pos
+}
+
+/// 71. `voice-gemini/events.rs` `EventTranslator::append_bounded` UTF-8 safe byte-count bound:
+/// Returns exact UTF-8 scalar-aligned byte count from `chunk` that fits in `65536 - buf_len`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= chunk.len()
+//@ ensures buf_len >= B21_GEMINI_MAX_TRANSCRIPT_BYTES ==> result == 0
+//@ ensures buf_len < B21_GEMINI_MAX_TRANSCRIPT_BYTES ==> result <= B21_GEMINI_MAX_TRANSCRIPT_BYTES - buf_len
+pub fn voice_gemini_transcript_append_len(buf_len: usize, chunk: []u8) usize {
+    if buf_len >= B21_GEMINI_MAX_TRANSCRIPT_BYTES {
+        return 0
+    }
+    let rem: usize = B21_GEMINI_MAX_TRANSCRIPT_BYTES - buf_len
+    let n: usize = chunk.len()
+    var cap: usize = n
+    if rem < cap {
+        cap = rem
+    }
+    var pos: usize = 0
+    //@ invariant pos <= cap && cap <= n && cap <= rem
+    //@ decreases cap - pos
+    for pos < cap {
+        let w: usize = b21_utf8_char_width(chunk, pos)
+        if w == 0 || w > cap - pos {
+            return pos
+        }
+        pos += w
+    }
+    return pos
+}
+
+/// 72. `voice-gemini/events.rs` `goAway` drain deadline resolver:
+/// Uses `DEFAULT_DRAIN_DEADLINE_MS (10_000)` when server omitted or sent unparseable `timeLeft`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_time_left ==> result == B21_GEMINI_DEFAULT_DRAIN_MS
+//@ ensures has_time_left ==> result == time_left_ms
+pub fn voice_gemini_drain_deadline_ms(has_time_left: bool, time_left_ms: u64) u64 {
+    if !has_time_left {
+        return B21_GEMINI_DEFAULT_DRAIN_MS
+    }
+    return time_left_ms
+}
+
+/// 73. `voice-gemini/session_sink.rs` `SinkInner::record_cancelled_tool_ids` bounded ring length:
+/// Preserves exact `<= 128` FIFO ring cap when recording a cancelled tool call ID.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= B21_GEMINI_MAX_CANCELLED_IDS
+//@ ensures (already_present && cur_len <= B21_GEMINI_MAX_CANCELLED_IDS) ==> result == cur_len
+//@ ensures (!already_present && cur_len < B21_GEMINI_MAX_CANCELLED_IDS) ==> result == cur_len + 1
+//@ ensures cur_len >= B21_GEMINI_MAX_CANCELLED_IDS ==> result == B21_GEMINI_MAX_CANCELLED_IDS
+pub fn voice_gemini_cancelled_ids_next_len(cur_len: usize, already_present: bool) usize {
+    if cur_len >= B21_GEMINI_MAX_CANCELLED_IDS {
+        return B21_GEMINI_MAX_CANCELLED_IDS
+    }
+    if already_present {
+        return cur_len
+    }
+    return cur_len + 1
+}
