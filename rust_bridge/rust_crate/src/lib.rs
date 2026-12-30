@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 26;
+pub const EXPECTED_ABI_VERSION: u32 = 27;
 
 mod ffi {
     use std::ffi::c_char;
@@ -4591,6 +4591,119 @@ mod ffi {
         pub fn aq_bridge_runtime_custody_validate_identifier(value: *const u8, value_len: usize) -> bool;
         pub fn aq_bridge_runtime_custody_validate_wire_frame_len(frame_len: usize) -> bool;
         pub fn aq_bridge_runtime_custody_authority_step(phase_tag: u8, available: bool, withdrawn: bool, has_transfer: bool, has_authorized: bool, has_adopted: bool, has_activated: bool, op_tag: u8, caller_is_current: bool, caller_is_old: bool, same_binding: bool, same_occurrence: bool, eligible: bool, epoch: u64, prefix_extends: bool, out_next: *mut u64, out_next_len: usize) -> u8;
+
+
+        // Batch Kova-24 (ABI v27): desktop, daemon, store & engine
+        pub fn aq_bridge_desktop_validate_attach_reply(ok: bool, is_loopback: bool, port: u16, code: *const u8, code_len: usize, line_len: usize, ends_with_lf: bool) -> bool;
+        pub fn aq_bridge_desktop_env_should_scrub(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_desktop_connect_decision(clicked: bool, has_attach: bool, status_known: bool, status_code: i32, has_engine_bin: bool, has_web_index: bool) -> u8;
+        pub fn aq_bridge_desktop_spawn_poll_deadline_ms(started_ms: u64, now_ms: u64, current_deadline_ms: u64, child_exited_now: bool, already_exited: bool) -> u64;
+        pub fn aq_bridge_desktop_default_port(has_profile_dir_env: bool, profile_dir_env: *const u8, profile_dir_env_len: usize) -> u16;
+        pub fn aq_bridge_desktop_is_launcher_url(url: *const u8, url_len: usize) -> bool;
+        pub fn aq_bridge_desktop_is_allowed_engine_url(url: *const u8, url_len: usize, current_port: u16) -> bool;
+        pub fn aq_bridge_desktop_navigation_action(url: *const u8, url_len: usize, current_port: u16, offered: bool) -> u8;
+        pub fn aq_bridge_desktop_page_load_should_enter(finished: bool, url: *const u8, url_len: usize) -> bool;
+        pub fn aq_bridge_daemon_parse_isolated_role(arg: *const u8, arg_len: usize) -> u8;
+        pub fn aq_bridge_daemon_validate_isolated_role_args(role_tag: u8, has_name: bool, name: *const u8, name_len: usize, has_extra_arg: bool) -> u8;
+        pub fn aq_bridge_daemon_validate_cli_flags(test_profile: bool, test_disable_http: bool, test_active_executions: usize) -> bool;
+        pub fn aq_bridge_daemon_should_probe_login_shell(test_profile: bool) -> bool;
+        pub fn aq_bridge_daemon_module_cap_flags(module_tag: u8) -> u8;
+        pub fn aq_bridge_store_sql_validate_ident(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_validate_table_short_name(short_name: *const u8, short_name_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_is_owned_or_sequence(table_name: *const u8, table_name_len: usize, module_id: *const u8, module_id_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_authorize_module_action(action_tag: u8, table_name: *const u8, table_name_len: usize, module_id: *const u8, module_id_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_lex_next_token(sql: *const u8, sql_len: usize, pos: usize, out_span: *mut usize, out_span_len: usize) -> u8;
+        pub fn aq_bridge_store_sql_is_allowed_leading_keyword(word: *const u8, word_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_is_forbidden_keyword(word: *const u8, word_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_is_from_clause_terminator(word: *const u8, word_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_is_conflict_action(word: *const u8, word_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_quoted_ident_equals_owned(raw_quoted: *const u8, raw_quoted_len: usize, module_id: *const u8, module_id_len: usize) -> bool;
+        pub fn aq_bridge_store_sql_validate_owned_sql(module_id: *const u8, module_id_len: usize, sql: *const u8, sql_len: usize) -> u8;
+        pub fn aq_bridge_store_scoped_budget_charge_pool(now_ms: u64, deadline_ms: u64, pool_left: usize, failed: bool, block_bytes: usize, out_next: *mut usize, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_budget_charge_io(now_ms: u64, deadline_ms: u64, ops_left: u32, failed: bool, out_next_ops: *mut u32, out_next_ops_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_budget_charge_read(now_ms: u64, deadline_ms: u64, ops_left: u32, reads_left: u32, bytes_left: u64, failed: bool, offset: i64, bytes: i32, admitted_file_bytes: u64, out_next: *mut u64, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_attested_file_valid(kind_tag: u8, bytes: i64) -> bool;
+        pub fn aq_bridge_store_scoped_vfs_decide(scope_tag: u8, req_tag: u8, req_vfs: usize, req_seq: u64, req_kind: u8, read_offset: i64, read_bytes: i32, file_count: u8, f0_vfs: usize, f0_seq: u64, f0_kind: u8, f0_bytes: i64, f1_vfs: usize, f1_seq: u64, f1_kind: u8, f1_bytes: i64, budget_ready: bool, ops_left: u32, reads_left: u32, bytes_left: u64, out_state: *mut u64, out_state_len: usize) -> u8;
+        pub fn aq_bridge_store_scoped_structural_work(high: u64, out_work: *mut u64, out_work_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_account_step(op_tag: u8, current: u64, high: u64, unknown: bool, old_size: i32, has_old: bool, new_size: i32, has_new: bool, out_next: *mut u64, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_arena_layout_valid(capacity: usize) -> bool;
+        pub fn aq_bridge_store_scoped_arena_block_sizes(requested: i32, out_sizes: *mut usize, out_sizes_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_arena_header_valid(offset: usize, bump: usize, marker: u64, payload_size: usize, block_size: usize) -> bool;
+        pub fn aq_bridge_store_scoped_warm_admissible(available: bool, cleanup_uncertain: bool, scoped_lock: bool, scoped_shm: u8, normal_shm: u8, normal_lock: i32, kind_tag: u8, has_region0: bool) -> bool;
+        pub fn aq_bridge_store_scoped_warm_shm_mask(offset: i32, count: i32, out_mask: *mut u8, out_mask_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_warm_observe_shm_lock(available: bool, normal_shm: u8, offset: i32, count: i32, flags: i32, out_next: *mut u8, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_warm_db_lock_step(available: bool, normal_lock: i32, scoped_lock: bool, is_unlock: bool, lock_level: i32, out_next: *mut i64, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_warm_shm_scope_step(available: bool, normal_shm: u8, scoped_shm: u8, is_unlock: bool, offset: i32, count: i32, flags: i32, out_next_shm: *mut u8, out_next_shm_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_authorizer_allowed(phase: u8, has_accessor: bool, action_tag: u8, db_name: *const u8, db_name_len: usize, table_name: *const u8, table_name_len: usize, col_or_fn: *const u8, col_or_fn_len: usize) -> bool;
+        pub fn aq_bridge_store_preserve_is_valid_identifier(value: *const u8, value_len: usize) -> bool;
+        pub fn aq_bridge_store_preserve_validate_artifact_hex(artifact: *const u8, artifact_len: usize) -> bool;
+        pub fn aq_bridge_store_preserve_terminal_allowed(data_count: usize, byte_count: usize, pressure: bool, stop: bool, state_tag: u8, has_exit: bool, exit_code: i32) -> bool;
+        pub fn aq_bridge_store_preserve_observation_step(seq: usize, data_count: usize, byte_count: usize, pressure: bool, stop: bool, has_terminal: bool, obs_kind: u8, expected_ordinal: usize, obs_ordinal: usize, obs_run_seq: usize, obs_ms: u64, binding_matches: bool, data_text: *const u8, data_text_len: usize, term_state: u8, has_exit: bool, exit_code: i32, out_next: *mut usize, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_preserve_is_detach_eligible(seq: usize, pressure: bool, stop: bool, has_terminal: bool) -> bool;
+        pub fn aq_bridge_store_preserve_validate_phase_shape(phase_tag: u8, managed: bool, has_initial_bound: bool, has_managed_start: bool, has_managed_restart: bool, has_detached: bool, has_adopted: bool, has_ready: bool, has_activated: bool, has_withdrawn: bool, has_applied: bool) -> bool;
+        pub fn aq_bridge_store_preserve_reconcile_phase_step(op_tag: u8, cur_phase: u8, has_existing_receipt: bool, existing_matches: bool, old_epoch: u64, receipt_epoch: u64, now_ms: u64, occurrence_matches: bool, occurrence_is_new: bool, prefix_ok: bool, detach_eligible: bool, out_next_phase: *mut u8, out_next_phase_len: usize) -> u8;
+        pub fn aq_bridge_store_preserve_validate_raw_run_row(has_pid: bool, pid_i64: i64, started_at_ms: i64, has_ended: bool, ended_at_ms: i64, uses_secrets: i64, cut_off: i64) -> bool;
+        pub fn aq_bridge_store_trigger_parse_scope(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_store_trigger_parse_global_executor(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_store_trigger_parse_board_action(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_store_trigger_parse_kind(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_store_trigger_parse_outcome(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_store_trigger_parse_event_state(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_store_memory_parse_ledger_state(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_store_error_is_transient_sqlite(sqlite_code: i32) -> bool;
+        pub fn aq_bridge_store_error_is_unreadable(error_kind: u8, sqlite_code: i32) -> bool;
+        pub fn aq_bridge_store_error_to_api_code(error_kind: u8, out_retryable: *mut u8, out_retryable_len: usize) -> u8;
+        pub fn aq_bridge_store_notes_check_seen_version(has_seen: bool, seen_version: u64, now_version: u64) -> u8;
+        pub fn aq_bridge_store_backlog_search_shows_done(with_done: bool, has_column: bool, has_parent: bool, has_query: bool) -> bool;
+        pub fn aq_bridge_store_backlog_parse_ticket_hash_number(word: *const u8, word_len: usize, out_num: *mut u64, out_num_len: usize) -> bool;
+        pub fn aq_bridge_engine_auth_session_expires_at_ms(now_ms: u64) -> u64;
+        pub fn aq_bridge_engine_auth_bootstrap_expires_at_ms(now_ms: u64, ttl_secs: u64) -> u64;
+        pub fn aq_bridge_engine_ws_fallback_should_reject(is_ws_upgrade: bool, path: *const u8, path_len: usize) -> bool;
+        pub fn aq_bridge_engine_ws_cswsh_verdict(is_ws_upgrade: bool, has_meta: bool, is_ws_route: bool, has_caller: bool, auth_method_tag: u8, sfs_state: u8, sfs_value: *const u8, sfs_value_len: usize, origin_state: u8, origin_matches: bool) -> u16;
+        pub fn aq_bridge_engine_ws_project_id_in_path(path: *const u8, path_len: usize, out_span: *mut usize, out_span_len: usize) -> u8;
+        pub fn aq_bridge_engine_http_errors_clamp_limit(has_limit: bool, limit: usize) -> usize;
+        pub fn aq_bridge_engine_http_page_errors_batch_ok(count: usize) -> bool;
+        pub fn aq_bridge_engine_http_page_error_clamp_times(has_times: bool, times: usize) -> usize;
+        pub fn aq_bridge_engine_http_page_error_clamp_at_ms(has_at_ms: bool, at_ms: u64, now_ms: u64) -> u64;
+        pub fn aq_bridge_engine_webhook_validate_delivery_id(raw_id: *const u8, raw_id_len: usize, out_span: *mut usize, out_span_len: usize) -> bool;
+        pub fn aq_bridge_engine_webhook_check_replay_window(now_ms: u64, timestamp_secs: i64, replay_window_secs: u32) -> bool;
+        pub fn aq_bridge_engine_webhook_extract_v1_signature(raw_sig: *const u8, raw_sig_len: usize, out_span: *mut usize, out_span_len: usize) -> bool;
+        pub fn aq_bridge_engine_vault_is_core_crate_target(root: *const u8, root_len: usize) -> bool;
+        pub fn aq_bridge_engine_vault_is_core_crate_dir(root: *const u8, root_len: usize) -> bool;
+        pub fn aq_bridge_engine_vault_is_workspace_tracing_target(place: *const u8, place_len: usize, root_is_registered_module: bool) -> bool;
+        pub fn aq_bridge_engine_vault_is_workspace_source_path(place: *const u8, place_len: usize, root_is_registered_module: bool) -> bool;
+        pub fn aq_bridge_engine_vault_is_static_place_kind_allowed(kind_tag: u8, place: *const u8, place_len: usize, is_registered_route_or_cmd: bool, is_core_tool: bool, is_registered_module: bool, is_registered_provider: bool) -> bool;
+        pub fn aq_bridge_engine_crash_place_of_span(file_path: *const u8, file_path_len: usize, out_span: *mut usize, out_span_len: usize) -> bool;
+        pub fn aq_bridge_engine_crash_lasted_bucket(elapsed_ms: u64, out_value: *mut u64, out_value_len: usize) -> u8;
+        pub fn aq_bridge_engine_hang_spans_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool;
+        pub fn aq_bridge_engine_dirfs_validate_rel_path(rel: *const u8, rel_len: usize, allow_reserved: bool) -> u8;
+        pub fn aq_bridge_engine_msgfiles_is_safe_segment(value: *const u8, value_len: usize) -> bool;
+        pub fn aq_bridge_engine_portrait_parse_data_url_spans(data_url: *const u8, data_url_len: usize, out_spans: *mut usize, out_spans_len: usize) -> bool;
+        pub fn aq_bridge_engine_portrait_validate_base64(encoded: *const u8, encoded_len: usize, out_decoded_len: *mut usize, out_decoded_len_len: usize) -> bool;
+        pub fn aq_bridge_engine_doc_validate_snapshot_sha256(sha256: *const u8, sha256_len: usize) -> bool;
+        pub fn aq_bridge_engine_doc_megabytes_tenths(bytes: u64, out_parts: *mut u64, out_parts_len: usize) -> bool;
+        pub fn aq_bridge_engine_doc_preview_is_binary(bytes: *const u8, bytes_len: usize, max_scan: usize) -> bool;
+        pub fn aq_bridge_engine_doc_page_has_doctype(page: *const u8, page_len: usize, out_body_start: *mut usize, out_body_start_len: usize) -> bool;
+        pub fn aq_bridge_engine_doc_file_serve_policy(is_external: bool, download: bool, mime_kind: u8, has_shown_media_type: bool, in_frame: bool, has_valid_pass: bool) -> u8;
+        pub fn aq_bridge_engine_project_files_validate_rel_path(rel: *const u8, rel_len: usize) -> bool;
+        pub fn aq_bridge_engine_web_pass_can_spend(pass_matches: bool, doc_matches: bool, version_matches: bool, now_ms: u64, until_ms: u64) -> bool;
+        pub fn aq_bridge_engine_http_msgfile_upload_size_ok(has_content_length: bool, content_length: usize, max_bytes: usize) -> bool;
+        pub fn aq_bridge_engine_custody_is_safe_flat_name(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_engine_custody_state_is_held(state_tag: u8) -> bool;
+        pub fn aq_bridge_engine_custody_quota_allows(held_items: usize, held_bytes: u64, add_bytes: u64) -> bool;
+        pub fn aq_bridge_engine_custody_reconcile_pending(state_tag: u8, slot_exists: bool, fingerprint_matches: bool, src_exists: bool) -> u8;
+        pub fn aq_bridge_engine_setup_scan_budget_status(total_bytes: u64, elapsed_ms: u64) -> u8;
+        pub fn aq_bridge_engine_setup_validate_anchored_rel_bytes(rel: *const u8, rel_len: usize) -> bool;
+        pub fn aq_bridge_engine_managed_preserve_safe_name(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_engine_managed_preserve_marker_valid(schema: i64, expected_schema: i64, launcher_pid: u32, artifact_hex: *const u8, artifact_hex_len: usize, file_mode: u32, require_private_mode: bool) -> bool;
+        pub fn aq_bridge_engine_preserve_protocol_accepts(call_tag: u8, ctrl_kind: u8, answer_tag: u8, receipt_kind: u8) -> bool;
+        pub fn aq_bridge_engine_vault_stamp_matches_settled(before_seq: u64, after_seq: u64) -> bool;
+        pub fn aq_bridge_engine_vault_seqlock_step(seq: u64, is_enter: bool, pending: bool) -> u64;
+        pub fn aq_bridge_engine_policy_authority_step(op_tag: u8, active: bool, retired: bool, cur_enabled: bool, generation: u64, expected_gen: u64, next_enabled: bool, next_changed: bool, refresh_err: bool, out_next: *mut u64, out_next_len: usize) -> u8;
+        pub fn aq_bridge_engine_sse_initial_cursor(latest: u64, has_last_event_id: bool, last_event_id: u64, has_after: bool, after: u64, journal_mismatch: bool, out_cursor: *mut u64, out_cursor_len: usize) -> bool;
+        pub fn aq_bridge_engine_change_authorize_fenced(has_caller: bool, has_limits: bool, has_policy: bool, gate_tag: u8) -> bool;
+        pub fn aq_bridge_engine_discovery_is_skip_dir(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_engine_worktree_scheduler_can_admit(active_count: usize, max_concurrency: usize, has_repo: bool, repo_is_busy: bool) -> bool;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -17826,4 +17939,509 @@ pub fn runtime_custody_authority_step(phase_tag: u8, available: bool, withdrawn:
     let mut out_next = [0u64; 2];
     let tag = unsafe { ffi::aq_bridge_runtime_custody_authority_step(phase_tag, available, withdrawn, has_transfer, has_authorized, has_adopted, has_activated, op_tag, caller_is_current, caller_is_old, same_binding, same_occurrence, eligible, epoch, prefix_extends, out_next.as_mut_ptr(), out_next.len()) };
     (tag, out_next)
+}
+
+// ── Batch Kova-24 (ABI v27): desktop (9), daemon (5), store (48), engine (48) ───────────
+
+pub fn desktop_validate_attach_reply(ok: bool, is_loopback: bool, port: u16, code: &[u8], line_len: usize, ends_with_lf: bool) -> bool {
+    unsafe { ffi::aq_bridge_desktop_validate_attach_reply(ok, is_loopback, port, code.as_ptr(), code.len(), line_len, ends_with_lf) }
+}
+
+pub fn desktop_env_should_scrub(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_desktop_env_should_scrub(name.as_ptr(), name.len()) }
+}
+
+pub fn desktop_connect_decision(clicked: bool, has_attach: bool, status_known: bool, status_code: i32, has_engine_bin: bool, has_web_index: bool) -> u8 {
+    unsafe { ffi::aq_bridge_desktop_connect_decision(clicked, has_attach, status_known, status_code, has_engine_bin, has_web_index) }
+}
+
+pub fn desktop_spawn_poll_deadline_ms(started_ms: u64, now_ms: u64, current_deadline_ms: u64, child_exited_now: bool, already_exited: bool) -> u64 {
+    unsafe { ffi::aq_bridge_desktop_spawn_poll_deadline_ms(started_ms, now_ms, current_deadline_ms, child_exited_now, already_exited) }
+}
+
+pub fn desktop_default_port(has_profile_dir_env: bool, profile_dir_env: &[u8]) -> u16 {
+    unsafe { ffi::aq_bridge_desktop_default_port(has_profile_dir_env, profile_dir_env.as_ptr(), profile_dir_env.len()) }
+}
+
+pub fn desktop_is_launcher_url(url: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_desktop_is_launcher_url(url.as_ptr(), url.len()) }
+}
+
+pub fn desktop_is_allowed_engine_url(url: &[u8], current_port: u16) -> bool {
+    unsafe { ffi::aq_bridge_desktop_is_allowed_engine_url(url.as_ptr(), url.len(), current_port) }
+}
+
+pub fn desktop_navigation_action(url: &[u8], current_port: u16, offered: bool) -> u8 {
+    unsafe { ffi::aq_bridge_desktop_navigation_action(url.as_ptr(), url.len(), current_port, offered) }
+}
+
+pub fn desktop_page_load_should_enter(finished: bool, url: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_desktop_page_load_should_enter(finished, url.as_ptr(), url.len()) }
+}
+
+pub fn daemon_parse_isolated_role(arg: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_daemon_parse_isolated_role(arg.as_ptr(), arg.len()) }
+}
+
+pub fn daemon_validate_isolated_role_args(role_tag: u8, has_name: bool, name: &[u8], has_extra_arg: bool) -> u8 {
+    unsafe { ffi::aq_bridge_daemon_validate_isolated_role_args(role_tag, has_name, name.as_ptr(), name.len(), has_extra_arg) }
+}
+
+pub fn daemon_validate_cli_flags(test_profile: bool, test_disable_http: bool, test_active_executions: usize) -> bool {
+    unsafe { ffi::aq_bridge_daemon_validate_cli_flags(test_profile, test_disable_http, test_active_executions) }
+}
+
+pub fn daemon_should_probe_login_shell(test_profile: bool) -> bool {
+    unsafe { ffi::aq_bridge_daemon_should_probe_login_shell(test_profile) }
+}
+
+pub fn daemon_module_cap_flags(module_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_daemon_module_cap_flags(module_tag) }
+}
+
+pub fn store_sql_validate_ident(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_validate_ident(name.as_ptr(), name.len()) }
+}
+
+pub fn store_sql_validate_table_short_name(short_name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_validate_table_short_name(short_name.as_ptr(), short_name.len()) }
+}
+
+pub fn store_sql_is_owned_or_sequence(table_name: &[u8], module_id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_is_owned_or_sequence(table_name.as_ptr(), table_name.len(), module_id.as_ptr(), module_id.len()) }
+}
+
+pub fn store_sql_authorize_module_action(action_tag: u8, table_name: &[u8], module_id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_authorize_module_action(action_tag, table_name.as_ptr(), table_name.len(), module_id.as_ptr(), module_id.len()) }
+}
+
+pub fn store_sql_lex_next_token(sql: &[u8], pos: usize) -> (u8, [usize; 3]) {
+    let mut out_span = [0usize; 3];
+    let res = unsafe { ffi::aq_bridge_store_sql_lex_next_token(sql.as_ptr(), sql.len(), pos, out_span.as_mut_ptr(), out_span.len()) };
+    (res, out_span)
+}
+
+pub fn store_sql_is_allowed_leading_keyword(word: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_is_allowed_leading_keyword(word.as_ptr(), word.len()) }
+}
+
+pub fn store_sql_is_forbidden_keyword(word: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_is_forbidden_keyword(word.as_ptr(), word.len()) }
+}
+
+pub fn store_sql_is_from_clause_terminator(word: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_is_from_clause_terminator(word.as_ptr(), word.len()) }
+}
+
+pub fn store_sql_is_conflict_action(word: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_is_conflict_action(word.as_ptr(), word.len()) }
+}
+
+pub fn store_sql_quoted_ident_equals_owned(raw_quoted: &[u8], module_id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_sql_quoted_ident_equals_owned(raw_quoted.as_ptr(), raw_quoted.len(), module_id.as_ptr(), module_id.len()) }
+}
+
+pub fn store_sql_validate_owned_sql(module_id: &[u8], sql: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_sql_validate_owned_sql(module_id.as_ptr(), module_id.len(), sql.as_ptr(), sql.len()) }
+}
+
+pub fn store_scoped_budget_charge_pool(now_ms: u64, deadline_ms: u64, pool_left: usize, failed: bool, block_bytes: usize) -> Option<usize> {
+    let mut out_next = [0usize; 1];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_budget_charge_pool(now_ms, deadline_ms, pool_left, failed, block_bytes, out_next.as_mut_ptr(), out_next.len()) };
+    ok.then_some(out_next[0])
+}
+
+pub fn store_scoped_budget_charge_io(now_ms: u64, deadline_ms: u64, ops_left: u32, failed: bool) -> Option<u32> {
+    let mut out_next_ops = [0u32; 1];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_budget_charge_io(now_ms, deadline_ms, ops_left, failed, out_next_ops.as_mut_ptr(), out_next_ops.len()) };
+    ok.then_some(out_next_ops[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_scoped_budget_charge_read(now_ms: u64, deadline_ms: u64, ops_left: u32, reads_left: u32, bytes_left: u64, failed: bool, offset: i64, bytes: i32, admitted_file_bytes: u64) -> Option<[u64; 3]> {
+    let mut out_next = [0u64; 3];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_budget_charge_read(now_ms, deadline_ms, ops_left, reads_left, bytes_left, failed, offset, bytes, admitted_file_bytes, out_next.as_mut_ptr(), out_next.len()) };
+    ok.then_some(out_next)
+}
+
+pub fn store_scoped_attested_file_valid(kind_tag: u8, bytes: i64) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_attested_file_valid(kind_tag, bytes) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_scoped_vfs_decide(scope_tag: u8, req_tag: u8, req_vfs: usize, req_seq: u64, req_kind: u8, read_offset: i64, read_bytes: i32, file_count: u8, f0_vfs: usize, f0_seq: u64, f0_kind: u8, f0_bytes: i64, f1_vfs: usize, f1_seq: u64, f1_kind: u8, f1_bytes: i64, budget_ready: bool, ops_left: u32, reads_left: u32, bytes_left: u64) -> (u8, [u64; 4]) {
+    let mut out_state = [0u64; 4];
+    let res = unsafe { ffi::aq_bridge_store_scoped_vfs_decide(scope_tag, req_tag, req_vfs, req_seq, req_kind, read_offset, read_bytes, file_count, f0_vfs, f0_seq, f0_kind, f0_bytes, f1_vfs, f1_seq, f1_kind, f1_bytes, budget_ready, ops_left, reads_left, bytes_left, out_state.as_mut_ptr(), out_state.len()) };
+    (res, out_state)
+}
+
+pub fn store_scoped_structural_work(high: u64) -> Option<u64> {
+    let mut out_work = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_structural_work(high, out_work.as_mut_ptr(), out_work.len()) };
+    ok.then_some(out_work[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_scoped_account_step(op_tag: u8, current: u64, high: u64, unknown: bool, old_size: i32, has_old: bool, new_size: i32, has_new: bool) -> (bool, [u64; 3]) {
+    let mut out_next = [0u64; 3];
+    let res = unsafe { ffi::aq_bridge_store_scoped_account_step(op_tag, current, high, unknown, old_size, has_old, new_size, has_new, out_next.as_mut_ptr(), out_next.len()) };
+    (res, out_next)
+}
+
+pub fn store_scoped_arena_layout_valid(capacity: usize) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_arena_layout_valid(capacity) }
+}
+
+pub fn store_scoped_arena_block_sizes(requested: i32) -> Option<[usize; 2]> {
+    let mut out_sizes = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_arena_block_sizes(requested, out_sizes.as_mut_ptr(), out_sizes.len()) };
+    ok.then_some(out_sizes)
+}
+
+pub fn store_scoped_arena_header_valid(offset: usize, bump: usize, marker: u64, payload_size: usize, block_size: usize) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_arena_header_valid(offset, bump, marker, payload_size, block_size) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_scoped_warm_admissible(available: bool, cleanup_uncertain: bool, scoped_lock: bool, scoped_shm: u8, normal_shm: u8, normal_lock: i32, kind_tag: u8, has_region0: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_warm_admissible(available, cleanup_uncertain, scoped_lock, scoped_shm, normal_shm, normal_lock, kind_tag, has_region0) }
+}
+
+pub fn store_scoped_warm_shm_mask(offset: i32, count: i32) -> Option<u8> {
+    let mut out_mask = [0u8; 1];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_warm_shm_mask(offset, count, out_mask.as_mut_ptr(), out_mask.len()) };
+    ok.then_some(out_mask[0])
+}
+
+pub fn store_scoped_warm_observe_shm_lock(available: bool, normal_shm: u8, offset: i32, count: i32, flags: i32) -> (bool, [u8; 2]) {
+    let mut out_next = [0u8; 2];
+    let res = unsafe { ffi::aq_bridge_store_scoped_warm_observe_shm_lock(available, normal_shm, offset, count, flags, out_next.as_mut_ptr(), out_next.len()) };
+    (res, out_next)
+}
+
+pub fn store_scoped_warm_db_lock_step(available: bool, normal_lock: i32, scoped_lock: bool, is_unlock: bool, lock_level: i32) -> Option<[i64; 2]> {
+    let mut out_next = [0i64; 2];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_warm_db_lock_step(available, normal_lock, scoped_lock, is_unlock, lock_level, out_next.as_mut_ptr(), out_next.len()) };
+    ok.then_some(out_next)
+}
+
+pub fn store_scoped_warm_shm_scope_step(available: bool, normal_shm: u8, scoped_shm: u8, is_unlock: bool, offset: i32, count: i32, flags: i32) -> Option<u8> {
+    let mut out_next_shm = [0u8; 1];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_warm_shm_scope_step(available, normal_shm, scoped_shm, is_unlock, offset, count, flags, out_next_shm.as_mut_ptr(), out_next_shm.len()) };
+    ok.then_some(out_next_shm[0])
+}
+
+pub fn store_scoped_authorizer_allowed(phase: u8, has_accessor: bool, action_tag: u8, db_name: &[u8], table_name: &[u8], col_or_fn: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_authorizer_allowed(phase, has_accessor, action_tag, db_name.as_ptr(), db_name.len(), table_name.as_ptr(), table_name.len(), col_or_fn.as_ptr(), col_or_fn.len()) }
+}
+
+pub fn store_preserve_is_valid_identifier(value: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_preserve_is_valid_identifier(value.as_ptr(), value.len()) }
+}
+
+pub fn store_preserve_validate_artifact_hex(artifact: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_preserve_validate_artifact_hex(artifact.as_ptr(), artifact.len()) }
+}
+
+pub fn store_preserve_terminal_allowed(data_count: usize, byte_count: usize, pressure: bool, stop: bool, state_tag: u8, has_exit: bool, exit_code: i32) -> bool {
+    unsafe { ffi::aq_bridge_store_preserve_terminal_allowed(data_count, byte_count, pressure, stop, state_tag, has_exit, exit_code) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_preserve_observation_step(seq: usize, data_count: usize, byte_count: usize, pressure: bool, stop: bool, has_terminal: bool, obs_kind: u8, expected_ordinal: usize, obs_ordinal: usize, obs_run_seq: usize, obs_ms: u64, binding_matches: bool, data_text: &[u8], term_state: u8, has_exit: bool, exit_code: i32) -> Option<[usize; 4]> {
+    let mut out_next = [0usize; 4];
+    let ok = unsafe { ffi::aq_bridge_store_preserve_observation_step(seq, data_count, byte_count, pressure, stop, has_terminal, obs_kind, expected_ordinal, obs_ordinal, obs_run_seq, obs_ms, binding_matches, data_text.as_ptr(), data_text.len(), term_state, has_exit, exit_code, out_next.as_mut_ptr(), out_next.len()) };
+    ok.then_some(out_next)
+}
+
+pub fn store_preserve_is_detach_eligible(seq: usize, pressure: bool, stop: bool, has_terminal: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_preserve_is_detach_eligible(seq, pressure, stop, has_terminal) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_preserve_validate_phase_shape(phase_tag: u8, managed: bool, has_initial_bound: bool, has_managed_start: bool, has_managed_restart: bool, has_detached: bool, has_adopted: bool, has_ready: bool, has_activated: bool, has_withdrawn: bool, has_applied: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_preserve_validate_phase_shape(phase_tag, managed, has_initial_bound, has_managed_start, has_managed_restart, has_detached, has_adopted, has_ready, has_activated, has_withdrawn, has_applied) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_preserve_reconcile_phase_step(op_tag: u8, cur_phase: u8, has_existing_receipt: bool, existing_matches: bool, old_epoch: u64, receipt_epoch: u64, now_ms: u64, occurrence_matches: bool, occurrence_is_new: bool, prefix_ok: bool, detach_eligible: bool) -> (u8, u8) {
+    let mut out_next_phase = [0u8; 1];
+    let res = unsafe { ffi::aq_bridge_store_preserve_reconcile_phase_step(op_tag, cur_phase, has_existing_receipt, existing_matches, old_epoch, receipt_epoch, now_ms, occurrence_matches, occurrence_is_new, prefix_ok, detach_eligible, out_next_phase.as_mut_ptr(), out_next_phase.len()) };
+    (res, out_next_phase[0])
+}
+
+pub fn store_preserve_validate_raw_run_row(has_pid: bool, pid_i64: i64, started_at_ms: i64, has_ended: bool, ended_at_ms: i64, uses_secrets: i64, cut_off: i64) -> bool {
+    unsafe { ffi::aq_bridge_store_preserve_validate_raw_run_row(has_pid, pid_i64, started_at_ms, has_ended, ended_at_ms, uses_secrets, cut_off) }
+}
+
+pub fn store_trigger_parse_scope(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_trigger_parse_scope(raw.as_ptr(), raw.len()) }
+}
+
+pub fn store_trigger_parse_global_executor(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_trigger_parse_global_executor(raw.as_ptr(), raw.len()) }
+}
+
+pub fn store_trigger_parse_board_action(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_trigger_parse_board_action(raw.as_ptr(), raw.len()) }
+}
+
+pub fn store_trigger_parse_kind(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_trigger_parse_kind(raw.as_ptr(), raw.len()) }
+}
+
+pub fn store_trigger_parse_outcome(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_trigger_parse_outcome(raw.as_ptr(), raw.len()) }
+}
+
+pub fn store_trigger_parse_event_state(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_trigger_parse_event_state(raw.as_ptr(), raw.len()) }
+}
+
+pub fn store_memory_parse_ledger_state(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_store_memory_parse_ledger_state(raw.as_ptr(), raw.len()) }
+}
+
+pub fn store_error_is_transient_sqlite(sqlite_code: i32) -> bool {
+    unsafe { ffi::aq_bridge_store_error_is_transient_sqlite(sqlite_code) }
+}
+
+pub fn store_error_is_unreadable(error_kind: u8, sqlite_code: i32) -> bool {
+    unsafe { ffi::aq_bridge_store_error_is_unreadable(error_kind, sqlite_code) }
+}
+
+pub fn store_error_to_api_code(error_kind: u8) -> (u8, bool) {
+    let mut out_retryable = [0u8; 1];
+    let res = unsafe { ffi::aq_bridge_store_error_to_api_code(error_kind, out_retryable.as_mut_ptr(), out_retryable.len()) };
+    (res, out_retryable[0] != 0)
+}
+
+pub fn store_notes_check_seen_version(has_seen: bool, seen_version: u64, now_version: u64) -> u8 {
+    unsafe { ffi::aq_bridge_store_notes_check_seen_version(has_seen, seen_version, now_version) }
+}
+
+pub fn store_backlog_search_shows_done(with_done: bool, has_column: bool, has_parent: bool, has_query: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_backlog_search_shows_done(with_done, has_column, has_parent, has_query) }
+}
+
+pub fn store_backlog_parse_ticket_hash_number(word: &[u8]) -> Option<u64> {
+    let mut out_num = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_store_backlog_parse_ticket_hash_number(word.as_ptr(), word.len(), out_num.as_mut_ptr(), out_num.len()) };
+    ok.then_some(out_num[0])
+}
+
+pub fn engine_auth_session_expires_at_ms(now_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_engine_auth_session_expires_at_ms(now_ms) }
+}
+
+pub fn engine_auth_bootstrap_expires_at_ms(now_ms: u64, ttl_secs: u64) -> u64 {
+    unsafe { ffi::aq_bridge_engine_auth_bootstrap_expires_at_ms(now_ms, ttl_secs) }
+}
+
+pub fn engine_ws_fallback_should_reject(is_ws_upgrade: bool, path: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_ws_fallback_should_reject(is_ws_upgrade, path.as_ptr(), path.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn engine_ws_cswsh_verdict(is_ws_upgrade: bool, has_meta: bool, is_ws_route: bool, has_caller: bool, auth_method_tag: u8, sfs_state: u8, sfs_value: &[u8], origin_state: u8, origin_matches: bool) -> u16 {
+    unsafe { ffi::aq_bridge_engine_ws_cswsh_verdict(is_ws_upgrade, has_meta, is_ws_route, has_caller, auth_method_tag, sfs_state, sfs_value.as_ptr(), sfs_value.len(), origin_state, origin_matches) }
+}
+
+pub fn engine_ws_project_id_in_path(path: &[u8]) -> (u8, [usize; 2]) {
+    let mut out_span = [0usize; 2];
+    let res = unsafe { ffi::aq_bridge_engine_ws_project_id_in_path(path.as_ptr(), path.len(), out_span.as_mut_ptr(), out_span.len()) };
+    (res, out_span)
+}
+
+pub fn engine_http_errors_clamp_limit(has_limit: bool, limit: usize) -> usize {
+    unsafe { ffi::aq_bridge_engine_http_errors_clamp_limit(has_limit, limit) }
+}
+
+pub fn engine_http_page_errors_batch_ok(count: usize) -> bool {
+    unsafe { ffi::aq_bridge_engine_http_page_errors_batch_ok(count) }
+}
+
+pub fn engine_http_page_error_clamp_times(has_times: bool, times: usize) -> usize {
+    unsafe { ffi::aq_bridge_engine_http_page_error_clamp_times(has_times, times) }
+}
+
+pub fn engine_http_page_error_clamp_at_ms(has_at_ms: bool, at_ms: u64, now_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_engine_http_page_error_clamp_at_ms(has_at_ms, at_ms, now_ms) }
+}
+
+pub fn engine_webhook_validate_delivery_id(raw_id: &[u8]) -> Option<[usize; 2]> {
+    let mut out_span = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_engine_webhook_validate_delivery_id(raw_id.as_ptr(), raw_id.len(), out_span.as_mut_ptr(), out_span.len()) };
+    ok.then_some(out_span)
+}
+
+pub fn engine_webhook_check_replay_window(now_ms: u64, timestamp_secs: i64, replay_window_secs: u32) -> bool {
+    unsafe { ffi::aq_bridge_engine_webhook_check_replay_window(now_ms, timestamp_secs, replay_window_secs) }
+}
+
+pub fn engine_webhook_extract_v1_signature(raw_sig: &[u8]) -> Option<[usize; 2]> {
+    let mut out_span = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_engine_webhook_extract_v1_signature(raw_sig.as_ptr(), raw_sig.len(), out_span.as_mut_ptr(), out_span.len()) };
+    ok.then_some(out_span)
+}
+
+pub fn engine_vault_is_core_crate_target(root: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_is_core_crate_target(root.as_ptr(), root.len()) }
+}
+
+pub fn engine_vault_is_core_crate_dir(root: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_is_core_crate_dir(root.as_ptr(), root.len()) }
+}
+
+pub fn engine_vault_is_workspace_tracing_target(place: &[u8], root_is_registered_module: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_is_workspace_tracing_target(place.as_ptr(), place.len(), root_is_registered_module) }
+}
+
+pub fn engine_vault_is_workspace_source_path(place: &[u8], root_is_registered_module: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_is_workspace_source_path(place.as_ptr(), place.len(), root_is_registered_module) }
+}
+
+pub fn engine_vault_is_static_place_kind_allowed(kind_tag: u8, place: &[u8], is_registered_route_or_cmd: bool, is_core_tool: bool, is_registered_module: bool, is_registered_provider: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_is_static_place_kind_allowed(kind_tag, place.as_ptr(), place.len(), is_registered_route_or_cmd, is_core_tool, is_registered_module, is_registered_provider) }
+}
+
+pub fn engine_crash_place_of_span(file_path: &[u8]) -> Option<[usize; 2]> {
+    let mut out_span = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_engine_crash_place_of_span(file_path.as_ptr(), file_path.len(), out_span.as_mut_ptr(), out_span.len()) };
+    ok.then_some(out_span)
+}
+
+pub fn engine_crash_lasted_bucket(elapsed_ms: u64) -> (u8, u64) {
+    let mut out_value = [0u64; 1];
+    let res = unsafe { ffi::aq_bridge_engine_crash_lasted_bucket(elapsed_ms, out_value.as_mut_ptr(), out_value.len()) };
+    (res, out_value[0])
+}
+
+pub fn engine_hang_spans_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    unsafe { ffi::aq_bridge_engine_hang_spans_overlap(a_start, a_end, b_start, b_end) }
+}
+
+pub fn engine_dirfs_validate_rel_path(rel: &[u8], allow_reserved: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_dirfs_validate_rel_path(rel.as_ptr(), rel.len(), allow_reserved) }
+}
+
+pub fn engine_msgfiles_is_safe_segment(value: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_msgfiles_is_safe_segment(value.as_ptr(), value.len()) }
+}
+
+pub fn engine_portrait_parse_data_url_spans(data_url: &[u8]) -> Option<[usize; 4]> {
+    let mut out_spans = [0usize; 4];
+    let ok = unsafe { ffi::aq_bridge_engine_portrait_parse_data_url_spans(data_url.as_ptr(), data_url.len(), out_spans.as_mut_ptr(), out_spans.len()) };
+    ok.then_some(out_spans)
+}
+
+pub fn engine_portrait_validate_base64(encoded: &[u8]) -> Option<usize> {
+    let mut out_decoded_len = [0usize; 1];
+    let ok = unsafe { ffi::aq_bridge_engine_portrait_validate_base64(encoded.as_ptr(), encoded.len(), out_decoded_len.as_mut_ptr(), out_decoded_len.len()) };
+    ok.then_some(out_decoded_len[0])
+}
+
+pub fn engine_doc_validate_snapshot_sha256(sha256: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_doc_validate_snapshot_sha256(sha256.as_ptr(), sha256.len()) }
+}
+
+pub fn engine_doc_megabytes_tenths(bytes: u64) -> Option<[u64; 2]> {
+    let mut out_parts = [0u64; 2];
+    let ok = unsafe { ffi::aq_bridge_engine_doc_megabytes_tenths(bytes, out_parts.as_mut_ptr(), out_parts.len()) };
+    ok.then_some(out_parts)
+}
+
+pub fn engine_doc_preview_is_binary(bytes: &[u8], max_scan: usize) -> bool {
+    unsafe { ffi::aq_bridge_engine_doc_preview_is_binary(bytes.as_ptr(), bytes.len(), max_scan) }
+}
+
+pub fn engine_doc_page_has_doctype(page: &[u8]) -> (bool, usize) {
+    let mut out_body_start = [0usize; 1];
+    let res = unsafe { ffi::aq_bridge_engine_doc_page_has_doctype(page.as_ptr(), page.len(), out_body_start.as_mut_ptr(), out_body_start.len()) };
+    (res, out_body_start[0])
+}
+
+pub fn engine_doc_file_serve_policy(is_external: bool, download: bool, mime_kind: u8, has_shown_media_type: bool, in_frame: bool, has_valid_pass: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_doc_file_serve_policy(is_external, download, mime_kind, has_shown_media_type, in_frame, has_valid_pass) }
+}
+
+pub fn engine_project_files_validate_rel_path(rel: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_project_files_validate_rel_path(rel.as_ptr(), rel.len()) }
+}
+
+pub fn engine_web_pass_can_spend(pass_matches: bool, doc_matches: bool, version_matches: bool, now_ms: u64, until_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_engine_web_pass_can_spend(pass_matches, doc_matches, version_matches, now_ms, until_ms) }
+}
+
+pub fn engine_http_msgfile_upload_size_ok(has_content_length: bool, content_length: usize, max_bytes: usize) -> bool {
+    unsafe { ffi::aq_bridge_engine_http_msgfile_upload_size_ok(has_content_length, content_length, max_bytes) }
+}
+
+pub fn engine_custody_is_safe_flat_name(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_custody_is_safe_flat_name(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_custody_state_is_held(state_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_engine_custody_state_is_held(state_tag) }
+}
+
+pub fn engine_custody_quota_allows(held_items: usize, held_bytes: u64, add_bytes: u64) -> bool {
+    unsafe { ffi::aq_bridge_engine_custody_quota_allows(held_items, held_bytes, add_bytes) }
+}
+
+pub fn engine_custody_reconcile_pending(state_tag: u8, slot_exists: bool, fingerprint_matches: bool, src_exists: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_custody_reconcile_pending(state_tag, slot_exists, fingerprint_matches, src_exists) }
+}
+
+pub fn engine_setup_scan_budget_status(total_bytes: u64, elapsed_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_engine_setup_scan_budget_status(total_bytes, elapsed_ms) }
+}
+
+pub fn engine_setup_validate_anchored_rel_bytes(rel: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_setup_validate_anchored_rel_bytes(rel.as_ptr(), rel.len()) }
+}
+
+pub fn engine_managed_preserve_safe_name(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_managed_preserve_safe_name(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_managed_preserve_marker_valid(schema: i64, expected_schema: i64, launcher_pid: u32, artifact_hex: &[u8], file_mode: u32, require_private_mode: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_managed_preserve_marker_valid(schema, expected_schema, launcher_pid, artifact_hex.as_ptr(), artifact_hex.len(), file_mode, require_private_mode) }
+}
+
+pub fn engine_preserve_protocol_accepts(call_tag: u8, ctrl_kind: u8, answer_tag: u8, receipt_kind: u8) -> bool {
+    unsafe { ffi::aq_bridge_engine_preserve_protocol_accepts(call_tag, ctrl_kind, answer_tag, receipt_kind) }
+}
+
+pub fn engine_vault_stamp_matches_settled(before_seq: u64, after_seq: u64) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_stamp_matches_settled(before_seq, after_seq) }
+}
+
+pub fn engine_vault_seqlock_step(seq: u64, is_enter: bool, pending: bool) -> u64 {
+    unsafe { ffi::aq_bridge_engine_vault_seqlock_step(seq, is_enter, pending) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn engine_policy_authority_step(op_tag: u8, active: bool, retired: bool, cur_enabled: bool, generation: u64, expected_gen: u64, next_enabled: bool, next_changed: bool, refresh_err: bool) -> (u8, [u64; 2]) {
+    let mut out_next = [0u64; 2];
+    let res = unsafe { ffi::aq_bridge_engine_policy_authority_step(op_tag, active, retired, cur_enabled, generation, expected_gen, next_enabled, next_changed, refresh_err, out_next.as_mut_ptr(), out_next.len()) };
+    (res, out_next)
+}
+
+pub fn engine_sse_initial_cursor(latest: u64, has_last_event_id: bool, last_event_id: u64, has_after: bool, after: u64, journal_mismatch: bool) -> (bool, u64) {
+    let mut out_cursor = [0u64; 1];
+    let res = unsafe { ffi::aq_bridge_engine_sse_initial_cursor(latest, has_last_event_id, last_event_id, has_after, after, journal_mismatch, out_cursor.as_mut_ptr(), out_cursor.len()) };
+    (res, out_cursor[0])
+}
+
+pub fn engine_change_authorize_fenced(has_caller: bool, has_limits: bool, has_policy: bool, gate_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_engine_change_authorize_fenced(has_caller, has_limits, has_policy, gate_tag) }
+}
+
+pub fn engine_discovery_is_skip_dir(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_discovery_is_skip_dir(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_worktree_scheduler_can_admit(active_count: usize, max_concurrency: usize, has_repo: bool, repo_is_busy: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_worktree_scheduler_can_admit(active_count, max_concurrency, has_repo, repo_is_busy) }
 }

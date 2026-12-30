@@ -1,0 +1,1070 @@
+import std::testing
+
+test "batch24 part A & B: desktop (1..9) and daemon (10..14)" {
+    let good_code: []u8 = "0123456789abcdef0123456789abcdef0123456789abcdef".bytes()
+    let bad_hex_code: []u8 = "0123456789abcdef0123456789abcdef0123456789abcdeg".bytes()
+    let short_code: []u8 = "0123456789abcdef".bytes()
+
+    // 1. desktop_validate_attach_reply
+    testing::expect(desktop_validate_attach_reply(true, true, 43120, good_code, 128, true))
+    testing::expect(desktop_validate_attach_reply(true, true, 1, good_code, 65536, true))
+    testing::expect(!desktop_validate_attach_reply(false, true, 43120, good_code, 128, true))
+    testing::expect(!desktop_validate_attach_reply(true, false, 43120, good_code, 128, true))
+    testing::expect(!desktop_validate_attach_reply(true, true, 0, good_code, 128, true))
+    testing::expect(!desktop_validate_attach_reply(true, true, 43120, good_code, 0, true))
+    testing::expect(!desktop_validate_attach_reply(true, true, 43120, good_code, 65537, true))
+    testing::expect(!desktop_validate_attach_reply(true, true, 43120, good_code, 128, false))
+    testing::expect(!desktop_validate_attach_reply(true, true, 43120, bad_hex_code, 128, true))
+    testing::expect(!desktop_validate_attach_reply(true, true, 43120, short_code, 128, true))
+
+    // 2. desktop_env_should_scrub
+    testing::expect(desktop_env_should_scrub("AQ_PROFILE_DIR".bytes()))
+    testing::expect(desktop_env_should_scrub("CLAUDE_API_KEY".bytes()))
+    testing::expect(desktop_env_should_scrub("ANTHROPIC_API_KEY".bytes()))
+    testing::expect(desktop_env_should_scrub("MCP_TOKEN".bytes()))
+    testing::expect(desktop_env_should_scrub("CARGO_HOME".bytes()))
+    testing::expect(!desktop_env_should_scrub("HOME".bytes()))
+    testing::expect(!desktop_env_should_scrub("PATH".bytes()))
+    testing::expect(!desktop_env_should_scrub("aq_profile".bytes()))
+    testing::expect(!desktop_env_should_scrub("AQ".bytes()))
+
+    // 3. desktop_connect_decision
+    testing::expect(desktop_connect_decision(false, true, false, 0, false, false) == 0)
+    testing::expect(desktop_connect_decision(true, true, true, 0, false, false) == 1)
+    testing::expect(desktop_connect_decision(false, false, true, 3, true, true) == 2)
+    testing::expect(desktop_connect_decision(true, false, true, 3, true, true) == 3)
+    testing::expect(desktop_connect_decision(true, false, true, 3, false, true) == 4)
+    testing::expect(desktop_connect_decision(true, false, true, 3, true, false) == 4)
+    testing::expect(desktop_connect_decision(true, false, true, 1, true, true) == 4)
+    testing::expect(desktop_connect_decision(false, false, false, 3, true, true) == 4)
+
+    // 4. desktop_spawn_poll_deadline_ms (Bug Fix #1: overflow-safe monotonic clamp)
+    testing::expect(desktop_spawn_poll_deadline_ms(1000, 1000, 0, false, false) == 61000)
+    testing::expect(desktop_spawn_poll_deadline_ms(1000, 5000, 61000, true, false) == 8000)
+    testing::expect(desktop_spawn_poll_deadline_ms(1000, 60000, 61000, true, false) == 61000)
+    testing::expect(desktop_spawn_poll_deadline_ms(1000, 5000, 61000, true, true) == 61000)
+    testing::expect(
+        desktop_spawn_poll_deadline_ms(18446744073709551600, 18446744073709551600, 0, false, false)
+        == 18446744073709551615,
+    )
+
+    // 5. desktop_default_port (Bug Fix #2: empty AQ_PROFILE_DIR="" uses default port 43120)
+    testing::expect(desktop_default_port(false, "".bytes()) == 43120)
+    testing::expect(desktop_default_port(true, "".bytes()) == 43120)
+    testing::expect(desktop_default_port(true, "/tmp/custom".bytes()) == 0)
+
+    // 6. desktop_is_launcher_url (Bug Fix #3: rejects userinfo, port, query, fragment)
+    testing::expect(desktop_is_launcher_url("tauri://localhost/".bytes()))
+    testing::expect(!desktop_is_launcher_url("tauri://user@localhost/".bytes()))
+    testing::expect(!desktop_is_launcher_url("tauri://localhost:9999/".bytes()))
+    testing::expect(!desktop_is_launcher_url("tauri://localhost/?a=1".bytes()))
+    testing::expect(!desktop_is_launcher_url("tauri://localhost/#x".bytes()))
+    testing::expect(!desktop_is_launcher_url("tauri://localhost/start-engine".bytes()))
+
+    // 7. desktop_is_allowed_engine_url (Bug Fix #4: rejects userinfo & leading-zero ports)
+    testing::expect(desktop_is_allowed_engine_url("http://127.0.0.1:43120/".bytes(), 43120))
+    testing::expect(
+        desktop_is_allowed_engine_url("http://127.0.0.1:43120/v1/status?a=1#h".bytes(), 43120),
+    )
+    testing::expect(desktop_is_allowed_engine_url("http://127.0.0.1:43120".bytes(), 43120))
+    testing::expect(desktop_is_allowed_engine_url("http://127.0.0.1/".bytes(), 80))
+    testing::expect(desktop_is_allowed_engine_url("http://127.0.0.1:80/".bytes(), 80))
+    testing::expect(!desktop_is_allowed_engine_url("http://127.0.0.1/".bytes(), 43120))
+    testing::expect(
+        !desktop_is_allowed_engine_url("http://user:pass@127.0.0.1:43120/".bytes(), 43120),
+    )
+    testing::expect(
+        !desktop_is_allowed_engine_url("http://127.0.0.1:43120@evil.com/".bytes(), 43120),
+    )
+    testing::expect(!desktop_is_allowed_engine_url("http://127.0.0.1:043120/".bytes(), 43120))
+    testing::expect(!desktop_is_allowed_engine_url("https://127.0.0.1:43120/".bytes(), 43120))
+    testing::expect(!desktop_is_allowed_engine_url("http://127.0.0.1:43120/\n".bytes(), 43120))
+    testing::expect(!desktop_is_allowed_engine_url("http://127.0.0.1:43120/".bytes(), 0))
+
+    // 8. desktop_navigation_action
+    testing::expect(
+        desktop_navigation_action("tauri://localhost/start-engine".bytes(), 0, true) == 2,
+    )
+    testing::expect(
+        desktop_navigation_action("tauri://localhost/start-engine".bytes(), 0, false) == 0,
+    )
+    testing::expect(
+        desktop_navigation_action("tauri://localhost/start-engine".bytes(), 43120, true) == 0,
+    )
+    testing::expect(desktop_navigation_action("tauri://localhost/".bytes(), 0, false) == 1)
+    testing::expect(
+        desktop_navigation_action("http://127.0.0.1:43120/app".bytes(), 43120, false) == 1,
+    )
+    testing::expect(desktop_navigation_action("https://evil.example/".bytes(), 43120, false) == 0)
+
+    // 9. desktop_page_load_should_enter
+    testing::expect(desktop_page_load_should_enter(true, "tauri://localhost/".bytes()))
+    testing::expect(!desktop_page_load_should_enter(false, "tauri://localhost/".bytes()))
+    testing::expect(!desktop_page_load_should_enter(true, "http://127.0.0.1:43120/".bytes()))
+
+    // 10. daemon_parse_isolated_role
+    testing::expect(daemon_parse_isolated_role("--aq-preserve-finite-worker".bytes()) == 1)
+    testing::expect(daemon_parse_isolated_role("--aq-preserve-isolated-launcher".bytes()) == 2)
+    testing::expect(daemon_parse_isolated_role("--aq-preserve-owner".bytes()) == 3)
+    testing::expect(daemon_parse_isolated_role("--aq-preserve-controller".bytes()) == 4)
+    testing::expect(daemon_parse_isolated_role("--profile".bytes()) == 0)
+
+    // 11. daemon_validate_isolated_role_args (Bug Fix #5: closes non-UTF8/unexpected arg on owner/controller & bad launcher name)
+    testing::expect(daemon_validate_isolated_role_args(0, false, "".bytes(), false) == 0)
+    testing::expect(daemon_validate_isolated_role_args(1, false, "".bytes(), false) == 1)
+    testing::expect(daemon_validate_isolated_role_args(1, true, "extra".bytes(), false) == 2)
+    testing::expect(daemon_validate_isolated_role_args(2, true, "pilot_1-ok".bytes(), false) == 3)
+    testing::expect(daemon_validate_isolated_role_args(2, false, "".bytes(), false) == 2)
+    testing::expect(daemon_validate_isolated_role_args(2, true, "".bytes(), false) == 2)
+    testing::expect(daemon_validate_isolated_role_args(2, true, "../bad".bytes(), false) == 2)
+    testing::expect(daemon_validate_isolated_role_args(2, true, "pilot".bytes(), true) == 2)
+    testing::expect(daemon_validate_isolated_role_args(3, false, "".bytes(), false) == 3)
+    testing::expect(daemon_validate_isolated_role_args(3, true, "".bytes(), false) == 2)
+    testing::expect(daemon_validate_isolated_role_args(4, false, "".bytes(), false) == 3)
+    testing::expect(daemon_validate_isolated_role_args(4, true, "unexpected".bytes(), false) == 2)
+    testing::expect(daemon_validate_isolated_role_args(5, false, "".bytes(), false) == 2)
+
+    // 12..14. daemon CLI flags, login shell, module capability flags
+    testing::expect(daemon_validate_cli_flags(false, false, 0))
+    testing::expect(!daemon_validate_cli_flags(false, true, 0))
+    testing::expect(!daemon_validate_cli_flags(false, false, 1))
+    testing::expect(daemon_validate_cli_flags(true, true, 3))
+    testing::expect(daemon_should_probe_login_shell(false))
+    testing::expect(!daemon_should_probe_login_shell(true))
+    testing::expect(daemon_module_cap_flags(0) == 0)
+    testing::expect(daemon_module_cap_flags(1) == 7)
+    testing::expect(daemon_module_cap_flags(2) == 13)
+    testing::expect(daemon_module_cap_flags(3) == 255)
+}
+
+test "batch24 part C1: store module_tx sql_guard & authorizer (15..25)" {
+    // 15..18. ident, short table name, owned_or_sequence (Bug Fix #6), authorizer action
+    testing::expect(store_sql_validate_ident("label_1".bytes()))
+    testing::expect(store_sql_validate_ident("_col".bytes()))
+    testing::expect(!store_sql_validate_ident("1col".bytes()))
+    testing::expect(!store_sql_validate_ident("".bytes()))
+    testing::expect(store_sql_validate_table_short_name("items_v2".bytes()))
+    testing::expect(!store_sql_validate_table_short_name("Items".bytes()))
+    testing::expect(!store_sql_validate_table_short_name("_items".bytes()))
+    testing::expect(store_sql_is_owned_or_sequence("demo_items".bytes(), "demo".bytes()))
+    testing::expect(store_sql_is_owned_or_sequence("sqlite_sequence".bytes(), "demo".bytes()))
+    // Bug Fix #6: empty module_id, reserved "sqlite", >32-byte module_id, & bare "demo_" rejected
+    testing::expect(!store_sql_is_owned_or_sequence("_items".bytes(), "".bytes()))
+    testing::expect(!store_sql_is_owned_or_sequence("sqlite_master".bytes(), "sqlite".bytes()))
+    testing::expect(
+        store_sql_is_owned_or_sequence(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_x".bytes(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".bytes(),
+        ),
+    )
+    testing::expect(
+        !store_sql_is_owned_or_sequence(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_x".bytes(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".bytes(),
+        ),
+    )
+    testing::expect(!store_sql_is_owned_or_sequence("demo_".bytes(), "demo".bytes()))
+    testing::expect(!store_sql_is_owned_or_sequence("projects".bytes(), "demo".bytes()))
+    testing::expect(store_sql_authorize_module_action(0, "projects".bytes(), "demo".bytes()))
+    testing::expect(store_sql_authorize_module_action(6, "demo_items".bytes(), "demo".bytes()))
+    testing::expect(!store_sql_authorize_module_action(6, "projects".bytes(), "demo".bytes()))
+    testing::expect(!store_sql_authorize_module_action(9, "demo_items".bytes(), "demo".bytes()))
+
+    // 19. store_sql_lex_next_token (Bug Fix #7: odd hex blob rejected, strict UTF-8)
+    var sp3: [3]usize = [0, 0, 0]
+    testing::expect(
+        store_sql_lex_next_token("SELECT X'0A'".bytes(), 0, mut sp3[0..]) == 1
+        && sp3[0] == 0
+        && sp3[1] == 6,
+    )
+    testing::expect(store_sql_lex_next_token("SELECT X'0A'".bytes(), sp3[2], mut sp3[0..]) == 4)
+    testing::expect(store_sql_lex_next_token("X'0AB'".bytes(), 0, mut sp3[0..]) == 255)
+    testing::expect(store_sql_lex_next_token("?1where".bytes(), 0, mut sp3[0..]) == 255)
+    testing::expect(store_sql_lex_next_token(":a::b".bytes(), 0, mut sp3[0..]) == 255)
+    testing::expect(store_sql_lex_next_token("123where".bytes(), 0, mut sp3[0..]) == 255)
+    testing::expect(store_sql_lex_next_token("1_000".bytes(), 0, mut sp3[0..]) == 5)
+    testing::expect(store_sql_lex_next_token("0x1F".bytes(), 0, mut sp3[0..]) == 5)
+    testing::expect(store_sql_lex_next_token("3.14e-2".bytes(), 0, mut sp3[0..]) == 5)
+    testing::expect(store_sql_lex_next_token("DELETE \x0bFROM x".bytes(), 6, mut sp3[0..]) == 255)
+    testing::expect(store_sql_lex_next_token("\xef\xbb\xbfSELECT".bytes(), 0, mut sp3[0..]) == 255)
+
+    // 20..23. keyword classifiers
+    testing::expect(store_sql_is_allowed_leading_keyword("select".bytes()))
+    testing::expect(store_sql_is_allowed_leading_keyword("WITH".bytes()))
+    testing::expect(!store_sql_is_allowed_leading_keyword("PRAGMA".bytes()))
+    testing::expect(store_sql_is_forbidden_keyword("pragma".bytes()))
+    testing::expect(store_sql_is_forbidden_keyword("LOAD_EXTENSION".bytes()))
+    testing::expect(!store_sql_is_forbidden_keyword("SELECT".bytes()))
+    testing::expect(store_sql_is_from_clause_terminator("returning".bytes()))
+    testing::expect(!store_sql_is_from_clause_terminator("replace".bytes()))
+    testing::expect(store_sql_is_conflict_action("rollback".bytes()))
+    testing::expect(!store_sql_is_conflict_action("tasks".bytes()))
+
+    // 25. store_sql_quoted_ident_equals_owned
+    testing::expect(store_sql_quoted_ident_equals_owned("\"demo_items\"".bytes(), "demo".bytes()))
+    testing::expect(store_sql_quoted_ident_equals_owned("\"demo_a\"\"b\"".bytes(), "demo".bytes()))
+    testing::expect(!store_sql_quoted_ident_equals_owned("\"demo_\"".bytes(), "demo".bytes()))
+    testing::expect(!store_sql_quoted_ident_equals_owned("\"projects\"".bytes(), "demo".bytes()))
+
+    // 24. store_sql_validate_owned_sql (Bug Fixes #8..#11 + full module_isolation attack vectors)
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "SELECT \"label\", X'0A', 1_000, 0x1F, 3.14e-2 FROM \"demo_items\" WHERE id = ?1 AND label = :name AND label != 'utf8 \xc3\xa9' -- note\n".bytes(),
+        )
+        == 0,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "SELECT s.label FROM (SELECT label FROM demo_items) s, demo_items d;".bytes(),
+        )
+        == 0,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "WITH c AS (SELECT id FROM demo_items) SELECT * FROM c".bytes(),
+        )
+        == 0,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "UPDATE OR IGNORE demo_items SET label = 'ok'".bytes(),
+        )
+        == 0,
+    )
+    // Bug Fix #8: empty/reserved "sqlite" module_id & bare prefix rejected
+    testing::expect(store_sql_validate_owned_sql("".bytes(), "SELECT * FROM _items".bytes()) == 2)
+    testing::expect(
+        store_sql_validate_owned_sql("sqlite".bytes(), "SELECT * FROM sqlite_master".bytes()) == 2,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "SELECT * FROM demo_".bytes()) == 8,
+    )
+    // Bug Fix #9: multiple trailing semicolons rejected
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "SELECT * FROM demo_items;;".bytes()) == 4,
+    )
+    // Bug Fix #10: UPDATE OR <non-conflict-action> rejected
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "UPDATE OR projects demo_items SET x = 1".bytes(),
+        )
+        == 8,
+    )
+    // Bug Fix #11: global unbalanced parens & malformed WITH CTE rejected
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "SELECT * FROM demo_items WHERE (id = 1".bytes(),
+        )
+        == 7,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "WITH c SELECT * FROM demo_items".bytes())
+        == 7,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "WITH c AS NOT (SELECT 1) SELECT * FROM demo_items".bytes(),
+        )
+        == 7,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "WITH RECURSIVE a(x) AS MATERIALIZED (SELECT 1), b AS NOT MATERIALIZED (SELECT 2) SELECT * FROM a, b".bytes(),
+        )
+        == 0,
+    )
+    // Classic bypass vectors all rejected:
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "SELECT * FROM projects".bytes()) == 8,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "SELECT * FROM main.demo_items".bytes()) == 8,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "WITH tasks AS (SELECT 1) DELETE FROM tasks".bytes(),
+        )
+        == 8,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "SELECT * FROM demo_items, tasks".bytes())
+        == 8,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "SELECT * FROM (tasks)".bytes()) == 8,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "SELECT tasks.secret FROM demo_items replace, tasks".bytes(),
+        )
+        == 8,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "SELECT projects.name FROM demo_items a JOIN demo_items b ON a.id = :where, projects".bytes(),
+        )
+        == 8,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql("demo".bytes(), "PRAGMA foreign_keys = OFF".bytes()) == 5,
+    )
+    testing::expect(
+        store_sql_validate_owned_sql(
+            "demo".bytes(),
+            "SELECT * FROM demo_items; DELETE FROM projects".bytes(),
+        )
+        == 4,
+    )
+}
+
+test "batch24 part C2..C4: store scoped_read, preserve & domain parsers (26..62)" {
+    // 26..28. WindowBudget
+    var u1: [1]usize = [0]
+    var r1: [1]u32 = [0]
+    var q3: [3]u64 = [0, 0, 0]
+    testing::expect(
+        store_scoped_budget_charge_pool(10, 100, 1024, false, 64, mut u1[0..]) && u1[0] == 960,
+    )
+    testing::expect(!store_scoped_budget_charge_pool(100, 100, 1024, false, 64, mut u1[0..]))
+    testing::expect(store_scoped_budget_charge_io(10, 100, 5, false, mut r1[0..]) && r1[0] == 4)
+    testing::expect(
+        store_scoped_budget_charge_read(10, 100, 5, 5, 4096, false, 0, 512, 4096, mut q3[0..])
+        && q3[2] == 3584,
+    )
+    testing::expect(
+        !store_scoped_budget_charge_read(10, 100, 5, 5, 4096, false, -1, 512, 4096, mut q3[0..]),
+    )
+
+    // 29..30. attested file & vfs_policy (Bug Fix #12: negative bytes rejected)
+    testing::expect(store_scoped_attested_file_valid(0, 4096))
+    testing::expect(!store_scoped_attested_file_valid(2, 4096))
+    testing::expect(!store_scoped_attested_file_valid(0, -1))
+    var q4: [4]u64 = [0, 0, 0, 0]
+    testing::expect(
+        store_scoped_vfs_decide(
+                3,
+                0,
+                1,
+                10,
+                0,
+                0,
+                512,
+                2,
+                1,
+                10,
+                0,
+                4096,
+                1,
+                11,
+                1,
+                8192,
+                true,
+                10,
+                10,
+                4096,
+                mut q4[0..],
+            )
+            == 1
+        && q4[0] == 9
+        && q4[1] == 9
+        && q4[2] == 3584,
+    )
+    // SnapshotCleanup survives budget_ready == false on canonical DB handle
+    testing::expect(
+        store_scoped_vfs_decide(
+            3,
+            3,
+            1,
+            10,
+            0,
+            0,
+            0,
+            1,
+            1,
+            10,
+            0,
+            4096,
+            0,
+            0,
+            0,
+            0,
+            false,
+            0,
+            0,
+            0,
+            mut q4[0..],
+        )
+        == 4,
+    )
+    // Bug Fix #12: negative attested file bytes refused
+    testing::expect(
+        store_scoped_vfs_decide(
+            3,
+            0,
+            1,
+            10,
+            0,
+            0,
+            512,
+            1,
+            1,
+            10,
+            0,
+            -4096,
+            0,
+            0,
+            0,
+            0,
+            true,
+            10,
+            10,
+            4096,
+            mut q4[0..],
+        )
+        == 5,
+    )
+
+    // 31..35. structural_work, account_step, arena layout/sizes/header
+    var q1: [1]u64 = [0]
+    testing::expect(store_scoped_structural_work(0, mut q1[0..]) && q1[0] > 0)
+    testing::expect(store_scoped_structural_work(33554432, mut q1[0..]) && q1[0] > 0)
+    testing::expect(!store_scoped_structural_work(33554433, mut q1[0..]))
+    testing::expect(
+        store_scoped_account_step(0, 0, 0, false, 0, false, 128, true, mut q3[0..])
+        && q3[0] == 128
+        && q3[1] == 128
+        && q3[2] == 0,
+    )
+    testing::expect(
+        store_scoped_account_step(2, 128, 128, false, 128, true, 256, true, mut q3[0..])
+        && q3[0] == 256
+        && q3[1] == 384
+        && q3[2] == 0,
+    )
+    testing::expect(store_scoped_account_step(4, 256, 384, false, 0, false, 0, false, mut q3[0..]))
+    testing::expect(store_scoped_arena_layout_valid(48))
+    testing::expect(!store_scoped_arena_layout_valid(47))
+    testing::expect(!store_scoped_arena_layout_valid(50))
+    var u2: [2]usize = [0, 0]
+    testing::expect(store_scoped_arena_block_sizes(1, mut u2[0..]) && u2[0] == 16 && u2[1] == 48)
+    testing::expect(!store_scoped_arena_block_sizes(0, mut u2[0..]))
+    testing::expect(store_scoped_arena_header_valid(32, 64, 9014602534351980785, 16, 48))
+    testing::expect(!store_scoped_arena_header_valid(32, 64, 9014602579960056049, 16, 48))
+    testing::expect(!store_scoped_arena_header_valid(32, 40, 9014602534351980785, 16, 48))
+
+    // 36..41. WarmFile & scoped authorizer (Bug Fixes #13 & #14)
+    testing::expect(store_scoped_warm_admissible(true, false, false, 0, 0, 1, 0, true))
+    testing::expect(!store_scoped_warm_admissible(true, false, false, 0, 0, 1, 0, false))
+    var b1: [1]u8 = [0]
+    var b2: [2]u8 = [0, 0]
+    testing::expect(store_scoped_warm_shm_mask(3, 2, mut b1[0..]) && b1[0] == 24)
+    testing::expect(!store_scoped_warm_shm_mask(7, 2, mut b1[0..]))
+    testing::expect(
+        store_scoped_warm_observe_shm_lock(true, 0, 3, 1, 6, mut b2[0..])
+        && b2[0] == 1
+        && b2[1] == 8,
+    )
+    // Bug Fix #13: contradictory LOCK|UNLOCK (1|2|4 = 7) faults available=0
+    testing::expect(
+        !store_scoped_warm_observe_shm_lock(true, 8, 3, 1, 7, mut b2[0..]) && b2[0] == 0,
+    )
+    var i2: [2]i64 = [0, 0]
+    testing::expect(
+        store_scoped_warm_db_lock_step(true, 0, false, false, 1, mut i2[0..]) && i2[1] == 1,
+    )
+    testing::expect(
+        store_scoped_warm_db_lock_step(true, 0, true, true, 0, mut i2[0..])
+        && i2[0] == 0
+        && i2[1] == 0,
+    )
+    testing::expect(
+        store_scoped_warm_shm_scope_step(true, 0, 0, false, 3, 1, 6, mut b1[0..]) && b1[0] == 8,
+    )
+    testing::expect(
+        store_scoped_warm_shm_scope_step(true, 0, 8, true, 3, 1, 5, mut b1[0..]) && b1[0] == 0,
+    )
+    // Bug Fix #14: out-of-range offset rejected cleanly without shift overflow
+    testing::expect(!store_scoped_warm_shm_scope_step(true, 0, 0, false, 99, 1, 6, mut b1[0..]))
+    testing::expect(
+        store_scoped_authorizer_allowed(
+            3,
+            false,
+            3,
+            "main".bytes(),
+            "projects".bytes(),
+            "archived_at_ms".bytes(),
+        ),
+    )
+    testing::expect(
+        !store_scoped_authorizer_allowed(6, false, 4, "".bytes(), "".bytes(), "typeof".bytes()),
+    )
+    testing::expect(
+        store_scoped_authorizer_allowed(
+            4,
+            false,
+            4,
+            "".bytes(),
+            "".bytes(),
+            "octet_length".bytes(),
+        ),
+    )
+    testing::expect(
+        !store_scoped_authorizer_allowed(3, true, 2, "".bytes(), "".bytes(), "".bytes()),
+    )
+
+    // 42..49. Preserve validation, observation FSM, phase shape, reconcile CAS (Bug Fix #15), raw run row
+    testing::expect(store_preserve_is_valid_identifier("op-1_a.b:c".bytes()))
+    testing::expect(!store_preserve_is_valid_identifier("op/1".bytes()))
+    let hex64: []u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".bytes()
+    testing::expect(store_preserve_validate_artifact_hex(hex64))
+    testing::expect(!store_preserve_validate_artifact_hex("0123".bytes()))
+    testing::expect(store_preserve_terminal_allowed(3, 4, false, false, 1, true, 0))
+    testing::expect(!store_preserve_terminal_allowed(3, 4, false, false, 1, true, 1))
+    testing::expect(store_preserve_terminal_allowed(0, 0, false, true, 3, false, 0))
+    var u4: [4]usize = [0, 0, 0, 0]
+    testing::expect(
+        store_preserve_observation_step(
+            0,
+            0,
+            0,
+            false,
+            false,
+            false,
+            0,
+            1,
+            1,
+            1,
+            100,
+            true,
+            "".bytes(),
+            0,
+            false,
+            0,
+            mut u4[0..],
+        )
+        && u4[0] == 1,
+    )
+    testing::expect(
+        store_preserve_observation_step(
+            3,
+            0,
+            0,
+            false,
+            false,
+            false,
+            3,
+            4,
+            4,
+            4,
+            200,
+            true,
+            "ab".bytes(),
+            0,
+            false,
+            0,
+            mut u4[0..],
+        )
+        && u4[0] == 4
+        && u4[1] == 1
+        && u4[2] == 2,
+    )
+    testing::expect(store_preserve_is_detach_eligible(3, false, false, false))
+    testing::expect(!store_preserve_is_detach_eligible(3, true, false, false))
+    testing::expect(
+        store_preserve_validate_phase_shape(
+            0,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        store_preserve_validate_phase_shape(
+            6,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+        ),
+    )
+    testing::expect(
+        !store_preserve_validate_phase_shape(
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+                0,
+                1,
+                false,
+                false,
+                1,
+                1,
+                100,
+                true,
+                false,
+                true,
+                true,
+                mut b1[0..],
+            )
+            == 0
+        && b1[0] == 3,
+    )
+    // Bug Fix #15: idempotent replay of Detached requires cur_phase in 3..=6, rejects Prepared(1) or Aborted(2)
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+            0,
+            3,
+            true,
+            true,
+            1,
+            1,
+            100,
+            true,
+            false,
+            true,
+            true,
+            mut b1[0..],
+        )
+        == 1,
+    )
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+            0,
+            1,
+            true,
+            true,
+            1,
+            1,
+            100,
+            true,
+            false,
+            true,
+            true,
+            mut b1[0..],
+        )
+        == 2,
+    )
+    // P1-4: Ready (op=2) and Active (op=3) enforce checked old_epoch + 1
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+                2,
+                4,
+                false,
+                false,
+                1,
+                2,
+                100,
+                true,
+                false,
+                true,
+                false,
+                mut b1[0..],
+            )
+            == 0
+        && b1[0] == 5,
+    )
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+            2,
+            4,
+            false,
+            false,
+            1,
+            1,
+            100,
+            true,
+            false,
+            true,
+            false,
+            mut b1[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+            2,
+            4,
+            false,
+            false,
+            18446744073709551615,
+            0,
+            100,
+            true,
+            false,
+            true,
+            false,
+            mut b1[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+                3,
+                5,
+                false,
+                false,
+                1,
+                2,
+                100,
+                true,
+                false,
+                true,
+                false,
+                mut b1[0..],
+            )
+            == 0
+        && b1[0] == 6,
+    )
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+            3,
+            5,
+            false,
+            false,
+            1,
+            999,
+            100,
+            true,
+            false,
+            true,
+            false,
+            mut b1[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        store_preserve_reconcile_phase_step(
+            3,
+            6,
+            true,
+            true,
+            1,
+            1,
+            100,
+            true,
+            false,
+            true,
+            false,
+            mut b1[0..],
+        )
+        == 2,
+    )
+    testing::expect(store_preserve_validate_raw_run_row(true, 42, 1000, false, 0, 0, 0))
+    testing::expect(!store_preserve_validate_raw_run_row(true, 4294967296, 1000, false, 0, 0, 0))
+
+    // 50..62. Trigger row parsers, memory ledger state, store error mappers, notes version, backlog search (Bug Fix #16)
+    testing::expect(store_trigger_parse_scope("project".bytes()) == 0)
+    testing::expect(store_trigger_parse_scope("global".bytes()) == 1)
+    testing::expect(store_trigger_parse_scope("bad".bytes()) == 255)
+    testing::expect(store_trigger_parse_global_executor("personal_assistant".bytes()) == 0)
+    testing::expect(store_trigger_parse_global_executor("new_chat".bytes()) == 1)
+    testing::expect(store_trigger_parse_board_action("start_next".bytes()) == 0)
+    testing::expect(store_trigger_parse_board_action("start_event_ticket".bytes()) == 1)
+    testing::expect(store_trigger_parse_kind("agent_closed".bytes()) == 6)
+    testing::expect(store_trigger_parse_outcome("unknown_after_restart".bytes()) == 6)
+    testing::expect(store_trigger_parse_event_state("retired".bytes()) == 4)
+    testing::expect(store_memory_parse_ledger_state("staged".bytes()) == 0)
+    testing::expect(store_memory_parse_ledger_state("owned".bytes()) == 1)
+    testing::expect(store_error_is_transient_sqlite(5))
+    testing::expect(!store_error_is_transient_sqlite(19))
+    testing::expect(store_error_is_unreadable(0, 19))
+    testing::expect(!store_error_is_unreadable(0, 5))
+    testing::expect(store_error_is_unreadable(3, 0))
+    var ret1: [1]u8 = [0]
+    testing::expect(store_error_to_api_code(11, mut ret1[0..]) == 3 && ret1[0] == 1)
+    testing::expect(store_error_to_api_code(12, mut ret1[0..]) == 6 && ret1[0] == 1)
+    testing::expect(store_error_to_api_code(14, mut ret1[0..]) == 5 && ret1[0] == 0)
+    testing::expect(store_notes_check_seen_version(true, 4, 4) == 0)
+    testing::expect(store_notes_check_seen_version(false, 0, 4) == 1)
+    testing::expect(store_notes_check_seen_version(true, 3, 4) == 2)
+    testing::expect(store_backlog_search_shows_done(false, false, false, true))
+    testing::expect(!store_backlog_search_shows_done(false, false, false, false))
+    testing::expect(
+        store_backlog_parse_ticket_hash_number("#42".bytes(), mut q1[0..]) && q1[0] == 42,
+    )
+    // Bug Fix #16: signed "#+42" rejected
+    testing::expect(!store_backlog_parse_ticket_hash_number("#+42".bytes(), mut q1[0..]))
+    testing::expect(!store_backlog_parse_ticket_hash_number("#".bytes(), mut q1[0..]))
+}
+
+test "batch24 part D1..D4: engine auth, ws, webhooks, vault, dirfs, docs, custody & runtime (63..110)" {
+    // 63..64. Auth expiry (Bug Fix #17: overflow-safe saturating session expiry)
+    testing::expect(engine_auth_session_expires_at_ms(1000) == 2592001000)
+    testing::expect(engine_auth_session_expires_at_ms(18446744073709551615) == 18446744073709551615)
+    testing::expect(engine_auth_bootstrap_expires_at_ms(1000, 15) == 16000)
+    testing::expect(
+        engine_auth_bootstrap_expires_at_ms(1000, 18446744073709551615) == 18446744073709551615,
+    )
+
+    // 65..67. WS guard (Bug Fixes #18 & #19)
+    testing::expect(engine_ws_fallback_should_reject(true, "/index.html".bytes()))
+    testing::expect(!engine_ws_fallback_should_reject(true, "/v1/ws".bytes()))
+    testing::expect(
+        engine_ws_cswsh_verdict(true, true, true, true, 0, 1, " same-origin\t".bytes(), 1, true)
+        == 0,
+    )
+    testing::expect(
+        engine_ws_cswsh_verdict(true, true, true, true, 0, 1, "same-origin\n".bytes(), 1, true)
+        == 403,
+    )
+    testing::expect(
+        engine_ws_cswsh_verdict(true, true, true, true, 0, 0, "".bytes(), 0, false) == 403,
+    )
+    testing::expect(
+        engine_ws_cswsh_verdict(true, true, true, true, 1, 0, "".bytes(), 0, false) == 0,
+    )
+    testing::expect(
+        engine_ws_cswsh_verdict(true, false, true, true, 1, 0, "".bytes(), 0, false) == 500,
+    )
+    var s2: [2]usize = [0, 0]
+    testing::expect(
+        engine_ws_project_id_in_path("/v1/projects/proj_1/ws".bytes(), mut s2[0..]) == 1
+        && s2[0] == 13
+        && s2[1] == 19,
+    )
+    testing::expect(engine_ws_project_id_in_path("/v1/ws".bytes(), mut s2[0..]) == 0)
+    testing::expect(engine_ws_project_id_in_path("/v1/projects/../ws".bytes(), mut s2[0..]) == 2)
+    testing::expect(engine_ws_project_id_in_path("/projects/".bytes(), mut s2[0..]) == 2)
+    testing::expect(
+        engine_ws_project_id_in_path("/v1/projects/a\x00b/ws".bytes(), mut s2[0..]) == 2,
+    )
+
+    // 68..71. HTTP error bounds
+    testing::expect(engine_http_errors_clamp_limit(false, 0) == 100)
+    testing::expect(engine_http_errors_clamp_limit(true, 0) == 1)
+    testing::expect(engine_http_errors_clamp_limit(true, 9999) == 500)
+    testing::expect(engine_http_page_errors_batch_ok(20))
+    testing::expect(!engine_http_page_errors_batch_ok(21))
+    testing::expect(engine_http_page_error_clamp_times(false, 0) == 1)
+    testing::expect(engine_http_page_error_clamp_times(true, 5000) == 1000)
+    testing::expect(engine_http_page_error_clamp_at_ms(true, 500, 300) == 300)
+    testing::expect(engine_http_page_error_clamp_at_ms(false, 0, 300) == 300)
+
+    // 72..74. Webhooks (Bug Fixes #20 & #21)
+    testing::expect(
+        engine_webhook_validate_delivery_id(" deliv-123 ".bytes(), mut s2[0..])
+        && s2[0] == 1
+        && s2[1] == 10,
+    )
+    // Bug Fix #20: ':' delimiter injection rejected!
+    testing::expect(!engine_webhook_validate_delivery_id("foo:bar".bytes(), mut s2[0..]))
+    testing::expect(engine_webhook_check_replay_window(1000000, 995, 10))
+    // Bug Fix #21: negative timestamp rejected!
+    testing::expect(!engine_webhook_check_replay_window(0, -1, 300))
+    let good_sig: []u8 = "v1=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".bytes()
+    testing::expect(
+        engine_webhook_extract_v1_signature(good_sig, mut s2[0..]) && s2[0] == 3 && s2[1] == 67,
+    )
+    testing::expect(!engine_webhook_extract_v1_signature("v1=ABCDEF".bytes(), mut s2[0..]))
+
+    // 75..82. Vault redaction, crash & hang (Bug Fixes #22..#24)
+    testing::expect(engine_vault_is_core_crate_target("engine_sdk".bytes()))
+    testing::expect(!engine_vault_is_core_crate_target("engine-sdk".bytes()))
+    testing::expect(engine_vault_is_core_crate_dir("engine-sdk".bytes()))
+    testing::expect(engine_vault_is_workspace_tracing_target("engine::upkeep".bytes(), false))
+    testing::expect(!engine_vault_is_workspace_tracing_target("engine::".bytes(), false))
+    testing::expect(
+        engine_vault_is_workspace_source_path("engine/src/errors/hang.rs".bytes(), false),
+    )
+    // P2-6: 6-byte "a/b.rs" allowed for 1-char registered module
+    testing::expect(engine_vault_is_workspace_source_path("a/b.rs".bytes(), true))
+    testing::expect(!engine_vault_is_workspace_source_path("a/b.rs".bytes(), false))
+    // Bug Fix #22: single-dot segment and bare ".rs" rejected
+    testing::expect(!engine_vault_is_workspace_source_path("engine/./a.rs".bytes(), false))
+    testing::expect(!engine_vault_is_workspace_source_path("engine/.rs".bytes(), false))
+    testing::expect(
+        engine_vault_is_static_place_kind_allowed(3, "setup".bytes(), false, false, false, false),
+    )
+    testing::expect(
+        !engine_vault_is_static_place_kind_allowed(6, "srv".bytes(), true, true, true, true),
+    )
+    testing::expect(
+        engine_crash_place_of_span("/a/crates/engine/src/lib.rs".bytes(), mut s2[0..])
+        && s2[0] == 10
+        && s2[1] == 27,
+    )
+    // Bug Fix #23: empty tail after /registry/src/crate/ does not return empty span
+    testing::expect(
+        engine_crash_place_of_span("/registry/src/foo/".bytes(), mut s2[0..])
+        && s2[0] == 0
+        && s2[1] == 18,
+    )
+    var q1: [1]u64 = [0]
+    testing::expect(engine_crash_lasted_bucket(119999, mut q1[0..]) == 0 && q1[0] == 119)
+    testing::expect(engine_crash_lasted_bucket(300000, mut q1[0..]) == 1 && q1[0] == 5)
+    testing::expect(engine_crash_lasted_bucket(7200000, mut q1[0..]) == 2 && q1[0] == 2)
+    testing::expect(engine_hang_spans_overlap(10, 20, 15, 25))
+    // Bug Fix #24: degenerate/inverted interval rejected
+    testing::expect(!engine_hang_spans_overlap(20, 10, 15, 25))
+    testing::expect(!engine_hang_spans_overlap(15, 15, 10, 20))
+
+    // 83..94. DirFS, message files, portraits, documents, project files, web pass (Bug Fixes #25..#29)
+    testing::expect(engine_dirfs_validate_rel_path("notes/topic.md".bytes(), false) == 0)
+    // Bug Fix #25: non-canonical "//", "/./", trailing "/" rejected
+    testing::expect(engine_dirfs_validate_rel_path("notes//topic.md".bytes(), false) == 1)
+    testing::expect(engine_dirfs_validate_rel_path("notes/./topic.md".bytes(), false) == 1)
+    testing::expect(engine_dirfs_validate_rel_path("notes/".bytes(), false) == 1)
+    testing::expect(engine_dirfs_validate_rel_path(".aq-tmp-123".bytes(), false) == 2)
+    testing::expect(engine_dirfs_validate_rel_path(".sync.json".bytes(), true) == 3)
+    testing::expect(engine_dirfs_validate_rel_path("INDEX.md".bytes(), false) == 4)
+    testing::expect(engine_dirfs_validate_rel_path("INDEX.md".bytes(), true) == 0)
+    testing::expect(engine_dirfs_validate_rel_path("MEMORY.md".bytes(), false) == 0)
+    testing::expect(engine_dirfs_validate_rel_path(".gitignore".bytes(), false) == 4)
+    testing::expect(engine_dirfs_validate_rel_path(".gitignore".bytes(), true) == 0)
+    testing::expect(engine_msgfiles_is_safe_segment("conv_1-a".bytes()))
+    testing::expect(!engine_msgfiles_is_safe_segment("../conv".bytes()))
+    var s4: [4]usize = [0, 0, 0, 0]
+    testing::expect(
+        engine_portrait_parse_data_url_spans("data:image/webp;base64,Zm9v".bytes(), mut s4[0..])
+        && s4[0] == 5
+        && s4[1] == 15
+        && s4[2] == 23
+        && s4[3] == 27,
+    )
+    // P2-7: non-ASCII / non-graphic media_type rejected
+    testing::expect(
+        !engine_portrait_parse_data_url_spans("data:image/\xff;base64,AA==".bytes(), mut s4[0..]),
+    )
+    var d1: [1]usize = [0]
+    testing::expect(engine_portrait_validate_base64("Zm9v".bytes(), mut d1[0..]) && d1[0] == 3)
+    testing::expect(engine_portrait_validate_base64("Zg==".bytes(), mut d1[0..]) && d1[0] == 1)
+    testing::expect(engine_portrait_validate_base64("Zm8=".bytes(), mut d1[0..]) && d1[0] == 2)
+    // Bug Fix #26: non-zero trailing base64 pad bits rejected ("Zh==" has lower 4 bits 0001 != 0; "Zm9=" has lower 2 bits 01 != 0)
+    testing::expect(!engine_portrait_validate_base64("Zh==".bytes(), mut d1[0..]))
+    testing::expect(!engine_portrait_validate_base64("Zm9=".bytes(), mut d1[0..]))
+    // Bug Fix #27: empty string & short hex rejected as snapshot SHA-256
+    let lhex64: []u8 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".bytes()
+    testing::expect(engine_doc_validate_snapshot_sha256(lhex64))
+    testing::expect(!engine_doc_validate_snapshot_sha256("".bytes()))
+    testing::expect(!engine_doc_validate_snapshot_sha256("deadbeef".bytes()))
+    // Bug Fix #28: overflow-free tenths of MiB across full u64
+    var p2: [2]u64 = [0, 0]
+    testing::expect(engine_doc_megabytes_tenths(1048576, mut p2[0..]) && p2[0] == 1 && p2[1] == 0)
+    testing::expect(engine_doc_megabytes_tenths(1048577, mut p2[0..]) && p2[0] == 1 && p2[1] == 1)
+    testing::expect(
+        engine_doc_megabytes_tenths(18446744073709551615, mut p2[0..])
+        && p2[0] == 17592186044416
+        && p2[1] == 0,
+    )
+    testing::expect(engine_doc_preview_is_binary("a\x00b".bytes(), 8000))
+    testing::expect(!engine_doc_preview_is_binary("hello".bytes(), 8000))
+    testing::expect(
+        engine_doc_page_has_doctype("\xef\xbb\xbf<!DOCTYPE html>".bytes(), mut d1[0..])
+        && d1[0] == 3,
+    )
+    testing::expect(engine_doc_file_serve_policy(false, false, 0, true, false, false) == 0)
+    testing::expect(engine_doc_file_serve_policy(false, false, 1, true, false, false) == 1)
+    testing::expect(engine_doc_file_serve_policy(false, false, 1, false, false, false) == 0)
+    testing::expect(engine_doc_file_serve_policy(true, false, 2, true, false, false) == 0)
+    testing::expect(engine_doc_file_serve_policy(false, false, 2, true, false, false) == 2)
+    testing::expect(engine_doc_file_serve_policy(false, false, 3, true, true, true) == 4)
+    testing::expect(engine_doc_file_serve_policy(true, false, 3, true, true, true) == 3)
+    testing::expect(engine_doc_file_serve_policy(false, false, 3, false, true, true) == 0)
+    // Bug Fix #29: backslash rejected in project_files rel path
+    testing::expect(engine_project_files_validate_rel_path("src/main.rs".bytes()))
+    testing::expect(!engine_project_files_validate_rel_path(".git/config".bytes()))
+    testing::expect(!engine_project_files_validate_rel_path(".git\\config".bytes()))
+    testing::expect(engine_web_pass_can_spend(true, true, true, 100, 200))
+    testing::expect(!engine_web_pass_can_spend(true, true, true, 200, 200))
+    testing::expect(engine_http_msgfile_upload_size_ok(true, 1024, 2048))
+    testing::expect(!engine_http_msgfile_upload_size_ok(true, 4096, 2048))
+
+    // 95..110. Custody, scan budget, managed preserve, protocol, seqlock, policy, SSE, change, discovery, scheduler
+    // Bug Fix #30: leading '.' rejected in flat custody name
+    testing::expect(engine_custody_is_safe_flat_name("gen-1.obj".bytes()))
+    testing::expect(!engine_custody_is_safe_flat_name(".hidden".bytes()))
+    testing::expect(
+        engine_custody_state_is_held(0)
+        && engine_custody_state_is_held(2)
+        && !engine_custody_state_is_held(3),
+    )
+    testing::expect(engine_custody_quota_allows(499, 134217720, 8))
+    testing::expect(!engine_custody_quota_allows(499, 134217720, 9))
+    testing::expect(engine_custody_reconcile_pending(0, true, true, false) == 1)
+    testing::expect(engine_custody_reconcile_pending(0, true, true, true) == 2)
+    testing::expect(engine_custody_reconcile_pending(0, false, false, true) == 4)
+    testing::expect(engine_custody_reconcile_pending(0, false, false, false) == 5)
+    testing::expect(engine_setup_scan_budget_status(100, 100) == 0)
+    testing::expect(engine_setup_scan_budget_status(268435457, 100) == 1)
+    testing::expect(engine_setup_scan_budget_status(100, 30001) == 2)
+    testing::expect(engine_setup_validate_anchored_rel_bytes("a/b/c".bytes()))
+    testing::expect(!engine_setup_validate_anchored_rel_bytes("a//b".bytes()))
+    testing::expect(engine_managed_preserve_safe_name("pilot_01".bytes()))
+    // Bug Fix #31: launcher_pid > i32::MAX rejected
+    testing::expect(engine_managed_preserve_marker_valid(118, 118, 1234, lhex64, 448, true))
+    testing::expect(!engine_managed_preserve_marker_valid(118, 118, 2147483648, lhex64, 448, true))
+    testing::expect(!engine_managed_preserve_marker_valid(118, 118, 1234, lhex64, 493, true))
+    testing::expect(engine_preserve_protocol_accepts(3, 2, 5, 1))
+    testing::expect(!engine_preserve_protocol_accepts(3, 2, 5, 2))
+    testing::expect(!engine_preserve_protocol_accepts(3, 2, 10, 1))
+    // P2-9: out-of-range ctrl_kind rejected even when answer_tag == Refused(9)
+    testing::expect(!engine_preserve_protocol_accepts(3, 99, 9, 0))
+    testing::expect(!engine_preserve_protocol_accepts(4, 10, 9, 0))
+    testing::expect(engine_preserve_protocol_accepts(3, 9, 9, 0))
+    testing::expect(engine_vault_stamp_matches_settled(4, 4))
+    testing::expect(!engine_vault_stamp_matches_settled(3, 3))
+    // Bug Fix #32: seqlock saturates at u64::MAX (odd) instead of ABA-wrapping to 0
+    testing::expect(engine_vault_seqlock_step(0, true, false) == 1)
+    testing::expect(engine_vault_seqlock_step(1, false, false) == 2)
+    testing::expect(engine_vault_seqlock_step(1, false, true) == 1)
+    testing::expect(
+        engine_vault_seqlock_step(18446744073709551615, false, false) == 18446744073709551615,
+    )
+    testing::expect(
+        engine_policy_authority_step(0, false, false, false, 0, 0, true, false, false, mut p2[0..])
+            == 0
+        && p2[0] == 1,
+    )
+    testing::expect(
+        engine_policy_authority_step(4, true, false, true, 2, 1, false, false, false, mut p2[0..])
+        == 2,
+    )
+    testing::expect(
+        !engine_sse_initial_cursor(100, true, 50, true, 20, false, mut q1[0..]) && q1[0] == 50,
+    )
+    testing::expect(
+        engine_sse_initial_cursor(100, false, 0, true, 150, false, mut q1[0..]) && q1[0] == 100,
+    )
+    testing::expect(engine_change_authorize_fenced(false, false, false, 2))
+    testing::expect(!engine_change_authorize_fenced(true, false, true, 1))
+    testing::expect(engine_discovery_is_skip_dir("node_modules".bytes()))
+    testing::expect(engine_discovery_is_skip_dir(".git".bytes()))
+    testing::expect(!engine_discovery_is_skip_dir("my_repo".bytes()))
+    testing::expect(engine_worktree_scheduler_can_admit(3, 4, true, false))
+    testing::expect(!engine_worktree_scheduler_can_admit(4, 4, true, false))
+}

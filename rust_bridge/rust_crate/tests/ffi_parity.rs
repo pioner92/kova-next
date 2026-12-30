@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 26);
+    assert_eq!(EXPECTED_ABI_VERSION, 27);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3393,7 +3393,7 @@ fn batch18_abi_v21_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 26);
+    assert_eq!(EXPECTED_ABI_VERSION, 27);
 
     // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
 
@@ -3924,7 +3924,7 @@ fn batch19_abi_v22_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 26);
+    assert_eq!(EXPECTED_ABI_VERSION, 27);
 
     // ── Part A (1..9) ───────────────────────────────────────────────────────────────────────
 
@@ -4469,7 +4469,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 26);
+    assert_eq!(EXPECTED_ABI_VERSION, 27);
 
     // ── Part A: crates/profile/src/ (22 functions) ──────────────────────────────────────────
 
@@ -5165,7 +5165,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
 fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 26);
+    assert_eq!(abi_version(), 27);
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
 
     // ═════════════════════════════════════════════════════════════════════════════════
@@ -6427,7 +6427,7 @@ fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
 fn batch22_engine_sdk_and_remote_abi_v25_parity_and_bug_fixes() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 26);
+    assert_eq!(abi_version(), 27);
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
 
     // ═════════════════════════════════════════════════════════════════════════════════
@@ -8105,7 +8105,7 @@ fn batch22_engine_sdk_and_remote_abi_v25_parity_and_bug_fixes() {
 fn batch23_voice_budget_conductor_policy_control_redaction_abi_v26() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 26);
+    assert_eq!(abi_version(), 27);
 
     // 1. voice_budget_clock_rollback_ok
     assert!(voice_budget_clock_rollback_ok(100_000, 100_000));
@@ -8814,4 +8814,687 @@ fn batch23_runtime_types_quotas_env_access_parsers_process_orphan_custody_abi_v2
         .0,
         2
     );
+}
+
+#[test]
+fn batch24_desktop_daemon_store_abi_v27() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(EXPECTED_ABI_VERSION, 27);
+    assert_eq!(abi_version(), 27);
+
+    // ── Part A: crates/desktop/src/ (1..9, Bug Fixes #1..#4) ──
+    let good_code = b"0123456789abcdef0123456789abcdef0123456789abcdef";
+    let bad_hex = b"0123456789abcdef0123456789abcdef0123456789abcdeg";
+    // 1. desktop_validate_attach_reply
+    assert!(desktop_validate_attach_reply(true, true, 43120, good_code, 128, true));
+    assert!(desktop_validate_attach_reply(true, true, 1, good_code, 65_536, true));
+    assert!(!desktop_validate_attach_reply(false, true, 43120, good_code, 128, true));
+    assert!(!desktop_validate_attach_reply(true, false, 43120, good_code, 128, true));
+    assert!(!desktop_validate_attach_reply(true, true, 0, good_code, 128, true));
+    assert!(!desktop_validate_attach_reply(true, true, 43120, good_code, 0, true));
+    assert!(!desktop_validate_attach_reply(true, true, 43120, good_code, 65_537, true));
+    assert!(!desktop_validate_attach_reply(true, true, 43120, good_code, 128, false));
+    assert!(!desktop_validate_attach_reply(true, true, 43120, bad_hex, 128, true));
+    assert!(!desktop_validate_attach_reply(true, true, 43120, b"short", 128, true));
+
+    // 2. desktop_env_should_scrub
+    assert!(desktop_env_should_scrub(b"AQ_PROFILE_DIR"));
+    assert!(desktop_env_should_scrub(b"CLAUDE_API_KEY"));
+    assert!(desktop_env_should_scrub(b"ANTHROPIC_API_KEY"));
+    assert!(desktop_env_should_scrub(b"MCP_TOKEN"));
+    assert!(desktop_env_should_scrub(b"CARGO_HOME"));
+    assert!(!desktop_env_should_scrub(b"HOME"));
+    assert!(!desktop_env_should_scrub(b"PATH"));
+    assert!(!desktop_env_should_scrub(b"aq_profile"));
+    assert!(!desktop_env_should_scrub(b"AQ"));
+
+    // 3. desktop_connect_decision
+    assert_eq!(desktop_connect_decision(false, true, false, 0, false, false), 0);
+    assert_eq!(desktop_connect_decision(true, true, true, 0, false, false), 1);
+    assert_eq!(desktop_connect_decision(false, false, true, 3, true, true), 2);
+    assert_eq!(desktop_connect_decision(true, false, true, 3, true, true), 3);
+    assert_eq!(desktop_connect_decision(true, false, true, 3, false, true), 4);
+    assert_eq!(desktop_connect_decision(true, false, true, 3, true, false), 4);
+    assert_eq!(desktop_connect_decision(true, false, true, 1, true, true), 4);
+    assert_eq!(desktop_connect_decision(false, false, false, 3, true, true), 4);
+
+    // 4. desktop_spawn_poll_deadline_ms (Bug Fix #1: overflow-safe monotonic clamp)
+    assert_eq!(desktop_spawn_poll_deadline_ms(1_000, 1_000, 0, false, false), 61_000);
+    assert_eq!(desktop_spawn_poll_deadline_ms(1_000, 5_000, 61_000, true, false), 8_000);
+    assert_eq!(desktop_spawn_poll_deadline_ms(1_000, 60_000, 61_000, true, false), 61_000);
+    assert_eq!(desktop_spawn_poll_deadline_ms(1_000, 5_000, 61_000, true, true), 61_000);
+    assert_eq!(
+        desktop_spawn_poll_deadline_ms(u64::MAX - 15, u64::MAX - 15, 0, false, false),
+        u64::MAX
+    );
+
+    // 5. desktop_default_port (Bug Fix #2: empty AQ_PROFILE_DIR="" uses 43120)
+    assert_eq!(desktop_default_port(false, b""), 43120);
+    assert_eq!(desktop_default_port(true, b""), 43120);
+    assert_eq!(desktop_default_port(true, b"/tmp/custom-profile"), 0);
+
+    // 6. desktop_is_launcher_url (Bug Fix #3: rejects userinfo, port, query, fragment)
+    assert!(desktop_is_launcher_url(b"tauri://localhost/"));
+    assert!(!desktop_is_launcher_url(b"tauri://user@localhost/"));
+    assert!(!desktop_is_launcher_url(b"tauri://localhost:9999/"));
+    assert!(!desktop_is_launcher_url(b"tauri://localhost/?x=1"));
+    assert!(!desktop_is_launcher_url(b"tauri://localhost/#h"));
+    assert!(!desktop_is_launcher_url(b"tauri://localhost/start-engine"));
+
+    // 7. desktop_is_allowed_engine_url (Bug Fix #4: rejects userinfo & leading-zero ports)
+    assert!(desktop_is_allowed_engine_url(b"http://127.0.0.1:43120/", 43120));
+    assert!(desktop_is_allowed_engine_url(b"http://127.0.0.1:43120/v1/status?a=1#h", 43120));
+    assert!(desktop_is_allowed_engine_url(b"http://127.0.0.1:43120", 43120));
+    assert!(desktop_is_allowed_engine_url(b"http://127.0.0.1/", 80));
+    assert!(desktop_is_allowed_engine_url(b"http://127.0.0.1:80/", 80));
+    assert!(!desktop_is_allowed_engine_url(b"http://127.0.0.1/", 43120));
+    assert!(!desktop_is_allowed_engine_url(b"http://user:pass@127.0.0.1:43120/", 43120));
+    assert!(!desktop_is_allowed_engine_url(b"http://127.0.0.1:43120@evil.example/", 43120));
+    assert!(!desktop_is_allowed_engine_url(b"http://127.0.0.1:043120/", 43120));
+    assert!(!desktop_is_allowed_engine_url(b"https://127.0.0.1:43120/", 43120));
+    assert!(!desktop_is_allowed_engine_url(b"http://127.0.0.1:43120/\n", 43120));
+    assert!(!desktop_is_allowed_engine_url(b"http://127.0.0.1:43120/", 0));
+
+    // 8..9. desktop_navigation_action & desktop_page_load_should_enter
+    assert_eq!(desktop_navigation_action(b"tauri://localhost/start-engine", 0, true), 2);
+    assert_eq!(desktop_navigation_action(b"tauri://localhost/start-engine", 0, false), 0);
+    assert_eq!(desktop_navigation_action(b"tauri://localhost/start-engine", 43120, true), 0);
+    assert_eq!(desktop_navigation_action(b"tauri://localhost/", 0, false), 1);
+    assert_eq!(desktop_navigation_action(b"http://127.0.0.1:43120/app", 43120, false), 1);
+    assert_eq!(desktop_navigation_action(b"https://evil.example/", 43120, false), 0);
+    assert!(desktop_page_load_should_enter(true, b"tauri://localhost/"));
+    assert!(!desktop_page_load_should_enter(false, b"tauri://localhost/"));
+    assert!(!desktop_page_load_should_enter(true, b"http://127.0.0.1:43120/"));
+
+    // ── Part B: crates/daemon/src/ (10..14, Bug Fix #5) ──
+    assert_eq!(daemon_parse_isolated_role(b"--aq-preserve-finite-worker"), 1);
+    assert_eq!(daemon_parse_isolated_role(b"--aq-preserve-isolated-launcher"), 2);
+    assert_eq!(daemon_parse_isolated_role(b"--aq-preserve-owner"), 3);
+    assert_eq!(daemon_parse_isolated_role(b"--aq-preserve-controller"), 4);
+    assert_eq!(daemon_parse_isolated_role(b"--profile"), 0);
+    // 11. Bug Fix #5: unexpected arg (even empty/non-UTF8) on owner/controller & invalid launcher name rejected
+    assert_eq!(daemon_validate_isolated_role_args(0, false, b"", false), 0);
+    assert_eq!(daemon_validate_isolated_role_args(1, false, b"", false), 1);
+    assert_eq!(daemon_validate_isolated_role_args(1, true, b"extra", false), 2);
+    assert_eq!(daemon_validate_isolated_role_args(2, true, b"pilot_1-ok", false), 3);
+    assert_eq!(daemon_validate_isolated_role_args(2, false, b"", false), 2);
+    assert_eq!(daemon_validate_isolated_role_args(2, true, b"", false), 2);
+    assert_eq!(daemon_validate_isolated_role_args(2, true, b"../bad", false), 2);
+    assert_eq!(daemon_validate_isolated_role_args(2, true, b"pilot", true), 2);
+    assert_eq!(daemon_validate_isolated_role_args(3, false, b"", false), 3);
+    assert_eq!(daemon_validate_isolated_role_args(3, true, b"", false), 2);
+    assert_eq!(daemon_validate_isolated_role_args(4, false, b"", false), 3);
+    assert_eq!(daemon_validate_isolated_role_args(4, true, b"unexpected", false), 2);
+    assert_eq!(daemon_validate_isolated_role_args(5, false, b"", false), 2);
+    // 12..14. daemon flags, login shell probe, module capability bitmask
+    assert!(daemon_validate_cli_flags(false, false, 0));
+    assert!(!daemon_validate_cli_flags(false, true, 0));
+    assert!(!daemon_validate_cli_flags(false, false, 1));
+    assert!(daemon_validate_cli_flags(true, true, 3));
+    assert!(daemon_should_probe_login_shell(false));
+    assert!(!daemon_should_probe_login_shell(true));
+    assert_eq!(daemon_module_cap_flags(0), 0);
+    assert_eq!(daemon_module_cap_flags(1), 7);
+    assert_eq!(daemon_module_cap_flags(2), 13);
+    assert_eq!(daemon_module_cap_flags(3), 255);
+
+    // ── Part C1: crates/store/src/module_tx (15..25, Bug Fixes #6..#11) ──
+    assert!(store_sql_validate_ident(b"label_1"));
+    assert!(store_sql_validate_ident(b"_col"));
+    assert!(!store_sql_validate_ident(b"1col"));
+    assert!(!store_sql_validate_ident(b""));
+    assert!(store_sql_validate_table_short_name(b"items_v2"));
+    assert!(!store_sql_validate_table_short_name(b"Items"));
+    assert!(!store_sql_validate_table_short_name(b"_items"));
+    // 17. Bug Fix #6 + P2-8: empty module_id, reserved "sqlite", >32-byte module_id, & bare "<module>_" rejected
+    assert!(store_sql_is_owned_or_sequence(b"demo_items", b"demo"));
+    assert!(store_sql_is_owned_or_sequence(b"sqlite_sequence", b"demo"));
+    assert!(!store_sql_is_owned_or_sequence(b"_items", b""));
+    assert!(!store_sql_is_owned_or_sequence(b"sqlite_master", b"sqlite"));
+    assert!(store_sql_is_owned_or_sequence(
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_x",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ));
+    assert!(!store_sql_is_owned_or_sequence(
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_x",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ));
+    assert!(!store_sql_is_owned_or_sequence(b"demo_", b"demo"));
+    assert!(!store_sql_is_owned_or_sequence(b"projects", b"demo"));
+    // 18. store_sql_authorize_module_action
+    assert!(store_sql_authorize_module_action(0, b"projects", b"demo"));
+    assert!(store_sql_authorize_module_action(6, b"demo_items", b"demo"));
+    assert!(!store_sql_authorize_module_action(6, b"projects", b"demo"));
+    assert!(!store_sql_authorize_module_action(9, b"demo_items", b"demo"));
+    // 19. store_sql_lex_next_token (Bug Fix #7: odd hex blob & invalid UTF-8 rejected)
+    assert_eq!(store_sql_lex_next_token(b"SELECT X'0A'", 0), (1, [0, 6, 6]));
+    assert_eq!(store_sql_lex_next_token(b"SELECT X'0A'", 6).0, 4);
+    assert_eq!(store_sql_lex_next_token(b"X'0AB'", 0).0, 255);
+    assert_eq!(store_sql_lex_next_token(b"'\xff'", 0).0, 255);
+    assert_eq!(store_sql_lex_next_token(b"-- \xff\n", 0).0, 255);
+    assert_eq!(store_sql_lex_next_token(b"?1where", 0).0, 255);
+    assert_eq!(store_sql_lex_next_token(b":a::b", 0).0, 255);
+    assert_eq!(store_sql_lex_next_token(b"123where", 0).0, 255);
+    assert_eq!(store_sql_lex_next_token(b"1_000", 0).0, 5);
+    assert_eq!(store_sql_lex_next_token(b"0x1F", 0).0, 5);
+    assert_eq!(store_sql_lex_next_token(b"3.14e-2", 0).0, 5);
+    assert_eq!(store_sql_lex_next_token(b"DELETE \x0bFROM x", 6).0, 255);
+    assert_eq!(store_sql_lex_next_token(b"\xef\xbb\xbfSELECT", 0).0, 255);
+    // 20..23 & 25. keyword classifiers & quoted ident check
+    assert!(store_sql_is_allowed_leading_keyword(b"select"));
+    assert!(store_sql_is_allowed_leading_keyword(b"WITH"));
+    assert!(!store_sql_is_allowed_leading_keyword(b"PRAGMA"));
+    assert!(store_sql_is_forbidden_keyword(b"pragma"));
+    assert!(store_sql_is_forbidden_keyword(b"LOAD_EXTENSION"));
+    assert!(!store_sql_is_forbidden_keyword(b"SELECT"));
+    assert!(store_sql_is_from_clause_terminator(b"returning"));
+    assert!(!store_sql_is_from_clause_terminator(b"replace"));
+    assert!(store_sql_is_conflict_action(b"rollback"));
+    assert!(!store_sql_is_conflict_action(b"tasks"));
+    assert!(store_sql_quoted_ident_equals_owned(b"\"demo_items\"", b"demo"));
+    assert!(store_sql_quoted_ident_equals_owned(b"\"demo_a\"\"b\"", b"demo"));
+    assert!(!store_sql_quoted_ident_equals_owned(b"\"demo_\"", b"demo"));
+    assert!(!store_sql_quoted_ident_equals_owned(b"\"projects\"", b"demo"));
+    // 24. store_sql_validate_owned_sql (Bug Fixes #8..#11)
+    assert_eq!(
+        store_sql_validate_owned_sql(
+            b"demo",
+            b"SELECT \"label\", X'0A', 1_000, 0x1F, 3.14e-2 FROM \"demo_items\" WHERE id = ?1 AND label = :name AND label != 'utf8 \xc3\xa9' -- note\n"
+        ),
+        0
+    );
+    assert_eq!(
+        store_sql_validate_owned_sql(
+            b"demo",
+            b"SELECT s.label FROM (SELECT label FROM demo_items) s, demo_items d;"
+        ),
+        0
+    );
+    assert_eq!(
+        store_sql_validate_owned_sql(
+            b"demo",
+            b"WITH c AS (SELECT id FROM demo_items) SELECT * FROM c"
+        ),
+        0
+    );
+    assert_eq!(
+        store_sql_validate_owned_sql(b"demo", b"UPDATE OR IGNORE demo_items SET label = 'ok'"),
+        0
+    );
+    // Bug Fix #8 + P2-8: invalid/empty/reserved "sqlite" module_id & bare prefix
+    assert_eq!(store_sql_validate_owned_sql(b"", b"SELECT * FROM _items"), 2);
+    assert_eq!(store_sql_validate_owned_sql(b"sqlite", b"SELECT * FROM sqlite_master"), 2);
+    assert_eq!(store_sql_validate_owned_sql(b"demo", b"SELECT * FROM demo_"), 8);
+    // Bug Fix #9: multiple trailing semicolons rejected
+    assert_eq!(store_sql_validate_owned_sql(b"demo", b"SELECT * FROM demo_items;;"), 4);
+    // Bug Fix #10: UPDATE OR <non-conflict> rejected
+    assert_eq!(
+        store_sql_validate_owned_sql(b"demo", b"UPDATE OR projects demo_items SET x = 1"),
+        8
+    );
+    // Bug Fix #11: unbalanced parens & malformed WITH CTE rejected
+    assert_eq!(
+        store_sql_validate_owned_sql(b"demo", b"SELECT * FROM demo_items WHERE (id = 1"),
+        7
+    );
+    assert_eq!(
+        store_sql_validate_owned_sql(b"demo", b"WITH c SELECT * FROM demo_items"),
+        7
+    );
+    assert_eq!(
+        store_sql_validate_owned_sql(
+            b"demo",
+            b"WITH c AS NOT (SELECT 1) SELECT * FROM demo_items"
+        ),
+        7
+    );
+    assert_eq!(
+        store_sql_validate_owned_sql(
+            b"demo",
+            b"WITH RECURSIVE a(x) AS MATERIALIZED (SELECT 1), b AS NOT MATERIALIZED (SELECT 2) SELECT * FROM a, b"
+        ),
+        0
+    );
+    // Isolation bypass vectors
+    assert_eq!(store_sql_validate_owned_sql(b"demo", b"SELECT * FROM projects"), 8);
+    assert_eq!(store_sql_validate_owned_sql(b"demo", b"SELECT * FROM main.demo_items"), 8);
+    assert_eq!(
+        store_sql_validate_owned_sql(b"demo", b"WITH tasks AS (SELECT 1) DELETE FROM tasks"),
+        8
+    );
+    assert_eq!(store_sql_validate_owned_sql(b"demo", b"SELECT * FROM demo_items, tasks"), 8);
+    assert_eq!(store_sql_validate_owned_sql(b"demo", b"SELECT * FROM (tasks)"), 8);
+    assert_eq!(
+        store_sql_validate_owned_sql(b"demo", b"SELECT tasks.secret FROM demo_items replace, tasks"),
+        8
+    );
+    assert_eq!(
+        store_sql_validate_owned_sql(
+            b"demo",
+            b"SELECT projects.name FROM demo_items a JOIN demo_items b ON a.id = :where, projects"
+        ),
+        8
+    );
+    assert_eq!(store_sql_validate_owned_sql(b"demo", b"PRAGMA foreign_keys = OFF"), 5);
+    assert_eq!(
+        store_sql_validate_owned_sql(b"demo", b"SELECT * FROM demo_items; DELETE FROM projects"),
+        4
+    );
+
+    // ── Part C2: crates/store/src/scoped_read (26..41, Bug Fixes #12..#14) ──
+    assert_eq!(store_scoped_budget_charge_pool(10, 100, 1024, false, 64), Some(960));
+    assert_eq!(store_scoped_budget_charge_pool(100, 100, 1024, false, 64), None);
+    assert_eq!(store_scoped_budget_charge_io(10, 100, 5, false), Some(4));
+    assert_eq!(store_scoped_budget_charge_io(10, 100, 0, false), None);
+    assert_eq!(
+        store_scoped_budget_charge_read(10, 100, 5, 5, 4096, false, 0, 512, 4096),
+        Some([4, 4, 3584])
+    );
+    assert_eq!(
+        store_scoped_budget_charge_read(10, 100, 5, 5, 4096, false, -1, 512, 4096),
+        None
+    );
+    assert!(store_scoped_attested_file_valid(0, 4096));
+    assert!(!store_scoped_attested_file_valid(2, 4096));
+    assert!(!store_scoped_attested_file_valid(0, -1));
+    assert_eq!(
+        store_scoped_vfs_decide(
+            3, 0, 1, 10, 0, 0, 512, 2, 1, 10, 0, 4096, 1, 11, 1, 8192, true, 10, 10, 4096
+        ),
+        (1, [9, 9, 3584, 0])
+    );
+    assert_eq!(
+        store_scoped_vfs_decide(
+            3, 1, 1, 10, 0, 0, 0, 2, 1, 10, 0, 4096, 1, 11, 1, 8192, true, 10, 10, 4096
+        ),
+        (2, [9, 10, 4096, 4096])
+    );
+    assert_eq!(
+        store_scoped_vfs_decide(
+            3, 3, 1, 10, 0, 0, 0, 1, 1, 10, 0, 4096, 0, 0, 0, 0, false, 0, 0, 0
+        )
+        .0,
+        4
+    );
+    // Bug Fix #12: negative attested file bytes refused instead of i64->u64 wraparound
+    assert_eq!(
+        store_scoped_vfs_decide(
+            3, 0, 1, 10, 0, 0, 512, 1, 1, 10, 0, -4096, 0, 0, 0, 0, true, 10, 10, 4096
+        )
+        .0,
+        5
+    );
+    assert!(store_scoped_structural_work(0).unwrap() > 0);
+    assert!(store_scoped_structural_work(33_554_432).unwrap() > 0);
+    assert_eq!(store_scoped_structural_work(33_554_433), None);
+    assert_eq!(
+        store_scoped_account_step(0, 0, 0, false, 0, false, 128, true),
+        (true, [128, 128, 0])
+    );
+    assert_eq!(
+        store_scoped_account_step(2, 128, 128, false, 128, true, 256, true),
+        (true, [256, 384, 0])
+    );
+    assert!(store_scoped_account_step(4, 256, 384, false, 0, false, 0, false).0);
+    assert!(store_scoped_arena_layout_valid(48));
+    assert!(!store_scoped_arena_layout_valid(47));
+    assert!(!store_scoped_arena_layout_valid(50));
+    assert_eq!(store_scoped_arena_block_sizes(1), Some([16, 48]));
+    assert_eq!(store_scoped_arena_block_sizes(0), None);
+    // P0-1: exact hex literal 0x7d1a_4d3e_5b62_c8f1 (9_014_602_534_351_980_785)
+    assert!(store_scoped_arena_header_valid(32, 64, 0x7d1a_4d3e_5b62_c8f1u64, 16, 48));
+    assert!(!store_scoped_arena_header_valid(32, 64, 9_014_602_579_960_056_049u64, 16, 48));
+    assert!(!store_scoped_arena_header_valid(32, 40, 0x7d1a_4d3e_5b62_c8f1u64, 16, 48));
+    assert!(store_scoped_warm_admissible(true, false, false, 0, 0, 1, 0, true));
+    assert!(!store_scoped_warm_admissible(true, false, false, 0, 0, 1, 0, false));
+    assert_eq!(store_scoped_warm_shm_mask(3, 2), Some(24));
+    assert_eq!(store_scoped_warm_shm_mask(7, 2), None);
+    assert_eq!(store_scoped_warm_observe_shm_lock(true, 0, 3, 1, 6), (true, [1, 8]));
+    // Bug Fix #13: contradictory LOCK|UNLOCK flags (1|2|4 = 7) faults available=0
+    assert_eq!(store_scoped_warm_observe_shm_lock(true, 8, 3, 1, 7), (false, [0, 8]));
+    assert_eq!(store_scoped_warm_db_lock_step(true, 0, false, false, 1), Some([0, 1]));
+    assert_eq!(store_scoped_warm_db_lock_step(true, 0, true, true, 0), Some([0, 0]));
+    assert_eq!(store_scoped_warm_shm_scope_step(true, 0, 0, false, 3, 1, 6), Some(8));
+    assert_eq!(store_scoped_warm_shm_scope_step(true, 0, 8, true, 3, 1, 5), Some(0));
+    // Bug Fix #14: out-of-range offset rejected without shift overflow
+    assert_eq!(store_scoped_warm_shm_scope_step(true, 0, 0, false, 99, 1, 6), None);
+    assert!(store_scoped_authorizer_allowed(
+        3,
+        false,
+        3,
+        b"main",
+        b"projects",
+        b"archived_at_ms"
+    ));
+    assert!(!store_scoped_authorizer_allowed(6, false, 4, b"", b"", b"typeof"));
+    assert!(store_scoped_authorizer_allowed(4, false, 4, b"", b"", b"octet_length"));
+    assert!(!store_scoped_authorizer_allowed(3, true, 2, b"", b"", b""));
+
+    // ── Part C3: crates/store/src/ops/runs/preserve (42..49, Bug Fix #15) ──
+    assert!(store_preserve_is_valid_identifier(b"op-1_a.b:c"));
+    assert!(!store_preserve_is_valid_identifier(b"op/1"));
+    let hex64 = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(store_preserve_validate_artifact_hex(hex64));
+    assert!(!store_preserve_validate_artifact_hex(b"0123"));
+    assert!(store_preserve_terminal_allowed(3, 4, false, false, 1, true, 0));
+    assert!(!store_preserve_terminal_allowed(3, 4, false, false, 1, true, 1));
+    assert!(store_preserve_terminal_allowed(0, 0, false, true, 3, false, 0));
+    assert_eq!(
+        store_preserve_observation_step(
+            0, 0, 0, false, false, false, 0, 1, 1, 1, 100, true, b"", 0, false, 0
+        ),
+        Some([1, 0, 0, 0])
+    );
+    assert_eq!(
+        store_preserve_observation_step(
+            3, 0, 0, false, false, false, 3, 4, 4, 4, 200, true, b"ab", 0, false, 0
+        ),
+        Some([4, 1, 2, 0])
+    );
+    assert!(store_preserve_is_detach_eligible(3, false, false, false));
+    assert!(!store_preserve_is_detach_eligible(3, true, false, false));
+    assert!(store_preserve_validate_phase_shape(
+        0, true, true, true, false, false, false, false, false, false, false
+    ));
+    assert!(store_preserve_validate_phase_shape(
+        6, false, false, false, false, true, true, true, true, false, true
+    ));
+    assert!(!store_preserve_validate_phase_shape(
+        0, false, false, false, false, false, false, false, false, false, false
+    ));
+    assert_eq!(
+        store_preserve_reconcile_phase_step(0, 1, false, false, 1, 1, 100, true, false, true, true),
+        (0, 3)
+    );
+    // Bug Fix #15: idempotent replay of Detached verifies cur_phase consistency (3..=6)
+    assert_eq!(
+        store_preserve_reconcile_phase_step(0, 3, true, true, 1, 1, 100, true, false, true, true),
+        (1, 3)
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(0, 1, true, true, 1, 1, 100, true, false, true, true).0,
+        2
+    );
+    // P1-4: Ready (op=2) & Active (op=3) enforce checked old_epoch + 1 and reject stale/overflow epochs
+    assert_eq!(
+        store_preserve_reconcile_phase_step(2, 4, false, false, 1, 2, 100, true, false, true, false),
+        (0, 5)
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(2, 4, false, false, 1, 1, 100, true, false, true, false).0,
+        2
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(2, 4, false, false, 1, 999, 100, true, false, true, false).0,
+        2
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(2, 4, false, false, u64::MAX, 0, 100, true, false, true, false).0,
+        2
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(3, 5, false, false, 1, 2, 100, true, false, true, false),
+        (0, 6)
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(3, 5, false, false, 1, 1, 100, true, false, true, false).0,
+        2
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(3, 5, false, false, 1, 999, 100, true, false, true, false).0,
+        2
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(3, 5, false, false, u64::MAX, 0, 100, true, false, true, false).0,
+        2
+    );
+    assert_eq!(
+        store_preserve_reconcile_phase_step(3, 6, true, true, 1, 1, 100, true, false, true, false).0,
+        2
+    );
+    assert!(store_preserve_validate_raw_run_row(true, 42, 1000, false, 0, 0, 0));
+    assert!(!store_preserve_validate_raw_run_row(true, 4_294_967_296, 1000, false, 0, 0, 0));
+
+    // ── Part C4: store domain parsers & classifiers (50..62, Bug Fix #16) ──
+    assert_eq!(store_trigger_parse_scope(b"project"), 0);
+    assert_eq!(store_trigger_parse_scope(b"global"), 1);
+    assert_eq!(store_trigger_parse_scope(b"bad"), 255);
+    assert_eq!(store_trigger_parse_global_executor(b"personal_assistant"), 0);
+    assert_eq!(store_trigger_parse_global_executor(b"new_chat"), 1);
+    assert_eq!(store_trigger_parse_board_action(b"start_next"), 0);
+    assert_eq!(store_trigger_parse_board_action(b"start_event_ticket"), 1);
+    assert_eq!(store_trigger_parse_kind(b"agent_closed"), 6);
+    assert_eq!(store_trigger_parse_outcome(b"unknown_after_restart"), 6);
+    assert_eq!(store_trigger_parse_event_state(b"retired"), 4);
+    assert_eq!(store_memory_parse_ledger_state(b"staged"), 0);
+    assert_eq!(store_memory_parse_ledger_state(b"owned"), 1);
+    assert!(store_error_is_transient_sqlite(5));
+    assert!(!store_error_is_transient_sqlite(19));
+    assert!(store_error_is_unreadable(0, 19));
+    assert!(!store_error_is_unreadable(0, 5));
+    assert!(store_error_is_unreadable(3, 0));
+    assert_eq!(store_error_to_api_code(11), (3, true));
+    assert_eq!(store_error_to_api_code(12), (6, true));
+    assert_eq!(store_error_to_api_code(14), (5, false));
+    assert_eq!(store_notes_check_seen_version(true, 4, 4), 0);
+    assert_eq!(store_notes_check_seen_version(false, 0, 4), 1);
+    assert_eq!(store_notes_check_seen_version(true, 3, 4), 2);
+    assert!(store_backlog_search_shows_done(false, false, false, true));
+    assert!(!store_backlog_search_shows_done(false, false, false, false));
+    assert_eq!(store_backlog_parse_ticket_hash_number(b"#42"), Some(42));
+    // Bug Fix #16: signed "#+42" rejected
+    assert_eq!(store_backlog_parse_ticket_hash_number(b"#+42"), None);
+    assert_eq!(store_backlog_parse_ticket_hash_number(b"#"), None);
+}
+
+#[test]
+fn batch24_engine_abi_v27() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), 27);
+
+    // ── Part D1: auth, ws_guard, http errors & webhooks (63..74, Bug Fixes #17..#21) ──
+    // 63..64. Bug Fix #17: saturating session expiry
+    assert_eq!(engine_auth_session_expires_at_ms(1_000), 2_592_001_000);
+    assert_eq!(engine_auth_session_expires_at_ms(u64::MAX), u64::MAX);
+    assert_eq!(engine_auth_bootstrap_expires_at_ms(1_000, 15), 16_000);
+    assert_eq!(engine_auth_bootstrap_expires_at_ms(1_000, u64::MAX), u64::MAX);
+
+    // 65..67. WS guard (Bug Fixes #18 & #19)
+    assert!(engine_ws_fallback_should_reject(true, b"/index.html"));
+    assert!(!engine_ws_fallback_should_reject(true, b"/v1/ws"));
+    assert_eq!(
+        engine_ws_cswsh_verdict(true, true, true, true, 0, 1, b" same-origin\t", 1, true),
+        0
+    );
+    // Bug Fix #18: control byte in Sec-Fetch-Site rejected
+    assert_eq!(
+        engine_ws_cswsh_verdict(true, true, true, true, 0, 1, b"same-origin\n", 1, true),
+        403
+    );
+    assert_eq!(
+        engine_ws_cswsh_verdict(true, true, true, true, 0, 0, b"", 0, false),
+        403
+    );
+    assert_eq!(
+        engine_ws_cswsh_verdict(true, true, true, true, 1, 0, b"", 0, false),
+        0
+    );
+    assert_eq!(
+        engine_ws_cswsh_verdict(true, false, true, true, 1, 0, b"", 0, false),
+        500
+    );
+    // P1-5: 3-state tag (0=NotProjectPath, 1=ValidProjectId, 2=MalformedProjectSegment)
+    assert_eq!(engine_ws_project_id_in_path(b"/v1/projects/proj_1/ws"), (1, [13, 19]));
+    assert_eq!(engine_ws_project_id_in_path(b"/v1/ws").0, 0);
+    // Bug Fix #19 + P1-5: traversal / empty / control bytes fail closed as MalformedProjectSegment(2)
+    assert_eq!(engine_ws_project_id_in_path(b"/v1/projects/../status").0, 2);
+    assert_eq!(engine_ws_project_id_in_path(b"/projects/").0, 2);
+    assert_eq!(engine_ws_project_id_in_path(b"/v1/projects/a\x00b/ws").0, 2);
+
+    // 68..71. HTTP error bounds
+    assert_eq!(engine_http_errors_clamp_limit(false, 0), 100);
+    assert_eq!(engine_http_errors_clamp_limit(true, 0), 1);
+    assert_eq!(engine_http_errors_clamp_limit(true, 9_999), 500);
+    assert!(engine_http_page_errors_batch_ok(20));
+    assert!(!engine_http_page_errors_batch_ok(21));
+    assert_eq!(engine_http_page_error_clamp_times(false, 0), 1);
+    assert_eq!(engine_http_page_error_clamp_times(true, 5_000), 1_000);
+    assert_eq!(engine_http_page_error_clamp_at_ms(true, 500, 300), 300);
+    assert_eq!(engine_http_page_error_clamp_at_ms(false, 0, 300), 300);
+
+    // 72..74. Webhooks (Bug Fixes #20 & #21)
+    assert_eq!(engine_webhook_validate_delivery_id(b" deliv-123 "), Some([1, 10]));
+    // Bug Fix #20: ':' delimiter injection in delivery_id rejected
+    assert_eq!(engine_webhook_validate_delivery_id(b"foo:bar"), None);
+    assert!(engine_webhook_check_replay_window(1_000_000, 995, 10));
+    // Bug Fix #21: negative pre-1970 timestamp rejected
+    assert!(!engine_webhook_check_replay_window(0, -1, 300));
+    let good_sig = b"v1=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert_eq!(engine_webhook_extract_v1_signature(good_sig), Some([3, 67]));
+    assert_eq!(engine_webhook_extract_v1_signature(b"v1=ABCDEF"), None);
+
+    // ── Part D2: vault_redaction, crash & hang (75..82, Bug Fixes #22..#24) ──
+    assert!(engine_vault_is_core_crate_target(b"engine_sdk"));
+    assert!(!engine_vault_is_core_crate_target(b"engine-sdk"));
+    assert!(engine_vault_is_core_crate_dir(b"engine-sdk"));
+    assert!(engine_vault_is_workspace_tracing_target(b"engine::upkeep", false));
+    assert!(!engine_vault_is_workspace_tracing_target(b"engine::", false));
+    assert!(engine_vault_is_workspace_source_path(b"engine/src/errors/hang.rs", false));
+    // P2-6: 6-byte "a/b.rs" valid for 1-char registered module
+    assert!(engine_vault_is_workspace_source_path(b"a/b.rs", true));
+    assert!(!engine_vault_is_workspace_source_path(b"a/b.rs", false));
+    // Bug Fix #22: single-dot segment & bare ".rs" rejected
+    assert!(!engine_vault_is_workspace_source_path(b"engine/./a.rs", false));
+    assert!(!engine_vault_is_workspace_source_path(b"engine/.rs", false));
+    assert!(engine_vault_is_static_place_kind_allowed(3, b"setup", false, false, false, false));
+    assert!(!engine_vault_is_static_place_kind_allowed(6, b"srv", true, true, true, true));
+    assert_eq!(engine_crash_place_of_span(b"/a/crates/engine/src/lib.rs"), Some([10, 27]));
+    // Bug Fix #23: empty tail after /registry/src/crate/ does not yield empty span
+    assert_eq!(engine_crash_place_of_span(b"/registry/src/foo/"), Some([0, 18]));
+    assert_eq!(engine_crash_lasted_bucket(119_999), (0, 119));
+    assert_eq!(engine_crash_lasted_bucket(300_000), (1, 5));
+    assert_eq!(engine_crash_lasted_bucket(7_200_000), (2, 2));
+    assert!(engine_hang_spans_overlap(10, 20, 15, 25));
+    // Bug Fix #24: degenerate/inverted intervals rejected
+    assert!(!engine_hang_spans_overlap(20, 10, 15, 25));
+    assert!(!engine_hang_spans_overlap(15, 15, 10, 20));
+
+    // ── Part D3: dirfs, msgfiles, portraits, documents, project_files, web_pass (83..94, Bug Fixes #25..#29) ──
+    assert_eq!(engine_dirfs_validate_rel_path(b"notes/topic.md", false), 0);
+    // Bug Fix #25: non-canonical "//", "/./", trailing "/" rejected
+    assert_eq!(engine_dirfs_validate_rel_path(b"notes//topic.md", false), 1);
+    assert_eq!(engine_dirfs_validate_rel_path(b"notes/./topic.md", false), 1);
+    assert_eq!(engine_dirfs_validate_rel_path(b"notes/", false), 1);
+    assert_eq!(engine_dirfs_validate_rel_path(b".aq-tmp-123", false), 2);
+    // P0-2: reserved top-level files are "INDEX.md" and ".gitignore" (NOT "MEMORY.md")
+    assert_eq!(engine_dirfs_validate_rel_path(b".sync.json", true), 3);
+    assert_eq!(engine_dirfs_validate_rel_path(b"INDEX.md", false), 4);
+    assert_eq!(engine_dirfs_validate_rel_path(b"INDEX.md", true), 0);
+    assert_eq!(engine_dirfs_validate_rel_path(b"MEMORY.md", false), 0);
+    assert_eq!(engine_dirfs_validate_rel_path(b".gitignore", false), 4);
+    assert_eq!(engine_dirfs_validate_rel_path(b".gitignore", true), 0);
+    assert!(engine_msgfiles_is_safe_segment(b"conv_1-a"));
+    assert!(!engine_msgfiles_is_safe_segment(b"../conv"));
+    assert_eq!(
+        engine_portrait_parse_data_url_spans(b"data:image/webp;base64,Zm9v"),
+        Some([5, 15, 23, 27])
+    );
+    // P2-7: non-ASCII graphic bytes rejected in <media_type>
+    assert_eq!(engine_portrait_parse_data_url_spans(b"data:image/\xff;base64,AA=="), None);
+    assert_eq!(engine_portrait_validate_base64(b"Zm9v"), Some(3));
+    assert_eq!(engine_portrait_validate_base64(b"Zg=="), Some(1));
+    assert_eq!(engine_portrait_validate_base64(b"Zm8="), Some(2));
+    // Bug Fix #26: non-canonical non-zero base64 trailing padding bits rejected
+    assert_eq!(engine_portrait_validate_base64(b"Zh=="), None);
+    assert_eq!(engine_portrait_validate_base64(b"Zm9="), None);
+    // Bug Fix #27: empty & short hex strings rejected as snapshot SHA-256
+    let hex64 = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(engine_doc_validate_snapshot_sha256(hex64));
+    assert!(!engine_doc_validate_snapshot_sha256(b""));
+    assert!(!engine_doc_validate_snapshot_sha256(b"deadbeef"));
+    // Bug Fix #28: overflow-free tenths of MiB across full u64
+    assert_eq!(engine_doc_megabytes_tenths(1_048_576), Some([1, 0]));
+    assert_eq!(engine_doc_megabytes_tenths(1_048_577), Some([1, 1]));
+    assert_eq!(engine_doc_megabytes_tenths(u64::MAX), Some([17_592_186_044_416, 0]));
+    assert!(engine_doc_preview_is_binary(b"a\x00b", 8_000));
+    assert!(!engine_doc_preview_is_binary(b"hello", 8_000));
+    assert_eq!(engine_doc_page_has_doctype(b"\xef\xbb\xbf<!DOCTYPE html>"), (true, 3));
+    // P1-3: Text/Markdown/Csv/Other & non-shown images download (0); only shown images inline (1)
+    assert_eq!(engine_doc_file_serve_policy(false, false, 0, true, false, false), 0);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 4, true, false, false), 0);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 1, true, false, false), 1);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 1, false, false, false), 0);
+    assert_eq!(engine_doc_file_serve_policy(true, false, 2, true, false, false), 0);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 2, true, false, false), 2);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 2, false, false, false), 0);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 3, true, true, true), 4);
+    assert_eq!(engine_doc_file_serve_policy(true, false, 3, true, true, true), 3);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 3, false, true, true), 0);
+    assert_eq!(engine_doc_file_serve_policy(false, false, 3, true, false, true), 0);
+    // Bug Fix #29: backslash rejected in project_files rel path
+    assert!(engine_project_files_validate_rel_path(b"src/main.rs"));
+    assert!(!engine_project_files_validate_rel_path(b".git/config"));
+    assert!(!engine_project_files_validate_rel_path(b".git\\config"));
+    assert!(engine_web_pass_can_spend(true, true, true, 100, 200));
+    assert!(!engine_web_pass_can_spend(true, true, true, 200, 200));
+    assert!(engine_http_msgfile_upload_size_ok(true, 1024, 2048));
+    assert!(!engine_http_msgfile_upload_size_ok(true, 4096, 2048));
+
+    // ── Part D4: custody, scan budget, managed preserve, seqlock, policy, SSE, scheduler (95..110, Bug Fixes #30..#32) ──
+    // 95. Bug Fix #30: leading '.' & NAME_MAX-unsafe flat names rejected
+    assert!(engine_custody_is_safe_flat_name(b"gen-1.obj"));
+    assert!(!engine_custody_is_safe_flat_name(b".hidden"));
+    assert!(!engine_custody_is_safe_flat_name(&[b'a'; 201]));
+    assert!(engine_custody_state_is_held(0));
+    assert!(engine_custody_state_is_held(2));
+    assert!(!engine_custody_state_is_held(3));
+    assert!(engine_custody_quota_allows(499, 134_217_720, 8));
+    assert!(!engine_custody_quota_allows(499, 134_217_720, 9));
+    assert_eq!(engine_custody_reconcile_pending(0, true, true, false), 1);
+    assert_eq!(engine_custody_reconcile_pending(0, true, true, true), 2);
+    assert_eq!(engine_custody_reconcile_pending(0, false, false, true), 4);
+    assert_eq!(engine_custody_reconcile_pending(0, false, false, false), 5);
+    assert_eq!(engine_setup_scan_budget_status(100, 100), 0);
+    assert_eq!(engine_setup_scan_budget_status(268_435_457, 100), 1);
+    assert_eq!(engine_setup_scan_budget_status(100, 30_001), 2);
+    assert!(engine_setup_validate_anchored_rel_bytes(b"a/b/c"));
+    assert!(!engine_setup_validate_anchored_rel_bytes(b"a//b"));
+    assert!(engine_managed_preserve_safe_name(b"pilot_01"));
+    // 102. Bug Fix #31: launcher_pid > i32::MAX rejected
+    assert!(engine_managed_preserve_marker_valid(118, 118, 1234, hex64, 0o700, true));
+    assert!(!engine_managed_preserve_marker_valid(118, 118, (i32::MAX as u32) + 1, hex64, 0o700, true));
+    assert!(!engine_managed_preserve_marker_valid(118, 118, 1234, hex64, 0o755, true));
+    assert!(engine_preserve_protocol_accepts(3, 2, 5, 1));
+    assert!(!engine_preserve_protocol_accepts(3, 2, 5, 2));
+    assert!(!engine_preserve_protocol_accepts(3, 2, 10, 1));
+    // P2-9: invalid ctrl_kind rejected even when answer_tag == Refused(9)
+    assert!(!engine_preserve_protocol_accepts(3, 99, 9, 0));
+    assert!(!engine_preserve_protocol_accepts(4, 10, 9, 0));
+    assert!(engine_preserve_protocol_accepts(3, 9, 9, 0));
+    assert!(engine_vault_stamp_matches_settled(4, 4));
+    assert!(!engine_vault_stamp_matches_settled(3, 3));
+    // 105. Bug Fix #32: seqlock saturates at u64::MAX (odd/unsettled) instead of ABA-wrapping to 0
+    assert_eq!(engine_vault_seqlock_step(0, true, false), 1);
+    assert_eq!(engine_vault_seqlock_step(1, false, false), 2);
+    assert_eq!(engine_vault_seqlock_step(1, false, true), 1);
+    assert_eq!(engine_vault_seqlock_step(u64::MAX, false, false), u64::MAX);
+    assert_eq!(
+        engine_policy_authority_step(0, false, false, false, 0, 0, true, false, false),
+        (0, [1, 9])
+    );
+    assert_eq!(
+        engine_policy_authority_step(4, true, false, true, 2, 1, false, false, false).0,
+        2
+    );
+    assert_eq!(engine_sse_initial_cursor(100, true, 50, true, 20, false), (false, 50));
+    assert_eq!(engine_sse_initial_cursor(100, false, 0, true, 150, false), (true, 100));
+    assert!(engine_change_authorize_fenced(false, false, false, 2));
+    assert!(!engine_change_authorize_fenced(true, false, true, 1));
+    assert!(engine_discovery_is_skip_dir(b"node_modules"));
+    assert!(engine_discovery_is_skip_dir(b".git"));
+    assert!(!engine_discovery_is_skip_dir(b"my_repo"));
+    assert!(engine_worktree_scheduler_can_admit(3, 4, true, false));
+    assert!(!engine_worktree_scheduler_can_admit(4, 4, true, false));
 }
