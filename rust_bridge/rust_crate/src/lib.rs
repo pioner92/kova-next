@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 25;
+pub const EXPECTED_ABI_VERSION: u32 = 26;
 
 mod ffi {
     use std::ffi::c_char;
@@ -4483,6 +4483,114 @@ mod ffi {
         pub fn aq_bridge_remote_parse_localapi_http_head(buf: *const u8, buf_len: usize, out_meta: *mut usize, out_meta_len: usize) -> u8;
         pub fn aq_bridge_remote_validate_chunked_body(input: *const u8, input_len: usize, out_decoded_len: *mut usize, out_decoded_len_len: usize) -> u8;
         pub fn aq_bridge_remote_detect_network_change(base_has_ssid: bool, base_ssid: *const u8, base_ssid_len: usize, cur_has_ssid: bool, cur_ssid: *const u8, cur_ssid_len: usize, bound_is_loopback: bool, cur_ips_empty: bool, cur_ips_has_bound: bool) -> u8;
+
+        // Batch Kova-23 (ABI v26): crates/voice (48) + crates/runtime (58)
+        pub fn aq_bridge_voice_budget_clock_rollback_ok(max_recorded_ms: u64, now_ms: u64) -> bool;
+        pub fn aq_bridge_voice_budget_ceil_cent_micros(raw_micros: u64) -> u64;
+        pub fn aq_bridge_voice_budget_admit_check(is_free_local: bool, budget_mode_tag: u8, billing_quality_tag: u8, p1_micros: u64, p2_micros: u64, committed_micros: u64, active_reserved_micros: u64, unknown_cost_rows: u64, daily_cap_micros: u64, override_active: bool, out_meta: *mut u64, out_meta_len: usize) -> u8;
+        pub fn aq_bridge_voice_budget_mid_call_check(is_free_local: bool, budget_mode_tag: u8, billing_quality_tag: u8, max_per_min_micros: u64, max_per_turn_micros: u64, accumulated_micros: u64, prev_reserved_micros: u64, committed_micros: u64, other_reserved_micros: u64, daily_cap_micros: u64, elapsed_ms: u64, turn_count: u64, saw_unpriced: bool, override_active: bool, day_cmp: i8, now_ms: u64, last_wall_ms: u64, out_meta: *mut u64, out_meta_len: usize) -> u8;
+        pub fn aq_bridge_voice_budget_usage_ingest_step(acc_is_free_local: bool, has_prev_seq: bool, prev_seq: u64, has_prev_mode: bool, prev_mode_tag: u8, prev_in: u64, prev_out: u64, prev_cr: u64, prev_cw: u64, prev_reas: u64, prev_cost_micros: u64, rep_seq: u64, rep_mode_tag: u8, rep_is_free_local: bool, rep_quality_tag: u8, rep_has_cost: bool, rep_cost_micros: u64, rep_in: u64, rep_out: u64, rep_cr: u64, rep_cw: u64, rep_reas: u64, out_next: *mut u64, out_next_len: usize) -> u8;
+        pub fn aq_bridge_voice_budget_standalone_pricing_plan(is_free_local: bool, has_received_usage: bool, saw_unknown_cost: bool, saw_estimate_or_partial: bool, total_known_cost_micros: u64, started_at_ms: u64, ended_at_ms: u64, out_meta: *mut u64, out_meta_len: usize) -> u8;
+        pub fn aq_bridge_voice_budget_clamp_i64_token(raw: u64) -> i64;
+        pub fn aq_bridge_voice_budget_parse_mode(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_voice_settings_idle_sleep_ms(idle_sleep_secs: u64) -> u64;
+        pub fn aq_bridge_voice_settings_override_active(override_day: *const u8, override_day_len: usize, today: *const u8, today_len: usize) -> bool;
+        pub fn aq_bridge_voice_conductor_scope_is_active(voice_enabled: bool, route_consent_valid: bool, vault_locked: bool, sanitizer_failed: bool) -> bool;
+        pub fn aq_bridge_voice_conductor_project_accessible(in_accessible: bool, is_remote: bool, in_remote_allowed: bool, deleted: bool) -> bool;
+        pub fn aq_bridge_voice_conductor_provenance_ok(prov_tag: u8, all_projects_accessible: bool) -> bool;
+        pub fn aq_bridge_voice_conductor_safe_refusal_code(voice_enabled: bool, route_consent_valid: bool, vault_locked: bool, sanitizer_failed: bool, prov_tag: u8) -> u8;
+        pub fn aq_bridge_voice_conductor_scope_auth_changed(prev_enabled: bool, prev_consent: bool, prev_vault_locked: bool, prev_sanitizer_failed: bool, prev_is_remote: bool, next_enabled: bool, next_consent: bool, next_vault_locked: bool, next_sanitizer_failed: bool, next_is_remote: bool, remote_projects_equal: bool, allowed_hash_equal: bool) -> bool;
+        pub fn aq_bridge_voice_conductor_recheck_flush_action(item_tag: u8, scope_active: bool, prov_tag: u8, all_projects_accessible: bool) -> u8;
+        pub fn aq_bridge_voice_conductor_is_quiet(model_turn_open: bool, user_speaking: bool, playing: bool, has_awaiting_until: bool, awaiting_until_ms: u64, now_ms: u64) -> bool;
+        pub fn aq_bridge_voice_conductor_speech_slice_plan(pcm_len: usize, max_buffered_bytes: usize, out_span: *mut usize, out_span_len: usize) -> bool;
+        pub fn aq_bridge_voice_conductor_trim_cut_bytes(total_bytes: usize, max_buffered_bytes: usize, chunk_len: usize) -> usize;
+        pub fn aq_bridge_voice_conductor_reconnect_backoff_ms(failures: usize) -> u64;
+        pub fn aq_bridge_voice_conductor_scope_change_stop_reason(hard_stopped: bool, voice_enabled: bool, route_consent_valid: bool, vault_locked: bool, sanitizer_failed: bool, has_bound_epoch: bool, bound_epoch: u64, scope_epoch: u64, has_bound_hash: bool, hashes_equal: bool) -> u8;
+        pub fn aq_bridge_voice_conductor_tick_decision(hard_stopped: bool, link_tag: u8, active_sessions: u8, scope_stop_tag: u8, session_started_ms: u64, session_cap_ms: u64, session_cap_warn_ms: u64, cap_warned: bool, has_awaiting: bool, awaiting_until_ms: u64, model_turn_open: bool, user_speaking: bool, playing: bool, has_drain: bool, drain_deadline_ms: u64, has_pending_notices: bool, scope_active: bool, last_interaction_ms: u64, idle_sleep_ms: u64, has_demand: bool, retry_at_ms: u64, now_ms: u64, out_meta: *mut u64, out_meta_len: usize) -> u8;
+        pub fn aq_bridge_voice_policy_error_http_status(err_tag: u8) -> u16;
+        pub fn aq_bridge_voice_policy_validate_message_target(recipient: *const u8, recipient_len: usize, project_accessible: bool, as_owner: bool) -> u8;
+        pub fn aq_bridge_voice_tools_parse_name(name: *const u8, name_len: usize) -> u8;
+        pub fn aq_bridge_voice_tools_is_allowed(name: *const u8, name_len: usize, role_tag: u8, is_remote: bool) -> bool;
+        pub fn aq_bridge_voice_tools_classify_delegated(name: *const u8, name_len: usize) -> u8;
+        pub fn aq_bridge_voice_policy_check_delegated_tool(from_person: bool, memory_mode_tag: u8, mcp_tool_name: *const u8, mcp_tool_name_len: usize, has_target_project: bool, target_project_accessible: bool) -> u8;
+        pub fn aq_bridge_voice_policy_guard_authorize_tool(snapshot_enabled: bool, is_pre_place: bool, is_more_tools: bool, tool_in_snapshot: bool, mcp_tool_name: *const u8, mcp_tool_name_len: usize, has_project: bool, project_in_snapshot: bool) -> u8;
+        pub fn aq_bridge_voice_confirm_check_answerable(project_accessible: bool, decision_kind_tag: u8, has_action: bool, decision_is_open: bool, has_fresh_user_turn: bool, current_turn_seq: u64, decision_created_turn_seq: u64, utterance_at_ms: u64, decision_created_at_ms: u64) -> u8;
+        pub fn aq_bridge_voice_confirm_spoken_step(answerable_tag: u8, confirmed: bool, can_evidence_readback: bool, has_pending_draft: bool, draft_session_matches: bool, draft_generation: u64, ctx_generation: u64, draft_decision_matches: bool, draft_expected_rev: u64, decision_rev: u64, draft_recipient_matches: bool, draft_expires_at_ms: u64, now_ms: u64, readback_evidenced: bool, draft_proposed_turn_seq: u64, current_turn_seq: u64, has_override_reply: bool, reply_hash_matches: bool) -> u8;
+        pub fn aq_bridge_voice_confirm_ui_step(confirmed: bool, project_accessible: bool, decision_kind_tag: u8, has_action: bool, decision_is_open: bool, has_pending_draft: bool, draft_session_matches: bool, draft_generation: u64, ctx_generation: u64, draft_decision_matches: bool, draft_expected_rev: u64, decision_rev: u64, draft_recipient_matches: bool, draft_expires_at_ms: u64, now_ms: u64) -> u8;
+        pub fn aq_bridge_voice_control_is_window_action(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_voice_control_is_allowed_open_place(place: *const u8, place_len: usize, has_project_arg: bool) -> u8;
+        pub fn aq_bridge_voice_control_validate_outcome(action_tag: u8, change_tag: u8, authorized: bool, panel_open: bool, status_tag: u8, out_ok: *mut u8, out_ok_len: usize) -> u8;
+        pub fn aq_bridge_voice_control_validate_review_words(text: *const u8, text_len: usize, max_chars: usize) -> bool;
+        pub fn aq_bridge_voice_control_change_allowed(change_tag: u8, grant_draft: bool, grant_send: bool, grant_backlog: bool) -> bool;
+        pub fn aq_bridge_voice_control_desk_expired_status(has_pending: bool, expires_at_ms: u64, authorized: bool, now_ms: u64) -> u8;
+        pub fn aq_bridge_voice_redaction_is_always_sensitive_key(key: *const u8, key_len: usize) -> bool;
+        pub fn aq_bridge_voice_redaction_number_looks_sensitive(digits: *const u8, digits_len: usize) -> bool;
+        pub fn aq_bridge_voice_redaction_utf8_truncate_len(text: *const u8, text_len: usize, max_bytes: usize) -> usize;
+        pub fn aq_bridge_voice_redaction_char_truncate_len(text: *const u8, text_len: usize, max_chars: usize) -> usize;
+        pub fn aq_bridge_voice_relay_notice_prefix_len(text: *const u8, text_len: usize, max_chars: usize, out_needs_ellipsis: *mut u8, out_needs_ellipsis_len: usize) -> usize;
+        pub fn aq_bridge_voice_protocol_parse_client_msg_kind(kind: *const u8, kind_len: usize) -> u8;
+        pub fn aq_bridge_voice_preflight_validate_negotiated(neg_valid: bool, neg_verified_before_media: bool, input_supported: bool, output_supported: bool, neg_topology_tag: u8, expected_topology_tag: u8) -> u8;
+        pub fn aq_bridge_voice_status_compute_readiness(has_provider: bool, has_model: bool, vault_locked: bool, missing_creds_count: usize, consent_granted: bool, voice_enabled: bool) -> u8;
+        pub fn aq_bridge_voice_relay_status_outcome_tag(ok: bool, has_status_str: bool, status_str: *const u8, status_str_len: usize, sent_is_true: bool) -> u8;
+        pub fn aq_bridge_voice_consent_categories_mask(share_personal_context: bool, pa_memory_enabled: bool, supports_native_tools: bool, web_search_enabled: bool, supports_web_search: bool) -> u8;
+        pub fn aq_bridge_runtime_outcome_closure_confirmed(prior_confirmed: bool, current_confirmed: bool) -> bool;
+        pub fn aq_bridge_runtime_provider_takes_model(provider_id: *const u8, provider_id_len: usize, model: *const u8, model_len: usize, listed_match: bool) -> bool;
+        pub fn aq_bridge_runtime_model_base_name_len(model: *const u8, model_len: usize) -> usize;
+        pub fn aq_bridge_runtime_did_not_find_session(session_kind_tag: u8, session_id: *const u8, session_id_len: usize, end_tag: u8, message: *const u8, message_len: usize) -> bool;
+        pub fn aq_bridge_runtime_did_not_cut(session_kind_tag: u8, place: *const u8, place_len: usize, end_tag: u8, message: *const u8, message_len: usize) -> bool;
+        pub fn aq_bridge_runtime_cut_validate_new_session_id(new_id: *const u8, new_id_len: usize, has_old: bool, old_id: *const u8, old_id_len: usize) -> bool;
+        pub fn aq_bridge_runtime_stream_turn_end_classify(cancelled: bool, has_refusal: bool, has_error: bool, saw_turn_finished: bool, has_exit_code: bool, exit_code: i32) -> u8;
+        pub fn aq_bridge_runtime_process_was_killed(has_exit_code: bool, exit_code: i32) -> bool;
+        pub fn aq_bridge_runtime_quota_is_codex_refusal_code(code: *const u8, code_len: usize, err_type: *const u8, err_type_len: usize, codex_err_info: *const u8, codex_err_info_len: usize) -> bool;
+        pub fn aq_bridge_runtime_quota_is_http_refusal(http_status: u16, code: *const u8, code_len: usize, has_delay: bool, delay_secs: u64) -> bool;
+        pub fn aq_bridge_runtime_quota_parse_rfc3339_ms(raw: *const u8, raw_len: usize, out_ms: *mut u64, out_ms_len: usize) -> bool;
+        pub fn aq_bridge_runtime_quota_parse_reset_u64_ms(val: u64) -> u64;
+        pub fn aq_bridge_runtime_quota_parse_reset_decimal_ms(raw: *const u8, raw_len: usize, out_ms: *mut u64, out_ms_len: usize) -> bool;
+        pub fn aq_bridge_runtime_quota_window_minutes(text: *const u8, text_len: usize, out_minutes: *mut u64, out_minutes_len: usize) -> bool;
+        pub fn aq_bridge_runtime_quota_codex_normalize_window_minutes(raw_minutes: u64, usual_minutes: u64) -> u64;
+        pub fn aq_bridge_runtime_quota_codex_is_depleted_code(raw: *const u8, raw_len: usize) -> bool;
+        pub fn aq_bridge_runtime_quota_codex_is_positive_depletion_msg(msg: *const u8, msg_len: usize) -> bool;
+        pub fn aq_bridge_runtime_quota_codex_in_file_supersedes(prev_has_ts: bool, prev_ts: u64, prev_line: usize, next_has_ts: bool, next_ts: u64, next_line: usize) -> bool;
+        pub fn aq_bridge_runtime_quota_codex_bracket_undated_ts(line_idx: usize, dated_line_idxs: *const usize, dated_line_idxs_len: usize, dated_ts: *const u64, dated_ts_len: usize, written_at_ms: u64) -> u64;
+        pub fn aq_bridge_runtime_quota_agy_used_percent(remaining_fraction: f64) -> f64;
+        pub fn aq_bridge_runtime_env_is_scrubbed_child_var(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_runtime_env_is_limited_claude_auth(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_runtime_env_is_limited_claude_host(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_runtime_env_is_limited_codex_auth(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_runtime_env_is_safe_posix_var_name(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_runtime_access_is_writing_git_subcmd(subcmd: *const u8, subcmd_len: usize) -> bool;
+        pub fn aq_bridge_runtime_access_classify_shell_cmd(cmd: *const u8, cmd_len: usize) -> u8;
+        pub fn aq_bridge_runtime_access_is_leaking_command(cmd: *const u8, cmd_len: usize) -> bool;
+        pub fn aq_bridge_runtime_access_is_git_reading_subcmd(subcmd: *const u8, subcmd_len: usize) -> bool;
+        pub fn aq_bridge_runtime_access_claude_is_fenced(access_tag: u8) -> bool;
+        pub fn aq_bridge_runtime_access_codex_sandbox_and_enforces(access_tag: u8, allow_edits: bool, allowed_commands_count: usize, out_flags: *mut u8, out_flags_len: usize) -> u8;
+        pub fn aq_bridge_runtime_skills_delivery_plan(provider_id: *const u8, provider_id_len: usize, access_tag: u8, choice_tag: u8, attached_count: usize, all_slugs_valid: bool) -> u8;
+        pub fn aq_bridge_runtime_skills_validate_slug(slug: *const u8, slug_len: usize) -> bool;
+        pub fn aq_bridge_runtime_catalog_effort_rank(effort: *const u8, effort_len: usize) -> u8;
+        pub fn aq_bridge_runtime_catalog_split_agy_effort_suffix(id: *const u8, id_len: usize, out_base_len: *mut usize, out_base_len_len: usize) -> u8;
+        pub fn aq_bridge_runtime_catalog_ansi_next_token(s: *const u8, s_len: usize, pos: usize, out_end: *mut usize, out_end_len: usize) -> u8;
+        pub fn aq_bridge_runtime_claude_version_flags(version: *const u8, version_len: usize, out_semver: *mut u32, out_semver_len: usize) -> u8;
+        pub fn aq_bridge_runtime_agy_version_has_login_status(version: *const u8, version_len: usize) -> bool;
+        pub fn aq_bridge_runtime_opencode_version_is_too_old(version: *const u8, version_len: usize, out_major: *mut u32, out_major_len: usize) -> u8;
+        pub fn aq_bridge_runtime_opencode_leads_an_agent(model: *const u8, model_len: usize) -> bool;
+        pub fn aq_bridge_runtime_opencode_env_opens_channel(variable: *const u8, variable_len: usize) -> bool;
+        pub fn aq_bridge_runtime_toml_find_top_level_string_span(toml: *const u8, toml_len: usize, key: *const u8, key_len: usize, out_span: *mut usize, out_span_len: usize) -> u8;
+        pub fn aq_bridge_runtime_mcp_toml_quote_len(s: *const u8, s_len: usize, out_len: *mut usize, out_len_len: usize) -> bool;
+        pub fn aq_bridge_runtime_agy_shown_server_len(name: *const u8, name_len: usize) -> usize;
+        pub fn aq_bridge_runtime_openai_sse_payload_span(line: *const u8, line_len: usize, out_span: *mut usize, out_span_len: usize) -> u8;
+        pub fn aq_bridge_runtime_wire_refusal_is_permanent(code: i64) -> bool;
+        pub fn aq_bridge_runtime_acp_image_mime_tag(ext: *const u8, ext_len: usize) -> u8;
+        pub fn aq_bridge_runtime_steering_place_transition(place_tag: u8, event_tag: u8, in_conversation: bool) -> u8;
+        pub fn aq_bridge_runtime_lines_framing_step(cur_line_len: usize, overflowed: bool, max_line_bytes: usize, chunk_content_len: usize, has_newline: bool, out_next_len: *mut usize, out_next_len_len: usize) -> u8;
+        pub fn aq_bridge_runtime_leftover_parse_ps_etime_secs(shown: *const u8, shown_len: usize, out_secs: *mut u64, out_secs_len: usize) -> bool;
+        pub fn aq_bridge_runtime_leftover_same_start_window(pid: u32, pgid: u32, started_at_ms: u64, now_ms: u64, age_ms: u64, query_elapsed_ms: u64) -> bool;
+        pub fn aq_bridge_runtime_orphan_is_safe_owned_leaf(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_runtime_orphan_is_safe_kill_marker(marker: *const u8, marker_len: usize) -> bool;
+        pub fn aq_bridge_runtime_orphan_marker_matches_command(command: *const u8, command_len: usize, marker: *const u8, marker_len: usize) -> bool;
+        pub fn aq_bridge_runtime_orphan_parse_ps_line(line: *const u8, line_len: usize, out_pids: *mut u32, out_pids_len: usize, out_cmd_span: *mut usize, out_cmd_span_len: usize) -> bool;
+        pub fn aq_bridge_runtime_custody_validate_identifier(value: *const u8, value_len: usize) -> bool;
+        pub fn aq_bridge_runtime_custody_validate_wire_frame_len(frame_len: usize) -> bool;
+        pub fn aq_bridge_runtime_custody_authority_step(phase_tag: u8, available: bool, withdrawn: bool, has_transfer: bool, has_authorized: bool, has_adopted: bool, has_activated: bool, op_tag: u8, caller_is_current: bool, caller_is_old: bool, same_binding: bool, same_occurrence: bool, eligible: bool, epoch: u64, prefix_extends: bool, out_next: *mut u64, out_next_len: usize) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -17235,4 +17343,487 @@ pub fn remote_validate_chunked_body(input: &[u8]) -> (u8, usize) {
 
 pub fn remote_detect_network_change(base_has_ssid: bool, base_ssid: &[u8], cur_has_ssid: bool, cur_ssid: &[u8], bound_is_loopback: bool, cur_ips_empty: bool, cur_ips_has_bound: bool) -> u8 {
     unsafe { ffi::aq_bridge_remote_detect_network_change(base_has_ssid, base_ssid.as_ptr(), base_ssid.len(), cur_has_ssid, cur_ssid.as_ptr(), cur_ssid.len(), bound_is_loopback, cur_ips_empty, cur_ips_has_bound) }
+}
+
+// --- Batch Kova-23 (ABI v26): crates/voice (48) + crates/runtime (58) ---
+
+pub fn voice_budget_clock_rollback_ok(max_recorded_ms: u64, now_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_voice_budget_clock_rollback_ok(max_recorded_ms, now_ms) }
+}
+
+pub fn voice_budget_ceil_cent_micros(raw_micros: u64) -> u64 {
+    unsafe { ffi::aq_bridge_voice_budget_ceil_cent_micros(raw_micros) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_budget_admit_check(is_free_local: bool, budget_mode_tag: u8, billing_quality_tag: u8, p1_micros: u64, p2_micros: u64, committed_micros: u64, active_reserved_micros: u64, unknown_cost_rows: u64, daily_cap_micros: u64, override_active: bool) -> (u8, [u64; 2]) {
+    let mut out_meta = [0u64; 2];
+    let tag = unsafe { ffi::aq_bridge_voice_budget_admit_check(is_free_local, budget_mode_tag, billing_quality_tag, p1_micros, p2_micros, committed_micros, active_reserved_micros, unknown_cost_rows, daily_cap_micros, override_active, out_meta.as_mut_ptr(), out_meta.len()) };
+    (tag, out_meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_budget_mid_call_check(is_free_local: bool, budget_mode_tag: u8, billing_quality_tag: u8, max_per_min_micros: u64, max_per_turn_micros: u64, accumulated_micros: u64, prev_reserved_micros: u64, committed_micros: u64, other_reserved_micros: u64, daily_cap_micros: u64, elapsed_ms: u64, turn_count: u64, saw_unpriced: bool, override_active: bool, day_cmp: i8, now_ms: u64, last_wall_ms: u64) -> (u8, [u64; 3]) {
+    let mut out_meta = [0u64; 3];
+    let tag = unsafe { ffi::aq_bridge_voice_budget_mid_call_check(is_free_local, budget_mode_tag, billing_quality_tag, max_per_min_micros, max_per_turn_micros, accumulated_micros, prev_reserved_micros, committed_micros, other_reserved_micros, daily_cap_micros, elapsed_ms, turn_count, saw_unpriced, override_active, day_cmp, now_ms, last_wall_ms, out_meta.as_mut_ptr(), out_meta.len()) };
+    (tag, out_meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_budget_usage_ingest_step(acc_is_free_local: bool, has_prev_seq: bool, prev_seq: u64, has_prev_mode: bool, prev_mode_tag: u8, prev_in: u64, prev_out: u64, prev_cr: u64, prev_cw: u64, prev_reas: u64, prev_cost_micros: u64, rep_seq: u64, rep_mode_tag: u8, rep_is_free_local: bool, rep_quality_tag: u8, rep_has_cost: bool, rep_cost_micros: u64, rep_in: u64, rep_out: u64, rep_cr: u64, rep_cw: u64, rep_reas: u64) -> (u8, [u64; 7]) {
+    let mut out_next = [0u64; 7];
+    let tag = unsafe { ffi::aq_bridge_voice_budget_usage_ingest_step(acc_is_free_local, has_prev_seq, prev_seq, has_prev_mode, prev_mode_tag, prev_in, prev_out, prev_cr, prev_cw, prev_reas, prev_cost_micros, rep_seq, rep_mode_tag, rep_is_free_local, rep_quality_tag, rep_has_cost, rep_cost_micros, rep_in, rep_out, rep_cr, rep_cw, rep_reas, out_next.as_mut_ptr(), out_next.len()) };
+    (tag, out_next)
+}
+
+pub fn voice_budget_standalone_pricing_plan(is_free_local: bool, has_received_usage: bool, saw_unknown_cost: bool, saw_estimate_or_partial: bool, total_known_cost_micros: u64, started_at_ms: u64, ended_at_ms: u64) -> (u8, [u64; 4]) {
+    let mut out_meta = [0u64; 4];
+    let tag = unsafe { ffi::aq_bridge_voice_budget_standalone_pricing_plan(is_free_local, has_received_usage, saw_unknown_cost, saw_estimate_or_partial, total_known_cost_micros, started_at_ms, ended_at_ms, out_meta.as_mut_ptr(), out_meta.len()) };
+    (tag, out_meta)
+}
+
+pub fn voice_budget_clamp_i64_token(raw: u64) -> i64 {
+    unsafe { ffi::aq_bridge_voice_budget_clamp_i64_token(raw) }
+}
+
+pub fn voice_budget_parse_mode(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_budget_parse_mode(raw.as_ptr(), raw.len()) }
+}
+
+pub fn voice_settings_idle_sleep_ms(idle_sleep_secs: u64) -> u64 {
+    unsafe { ffi::aq_bridge_voice_settings_idle_sleep_ms(idle_sleep_secs) }
+}
+
+pub fn voice_settings_override_active(override_day: &[u8], today: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_settings_override_active(override_day.as_ptr(), override_day.len(), today.as_ptr(), today.len()) }
+}
+
+pub fn voice_conductor_scope_is_active(voice_enabled: bool, route_consent_valid: bool, vault_locked: bool, sanitizer_failed: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_conductor_scope_is_active(voice_enabled, route_consent_valid, vault_locked, sanitizer_failed) }
+}
+
+pub fn voice_conductor_project_accessible(in_accessible: bool, is_remote: bool, in_remote_allowed: bool, deleted: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_conductor_project_accessible(in_accessible, is_remote, in_remote_allowed, deleted) }
+}
+
+pub fn voice_conductor_provenance_ok(prov_tag: u8, all_projects_accessible: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_conductor_provenance_ok(prov_tag, all_projects_accessible) }
+}
+
+pub fn voice_conductor_safe_refusal_code(voice_enabled: bool, route_consent_valid: bool, vault_locked: bool, sanitizer_failed: bool, prov_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_voice_conductor_safe_refusal_code(voice_enabled, route_consent_valid, vault_locked, sanitizer_failed, prov_tag) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_conductor_scope_auth_changed(prev_enabled: bool, prev_consent: bool, prev_vault_locked: bool, prev_sanitizer_failed: bool, prev_is_remote: bool, next_enabled: bool, next_consent: bool, next_vault_locked: bool, next_sanitizer_failed: bool, next_is_remote: bool, remote_projects_equal: bool, allowed_hash_equal: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_conductor_scope_auth_changed(prev_enabled, prev_consent, prev_vault_locked, prev_sanitizer_failed, prev_is_remote, next_enabled, next_consent, next_vault_locked, next_sanitizer_failed, next_is_remote, remote_projects_equal, allowed_hash_equal) }
+}
+
+pub fn voice_conductor_recheck_flush_action(item_tag: u8, scope_active: bool, prov_tag: u8, all_projects_accessible: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_conductor_recheck_flush_action(item_tag, scope_active, prov_tag, all_projects_accessible) }
+}
+
+pub fn voice_conductor_is_quiet(model_turn_open: bool, user_speaking: bool, playing: bool, has_awaiting_until: bool, awaiting_until_ms: u64, now_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_voice_conductor_is_quiet(model_turn_open, user_speaking, playing, has_awaiting_until, awaiting_until_ms, now_ms) }
+}
+
+pub fn voice_conductor_speech_slice_plan(pcm_len: usize, max_buffered_bytes: usize) -> Option<[usize; 2]> {
+    let mut out_span = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_voice_conductor_speech_slice_plan(pcm_len, max_buffered_bytes, out_span.as_mut_ptr(), out_span.len()) };
+    ok.then_some(out_span)
+}
+
+pub fn voice_conductor_trim_cut_bytes(total_bytes: usize, max_buffered_bytes: usize, chunk_len: usize) -> usize {
+    unsafe { ffi::aq_bridge_voice_conductor_trim_cut_bytes(total_bytes, max_buffered_bytes, chunk_len) }
+}
+
+pub fn voice_conductor_reconnect_backoff_ms(failures: usize) -> u64 {
+    unsafe { ffi::aq_bridge_voice_conductor_reconnect_backoff_ms(failures) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_conductor_scope_change_stop_reason(hard_stopped: bool, voice_enabled: bool, route_consent_valid: bool, vault_locked: bool, sanitizer_failed: bool, has_bound_epoch: bool, bound_epoch: u64, scope_epoch: u64, has_bound_hash: bool, hashes_equal: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_conductor_scope_change_stop_reason(hard_stopped, voice_enabled, route_consent_valid, vault_locked, sanitizer_failed, has_bound_epoch, bound_epoch, scope_epoch, has_bound_hash, hashes_equal) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_conductor_tick_decision(hard_stopped: bool, link_tag: u8, active_sessions: u8, scope_stop_tag: u8, session_started_ms: u64, session_cap_ms: u64, session_cap_warn_ms: u64, cap_warned: bool, has_awaiting: bool, awaiting_until_ms: u64, model_turn_open: bool, user_speaking: bool, playing: bool, has_drain: bool, drain_deadline_ms: u64, has_pending_notices: bool, scope_active: bool, last_interaction_ms: u64, idle_sleep_ms: u64, has_demand: bool, retry_at_ms: u64, now_ms: u64) -> (u8, [u64; 3]) {
+    let mut out_meta = [0u64; 3];
+    let tag = unsafe { ffi::aq_bridge_voice_conductor_tick_decision(hard_stopped, link_tag, active_sessions, scope_stop_tag, session_started_ms, session_cap_ms, session_cap_warn_ms, cap_warned, has_awaiting, awaiting_until_ms, model_turn_open, user_speaking, playing, has_drain, drain_deadline_ms, has_pending_notices, scope_active, last_interaction_ms, idle_sleep_ms, has_demand, retry_at_ms, now_ms, out_meta.as_mut_ptr(), out_meta.len()) };
+    (tag, out_meta)
+}
+
+pub fn voice_policy_error_http_status(err_tag: u8) -> u16 {
+    unsafe { ffi::aq_bridge_voice_policy_error_http_status(err_tag) }
+}
+
+pub fn voice_policy_validate_message_target(recipient: &[u8], project_accessible: bool, as_owner: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_policy_validate_message_target(recipient.as_ptr(), recipient.len(), project_accessible, as_owner) }
+}
+
+pub fn voice_tools_parse_name(name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_tools_parse_name(name.as_ptr(), name.len()) }
+}
+
+pub fn voice_tools_is_allowed(name: &[u8], role_tag: u8, is_remote: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_tools_is_allowed(name.as_ptr(), name.len(), role_tag, is_remote) }
+}
+
+pub fn voice_tools_classify_delegated(name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_tools_classify_delegated(name.as_ptr(), name.len()) }
+}
+
+pub fn voice_policy_check_delegated_tool(from_person: bool, memory_mode_tag: u8, mcp_tool_name: &[u8], has_target_project: bool, target_project_accessible: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_policy_check_delegated_tool(from_person, memory_mode_tag, mcp_tool_name.as_ptr(), mcp_tool_name.len(), has_target_project, target_project_accessible) }
+}
+
+pub fn voice_policy_guard_authorize_tool(snapshot_enabled: bool, is_pre_place: bool, is_more_tools: bool, tool_in_snapshot: bool, mcp_tool_name: &[u8], has_project: bool, project_in_snapshot: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_policy_guard_authorize_tool(snapshot_enabled, is_pre_place, is_more_tools, tool_in_snapshot, mcp_tool_name.as_ptr(), mcp_tool_name.len(), has_project, project_in_snapshot) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_confirm_check_answerable(project_accessible: bool, decision_kind_tag: u8, has_action: bool, decision_is_open: bool, has_fresh_user_turn: bool, current_turn_seq: u64, decision_created_turn_seq: u64, utterance_at_ms: u64, decision_created_at_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_voice_confirm_check_answerable(project_accessible, decision_kind_tag, has_action, decision_is_open, has_fresh_user_turn, current_turn_seq, decision_created_turn_seq, utterance_at_ms, decision_created_at_ms) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_confirm_spoken_step(answerable_tag: u8, confirmed: bool, can_evidence_readback: bool, has_pending_draft: bool, draft_session_matches: bool, draft_generation: u64, ctx_generation: u64, draft_decision_matches: bool, draft_expected_rev: u64, decision_rev: u64, draft_recipient_matches: bool, draft_expires_at_ms: u64, now_ms: u64, readback_evidenced: bool, draft_proposed_turn_seq: u64, current_turn_seq: u64, has_override_reply: bool, reply_hash_matches: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_confirm_spoken_step(answerable_tag, confirmed, can_evidence_readback, has_pending_draft, draft_session_matches, draft_generation, ctx_generation, draft_decision_matches, draft_expected_rev, decision_rev, draft_recipient_matches, draft_expires_at_ms, now_ms, readback_evidenced, draft_proposed_turn_seq, current_turn_seq, has_override_reply, reply_hash_matches) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn voice_confirm_ui_step(confirmed: bool, project_accessible: bool, decision_kind_tag: u8, has_action: bool, decision_is_open: bool, has_pending_draft: bool, draft_session_matches: bool, draft_generation: u64, ctx_generation: u64, draft_decision_matches: bool, draft_expected_rev: u64, decision_rev: u64, draft_recipient_matches: bool, draft_expires_at_ms: u64, now_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_voice_confirm_ui_step(confirmed, project_accessible, decision_kind_tag, has_action, decision_is_open, has_pending_draft, draft_session_matches, draft_generation, ctx_generation, draft_decision_matches, draft_expected_rev, decision_rev, draft_recipient_matches, draft_expires_at_ms, now_ms) }
+}
+
+pub fn voice_control_is_window_action(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_control_is_window_action(name.as_ptr(), name.len()) }
+}
+
+pub fn voice_control_is_allowed_open_place(place: &[u8], has_project_arg: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_control_is_allowed_open_place(place.as_ptr(), place.len(), has_project_arg) }
+}
+
+pub fn voice_control_validate_outcome(action_tag: u8, change_tag: u8, authorized: bool, panel_open: bool, status_tag: u8) -> (u8, u8) {
+    let mut out_ok = [0u8; 1];
+    let tag = unsafe { ffi::aq_bridge_voice_control_validate_outcome(action_tag, change_tag, authorized, panel_open, status_tag, out_ok.as_mut_ptr(), out_ok.len()) };
+    (tag, out_ok[0])
+}
+
+pub fn voice_control_validate_review_words(text: &[u8], max_chars: usize) -> bool {
+    unsafe { ffi::aq_bridge_voice_control_validate_review_words(text.as_ptr(), text.len(), max_chars) }
+}
+
+pub fn voice_control_change_allowed(change_tag: u8, grant_draft: bool, grant_send: bool, grant_backlog: bool) -> bool {
+    unsafe { ffi::aq_bridge_voice_control_change_allowed(change_tag, grant_draft, grant_send, grant_backlog) }
+}
+
+pub fn voice_control_desk_expired_status(has_pending: bool, expires_at_ms: u64, authorized: bool, now_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_voice_control_desk_expired_status(has_pending, expires_at_ms, authorized, now_ms) }
+}
+
+pub fn voice_redaction_is_always_sensitive_key(key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_redaction_is_always_sensitive_key(key.as_ptr(), key.len()) }
+}
+
+pub fn voice_redaction_number_looks_sensitive(digits: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_voice_redaction_number_looks_sensitive(digits.as_ptr(), digits.len()) }
+}
+
+pub fn voice_redaction_utf8_truncate_len(text: &[u8], max_bytes: usize) -> usize {
+    unsafe { ffi::aq_bridge_voice_redaction_utf8_truncate_len(text.as_ptr(), text.len(), max_bytes) }
+}
+
+pub fn voice_redaction_char_truncate_len(text: &[u8], max_chars: usize) -> usize {
+    unsafe { ffi::aq_bridge_voice_redaction_char_truncate_len(text.as_ptr(), text.len(), max_chars) }
+}
+
+pub fn voice_relay_notice_prefix_len(text: &[u8], max_chars: usize) -> (usize, u8) {
+    let mut out_needs_ellipsis = [0u8; 1];
+    let tag = unsafe { ffi::aq_bridge_voice_relay_notice_prefix_len(text.as_ptr(), text.len(), max_chars, out_needs_ellipsis.as_mut_ptr(), out_needs_ellipsis.len()) };
+    (tag, out_needs_ellipsis[0])
+}
+
+pub fn voice_protocol_parse_client_msg_kind(kind: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_voice_protocol_parse_client_msg_kind(kind.as_ptr(), kind.len()) }
+}
+
+pub fn voice_preflight_validate_negotiated(neg_valid: bool, neg_verified_before_media: bool, input_supported: bool, output_supported: bool, neg_topology_tag: u8, expected_topology_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_voice_preflight_validate_negotiated(neg_valid, neg_verified_before_media, input_supported, output_supported, neg_topology_tag, expected_topology_tag) }
+}
+
+pub fn voice_status_compute_readiness(has_provider: bool, has_model: bool, vault_locked: bool, missing_creds_count: usize, consent_granted: bool, voice_enabled: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_status_compute_readiness(has_provider, has_model, vault_locked, missing_creds_count, consent_granted, voice_enabled) }
+}
+
+pub fn voice_relay_status_outcome_tag(ok: bool, has_status_str: bool, status_str: &[u8], sent_is_true: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_relay_status_outcome_tag(ok, has_status_str, status_str.as_ptr(), status_str.len(), sent_is_true) }
+}
+
+pub fn voice_consent_categories_mask(share_personal_context: bool, pa_memory_enabled: bool, supports_native_tools: bool, web_search_enabled: bool, supports_web_search: bool) -> u8 {
+    unsafe { ffi::aq_bridge_voice_consent_categories_mask(share_personal_context, pa_memory_enabled, supports_native_tools, web_search_enabled, supports_web_search) }
+}
+
+pub fn runtime_outcome_closure_confirmed(prior_confirmed: bool, current_confirmed: bool) -> bool {
+    unsafe { ffi::aq_bridge_runtime_outcome_closure_confirmed(prior_confirmed, current_confirmed) }
+}
+
+pub fn runtime_provider_takes_model(provider_id: &[u8], model: &[u8], listed_match: bool) -> bool {
+    unsafe { ffi::aq_bridge_runtime_provider_takes_model(provider_id.as_ptr(), provider_id.len(), model.as_ptr(), model.len(), listed_match) }
+}
+
+pub fn runtime_model_base_name_len(model: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_runtime_model_base_name_len(model.as_ptr(), model.len()) }
+}
+
+pub fn runtime_did_not_find_session(session_kind_tag: u8, session_id: &[u8], end_tag: u8, message: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_did_not_find_session(session_kind_tag, session_id.as_ptr(), session_id.len(), end_tag, message.as_ptr(), message.len()) }
+}
+
+pub fn runtime_did_not_cut(session_kind_tag: u8, place: &[u8], end_tag: u8, message: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_did_not_cut(session_kind_tag, place.as_ptr(), place.len(), end_tag, message.as_ptr(), message.len()) }
+}
+
+pub fn runtime_cut_validate_new_session_id(new_id: &[u8], has_old: bool, old_id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_cut_validate_new_session_id(new_id.as_ptr(), new_id.len(), has_old, old_id.as_ptr(), old_id.len()) }
+}
+
+pub fn runtime_stream_turn_end_classify(cancelled: bool, has_refusal: bool, has_error: bool, saw_turn_finished: bool, has_exit_code: bool, exit_code: i32) -> u8 {
+    unsafe { ffi::aq_bridge_runtime_stream_turn_end_classify(cancelled, has_refusal, has_error, saw_turn_finished, has_exit_code, exit_code) }
+}
+
+pub fn runtime_process_was_killed(has_exit_code: bool, exit_code: i32) -> bool {
+    unsafe { ffi::aq_bridge_runtime_process_was_killed(has_exit_code, exit_code) }
+}
+
+pub fn runtime_quota_is_codex_refusal_code(code: &[u8], err_type: &[u8], codex_err_info: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_quota_is_codex_refusal_code(code.as_ptr(), code.len(), err_type.as_ptr(), err_type.len(), codex_err_info.as_ptr(), codex_err_info.len()) }
+}
+
+pub fn runtime_quota_is_http_refusal(http_status: u16, code: &[u8], has_delay: bool, delay_secs: u64) -> bool {
+    unsafe { ffi::aq_bridge_runtime_quota_is_http_refusal(http_status, code.as_ptr(), code.len(), has_delay, delay_secs) }
+}
+
+pub fn runtime_quota_parse_rfc3339_ms(raw: &[u8]) -> Option<u64> {
+    let mut out_ms = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_runtime_quota_parse_rfc3339_ms(raw.as_ptr(), raw.len(), out_ms.as_mut_ptr(), out_ms.len()) };
+    ok.then_some(out_ms[0])
+}
+
+pub fn runtime_quota_parse_reset_u64_ms(val: u64) -> u64 {
+    unsafe { ffi::aq_bridge_runtime_quota_parse_reset_u64_ms(val) }
+}
+
+pub fn runtime_quota_parse_reset_decimal_ms(raw: &[u8]) -> Option<u64> {
+    let mut out_ms = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_runtime_quota_parse_reset_decimal_ms(raw.as_ptr(), raw.len(), out_ms.as_mut_ptr(), out_ms.len()) };
+    ok.then_some(out_ms[0])
+}
+
+pub fn runtime_quota_window_minutes(text: &[u8]) -> Option<u64> {
+    let mut out_minutes = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_runtime_quota_window_minutes(text.as_ptr(), text.len(), out_minutes.as_mut_ptr(), out_minutes.len()) };
+    ok.then_some(out_minutes[0])
+}
+
+pub fn runtime_quota_codex_normalize_window_minutes(raw_minutes: u64, usual_minutes: u64) -> u64 {
+    unsafe { ffi::aq_bridge_runtime_quota_codex_normalize_window_minutes(raw_minutes, usual_minutes) }
+}
+
+pub fn runtime_quota_codex_is_depleted_code(raw: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_quota_codex_is_depleted_code(raw.as_ptr(), raw.len()) }
+}
+
+pub fn runtime_quota_codex_is_positive_depletion_msg(msg: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_quota_codex_is_positive_depletion_msg(msg.as_ptr(), msg.len()) }
+}
+
+pub fn runtime_quota_codex_in_file_supersedes(prev_has_ts: bool, prev_ts: u64, prev_line: usize, next_has_ts: bool, next_ts: u64, next_line: usize) -> bool {
+    unsafe { ffi::aq_bridge_runtime_quota_codex_in_file_supersedes(prev_has_ts, prev_ts, prev_line, next_has_ts, next_ts, next_line) }
+}
+
+pub fn runtime_quota_codex_bracket_undated_ts(line_idx: usize, dated_line_idxs: &[usize], dated_ts: &[u64], written_at_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_runtime_quota_codex_bracket_undated_ts(line_idx, dated_line_idxs.as_ptr(), dated_line_idxs.len(), dated_ts.as_ptr(), dated_ts.len(), written_at_ms) }
+}
+
+pub fn runtime_quota_agy_used_percent(remaining_fraction: f64) -> f64 {
+    unsafe { ffi::aq_bridge_runtime_quota_agy_used_percent(remaining_fraction) }
+}
+
+pub fn runtime_env_is_scrubbed_child_var(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_env_is_scrubbed_child_var(name.as_ptr(), name.len()) }
+}
+
+pub fn runtime_env_is_limited_claude_auth(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_env_is_limited_claude_auth(name.as_ptr(), name.len()) }
+}
+
+pub fn runtime_env_is_limited_claude_host(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_env_is_limited_claude_host(name.as_ptr(), name.len()) }
+}
+
+pub fn runtime_env_is_limited_codex_auth(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_env_is_limited_codex_auth(name.as_ptr(), name.len()) }
+}
+
+pub fn runtime_env_is_safe_posix_var_name(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_env_is_safe_posix_var_name(name.as_ptr(), name.len()) }
+}
+
+pub fn runtime_access_is_writing_git_subcmd(subcmd: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_access_is_writing_git_subcmd(subcmd.as_ptr(), subcmd.len()) }
+}
+
+pub fn runtime_access_classify_shell_cmd(cmd: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_runtime_access_classify_shell_cmd(cmd.as_ptr(), cmd.len()) }
+}
+
+pub fn runtime_access_is_leaking_command(cmd: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_access_is_leaking_command(cmd.as_ptr(), cmd.len()) }
+}
+
+pub fn runtime_access_is_git_reading_subcmd(subcmd: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_access_is_git_reading_subcmd(subcmd.as_ptr(), subcmd.len()) }
+}
+
+pub fn runtime_access_claude_is_fenced(access_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_runtime_access_claude_is_fenced(access_tag) }
+}
+
+pub fn runtime_access_codex_sandbox_and_enforces(access_tag: u8, allow_edits: bool, allowed_commands_count: usize) -> (u8, [u8; 3]) {
+    let mut out_flags = [0u8; 3];
+    let tag = unsafe { ffi::aq_bridge_runtime_access_codex_sandbox_and_enforces(access_tag, allow_edits, allowed_commands_count, out_flags.as_mut_ptr(), out_flags.len()) };
+    (tag, out_flags)
+}
+
+pub fn runtime_skills_delivery_plan(provider_id: &[u8], access_tag: u8, choice_tag: u8, attached_count: usize, all_slugs_valid: bool) -> u8 {
+    unsafe { ffi::aq_bridge_runtime_skills_delivery_plan(provider_id.as_ptr(), provider_id.len(), access_tag, choice_tag, attached_count, all_slugs_valid) }
+}
+
+pub fn runtime_skills_validate_slug(slug: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_skills_validate_slug(slug.as_ptr(), slug.len()) }
+}
+
+pub fn runtime_catalog_effort_rank(effort: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_runtime_catalog_effort_rank(effort.as_ptr(), effort.len()) }
+}
+
+pub fn runtime_catalog_split_agy_effort_suffix(id: &[u8]) -> (u8, usize) {
+    let mut out_base_len = [0usize; 1];
+    let tag = unsafe { ffi::aq_bridge_runtime_catalog_split_agy_effort_suffix(id.as_ptr(), id.len(), out_base_len.as_mut_ptr(), out_base_len.len()) };
+    (tag, out_base_len[0])
+}
+
+pub fn runtime_catalog_ansi_next_token(s: &[u8], pos: usize) -> (u8, usize) {
+    let mut out_end = [0usize; 1];
+    let tag = unsafe { ffi::aq_bridge_runtime_catalog_ansi_next_token(s.as_ptr(), s.len(), pos, out_end.as_mut_ptr(), out_end.len()) };
+    (tag, out_end[0])
+}
+
+pub fn runtime_claude_version_flags(version: &[u8]) -> (u8, [u32; 3]) {
+    let mut out_semver = [0u32; 3];
+    let tag = unsafe { ffi::aq_bridge_runtime_claude_version_flags(version.as_ptr(), version.len(), out_semver.as_mut_ptr(), out_semver.len()) };
+    (tag, out_semver)
+}
+
+pub fn runtime_agy_version_has_login_status(version: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_agy_version_has_login_status(version.as_ptr(), version.len()) }
+}
+
+pub fn runtime_opencode_version_is_too_old(version: &[u8]) -> (u8, u32) {
+    let mut out_major = [0u32; 1];
+    let tag = unsafe { ffi::aq_bridge_runtime_opencode_version_is_too_old(version.as_ptr(), version.len(), out_major.as_mut_ptr(), out_major.len()) };
+    (tag, out_major[0])
+}
+
+pub fn runtime_opencode_leads_an_agent(model: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_opencode_leads_an_agent(model.as_ptr(), model.len()) }
+}
+
+pub fn runtime_opencode_env_opens_channel(variable: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_opencode_env_opens_channel(variable.as_ptr(), variable.len()) }
+}
+
+pub fn runtime_toml_find_top_level_string_span(toml: &[u8], key: &[u8]) -> (u8, [usize; 2]) {
+    let mut out_span = [0usize; 2];
+    let tag = unsafe { ffi::aq_bridge_runtime_toml_find_top_level_string_span(toml.as_ptr(), toml.len(), key.as_ptr(), key.len(), out_span.as_mut_ptr(), out_span.len()) };
+    (tag, out_span)
+}
+
+pub fn runtime_mcp_toml_quote_len(s: &[u8]) -> Option<usize> {
+    let mut out_len = [0usize; 1];
+    let ok = unsafe { ffi::aq_bridge_runtime_mcp_toml_quote_len(s.as_ptr(), s.len(), out_len.as_mut_ptr(), out_len.len()) };
+    ok.then_some(out_len[0])
+}
+
+pub fn runtime_agy_shown_server_len(name: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_runtime_agy_shown_server_len(name.as_ptr(), name.len()) }
+}
+
+pub fn runtime_openai_sse_payload_span(line: &[u8]) -> (u8, [usize; 2]) {
+    let mut out_span = [0usize; 2];
+    let tag = unsafe { ffi::aq_bridge_runtime_openai_sse_payload_span(line.as_ptr(), line.len(), out_span.as_mut_ptr(), out_span.len()) };
+    (tag, out_span)
+}
+
+pub fn runtime_wire_refusal_is_permanent(code: i64) -> bool {
+    unsafe { ffi::aq_bridge_runtime_wire_refusal_is_permanent(code) }
+}
+
+pub fn runtime_acp_image_mime_tag(ext: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_runtime_acp_image_mime_tag(ext.as_ptr(), ext.len()) }
+}
+
+pub fn runtime_steering_place_transition(place_tag: u8, event_tag: u8, in_conversation: bool) -> u8 {
+    unsafe { ffi::aq_bridge_runtime_steering_place_transition(place_tag, event_tag, in_conversation) }
+}
+
+pub fn runtime_lines_framing_step(cur_line_len: usize, overflowed: bool, max_line_bytes: usize, chunk_content_len: usize, has_newline: bool) -> (u8, usize) {
+    let mut out_next_len = [0usize; 1];
+    let tag = unsafe { ffi::aq_bridge_runtime_lines_framing_step(cur_line_len, overflowed, max_line_bytes, chunk_content_len, has_newline, out_next_len.as_mut_ptr(), out_next_len.len()) };
+    (tag, out_next_len[0])
+}
+
+pub fn runtime_leftover_parse_ps_etime_secs(shown: &[u8]) -> Option<u64> {
+    let mut out_secs = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_runtime_leftover_parse_ps_etime_secs(shown.as_ptr(), shown.len(), out_secs.as_mut_ptr(), out_secs.len()) };
+    ok.then_some(out_secs[0])
+}
+
+pub fn runtime_leftover_same_start_window(pid: u32, pgid: u32, started_at_ms: u64, now_ms: u64, age_ms: u64, query_elapsed_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_runtime_leftover_same_start_window(pid, pgid, started_at_ms, now_ms, age_ms, query_elapsed_ms) }
+}
+
+pub fn runtime_orphan_is_safe_owned_leaf(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_orphan_is_safe_owned_leaf(name.as_ptr(), name.len()) }
+}
+
+pub fn runtime_orphan_is_safe_kill_marker(marker: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_orphan_is_safe_kill_marker(marker.as_ptr(), marker.len()) }
+}
+
+pub fn runtime_orphan_marker_matches_command(command: &[u8], marker: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_orphan_marker_matches_command(command.as_ptr(), command.len(), marker.as_ptr(), marker.len()) }
+}
+
+pub fn runtime_orphan_parse_ps_line(line: &[u8]) -> Option<([u32; 3], [usize; 2])> {
+    let mut out_pids = [0u32; 3];
+    let mut out_cmd_span = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_runtime_orphan_parse_ps_line(line.as_ptr(), line.len(), out_pids.as_mut_ptr(), out_pids.len(), out_cmd_span.as_mut_ptr(), out_cmd_span.len()) };
+    ok.then_some((out_pids, out_cmd_span))
+}
+
+pub fn runtime_custody_validate_identifier(value: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_custody_validate_identifier(value.as_ptr(), value.len()) }
+}
+
+pub fn runtime_custody_validate_wire_frame_len(frame_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_runtime_custody_validate_wire_frame_len(frame_len) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn runtime_custody_authority_step(phase_tag: u8, available: bool, withdrawn: bool, has_transfer: bool, has_authorized: bool, has_adopted: bool, has_activated: bool, op_tag: u8, caller_is_current: bool, caller_is_old: bool, same_binding: bool, same_occurrence: bool, eligible: bool, epoch: u64, prefix_extends: bool) -> (u8, [u64; 2]) {
+    let mut out_next = [0u64; 2];
+    let tag = unsafe { ffi::aq_bridge_runtime_custody_authority_step(phase_tag, available, withdrawn, has_transfer, has_authorized, has_adopted, has_activated, op_tag, caller_is_current, caller_is_old, same_binding, same_occurrence, eligible, epoch, prefix_extends, out_next.as_mut_ptr(), out_next.len()) };
+    (tag, out_next)
 }

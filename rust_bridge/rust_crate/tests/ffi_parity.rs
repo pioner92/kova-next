@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 25);
+    assert_eq!(EXPECTED_ABI_VERSION, 26);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3393,7 +3393,7 @@ fn batch18_abi_v21_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 25);
+    assert_eq!(EXPECTED_ABI_VERSION, 26);
 
     // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
 
@@ -3924,7 +3924,7 @@ fn batch19_abi_v22_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 25);
+    assert_eq!(EXPECTED_ABI_VERSION, 26);
 
     // ── Part A (1..9) ───────────────────────────────────────────────────────────────────────
 
@@ -4469,7 +4469,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 25);
+    assert_eq!(EXPECTED_ABI_VERSION, 26);
 
     // ── Part A: crates/profile/src/ (22 functions) ──────────────────────────────────────────
 
@@ -5165,7 +5165,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
 fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 25);
+    assert_eq!(abi_version(), 26);
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
 
     // ═════════════════════════════════════════════════════════════════════════════════
@@ -6427,7 +6427,7 @@ fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
 fn batch22_engine_sdk_and_remote_abi_v25_parity_and_bug_fixes() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 25);
+    assert_eq!(abi_version(), 26);
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
 
     // ═════════════════════════════════════════════════════════════════════════════════
@@ -8099,4 +8099,719 @@ fn batch22_engine_sdk_and_remote_abi_v25_parity_and_bug_fixes() {
     assert_eq!(remote_validate_dpop_jwt_structure(b"a.b.c").0, 3);
     assert_eq!(remote_validate_dpop_jwt_structure(b"aaaaa.bb.cc").0, 3);
     assert_eq!(remote_validate_dpop_jwt_structure(b"aa.bb.cc").0, 0);
+}
+
+#[test]
+fn batch23_voice_budget_conductor_policy_control_redaction_abi_v26() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), 26);
+
+    // 1. voice_budget_clock_rollback_ok
+    assert!(voice_budget_clock_rollback_ok(100_000, 100_000));
+    assert!(voice_budget_clock_rollback_ok(160_000, 100_000));
+    assert!(!voice_budget_clock_rollback_ok(160_001, 100_000));
+    assert!(voice_budget_clock_rollback_ok(u64::MAX, u64::MAX));
+    assert!(voice_budget_clock_rollback_ok(u64::MAX, u64::MAX - 50_000));
+
+    // 2. Bug Fix #1: exact micro-USD cent ceiling without f64 drift ((0.06 * 100.0).ceil())
+    assert_eq!(voice_budget_ceil_cent_micros(0), 0);
+    assert_eq!(voice_budget_ceil_cent_micros(1), 10_000);
+    assert_eq!(voice_budget_ceil_cent_micros(60_000), 60_000);
+    assert_eq!(voice_budget_ceil_cent_micros(60_001), 70_000);
+    assert_eq!(voice_budget_ceil_cent_micros(u64::MAX), u64::MAX);
+
+    // 3. Bug Fix #2: voice_budget_admit_check (exact u64, zero-rate InvalidArgs, overflow-safe)
+    assert_eq!(
+        voice_budget_admit_check(true, 0, 4, 0, 0, 999_999, 0, 10, 0, false),
+        (0, [0, 0])
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 0, 0, 0, 0, 50_000, 10_000, 0, 100_000, false),
+        (0, [10_000, 0])
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 0, 0, 0, 0, 95_000, 0, 0, 100_000, false).0,
+        1
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 0, 3, 0, 0, 0, 0, 0, 1_000_000, false).0,
+        2
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 0, 0, 0, 0, 0, 0, 1, 1_000_000, false).0,
+        3
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 0, 1, 0, 0, 0, 0, 0, 1_000_000, false).0,
+        4
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 0, 2, 100_000, 0, 0, 0, 0, 1_000_000, false).0,
+        4
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 1, 3, 0, 0, 0, 0, 0, 1_000_000, false),
+        (0, [0, 1])
+    );
+    assert_eq!(
+        voice_budget_admit_check(false, 0, 0, 0, 0, u64::MAX, 1, 0, u64::MAX, false).0,
+        1
+    );
+
+    // 4. Bug Fix #3: voice_budget_mid_call_check (clock rollback, midnight, conservative growth, zero-rate reject)
+    assert_eq!(
+        voice_budget_mid_call_check(
+            false, 0, 0, 0, 0, 10_000, 10_000, 0, 0, 500_000, 1_000, 1, false, false, 0, 100_000,
+            200_000
+        )
+        .0,
+        3
+    );
+    assert_eq!(
+        voice_budget_mid_call_check(
+            false, 0, 0, 0, 0, 10_000, 10_000, 0, 0, 500_000, 1_000, 1, false, false, 1, 200_000,
+            100_000
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        voice_budget_mid_call_check(
+            false, 0, 0, 0, 0, 10_000, 10_000, 0, 0, 500_000, 1_000, 1, true, false, 0, 200_000,
+            100_000
+        )
+        .0,
+        2
+    );
+    assert_eq!(
+        voice_budget_mid_call_check(
+            false, 0, 2, 100_000, 80_000, 50_000, 100_000, 100_000, 0, 500_000, 90_000, 3, false,
+            false, 0, 200_000, 100_000
+        ),
+        (0, [240_000, 340_000, 200_000])
+    );
+    assert_eq!(
+        voice_budget_mid_call_check(
+            false, 0, 2, 0, 80_000, 0, 10_000, 0, 0, 500_000, 1_000, 1, false, false, 0, 200_000,
+            100_000
+        )
+        .0,
+        4
+    );
+
+    // 5. Bug Fix #4: voice_budget_usage_ingest_step (atomic, mode lock, missing cost preserved, Exact requires cost)
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, false, 0, false, 0, 0, 0, 0, 0, 0, 0, 1, 0, false, 0, true, 15_000, 100, 50, 1,
+            2, 3
+        ),
+        (0, [100, 50, 1, 2, 3, 15_000, 0])
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 5, 0, false, 0, true, 15_000, 100,
+            50, 0, 0, 0
+        )
+        .0,
+        1
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 4, 0, false, 0, true, 15_000, 100,
+            50, 0, 0, 0
+        )
+        .0,
+        2
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 6, 0, true, 0, true, 0, 100, 50, 0,
+            0, 0
+        )
+        .0,
+        3
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 6, 1, false, 0, true, 1_000, 10, 5,
+            0, 0, 0
+        )
+        .0,
+        4
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 6, 0, false, 2, false, 0, 120, 60, 0,
+            0, 0
+        ),
+        (0, [120, 60, 0, 0, 0, 15_000, 3])
+    );
+    // P2-5: malformed reports fail with InvalidArgs (7) BEFORE duplicate/stale sequence checks
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 5, 0, false, 0, false, 0, 120, 60, 0,
+            0, 0
+        )
+        .0,
+        7
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 4, 0, true, 0, true, 1, 120, 60, 0,
+            0, 0
+        )
+        .0,
+        7
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 0, 100, 50, 0, 0, 0, 15_000, 6, 0, false, 0, true, 14_999, 120,
+            60, 0, 0, 0
+        )
+        .0,
+        5
+    );
+    assert_eq!(
+        voice_budget_usage_ingest_step(
+            false, true, 5, true, 1, u64::MAX - 5, 0, 0, 0, 0, 0, 6, 1, false, 0, true, 100, 10, 0,
+            0, 0, 0
+        )
+        .0,
+        6
+    );
+
+    // 6-10. standalone pricing, i64 clamp, budget mode, idle sleep, override active
+    assert_eq!(
+        voice_budget_standalone_pricing_plan(true, false, false, false, 0, 500, 400),
+        (0, [1, 0, 0, 500])
+    );
+    assert_eq!(
+        voice_budget_standalone_pricing_plan(false, false, false, false, 0, 500, 700),
+        (1, [0, 0, 1, 700])
+    );
+    assert_eq!(
+        voice_budget_standalone_pricing_plan(false, true, false, false, 25_000, 500, 900),
+        (0, [1, 25_000, 0, 900])
+    );
+    assert_eq!(voice_budget_clamp_i64_token(42), 42);
+    assert_eq!(voice_budget_clamp_i64_token(u64::MAX), i64::MAX);
+    assert_eq!(voice_budget_parse_mode(b"soft_unpriced"), 1);
+    assert_eq!(voice_budget_parse_mode(b"strict_cap"), 0);
+    assert_eq!(voice_budget_parse_mode(b"SOFT_UNPRICED"), 0);
+    assert_eq!(voice_settings_idle_sleep_ms(0), 15_000);
+    assert_eq!(voice_settings_idle_sleep_ms(120), 120_000);
+    assert_eq!(voice_settings_idle_sleep_ms(999_999), 600_000);
+    assert!(voice_settings_override_active(b"2026-04-12", b"2026-04-12"));
+    assert!(!voice_settings_override_active(b"2026-02-29", b"2026-02-29"));
+    assert!(voice_settings_override_active(b"2024-02-29", b"2024-02-29"));
+    assert!(!voice_settings_override_active(b"2026-04-12", b"2026-04-13"));
+
+    // 11-22. conductor scope, provenance, refusal, Bug Fixes #5..#9
+    assert!(voice_conductor_scope_is_active(true, true, false, false));
+    assert!(!voice_conductor_scope_is_active(true, true, true, false));
+    assert!(voice_conductor_project_accessible(true, false, false, false));
+    assert!(!voice_conductor_project_accessible(true, true, false, false));
+    assert!(!voice_conductor_project_accessible(true, false, false, true));
+    assert!(voice_conductor_provenance_ok(0, false));
+    assert!(voice_conductor_provenance_ok(1, true));
+    assert!(!voice_conductor_provenance_ok(1, false));
+    assert!(!voice_conductor_provenance_ok(2, true));
+    assert_eq!(voice_conductor_safe_refusal_code(true, true, false, true, 0), 0);
+    assert_eq!(voice_conductor_safe_refusal_code(false, true, false, false, 0), 1);
+    assert_eq!(voice_conductor_safe_refusal_code(true, true, false, false, 1), 2);
+    assert_eq!(voice_conductor_safe_refusal_code(true, true, false, false, 2), 3);
+    // Bug Fix #5: local <-> remote flip bumps epoch even with equal empty project sets
+    assert!(voice_conductor_scope_auth_changed(
+        true, true, false, false, false, true, true, false, false, true, true, true
+    ));
+    assert!(!voice_conductor_scope_auth_changed(
+        true, true, false, false, false, true, true, false, false, false, true, true
+    ));
+    assert_eq!(voice_conductor_recheck_flush_action(0, true, 0, true), 0);
+    assert_eq!(voice_conductor_recheck_flush_action(3, true, 1, false), 1);
+    assert_eq!(voice_conductor_recheck_flush_action(5, true, 0, true), 255);
+    assert!(voice_conductor_is_quiet(false, false, false, true, 1_000, 1_000));
+    assert!(!voice_conductor_is_quiet(false, false, false, true, 1_001, 1_000));
+    // Bug Fix #6 & #7: PCM16 alignment + overflow-safe trim
+    assert_eq!(voice_conductor_speech_slice_plan(101, 40), Some([60, 100]));
+    assert_eq!(voice_conductor_speech_slice_plan(1, 40), None);
+    assert_eq!(voice_conductor_trim_cut_bytes(105, 100, 50), 6);
+    assert_eq!(voice_conductor_trim_cut_bytes(usize::MAX, 0, 100), 100);
+    assert_eq!(voice_conductor_reconnect_backoff_ms(0), 0);
+    assert_eq!(voice_conductor_reconnect_backoff_ms(3), 5_000);
+    assert_eq!(voice_conductor_reconnect_backoff_ms(50), 30_000);
+    // Bug Fix #8: unified scope stop checks consent & redaction
+    assert_eq!(
+        voice_conductor_scope_change_stop_reason(false, true, false, false, false, true, 1, 1, true, true),
+        2
+    );
+    assert_eq!(
+        voice_conductor_scope_change_stop_reason(false, true, true, false, true, true, 1, 1, true, true),
+        5
+    );
+    assert_eq!(
+        voice_conductor_scope_change_stop_reason(false, true, true, false, false, true, 1, 2, true, true),
+        3
+    );
+    // Bug Fix #9: tick V10 mandatory drain at deadline even while AwaitingResponse
+    assert_eq!(
+        voice_conductor_tick_decision(
+            false, 2, 1, 0, 1_000, 600_000, 60_000, false, true, 50_000, false, false, false, true,
+            5_000, false, true, 1_000, 30_000, false, 0, 5_000
+        )
+        .0,
+        2
+    );
+    assert_eq!(
+        voice_conductor_tick_decision(
+            false, 0, 1, 0, 0, 600_000, 60_000, false, false, 0, false, false, false, false, 0,
+            false, true, 0, 30_000, true, 5_000, 5_000
+        )
+        .0,
+        5
+    );
+
+    // 23-32. policy, tools, confirm (Bug Fixes #10..#12)
+    assert_eq!(voice_policy_error_http_status(0), 403);
+    assert_eq!(voice_policy_error_http_status(1), 409);
+    assert_eq!(voice_policy_error_http_status(2), 400);
+    assert_eq!(voice_policy_error_http_status(3), 503);
+    assert_eq!(voice_policy_error_http_status(4), 0);
+    // Bug Fix #10: strict UTF-8 / bidi / BOM / @here / ; / length checks
+    assert_eq!(voice_policy_validate_message_target(b"coder-1", true, false), 0);
+    assert_eq!(voice_policy_validate_message_target(b"coder-1", true, true), 1);
+    assert_eq!(voice_policy_validate_message_target(b"coder-1", false, false), 2);
+    assert_eq!(voice_policy_validate_message_target(b"@here", true, false), 4);
+    assert_eq!(voice_policy_validate_message_target(b"here", true, false), 4);
+    assert_eq!(voice_policy_validate_message_target(b"a;b", true, false), 4);
+    assert_eq!(voice_policy_validate_message_target(b"a\xe2\x80\xaeb", true, false), 3);
+    assert_eq!(voice_policy_validate_message_target(b"\xef\xbb\xbfcoder", true, false), 3);
+    assert_eq!(voice_policy_validate_message_target(b"bad\xff", true, false), 3);
+    assert_eq!(voice_tools_parse_name(b"voice_app_overview"), 0);
+    assert_eq!(voice_tools_parse_name(b"voice_open_view"), 8);
+    assert_eq!(voice_tools_parse_name(b"unknown"), 255);
+    assert!(voice_tools_is_allowed(b"voice_list_agents", 1, true));
+    assert!(!voice_tools_is_allowed(b"voice_open_view", 0, true));
+    // Bug Fix #11: exact canonical lowercase snake_case only
+    assert_eq!(voice_tools_classify_delegated(b"projects_list"), 0);
+    assert_eq!(voice_tools_classify_delegated(b"backlog_list"), 1);
+    assert_eq!(voice_tools_classify_delegated(b"memory_get"), 2);
+    assert_eq!(voice_tools_classify_delegated(b"memory_save"), 3);
+    assert_eq!(voice_tools_classify_delegated(b" PROJECTS_LIST "), 255);
+    assert_eq!(voice_tools_classify_delegated(b"Projects_List"), 255);
+    assert_eq!(voice_policy_check_delegated_tool(true, 1, b"memory_get", false, false), 1);
+    assert_eq!(voice_policy_check_delegated_tool(false, 1, b"memory_get", false, false), 0);
+    assert_eq!(voice_policy_check_delegated_tool(false, 1, b"memory_save", false, false), 4);
+    assert_eq!(voice_policy_check_delegated_tool(false, 2, b"backlog_list", false, false), 5);
+    assert_eq!(
+        voice_policy_guard_authorize_tool(true, false, false, true, b"backlog_list", true, true),
+        0
+    );
+    assert_eq!(
+        voice_policy_guard_authorize_tool(true, true, true, true, b"backlog_list", true, true),
+        2
+    );
+    assert_eq!(
+        voice_policy_guard_authorize_tool(true, false, false, true, b"backlog_list", false, false),
+        4
+    );
+    assert_eq!(
+        voice_confirm_check_answerable(false, 0, false, true, true, 5, 1, 2_000, 1_000),
+        1
+    );
+    assert_eq!(
+        voice_confirm_check_answerable(true, 0, false, true, true, 3, 2, 2_000, 1_000),
+        0
+    );
+    // Bug Fix #12: draft_proposed_turn_seq == u64::MAX does NOT overflow/wrap, AND override hash mismatch fails closed
+    assert_eq!(
+        voice_confirm_spoken_step(
+            0, true, true, true, true, 1, 1, true, 1, 1, true, 5_000, 4_000, true, u64::MAX,
+            u64::MAX, false, true
+        ),
+        10
+    );
+    assert_eq!(
+        voice_confirm_spoken_step(
+            0, true, true, true, true, 1, 1, true, 1, 1, true, 5_000, 4_000, true, 10, 11, true,
+            false
+        ),
+        11
+    );
+    assert_eq!(
+        voice_confirm_spoken_step(
+            0, true, true, true, true, 1, 1, true, 1, 1, true, 5_000, 4_000, true, 10, 11, true,
+            true
+        ),
+        0
+    );
+    assert_eq!(
+        voice_confirm_ui_step(true, true, 0, false, true, true, true, 1, 1, true, 1, 1, true, 5_000, 4_000),
+        0
+    );
+    assert_eq!(
+        voice_confirm_ui_step(false, true, 0, false, true, true, true, 1, 1, true, 1, 1, true, 5_000, 4_000),
+        1
+    );
+
+    // 33-48. control, review words (Bug Fix #13), redaction, notice prefix (Bug Fix #14), protocol, preflight, status, consent
+    assert!(voice_control_is_window_action(b"voice_set_panel"));
+    assert!(!voice_control_is_window_action(b"delete_all"));
+    assert_eq!(voice_control_is_allowed_open_place(b"app.answers", false), 1);
+    assert_eq!(voice_control_is_allowed_open_place(b"app.answers", true), 0);
+    assert_eq!(voice_control_is_allowed_open_place(b"project.backlog", true), 2);
+    assert_eq!(voice_control_validate_outcome(0, 0, true, false, 6), (6, 1));
+    assert_eq!(voice_control_validate_outcome(4, 0, true, false, 5), (5, 1));
+    // Bug Fix #13: ALM U+061C, ZWSP..RLM U+200B..U+200F, BOM U+FEFF rejected
+    assert!(voice_control_validate_review_words(b"Looks good\nShip it", 30));
+    assert!(!voice_control_validate_review_words(b"a\xd8\x9cb", 30));
+    assert!(!voice_control_validate_review_words(b"a\xe2\x80\x8bb", 30));
+    assert!(!voice_control_validate_review_words(b"a\xe2\x80\x8fb", 30));
+    assert!(!voice_control_validate_review_words(b"\xef\xbb\xbfok", 30));
+    assert!(voice_control_change_allowed(0, true, false, false));
+    assert!(!voice_control_change_allowed(2, true, false, false));
+    assert_eq!(voice_control_desk_expired_status(true, 0, false, 100), 1);
+    assert_eq!(voice_control_desk_expired_status(true, 50, true, 100), 2);
+    // P1-1: Unicode White_Space trimmed on both ends (NBSP \u{00A0}, Ideographic Space \u{3000})
+    assert!(voice_redaction_is_always_sensitive_key(b"  Authorization "));
+    assert!(voice_redaction_is_always_sensitive_key(b"\xc2\xa0authorization"));
+    assert!(voice_redaction_is_always_sensitive_key(b"api_key\xe3\x80\x80"));
+    assert!(!voice_redaction_is_always_sensitive_key(b"content-type"));
+    assert!(voice_redaction_number_looks_sensitive(b"1234-5678-9012-34"));
+    assert!(!voice_redaction_number_looks_sensitive(b"1234-5678-9012-3"));
+    assert_eq!(voice_redaction_utf8_truncate_len("aéb".as_bytes(), 2), 1);
+    assert_eq!(voice_redaction_char_truncate_len("aéb".as_bytes(), 2), 3);
+    // Bug Fix #14: exact <= max_chars including "..." (800 -> 797 + 3 = 800, not 803)
+    assert_eq!(voice_relay_notice_prefix_len(b"abcdef", 5), (2, 1));
+    assert_eq!(voice_relay_notice_prefix_len(b"abcde", 5), (5, 0));
+    let long_notice = vec![b'x'; 900];
+    assert_eq!(voice_relay_notice_prefix_len(&long_notice, 800), (797, 1));
+    assert_eq!(voice_protocol_parse_client_msg_kind(b"readiness_ack"), 0);
+    assert_eq!(voice_protocol_parse_client_msg_kind(b"ping"), 9);
+    assert_eq!(voice_protocol_parse_client_msg_kind(b"bogus"), 255);
+    assert_eq!(voice_preflight_validate_negotiated(true, true, true, true, 0, 0), 0);
+    assert_eq!(voice_preflight_validate_negotiated(true, false, true, true, 0, 0), 2);
+    assert_eq!(voice_status_compute_readiness(true, true, false, 0, true, true), 5);
+    assert_eq!(voice_status_compute_readiness(true, true, true, 0, true, true), 0);
+    assert_eq!(voice_status_compute_readiness(true, true, false, 1, true, true), 2);
+    assert_eq!(voice_relay_status_outcome_tag(true, true, b"opened", false), 1);
+    assert_eq!(voice_relay_status_outcome_tag(true, false, b"", true), 7);
+    assert_eq!(voice_consent_categories_mask(false, false, false, false, false), 1);
+    assert_eq!(voice_consent_categories_mask(true, true, true, true, true), 31);
+}
+
+#[test]
+fn batch23_runtime_types_quotas_env_access_parsers_process_orphan_custody_abi_v26() {
+    use aq_kova_bridge::*;
+
+    // 49-56. outcome, takes_model (Bug Fix #15), base_name, did_not_find (Bug Fix #16), did_not_cut (Bug Fix #17), cut, stream, killed
+    assert!(runtime_outcome_closure_confirmed(true, true));
+    assert!(!runtime_outcome_closure_confirmed(false, true));
+    // Bug Fix #15: reject bare "claude-", controls, whitespace, invalid UTF-8
+    assert!(runtime_provider_takes_model(b"claude", b"claude-sonnet-4", false));
+    assert!(!runtime_provider_takes_model(b"claude", b"claude-", false));
+    assert!(!runtime_provider_takes_model(b"claude", b"claude-a\nb", false));
+    assert!(!runtime_provider_takes_model(b"claude", b"claude-\xff", false));
+    assert!(runtime_provider_takes_model(b"codex", b"default[1m]", false));
+    assert_eq!(runtime_model_base_name_len(b"gpt-5[high]"), 5);
+    assert_eq!(runtime_model_base_name_len(b"[bad]"), 0);
+    // Bug Fix #16 & #17: empty session_id / place rejected; case-insensitive place match
+    assert!(!runtime_did_not_find_session(1, b"", 2, b"file not found"));
+    assert!(runtime_did_not_find_session(1, b"sess-42", 2, b"Session sess-42 not found"));
+    assert!(!runtime_did_not_cut(3, b"", 2, b"message not found"));
+    assert!(runtime_did_not_cut(3, b"MSG-9", 2, b"Target msg-9 was not found"));
+    assert!(runtime_cut_validate_new_session_id(b"sess-2", true, b"sess-1"));
+    assert!(!runtime_cut_validate_new_session_id(b"sess-1", true, b"sess-1"));
+    assert_eq!(runtime_stream_turn_end_classify(true, true, true, true, true, 0), 1);
+    assert_eq!(runtime_stream_turn_end_classify(false, false, false, true, true, 0), 0);
+    assert_eq!(runtime_stream_turn_end_classify(false, false, false, false, false, 0), 6);
+    assert!(runtime_process_was_killed(false, 0));
+    assert!(runtime_process_was_killed(true, 137));
+    assert!(!runtime_process_was_killed(true, 1));
+
+    // 57-68. quota refusals, RFC3339, u64/decimal ms (Bug Fix #18), window minutes (Bug Fix #19), codex & agy (Bug Fix #20-21)
+    assert!(runtime_quota_is_codex_refusal_code(b"usage_limit_reached", b"", b""));
+    assert!(!runtime_quota_is_codex_refusal_code(b"prose", b"", b""));
+    assert!(runtime_quota_is_http_refusal(429, b"insufficient_quota", false, 0));
+    assert!(runtime_quota_is_http_refusal(429, b"rate_limit_exceeded", true, 60));
+    assert!(!runtime_quota_is_http_refusal(429, b"rate_limit_exceeded", true, 0));
+    assert_eq!(runtime_quota_parse_rfc3339_ms(b"1970-01-01T00:00:01.250Z"), Some(1_250));
+    assert_eq!(runtime_quota_parse_rfc3339_ms(b"1970-01-01T01:00:00+01:00"), Some(0));
+    assert_eq!(runtime_quota_parse_rfc3339_ms(b"2026-02-29T00:00:00Z"), None);
+    assert_eq!(runtime_quota_parse_reset_u64_ms(1_700_000_000), 1_700_000_000_000);
+    assert_eq!(runtime_quota_parse_reset_u64_ms(1_700_000_000_123), 1_700_000_000_123);
+    // Bug Fix #18: exact decimal ms parser rejects huge values (> 2^53-1) instead of saturating to u64::MAX
+    assert_eq!(runtime_quota_parse_reset_decimal_ms(b"1766707200.5"), Some(1_766_707_200_500));
+    assert_eq!(runtime_quota_parse_reset_decimal_ms(b"1766707200123.6"), Some(1_766_707_200_124));
+    assert_eq!(runtime_quota_parse_reset_decimal_ms(b"99999999999999999999"), None);
+    assert_eq!(runtime_quota_parse_reset_decimal_ms(b"-5.0"), None);
+    // Bug Fix #19: overflowing numeric prefix rejected instead of silent fallback to 1 hour
+    assert_eq!(runtime_quota_window_minutes(b"5h"), Some(300));
+    assert_eq!(runtime_quota_window_minutes(b"five_hour"), Some(300));
+    assert_eq!(runtime_quota_window_minutes(b"Weekly Limit"), Some(10_080));
+    assert_eq!(runtime_quota_window_minutes(b"999999999999999999999999 hours"), None);
+    assert_eq!(runtime_quota_codex_normalize_window_minutes(299, 300), 300);
+    assert_eq!(runtime_quota_codex_normalize_window_minutes(0, 10_080), 10_080);
+    // P2-6: Unicode whitespace trimming & collapsing in Codex depletion classifiers
+    assert!(runtime_quota_codex_is_depleted_code(b" credits_depleted "));
+    assert!(runtime_quota_codex_is_depleted_code(b"\xc2\xa0credits_depleted\xe3\x80\x80"));
+    assert!(!runtime_quota_codex_is_depleted_code(b"rate_limit"));
+    assert!(runtime_quota_codex_is_positive_depletion_msg(b"You have run out of credits!"));
+    assert!(!runtime_quota_codex_is_positive_depletion_msg(b"Did I run out of credits?"));
+    assert!(!runtime_quota_codex_is_positive_depletion_msg(b"You are not out of credits"));
+    assert!(!runtime_quota_codex_is_positive_depletion_msg(
+        "You are not\u{00A0}out of credits".as_bytes()
+    ));
+    assert!(!runtime_quota_codex_is_positive_depletion_msg("\u{00A0}\u{3000}".as_bytes()));
+    assert!(runtime_quota_codex_in_file_supersedes(true, 100, 5, true, 200, 1));
+    assert!(!runtime_quota_codex_in_file_supersedes(true, 200, 1, true, 100, 5));
+    // Bug Fix #20: unsorted dated lines still pick true nearest following dated line
+    assert_eq!(
+        runtime_quota_codex_bracket_undated_ts(7, &[50, 10, 3], &[9_000, 2_000, 1_000], 500),
+        2_000
+    );
+    // Clamping parity with AQ quotas_v4.rs + fail-closed -1.0 on NaN/Inf
+    assert_eq!(runtime_quota_agy_used_percent(0.25), 75.0);
+    assert_eq!(runtime_quota_agy_used_percent(-0.1), 100.0);
+    assert_eq!(runtime_quota_agy_used_percent(1.25), 0.0);
+    assert_eq!(runtime_quota_agy_used_percent(f64::NAN), -1.0);
+    assert_eq!(runtime_quota_agy_used_percent(f64::INFINITY), -1.0);
+
+    // 69-81. env allowlists, POSIX var name (Bug Fix #22), access, codex sandbox, skills & slug (Bug Fix #23)
+    assert!(runtime_env_is_scrubbed_child_var(b"AQ_SECRET"));
+    assert!(runtime_env_is_scrubbed_child_var(b"CLAUDECODE"));
+    assert!(!runtime_env_is_scrubbed_child_var(b"PATH"));
+    assert!(runtime_env_is_limited_claude_auth(b"ANTHROPIC_API_KEY"));
+    assert!(!runtime_env_is_limited_claude_auth(b"OPENAI_API_KEY"));
+    assert!(runtime_env_is_limited_claude_host(b"SSL_CERT_FILE"));
+    assert!(!runtime_env_is_limited_claude_host(b"GITHUB_TOKEN"));
+    assert!(runtime_env_is_limited_codex_auth(b"OPENAI_API_KEY"));
+    // Bug Fix #22: strict POSIX env var name prevents sh -c command injection
+    assert!(runtime_env_is_safe_posix_var_name(b"MY_TOKEN_1"));
+    assert!(!runtime_env_is_safe_posix_var_name(b"1BAD"));
+    assert!(!runtime_env_is_safe_posix_var_name(b"FOO;rm -rf /"));
+    assert!(!runtime_env_is_safe_posix_var_name(b"FOO=$(id)"));
+    assert!(runtime_access_is_writing_git_subcmd(b"commit"));
+    assert!(!runtime_access_is_writing_git_subcmd(b"status"));
+    assert_eq!(runtime_access_classify_shell_cmd(b"rm"), 1);
+    assert_eq!(runtime_access_classify_shell_cmd(b"bash -c"), 2);
+    assert_eq!(runtime_access_classify_shell_cmd(b"echo"), 0);
+    assert!(runtime_access_is_leaking_command(b"curl"));
+    assert!(!runtime_access_is_leaking_command(b"true"));
+    assert!(runtime_access_is_git_reading_subcmd(b"diff"));
+    assert!(!runtime_access_is_git_reading_subcmd(b"push"));
+    assert!(runtime_access_claude_is_fenced(4));
+    assert!(!runtime_access_claude_is_fenced(0));
+    assert_eq!(runtime_access_codex_sandbox_and_enforces(4, false, 0), (2, [0, 1, 1]));
+    assert_eq!(runtime_skills_delivery_plan(b"claude", 1, 1, 2, true), 1);
+    assert_eq!(runtime_skills_delivery_plan(b"claude", 1, 1, 2, false), 0);
+    assert_eq!(runtime_skills_delivery_plan(b"antigravity", 1, 2, 1, true), 4);
+    // Bug Fix #23: strict canonical skill slug
+    assert!(runtime_skills_validate_slug(b"code-review-2"));
+    assert!(!runtime_skills_validate_slug(b""));
+    assert!(!runtime_skills_validate_slug(b"-leading"));
+    assert!(!runtime_skills_validate_slug(b"double--dash"));
+
+    // 82-89. catalog, ANSI ECMA-48 (Bug Fix #24), versions (Bug Fixes #25..#27), opencode
+    assert_eq!(runtime_catalog_effort_rank(b"xhigh"), 5);
+    assert_eq!(runtime_catalog_effort_rank(b"unknown"), 9);
+    assert_eq!(runtime_catalog_split_agy_effort_suffix(b"gemini-pro-xhigh"), (4, 10));
+    assert_eq!(runtime_catalog_split_agy_effort_suffix(b"-high"), (0, 5));
+    // Bug Fix #24: CSI '~' (0x7E) & '@' (0x40) final bytes stop cleanly; OSC BEL/ST stripped
+    assert_eq!(runtime_catalog_ansi_next_token(b"\x1b[200~gpt", 0), (1, 6));
+    assert_eq!(runtime_catalog_ansi_next_token(b"\x1b[200~gpt", 6), (0, 7));
+    assert_eq!(runtime_catalog_ansi_next_token(b"\x1b[5@abc", 0), (1, 4));
+    assert_eq!(runtime_catalog_ansi_next_token(b"\x1b]0;title\x07ok", 0), (1, 10));
+    // Bug Fix #25: strict Claude semver rejects "3.garbage" & "+2.1.268"
+    assert_eq!(runtime_claude_version_flags(b"2.1.270 (Claude Code)"), (7, [2, 1, 270]));
+    assert_eq!(runtime_claude_version_flags(b"3.garbage").0, 0);
+    assert_eq!(runtime_claude_version_flags(b"+2.1.268").0, 0);
+    // Bug Fix #26: Agy login status rejects "vvvv1.5.28", "+1.+5.+28", "1.5.28.garbage"
+    assert!(runtime_agy_version_has_login_status(b"agy v1.5.28"));
+    assert!(!runtime_agy_version_has_login_status(b"agy vvvv1.5.28"));
+    assert!(!runtime_agy_version_has_login_status(b"agy +1.+5.+28"));
+    assert!(!runtime_agy_version_has_login_status(b"agy 1.5.28.garbage"));
+    // Bug Fix #26 & P2-9: token-based OpenCode version check
+    assert_eq!(runtime_opencode_version_is_too_old(b"1-beta"), (1, 1));
+    assert_eq!(runtime_opencode_version_is_too_old(b"1+dirty"), (1, 1));
+    assert_eq!(runtime_opencode_version_is_too_old(b"1.18.3"), (1, 1));
+    assert_eq!(runtime_opencode_version_is_too_old(b"opencode2 1.18.3"), (1, 1));
+    assert_eq!(runtime_opencode_version_is_too_old(b"opencode 2.0.1"), (0, 2));
+    assert_eq!(runtime_opencode_version_is_too_old(b"2.0.1"), (0, 2));
+    assert_eq!(runtime_opencode_version_is_too_old(b"error 404: not found").0, 2);
+    assert_eq!(runtime_opencode_version_is_too_old(b"local").0, 2);
+    assert_eq!(runtime_opencode_version_is_too_old(b"no-digits").0, 2);
+    assert!(runtime_opencode_leads_an_agent(b"gpt-5-codex"));
+    assert!(!runtime_opencode_leads_an_agent(b"text-embedding-3-large"));
+    assert!(runtime_opencode_env_opens_channel(b"OPENCODE_API"));
+    assert!(!runtime_opencode_env_opens_channel(b"HOME"));
+
+    // 90-96. TOML (Bug Fix #28), quote len, agy server, SSE, wire, ACP MIME, steering
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(
+            b"model = \"gpt-5\" # ok\n[section]\nmodel = \"other\"\n",
+            b"model"
+        ),
+        (0, [9, 14])
+    );
+    // Bug Fix #27 & P1-4: unterminated, trailing garbage, triple quotes, and invalid TOML 1.0 escapes rejected
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"unterminated\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"ok\" trailing\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"\"\"triple\"\"\"\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"abc\\\x00def\"\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"\\q\"\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"\\u12\"\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"\\uD800\"\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"\\U00110000\"\n", b"model").0,
+        2
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"gpt\\u002d5\"\n", b"model").0,
+        0
+    );
+    assert_eq!(
+        runtime_toml_find_top_level_string_span(b"model = \"ok\\U0001F600\"\n", b"model").0,
+        0
+    );
+    assert_eq!(runtime_mcp_toml_quote_len(b"a\"b\n"), Some(8));
+    assert_eq!(runtime_mcp_toml_quote_len(b"bad\xff"), None);
+    assert_eq!(runtime_agy_shown_server_len(b"github-aq12345678"), 6);
+    assert_eq!(runtime_agy_shown_server_len(b"github"), 6);
+    assert_eq!(runtime_openai_sse_payload_span(b"data: [DONE]\r\n").0, 1);
+    assert_eq!(runtime_openai_sse_payload_span(b"data: {\"ok\":1}\n"), (2, [6, 14]));
+    assert!(runtime_wire_refusal_is_permanent(-32601));
+    assert!(!runtime_wire_refusal_is_permanent(-32000));
+    assert_eq!(runtime_acp_image_mime_tag(b"JPG"), 1);
+    assert_eq!(runtime_acp_image_mime_tag(b"webp"), 3);
+    assert_eq!(runtime_acp_image_mime_tag(b"png"), 0);
+    assert_eq!(runtime_steering_place_transition(0, 0, false), 1);
+    assert_eq!(runtime_steering_place_transition(3, 6, false), 6);
+    assert_eq!(runtime_steering_place_transition(4, 0, false), 255);
+
+    // 97-106. lines framing (Bug Fix #29), ps etime (Bug Fix #30), same_start (Bug Fix #31), orphan (Bug Fixes #32..#34), custody
+    // Bug Fix #29: overflow-safe framing step
+    assert_eq!(runtime_lines_framing_step(10, false, 100, 20, true), (1, 30));
+    assert_eq!(runtime_lines_framing_step(usize::MAX - 5, false, 100, 20, true), (2, 0));
+    // Bug Fix #29 & P2-7: strict POSIX ps etime rejects wrong arity, hh >= 24 unconditionally, mm/ss >= 60, +signs, overflow
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"00:07"), Some(7));
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"12:03"), Some(723));
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"02:00:01"), Some(7_201));
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"3-01:00:00"), Some(262_800));
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"02:30"), Some(150));
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"1-02:03:04"), Some(93_784));
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"7"), None);
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"1:2:3:4"), None);
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"00:60"), None);
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"24:00:00"), None);
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"999999:00:00"), None);
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"1-24:00:00"), None);
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"+01:00"), None);
+    assert_eq!(runtime_leftover_parse_ps_etime_secs(b"999999999999999999-00:00:00"), None);
+    // Bug Fix #31: overflow-safe same_start_window at u64::MAX
+    assert!(runtime_leftover_same_start_window(100, 100, 50_000, 60_000, 10_000, 500));
+    assert!(!runtime_leftover_same_start_window(100, 99, 50_000, 60_000, 10_000, 500));
+    assert!(runtime_leftover_same_start_window(100, 100, u64::MAX, u64::MAX, 0, 100));
+    assert!(runtime_orphan_is_safe_owned_leaf(b"aq-12345"));
+    assert!(!runtime_orphan_is_safe_owned_leaf(b"aq-12"));
+    // Bug Fix #32: trailing-slash & traversal blocklist bypasses closed
+    assert!(runtime_orphan_is_safe_kill_marker(b"/tmp/aq-123456"));
+    assert!(!runtime_orphan_is_safe_kill_marker(b"/private/tmp/"));
+    assert!(!runtime_orphan_is_safe_kill_marker(b"/tmp/../var/aq-1"));
+    assert!(!runtime_orphan_is_safe_kill_marker(b"/tmp//aq-123456"));
+    // Bug Fix #32 & P1-3: left/right colon boundaries match; bystander suffix & mid-token blocked
+    assert!(runtime_orphan_marker_matches_command(
+        b"node /tmp/aq-123456/run.js",
+        b"/tmp/aq-123456"
+    ));
+    assert!(runtime_orphan_marker_matches_command(
+        b"docker run -v /tmp/aq-123456:/work",
+        b"/tmp/aq-123456"
+    ));
+    assert!(runtime_orphan_marker_matches_command(
+        b"PATH=/tmp/aq-123456:/usr/bin",
+        b"/tmp/aq-123456"
+    ));
+    assert!(runtime_orphan_marker_matches_command(
+        b"PATH=/usr/bin:/tmp/aq-123456",
+        b"/tmp/aq-123456"
+    ));
+    assert!(!runtime_orphan_marker_matches_command(
+        b"node /tmp/aq-123456_other/run.js",
+        b"/tmp/aq-123456"
+    ));
+    assert!(!runtime_orphan_marker_matches_command(
+        b"node /other/tmp/aq-123456/run.js",
+        b"/tmp/aq-123456"
+    ));
+    // Bug Fix #34: signed "+123" PID/PGID rejected
+    assert_eq!(
+        runtime_orphan_parse_ps_line(b"  4242 4242 /usr/bin/node /tmp/aq-123456"),
+        Some(([4242, 4242, 1], [12, 40]))
+    );
+    assert_eq!(runtime_orphan_parse_ps_line(b" +4242 4242 /usr/bin/node"), None);
+    assert_eq!(runtime_orphan_parse_ps_line(b" 4242 +4242 /usr/bin/node"), None);
+    // 104-106. custody
+    assert!(runtime_custody_validate_identifier(b"turn:123-abc.0"));
+    assert!(!runtime_custody_validate_identifier(b".."));
+    assert!(runtime_custody_validate_wire_frame_len(32_768));
+    assert!(!runtime_custody_validate_wire_frame_len(0));
+    assert!(!runtime_custody_validate_wire_frame_len(32_769));
+    assert_eq!(
+        runtime_custody_authority_step(
+            0, true, false, false, false, false, false, 0, true, false, true, false, true, 1, true
+        ),
+        (0, [1, 1])
+    );
+    assert_eq!(
+        runtime_custody_authority_step(
+            2, true, false, true, true, true, false, 4, true, false, true, true, true, 2, true
+        ),
+        (0, [3, 2])
+    );
+    // P1-2: Authorize (op=1) and Activate (op=4) denied when eligible == false
+    assert_eq!(
+        runtime_custody_authority_step(
+            1, true, false, true, false, false, false, 1, false, false, true, false, false, 1, true
+        )
+        .0,
+        2
+    );
+    assert_eq!(
+        runtime_custody_authority_step(
+            2, true, false, true, true, true, false, 4, true, false, true, true, false, 2, true
+        )
+        .0,
+        2
+    );
+    assert_eq!(
+        runtime_custody_authority_step(
+            1, true, false, true, true, false, false, 2, true, false, true, false, true, u64::MAX,
+            true
+        )
+        .0,
+        2
+    );
 }

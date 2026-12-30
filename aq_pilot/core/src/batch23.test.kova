@@ -1,0 +1,1571 @@
+import std::testing
+
+test "batch23 part A: voice budget, usage, settings, conductor lifecycle & FSM (1..22)" {
+    // 1. voice_budget_clock_rollback_ok
+    testing::expect(voice_budget_clock_rollback_ok(100000, 100000))
+    testing::expect(voice_budget_clock_rollback_ok(160000, 100000))
+    testing::expect(!voice_budget_clock_rollback_ok(160001, 100000))
+    // Overflow safety at u64::MAX
+    testing::expect(voice_budget_clock_rollback_ok(18446744073709551615, 18446744073709551615))
+    testing::expect(voice_budget_clock_rollback_ok(18446744073709551615, 18446744073709500000))
+
+    // 2. voice_budget_ceil_cent_micros (Bug Fix #1: exact cent ceiling without f64 drift)
+    testing::expect(voice_budget_ceil_cent_micros(0) == 0)
+    testing::expect(voice_budget_ceil_cent_micros(1) == 10000)
+    testing::expect(voice_budget_ceil_cent_micros(10000) == 10000)
+    testing::expect(voice_budget_ceil_cent_micros(60000) == 60000)
+    testing::expect(voice_budget_ceil_cent_micros(60001) == 70000)
+    testing::expect(voice_budget_ceil_cent_micros(18446744073709551615) == 18446744073709551615)
+
+    // 3. voice_budget_admit_check (Bug Fix #2)
+    var m2: [2]u64 = [0, 0]
+    // FreeLocal always admitted with 0 reservation
+    testing::expect(
+        voice_budget_admit_check(true, 0, 4, 0, 0, 1000000, 0, 5, 0, false, mut m2[0..]) == 0
+        && m2[0] == 0
+        && m2[1] == 0,
+    )
+    // StrictCap + Exact admits 1 cent (10_000 micros) when under cap
+    testing::expect(
+        voice_budget_admit_check(false, 0, 0, 0, 0, 50000, 10000, 0, 100000, false, mut m2[0..])
+            == 0
+        && m2[0] == 10000
+        && m2[1] == 0,
+    )
+    // StrictCap + Exact exceeds cap
+    testing::expect(
+        voice_budget_admit_check(false, 0, 0, 0, 0, 95000, 0, 0, 100000, false, mut m2[0..]) == 1,
+    )
+    // StrictCap + Estimate refused (UnpricedStrictCapRefused = 2)
+    testing::expect(
+        voice_budget_admit_check(false, 0, 3, 0, 0, 0, 0, 0, 1000000, false, mut m2[0..]) == 2,
+    )
+    // StrictCap + unknown historical rows refused unless override active
+    testing::expect(
+        voice_budget_admit_check(false, 0, 0, 0, 0, 0, 0, 1, 1000000, false, mut m2[0..]) == 3,
+    )
+    testing::expect(
+        voice_budget_admit_check(false, 0, 0, 0, 0, 0, 0, 1, 1000000, true, mut m2[0..]) == 0,
+    )
+    // SoftUnpriced + Estimate admitted with soft warning = 1
+    testing::expect(
+        voice_budget_admit_check(false, 1, 3, 0, 0, 0, 0, 0, 1000000, false, mut m2[0..]) == 0
+        && m2[1] == 1,
+    )
+    // Zero rate for BoundedUpper/ConservativeReservation rejected as InvalidArgs (4)
+    testing::expect(
+        voice_budget_admit_check(false, 0, 1, 0, 0, 0, 0, 0, 1000000, false, mut m2[0..]) == 4,
+    )
+    testing::expect(
+        voice_budget_admit_check(false, 0, 2, 100000, 0, 0, 0, 0, 1000000, false, mut m2[0..]) == 4,
+    )
+    // ConservativeReservation: max(0.5 min * 200_000, 150_000) = 150_000 -> ceil cent = 150_000
+    testing::expect(
+        voice_budget_admit_check(false, 0, 2, 200000, 150000, 0, 0, 0, 500000, false, mut m2[0..])
+            == 0
+        && m2[0] == 150000,
+    )
+
+    // 4. voice_budget_mid_call_check (Bug Fix #3)
+    var m3: [3]u64 = [0, 0, 0]
+    // Clock rollback detected (last_wall > now + 60_000)
+    testing::expect(
+        voice_budget_mid_call_check(
+            false,
+            0,
+            0,
+            0,
+            0,
+            10000,
+            10000,
+            0,
+            0,
+            500000,
+            1000,
+            1,
+            false,
+            false,
+            0,
+            100000,
+            200000,
+            mut m3[0..],
+        )
+        == 3,
+    )
+    // Midnight day rollover (day_cmp == 1) -> DailyCapExceeded (1)
+    testing::expect(
+        voice_budget_mid_call_check(
+            false,
+            0,
+            0,
+            0,
+            0,
+            10000,
+            10000,
+            0,
+            0,
+            500000,
+            1000,
+            1,
+            false,
+            false,
+            1,
+            200000,
+            100000,
+            mut m3[0..],
+        )
+        == 1,
+    )
+    // StrictCap + saw_unpriced -> UnpricedStrictCapRefused (2)
+    testing::expect(
+        voice_budget_mid_call_check(
+            false,
+            0,
+            0,
+            0,
+            0,
+            10000,
+            10000,
+            0,
+            0,
+            500000,
+            1000,
+            1,
+            true,
+            false,
+            0,
+            200000,
+            100000,
+            mut m3[0..],
+        )
+        == 2,
+    )
+    // ConservativeReservation growth: elapsed=90s (+30s=120s=2min)*100_000=200_000 vs turns=3*80_000=240_000
+    testing::expect(
+        voice_budget_mid_call_check(
+                false,
+                0,
+                2,
+                100000,
+                80000,
+                50000,
+                100000,
+                100000,
+                0,
+                500000,
+                90000,
+                3,
+                false,
+                false,
+                0,
+                200000,
+                100000,
+                mut m3[0..],
+            )
+            == 0
+        && m3[0] == 240000
+        && m3[1] == 340000
+        && m3[2] == 200000,
+    )
+    // Invalid ConservativeReservation with zero rate rejected as InvalidArgs (4)
+    testing::expect(
+        voice_budget_mid_call_check(
+            false,
+            0,
+            2,
+            0,
+            80000,
+            0,
+            10000,
+            0,
+            0,
+            500000,
+            1000,
+            1,
+            false,
+            false,
+            0,
+            200000,
+            100000,
+            mut m3[0..],
+        )
+        == 4,
+    )
+
+    // 5. voice_budget_usage_ingest_step (Bug Fix #4)
+    var u7: [7]u64 = [0, 0, 0, 0, 0, 0, 0]
+    // First cumulative exact report applied
+    testing::expect(
+        voice_budget_usage_ingest_step(
+                false,
+                false,
+                0,
+                false,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                false,
+                0,
+                true,
+                15000,
+                100,
+                50,
+                0,
+                0,
+                0,
+                mut u7[0..],
+            )
+            == 0
+        && u7[0] == 100
+        && u7[1] == 50
+        && u7[5] == 15000
+        && u7[6] == 0,
+    )
+    // Duplicate seq ignored (1), stale seq rejected (2), paid->free rejected (3)
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            15000,
+            5,
+            0,
+            false,
+            0,
+            true,
+            15000,
+            100,
+            50,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 1,
+    )
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            15000,
+            4,
+            0,
+            false,
+            0,
+            true,
+            15000,
+            100,
+            50,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            15000,
+            6,
+            0,
+            true,
+            0,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 3,
+    )
+    // Bug Fix #4: Mode switch Cumulative -> Delta rejected (4)
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            15000,
+            6,
+            1,
+            false,
+            0,
+            true,
+            1000,
+            10,
+            5,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 4,
+    )
+    // Bug Fix #4: Missing cost in Cumulative Estimate mode preserves prev_cost instead of false regression
+    testing::expect(
+        voice_budget_usage_ingest_step(
+                false,
+                true,
+                5,
+                true,
+                0,
+                100,
+                50,
+                0,
+                0,
+                0,
+                15000,
+                6,
+                0,
+                false,
+                2,
+                false,
+                0,
+                120,
+                60,
+                0,
+                0,
+                0,
+                mut u7[0..],
+            )
+            == 0
+        && u7[5] == 15000
+        && u7[6] == 3,
+    )
+    // Missing cost with Exact quality is InvalidArgs (7) even on duplicate/stale seq (P2-5)
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            15000,
+            5,
+            0,
+            false,
+            0,
+            false,
+            0,
+            120,
+            60,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 7,
+    )
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            15000,
+            4,
+            0,
+            true,
+            0,
+            true,
+            1,
+            120,
+            60,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 7,
+    )
+    // Regressive cumulative cost rejected (5), delta overflow rejected (6)
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            0,
+            100,
+            50,
+            0,
+            0,
+            0,
+            15000,
+            6,
+            0,
+            false,
+            0,
+            true,
+            14999,
+            120,
+            60,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 5,
+    )
+    testing::expect(
+        voice_budget_usage_ingest_step(
+            false,
+            true,
+            5,
+            true,
+            1,
+            18446744073709551610,
+            0,
+            0,
+            0,
+            0,
+            0,
+            6,
+            1,
+            false,
+            0,
+            true,
+            100,
+            10,
+            0,
+            0,
+            0,
+            0,
+            mut u7[0..],
+        )
+        == 6,
+    )
+
+    // 6. voice_budget_standalone_pricing_plan
+    var m4: [4]u64 = [0, 0, 0, 0]
+    testing::expect(
+        voice_budget_standalone_pricing_plan(true, false, false, false, 0, 500, 400, mut m4[0..])
+            == 0
+        && m4[0] == 1
+        && m4[1] == 0
+        && m4[2] == 0
+        && m4[3] == 500,
+    )
+    testing::expect(
+        voice_budget_standalone_pricing_plan(false, false, false, false, 0, 500, 700, mut m4[0..])
+            == 1
+        && m4[0] == 0
+        && m4[2] == 1
+        && m4[3] == 700,
+    )
+    testing::expect(
+        voice_budget_standalone_pricing_plan(
+                false,
+                true,
+                false,
+                false,
+                25000,
+                500,
+                900,
+                mut m4[0..],
+            )
+            == 0
+        && m4[0] == 1
+        && m4[1] == 25000
+        && m4[2] == 0,
+    )
+
+    // 7-10. token clamp, budget mode, idle sleep, override active
+    testing::expect(voice_budget_clamp_i64_token(42) == 42)
+    testing::expect(voice_budget_clamp_i64_token(18446744073709551615) == 9223372036854775807)
+    testing::expect(voice_budget_parse_mode("soft_unpriced".bytes()) == 1)
+    testing::expect(voice_budget_parse_mode("strict_cap".bytes()) == 0)
+    testing::expect(voice_budget_parse_mode("SOFT_UNPRICED".bytes()) == 0)
+    testing::expect(voice_settings_idle_sleep_ms(0) == 15000)
+    testing::expect(voice_settings_idle_sleep_ms(120) == 120000)
+    testing::expect(voice_settings_idle_sleep_ms(999999) == 600000)
+    testing::expect(voice_settings_override_active("2026-04-12".bytes(), "2026-04-12".bytes()))
+    testing::expect(!voice_settings_override_active("2026-02-29".bytes(), "2026-02-29".bytes()))
+    testing::expect(voice_settings_override_active("2024-02-29".bytes(), "2024-02-29".bytes()))
+    testing::expect(!voice_settings_override_active("2026-04-12".bytes(), "2026-04-13".bytes()))
+
+    // 11-16. conductor scope, project, provenance, refusal, scope_auth_changed (Bug Fix #5), recheck
+    testing::expect(voice_conductor_scope_is_active(true, true, false, false))
+    testing::expect(!voice_conductor_scope_is_active(true, true, true, false))
+    testing::expect(voice_conductor_project_accessible(true, false, false, false))
+    testing::expect(!voice_conductor_project_accessible(true, true, false, false))
+    testing::expect(!voice_conductor_project_accessible(true, false, false, true))
+    testing::expect(voice_conductor_provenance_ok(0, false))
+    testing::expect(voice_conductor_provenance_ok(1, true))
+    testing::expect(!voice_conductor_provenance_ok(1, false))
+    testing::expect(!voice_conductor_provenance_ok(2, true))
+    testing::expect(voice_conductor_safe_refusal_code(true, true, false, true, 0) == 0)
+    testing::expect(voice_conductor_safe_refusal_code(false, true, false, false, 0) == 1)
+    testing::expect(voice_conductor_safe_refusal_code(true, true, false, false, 1) == 2)
+    testing::expect(voice_conductor_safe_refusal_code(true, true, false, false, 2) == 3)
+    // Bug Fix #5: prev_is_remote != next_is_remote detected even when sets equal
+    testing::expect(
+        voice_conductor_scope_auth_changed(
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            true,
+            true,
+        ),
+    )
+    testing::expect(
+        !voice_conductor_scope_auth_changed(
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+        ),
+    )
+    testing::expect(voice_conductor_recheck_flush_action(0, true, 0, true) == 0)
+    testing::expect(voice_conductor_recheck_flush_action(3, true, 1, false) == 1)
+    testing::expect(voice_conductor_recheck_flush_action(3, true, 1, true) == 0)
+    testing::expect(voice_conductor_recheck_flush_action(5, true, 0, true) == 255)
+
+    // 17-22. is_quiet, speech slice (Bug Fix #6), trim cut (Bug Fix #7), backoff, stop reason (Bug Fix #8), tick (Bug Fix #9)
+    testing::expect(voice_conductor_is_quiet(false, false, false, true, 1000, 1000))
+    testing::expect(!voice_conductor_is_quiet(false, false, false, true, 1001, 1000))
+    var sp2: [2]usize = [0, 0]
+    testing::expect(
+        voice_conductor_speech_slice_plan(101, 40, mut sp2[0..]) && sp2[0] == 60 && sp2[1] == 100,
+    )
+    testing::expect(!voice_conductor_speech_slice_plan(1, 40, mut sp2[0..]))
+    testing::expect(voice_conductor_trim_cut_bytes(105, 100, 50) == 6)
+    testing::expect(voice_conductor_trim_cut_bytes(100, 100, 50) == 0)
+    testing::expect(voice_conductor_reconnect_backoff_ms(0) == 0)
+    testing::expect(voice_conductor_reconnect_backoff_ms(1) == 1000)
+    testing::expect(voice_conductor_reconnect_backoff_ms(5) == 30000)
+    testing::expect(voice_conductor_reconnect_backoff_ms(99) == 30000)
+    // Bug Fix #8: route_consent_valid == false -> ConsentRevoked (2); sanitizer_failed -> RedactionFailed (5)
+    testing::expect(
+        voice_conductor_scope_change_stop_reason(
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            1,
+            1,
+            true,
+            true,
+        )
+        == 2,
+    )
+    testing::expect(
+        voice_conductor_scope_change_stop_reason(
+            false,
+            true,
+            true,
+            false,
+            true,
+            true,
+            1,
+            1,
+            true,
+            true,
+        )
+        == 5,
+    )
+    testing::expect(
+        voice_conductor_scope_change_stop_reason(
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            1,
+            2,
+            true,
+            true,
+        )
+        == 3,
+    )
+    // Bug Fix #9: tick V10 mandatory drain vs optional notices + V11 idle sleep
+    testing::expect(
+        voice_conductor_tick_decision(
+            false,
+            2,
+            1,
+            0,
+            1000,
+            600000,
+            60000,
+            false,
+            true,
+            50000,
+            false,
+            false,
+            false,
+            true,
+            5000,
+            false,
+            true,
+            1000,
+            30000,
+            false,
+            0,
+            5000,
+            mut m3[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        voice_conductor_tick_decision(
+            false,
+            2,
+            1,
+            0,
+            1000,
+            600000,
+            60000,
+            false,
+            false,
+            0,
+            false,
+            false,
+            false,
+            false,
+            0,
+            true,
+            true,
+            1000,
+            30000,
+            false,
+            0,
+            4000,
+            mut m3[0..],
+        )
+        == 3,
+    )
+    testing::expect(
+        voice_conductor_tick_decision(
+            false,
+            2,
+            1,
+            0,
+            1000,
+            600000,
+            60000,
+            false,
+            false,
+            0,
+            false,
+            false,
+            false,
+            false,
+            0,
+            false,
+            true,
+            1000,
+            30000,
+            false,
+            0,
+            31000,
+            mut m3[0..],
+        )
+        == 4,
+    )
+    testing::expect(
+        voice_conductor_tick_decision(
+            false,
+            0,
+            1,
+            0,
+            0,
+            600000,
+            60000,
+            false,
+            false,
+            0,
+            false,
+            false,
+            false,
+            false,
+            0,
+            false,
+            true,
+            0,
+            30000,
+            true,
+            5000,
+            5000,
+            mut m3[0..],
+        )
+        == 5,
+    )
+}
+
+test "batch23 part B: voice policy, tools, confirm, control, redaction, protocol & consent (23..48)" {
+    // 23-24. http_status & validate_message_target (Bug Fix #10)
+    testing::expect(voice_policy_error_http_status(0) == 403)
+    testing::expect(voice_policy_error_http_status(1) == 409)
+    testing::expect(voice_policy_error_http_status(2) == 400)
+    testing::expect(voice_policy_error_http_status(3) == 503)
+    testing::expect(voice_policy_error_http_status(4) == 0)
+    testing::expect(voice_policy_validate_message_target("coder-1".bytes(), true, false) == 0)
+    testing::expect(voice_policy_validate_message_target("coder-1".bytes(), true, true) == 1)
+    testing::expect(voice_policy_validate_message_target("coder-1".bytes(), false, false) == 2)
+    testing::expect(voice_policy_validate_message_target("@here".bytes(), true, false) == 4)
+    testing::expect(voice_policy_validate_message_target("a;b".bytes(), true, false) == 4)
+    testing::expect(
+        voice_policy_validate_message_target("a\xe2\x80\xaeb".bytes(), true, false) == 3,
+    )
+    testing::expect(voice_policy_validate_message_target("bad\xff".bytes(), true, false) == 3)
+
+    // 25-29. tools catalog, allowed, delegated (Bug Fix #11), policy check, guard
+    testing::expect(voice_tools_parse_name("voice_app_overview".bytes()) == 0)
+    testing::expect(voice_tools_parse_name("voice_open_view".bytes()) == 8)
+    testing::expect(voice_tools_parse_name("unknown_tool".bytes()) == 255)
+    testing::expect(voice_tools_is_allowed("voice_list_agents".bytes(), 1, true))
+    testing::expect(!voice_tools_is_allowed("voice_message_agent".bytes(), 1, false))
+    testing::expect(!voice_tools_is_allowed("voice_open_view".bytes(), 0, true))
+    testing::expect(voice_tools_is_allowed("voice_open_view".bytes(), 0, false))
+    // Bug Fix #11: exact lowercase only (padded/uppercase rejected!)
+    testing::expect(voice_tools_classify_delegated("projects_list".bytes()) == 0)
+    testing::expect(voice_tools_classify_delegated("backlog_list".bytes()) == 1)
+    testing::expect(voice_tools_classify_delegated("memory_get".bytes()) == 2)
+    testing::expect(voice_tools_classify_delegated("memory_save".bytes()) == 3)
+    testing::expect(voice_tools_classify_delegated(" PROJECTS_LIST ".bytes()) == 255)
+    testing::expect(voice_tools_classify_delegated("shell_exec".bytes()) == 255)
+    testing::expect(
+        voice_policy_check_delegated_tool(true, 1, "memory_get".bytes(), false, false) == 1,
+    )
+    testing::expect(
+        voice_policy_check_delegated_tool(false, 1, "memory_get".bytes(), false, false) == 0,
+    )
+    testing::expect(
+        voice_policy_check_delegated_tool(false, 1, "memory_save".bytes(), false, false) == 4,
+    )
+    testing::expect(
+        voice_policy_check_delegated_tool(false, 2, "backlog_list".bytes(), false, false) == 5,
+    )
+    testing::expect(
+        voice_policy_guard_authorize_tool(
+            true,
+            false,
+            false,
+            true,
+            "backlog_list".bytes(),
+            true,
+            true,
+        )
+        == 0,
+    )
+    testing::expect(
+        voice_policy_guard_authorize_tool(
+            true,
+            true,
+            true,
+            true,
+            "backlog_list".bytes(),
+            true,
+            true,
+        )
+        == 2,
+    )
+    testing::expect(
+        voice_policy_guard_authorize_tool(
+            true,
+            false,
+            false,
+            true,
+            "backlog_list".bytes(),
+            false,
+            false,
+        )
+        == 4,
+    )
+
+    // 30-32. confirm answerable, spoken step (Bug Fix #12), UI step
+    testing::expect(
+        voice_confirm_check_answerable(false, 0, false, true, true, 5, 1, 2000, 1000) == 1,
+    )
+    testing::expect(
+        voice_confirm_check_answerable(true, 1, false, true, true, 5, 1, 2000, 1000) == 2,
+    )
+    testing::expect(
+        voice_confirm_check_answerable(true, 0, false, false, true, 5, 1, 2000, 1000) == 3,
+    )
+    testing::expect(
+        voice_confirm_check_answerable(true, 0, false, true, true, 2, 2, 2000, 1000) == 4,
+    )
+    testing::expect(
+        voice_confirm_check_answerable(true, 0, false, true, true, 3, 2, 2000, 1000) == 0,
+    )
+    // Bug Fix #12: draft_proposed_turn_seq == u64::MAX must NOT overflow/wrap; returns 10
+    testing::expect(
+        voice_confirm_spoken_step(
+            0,
+            true,
+            true,
+            true,
+            true,
+            1,
+            1,
+            true,
+            1,
+            1,
+            true,
+            5000,
+            4000,
+            true,
+            18446744073709551615,
+            18446744073709551615,
+            false,
+            true,
+        )
+        == 10,
+    )
+    // Valid spoken confirm with override reply matching hash
+    testing::expect(
+        voice_confirm_spoken_step(
+            0,
+            true,
+            true,
+            true,
+            true,
+            1,
+            1,
+            true,
+            1,
+            1,
+            true,
+            5000,
+            4000,
+            true,
+            10,
+            11,
+            true,
+            true,
+        )
+        == 0,
+    )
+    // Override reply mismatch -> 11
+    testing::expect(
+        voice_confirm_spoken_step(
+            0,
+            true,
+            true,
+            true,
+            true,
+            1,
+            1,
+            true,
+            1,
+            1,
+            true,
+            5000,
+            4000,
+            true,
+            10,
+            11,
+            true,
+            false,
+        )
+        == 11,
+    )
+    testing::expect(
+        voice_confirm_ui_step(
+            true,
+            true,
+            0,
+            false,
+            true,
+            true,
+            true,
+            1,
+            1,
+            true,
+            1,
+            1,
+            true,
+            5000,
+            4000,
+        )
+        == 0,
+    )
+    testing::expect(
+        voice_confirm_ui_step(
+            false,
+            true,
+            0,
+            false,
+            true,
+            true,
+            true,
+            1,
+            1,
+            true,
+            1,
+            1,
+            true,
+            5000,
+            4000,
+        )
+        == 1,
+    )
+
+    // 33-38. control tools, open place, validate outcome, review words (Bug Fix #13), change allowed, expired
+    testing::expect(voice_control_is_window_action("voice_set_panel".bytes()))
+    testing::expect(!voice_control_is_window_action("delete_all".bytes()))
+    testing::expect(voice_control_is_allowed_open_place("app.answers".bytes(), false) == 1)
+    testing::expect(voice_control_is_allowed_open_place("app.answers".bytes(), true) == 0)
+    testing::expect(voice_control_is_allowed_open_place("project.backlog".bytes(), true) == 2)
+    var ok1: [1]u8 = [0]
+    testing::expect(
+        voice_control_validate_outcome(0, 0, true, false, 6, mut ok1[0..]) == 6 && ok1[0] == 1,
+    )
+    testing::expect(
+        voice_control_validate_outcome(4, 0, true, false, 5, mut ok1[0..]) == 5 && ok1[0] == 1,
+    )
+    // Bug Fix #13: ALM (U+061C = D8 9C), ZWSP (U+200B = E2 80 8B), BOM (U+FEFF = EF BB BF) rejected!
+    testing::expect(voice_control_validate_review_words("Looks good\nShip it".bytes(), 30))
+    testing::expect(!voice_control_validate_review_words("bad\xd8\x9ctext".bytes(), 30))
+    testing::expect(!voice_control_validate_review_words("bad\xe2\x80\x8btext".bytes(), 30))
+    testing::expect(!voice_control_validate_review_words("\xef\xbb\xbfhello".bytes(), 30))
+    testing::expect(voice_control_change_allowed(0, true, false, false))
+    testing::expect(!voice_control_change_allowed(2, true, false, false))
+    testing::expect(voice_control_change_allowed(2, false, true, false))
+    testing::expect(voice_control_change_allowed(3, false, false, true))
+    testing::expect(voice_control_desk_expired_status(true, 0, false, 100) == 1)
+    testing::expect(voice_control_desk_expired_status(true, 50, true, 100) == 2)
+    testing::expect(voice_control_desk_expired_status(true, 200, true, 100) == 0)
+
+    // 39-43. redaction (P1-1 Unicode White_Space trimming) & notice prefix (Bug Fix #14)
+    testing::expect(voice_redaction_is_always_sensitive_key("  Authorization ".bytes()))
+    testing::expect(voice_redaction_is_always_sensitive_key("\xc2\xa0authorization".bytes()))
+    testing::expect(voice_redaction_is_always_sensitive_key("api_key\xe3\x80\x80".bytes()))
+    testing::expect(voice_redaction_is_always_sensitive_key("x-api-key".bytes()))
+    testing::expect(!voice_redaction_is_always_sensitive_key("content-type".bytes()))
+    testing::expect(voice_redaction_number_looks_sensitive("1234-5678-9012-34".bytes()))
+    testing::expect(!voice_redaction_number_looks_sensitive("1234-5678-9012-3".bytes()))
+    // 2-byte UTF-8 'é' (C3 A9): max_bytes=2 keeps 'a' only? "aé" = 3 bytes -> max 2 bytes -> 1 byte ("a")
+    testing::expect(voice_redaction_utf8_truncate_len("a\xc3\xa9b".bytes(), 2) == 1)
+    testing::expect(voice_redaction_utf8_truncate_len("a\xc3\xa9b".bytes(), 3) == 3)
+    testing::expect(voice_redaction_char_truncate_len("a\xc3\xa9b".bytes(), 2) == 3)
+    // Bug Fix #14: max_chars=5 on "abcdef" returns prefix len 2 + needs_ellipsis=1 => "ab..." (5 chars!)
+    var ell1: [1]u8 = [0]
+    testing::expect(
+        voice_relay_notice_prefix_len("abcdef".bytes(), 5, mut ell1[0..]) == 2 && ell1[0] == 1,
+    )
+    testing::expect(
+        voice_relay_notice_prefix_len("abcde".bytes(), 5, mut ell1[0..]) == 5 && ell1[0] == 0,
+    )
+
+    // 44-48. protocol, preflight, readiness, relay status, consent mask
+    testing::expect(voice_protocol_parse_client_msg_kind("readiness_ack".bytes()) == 0)
+    testing::expect(voice_protocol_parse_client_msg_kind("ping".bytes()) == 9)
+    testing::expect(voice_protocol_parse_client_msg_kind("bogus".bytes()) == 255)
+    testing::expect(voice_preflight_validate_negotiated(true, true, true, true, 0, 0) == 0)
+    testing::expect(voice_preflight_validate_negotiated(true, false, true, true, 0, 0) == 2)
+    testing::expect(voice_preflight_validate_negotiated(true, true, true, true, 0, 1) == 5)
+    testing::expect(voice_status_compute_readiness(true, true, false, 0, true, true) == 5)
+    testing::expect(voice_status_compute_readiness(true, true, true, 0, true, true) == 0)
+    testing::expect(voice_status_compute_readiness(true, true, false, 1, true, true) == 2)
+    testing::expect(voice_status_compute_readiness(true, true, false, 0, false, true) == 3)
+    testing::expect(voice_relay_status_outcome_tag(true, true, "opened".bytes(), false) == 1)
+    testing::expect(voice_relay_status_outcome_tag(true, false, "".bytes(), true) == 7)
+    testing::expect(voice_relay_status_outcome_tag(false, false, "".bytes(), false) == 0)
+    testing::expect(voice_consent_categories_mask(false, false, false, false, false) == 1)
+    testing::expect(voice_consent_categories_mask(true, true, true, true, true) == 31)
+    testing::expect(voice_consent_categories_mask(false, true, false, true, false) == 1)
+}
+
+test "batch23 part C: runtime types, stream, quotas, env, access & skills (49..81)" {
+    // 49-54. outcome, takes_model (Bug Fix #15), base_name, did_not_find (Bug Fix #16), did_not_cut (Bug Fix #17), cut id
+    testing::expect(runtime_outcome_closure_confirmed(true, true))
+    testing::expect(!runtime_outcome_closure_confirmed(false, true))
+    testing::expect(
+        runtime_provider_takes_model("claude".bytes(), "claude-sonnet-4".bytes(), false),
+    )
+    testing::expect(!runtime_provider_takes_model("claude".bytes(), "claude-".bytes(), false))
+    testing::expect(!runtime_provider_takes_model("claude".bytes(), "claude-a\nb".bytes(), false))
+    testing::expect(runtime_provider_takes_model("codex".bytes(), "default[1m]".bytes(), false))
+    testing::expect(runtime_model_base_name_len("gpt-5[high]".bytes()) == 5)
+    testing::expect(runtime_model_base_name_len("[bad]".bytes()) == 0)
+    // Bug Fix #16: empty session_id must NOT match generic "file not found"
+    testing::expect(!runtime_did_not_find_session(1, "".bytes(), 2, "file not found".bytes()))
+    testing::expect(
+        runtime_did_not_find_session(1, "sess-42".bytes(), 2, "Session sess-42 not found".bytes()),
+    )
+    // Bug Fix #17: empty place rejected; case-insensitive place match works
+    testing::expect(!runtime_did_not_cut(3, "".bytes(), 2, "message not found".bytes()))
+    testing::expect(
+        runtime_did_not_cut(3, "MSG-9".bytes(), 2, "Target msg-9 was not found".bytes()),
+    )
+    testing::expect(runtime_cut_validate_new_session_id("sess-2".bytes(), true, "sess-1".bytes()))
+    testing::expect(!runtime_cut_validate_new_session_id("sess-1".bytes(), true, "sess-1".bytes()))
+
+    // 55-58. stream turn end, was_killed, codex refusal, http refusal
+    testing::expect(runtime_stream_turn_end_classify(true, true, true, true, true, 0) == 1)
+    testing::expect(runtime_stream_turn_end_classify(false, true, false, false, true, 1) == 2)
+    testing::expect(runtime_stream_turn_end_classify(false, false, false, true, true, 0) == 0)
+    testing::expect(runtime_stream_turn_end_classify(false, false, false, false, false, 0) == 6)
+    testing::expect(runtime_process_was_killed(false, 0))
+    testing::expect(runtime_process_was_killed(true, 137))
+    testing::expect(!runtime_process_was_killed(true, 1))
+    testing::expect(
+        runtime_quota_is_codex_refusal_code("usage_limit_reached".bytes(), "".bytes(), "".bytes()),
+    )
+    testing::expect(
+        !runtime_quota_is_codex_refusal_code("some prose".bytes(), "".bytes(), "".bytes()),
+    )
+    testing::expect(runtime_quota_is_http_refusal(429, "insufficient_quota".bytes(), false, 0))
+    testing::expect(runtime_quota_is_http_refusal(429, "rate_limit_exceeded".bytes(), true, 60))
+    testing::expect(!runtime_quota_is_http_refusal(429, "rate_limit_exceeded".bytes(), true, 0))
+    testing::expect(!runtime_quota_is_http_refusal(500, "insufficient_quota".bytes(), false, 0))
+
+    // 59-68. quotas RFC3339, u64 ms, decimal ms (Bug Fix #18), window minutes (Bug Fix #19), codex & agy (Bug Fix #20-21)
+    var q1: [1]u64 = [0]
+    testing::expect(
+        runtime_quota_parse_rfc3339_ms("1970-01-01T00:00:01.250Z".bytes(), mut q1[0..])
+        && q1[0] == 1250,
+    )
+    testing::expect(
+        runtime_quota_parse_rfc3339_ms("1970-01-01T01:00:00+01:00".bytes(), mut q1[0..])
+        && q1[0] == 0,
+    )
+    testing::expect(!runtime_quota_parse_rfc3339_ms("2026-02-29T00:00:00Z".bytes(), mut q1[0..]))
+    testing::expect(runtime_quota_parse_reset_u64_ms(1700000000) == 1700000000000)
+    testing::expect(runtime_quota_parse_reset_u64_ms(1700000000123) == 1700000000123)
+    // Bug Fix #18: exact decimal ms + huge value rejected instead of saturating to u64::MAX
+    testing::expect(
+        runtime_quota_parse_reset_decimal_ms("1766707200.5".bytes(), mut q1[0..])
+        && q1[0] == 1766707200500,
+    )
+    testing::expect(
+        runtime_quota_parse_reset_decimal_ms("1766707200123.6".bytes(), mut q1[0..])
+        && q1[0] == 1766707200124,
+    )
+    testing::expect(
+        !runtime_quota_parse_reset_decimal_ms("99999999999999999999".bytes(), mut q1[0..]),
+    )
+    testing::expect(!runtime_quota_parse_reset_decimal_ms("-5.0".bytes(), mut q1[0..]))
+    // Bug Fix #19: overflowing numeric word rejected instead of silently turning into 1 hour
+    testing::expect(runtime_quota_window_minutes("5h".bytes(), mut q1[0..]) && q1[0] == 300)
+    testing::expect(runtime_quota_window_minutes("five_hour".bytes(), mut q1[0..]) && q1[0] == 300)
+    testing::expect(
+        runtime_quota_window_minutes("Weekly Limit".bytes(), mut q1[0..]) && q1[0] == 10080,
+    )
+    testing::expect(
+        !runtime_quota_window_minutes("999999999999999999999999 hours".bytes(), mut q1[0..]),
+    )
+    testing::expect(runtime_quota_codex_normalize_window_minutes(299, 300) == 300)
+    testing::expect(runtime_quota_codex_normalize_window_minutes(0, 10080) == 10080)
+    testing::expect(runtime_quota_codex_is_depleted_code(" credits_depleted ".bytes()))
+    testing::expect(
+        runtime_quota_codex_is_depleted_code("\xc2\xa0credits_depleted\xe3\x80\x80".bytes()),
+    )
+    testing::expect(!runtime_quota_codex_is_depleted_code("rate_limit".bytes()))
+    testing::expect(
+        runtime_quota_codex_is_positive_depletion_msg("You have run out of credits!".bytes()),
+    )
+    testing::expect(
+        !runtime_quota_codex_is_positive_depletion_msg("Did I run out of credits?".bytes()),
+    )
+    testing::expect(
+        !runtime_quota_codex_is_positive_depletion_msg("You are not out of credits".bytes()),
+    )
+    testing::expect(
+        !runtime_quota_codex_is_positive_depletion_msg("You are not\xc2\xa0out of credits".bytes()),
+    )
+    testing::expect(!runtime_quota_codex_is_positive_depletion_msg("\xc2\xa0\xe3\x80\x80".bytes()))
+    testing::expect(runtime_quota_codex_in_file_supersedes(true, 100, 5, true, 200, 1))
+    testing::expect(!runtime_quota_codex_in_file_supersedes(true, 200, 1, true, 100, 5))
+    // Bug Fix #20: unsorted dated_line_idxs still selects true nearest following line (idx=10 -> ts=2000)
+    let idxs: [3]usize = [50, 10, 3]
+    let tss: [3]u64 = [9000, 2000, 1000]
+    testing::expect(runtime_quota_codex_bracket_undated_ts(7, idxs[0..], tss[0..], 500) == 2000)
+    // Clamping parity with quotas_v4.rs (finite < 0 => 100%, > 1 => 0%; NaN/Inf => -1.0)
+    testing::expect(runtime_quota_agy_used_percent(0.25) == 75.0)
+    testing::expect(runtime_quota_agy_used_percent(-0.1) == 100.0)
+    testing::expect(runtime_quota_agy_used_percent(1.25) == 0.0)
+
+    // 69-73. env scrubbing, limited allowlists, safe POSIX var name (Bug Fix #22)
+    testing::expect(runtime_env_is_scrubbed_child_var("AQ_SECRET".bytes()))
+    testing::expect(runtime_env_is_scrubbed_child_var("CLAUDECODE".bytes()))
+    testing::expect(!runtime_env_is_scrubbed_child_var("PATH".bytes()))
+    testing::expect(runtime_env_is_limited_claude_auth("ANTHROPIC_API_KEY".bytes()))
+    testing::expect(!runtime_env_is_limited_claude_auth("OPENAI_API_KEY".bytes()))
+    testing::expect(runtime_env_is_limited_claude_host("SSL_CERT_FILE".bytes()))
+    testing::expect(runtime_env_is_limited_claude_host("ANTHROPIC_API_KEY".bytes()))
+    testing::expect(!runtime_env_is_limited_claude_host("GITHUB_TOKEN".bytes()))
+    testing::expect(runtime_env_is_limited_codex_auth("OPENAI_API_KEY".bytes()))
+    // Bug Fix #22: shell injection blocked in POSIX var names
+    testing::expect(runtime_env_is_safe_posix_var_name("MY_TOKEN_1".bytes()))
+    testing::expect(!runtime_env_is_safe_posix_var_name("1BAD".bytes()))
+    testing::expect(!runtime_env_is_safe_posix_var_name("FOO;rm -rf /".bytes()))
+    testing::expect(!runtime_env_is_safe_posix_var_name("FOO=BAR".bytes()))
+
+    // 74-81. access rules, codex sandbox, skills delivery & slug validation (Bug Fix #23)
+    testing::expect(runtime_access_is_writing_git_subcmd("commit".bytes()))
+    testing::expect(!runtime_access_is_writing_git_subcmd("status".bytes()))
+    testing::expect(runtime_access_classify_shell_cmd("rm".bytes()) == 1)
+    testing::expect(runtime_access_classify_shell_cmd("bash -c".bytes()) == 2)
+    testing::expect(runtime_access_classify_shell_cmd("echo".bytes()) == 0)
+    testing::expect(runtime_access_is_leaking_command("curl".bytes()))
+    testing::expect(!runtime_access_is_leaking_command("true".bytes()))
+    testing::expect(runtime_access_is_git_reading_subcmd("diff".bytes()))
+    testing::expect(!runtime_access_is_git_reading_subcmd("push".bytes()))
+    testing::expect(runtime_access_claude_is_fenced(4))
+    testing::expect(!runtime_access_claude_is_fenced(0))
+    var cf3: [3]u8 = [0, 0, 0]
+    testing::expect(
+        runtime_access_codex_sandbox_and_enforces(4, false, 0, mut cf3[0..]) == 2
+        && cf3[0] == 0
+        && cf3[1] == 1
+        && cf3[2] == 1,
+    )
+    testing::expect(runtime_skills_delivery_plan("claude".bytes(), 1, 1, 2, true) == 1)
+    testing::expect(runtime_skills_delivery_plan("claude".bytes(), 4, 1, 2, true) == 0)
+    testing::expect(runtime_skills_delivery_plan("antigravity".bytes(), 1, 2, 1, true) == 4)
+    testing::expect(runtime_skills_delivery_plan("claude".bytes(), 1, 1, 2, false) == 0)
+    testing::expect(runtime_skills_delivery_plan("claude".bytes(), 9, 1, 2, true) == 255)
+    // Bug Fix #23: canonical skill slug
+    testing::expect(runtime_skills_validate_slug("code-review-2".bytes()))
+    testing::expect(!runtime_skills_validate_slug("".bytes()))
+    testing::expect(!runtime_skills_validate_slug("-leading".bytes()))
+    testing::expect(!runtime_skills_validate_slug("double--dash".bytes()))
+    testing::expect(!runtime_skills_validate_slug("Upper".bytes()))
+}
+
+test "batch23 part D: runtime catalog, versions, toml, sse, wire, acp, steering, process, orphan & custody (82..106)" {
+    // 82-84. effort rank, split suffix, ANSI ECMA-48 tokenizer (Bug Fix #24)
+    testing::expect(runtime_catalog_effort_rank("none".bytes()) == 0)
+    testing::expect(runtime_catalog_effort_rank("xhigh".bytes()) == 5)
+    testing::expect(runtime_catalog_effort_rank("unknown".bytes()) == 9)
+    var s1: [1]usize = [0]
+    testing::expect(
+        runtime_catalog_split_agy_effort_suffix("gemini-pro-xhigh".bytes(), mut s1[0..]) == 4
+        && s1[0] == 10,
+    )
+    testing::expect(runtime_catalog_split_agy_effort_suffix("-high".bytes(), mut s1[0..]) == 0)
+    // Bug Fix #24: CSI with '~' (0x7E) final byte stops right after '~', NOT swallowing "gpt"
+    let ansi: []u8 = "\x1b[200~gpt".bytes()
+    testing::expect(runtime_catalog_ansi_next_token(ansi, 0, mut s1[0..]) == 1 && s1[0] == 6)
+    testing::expect(runtime_catalog_ansi_next_token(ansi, 6, mut s1[0..]) == 0 && s1[0] == 7)
+    // OSC terminated by BEL (0x07)
+    let osc: []u8 = "\x1b]0;title\x07ok".bytes()
+    testing::expect(runtime_catalog_ansi_next_token(osc, 0, mut s1[0..]) == 1 && s1[0] == 10)
+
+    // 85-89. Claude/Agy/OpenCode versions (Bug Fix #25-27), leads_an_agent, opencode env
+    var sv3: [3]u32 = [0, 0, 0]
+    testing::expect(
+        runtime_claude_version_flags("2.1.270 (Claude Code)".bytes(), mut sv3[0..]) == 7
+        && sv3[0] == 2
+        && sv3[1] == 1
+        && sv3[2] == 270,
+    )
+    testing::expect(runtime_claude_version_flags("3.garbage".bytes(), mut sv3[0..]) == 0)
+    testing::expect(runtime_claude_version_flags("+2.1.268".bytes(), mut sv3[0..]) == 0)
+    // Bug Fix #26: Agy login status version
+    testing::expect(runtime_agy_version_has_login_status("agy v1.5.28".bytes()))
+    testing::expect(!runtime_agy_version_has_login_status("agy vvvv1.5.28".bytes()))
+    testing::expect(!runtime_agy_version_has_login_status("agy +1.+5.+28".bytes()))
+    testing::expect(!runtime_agy_version_has_login_status("agy 1.5.28.garbage".bytes()))
+    // Bug Fix #26 & P2-9: OpenCode token-based version check
+    var maj1: [1]u32 = [0]
+    testing::expect(
+        runtime_opencode_version_is_too_old("1-beta".bytes(), mut maj1[0..]) == 1 && maj1[0] == 1,
+    )
+    testing::expect(
+        runtime_opencode_version_is_too_old("1+dirty".bytes(), mut maj1[0..]) == 1 && maj1[0] == 1,
+    )
+    testing::expect(
+        runtime_opencode_version_is_too_old("opencode2 1.18.3".bytes(), mut maj1[0..]) == 1
+        && maj1[0] == 1,
+    )
+    testing::expect(
+        runtime_opencode_version_is_too_old("opencode 2.0.1".bytes(), mut maj1[0..]) == 0
+        && maj1[0] == 2,
+    )
+    testing::expect(
+        runtime_opencode_version_is_too_old("2.0.1".bytes(), mut maj1[0..]) == 0 && maj1[0] == 2,
+    )
+    testing::expect(
+        runtime_opencode_version_is_too_old("error 404: not found".bytes(), mut maj1[0..]) == 2,
+    )
+    testing::expect(runtime_opencode_version_is_too_old("local".bytes(), mut maj1[0..]) == 2)
+    testing::expect(runtime_opencode_version_is_too_old("no-digits".bytes(), mut maj1[0..]) == 2)
+    testing::expect(runtime_opencode_leads_an_agent("gpt-5-codex".bytes()))
+    testing::expect(!runtime_opencode_leads_an_agent("text-embedding-3-large".bytes()))
+    testing::expect(runtime_opencode_env_opens_channel("OPENCODE_API".bytes()))
+    testing::expect(runtime_opencode_env_opens_channel("CUSTOM_TOKEN".bytes()))
+    testing::expect(!runtime_opencode_env_opens_channel("HOME".bytes()))
+
+    // 90-96. TOML top-level (Bug Fix #28), toml_quote_len, agy shown server, SSE, wire, ACP MIME, steering FSM
+    var sp2: [2]usize = [0, 0]
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+                "model = \"gpt-5\" # comment\n[section]\nmodel = \"other\"\n".bytes(),
+                "model".bytes(),
+                mut sp2[0..],
+            )
+            == 0
+        && sp2[0] == 9
+        && sp2[1] == 14,
+    )
+    // Bug Fix #27 & P1-4: unterminated, trailing garbage, triple quotes, and invalid TOML escapes rejected (2)
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"unterminated\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"ok\" trailing\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"\"\"triple\"\"\"\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"abc\\\x00def\"\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"\\q\"\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"\\u12\"\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"\\uD800\"\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_toml_find_top_level_string_span(
+            "model = \"gpt\\u002d5\"\n".bytes(),
+            "model".bytes(),
+            mut sp2[0..],
+        )
+        == 0,
+    )
+    testing::expect(runtime_mcp_toml_quote_len("a\"b\n".bytes(), mut s1[0..]) && s1[0] == 8)
+    testing::expect(!runtime_mcp_toml_quote_len("bad\xff".bytes(), mut s1[0..]))
+    testing::expect(runtime_agy_shown_server_len("github-aq12345678".bytes()) == 6)
+    testing::expect(runtime_agy_shown_server_len("github".bytes()) == 6)
+    testing::expect(runtime_openai_sse_payload_span("data: [DONE]\r\n".bytes(), mut sp2[0..]) == 1)
+    testing::expect(
+        runtime_openai_sse_payload_span("data: {\"ok\":1}\n".bytes(), mut sp2[0..]) == 2
+        && sp2[0] == 6
+        && sp2[1] == 14,
+    )
+    testing::expect(runtime_wire_refusal_is_permanent(-32601))
+    testing::expect(!runtime_wire_refusal_is_permanent(-32000))
+    testing::expect(runtime_acp_image_mime_tag("JPG".bytes()) == 1)
+    testing::expect(runtime_acp_image_mime_tag("webp".bytes()) == 3)
+    testing::expect(runtime_acp_image_mime_tag("png".bytes()) == 0)
+    testing::expect(runtime_steering_place_transition(0, 0, false) == 1)
+    testing::expect(runtime_steering_place_transition(0, 3, false) == 2)
+    testing::expect(runtime_steering_place_transition(3, 6, false) == 6)
+    testing::expect(runtime_steering_place_transition(4, 0, false) == 255)
+
+    // 97-103. lines framing (Bug Fix #29), ps etime (Bug Fix #30), same_start (Bug Fix #31), orphan (Bug Fix #32-34)
+    testing::expect(
+        runtime_lines_framing_step(10, false, 100, 20, true, mut s1[0..]) == 1 && s1[0] == 30,
+    )
+    testing::expect(
+        runtime_lines_framing_step(90, false, 100, 20, true, mut s1[0..]) == 2 && s1[0] == 0,
+    )
+    var q1: [1]u64 = [0]
+    testing::expect(
+        runtime_leftover_parse_ps_etime_secs("02:30".bytes(), mut q1[0..]) && q1[0] == 150,
+    )
+    testing::expect(
+        runtime_leftover_parse_ps_etime_secs("1-02:03:04".bytes(), mut q1[0..]) && q1[0] == 93784,
+    )
+    // Bug Fix #29 & P2-7: wrong arity, out-of-range mm/hh (>= 24 unconditionally), +sign rejected
+    testing::expect(!runtime_leftover_parse_ps_etime_secs("7".bytes(), mut q1[0..]))
+    testing::expect(!runtime_leftover_parse_ps_etime_secs("00:60".bytes(), mut q1[0..]))
+    testing::expect(!runtime_leftover_parse_ps_etime_secs("24:00:00".bytes(), mut q1[0..]))
+    testing::expect(!runtime_leftover_parse_ps_etime_secs("999999:00:00".bytes(), mut q1[0..]))
+    testing::expect(!runtime_leftover_parse_ps_etime_secs("+01:00".bytes(), mut q1[0..]))
+    // Bug Fix #31: overflow-safe same_start_window
+    testing::expect(runtime_leftover_same_start_window(100, 100, 50000, 60000, 10000, 500))
+    testing::expect(!runtime_leftover_same_start_window(100, 99, 50000, 60000, 10000, 500))
+    testing::expect(
+        runtime_leftover_same_start_window(
+            100,
+            100,
+            18446744073709551615,
+            18446744073709551615,
+            0,
+            100,
+        ),
+    )
+    testing::expect(runtime_orphan_is_safe_owned_leaf("aq-12345".bytes()))
+    testing::expect(!runtime_orphan_is_safe_owned_leaf("aq-12".bytes()))
+    // Bug Fix #32: trailing slash & traversal blocklist bypasses closed!
+    testing::expect(runtime_orphan_is_safe_kill_marker("/tmp/aq-123456".bytes()))
+    testing::expect(!runtime_orphan_is_safe_kill_marker("/private/tmp/".bytes()))
+    testing::expect(!runtime_orphan_is_safe_kill_marker("/tmp/../var/aq-1".bytes()))
+    testing::expect(!runtime_orphan_is_safe_kill_marker("/tmp//aq-123456".bytes()))
+    // Bug Fix #32 & P1-3: colon boundaries accepted; bystander suffix & mid-token matches rejected!
+    testing::expect(
+        runtime_orphan_marker_matches_command(
+            "node /tmp/aq-123456/run.js".bytes(),
+            "/tmp/aq-123456".bytes(),
+        ),
+    )
+    testing::expect(
+        runtime_orphan_marker_matches_command(
+            "docker run -v /tmp/aq-123456:/work".bytes(),
+            "/tmp/aq-123456".bytes(),
+        ),
+    )
+    testing::expect(
+        runtime_orphan_marker_matches_command(
+            "PATH=/usr/bin:/tmp/aq-123456:/bin".bytes(),
+            "/tmp/aq-123456".bytes(),
+        ),
+    )
+    testing::expect(
+        !runtime_orphan_marker_matches_command(
+            "node /tmp/aq-123456_other/run.js".bytes(),
+            "/tmp/aq-123456".bytes(),
+        ),
+    )
+    testing::expect(
+        !runtime_orphan_marker_matches_command(
+            "node /other/tmp/aq-123456/run.js".bytes(),
+            "/tmp/aq-123456".bytes(),
+        ),
+    )
+    // Bug Fix #34: signed "+123" PID rejected!
+    var pids3: [3]u32 = [0, 0, 0]
+    testing::expect(
+        runtime_orphan_parse_ps_line(
+            "  4242 4242 /usr/bin/node /tmp/aq-123456".bytes(),
+            mut pids3[0..],
+            mut sp2[0..],
+        )
+        && pids3[0] == 4242
+        && pids3[1] == 4242
+        && pids3[2] == 1,
+    )
+    testing::expect(
+        !runtime_orphan_parse_ps_line(
+            " +4242 4242 /usr/bin/node".bytes(),
+            mut pids3[0..],
+            mut sp2[0..],
+        ),
+    )
+
+    // 104-106. custody identifier, wire frame len, authority FSM
+    testing::expect(runtime_custody_validate_identifier("turn:123-abc.0".bytes()))
+    testing::expect(!runtime_custody_validate_identifier("..".bytes()))
+    testing::expect(runtime_custody_validate_wire_frame_len(32768))
+    testing::expect(!runtime_custody_validate_wire_frame_len(0))
+    testing::expect(!runtime_custody_validate_wire_frame_len(32769))
+    var c2: [2]u64 = [0, 0]
+    // Initial -> Detach -> Detached (1), epoch unchanged
+    testing::expect(
+        runtime_custody_authority_step(
+                0,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                0,
+                true,
+                false,
+                true,
+                false,
+                true,
+                1,
+                true,
+                mut c2[0..],
+            )
+            == 0
+        && c2[0] == 1
+        && c2[1] == 1,
+    )
+    // Replay -> Activate (op=4) -> Active (3)
+    testing::expect(
+        runtime_custody_authority_step(
+                2,
+                true,
+                false,
+                true,
+                true,
+                true,
+                false,
+                4,
+                true,
+                false,
+                true,
+                true,
+                true,
+                2,
+                true,
+                mut c2[0..],
+            )
+            == 0
+        && c2[0] == 3
+        && c2[1] == 2,
+    )
+    // P1-2: Authorize (op=1) and Activate (op=4) denied when eligible == false
+    testing::expect(
+        runtime_custody_authority_step(
+            1,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            1,
+            false,
+            false,
+            true,
+            false,
+            false,
+            1,
+            true,
+            mut c2[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_custody_authority_step(
+            2,
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+            4,
+            true,
+            false,
+            true,
+            true,
+            false,
+            2,
+            true,
+            mut c2[0..],
+        )
+        == 2,
+    )
+    // Epoch overflow on Attach (op=2) at u64::MAX denied (2)
+    testing::expect(
+        runtime_custody_authority_step(
+            1,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+            2,
+            true,
+            false,
+            true,
+            false,
+            true,
+            18446744073709551615,
+            true,
+            mut c2[0..],
+        )
+        == 2,
+    )
+}
