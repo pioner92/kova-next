@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 24;
+pub const EXPECTED_ABI_VERSION: u32 = 25;
 
 mod ffi {
     use std::ffi::c_char;
@@ -4381,6 +4381,108 @@ mod ffi {
         pub fn aq_bridge_voice_gemini_transcript_append_len(buf_len: usize, chunk: *const u8, chunk_len: usize) -> usize;
         pub fn aq_bridge_voice_gemini_drain_deadline_ms(has_time_left: bool, time_left_ms: u64) -> u64;
         pub fn aq_bridge_voice_gemini_cancelled_ids_next_len(cur_len: usize, already_present: bool) -> usize;
+
+
+        // Batch Kova-22 (ABI v25): engine-sdk & remote
+        pub fn aq_bridge_sdk_validate_module_id(id: *const u8, id_len: usize) -> u8;
+        pub fn aq_bridge_sdk_validate_control_op(op: *const u8, op_len: usize) -> u8;
+        pub fn aq_bridge_sdk_valid_control_frame_len(len: usize) -> bool;
+        pub fn aq_bridge_sdk_validate_module_secret_key(key: *const u8, key_len: usize) -> bool;
+        pub fn aq_bridge_sdk_caller_origin_tag(caller_tag: u8) -> u8;
+        pub fn aq_bridge_sdk_caller_allows_project(caller_tag: u8, scope_allows: bool) -> bool;
+        pub fn aq_bridge_sdk_caller_verified_auth_tag(caller_tag: u8, auth_tag: u8) -> u8;
+        pub fn aq_bridge_sdk_policy_snapshot_bounds_ok(projects_len: usize, tools_len: usize) -> bool;
+        pub fn aq_bridge_sdk_policy_snapshot_intersect_flags(cur_enabled: bool, cur_hides_deleted: bool, cur_allows_disk: bool, init_enabled: bool, init_hides_deleted: bool, init_allows_disk: bool, out_flags: *mut u8, out_flags_len: usize) -> bool;
+        pub fn aq_bridge_sdk_capability_status_flags(status_tag: u8) -> u8;
+        pub fn aq_bridge_sdk_validate_mcp_server_ident(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_sdk_validate_module_mcp_server_name(module_id: *const u8, module_id_len: usize, server_name: *const u8, server_name_len: usize) -> bool;
+        pub fn aq_bridge_sdk_check_mcp_server_owner_name(owner_kind: u8, module_id: *const u8, module_id_len: usize, server_name: *const u8, server_name_len: usize) -> u8;
+        pub fn aq_bridge_sdk_route_effective_methods_mask(method_tag: u8) -> u8;
+        pub fn aq_bridge_sdk_is_websocket_upgrade_header(upgrade_val: *const u8, upgrade_val_len: usize) -> bool;
+        pub fn aq_bridge_sdk_validate_v1_route_path(path: *const u8, path_len: usize, out_counts: *mut usize, out_counts_len: usize) -> u8;
+        pub fn aq_bridge_sdk_v1_route_paths_conflict(path_a: *const u8, path_a_len: usize, owner_a_is_core: bool, method_mask_a: u8, path_b: *const u8, path_b_len: usize, owner_b_is_core: bool, method_mask_b: u8, same_owner: bool) -> u8;
+        pub fn aq_bridge_sdk_redaction_needs_liveness_probe(is_stale: bool, is_locked: bool, has_sample: bool, ttl_ms: u64, now_ms: u64, last_sample_ms: u64) -> bool;
+        pub fn aq_bridge_sdk_redaction_finish_liveness(has_observed: bool, observed_inv: u64, has_current: bool, current_inv: u64, is_locked: bool, is_stale: bool) -> u8;
+        pub fn aq_bridge_sdk_redaction_rotate_clears_lock(has_started: bool, started_inv: u64, has_current: bool, current_inv: u64) -> bool;
+        pub fn aq_bridge_sdk_scoped_frame_header_valid(frame: *const u8, frame_len: usize) -> u8;
+        pub fn aq_bridge_sdk_scoped_release_valid(now_ms: u64, has_last: bool, last_checked_ms: u64, expires_ms: u64, frame_inv: u64, has_cur_inv: bool, cur_inv: u64, frame_epoch: u64, cur_epoch: u64, is_locked: bool, is_stale: bool, needle_count: usize, total_needle_bytes: usize) -> bool;
+        pub fn aq_bridge_remote_can_transition_lifecycle(from_phase: u8, to_phase: u8) -> bool;
+        pub fn aq_bridge_remote_admit_request(transport_phase: u8, policy: u8, is_authenticated: bool, has_scope: bool, scope: u8, session_revoked: bool, session_epoch: u64, host_epoch: u64, now_ms: u64, idle_expires_at_ms: u64, abs_expires_at_ms: u64, origin_ok: bool, csrf_or_dpop_ok: bool, step_up_enabled: bool, step_up_hash_ok: bool) -> bool;
+        pub fn aq_bridge_remote_evaluate_pairing_claim(mono_now_ms: u64, mono_expires_ms: u64, wall_now_ms: u64, wall_expires_ms: u64, has_approved_at: bool, approved_at_ms: u64, clock_jump_ms: u64, window_open: bool, approved_by_local_owner: bool, already_redeemed: bool, fp_valid: bool, pop_valid: bool) -> u8;
+        pub fn aq_bridge_remote_parse_scope(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_remote_parse_client_kind(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_remote_parse_keep_awake_policy(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_remote_parse_transport_kind(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_remote_transport_default_priority(kind: u8) -> u8;
+        pub fn aq_bridge_remote_parse_transport_phase(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_remote_classify_command_explicit(kind: *const u8, kind_len: usize) -> u8;
+        pub fn aq_bridge_remote_classify_command(kind: *const u8, kind_len: usize) -> u8;
+        pub fn aq_bridge_remote_classify_route_explicit(method: *const u8, method_len: usize, path_pattern: *const u8, path_pattern_len: usize) -> u8;
+        pub fn aq_bridge_remote_classify_route(method: *const u8, method_len: usize, path_pattern: *const u8, path_pattern_len: usize) -> u8;
+        pub fn aq_bridge_remote_is_allowed_setting_key(key: *const u8, key_len: usize) -> bool;
+        pub fn aq_bridge_remote_is_forbidden_agent_profile_field(field: *const u8, field_len: usize) -> bool;
+        pub fn aq_bridge_remote_agent_command_guard_mode(kind: *const u8, kind_len: usize) -> u8;
+        pub fn aq_bridge_remote_is_decision_answer_allowed(has_action: bool, action_is_change: bool, start_without_asking: bool, sets_new_assistant_perm_mode: bool) -> bool;
+        pub fn aq_bridge_remote_classify_trigger_command(kind: *const u8, kind_len: usize, trigger_kind: u8, restricted: bool) -> u8;
+        pub fn aq_bridge_remote_is_trigger_op_allowed(kind: *const u8, kind_len: usize, trigger_kind: u8, restricted: bool, step_up_enabled: bool) -> bool;
+        pub fn aq_bridge_remote_is_route_allowed_for_exposure(exposure_tag: u8, method_tag: u8, path_pattern: *const u8, path_pattern_len: usize) -> bool;
+        pub fn aq_bridge_remote_validate_canonical_origin(origin: *const u8, origin_len: usize, out_port: *mut u32, out_port_len: usize) -> u8;
+        pub fn aq_bridge_remote_validate_lan_authority(authority: *const u8, authority_len: usize, out_port: *mut u32, out_port_len: usize) -> u8;
+        pub fn aq_bridge_remote_validate_spki_pin(pin: *const u8, pin_len: usize) -> bool;
+        pub fn aq_bridge_remote_validate_host_profile_header(host_id: *const u8, host_id_len: usize, host_pubkey_b64: *const u8, host_pubkey_b64_len: usize, master_epoch: u64, route_count: usize) -> u8;
+        pub fn aq_bridge_remote_validate_route_advertisement(kind: u8, url: *const u8, url_len: usize, has_spki: bool, spki_pin: *const u8, spki_pin_len: usize, has_bonjour: bool, bonjour_service: *const u8, bonjour_service_len: usize) -> u8;
+        pub fn aq_bridge_remote_validate_pairing_sas_format(sas: *const u8, sas_len: usize) -> bool;
+        pub fn aq_bridge_remote_format_sas_code(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> u32;
+        pub fn aq_bridge_remote_validate_pairing_ikm_lens(engine_pub_len: usize, client_pub_len: usize) -> bool;
+        pub fn aq_bridge_remote_is_proxy_forwarding_header(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_remote_is_singleton_security_header(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_remote_validate_transport_header_policy(has_engine_token: bool, has_proxy_fwd: bool, is_serve_fallback: bool, has_dup_security_hdr: bool, has_any_remote_cookie: bool, has_auth_hdr: bool, auth_hdr: *const u8, auth_hdr_len: usize, has_dpop_hdr: bool, is_http2: bool, has_host_hdr: bool, host_hdr: *const u8, host_hdr_len: usize, has_uri_auth: bool, uri_auth: *const u8, uri_auth_len: usize, has_uri_scheme: bool, uri_scheme: *const u8, uri_scheme_len: usize, has_origin_hdr: bool, origin_hdr: *const u8, origin_hdr_len: usize, canonical_origin: *const u8, canonical_origin_len: usize) -> u8;
+        pub fn aq_bridge_remote_extract_cookie_span(joined_cookies: *const u8, joined_cookies_len: usize, header_count: usize, is_http2: bool, target_kind: u8, out_span: *mut usize, out_span_len: usize) -> u8;
+        pub fn aq_bridge_remote_check_cookie_csrf(is_mutating: bool, has_origin: bool, origin: *const u8, origin_len: usize, has_xrw: bool, xrw: *const u8, xrw_len: usize, has_sfs: bool, sfs_valid_utf8: bool, sfs: *const u8, sfs_len: usize, canonical_origin: *const u8, canonical_origin_len: usize) -> bool;
+        pub fn aq_bridge_remote_check_sec_fetch_site(is_mutating: bool, has_sfs: bool, sfs_valid_utf8: bool, sfs: *const u8, sfs_len: usize) -> bool;
+        pub fn aq_bridge_remote_check_public_auth_post_csrf(has_browser_hdrs: bool, cookie_csrf_ok: bool, x_aq_client: *const u8, x_aq_client_len: usize, full_pattern: *const u8, full_pattern_len: usize, has_pairing_secret: bool, pairing_secret: *const u8, pairing_secret_len: usize, has_dpop: bool, dpop: *const u8, dpop_len: usize) -> bool;
+        pub fn aq_bridge_remote_classify_csp_profile(method_is_get_or_head: bool, path: *const u8, path_len: usize) -> u8;
+        pub fn aq_bridge_remote_path_requires_no_store(path: *const u8, path_len: usize) -> bool;
+        pub fn aq_bridge_remote_csp_has_frame_ancestors(csp: *const u8, csp_len: usize) -> bool;
+        pub fn aq_bridge_remote_validate_dpop_jwt_structure(jwt: *const u8, jwt_len: usize, out_spans: *mut usize, out_spans_len: usize) -> u8;
+        pub fn aq_bridge_remote_validate_dpop_claims(typ: *const u8, typ_len: usize, alg: *const u8, alg_len: usize, kty: *const u8, kty_len: usize, crv: *const u8, crv_len: usize, x_len: usize, y_len: usize, sig_len: usize, htm: *const u8, htm_len: usize, expected_method: *const u8, expected_method_len: usize, iat: i64, now_secs: u64, jti: *const u8, jti_len: usize) -> u8;
+        pub fn aq_bridge_remote_dpop_htu_matches(claimed_htu: *const u8, claimed_htu_len: usize, canonical_origin: *const u8, canonical_origin_len: usize, uri_path: *const u8, uri_path_len: usize) -> bool;
+        pub fn aq_bridge_remote_step_up_bind_key_tag(kind: *const u8, kind_len: usize) -> u8;
+        pub fn aq_bridge_remote_step_up_verify_version(kind: *const u8, kind_len: usize, has_payload_exp_ver: bool, payload_exp_ver: u64, step_ver_kind: u8, step_ver_u64: u64, step_ver_str: *const u8, step_ver_str_len: usize, has_bound_val: bool, bound_val: *const u8, bound_val_len: usize, host_epoch: u64) -> bool;
+        pub fn aq_bridge_remote_validate_sha256_hex_64(raw: *const u8, raw_len: usize) -> bool;
+        pub fn aq_bridge_remote_sse_should_forward(event_kind: *const u8, event_kind_len: usize, scope: u8, step_up_enabled: bool, has_project_filter: bool, wanted_project: *const u8, wanted_project_len: usize, has_event_project: bool, event_project: *const u8, event_project_len: usize) -> bool;
+        pub fn aq_bridge_remote_redact_is_exempt_pubkey_field(key: *const u8, key_len: usize) -> bool;
+        pub fn aq_bridge_remote_redact_is_absolute_host_path(path: *const u8, path_len: usize) -> bool;
+        pub fn aq_bridge_remote_compact_truncate_prefix_len(text_utf8: *const u8, text_utf8_len: usize) -> usize;
+        pub fn aq_bridge_remote_enable_validate_field_and_content_type(field_name: *const u8, field_name_len: usize, has_ct: bool, ct_val: *const u8, ct_val_len: usize) -> u8;
+        pub fn aq_bridge_remote_pairing_clock_jump_ms(opened_wall_ms: u64, now_wall_ms: u64, elapsed_mono_ms: u64) -> u64;
+        pub fn aq_bridge_remote_pairing_window_expired(opened_wall_ms: u64, wall_expires_ms: u64, mono_expires_ms: u64, now_wall_ms: u64, elapsed_mono_ms: u64) -> bool;
+        pub fn aq_bridge_remote_pairing_charge_attempt(total_requests: usize, tracked_ip_count: usize, ip_known: bool, ip_count: usize, out_next: *mut usize, out_next_len: usize) -> u8;
+        pub fn aq_bridge_remote_pairing_request_effective_status(status: u8, now_wall_ms: u64, elapsed_mono_ms: u64, has_approved_at: bool, approved_at_ms: u64, redeem_exp_wall_ms: u64, redeem_exp_mono_ms: u64, is_abort_redeem: bool) -> u8;
+        pub fn aq_bridge_remote_pairing_validate_p256_spki_der(der: *const u8, der_len: usize) -> u8;
+        pub fn aq_bridge_remote_pairing_sanitize_label_span(raw_utf8: *const u8, raw_utf8_len: usize, out_span: *mut usize, out_span_len: usize) -> bool;
+        pub fn aq_bridge_remote_validate_pairing_qr_uri(uri: *const u8, uri_len: usize) -> u8;
+        pub fn aq_bridge_remote_qr_select_version(byte_len: usize, out_spec: *mut usize, out_spec_len: usize) -> u8;
+        pub fn aq_bridge_remote_qr_gf_mul(a: u8, b: u8) -> u8;
+        pub fn aq_bridge_remote_qr_format_and_version_bits(version: u8, mask: u8, out_bits: *mut u32, out_bits_len: usize) -> bool;
+        pub fn aq_bridge_remote_dpop_jti_decision(already_seen: bool, active_count: usize, cap_per_device: usize) -> u8;
+        pub fn aq_bridge_remote_dpop_jti_is_expired(entry_ts_secs: u64, now_secs: u64) -> bool;
+        pub fn aq_bridge_remote_sse_can_acquire(total_active: usize, device_active: usize) -> u8;
+        pub fn aq_bridge_remote_keep_awake_wants_awake(power_tag: u8, transport_phase: u8, policy_tag: u8) -> bool;
+        pub fn aq_bridge_remote_session_verify_token_step(config_enabled: bool, device_revoked: bool, session_revoked: bool, session_epoch: u64, host_epoch: u64, device_kind: u8, expected_kind: u8, origin_matches: bool, now_ms: u64, idle_exp_ms: u64, abs_exp_ms: u64, match_slot: u8, has_pending_issued: bool, pending_issued_ms: u64, has_prev_grace: bool, prev_grace_until_ms: u64, out_times: *mut u64, out_times_len: usize) -> u8;
+        pub fn aq_bridge_remote_session_stage_pending_step(config_enabled: bool, device_revoked: bool, session_revoked: bool, session_epoch: u64, host_epoch: u64, kind_and_origin_ok: bool, now_ms: u64, idle_exp_ms: u64, abs_exp_ms: u64, pending_hash_valid: bool, eq_active_hash: bool, eq_prev_hash: bool, eq_pending_hash: bool, has_pending_issued: bool, pending_issued_ms: u64) -> u8;
+        pub fn aq_bridge_remote_refresh_rotate_step(config_enabled: bool, device_revoked: bool, old_revoked: bool, session_epoch: u64, host_epoch: u64, kind_and_origin_ok: bool, now_ms: u64, idle_exp_ms: u64, abs_exp_ms: u64, out_next_idle: *mut u64, out_next_idle_len: usize) -> u8;
+        pub fn aq_bridge_remote_is_tailscale_ipv4(a: u8, b: u8, c: u8, d: u8) -> bool;
+        pub fn aq_bridge_remote_is_tailscale_ipv6(s0: u16, s1: u16, s2: u16) -> bool;
+        pub fn aq_bridge_remote_validate_lan_bind_ipv4(a: u8, b: u8, c: u8, d: u8, allow_loopback: bool) -> u8;
+        pub fn aq_bridge_remote_validate_lan_bind_ipv6(s0: u16, s1: u16, s2: u16, s3: u16, s4: u16, s5: u16, s6: u16, s7: u16, allow_loopback: bool) -> u8;
+        pub fn aq_bridge_remote_combine_origin_and_port(canonical_origin: *const u8, canonical_origin_len: usize, requested_port: u16, out_port: *mut u32, out_port_len: usize) -> u8;
+        pub fn aq_bridge_remote_classify_bind_error(err_msg: *const u8, err_msg_len: usize) -> u8;
+        pub fn aq_bridge_remote_extract_x509_spki_span(cert_der: *const u8, cert_der_len: usize, out_span: *mut usize, out_span_len: usize) -> u8;
+        pub fn aq_bridge_remote_validate_combined_pem(combined: *const u8, combined_len: usize, out_counts: *mut usize, out_counts_len: usize) -> u8;
+        pub fn aq_bridge_remote_parse_localapi_http_head(buf: *const u8, buf_len: usize, out_meta: *mut usize, out_meta_len: usize) -> u8;
+        pub fn aq_bridge_remote_validate_chunked_body(input: *const u8, input_len: usize, out_decoded_len: *mut usize, out_decoded_len_len: usize) -> u8;
+        pub fn aq_bridge_remote_detect_network_change(base_has_ssid: bool, base_ssid: *const u8, base_ssid_len: usize, cur_has_ssid: bool, cur_ssid: *const u8, cur_ssid_len: usize, bound_is_loopback: bool, cur_ips_empty: bool, cur_ips_has_bound: bool) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -16688,4 +16790,449 @@ pub fn voice_gemini_drain_deadline_ms(has_time_left: bool, time_left_ms: u64) ->
 
 pub fn voice_gemini_cancelled_ids_next_len(cur_len: usize, already_present: bool) -> usize {
     unsafe { ffi::aq_bridge_voice_gemini_cancelled_ids_next_len(cur_len, already_present) }
+}
+
+// ── Batch Kova-22 (ABI v25): engine-sdk & remote ──────────────────────────────────────────
+pub fn sdk_validate_module_id(id: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_validate_module_id(id.as_ptr(), id.len()) }
+}
+
+pub fn sdk_validate_control_op(op: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_validate_control_op(op.as_ptr(), op.len()) }
+}
+
+pub fn sdk_valid_control_frame_len(len: usize) -> bool {
+    unsafe { ffi::aq_bridge_sdk_valid_control_frame_len(len) }
+}
+
+pub fn sdk_validate_module_secret_key(key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_sdk_validate_module_secret_key(key.as_ptr(), key.len()) }
+}
+
+pub fn sdk_caller_origin_tag(caller_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_caller_origin_tag(caller_tag) }
+}
+
+pub fn sdk_caller_allows_project(caller_tag: u8, scope_allows: bool) -> bool {
+    unsafe { ffi::aq_bridge_sdk_caller_allows_project(caller_tag, scope_allows) }
+}
+
+pub fn sdk_caller_verified_auth_tag(caller_tag: u8, auth_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_caller_verified_auth_tag(caller_tag, auth_tag) }
+}
+
+pub fn sdk_policy_snapshot_bounds_ok(projects_len: usize, tools_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_sdk_policy_snapshot_bounds_ok(projects_len, tools_len) }
+}
+
+pub fn sdk_policy_snapshot_intersect_flags(cur_enabled: bool, cur_hides_deleted: bool, cur_allows_disk: bool, init_enabled: bool, init_hides_deleted: bool, init_allows_disk: bool) -> Option<[u8; 3]> {
+    let mut out = [0u8; 3];
+    let ok = unsafe { ffi::aq_bridge_sdk_policy_snapshot_intersect_flags(cur_enabled, cur_hides_deleted, cur_allows_disk, init_enabled, init_hides_deleted, init_allows_disk, out.as_mut_ptr(), out.len()) };
+    ok.then_some(out)
+}
+
+pub fn sdk_capability_status_flags(status_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_capability_status_flags(status_tag) }
+}
+
+pub fn sdk_validate_mcp_server_ident(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_sdk_validate_mcp_server_ident(name.as_ptr(), name.len()) }
+}
+
+pub fn sdk_validate_module_mcp_server_name(module_id: &[u8], server_name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_sdk_validate_module_mcp_server_name(module_id.as_ptr(), module_id.len(), server_name.as_ptr(), server_name.len()) }
+}
+
+pub fn sdk_check_mcp_server_owner_name(owner_kind: u8, module_id: &[u8], server_name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_check_mcp_server_owner_name(owner_kind, module_id.as_ptr(), module_id.len(), server_name.as_ptr(), server_name.len()) }
+}
+
+pub fn sdk_route_effective_methods_mask(method_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_route_effective_methods_mask(method_tag) }
+}
+
+pub fn sdk_is_websocket_upgrade_header(upgrade_val: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_sdk_is_websocket_upgrade_header(upgrade_val.as_ptr(), upgrade_val.len()) }
+}
+
+pub fn sdk_validate_v1_route_path(path: &[u8]) -> (u8, [usize; 3]) {
+    let mut out = [0usize; 3];
+    let tag = unsafe { ffi::aq_bridge_sdk_validate_v1_route_path(path.as_ptr(), path.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+pub fn sdk_v1_route_paths_conflict(path_a: &[u8], owner_a_is_core: bool, method_mask_a: u8, path_b: &[u8], owner_b_is_core: bool, method_mask_b: u8, same_owner: bool) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_v1_route_paths_conflict(path_a.as_ptr(), path_a.len(), owner_a_is_core, method_mask_a, path_b.as_ptr(), path_b.len(), owner_b_is_core, method_mask_b, same_owner) }
+}
+
+pub fn sdk_redaction_needs_liveness_probe(is_stale: bool, is_locked: bool, has_sample: bool, ttl_ms: u64, now_ms: u64, last_sample_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_sdk_redaction_needs_liveness_probe(is_stale, is_locked, has_sample, ttl_ms, now_ms, last_sample_ms) }
+}
+
+pub fn sdk_redaction_finish_liveness(has_observed: bool, observed_inv: u64, has_current: bool, current_inv: u64, is_locked: bool, is_stale: bool) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_redaction_finish_liveness(has_observed, observed_inv, has_current, current_inv, is_locked, is_stale) }
+}
+
+pub fn sdk_redaction_rotate_clears_lock(has_started: bool, started_inv: u64, has_current: bool, current_inv: u64) -> bool {
+    unsafe { ffi::aq_bridge_sdk_redaction_rotate_clears_lock(has_started, started_inv, has_current, current_inv) }
+}
+
+pub fn sdk_scoped_frame_header_valid(frame: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_sdk_scoped_frame_header_valid(frame.as_ptr(), frame.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sdk_scoped_release_valid(now_ms: u64, has_last: bool, last_checked_ms: u64, expires_ms: u64, frame_inv: u64, has_cur_inv: bool, cur_inv: u64, frame_epoch: u64, cur_epoch: u64, is_locked: bool, is_stale: bool, needle_count: usize, total_needle_bytes: usize) -> bool {
+    unsafe { ffi::aq_bridge_sdk_scoped_release_valid(now_ms, has_last, last_checked_ms, expires_ms, frame_inv, has_cur_inv, cur_inv, frame_epoch, cur_epoch, is_locked, is_stale, needle_count, total_needle_bytes) }
+}
+
+pub fn remote_can_transition_lifecycle(from_phase: u8, to_phase: u8) -> bool {
+    unsafe { ffi::aq_bridge_remote_can_transition_lifecycle(from_phase, to_phase) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_admit_request(transport_phase: u8, policy: u8, is_authenticated: bool, has_scope: bool, scope: u8, session_revoked: bool, session_epoch: u64, host_epoch: u64, now_ms: u64, idle_expires_at_ms: u64, abs_expires_at_ms: u64, origin_ok: bool, csrf_or_dpop_ok: bool, step_up_enabled: bool, step_up_hash_ok: bool) -> bool {
+    unsafe { ffi::aq_bridge_remote_admit_request(transport_phase, policy, is_authenticated, has_scope, scope, session_revoked, session_epoch, host_epoch, now_ms, idle_expires_at_ms, abs_expires_at_ms, origin_ok, csrf_or_dpop_ok, step_up_enabled, step_up_hash_ok) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_evaluate_pairing_claim(mono_now_ms: u64, mono_expires_ms: u64, wall_now_ms: u64, wall_expires_ms: u64, has_approved_at: bool, approved_at_ms: u64, clock_jump_ms: u64, window_open: bool, approved_by_local_owner: bool, already_redeemed: bool, fp_valid: bool, pop_valid: bool) -> u8 {
+    unsafe { ffi::aq_bridge_remote_evaluate_pairing_claim(mono_now_ms, mono_expires_ms, wall_now_ms, wall_expires_ms, has_approved_at, approved_at_ms, clock_jump_ms, window_open, approved_by_local_owner, already_redeemed, fp_valid, pop_valid) }
+}
+
+pub fn remote_parse_scope(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_parse_scope(raw.as_ptr(), raw.len()) }
+}
+
+pub fn remote_parse_client_kind(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_parse_client_kind(raw.as_ptr(), raw.len()) }
+}
+
+pub fn remote_parse_keep_awake_policy(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_parse_keep_awake_policy(raw.as_ptr(), raw.len()) }
+}
+
+pub fn remote_parse_transport_kind(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_parse_transport_kind(raw.as_ptr(), raw.len()) }
+}
+
+pub fn remote_transport_default_priority(kind: u8) -> u8 {
+    unsafe { ffi::aq_bridge_remote_transport_default_priority(kind) }
+}
+
+pub fn remote_parse_transport_phase(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_parse_transport_phase(raw.as_ptr(), raw.len()) }
+}
+
+pub fn remote_classify_command_explicit(kind: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_classify_command_explicit(kind.as_ptr(), kind.len()) }
+}
+
+pub fn remote_classify_command(kind: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_classify_command(kind.as_ptr(), kind.len()) }
+}
+
+pub fn remote_classify_route_explicit(method: &[u8], path_pattern: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_classify_route_explicit(method.as_ptr(), method.len(), path_pattern.as_ptr(), path_pattern.len()) }
+}
+
+pub fn remote_classify_route(method: &[u8], path_pattern: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_classify_route(method.as_ptr(), method.len(), path_pattern.as_ptr(), path_pattern.len()) }
+}
+
+pub fn remote_is_allowed_setting_key(key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_allowed_setting_key(key.as_ptr(), key.len()) }
+}
+
+pub fn remote_is_forbidden_agent_profile_field(field: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_forbidden_agent_profile_field(field.as_ptr(), field.len()) }
+}
+
+pub fn remote_agent_command_guard_mode(kind: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_agent_command_guard_mode(kind.as_ptr(), kind.len()) }
+}
+
+pub fn remote_is_decision_answer_allowed(has_action: bool, action_is_change: bool, start_without_asking: bool, sets_new_assistant_perm_mode: bool) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_decision_answer_allowed(has_action, action_is_change, start_without_asking, sets_new_assistant_perm_mode) }
+}
+
+pub fn remote_classify_trigger_command(kind: &[u8], trigger_kind: u8, restricted: bool) -> u8 {
+    unsafe { ffi::aq_bridge_remote_classify_trigger_command(kind.as_ptr(), kind.len(), trigger_kind, restricted) }
+}
+
+pub fn remote_is_trigger_op_allowed(kind: &[u8], trigger_kind: u8, restricted: bool, step_up_enabled: bool) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_trigger_op_allowed(kind.as_ptr(), kind.len(), trigger_kind, restricted, step_up_enabled) }
+}
+
+pub fn remote_is_route_allowed_for_exposure(exposure_tag: u8, method_tag: u8, path_pattern: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_route_allowed_for_exposure(exposure_tag, method_tag, path_pattern.as_ptr(), path_pattern.len()) }
+}
+
+pub fn remote_validate_canonical_origin(origin: &[u8]) -> (u8, u32) {
+    let mut out = [0u32; 1];
+    let tag = unsafe { ffi::aq_bridge_remote_validate_canonical_origin(origin.as_ptr(), origin.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn remote_validate_lan_authority(authority: &[u8]) -> (u8, u32) {
+    let mut out = [0u32; 1];
+    let tag = unsafe { ffi::aq_bridge_remote_validate_lan_authority(authority.as_ptr(), authority.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn remote_validate_spki_pin(pin: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_validate_spki_pin(pin.as_ptr(), pin.len()) }
+}
+
+pub fn remote_validate_host_profile_header(host_id: &[u8], host_pubkey_b64: &[u8], master_epoch: u64, route_count: usize) -> u8 {
+    unsafe { ffi::aq_bridge_remote_validate_host_profile_header(host_id.as_ptr(), host_id.len(), host_pubkey_b64.as_ptr(), host_pubkey_b64.len(), master_epoch, route_count) }
+}
+
+pub fn remote_validate_route_advertisement(kind: u8, url: &[u8], has_spki: bool, spki_pin: &[u8], has_bonjour: bool, bonjour_service: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_validate_route_advertisement(kind, url.as_ptr(), url.len(), has_spki, spki_pin.as_ptr(), spki_pin.len(), has_bonjour, bonjour_service.as_ptr(), bonjour_service.len()) }
+}
+
+pub fn remote_validate_pairing_sas_format(sas: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_validate_pairing_sas_format(sas.as_ptr(), sas.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_format_sas_code(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> u32 {
+    unsafe { ffi::aq_bridge_remote_format_sas_code(b0, b1, b2, b3, b4, b5, b6, b7) }
+}
+
+pub fn remote_validate_pairing_ikm_lens(engine_pub_len: usize, client_pub_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_remote_validate_pairing_ikm_lens(engine_pub_len, client_pub_len) }
+}
+
+pub fn remote_is_proxy_forwarding_header(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_proxy_forwarding_header(name.as_ptr(), name.len()) }
+}
+
+pub fn remote_is_singleton_security_header(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_singleton_security_header(name.as_ptr(), name.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_validate_transport_header_policy(has_engine_token: bool, has_proxy_fwd: bool, is_serve_fallback: bool, has_dup_security_hdr: bool, has_any_remote_cookie: bool, has_auth_hdr: bool, auth_hdr: &[u8], has_dpop_hdr: bool, is_http2: bool, has_host_hdr: bool, host_hdr: &[u8], has_uri_auth: bool, uri_auth: &[u8], has_uri_scheme: bool, uri_scheme: &[u8], has_origin_hdr: bool, origin_hdr: &[u8], canonical_origin: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_validate_transport_header_policy(has_engine_token, has_proxy_fwd, is_serve_fallback, has_dup_security_hdr, has_any_remote_cookie, has_auth_hdr, auth_hdr.as_ptr(), auth_hdr.len(), has_dpop_hdr, is_http2, has_host_hdr, host_hdr.as_ptr(), host_hdr.len(), has_uri_auth, uri_auth.as_ptr(), uri_auth.len(), has_uri_scheme, uri_scheme.as_ptr(), uri_scheme.len(), has_origin_hdr, origin_hdr.as_ptr(), origin_hdr.len(), canonical_origin.as_ptr(), canonical_origin.len()) }
+}
+
+pub fn remote_extract_cookie_span(joined_cookies: &[u8], header_count: usize, is_http2: bool, target_kind: u8) -> (u8, [usize; 2]) {
+    let mut out = [0usize; 2];
+    let tag = unsafe { ffi::aq_bridge_remote_extract_cookie_span(joined_cookies.as_ptr(), joined_cookies.len(), header_count, is_http2, target_kind, out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_check_cookie_csrf(is_mutating: bool, has_origin: bool, origin: &[u8], has_xrw: bool, xrw: &[u8], has_sfs: bool, sfs_valid_utf8: bool, sfs: &[u8], canonical_origin: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_check_cookie_csrf(is_mutating, has_origin, origin.as_ptr(), origin.len(), has_xrw, xrw.as_ptr(), xrw.len(), has_sfs, sfs_valid_utf8, sfs.as_ptr(), sfs.len(), canonical_origin.as_ptr(), canonical_origin.len()) }
+}
+
+pub fn remote_check_sec_fetch_site(is_mutating: bool, has_sfs: bool, sfs_valid_utf8: bool, sfs: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_check_sec_fetch_site(is_mutating, has_sfs, sfs_valid_utf8, sfs.as_ptr(), sfs.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_check_public_auth_post_csrf(has_browser_hdrs: bool, cookie_csrf_ok: bool, x_aq_client: &[u8], full_pattern: &[u8], has_pairing_secret: bool, pairing_secret: &[u8], has_dpop: bool, dpop: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_check_public_auth_post_csrf(has_browser_hdrs, cookie_csrf_ok, x_aq_client.as_ptr(), x_aq_client.len(), full_pattern.as_ptr(), full_pattern.len(), has_pairing_secret, pairing_secret.as_ptr(), pairing_secret.len(), has_dpop, dpop.as_ptr(), dpop.len()) }
+}
+
+pub fn remote_classify_csp_profile(method_is_get_or_head: bool, path: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_classify_csp_profile(method_is_get_or_head, path.as_ptr(), path.len()) }
+}
+
+pub fn remote_path_requires_no_store(path: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_path_requires_no_store(path.as_ptr(), path.len()) }
+}
+
+pub fn remote_csp_has_frame_ancestors(csp: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_csp_has_frame_ancestors(csp.as_ptr(), csp.len()) }
+}
+
+pub fn remote_validate_dpop_jwt_structure(jwt: &[u8]) -> (u8, [usize; 5]) {
+    let mut out = [0usize; 5];
+    let tag = unsafe { ffi::aq_bridge_remote_validate_dpop_jwt_structure(jwt.as_ptr(), jwt.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_validate_dpop_claims(typ: &[u8], alg: &[u8], kty: &[u8], crv: &[u8], x_len: usize, y_len: usize, sig_len: usize, htm: &[u8], expected_method: &[u8], iat: i64, now_secs: u64, jti: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_validate_dpop_claims(typ.as_ptr(), typ.len(), alg.as_ptr(), alg.len(), kty.as_ptr(), kty.len(), crv.as_ptr(), crv.len(), x_len, y_len, sig_len, htm.as_ptr(), htm.len(), expected_method.as_ptr(), expected_method.len(), iat, now_secs, jti.as_ptr(), jti.len()) }
+}
+
+pub fn remote_dpop_htu_matches(claimed_htu: &[u8], canonical_origin: &[u8], uri_path: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_dpop_htu_matches(claimed_htu.as_ptr(), claimed_htu.len(), canonical_origin.as_ptr(), canonical_origin.len(), uri_path.as_ptr(), uri_path.len()) }
+}
+
+pub fn remote_step_up_bind_key_tag(kind: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_step_up_bind_key_tag(kind.as_ptr(), kind.len()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_step_up_verify_version(kind: &[u8], has_payload_exp_ver: bool, payload_exp_ver: u64, step_ver_kind: u8, step_ver_u64: u64, step_ver_str: &[u8], has_bound_val: bool, bound_val: &[u8], host_epoch: u64) -> bool {
+    unsafe { ffi::aq_bridge_remote_step_up_verify_version(kind.as_ptr(), kind.len(), has_payload_exp_ver, payload_exp_ver, step_ver_kind, step_ver_u64, step_ver_str.as_ptr(), step_ver_str.len(), has_bound_val, bound_val.as_ptr(), bound_val.len(), host_epoch) }
+}
+
+pub fn remote_validate_sha256_hex_64(raw: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_validate_sha256_hex_64(raw.as_ptr(), raw.len()) }
+}
+
+pub fn remote_sse_should_forward(event_kind: &[u8], scope: u8, step_up_enabled: bool, has_project_filter: bool, wanted_project: &[u8], has_event_project: bool, event_project: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_sse_should_forward(event_kind.as_ptr(), event_kind.len(), scope, step_up_enabled, has_project_filter, wanted_project.as_ptr(), wanted_project.len(), has_event_project, event_project.as_ptr(), event_project.len()) }
+}
+
+pub fn remote_redact_is_exempt_pubkey_field(key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_redact_is_exempt_pubkey_field(key.as_ptr(), key.len()) }
+}
+
+pub fn remote_redact_is_absolute_host_path(path: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_remote_redact_is_absolute_host_path(path.as_ptr(), path.len()) }
+}
+
+pub fn remote_compact_truncate_prefix_len(text_utf8: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_remote_compact_truncate_prefix_len(text_utf8.as_ptr(), text_utf8.len()) }
+}
+
+pub fn remote_enable_validate_field_and_content_type(field_name: &[u8], has_ct: bool, ct_val: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_enable_validate_field_and_content_type(field_name.as_ptr(), field_name.len(), has_ct, ct_val.as_ptr(), ct_val.len()) }
+}
+
+pub fn remote_pairing_clock_jump_ms(opened_wall_ms: u64, now_wall_ms: u64, elapsed_mono_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_remote_pairing_clock_jump_ms(opened_wall_ms, now_wall_ms, elapsed_mono_ms) }
+}
+
+pub fn remote_pairing_window_expired(opened_wall_ms: u64, wall_expires_ms: u64, mono_expires_ms: u64, now_wall_ms: u64, elapsed_mono_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_remote_pairing_window_expired(opened_wall_ms, wall_expires_ms, mono_expires_ms, now_wall_ms, elapsed_mono_ms) }
+}
+
+pub fn remote_pairing_charge_attempt(total_requests: usize, tracked_ip_count: usize, ip_known: bool, ip_count: usize) -> (u8, [usize; 3]) {
+    let mut out = [0usize; 3];
+    let tag = unsafe { ffi::aq_bridge_remote_pairing_charge_attempt(total_requests, tracked_ip_count, ip_known, ip_count, out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_pairing_request_effective_status(status: u8, now_wall_ms: u64, elapsed_mono_ms: u64, has_approved_at: bool, approved_at_ms: u64, redeem_exp_wall_ms: u64, redeem_exp_mono_ms: u64, is_abort_redeem: bool) -> u8 {
+    unsafe { ffi::aq_bridge_remote_pairing_request_effective_status(status, now_wall_ms, elapsed_mono_ms, has_approved_at, approved_at_ms, redeem_exp_wall_ms, redeem_exp_mono_ms, is_abort_redeem) }
+}
+
+pub fn remote_pairing_validate_p256_spki_der(der: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_pairing_validate_p256_spki_der(der.as_ptr(), der.len()) }
+}
+
+pub fn remote_pairing_sanitize_label_span(raw_utf8: &[u8]) -> Option<[usize; 3]> {
+    let mut out = [0usize; 3];
+    let ok = unsafe { ffi::aq_bridge_remote_pairing_sanitize_label_span(raw_utf8.as_ptr(), raw_utf8.len(), out.as_mut_ptr(), out.len()) };
+    ok.then_some(out)
+}
+
+pub fn remote_validate_pairing_qr_uri(uri: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_validate_pairing_qr_uri(uri.as_ptr(), uri.len()) }
+}
+
+pub fn remote_qr_select_version(byte_len: usize) -> (u8, [usize; 7]) {
+    let mut out = [0usize; 7];
+    let tag = unsafe { ffi::aq_bridge_remote_qr_select_version(byte_len, out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+pub fn remote_qr_gf_mul(a: u8, b: u8) -> u8 {
+    unsafe { ffi::aq_bridge_remote_qr_gf_mul(a, b) }
+}
+
+pub fn remote_qr_format_and_version_bits(version: u8, mask: u8) -> Option<[u32; 2]> {
+    let mut out = [0u32; 2];
+    let ok = unsafe { ffi::aq_bridge_remote_qr_format_and_version_bits(version, mask, out.as_mut_ptr(), out.len()) };
+    ok.then_some(out)
+}
+
+pub fn remote_dpop_jti_decision(already_seen: bool, active_count: usize, cap_per_device: usize) -> u8 {
+    unsafe { ffi::aq_bridge_remote_dpop_jti_decision(already_seen, active_count, cap_per_device) }
+}
+
+pub fn remote_dpop_jti_is_expired(entry_ts_secs: u64, now_secs: u64) -> bool {
+    unsafe { ffi::aq_bridge_remote_dpop_jti_is_expired(entry_ts_secs, now_secs) }
+}
+
+pub fn remote_sse_can_acquire(total_active: usize, device_active: usize) -> u8 {
+    unsafe { ffi::aq_bridge_remote_sse_can_acquire(total_active, device_active) }
+}
+
+pub fn remote_keep_awake_wants_awake(power_tag: u8, transport_phase: u8, policy_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_remote_keep_awake_wants_awake(power_tag, transport_phase, policy_tag) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_session_verify_token_step(config_enabled: bool, device_revoked: bool, session_revoked: bool, session_epoch: u64, host_epoch: u64, device_kind: u8, expected_kind: u8, origin_matches: bool, now_ms: u64, idle_exp_ms: u64, abs_exp_ms: u64, match_slot: u8, has_pending_issued: bool, pending_issued_ms: u64, has_prev_grace: bool, prev_grace_until_ms: u64) -> (u8, [u64; 2]) {
+    let mut out = [0u64; 2];
+    let tag = unsafe { ffi::aq_bridge_remote_session_verify_token_step(config_enabled, device_revoked, session_revoked, session_epoch, host_epoch, device_kind, expected_kind, origin_matches, now_ms, idle_exp_ms, abs_exp_ms, match_slot, has_pending_issued, pending_issued_ms, has_prev_grace, prev_grace_until_ms, out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_session_stage_pending_step(config_enabled: bool, device_revoked: bool, session_revoked: bool, session_epoch: u64, host_epoch: u64, kind_and_origin_ok: bool, now_ms: u64, idle_exp_ms: u64, abs_exp_ms: u64, pending_hash_valid: bool, eq_active_hash: bool, eq_prev_hash: bool, eq_pending_hash: bool, has_pending_issued: bool, pending_issued_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_remote_session_stage_pending_step(config_enabled, device_revoked, session_revoked, session_epoch, host_epoch, kind_and_origin_ok, now_ms, idle_exp_ms, abs_exp_ms, pending_hash_valid, eq_active_hash, eq_prev_hash, eq_pending_hash, has_pending_issued, pending_issued_ms) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_refresh_rotate_step(config_enabled: bool, device_revoked: bool, old_revoked: bool, session_epoch: u64, host_epoch: u64, kind_and_origin_ok: bool, now_ms: u64, idle_exp_ms: u64, abs_exp_ms: u64) -> (u8, u64) {
+    let mut out = [0u64; 1];
+    let tag = unsafe { ffi::aq_bridge_remote_refresh_rotate_step(config_enabled, device_revoked, old_revoked, session_epoch, host_epoch, kind_and_origin_ok, now_ms, idle_exp_ms, abs_exp_ms, out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn remote_is_tailscale_ipv4(a: u8, b: u8, c: u8, d: u8) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_tailscale_ipv4(a, b, c, d) }
+}
+
+pub fn remote_is_tailscale_ipv6(s0: u16, s1: u16, s2: u16) -> bool {
+    unsafe { ffi::aq_bridge_remote_is_tailscale_ipv6(s0, s1, s2) }
+}
+
+pub fn remote_validate_lan_bind_ipv4(a: u8, b: u8, c: u8, d: u8, allow_loopback: bool) -> u8 {
+    unsafe { ffi::aq_bridge_remote_validate_lan_bind_ipv4(a, b, c, d, allow_loopback) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_validate_lan_bind_ipv6(s0: u16, s1: u16, s2: u16, s3: u16, s4: u16, s5: u16, s6: u16, s7: u16, allow_loopback: bool) -> u8 {
+    unsafe { ffi::aq_bridge_remote_validate_lan_bind_ipv6(s0, s1, s2, s3, s4, s5, s6, s7, allow_loopback) }
+}
+
+pub fn remote_combine_origin_and_port(canonical_origin: &[u8], requested_port: u16) -> (u8, u32) {
+    let mut out = [0u32; 1];
+    let tag = unsafe { ffi::aq_bridge_remote_combine_origin_and_port(canonical_origin.as_ptr(), canonical_origin.len(), requested_port, out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn remote_classify_bind_error(err_msg: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_remote_classify_bind_error(err_msg.as_ptr(), err_msg.len()) }
+}
+
+pub fn remote_extract_x509_spki_span(cert_der: &[u8]) -> (u8, [usize; 2]) {
+    let mut out = [0usize; 2];
+    let tag = unsafe { ffi::aq_bridge_remote_extract_x509_spki_span(cert_der.as_ptr(), cert_der.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+pub fn remote_validate_combined_pem(combined: &[u8]) -> (u8, [usize; 2]) {
+    let mut out = [0usize; 2];
+    let tag = unsafe { ffi::aq_bridge_remote_validate_combined_pem(combined.as_ptr(), combined.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+pub fn remote_parse_localapi_http_head(buf: &[u8]) -> (u8, [usize; 2]) {
+    let mut out = [0usize; 2];
+    let tag = unsafe { ffi::aq_bridge_remote_parse_localapi_http_head(buf.as_ptr(), buf.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out)
+}
+
+pub fn remote_validate_chunked_body(input: &[u8]) -> (u8, usize) {
+    let mut out = [0usize; 1];
+    let tag = unsafe { ffi::aq_bridge_remote_validate_chunked_body(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) };
+    (tag, out[0])
+}
+
+pub fn remote_detect_network_change(base_has_ssid: bool, base_ssid: &[u8], cur_has_ssid: bool, cur_ssid: &[u8], bound_is_loopback: bool, cur_ips_empty: bool, cur_ips_has_bound: bool) -> u8 {
+    unsafe { ffi::aq_bridge_remote_detect_network_change(base_has_ssid, base_ssid.as_ptr(), base_ssid.len(), cur_has_ssid, cur_ssid.as_ptr(), cur_ssid.len(), bound_is_loopback, cur_ips_empty, cur_ips_has_bound) }
 }

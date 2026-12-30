@@ -1,0 +1,1592 @@
+import std::testing
+
+test "batch22 part A: engine-sdk module, hooks, caller, policy, mcp, http, redaction" {
+    // 1. sdk_validate_module_id
+    testing::expect(sdk_validate_module_id("browser".bytes()) == 0)
+    testing::expect(sdk_validate_module_id("remote".bytes()) == 0)
+    testing::expect(sdk_validate_module_id("voice-gemini".bytes()) == 0)
+    testing::expect(sdk_validate_module_id("mod_01".bytes()) == 0)
+    testing::expect(sdk_validate_module_id("".bytes()) == 1)
+    testing::expect(sdk_validate_module_id("abcdefghijklmnopqrstuvwxyz0123456".bytes()) == 2)
+    testing::expect(sdk_validate_module_id("Browser".bytes()) == 3)
+    testing::expect(sdk_validate_module_id("1mod".bytes()) == 3)
+    testing::expect(sdk_validate_module_id("-mod".bytes()) == 3)
+    testing::expect(sdk_validate_module_id("mod:colon".bytes()) == 4)
+    testing::expect(sdk_validate_module_id("mod.dot".bytes()) == 4)
+
+    // 2. sdk_validate_control_op
+    testing::expect(sdk_validate_control_op("pair.open".bytes()) == 0)
+    testing::expect(sdk_validate_control_op("revoke-device".bytes()) == 0)
+    testing::expect(sdk_validate_control_op("kill_all".bytes()) == 0)
+    testing::expect(sdk_validate_control_op("".bytes()) == 1)
+    testing::expect(sdk_validate_control_op("Status".bytes()) == 3)
+    testing::expect(sdk_validate_control_op("pair/open".bytes()) == 4)
+
+    // 3. sdk_valid_control_frame_len
+    testing::expect(!sdk_valid_control_frame_len(0))
+    testing::expect(sdk_valid_control_frame_len(1))
+    testing::expect(sdk_valid_control_frame_len(262144))
+    testing::expect(!sdk_valid_control_frame_len(262145))
+
+    // 4. sdk_validate_module_secret_key (Bug Fix #1)
+    testing::expect(sdk_validate_module_secret_key("host_ed25519_pkcs8".bytes()))
+    testing::expect(!sdk_validate_module_secret_key("".bytes()))
+    testing::expect(!sdk_validate_module_secret_key("a:b".bytes()))
+    testing::expect(!sdk_validate_module_secret_key("a b".bytes()))
+    testing::expect(!sdk_validate_module_secret_key("a\x00b".bytes()))
+    // Unicode NBSP (C2 A0) and bidi control (E2 80 AE) and invalid UTF-8 (FF) rejected
+    testing::expect(!sdk_validate_module_secret_key("a\xc2\xa0b".bytes()))
+    testing::expect(!sdk_validate_module_secret_key("a\xe2\x80\xaeb".bytes()))
+    testing::expect(!sdk_validate_module_secret_key("bad\xffkey".bytes()))
+
+    // 5-7. CallerContext pure helpers
+    testing::expect(sdk_caller_origin_tag(0) == 0)
+    testing::expect(sdk_caller_origin_tag(1) == 1)
+    testing::expect(sdk_caller_origin_tag(2) == 1)
+    testing::expect(sdk_caller_origin_tag(3) == 255)
+    testing::expect(sdk_caller_allows_project(0, false))
+    testing::expect(!sdk_caller_allows_project(1, true))
+    testing::expect(sdk_caller_allows_project(2, true))
+    testing::expect(!sdk_caller_allows_project(2, false))
+    testing::expect(sdk_caller_verified_auth_tag(0, 0) == 0)
+    testing::expect(sdk_caller_verified_auth_tag(2, 1) == 1)
+    testing::expect(sdk_caller_verified_auth_tag(1, 0) == 255)
+    testing::expect(sdk_caller_verified_auth_tag(0, 2) == 255)
+
+    // 8-9. PolicySnapshot bounds & narrow-only intersection
+    testing::expect(sdk_policy_snapshot_bounds_ok(1024, 256))
+    testing::expect(!sdk_policy_snapshot_bounds_ok(1025, 256))
+    testing::expect(!sdk_policy_snapshot_bounds_ok(1024, 257))
+    var pflags: [3]u8 = [0, 0, 0]
+    testing::expect(
+        sdk_policy_snapshot_intersect_flags(
+            true,
+            false,
+            true,
+            false,
+            true,
+            false,
+            mut pflags[0..<3],
+        ),
+    )
+    testing::expect(pflags[0] == 0 && pflags[1] == 1 && pflags[2] == 0)
+    testing::expect(
+        !sdk_policy_snapshot_intersect_flags(
+            true,
+            false,
+            true,
+            true,
+            false,
+            true,
+            mut pflags[0..<2],
+        ),
+    )
+
+    // 10. CapabilityStatus flags
+    testing::expect(sdk_capability_status_flags(0) == 2)
+    testing::expect(sdk_capability_status_flags(1) == 1)
+    testing::expect(sdk_capability_status_flags(2) == 0)
+    testing::expect(sdk_capability_status_flags(3) == 0)
+    testing::expect(sdk_capability_status_flags(4) == 255)
+
+    // 11-13. MCP server ident, module naming (Bug Fix #2), owner check
+    testing::expect(sdk_validate_mcp_server_ident("agentsquarters-browser-pw".bytes()))
+    testing::expect(!sdk_validate_mcp_server_ident("agentsquarters:browser:pw".bytes()))
+    testing::expect(
+        sdk_validate_module_mcp_server_name("browser".bytes(), "agentsquarters-browser".bytes()),
+    )
+    testing::expect(
+        sdk_validate_module_mcp_server_name("browser".bytes(), "agentsquarters-browser-pw".bytes()),
+    )
+    testing::expect(
+        !sdk_validate_module_mcp_server_name("browser".bytes(), "agentsquarters-browser-".bytes()),
+    )
+    testing::expect(
+        !sdk_validate_module_mcp_server_name("browser".bytes(), "agentsquarters-other-pw".bytes()),
+    )
+    // Bug Fix #2: empty or invalid module_id MUST fail closed!
+    testing::expect(!sdk_validate_module_mcp_server_name("".bytes(), "agentsquarters-".bytes()))
+    testing::expect(!sdk_validate_module_mcp_server_name("".bytes(), "agentsquarters--foo".bytes()))
+    testing::expect(
+        !sdk_validate_module_mcp_server_name("BadMod".bytes(), "agentsquarters-BadMod-x".bytes()),
+    )
+    testing::expect(
+        sdk_check_mcp_server_owner_name(0, "".bytes(), "agentsquarters-browser".bytes()) == 0,
+    )
+    testing::expect(
+        sdk_check_mcp_server_owner_name(1, "browser".bytes(), "agentsquarters-browser-pw".bytes())
+        == 0,
+    )
+    testing::expect(sdk_check_mcp_server_owner_name(2, "".bytes(), "github".bytes()) == 0)
+    testing::expect(
+        sdk_check_mcp_server_owner_name(2, "".bytes(), "AgentsQuarters-custom".bytes()) == 3,
+    )
+    testing::expect(sdk_check_mcp_server_owner_name(9, "".bytes(), "github".bytes()) == 255)
+
+    // 14-15. Route effective methods & WebSocket upgrade (Bug Fix #3)
+    testing::expect(sdk_route_effective_methods_mask(0) == 3)
+    testing::expect(sdk_route_effective_methods_mask(6) == 3)
+    testing::expect(sdk_route_effective_methods_mask(1) == 2)
+    testing::expect(sdk_route_effective_methods_mask(2) == 4)
+    testing::expect(sdk_route_effective_methods_mask(7) == 0)
+    testing::expect(sdk_is_websocket_upgrade_header("websocket".bytes()))
+    testing::expect(sdk_is_websocket_upgrade_header("h2c, \tWebSocket ".bytes()))
+    testing::expect(!sdk_is_websocket_upgrade_header("h2c".bytes()))
+    // Bug Fix #3: embedded CRLF / NUL control bytes rejected
+    testing::expect(!sdk_is_websocket_upgrade_header("websocket\r\nX-Inject: 1".bytes()))
+    testing::expect(!sdk_is_websocket_upgrade_header("\xc2\xa0websocket".bytes()))
+
+    // 16-17. V1 route template validator (Bug Fix #4) & pairwise conflict (Bug Fix #30)
+    var rcnt: [3]usize = [0, 0, 0]
+    testing::expect(
+        sdk_validate_v1_route_path("/v1/projects/{id}/tasks/{task_id}".bytes(), mut rcnt[0..<3])
+        == 0,
+    )
+    testing::expect(rcnt[0] == 4 && rcnt[1] == 2 && rcnt[2] == 0)
+    testing::expect(sdk_validate_v1_route_path("/v1/files/{*rest}".bytes(), mut rcnt[0..<3]) == 0)
+    testing::expect(rcnt[2] == 1)
+    testing::expect(
+        sdk_validate_v1_route_path("/v1/files/{*rest}/tail".bytes(), mut rcnt[0..<3]) == 4,
+    )
+    testing::expect(sdk_validate_v1_route_path("/v1/a/{id}/b/{id}".bytes(), mut rcnt[0..<3]) == 6)
+    // Bug Fix #4: ?, #, \, ., .. rejected
+    testing::expect(sdk_validate_v1_route_path("/v1/a?foo=1".bytes(), mut rcnt[0..<3]) == 2)
+    testing::expect(sdk_validate_v1_route_path("/v1/a#frag".bytes(), mut rcnt[0..<3]) == 2)
+    testing::expect(sdk_validate_v1_route_path("/v1/../secret".bytes(), mut rcnt[0..<3]) == 2)
+    testing::expect(sdk_validate_v1_route_path("/v1/./status".bytes(), mut rcnt[0..<3]) == 2)
+    // Pairwise conflicts including Bug Fix #30 (`{a}/sub1` vs `{b}/sub2` matchit conflict!)
+    testing::expect(
+        sdk_v1_route_paths_conflict(
+            "/v1/items/{a}".bytes(),
+            false,
+            3,
+            "/v1/items/{b}".bytes(),
+            false,
+            3,
+            false,
+        )
+        == 2,
+    )
+    testing::expect(
+        sdk_v1_route_paths_conflict(
+            "/v1/status".bytes(),
+            true,
+            3,
+            "/v1/status".bytes(),
+            false,
+            4,
+            false,
+        )
+        == 3,
+    )
+    testing::expect(
+        sdk_v1_route_paths_conflict(
+            "/v1/items/{a}/sub".bytes(),
+            false,
+            3,
+            "/v1/items/{b}/sub".bytes(),
+            false,
+            4,
+            false,
+        )
+        == 4,
+    )
+    testing::expect(
+        sdk_v1_route_paths_conflict(
+            "/v1/files/{id}".bytes(),
+            false,
+            3,
+            "/v1/files/{*rest}".bytes(),
+            false,
+            3,
+            false,
+        )
+        == 5,
+    )
+    testing::expect(
+        sdk_v1_route_paths_conflict(
+            "/v1/items/{a}/sub1".bytes(),
+            false,
+            3,
+            "/v1/items/{b}/sub2".bytes(),
+            false,
+            3,
+            false,
+        )
+        == 5,
+    )
+    testing::expect(
+        sdk_v1_route_paths_conflict(
+            "/v1/items/{id}/sub1".bytes(),
+            false,
+            3,
+            "/v1/items/{id}/sub2".bytes(),
+            false,
+            3,
+            false,
+        )
+        == 0,
+    )
+
+    // 18-22. Redaction liveness (Bug Fix #5) & scoped release
+    testing::expect(!sdk_redaction_needs_liveness_probe(false, false, true, 1000, 1500, 1000))
+    testing::expect(sdk_redaction_needs_liveness_probe(false, false, true, 1000, 2000, 1000))
+    // Bug Fix #5: retrograde clock (`now < last`) MUST require probe (fail closed)
+    testing::expect(sdk_redaction_needs_liveness_probe(false, false, true, 1000, 900, 1000))
+    testing::expect(sdk_redaction_finish_liveness(true, 5, true, 5, false, false) == 0)
+    testing::expect(sdk_redaction_finish_liveness(true, 5, true, 5, true, false) == 1)
+    testing::expect(sdk_redaction_finish_liveness(true, 5, true, 6, false, false) == 2)
+    testing::expect(sdk_redaction_rotate_clears_lock(true, 7, true, 7))
+    testing::expect(!sdk_redaction_rotate_clears_lock(true, 7, true, 8))
+    testing::expect(sdk_scoped_frame_header_valid("\x00\x00\x00\x02hi".bytes()) == 0)
+    testing::expect(sdk_scoped_frame_header_valid("\x00\x00\x00\x03hi".bytes()) == 3)
+    testing::expect(sdk_scoped_frame_header_valid("\x00\x00\x00\x02\xff\xfe".bytes()) == 4)
+    testing::expect(
+        sdk_scoped_release_valid(100, true, 90, 1000, 1, true, 1, 2, 2, false, false, 10, 500),
+    )
+    testing::expect(
+        !sdk_scoped_release_valid(80, true, 90, 1000, 1, true, 1, 2, 2, false, false, 10, 500),
+    )
+}
+
+test "batch22 part B: remote gates, models, 7-tier policy, origins, SPKI, profiles" {
+    // 23. remote_can_transition_lifecycle
+    testing::expect(remote_can_transition_lifecycle(0, 1))
+    testing::expect(!remote_can_transition_lifecycle(0, 2))
+    testing::expect(!remote_can_transition_lifecycle(5, 2))
+    testing::expect(!remote_can_transition_lifecycle(4, 2))
+    testing::expect(remote_can_transition_lifecycle(1, 2))
+    testing::expect(remote_can_transition_lifecycle(5, 0))
+
+    // 24. remote_admit_request (Bug Fix #6: host_epoch == 0 rejected)
+    testing::expect(
+        remote_admit_request(
+            2,
+            2,
+            false,
+            false,
+            0,
+            false,
+            0,
+            0,
+            10,
+            0,
+            0,
+            true,
+            false,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        remote_admit_request(
+            2,
+            5,
+            true,
+            true,
+            0,
+            false,
+            1,
+            1,
+            10,
+            20,
+            30,
+            true,
+            true,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        !remote_admit_request(
+            2,
+            5,
+            true,
+            true,
+            0,
+            false,
+            0,
+            0,
+            10,
+            20,
+            30,
+            true,
+            true,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        !remote_admit_request(
+            2,
+            5,
+            true,
+            true,
+            1,
+            false,
+            1,
+            1,
+            10,
+            20,
+            30,
+            true,
+            true,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        remote_admit_request(2, 6, true, true, 0, false, 1, 1, 10, 20, 30, true, true, true, true),
+    )
+    testing::expect(
+        !remote_admit_request(
+            2,
+            6,
+            true,
+            true,
+            0,
+            false,
+            1,
+            1,
+            10,
+            20,
+            30,
+            true,
+            true,
+            true,
+            false,
+        ),
+    )
+
+    // 25. remote_evaluate_pairing_claim
+    testing::expect(
+        remote_evaluate_pairing_claim(
+            1000,
+            120000,
+            5000,
+            125000,
+            true,
+            4000,
+            100,
+            true,
+            true,
+            false,
+            true,
+            true,
+        )
+        == 0,
+    )
+    testing::expect(
+        remote_evaluate_pairing_claim(
+            1000,
+            120000,
+            5000,
+            125000,
+            true,
+            4000,
+            5001,
+            true,
+            true,
+            false,
+            true,
+            true,
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_evaluate_pairing_claim(
+            1000,
+            120000,
+            3999,
+            125000,
+            true,
+            4000,
+            0,
+            true,
+            true,
+            false,
+            true,
+            true,
+        )
+        == 2,
+    )
+
+    // 26-31. Enum parsers
+    testing::expect(remote_parse_scope("owner_full".bytes()) == 0)
+    testing::expect(remote_parse_scope("observer_readonly".bytes()) == 1)
+    testing::expect(remote_parse_client_kind("web_browser".bytes()) == 0)
+    testing::expect(remote_parse_client_kind("ios_native".bytes()) == 1)
+    testing::expect(remote_parse_keep_awake_policy("work_only".bytes()) == 0)
+    testing::expect(remote_parse_keep_awake_policy("while_remote_enabled_on_ac".bytes()) == 1)
+    testing::expect(remote_parse_transport_kind("tailscale_direct_tls".bytes()) == 0)
+    testing::expect(remote_parse_transport_kind("direct_lan_tls".bytes()) == 1)
+    testing::expect(remote_transport_default_priority(1) == 10)
+    testing::expect(remote_transport_default_priority(0) == 20)
+    testing::expect(remote_parse_transport_phase("ready".bytes()) == 2)
+
+    // 32-35. 7-tier command & route classifiers (Bug Fix #7)
+    testing::expect(remote_classify_command_explicit("secret.set".bytes()) == 1)
+    testing::expect(remote_classify_command_explicit("library.copy".bytes()) == 1)
+    testing::expect(remote_classify_command_explicit("client.heartbeat".bytes()) == 3)
+    testing::expect(remote_classify_command_explicit("conversation.send".bytes()) == 5)
+    testing::expect(remote_classify_command_explicit("worktree.merge".bytes()) == 6)
+    testing::expect(remote_classify_command_explicit("unknown.cmd".bytes()) == 255)
+    testing::expect(remote_classify_command("unknown.cmd".bytes()) == 1)
+
+    testing::expect(remote_classify_route_explicit("GET".bytes(), "/v1/status".bytes()) == 4)
+    testing::expect(
+        remote_classify_route_explicit("GET".bytes(), "/v1/roles/{role_id}".bytes()) == 4,
+    )
+    testing::expect(remote_classify_route_explicit("POST".bytes(), "/v1/commands".bytes()) == 3)
+    testing::expect(
+        remote_classify_route_explicit("POST".bytes(), "/v1/commands/receipt".bytes()) == 5,
+    )
+    testing::expect(
+        remote_classify_route_explicit("GET".bytes(), "/v1/knowledge/toolkits/{id}".bytes()) == 0,
+    )
+    testing::expect(remote_classify_route_explicit("DELETE".bytes(), "/mcp/control".bytes()) == 0)
+    testing::expect(remote_classify_route_explicit("POST".bytes(), "/hooks/anything".bytes()) == 0)
+    // Bug Fix #7: unclosed `{` and slash inside `{a/b}` MUST be rejected (`255` -> `Excluded`)!
+    testing::expect(
+        remote_classify_route_explicit("GET".bytes(), "/v1/roles/{unclosed/extra".bytes()) == 255,
+    )
+    testing::expect(remote_classify_route_explicit("GET".bytes(), "/v1/roles/{a/b}".bytes()) == 255)
+    testing::expect(remote_classify_route("GET".bytes(), "/v1/roles/{unclosed/extra".bytes()) == 0)
+
+    // 36-42. Settings, agent, decision, trigger, exposure guards
+    testing::expect(remote_is_allowed_setting_key("model".bytes()))
+    testing::expect(remote_is_allowed_setting_key("tickets.new_tickets_auto_merge".bytes()))
+    testing::expect(!remote_is_allowed_setting_key("env_vars".bytes()))
+    testing::expect(!remote_is_allowed_setting_key("permission_mode".bytes()))
+    testing::expect(remote_is_forbidden_agent_profile_field("env_vars".bytes()))
+    testing::expect(!remote_is_forbidden_agent_profile_field("display_name".bytes()))
+    testing::expect(remote_agent_command_guard_mode("agent.update_profile".bytes()) == 2)
+    testing::expect(remote_agent_command_guard_mode("assistant.create".bytes()) == 1)
+    testing::expect(remote_agent_command_guard_mode("conversation.send".bytes()) == 0)
+    testing::expect(remote_is_decision_answer_allowed(false, false, false, false))
+    testing::expect(!remote_is_decision_answer_allowed(true, true, false, false))
+    testing::expect(!remote_is_decision_answer_allowed(false, false, true, false))
+    testing::expect(remote_classify_trigger_command("trigger.toggle".bytes(), 0, true) == 5)
+    testing::expect(remote_classify_trigger_command("trigger.toggle".bytes(), 0, false) == 6)
+    testing::expect(remote_classify_trigger_command("trigger.toggle".bytes(), 1, true) == 1)
+    testing::expect(remote_is_trigger_op_allowed("trigger.run_now".bytes(), 0, false, true))
+    testing::expect(!remote_is_trigger_op_allowed("trigger.run_now".bytes(), 0, false, false))
+    testing::expect(remote_is_route_allowed_for_exposure(1, 0, "/v1/status".bytes()))
+    testing::expect(!remote_is_route_allowed_for_exposure(0, 0, "/v1/status".bytes()))
+    testing::expect(!remote_is_route_allowed_for_exposure(1, 6, "/v1/status".bytes()))
+
+    // 43-47. Canonical origin (Bug Fix #8), LAN authority, SPKI pin (Bug Fix #9), Profile (Bug Fix #10)
+    var p: [1]u32 = [0]
+    testing::expect(
+        remote_validate_canonical_origin("https://mac.tailnet.ts.net:43443".bytes(), mut p[0..<1])
+            == 0
+        && p[0] == 43443,
+    )
+    testing::expect(
+        remote_validate_canonical_origin("https://mac.tailnet.ts.net".bytes(), mut p[0..<1]) == 0
+        && p[0] == 443,
+    )
+    testing::expect(
+        remote_validate_canonical_origin("https://192.168.1.42:43443".bytes(), mut p[0..<1]) == 0
+        && p[0] == 43443,
+    )
+    testing::expect(
+        remote_validate_canonical_origin("https://[fd00:1234::42]:43443".bytes(), mut p[0..<1]) == 0
+        && p[0] == 43443,
+    )
+    testing::expect(
+        remote_validate_canonical_origin("https://127.0.0.1:43443".bytes(), mut p[0..<1]) == 3,
+    )
+    testing::expect(
+        remote_validate_canonical_origin("https://[::ffff:127.0.0.1]:43443".bytes(), mut p[0..<1])
+        == 3,
+    )
+    // Bug Fix #8: leading-zero IPv6 group rejected
+    testing::expect(
+        remote_validate_canonical_origin("https://[fd00:0001::42]:43443".bytes(), mut p[0..<1])
+        == 3,
+    )
+    testing::expect(
+        remote_validate_lan_authority("192.168.1.42:43443".bytes(), mut p[0..<1]) == 0
+        && p[0] == 43443,
+    )
+    testing::expect(remote_validate_lan_authority("192.168.1.42".bytes(), mut p[0..<1]) == 2)
+    // Bug Fix #9: strict SPKI pin
+    let valid_b64_32: []u8 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".bytes()
+    let valid_spki: []u8 = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".bytes()
+    testing::expect(remote_validate_spki_pin(valid_spki))
+    testing::expect(remote_validate_spki_pin(valid_b64_32))
+    testing::expect(
+        !remote_validate_spki_pin("============================================".bytes()),
+    )
+    testing::expect(
+        !remote_validate_spki_pin("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB".bytes()),
+    )
+    testing::expect(
+        !remote_validate_spki_pin("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".bytes()),
+    )
+    // Bug Fix #10: HostConnectionProfile header
+    testing::expect(
+        remote_validate_host_profile_header("host-123".bytes(), valid_b64_32, 1, 1) == 0,
+    )
+    testing::expect(
+        remote_validate_host_profile_header("host 123".bytes(), valid_b64_32, 1, 1) == 1,
+    )
+    testing::expect(
+        remote_validate_host_profile_header("host-123".bytes(), "not-b64".bytes(), 1, 1) == 2,
+    )
+    testing::expect(
+        remote_validate_host_profile_header("host-123".bytes(), valid_b64_32, 0, 1) == 3,
+    )
+    testing::expect(
+        remote_validate_route_advertisement(
+            1,
+            "https://192.168.1.42:43443".bytes(),
+            true,
+            valid_spki,
+            true,
+            "_aq._tcp".bytes(),
+        )
+        == 0,
+    )
+    testing::expect(
+        remote_validate_route_advertisement(
+            1,
+            "https://192.168.1.42:43443".bytes(),
+            false,
+            "".bytes(),
+            true,
+            "_aq._tcp".bytes(),
+        )
+        == 5,
+    )
+}
+
+test "batch22 part C: remote HTTP headers, cookie, CSRF, CSP, DPoP, step-up, SSE, redact" {
+    // 48-50. Pairing SAS & IKM lens
+    testing::expect(remote_validate_pairing_sas_format("012345".bytes()))
+    testing::expect(!remote_validate_pairing_sas_format("12345".bytes()))
+    testing::expect(remote_format_sas_code(0, 0, 0, 0, 0, 15, 66, 65) == 1)
+    testing::expect(remote_validate_pairing_ikm_lens(32, 91))
+    testing::expect(!remote_validate_pairing_ikm_lens(32, 90))
+
+    // 51-53. Headers & transport policy (Bug Fix #11)
+    testing::expect(remote_is_proxy_forwarding_header("X-Forwarded-For".bytes()))
+    testing::expect(remote_is_proxy_forwarding_header("Forwarded".bytes()))
+    testing::expect(remote_is_singleton_security_header("Sec-Fetch-Site".bytes()))
+    let orig: []u8 = "https://mac.tailnet.ts.net:43443".bytes()
+    let host: []u8 = "mac.tailnet.ts.net:43443".bytes()
+    testing::expect(
+        remote_validate_transport_header_policy(
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            "DPoP tok123".bytes(),
+            true,
+            false,
+            true,
+            host,
+            false,
+            "".bytes(),
+            false,
+            "".bytes(),
+            true,
+            orig,
+            orig,
+        )
+        == 0,
+    )
+    // Bug Fix #11: `"DPoP "` with empty token rejected!
+    testing::expect(
+        remote_validate_transport_header_policy(
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            "DPoP ".bytes(),
+            true,
+            false,
+            true,
+            host,
+            false,
+            "".bytes(),
+            false,
+            "".bytes(),
+            true,
+            orig,
+            orig,
+        )
+        == 5,
+    )
+
+    // 54. Cookie extractor (Bug Fix #12)
+    var cspan: [2]usize = [0, 0]
+    testing::expect(
+        remote_extract_cookie_span(
+            "a=1; __Host-aq-remote=tok99".bytes(),
+            1,
+            false,
+            0,
+            mut cspan[0..<2],
+        )
+        == 1,
+    )
+    testing::expect(cspan[0] == 22 && cspan[1] == 5)
+    testing::expect(
+        remote_extract_cookie_span(
+            "__Host-aq-remote=a; __Host-aq-remote=b".bytes(),
+            2,
+            true,
+            0,
+            mut cspan[0..<2],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_extract_cookie_span("__Host-aq-remote=a".bytes(), 2, false, 0, mut cspan[0..<2])
+        == 2,
+    )
+    // Bug Fix #12: empty value and control/space value rejected!
+    testing::expect(
+        remote_extract_cookie_span("__Host-aq-remote=".bytes(), 1, false, 0, mut cspan[0..<2]) == 5,
+    )
+    testing::expect(
+        remote_extract_cookie_span(
+            "__Host-aq-remote=bad tok".bytes(),
+            1,
+            false,
+            0,
+            mut cspan[0..<2],
+        )
+        == 4,
+    )
+
+    // 55-57. CSRF & Sec-Fetch-Site fail-closed on non-UTF-8 (Bug Fixes #13 & #14)
+    testing::expect(
+        remote_check_cookie_csrf(
+            true,
+            true,
+            orig,
+            true,
+            "AgentsQuarters".bytes(),
+            true,
+            true,
+            "same-origin".bytes(),
+            orig,
+        ),
+    )
+    testing::expect(
+        !remote_check_cookie_csrf(
+            true,
+            true,
+            orig,
+            true,
+            "AgentsQuarters".bytes(),
+            true,
+            false,
+            "".bytes(),
+            orig,
+        ),
+    )
+    testing::expect(remote_check_sec_fetch_site(true, true, true, "same-origin".bytes()))
+    testing::expect(!remote_check_sec_fetch_site(false, true, false, "".bytes()))
+    testing::expect(!remote_check_sec_fetch_site(false, true, true, "cross-site".bytes()))
+    testing::expect(
+        remote_check_public_auth_post_csrf(
+            false,
+            false,
+            "ios_native".bytes(),
+            "/v1/remote/pair/requests".bytes(),
+            false,
+            "".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+
+    // 58-60. CSP profile (Bug Fix #15), no-store, frame-ancestors (Bug Fix #16)
+    testing::expect(remote_classify_csp_profile(true, "/v1/ops/documents/doc1/file".bytes()) == 1)
+    testing::expect(
+        remote_classify_csp_profile(true, "/v1/assistant/message-files/f1".bytes()) == 2,
+    )
+    testing::expect(
+        remote_classify_csp_profile(true, "/v1/projects/p1/message-files/f1".bytes()) == 2,
+    )
+    // Bug Fix #15: empty ID or nested path MUST NOT downgrade CSP from Profile A (0)
+    testing::expect(remote_classify_csp_profile(true, "/v1/ops/documents//file".bytes()) == 0)
+    testing::expect(remote_classify_csp_profile(true, "/v1/ops/documents/a/b/file".bytes()) == 0)
+    testing::expect(
+        remote_classify_csp_profile(true, "/v1/projects/p1/message-files/".bytes()) == 0,
+    )
+    testing::expect(remote_path_requires_no_store("/v1/status".bytes()))
+    testing::expect(!remote_path_requires_no_store("/assets/app.js".bytes()))
+    testing::expect(
+        remote_csp_has_frame_ancestors("default-src 'self'; frame-ancestors 'none'".bytes()),
+    )
+    // Bug Fix #16: substring inside another directive MUST NOT match
+    testing::expect(
+        !remote_csp_has_frame_ancestors("default-src 'self'; report-uri /frame-ancestors".bytes()),
+    )
+    testing::expect(!remote_csp_has_frame_ancestors("x-frame-ancestors 'none'".bytes()))
+
+    // 61-63. DPoP JWS, claims (Bug Fix #17), htu
+    var dspans: [5]usize = [0, 0, 0, 0, 0]
+    testing::expect(
+        remote_validate_dpop_jwt_structure("abc.def.ghi".bytes(), mut dspans[0..<5]) == 0,
+    )
+    testing::expect(
+        dspans[0] == 3 && dspans[1] == 4 && dspans[2] == 3 && dspans[3] == 8 && dspans[4] == 3,
+    )
+    testing::expect(
+        remote_validate_dpop_claims(
+            "dpop+jwt".bytes(),
+            "ES256".bytes(),
+            "EC".bytes(),
+            "P-256".bytes(),
+            32,
+            32,
+            64,
+            "POST".bytes(),
+            "POST".bytes(),
+            1000,
+            1030,
+            "jti-1".bytes(),
+        )
+        == 0,
+    )
+    // Bug Fix #17: whitespace/control jti rejected
+    testing::expect(
+        remote_validate_dpop_claims(
+            "dpop+jwt".bytes(),
+            "ES256".bytes(),
+            "EC".bytes(),
+            "P-256".bytes(),
+            32,
+            32,
+            64,
+            "POST".bytes(),
+            "POST".bytes(),
+            1000,
+            1030,
+            "   ".bytes(),
+        )
+        == 6,
+    )
+    testing::expect(
+        remote_dpop_htu_matches(
+            "https://mac.ts.net/v1/commands".bytes(),
+            "https://mac.ts.net".bytes(),
+            "/v1/commands?x=1#y".bytes(),
+        ),
+    )
+
+    // 64-71. Step-up (Bug Fix #18), SHA-256, SSE, redact, enable CT (Bug Fix #19)
+    testing::expect(remote_step_up_bind_key_tag("worktree.merge".bytes()) == 6)
+    testing::expect(
+        remote_step_up_verify_version(
+            "project.archive".bytes(),
+            false,
+            0,
+            0,
+            3,
+            "".bytes(),
+            false,
+            "".bytes(),
+            3,
+        ),
+    )
+    testing::expect(
+        !remote_step_up_verify_version(
+            "project.archive".bytes(),
+            false,
+            0,
+            0,
+            0,
+            "".bytes(),
+            false,
+            "".bytes(),
+            0,
+        ),
+    )
+    testing::expect(
+        !remote_step_up_verify_version(
+            "project.archive".bytes(),
+            false,
+            0,
+            1,
+            0,
+            "03".bytes(),
+            false,
+            "".bytes(),
+            3,
+        ),
+    )
+    testing::expect(
+        remote_step_up_verify_version(
+            "worktree.merge".bytes(),
+            false,
+            0,
+            1,
+            0,
+            "wt-1".bytes(),
+            true,
+            "wt-1".bytes(),
+            3,
+        ),
+    )
+    testing::expect(
+        remote_validate_sha256_hex_64(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".bytes(),
+        ),
+    )
+    testing::expect(
+        !remote_sse_should_forward(
+            "window.open_requested".bytes(),
+            0,
+            true,
+            false,
+            "".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(
+        remote_sse_should_forward(
+            "command_proposal.requested".bytes(),
+            0,
+            true,
+            false,
+            "".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(
+        !remote_sse_should_forward(
+            "command_proposal.requested".bytes(),
+            1,
+            true,
+            false,
+            "".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(remote_redact_is_exempt_pubkey_field("spki_pin_sha256".bytes()))
+    testing::expect(remote_redact_is_absolute_host_path("C:\\secret\\file.txt".bytes()))
+    testing::expect(remote_compact_truncate_prefix_len("hello".bytes()) == 5)
+    // Bug Fix #19: strict RFC 9110 JSON Content-Type
+    testing::expect(
+        remote_enable_validate_field_and_content_type(
+            "transport".bytes(),
+            true,
+            "application/json; charset=utf-8".bytes(),
+        )
+        == 0,
+    )
+    testing::expect(
+        remote_enable_validate_field_and_content_type(
+            "transport".bytes(),
+            true,
+            "application/problem+json".bytes(),
+        )
+        == 0,
+    )
+    testing::expect(
+        remote_enable_validate_field_and_content_type("transport".bytes(), true, "foo+json".bytes())
+        == 1,
+    )
+    testing::expect(
+        remote_enable_validate_field_and_content_type("transport".bytes(), true, "+json".bytes())
+        == 1,
+    )
+}
+
+test "batch22 part D: pairing, QR, rotation, transport, DER, PEM, LocalAPI, chunked" {
+    // 72-75. Pairing clock jump, charge, effective status (Bug Fix #20)
+    testing::expect(remote_pairing_clock_jump_ms(1000, 3000, 1900) == 100)
+    testing::expect(!remote_pairing_window_expired(1000, 121000, 120000, 2000, 1000))
+    testing::expect(remote_pairing_window_expired(1000, 121000, 120000, 10000, 1000))
+    var nxt: [3]usize = [0, 0, 0]
+    testing::expect(
+        remote_pairing_charge_attempt(0, 0, false, 0, mut nxt[0..<3]) == 0
+        && nxt[0] == 1
+        && nxt[1] == 1,
+    )
+    testing::expect(
+        remote_pairing_charge_attempt(10, 1, true, 1, mut nxt[0..<3]) == 1 && nxt[2] == 1,
+    )
+    // Bug Fix #20: retrograde wall clock before approved_at -> Expired (4)
+    testing::expect(
+        remote_pairing_request_effective_status(1, 3999, 100, true, 4000, 34000, 30000, false) == 4,
+    )
+    testing::expect(
+        remote_pairing_request_effective_status(2, 5000, 100, true, 4000, 34000, 30000, false) == 1,
+    )
+
+    // 76-77. P-256 SPKI DER (Bug Fix #21) & label sanitize (Bug Fix #22)
+    var spki_der: [91]u8 = [
+        48,
+        89,
+        48,
+        19,
+        6,
+        7,
+        42,
+        134,
+        72,
+        206,
+        61,
+        2,
+        1,
+        6,
+        8,
+        42,
+        134,
+        72,
+        206,
+        61,
+        3,
+        1,
+        7,
+        3,
+        66,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+    ]
+    testing::expect(remote_pairing_validate_p256_spki_der(spki_der[0..<91]) == 0)
+    // P2-4: X = 0 with valid Y = sqrt(b) mod p (0 < Y < p) is accepted per SEC 1 §3.2.2.1!
+    spki_der[58] = 0
+    testing::expect(remote_pairing_validate_p256_spki_der(spki_der[0..<91]) == 0)
+    // P2-4: Y = 0 rejected (closes (0, 0) and any Y = 0 since NIST P-256 has odd order n)!
+    spki_der[90] = 0
+    testing::expect(remote_pairing_validate_p256_spki_der(spki_der[0..<91]) == 3)
+    spki_der[58] = 1
+    testing::expect(remote_pairing_validate_p256_spki_der(spki_der[0..<91]) == 3)
+    var lspan: [3]usize = [0, 0, 0]
+    testing::expect(
+        remote_pairing_sanitize_label_span("  iPhone 16  ".bytes(), mut lspan[0..<3])
+        && lspan[2] == 9,
+    )
+    // Bug Fix #22: control-wrapped spaces -> false (use default label!)
+    testing::expect(!remote_pairing_sanitize_label_span("\x01   \x02".bytes(), mut lspan[0..<3]))
+
+    // 78-81. QR URI (Bug Fix #23), QR version, GF(256), BCH bits
+    let valid_https_qr: []u8 = "https://mac.tailnet.ts.net:43443/pair#v=1&wid=0123456789abcdef0123456789abcdef&fp=0123456789abcdef".bytes()
+    testing::expect(remote_validate_pairing_qr_uri(valid_https_qr) == 0)
+    let bad_wid_qr: []u8 = "https://mac.tailnet.ts.net:43443/pair#v=1&wid=SECRET_TOKEN&fp=0123456789abcdef".bytes()
+    testing::expect(remote_validate_pairing_qr_uri(bad_wid_qr) == 6)
+    let valid_lan_qr: []u8 = "agentsquarters://pair#v=1&wid=0123456789abcdef0123456789abcdef&fp=0123456789abcdef&lan=192.168.1.42:43443&spki=sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".bytes()
+    testing::expect(remote_validate_pairing_qr_uri(valid_lan_qr) == 0)
+    var qspec: [7]usize = [0, 0, 0, 0, 0, 0, 0]
+    testing::expect(remote_qr_select_version(14, mut qspec[0..<7]) == 1 && qspec[0] == 21)
+    testing::expect(remote_qr_select_version(287, mut qspec[0..<7]) == 12 && qspec[0] == 65)
+    testing::expect(remote_qr_gf_mul(0x57, 0x83) == 0x31)
+    testing::expect(remote_qr_gf_mul(0x80, 0x02) == 0x1d)
+    var qbits: [2]u32 = [0, 0]
+    testing::expect(
+        remote_qr_format_and_version_bits(7, 0, mut qbits[0..<2])
+        && qbits[0] == 0x5412
+        && qbits[1] == 0x07c94,
+    )
+
+    // 82-88. Guards, keep-awake, rolling rotation (Bug Fixes #24 & #25)
+    testing::expect(remote_dpop_jti_decision(false, 0, 16) == 0)
+    testing::expect(remote_dpop_jti_decision(true, 0, 16) == 1)
+    testing::expect(remote_dpop_jti_decision(false, 16, 16) == 2)
+    testing::expect(remote_dpop_jti_is_expired(10, 200))
+    testing::expect(!remote_dpop_jti_is_expired(20, 200))
+    testing::expect(remote_sse_can_acquire(15, 3) == 0)
+    testing::expect(remote_sse_can_acquire(16, 0) == 1)
+    testing::expect(remote_sse_can_acquire(4, 4) == 2)
+    testing::expect(remote_keep_awake_wants_awake(0, 2, 1))
+    testing::expect(!remote_keep_awake_wants_awake(2, 2, 1))
+    var tms: [2]u64 = [0, 0]
+    testing::expect(
+        remote_session_verify_token_step(
+            true,
+            false,
+            false,
+            1,
+            1,
+            0,
+            0,
+            true,
+            1000,
+            5000,
+            9000,
+            2,
+            false,
+            0,
+            false,
+            0,
+            mut tms[0..<2],
+        )
+        == 3,
+    )
+    testing::expect(tms[0] == 9000 && tms[1] == 31000)
+    // Bug Fix #24: host_epoch == 0 rejected!
+    testing::expect(
+        remote_session_verify_token_step(
+            true,
+            false,
+            false,
+            0,
+            0,
+            0,
+            0,
+            true,
+            1000,
+            5000,
+            9000,
+            1,
+            false,
+            0,
+            false,
+            0,
+            mut tms[0..<2],
+        )
+        == 0,
+    )
+    // Bug Fix #25: staging hash equal to prev_token_hash rejected!
+    testing::expect(
+        remote_session_stage_pending_step(
+            true,
+            false,
+            false,
+            1,
+            1,
+            true,
+            10000,
+            50000,
+            90000,
+            true,
+            false,
+            true,
+            false,
+            false,
+            0,
+        )
+        == 3,
+    )
+    var nidle: [1]u64 = [0]
+    testing::expect(
+        remote_refresh_rotate_step(
+            true,
+            false,
+            true,
+            1,
+            1,
+            true,
+            1000,
+            5000,
+            9000,
+            mut nidle[0..<1],
+        )
+        == 2,
+    )
+
+    // 89-94. Transport IP, port combine, bind error
+    testing::expect(remote_is_tailscale_ipv4(100, 64, 0, 1))
+    testing::expect(!remote_is_tailscale_ipv4(100, 63, 0, 1))
+    testing::expect(remote_is_tailscale_ipv6(0xfd7a, 0x115c, 0xa1e0))
+    testing::expect(remote_validate_lan_bind_ipv4(0, 0, 0, 0, true) == 1)
+    testing::expect(remote_validate_lan_bind_ipv4(192, 168, 1, 10, false) == 0)
+    testing::expect(remote_validate_lan_bind_ipv6(0xfd00, 0, 0, 0, 0, 0, 0, 1, false) == 0)
+    var cport: [1]u32 = [0]
+    testing::expect(
+        remote_combine_origin_and_port("https://mac.ts.net".bytes(), 43443, mut cport[0..<1]) == 1
+        && cport[0] == 43443,
+    )
+    testing::expect(
+        remote_combine_origin_and_port("https://mac.ts.net:43443".bytes(), 8443, mut cport[0..<1])
+        == 3,
+    )
+    testing::expect(remote_classify_bind_error("Address already in use".bytes()) == 0)
+
+    // 95. X.509 DER SPKI extractor (Bug Fix #26 + P2-7: strict RFC 5280 TBS tags, SPKI > 2, sigAlg + sigVal)
+    // Minimal valid RFC 5280 DER Certificate:
+    //   SEQUENCE(22) {
+    //     TBS SEQUENCE(15) { serial(0x02), sig(0x30), issuer(0x30), val(0x30), subj(0x30), SPKI(0x30 0x02 0x05 0x00) },
+    //     signatureAlgorithm(0x30 0x00),
+    //     signatureValue(0x03 0x01 0x00)
+    //   }
+    let valid_der: [25]u8 = [
+        48,
+        22,
+        48,
+        15,
+        2,
+        1,
+        1,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        2,
+        5,
+        0,
+        48,
+        0,
+        3,
+        1,
+        0,
+        0,
+    ]
+    // First 24 bytes (exact, no trailing byte) vs 25 bytes (trailing garbage byte -> 3!)
+    var dspan: [2]usize = [0, 0]
+    testing::expect(remote_extract_x509_spki_span(valid_der[0..<24], mut dspan[0..<2]) == 0)
+    testing::expect(dspan[0] == 15 && dspan[1] == 4)
+    testing::expect(remote_extract_x509_spki_span(valid_der[0..<25], mut dspan[0..<2]) == 3)
+    // Non-minimal DER long-form length (`0x81 0x16` for len 22 < 128) rejected!
+    let bad_der: [25]u8 = [
+        48,
+        129,
+        22,
+        48,
+        15,
+        2,
+        1,
+        1,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        2,
+        5,
+        0,
+        48,
+        0,
+        3,
+        1,
+        0,
+    ]
+    testing::expect(remote_extract_x509_spki_span(bad_der[0..<25], mut dspan[0..<2]) == 1)
+    // P2-7: missing sigAlg/sigVal, wrong TBS serial tag, empty SPKI, trailing garbage inside outer SEQUENCE rejected!
+    let no_sig_der: [19]u8 = [48, 17, 48, 15, 2, 1, 1, 48, 0, 48, 0, 48, 0, 48, 0, 48, 2, 5, 0]
+    testing::expect(remote_extract_x509_spki_span(no_sig_der[0..<19], mut dspan[0..<2]) == 1)
+    let bad_serial_der: [24]u8 = [
+        48,
+        22,
+        48,
+        15,
+        48,
+        1,
+        1,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        2,
+        5,
+        0,
+        48,
+        0,
+        3,
+        1,
+        0,
+    ]
+    testing::expect(remote_extract_x509_spki_span(bad_serial_der[0..<24], mut dspan[0..<2]) == 2)
+    let empty_spki_der: [22]u8 = [
+        48,
+        20,
+        48,
+        13,
+        2,
+        1,
+        1,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        3,
+        1,
+        0,
+    ]
+    testing::expect(remote_extract_x509_spki_span(empty_spki_der[0..<22], mut dspan[0..<2]) == 2)
+    let inner_trail_der: [25]u8 = [
+        48,
+        23,
+        48,
+        15,
+        2,
+        1,
+        1,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        0,
+        48,
+        2,
+        5,
+        0,
+        48,
+        0,
+        3,
+        1,
+        0,
+        5,
+    ]
+    testing::expect(remote_extract_x509_spki_span(inner_trail_der[0..<25], mut dspan[0..<2]) == 3)
+
+    // 96-99. PEM (Bug Fix #27 + P2-5), LocalAPI HTTP (Bug Fix #28 + P2-6), Chunked (Bug Fix #29 + P2-8), NetWatch
+    var pcnt: [2]usize = [0, 0]
+    let good_pem: []u8 = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n".bytes()
+    testing::expect(
+        remote_validate_combined_pem(good_pem, mut pcnt[0..<2]) == 0
+        && pcnt[0] == 1
+        && pcnt[1] == 1,
+    )
+    let mismatch_pem: []u8 = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END PRIVATE KEY-----\n".bytes()
+    testing::expect(remote_validate_combined_pem(mismatch_pem, mut pcnt[0..<2]) == 2)
+    let unterm_pem: []u8 = "-----BEGIN CERTIFICATE-----\nAAAA\n".bytes()
+    testing::expect(remote_validate_combined_pem(unterm_pem, mut pcnt[0..<2]) == 4)
+    // P2-5: bad label endpoints/double space, non-CERTIFICATE block, bad base64 chars/padding rejected!
+    testing::expect(
+        remote_validate_combined_pem(
+            "-----BEGIN CERTIFICATE -----\nAAAA\n-----END CERTIFICATE -----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n".bytes(),
+            mut pcnt[0..<2],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_validate_combined_pem(
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE  KEY-----\nBBBB\n-----END PRIVATE  KEY-----\n".bytes(),
+            mut pcnt[0..<2],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_validate_combined_pem(
+            "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n".bytes(),
+            mut pcnt[0..<2],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_validate_combined_pem(
+            "-----BEGIN CERTIFICATE-----\nAA!A\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n".bytes(),
+            mut pcnt[0..<2],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_validate_combined_pem(
+            "-----BEGIN CERTIFICATE-----\nAA=A\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n".bytes(),
+            mut pcnt[0..<2],
+        )
+        == 3,
+    )
+
+    var hmeta: [2]usize = [0, 0]
+    testing::expect(
+        remote_parse_localapi_http_head(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".bytes(),
+                mut hmeta[0..<2],
+            )
+            == 0
+        && hmeta[1] == 1,
+    )
+    // Bug Fix #28: fake 200 in 500 reason phrase & "not-chunked" rejected/not-chunked!
+    testing::expect(
+        remote_parse_localapi_http_head(
+            "HTTP/1.1 500 Internal 200 Error\r\n\r\n".bytes(),
+            mut hmeta[0..<2],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_parse_localapi_http_head(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: not-chunked\r\n\r\nbody".bytes(),
+                mut hmeta[0..<2],
+            )
+            == 0
+        && hmeta[1] == 0,
+    )
+    // P2-6: bare LF, colonless header, OWS around field-name, and non-final `chunked, gzip` rejected!
+    testing::expect(
+        remote_parse_localapi_http_head(
+            "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\r\n\r\n".bytes(),
+            mut hmeta[0..<2],
+        )
+        == 2,
+    )
+    testing::expect(
+        remote_parse_localapi_http_head(
+            "HTTP/1.1 200 OK\r\nNoColonLine\r\n\r\n".bytes(),
+            mut hmeta[0..<2],
+        )
+        == 2,
+    )
+    testing::expect(
+        remote_parse_localapi_http_head(
+            "HTTP/1.1 200 OK\r\n Transfer-Encoding: chunked\r\n\r\n".bytes(),
+            mut hmeta[0..<2],
+        )
+        == 2,
+    )
+    testing::expect(
+        remote_parse_localapi_http_head(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n\r\n".bytes(),
+            mut hmeta[0..<2],
+        )
+        == 2,
+    )
+    testing::expect(
+        remote_parse_localapi_http_head(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n".bytes(),
+            mut hmeta[0..<2],
+        )
+        == 2,
+    )
+    testing::expect(
+        remote_parse_localapi_http_head(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".bytes(),
+                mut hmeta[0..<2],
+            )
+            == 0
+        && hmeta[1] == 1,
+    )
+
+    var clen: [1]usize = [0]
+    testing::expect(
+        remote_validate_chunked_body(
+                "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n".bytes(),
+                mut clen[0..<1],
+            )
+            == 0
+        && clen[0] == 9,
+    )
+    // Bug Fix #29 + P2-8: overflow hex, +5, missing final CRLF, bare OWS without `;`, bare `;` rejected!
+    testing::expect(
+        remote_validate_chunked_body("ffffffffffffffff\r\nxx\r\n0\r\n\r\n".bytes(), mut clen[0..<1])
+        == 3,
+    )
+    testing::expect(
+        remote_validate_chunked_body("+5\r\nhello\r\n0\r\n\r\n".bytes(), mut clen[0..<1]) == 2,
+    )
+    testing::expect(
+        remote_validate_chunked_body("5 \r\nhello\r\n0\r\n\r\n".bytes(), mut clen[0..<1]) == 2,
+    )
+    testing::expect(
+        remote_validate_chunked_body("5;\r\nhello\r\n0\r\n\r\n".bytes(), mut clen[0..<1]) == 2,
+    )
+    testing::expect(
+        remote_validate_chunked_body("5;ext=1\r\nhello\r\n0\r\n\r\n".bytes(), mut clen[0..<1]) == 0
+        && clen[0] == 5,
+    )
+    testing::expect(remote_validate_chunked_body("0\r\n".bytes(), mut clen[0..<1]) == 4)
+    testing::expect(remote_validate_chunked_body("0\r\nGARBAGE".bytes(), mut clen[0..<1]) == 4)
+
+    // P1-1, P1-2, P1-3, P2-8 additional Kova unit regressions
+    testing::expect(
+        !remote_check_public_auth_post_csrf(
+            false,
+            false,
+            "".bytes(),
+            "/v1/remote/pair/requests/id/redeem".bytes(),
+            true,
+            "a\x00b".bytes(),
+            false,
+            "".bytes(),
+        ),
+    )
+    testing::expect(
+        !remote_check_public_auth_post_csrf(
+            false,
+            false,
+            "".bytes(),
+            "/v1/remote/auth/refresh".bytes(),
+            false,
+            "".bytes(),
+            true,
+            "\r\na".bytes(),
+        ),
+    )
+    var p_ipv6: [1]u32 = [0]
+    testing::expect(
+        remote_validate_canonical_origin("https://[fd00:0:0:1::1]:43443".bytes(), mut p_ipv6[0..<1])
+        == 0,
+    )
+    testing::expect(
+        remote_validate_canonical_origin(
+            "https://[::ffff:192.168.1.1]:43443".bytes(),
+            mut p_ipv6[0..<1],
+        )
+        == 0,
+    )
+    testing::expect(
+        remote_validate_canonical_origin(
+            "https://[2001:db8:0:0:0:0:0:1]:43443".bytes(),
+            mut p_ipv6[0..<1],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_validate_canonical_origin(
+            "https://[fd00:0:0:0:1::1]:43443".bytes(),
+            mut p_ipv6[0..<1],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_validate_canonical_origin(
+            "https://[2001:db8:0:0:1::1]:43443".bytes(),
+            mut p_ipv6[0..<1],
+        )
+        == 3,
+    )
+    testing::expect(
+        remote_validate_canonical_origin(
+            "https://[::ffff:c0a8:101]:43443".bytes(),
+            mut p_ipv6[0..<1],
+        )
+        == 3,
+    )
+    var cspan2: [2]usize = [0, 0]
+    testing::expect(
+        remote_extract_cookie_span(
+            "=junk; __Host-aq-remote=ok".bytes(),
+            1,
+            false,
+            0,
+            mut cspan2[0..<2],
+        )
+        == 4,
+    )
+    var jsp: [5]usize = [0, 0, 0, 0, 0]
+    testing::expect(remote_validate_dpop_jwt_structure("a.b.c".bytes(), mut jsp[0..<5]) == 3)
+
+    testing::expect(
+        remote_detect_network_change(
+            true,
+            "HomeWiFi".bytes(),
+            true,
+            "CafeWiFi".bytes(),
+            false,
+            false,
+            true,
+        )
+        == 1,
+    )
+    testing::expect(
+        remote_detect_network_change(
+            true,
+            "HomeWiFi".bytes(),
+            true,
+            "HomeWiFi".bytes(),
+            false,
+            false,
+            false,
+        )
+        == 2,
+    )
+    testing::expect(
+        remote_detect_network_change(
+            true,
+            "HomeWiFi".bytes(),
+            true,
+            "HomeWiFi".bytes(),
+            false,
+            false,
+            true,
+        )
+        == 0,
+    )
+}

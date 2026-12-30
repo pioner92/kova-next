@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 24);
+    assert_eq!(EXPECTED_ABI_VERSION, 25);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3393,7 +3393,7 @@ fn batch18_abi_v21_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 24);
+    assert_eq!(EXPECTED_ABI_VERSION, 25);
 
     // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
 
@@ -3924,7 +3924,7 @@ fn batch19_abi_v22_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 24);
+    assert_eq!(EXPECTED_ABI_VERSION, 25);
 
     // ── Part A (1..9) ───────────────────────────────────────────────────────────────────────
 
@@ -4469,7 +4469,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 24);
+    assert_eq!(EXPECTED_ABI_VERSION, 25);
 
     // ── Part A: crates/profile/src/ (22 functions) ──────────────────────────────────────────
 
@@ -5165,7 +5165,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
 fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 24);
+    assert_eq!(abi_version(), 25);
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
 
     // ═════════════════════════════════════════════════════════════════════════════════
@@ -6421,4 +6421,1682 @@ fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
     assert_eq!(voice_gemini_cancelled_ids_next_len(127, false), 128);
     assert_eq!(voice_gemini_cancelled_ids_next_len(128, false), 128);
     assert_eq!(voice_gemini_cancelled_ids_next_len(50, true), 50);
+}
+
+#[test]
+fn batch22_engine_sdk_and_remote_abi_v25_parity_and_bug_fixes() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), 25);
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART A: crates/engine-sdk/src/ (22 exports, Bug Fixes #1..#5, #30)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // 1. sdk_validate_module_id
+    for ok in [&b"a"[..], b"remote", b"voice-gemini", b"mod_01", &[b'a'; 32]] {
+        assert_eq!(sdk_validate_module_id(ok), 0, "ok={ok:?}");
+    }
+    assert_eq!(sdk_validate_module_id(b""), 1);
+    assert_eq!(sdk_validate_module_id(&[b'a'; 33]), 2);
+    assert_eq!(sdk_validate_module_id(b"Browser"), 3);
+    assert_eq!(sdk_validate_module_id(b"1mod"), 3);
+    assert_eq!(sdk_validate_module_id(b"-mod"), 3);
+    assert_eq!(sdk_validate_module_id(b"mod:colon"), 4);
+    assert_eq!(sdk_validate_module_id(b"mod.dot"), 4);
+
+    // 2-3. sdk_validate_control_op & sdk_valid_control_frame_len
+    for ok in [&b"status"[..], b"pair.open", b"revoke-device", b"kill_all", &[b'z'; 64]] {
+        assert_eq!(sdk_validate_control_op(ok), 0, "op={ok:?}");
+    }
+    assert_eq!(sdk_validate_control_op(b""), 1);
+    assert_eq!(sdk_validate_control_op(&[b'z'; 65]), 2);
+    assert_eq!(sdk_validate_control_op(b"Status"), 3);
+    assert_eq!(sdk_validate_control_op(b"pair/open"), 4);
+    assert!(!sdk_valid_control_frame_len(0));
+    assert!(sdk_valid_control_frame_len(1));
+    assert!(sdk_valid_control_frame_len(262_144));
+    assert!(!sdk_valid_control_frame_len(262_145));
+
+    // 4. sdk_validate_module_secret_key (Bug Fix #1: RFC 3629 UTF-8 + Unicode ws/C1/bidi rejected)
+    assert!(sdk_validate_module_secret_key(b"host_ed25519_pkcs8"));
+    assert!(sdk_validate_module_secret_key("café_ok".as_bytes()));
+    assert!(!sdk_validate_module_secret_key(b""));
+    assert!(!sdk_validate_module_secret_key(b"a:b"));
+    assert!(!sdk_validate_module_secret_key(b"a b"));
+    assert!(!sdk_validate_module_secret_key(b"a\tb"));
+    assert!(!sdk_validate_module_secret_key(b"a\x00b"));
+    assert!(!sdk_validate_module_secret_key(b"a\xc2\xa0b")); // U+00A0 NBSP
+    assert!(!sdk_validate_module_secret_key(b"a\xc2\x85b")); // U+0085 NEL (C1)
+    assert!(!sdk_validate_module_secret_key(b"a\xe2\x80\xaeb")); // U+202E RLO bidi
+    assert!(!sdk_validate_module_secret_key(b"a\xe3\x80\x80b")); // U+3000 ideographic space
+    assert!(!sdk_validate_module_secret_key(b"bad\xffkey")); // invalid UTF-8
+    assert!(!sdk_validate_module_secret_key(&[b'k'; 257]));
+
+    // 5-7. CallerContext pure helpers
+    assert_eq!(sdk_caller_origin_tag(0), 0);
+    assert_eq!(sdk_caller_origin_tag(1), 1);
+    assert_eq!(sdk_caller_origin_tag(2), 1);
+    assert_eq!(sdk_caller_origin_tag(3), 255);
+    assert!(sdk_caller_allows_project(0, false));
+    assert!(!sdk_caller_allows_project(1, true));
+    assert!(sdk_caller_allows_project(2, true));
+    assert!(!sdk_caller_allows_project(2, false));
+    assert!(!sdk_caller_allows_project(3, true));
+    assert_eq!(sdk_caller_verified_auth_tag(0, 0), 0);
+    assert_eq!(sdk_caller_verified_auth_tag(0, 1), 1);
+    assert_eq!(sdk_caller_verified_auth_tag(2, 1), 1);
+    assert_eq!(sdk_caller_verified_auth_tag(1, 0), 255);
+    assert_eq!(sdk_caller_verified_auth_tag(0, 2), 255);
+
+    // 8-10. PolicySnapshot & CapabilityStatus
+    assert!(sdk_policy_snapshot_bounds_ok(0, 0));
+    assert!(sdk_policy_snapshot_bounds_ok(1024, 256));
+    assert!(!sdk_policy_snapshot_bounds_ok(1025, 256));
+    assert!(!sdk_policy_snapshot_bounds_ok(1024, 257));
+    assert_eq!(
+        sdk_policy_snapshot_intersect_flags(true, false, true, false, true, false),
+        Some([0, 1, 0])
+    );
+    assert_eq!(
+        sdk_policy_snapshot_intersect_flags(true, false, true, true, false, true),
+        Some([1, 0, 1])
+    );
+    assert_eq!(sdk_capability_status_flags(0), 2);
+    assert_eq!(sdk_capability_status_flags(1), 1);
+    assert_eq!(sdk_capability_status_flags(2), 0);
+    assert_eq!(sdk_capability_status_flags(3), 0);
+    assert_eq!(sdk_capability_status_flags(4), 255);
+
+    // 11-13. MCP server ident, module naming (Bug Fix #2), owner check
+    assert!(sdk_validate_mcp_server_ident(b"agentsquarters-browser-pw"));
+    assert!(!sdk_validate_mcp_server_ident(b""));
+    assert!(!sdk_validate_mcp_server_ident(b"agentsquarters:browser:pw"));
+    assert!(!sdk_validate_mcp_server_ident(&[b'a'; 129]));
+    assert!(sdk_validate_module_mcp_server_name(
+        b"browser",
+        b"agentsquarters-browser"
+    ));
+    assert!(sdk_validate_module_mcp_server_name(
+        b"browser",
+        b"agentsquarters-browser-pw"
+    ));
+    assert!(!sdk_validate_module_mcp_server_name(
+        b"browser",
+        b"agentsquarters-browser-"
+    ));
+    assert!(!sdk_validate_module_mcp_server_name(
+        b"browser",
+        b"agentsquarters-other-pw"
+    ));
+    // Bug Fix #2: empty or invalid module_id rejected!
+    assert!(!sdk_validate_module_mcp_server_name(b"", b"agentsquarters-"));
+    assert!(!sdk_validate_module_mcp_server_name(
+        b"",
+        b"agentsquarters--foo"
+    ));
+    assert!(!sdk_validate_module_mcp_server_name(
+        b"BadMod",
+        b"agentsquarters-BadMod-x"
+    ));
+    assert_eq!(
+        sdk_check_mcp_server_owner_name(0, b"", b"agentsquarters-browser"),
+        0
+    );
+    assert_eq!(
+        sdk_check_mcp_server_owner_name(1, b"browser", b"agentsquarters-browser-pw"),
+        0
+    );
+    assert_eq!(
+        sdk_check_mcp_server_owner_name(1, b"browser", b"github"),
+        1
+    );
+    assert_eq!(sdk_check_mcp_server_owner_name(2, b"", b"github"), 0);
+    assert_eq!(
+        sdk_check_mcp_server_owner_name(2, b"", b"AgentsQuarters-custom"),
+        3
+    );
+    assert_eq!(sdk_check_mcp_server_owner_name(2, b"", b"bad:name"), 2);
+    assert_eq!(sdk_check_mcp_server_owner_name(9, b"", b"github"), 255);
+
+    // 14-15. Route effective methods & WebSocket upgrade (Bug Fix #3)
+    assert_eq!(sdk_route_effective_methods_mask(0), 3); // GET -> GET|HEAD
+    assert_eq!(sdk_route_effective_methods_mask(6), 3); // WS -> GET|HEAD
+    assert_eq!(sdk_route_effective_methods_mask(1), 2); // HEAD
+    assert_eq!(sdk_route_effective_methods_mask(2), 4); // POST
+    assert_eq!(sdk_route_effective_methods_mask(3), 8); // PUT
+    assert_eq!(sdk_route_effective_methods_mask(4), 16); // PATCH
+    assert_eq!(sdk_route_effective_methods_mask(5), 32); // DELETE
+    assert_eq!(sdk_route_effective_methods_mask(7), 0);
+    assert!(sdk_is_websocket_upgrade_header(b"websocket"));
+    assert!(sdk_is_websocket_upgrade_header(b"h2c, \tWebSocket "));
+    assert!(!sdk_is_websocket_upgrade_header(b"h2c"));
+    assert!(!sdk_is_websocket_upgrade_header(b""));
+    // Bug Fix #3: rejects CRLF/NUL/NBSP header injection
+    assert!(!sdk_is_websocket_upgrade_header(
+        b"websocket\r\nX-Inject: 1"
+    ));
+    assert!(!sdk_is_websocket_upgrade_header(b"websocket\x00"));
+    assert!(!sdk_is_websocket_upgrade_header(b"\xc2\xa0websocket"));
+
+    // 16-17. V1 route template validator (Bug Fix #4) & pairwise conflict (Bug Fix #30)
+    assert_eq!(
+        sdk_validate_v1_route_path(b"/v1/projects/{id}/tasks/{task_id}"),
+        (0, [4, 2, 0])
+    );
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/files/{*rest}"), (0, [2, 1, 1]));
+    assert_eq!(sdk_validate_v1_route_path(b"/v2/status").0, 1);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/files/{*rest}/tail").0, 4);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/a/{id}/b/{id}").0, 6);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/a/{}").0, 3);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/a/{1bad}").0, 5);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/a/pre{id}").0, 3);
+    // Bug Fix #4: ?, #, \, ., .. and >256 bytes rejected
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/a?foo=1").0, 2);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/a#frag").0, 2);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/a\\b").0, 2);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/../secret").0, 2);
+    assert_eq!(sdk_validate_v1_route_path(b"/v1/./status").0, 2);
+    let long_route = format!("/v1/{}", "a".repeat(260));
+    assert_eq!(sdk_validate_v1_route_path(long_route.as_bytes()).0, 7);
+    // Pairwise conflicts including Bug Fix #30 (`{a}/sub1` vs `{b}/sub2` matchit conflict!)
+    assert_eq!(
+        sdk_v1_route_paths_conflict(b"/v1/items/{a}", false, 3, b"/v1/items/{b}", false, 3, false),
+        2
+    );
+    assert_eq!(
+        sdk_v1_route_paths_conflict(b"/v1/items/{a}", false, 0, b"/v1/items/{b}", false, 3, false),
+        1
+    );
+    assert_eq!(
+        sdk_v1_route_paths_conflict(b"/v1/items/{a}", false, 3, b"/v1/items/{b}", false, 3, true),
+        2
+    );
+    assert_eq!(
+        sdk_v1_route_paths_conflict(b"/v1/status", true, 3, b"/v1/status", false, 4, false),
+        3
+    );
+    assert_eq!(
+        sdk_v1_route_paths_conflict(
+            b"/v1/items/{a}/sub",
+            false,
+            3,
+            b"/v1/items/{b}/sub",
+            false,
+            4,
+            false
+        ),
+        4
+    );
+    assert_eq!(
+        sdk_v1_route_paths_conflict(
+            b"/v1/files/{id}",
+            false,
+            3,
+            b"/v1/files/{*rest}",
+            false,
+            3,
+            false
+        ),
+        5
+    );
+    // Bug Fix #30: matchit 0.8 shared-prefix differing param names caught cleanly!
+    assert_eq!(
+        sdk_v1_route_paths_conflict(
+            b"/v1/items/{a}/sub1",
+            false,
+            3,
+            b"/v1/items/{b}/sub2",
+            false,
+            3,
+            false
+        ),
+        5
+    );
+    assert_eq!(
+        sdk_v1_route_paths_conflict(
+            b"/v1/items/{id}/sub1",
+            false,
+            3,
+            b"/v1/items/{id}/sub2",
+            false,
+            3,
+            false
+        ),
+        0
+    );
+
+    // 18-22. Redaction liveness (Bug Fix #5) & scoped release
+    assert!(!sdk_redaction_needs_liveness_probe(
+        false, false, true, 1000, 1500, 1000
+    ));
+    assert!(sdk_redaction_needs_liveness_probe(
+        false, false, true, 1000, 2000, 1000
+    ));
+    // Bug Fix #5: retrograde clock (`now < last`) fails closed (returns true)
+    assert!(sdk_redaction_needs_liveness_probe(
+        false, false, true, 1000, 900, 1000
+    ));
+    assert!(sdk_redaction_needs_liveness_probe(
+        true, false, true, 1000, 1100, 1000
+    ));
+    assert_eq!(
+        sdk_redaction_finish_liveness(true, 5, true, 5, false, false),
+        0
+    );
+    assert_eq!(
+        sdk_redaction_finish_liveness(true, 5, true, 5, true, false),
+        1
+    );
+    assert_eq!(
+        sdk_redaction_finish_liveness(true, 5, true, 6, false, false),
+        2
+    );
+    assert!(sdk_redaction_rotate_clears_lock(true, 7, true, 7));
+    assert!(!sdk_redaction_rotate_clears_lock(true, 7, true, 8));
+    assert!(!sdk_redaction_rotate_clears_lock(false, 7, true, 7));
+    assert_eq!(sdk_scoped_frame_header_valid(b"\x00\x00\x00\x02hi"), 0);
+    assert_eq!(sdk_scoped_frame_header_valid(b"\x00\x00"), 1);
+    assert_eq!(sdk_scoped_frame_header_valid(b"\x01\x00\x00\x00"), 2);
+    assert_eq!(sdk_scoped_frame_header_valid(b"\x00\x00\x00\x03hi"), 3);
+    assert_eq!(sdk_scoped_frame_header_valid(b"\x00\x00\x00\x02\xff\xfe"), 4);
+    assert!(sdk_scoped_release_valid(
+        100, true, 90, 1000, 1, true, 1, 2, 2, false, false, 10, 500
+    ));
+    assert!(!sdk_scoped_release_valid(
+        80, true, 90, 1000, 1, true, 1, 2, 2, false, false, 10, 500
+    ));
+    assert!(!sdk_scoped_release_valid(
+        100, true, 90, 1000, 1, true, 1, 2, 2, true, false, 10, 500
+    ));
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART B: crates/remote/src/gates & model (25 exports, Bug Fixes #6..#10)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // 23. Lifecycle transitions
+    assert!(remote_can_transition_lifecycle(0, 1));
+    assert!(remote_can_transition_lifecycle(1, 2));
+    assert!(remote_can_transition_lifecycle(2, 3));
+    assert!(remote_can_transition_lifecycle(3, 2));
+    assert!(remote_can_transition_lifecycle(5, 0));
+    assert!(!remote_can_transition_lifecycle(0, 2));
+    assert!(!remote_can_transition_lifecycle(5, 2));
+    assert!(!remote_can_transition_lifecycle(4, 2));
+
+    // 24. Admission gate (Bug Fix #6: host_epoch == 0 rejected)
+    assert!(remote_admit_request(
+        2, 2, false, false, 0, false, 0, 0, 10, 0, 0, true, false, false, false
+    ));
+    assert!(remote_admit_request(
+        2, 5, true, true, 0, false, 1, 1, 10, 20, 30, true, true, false, false
+    ));
+    assert!(!remote_admit_request(
+        2, 5, true, true, 0, false, 0, 0, 10, 20, 30, true, true, false, false
+    )); // Bug Fix #6: epoch 0 rejected
+    assert!(!remote_admit_request(
+        2, 5, true, true, 2, false, 1, 1, 10, 20, 30, true, true, false, false
+    )); // invalid scope > 1 rejected
+    assert!(!remote_admit_request(
+        2, 5, true, true, 1, false, 1, 1, 10, 20, 30, true, true, false, false
+    )); // observer denied OwnerFull
+    assert!(remote_admit_request(
+        2, 6, true, true, 0, false, 1, 1, 10, 20, 30, true, true, true, true
+    ));
+    assert!(!remote_admit_request(
+        2, 6, true, true, 0, false, 1, 1, 10, 20, 30, true, true, true, false
+    ));
+
+    // 25. Pairing claim gate
+    assert_eq!(
+        remote_evaluate_pairing_claim(
+            1000, 120_000, 5000, 125_000, true, 4000, 100, true, true, false, true, true
+        ),
+        0
+    );
+    assert_eq!(
+        remote_evaluate_pairing_claim(
+            1000, 120_000, 5000, 125_000, true, 4000, 5001, true, true, false, true, true
+        ),
+        3
+    );
+    assert_eq!(
+        remote_evaluate_pairing_claim(
+            1000, 120_000, 3999, 125_000, true, 4000, 0, true, true, false, true, true
+        ),
+        2
+    );
+
+    // 26-31. Enum parsers
+    assert_eq!(remote_parse_scope(b"owner_full"), 0);
+    assert_eq!(remote_parse_scope(b"observer_readonly"), 1);
+    assert_eq!(remote_parse_scope(b"admin"), 255);
+    assert_eq!(remote_parse_client_kind(b"web_browser"), 0);
+    assert_eq!(remote_parse_client_kind(b"ios_native"), 1);
+    assert_eq!(remote_parse_client_kind(b"android"), 255);
+    assert_eq!(remote_parse_keep_awake_policy(b"work_only"), 0);
+    assert_eq!(
+        remote_parse_keep_awake_policy(b"while_remote_enabled_on_ac"),
+        1
+    );
+    assert_eq!(remote_parse_keep_awake_policy(b"always"), 255);
+    assert_eq!(remote_parse_transport_kind(b"tailscale_direct_tls"), 0);
+    assert_eq!(remote_parse_transport_kind(b"direct_lan_tls"), 1);
+    assert_eq!(remote_parse_transport_kind(b"tailscale_serve_fallback"), 2);
+    assert_eq!(remote_parse_transport_kind(b"e2ee_relay"), 3);
+    assert_eq!(remote_parse_transport_kind(b"unknown"), 255);
+    assert_eq!(remote_transport_default_priority(1), 10);
+    assert_eq!(remote_transport_default_priority(0), 20);
+    assert_eq!(remote_transport_default_priority(2), 30);
+    assert_eq!(remote_transport_default_priority(3), 40);
+    assert_eq!(remote_transport_default_priority(9), 255);
+    for (s, tag) in [
+        (&b"off"[..], 0u8),
+        (b"starting", 1),
+        (b"ready", 2),
+        (b"degraded", 3),
+        (b"stopping", 4),
+        (b"fault", 5),
+        (b"other", 255),
+    ] {
+        assert_eq!(remote_parse_transport_phase(s), tag);
+    }
+
+    // 32-33. Exhaustive 207-command 7-tier matrix parity check
+    let local_only_cmds = [
+        "engine.stop",
+        "engine.set_background",
+        "secret.set",
+        "secret.delete",
+        "toolkit.save",
+        "toolkit.delete",
+        "library.copy",
+        "project.new",
+        "project.create",
+        "project.restore",
+        "project.location",
+        "project.set_root",
+        "project.show_folder",
+        "workspace.attach",
+        "workspace.rebind",
+        "bug_report.file",
+        "bug_report.settle",
+        "bug_report.make_ticket",
+        "bug_report.delete",
+        "hub.reusable_agent.save",
+        "hub.reusable_agent.delete",
+        "client.listening",
+        "window.answer",
+        "settings.put_back",
+        "trigger.save",
+        "trigger.delete",
+        "trigger.forget",
+        "worktree.account_retained_original",
+        "worktree.ack_external_merge",
+        "worktree.set_integration_target",
+        "worktree.waive_dependency",
+        "worktree.confirm_quiescence",
+        "worktree.recover_corrupt_ledger",
+        "worktree.resolve_custody",
+        "worktree.resolve_setup_files",
+    ];
+    let self_cmds = ["client.heartbeat", "client.leaving"];
+    let step_up_cmds = [
+        "project.archive",
+        "backlog.task.delete",
+        "backlog.column.delete",
+        "dev_command.save",
+        "dev_command.update",
+        "dev_command.delete",
+        "dev_command.run",
+        "dev_command.stop",
+        "dev_command.allow_all",
+        "dev_command.pin",
+        "command_folder.change",
+        "command_folder.delete",
+        "command_proposal.answer",
+        "worktree.create",
+        "worktree.remove",
+        "worktree.set_keep",
+        "worktree.merge",
+        "worktree.prepare",
+        "worktree.use_as_it_is",
+        "worktree.stop_setup",
+        "tool_policy.set",
+        "attachment.set",
+        "attachment.remove",
+        "document.present",
+        "document.delete",
+        "trigger.toggle",
+        "trigger.run_now",
+    ];
+    let owner_full_cmds = [
+        "engine.ping",
+        "conversation.create",
+        "conversation.send",
+        "conversation.quota.answer",
+        "conversation.queue.cancel",
+        "conversation.queue.send_mail",
+        "conversation.queue.flush",
+        "execution.cancel",
+        "assistant.create",
+        "assistant.open",
+        "assistant.say",
+        "assistant.new_conversation",
+        "assistant.dismiss_offer",
+        "prepared_message.add",
+        "prepared_message.change",
+        "prepared_message.edit",
+        "prepared_message.time",
+        "prepared_message.move",
+        "prepared_message.remove",
+        "prepared_message.restore",
+        "prepared_message.take_back",
+        "prepared_message.send",
+        "message.send_again",
+        "session.change",
+        "session.cancel_change",
+        "session.release_queue",
+        "conversation.start_fresh",
+        "conversation.back_to_project",
+        "conversation.fork",
+        "conversation.undo_succession",
+        "decision.answer",
+        "task.delegate",
+        "delegation.update",
+        "mail.send",
+        "mail.extend_limit",
+        "open_space.mark_reviewed",
+        "open_space.agent_opened",
+        "open_space.set_parked",
+        "open_space.clear_runs",
+        "open_space.dispatch",
+        "open_space.dismiss_anomaly",
+        "backlog.column.apply_set",
+        "backlog.column.create",
+        "backlog.column.update",
+        "backlog.task.create",
+        "backlog.task.update",
+        "backlog.task.bring_back",
+        "backlog.task.move",
+        "backlog.task.start_next",
+        "backlog.epic.run",
+        "backlog.epic.stop",
+        "backlog.task.reorder",
+        "backlog.task.submit_review",
+        "backlog.task.review",
+        "backlog.link.add",
+        "backlog.link.remove",
+        "backlog.checklist.add",
+        "backlog.checklist.toggle",
+        "backlog.checklist.delete",
+        "backlog.comment.add",
+        "todo.create",
+        "todo.update",
+        "todo.delete",
+        "idea.create",
+        "idea.update",
+        "idea.delete",
+        "idea.promote",
+        "idea.return_tickets",
+        "note.save",
+        "note.update",
+        "note.archive",
+        "note.unarchive",
+        "note.delete",
+        "memory.save",
+        "memory.delete",
+        "lesson.submit",
+        "lesson.review",
+        "lesson.review_change",
+        "lesson.decide",
+        "prompt.save",
+        "prompt.update",
+        "prompt.delete",
+        "prompt.bring_back",
+        "skill.save",
+        "skill.update",
+        "skill.delete",
+        "skill.bring_back",
+        "agent.create",
+        "agent.ensure_coordinator",
+        "agent.make_coordinator",
+        "agent.duplicate",
+        "agent.configure",
+        "agent.update_profile",
+        "agent.change_role",
+        "agent.set_look",
+        "agent.close",
+        "agent.bring_back",
+        "agent.end_session",
+        "agent.resume_session",
+        "agent.set_pinned",
+        "agent.place",
+        "agent.rename",
+        "agent.restore",
+        "agent_group.create",
+        "agent_group.rename",
+        "agent_group.move",
+        "agent_group.delete",
+        "hub.reusable_agent.spawn",
+        "project.brief",
+        "project.set_brief",
+        "project.pause",
+        "project.resume",
+        "project.open_tab",
+        "project.close_tab",
+        "project.rename",
+        "project.set_icon",
+        "hub.zone.save",
+        "hub.zone.delete",
+        "hub.project_metadata.set",
+        "settings.set",
+        "role.create",
+        "role.update",
+        "role.replace",
+        "role.delete",
+        "role.restore",
+        "team.save",
+        "team.delete",
+        "team.run.start",
+        "team.run.accept_step",
+        "team.run.retry_step",
+        "team.run.cancel_branch",
+        "team.run.thaw_cycles",
+        "team.run.finalize",
+        "team.run.reopen",
+        "team.run.cancel",
+        "team.note.post",
+        "trigger.skip_occurrence",
+        "pull.inspect",
+        "pull.connect",
+        "pull.disconnect",
+        "pull.start",
+        "pull.stop",
+        "telemetry.set_quota_prefs",
+    ];
+    assert_eq!(
+        local_only_cmds.len() + self_cmds.len() + step_up_cmds.len() + owner_full_cmds.len(),
+        207
+    );
+    for c in local_only_cmds {
+        assert_eq!(remote_classify_command_explicit(c.as_bytes()), 1, "{c}");
+        assert_eq!(remote_classify_command(c.as_bytes()), 1, "{c}");
+    }
+    for c in self_cmds {
+        assert_eq!(remote_classify_command_explicit(c.as_bytes()), 3, "{c}");
+        assert_eq!(remote_classify_command(c.as_bytes()), 3, "{c}");
+    }
+    for c in step_up_cmds {
+        assert_eq!(remote_classify_command_explicit(c.as_bytes()), 6, "{c}");
+        assert_eq!(remote_classify_command(c.as_bytes()), 6, "{c}");
+    }
+    for c in owner_full_cmds {
+        assert_eq!(remote_classify_command_explicit(c.as_bytes()), 5, "{c}");
+        assert_eq!(remote_classify_command(c.as_bytes()), 5, "{c}");
+    }
+    assert_eq!(remote_classify_command_explicit(b"nonexistent.cmd"), 255);
+    assert_eq!(remote_classify_command(b"nonexistent.cmd"), 1);
+
+    // 34-35. Exhaustive route matrix + Bug Fix #7 (malformed braces rejected)
+    for (method, path, expected) in [
+        ("GET", "/mcp/control", 0u8),
+        ("POST", "/hooks/anything", 0),
+        ("GET", "/v1/local/remote", 0),
+        ("POST", "/v1/local/remote/enable", 0),
+        ("GET", "/v1/voice/status", 0),
+        ("HEAD", "/v1/voice/ws", 0),
+        ("POST", "/v1/auth/session", 0),
+        ("GET", "/v1/ops/secrets", 0),
+        ("GET", "/v1/ops/documents/{id}/web-pass", 0),
+        ("GET", "/v1/worktrees/{id}/setup-provenance", 0),
+        ("POST", "/v1/notices/{id}/claim", 1),
+        ("POST", "/v1/worker-sessions", 1),
+        ("POST", "/v1/worker-sessions/{id}", 1),
+        ("GET", "/v1/remote/auth/status", 2),
+        ("HEAD", "/v1/remote/pair/requests/{req_id}", 2),
+        ("POST", "/v1/remote/pair/requests", 2),
+        ("POST", "/v1/remote/pair/requests/{req_id}/redeem", 2),
+        ("POST", "/v1/remote/auth/refresh", 2),
+        ("POST", "/v1/remote/auth/logout", 3),
+        ("POST", "/v1/commands", 3),
+        ("GET", "/v1/remote/capabilities", 3),
+        ("POST", "/v1/commands/receipt", 5),
+        ("POST", "/v1/projects/{p}/message-files", 5),
+        ("POST", "/v1/assistant/message-files", 5),
+        ("POST", "/v1/projects/{p}/files/refresh", 5),
+        ("POST", "/v1/worker-sessions/drafts", 5),
+        ("POST", "/v1/telemetry/quotas/refresh", 5),
+        ("GET", "/v1/worktrees/{id}/setup-output", 5),
+        ("GET", "/v1/events", 4),
+        ("GET", "/v1/status", 4),
+        ("GET", "/v1/roles/{role_id}", 4),
+        ("HEAD", "/v1/projects/{p}/conversations/{c}/entries/{e}", 4),
+        ("GET", "/v1/projects/{p}/backlog/epics/{e}/run-preview", 4),
+        ("GET", "/v1/ops/documents/{doc_id}/file?download=1", 4),
+        ("GET", "/v1/worker-sessions/{id}", 4),
+    ] {
+        assert_eq!(
+            remote_classify_route_explicit(method.as_bytes(), path.as_bytes()),
+            expected,
+            "{method} {path}"
+        );
+        assert_eq!(
+            remote_classify_route(method.as_bytes(), path.as_bytes()),
+            expected,
+            "{method} {path}"
+        );
+    }
+    // Bug Fix #7: unclosed `{`, stray `}`, `/` inside `{...}`, partial braces, `//`, `#`, `\` rejected!
+    for bad_path in [
+        "/v1/roles/{unclosed/extra",
+        "/v1/roles/{a/b}",
+        "/v1/roles/pre{id}",
+        "/v1/roles/foo}bar",
+        "/v1/roles/{{id}}",
+        "/v1//status",
+        "/v1/status#frag",
+        "/v1/status\\bad",
+    ] {
+        assert_eq!(
+            remote_classify_route_explicit(b"GET", bad_path.as_bytes()),
+            255,
+            "bad={bad_path}"
+        );
+        assert_eq!(
+            remote_classify_route(b"GET", bad_path.as_bytes()),
+            0,
+            "bad={bad_path}"
+        );
+    }
+
+    // 36-42. Exhaustive 38 allowed settings + agent/decision/trigger/exposure guards
+    let allowed_settings = [
+        "provider",
+        "model",
+        "reasoning_effort",
+        "default_models",
+        "default_efforts",
+        "pinned_models",
+        "memory_enabled",
+        "memory_mode",
+        "skills_delivery",
+        "ask_user_enabled",
+        "delegation_answers",
+        "project_coordinator",
+        "skills_mode",
+        "agent_counters_from",
+        "chat_keep_place",
+        "chat_show_actions",
+        "chat_unfold_letters",
+        "assistant_enabled",
+        "assistant_tasks_to_one",
+        "assistant_tasks_to_all",
+        "notices.needs_you",
+        "notices.finished",
+        "notices.commands",
+        "notices.limits",
+        "notices.limits_at",
+        "notices.limits_by_window",
+        "notices.sound",
+        "notices.focus",
+        "notices.when",
+        "notices.quiet_hours",
+        "notices.questions_pass",
+        "tickets.auto_launch_limit",
+        "tickets.resume_after_unblock",
+        "tickets.merged_pr_lane",
+        "tickets.after_done",
+        "tickets.auto_cleanup_worktrees",
+        "tickets.new_tickets_use_worktree",
+        "tickets.new_tickets_auto_merge",
+    ];
+    assert_eq!(allowed_settings.len(), 38);
+    for k in allowed_settings {
+        assert!(remote_is_allowed_setting_key(k.as_bytes()), "{k}");
+    }
+    for priv_k in [
+        "env_vars",
+        "provider_env_vars",
+        "program_paths",
+        "permission_mode",
+        "default_permission_modes",
+        "tickets.worktree_setup_commands",
+        "restore_commands",
+        "chained_turns_limit",
+        "keep_awake",
+        "notices.without_windows",
+    ] {
+        assert!(!remote_is_allowed_setting_key(priv_k.as_bytes()), "{priv_k}");
+    }
+    for f in [
+        "env_vars",
+        "permission_mode",
+        "working_directories",
+        "starts_without_asking",
+        "gives_tasks_without_asking",
+    ] {
+        assert!(remote_is_forbidden_agent_profile_field(f.as_bytes()), "{f}");
+    }
+    assert!(!remote_is_forbidden_agent_profile_field(b"display_name"));
+    assert_eq!(remote_agent_command_guard_mode(b"agent.update_profile"), 2);
+    assert_eq!(remote_agent_command_guard_mode(b"agent.create"), 1);
+    assert_eq!(remote_agent_command_guard_mode(b"assistant.create"), 1);
+    assert_eq!(remote_agent_command_guard_mode(b"conversation.send"), 0);
+    assert!(remote_is_decision_answer_allowed(false, false, false, false));
+    assert!(!remote_is_decision_answer_allowed(true, true, false, false));
+    assert!(!remote_is_decision_answer_allowed(false, false, true, false));
+    assert!(!remote_is_decision_answer_allowed(false, false, false, true));
+    assert_eq!(
+        remote_classify_trigger_command(b"trigger.toggle", 0, true),
+        5
+    );
+    assert_eq!(
+        remote_classify_trigger_command(b"trigger.toggle", 0, false),
+        6
+    );
+    assert_eq!(
+        remote_classify_trigger_command(b"trigger.toggle", 1, true),
+        1
+    );
+    assert!(remote_is_trigger_op_allowed(
+        b"trigger.run_now",
+        0,
+        false,
+        true
+    ));
+    assert!(!remote_is_trigger_op_allowed(
+        b"trigger.run_now",
+        0,
+        false,
+        false
+    ));
+    assert!(!remote_is_trigger_op_allowed(
+        b"trigger.run_now",
+        1,
+        true,
+        true
+    ));
+    assert!(remote_is_route_allowed_for_exposure(1, 0, b"/v1/status"));
+    assert!(!remote_is_route_allowed_for_exposure(0, 0, b"/v1/status"));
+    assert!(!remote_is_route_allowed_for_exposure(1, 6, b"/v1/status"));
+
+    // 43-47. Canonical origin (Bug Fix #8), LAN authority, SPKI pin (Bug Fix #9), Profile (Bug Fix #10)
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://mac.tailnet.ts.net:43443"),
+        (0, 43443)
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://mac.tailnet.ts.net"),
+        (0, 443)
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://192.168.1.42:43443"),
+        (0, 43443)
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://[fd00:1234::42]:43443"),
+        (0, 43443)
+    );
+    // Bug Fix #8: RFC 1035 <=253 DNS, RFC 5952 no leading-zero IPv6, IPv4-mapped/compat/loopback rejected
+    let long_dns = format!("https://{}.example.com:443", "a.".repeat(125));
+    assert_ne!(remote_validate_canonical_origin(long_dns.as_bytes()).0, 0);
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://[fd00:0001::42]:43443").0,
+        3
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://[::ffff:127.0.0.1]:43443").0,
+        3
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://[::127.0.0.1]:43443").0,
+        3
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://[::0.0.0.1]:43443").0,
+        3
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://[::ffff:224.0.0.1]:43443").0,
+        3
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://127.0.0.1:43443").0,
+        3
+    );
+    assert_eq!(
+        remote_validate_canonical_origin(b"https://[FD00::1]:43443").0,
+        3
+    );
+    assert_eq!(
+        remote_validate_lan_authority(b"192.168.1.42:43443"),
+        (0, 43443)
+    );
+    assert_eq!(remote_validate_lan_authority(b"192.168.1.42").0, 2);
+
+    // Bug Fix #9: strict SPKI SHA-256 pin (44-char b64 padded, 43-char b64url canonical, or 64-char hex)
+    let valid_b64_32 = b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let valid_spki = b"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let valid_b64url_32 = b"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let valid_hex64 = b"sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(remote_validate_spki_pin(valid_spki));
+    assert!(remote_validate_spki_pin(valid_b64_32));
+    assert!(remote_validate_spki_pin(valid_b64url_32));
+    assert!(remote_validate_spki_pin(valid_hex64));
+    assert!(!remote_validate_spki_pin(
+        b"============================================"
+    )); // all-`=` rejected
+    assert!(!remote_validate_spki_pin(
+        b"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"
+    )); // non-canonical trailing bits / unpadded 44-char rejected
+    assert!(!remote_validate_spki_pin(
+        b"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    )); // wrong pad count rejected
+    assert!(!remote_validate_spki_pin(
+        b"sha256/AAAA+AAA_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    )); // mixed std+url alphabet rejected
+
+    // Bug Fix #10: HostConnectionProfile header
+    assert_eq!(
+        remote_validate_host_profile_header(b"host-123", valid_b64_32, 1, 1),
+        0
+    );
+    assert_eq!(
+        remote_validate_host_profile_header(b"host 123", valid_b64_32, 1, 1),
+        1
+    );
+    assert_eq!(
+        remote_validate_host_profile_header(b"host-123", b"not-b64", 1, 1),
+        2
+    );
+    assert_eq!(
+        remote_validate_host_profile_header(b"host-123", valid_b64_32, 0, 1),
+        3
+    );
+    assert_eq!(
+        remote_validate_host_profile_header(b"host-123", valid_b64_32, 1, 33),
+        4
+    );
+    assert_eq!(
+        remote_validate_route_advertisement(
+            1,
+            b"https://192.168.1.42:43443",
+            true,
+            valid_spki,
+            true,
+            b"_aq._tcp"
+        ),
+        0
+    );
+    assert_eq!(
+        remote_validate_route_advertisement(
+            1,
+            b"https://192.168.1.42:43443",
+            false,
+            b"",
+            true,
+            b"_aq._tcp"
+        ),
+        5
+    );
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART C: crates/remote/src/http/ (24 exports, Bug Fixes #11..#19)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // 48-50. Pairing SAS & IKM lens
+    assert!(remote_validate_pairing_sas_format(b"012345"));
+    assert!(!remote_validate_pairing_sas_format(b"12345"));
+    assert!(!remote_validate_pairing_sas_format(b"01234a"));
+    assert_eq!(remote_format_sas_code(0, 0, 0, 0, 0, 15, 66, 65), 1);
+    assert!(remote_validate_pairing_ikm_lens(32, 91));
+    assert!(!remote_validate_pairing_ikm_lens(32, 90));
+
+    // 51-53. Headers & transport header policy (Bug Fix #11)
+    assert!(remote_is_proxy_forwarding_header(b"X-Forwarded-For"));
+    assert!(remote_is_proxy_forwarding_header(b"Forwarded"));
+    assert!(!remote_is_proxy_forwarding_header(b"User-Agent"));
+    assert!(remote_is_singleton_security_header(b"Sec-Fetch-Site"));
+    assert!(remote_is_singleton_security_header(b"Authorization"));
+    assert!(!remote_is_singleton_security_header(b"Accept"));
+    let orig = b"https://mac.tailnet.ts.net:43443";
+    let host = b"mac.tailnet.ts.net:43443";
+    assert_eq!(
+        remote_validate_transport_header_policy(
+            false, false, false, false, false, true, b"DPoP tok123", true, false, true, host,
+            false, b"", false, b"", true, orig, orig
+        ),
+        0
+    );
+    // Bug Fix #11: empty/ws/ctrl token after `"DPoP "` rejected!
+    assert_eq!(
+        remote_validate_transport_header_policy(
+            false, false, false, false, false, true, b"DPoP ", true, false, true, host, false,
+            b"", false, b"", true, orig, orig
+        ),
+        5
+    );
+    assert_eq!(
+        remote_validate_transport_header_policy(
+            false, false, false, false, false, true, b"DPoP bad tok", true, false, true, host,
+            false, b"", false, b"", true, orig, orig
+        ),
+        5
+    );
+    // Mixing cookie + Authorization rejected!
+    assert_eq!(
+        remote_validate_transport_header_policy(
+            false, false, false, false, true, true, b"DPoP tok123", true, false, true, host,
+            false, b"", false, b"", true, orig, orig
+        ),
+        4
+    );
+
+    // 54. Cookie extractor (Bug Fix #12)
+    assert_eq!(
+        remote_extract_cookie_span(b"a=1; __Host-aq-remote=tok99", 1, false, 0),
+        (1, [22, 5])
+    );
+    assert_eq!(
+        remote_extract_cookie_span(b"__Host-aq-remote=a; __Host-aq-remote=b", 2, true, 0).0,
+        3
+    );
+    assert_eq!(
+        remote_extract_cookie_span(b"__Host-aq-remote=a", 2, false, 0).0,
+        2
+    );
+    // Bug Fix #12: empty target cookie -> 5, space/ctrl/quote/comma/backslash -> 4, malformed pair -> 4
+    assert_eq!(
+        remote_extract_cookie_span(b"__Host-aq-remote=", 1, false, 0).0,
+        5
+    );
+    assert_eq!(
+        remote_extract_cookie_span(b"__Host-aq-remote=bad tok", 1, false, 0).0,
+        4
+    );
+    assert_eq!(
+        remote_extract_cookie_span(b"notapair; __Host-aq-remote=ok", 1, false, 0).0,
+        4
+    );
+
+    // 55-57. Cookie CSRF & Sec-Fetch-Site (Bug Fixes #13 & #14: non-UTF-8 fails closed!)
+    assert!(remote_check_cookie_csrf(
+        true,
+        true,
+        orig,
+        true,
+        b"AgentsQuarters",
+        true,
+        true,
+        b"same-origin",
+        orig
+    ));
+    assert!(!remote_check_cookie_csrf(
+        true,
+        true,
+        orig,
+        true,
+        b"AgentsQuarters",
+        true,
+        false, // Bug Fix #13: present non-UTF-8 Sec-Fetch-Site MUST fail closed!
+        b"",
+        orig
+    ));
+    assert!(remote_check_sec_fetch_site(true, true, true, b"same-origin"));
+    assert!(!remote_check_sec_fetch_site(false, true, false, b"")); // Bug Fix #14!
+    assert!(!remote_check_sec_fetch_site(false, true, true, b"cross-site"));
+    assert!(remote_check_public_auth_post_csrf(
+        false,
+        false,
+        b"ios_native",
+        b"/v1/remote/pair/requests",
+        false,
+        b"",
+        false,
+        b""
+    ));
+
+    // 58-60. CSP profile (Bug Fix #15), no-store, frame-ancestors (Bug Fix #16)
+    assert_eq!(
+        remote_classify_csp_profile(true, b"/v1/ops/documents/doc1/file"),
+        1
+    );
+    assert_eq!(
+        remote_classify_csp_profile(true, b"/v1/assistant/message-files/f1"),
+        2
+    );
+    assert_eq!(
+        remote_classify_csp_profile(true, b"/v1/projects/p1/message-files/f1"),
+        2
+    );
+    // Bug Fix #15: empty ID / nested slash MUST stay Profile A (0), never downgrade to B/C!
+    assert_eq!(
+        remote_classify_csp_profile(true, b"/v1/ops/documents//file"),
+        0
+    );
+    assert_eq!(
+        remote_classify_csp_profile(true, b"/v1/ops/documents/a/b/file"),
+        0
+    );
+    assert_eq!(
+        remote_classify_csp_profile(true, b"/v1/projects/p1/message-files/"),
+        0
+    );
+    assert!(remote_path_requires_no_store(b"/v1/status"));
+    assert!(!remote_path_requires_no_store(b"/assets/app.js"));
+    assert!(remote_csp_has_frame_ancestors(
+        b"default-src 'self'; frame-ancestors 'none'"
+    ));
+    // Bug Fix #16: directive-name matching prevents substring spoof
+    assert!(!remote_csp_has_frame_ancestors(
+        b"default-src 'self'; report-uri /frame-ancestors"
+    ));
+    assert!(!remote_csp_has_frame_ancestors(b"x-frame-ancestors 'none'"));
+
+    // 61-63. DPoP JWS, claims (Bug Fix #17), htu
+    assert_eq!(
+        remote_validate_dpop_jwt_structure(b"abc.def.ghi"),
+        (0, [3, 4, 3, 8, 3])
+    );
+    assert_ne!(remote_validate_dpop_jwt_structure(b"abc.def").0, 0);
+    assert_eq!(
+        remote_validate_dpop_claims(
+            b"dpop+jwt", b"ES256", b"EC", b"P-256", 32, 32, 64, b"POST", b"POST", 1000, 1030,
+            b"jti-1"
+        ),
+        0
+    );
+    // Bug Fix #17: whitespace/control jti rejected!
+    assert_eq!(
+        remote_validate_dpop_claims(
+            b"dpop+jwt", b"ES256", b"EC", b"P-256", 32, 32, 64, b"POST", b"POST", 1000, 1030,
+            b"   "
+        ),
+        6
+    );
+    assert_eq!(
+        remote_validate_dpop_claims(
+            b"dpop+jwt", b"ES256", b"EC", b"P-256", 32, 32, 64, b"POST", b"POST", 1000, 1030,
+            b"bad\njti"
+        ),
+        6
+    );
+    assert!(remote_dpop_htu_matches(
+        b"https://mac.ts.net/v1/commands",
+        b"https://mac.ts.net",
+        b"/v1/commands?x=1#y"
+    ));
+
+    // 64-71. Step-up (Bug Fix #18), SHA-256, SSE, redact, enable CT (Bug Fix #19)
+    assert_eq!(remote_step_up_bind_key_tag(b"worktree.merge"), 6);
+    assert!(remote_step_up_verify_version(
+        b"project.archive",
+        false,
+        0,
+        0,
+        3,
+        b"",
+        false,
+        b"",
+        3
+    ));
+    // Bug Fix #18: host_epoch == 0 and non-canonical "03" / "+3" string epoch rejected!
+    assert!(!remote_step_up_verify_version(
+        b"project.archive",
+        false,
+        0,
+        0,
+        0,
+        b"",
+        false,
+        b"",
+        0
+    ));
+    assert!(!remote_step_up_verify_version(
+        b"project.archive",
+        false,
+        0,
+        1,
+        0,
+        b"03",
+        false,
+        b"",
+        3
+    ));
+    assert!(!remote_step_up_verify_version(
+        b"project.archive",
+        false,
+        0,
+        1,
+        0,
+        b"+3",
+        false,
+        b"",
+        3
+    ));
+    assert!(remote_validate_sha256_hex_64(
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ));
+    assert!(!remote_validate_sha256_hex_64(b"short"));
+    assert!(!remote_sse_should_forward(
+        b"window.open_requested",
+        0,
+        true,
+        false,
+        b"",
+        false,
+        b""
+    ));
+    assert!(remote_sse_should_forward(
+        b"command_proposal.requested",
+        0,
+        true,
+        false,
+        b"",
+        false,
+        b""
+    ));
+    assert!(!remote_sse_should_forward(
+        b"command_proposal.requested",
+        1,
+        true,
+        false,
+        b"",
+        false,
+        b""
+    ));
+    assert!(remote_redact_is_exempt_pubkey_field(b"spki_pin_sha256"));
+    assert!(!remote_redact_is_exempt_pubkey_field(b"api_key"));
+    assert!(remote_redact_is_absolute_host_path(b"C:\\secret\\file.txt"));
+    assert!(remote_redact_is_absolute_host_path(b"/etc/passwd"));
+    assert!(!remote_redact_is_absolute_host_path(b"relative/path"));
+    assert_eq!(remote_compact_truncate_prefix_len(b"hello"), 5);
+    let long_utf8 = "é".repeat(500);
+    assert_eq!(
+        remote_compact_truncate_prefix_len(long_utf8.as_bytes()),
+        256 * 2
+    );
+    // Bug Fix #19: strict RFC 9110 JSON Content-Type
+    assert_eq!(
+        remote_enable_validate_field_and_content_type(
+            b"transport",
+            true,
+            b"application/json; charset=utf-8"
+        ),
+        0
+    );
+    assert_eq!(
+        remote_enable_validate_field_and_content_type(
+            b"transport",
+            true,
+            b"application/problem+json"
+        ),
+        0
+    );
+    assert_eq!(
+        remote_enable_validate_field_and_content_type(b"transport", true, b"foo+json"),
+        1
+    );
+    assert_eq!(
+        remote_enable_validate_field_and_content_type(b"transport", true, b"+json"),
+        1
+    );
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // PART D: crates/remote/src/manager, store, transport (28 exports, Bug Fixes #20..#29)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // 72-75. Pairing clock jump, charge, effective status (Bug Fix #20)
+    assert_eq!(remote_pairing_clock_jump_ms(1000, 3000, 1900), 100);
+    assert!(!remote_pairing_window_expired(
+        1000, 121_000, 120_000, 2000, 1000
+    ));
+    assert!(remote_pairing_window_expired(
+        1000, 121_000, 120_000, 10_000, 1000
+    ));
+    assert_eq!(remote_pairing_charge_attempt(0, 0, false, 0), (0, [1, 1, 0]));
+    assert_eq!(
+        remote_pairing_charge_attempt(10, 1, true, 1),
+        (1, [10, 1, 1])
+    );
+    // Bug Fix #20: backward wall clock before approved_at -> Expired (4)
+    assert_eq!(
+        remote_pairing_request_effective_status(1, 3999, 100, true, 4000, 34_000, 30_000, false),
+        4
+    );
+    assert_eq!(
+        remote_pairing_request_effective_status(2, 5000, 100, true, 4000, 34_000, 30_000, false),
+        1
+    );
+
+    // 76-77. P-256 SPKI DER (Bug Fix #21 + P2-4: 0 <= X < p, 0 < Y < p) & label sanitize (Bug Fix #22)
+    let mut spki_der = [0u8; 91];
+    let prefix26: [u8; 26] = [
+        48, 89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 3,
+        66, 0,
+    ];
+    spki_der[..26].copy_from_slice(&prefix26);
+    spki_der[26] = 0x04;
+    spki_der[58] = 1; // X = 1
+    spki_der[90] = 2; // Y = 2
+    assert_eq!(remote_pairing_validate_p256_spki_der(&spki_der), 0);
+    // P2-4: valid SEC 1 §3.2.2.1 curve point with X = 0, Y = sqrt(b) mod p accepted!
+    spki_der[27..59].fill(0);
+    let y_sqrt_b: [u8; 32] = [
+        0x66, 0x48, 0x5c, 0x78, 0x0e, 0x2f, 0x83, 0xd7, 0x24, 0x33, 0xbd, 0x5d, 0x84, 0xa0, 0x6b,
+        0xb6, 0x54, 0x1c, 0x2a, 0xf3, 0x1d, 0xae, 0x87, 0x17, 0x28, 0xbf, 0x85, 0x6a, 0x17, 0x4f,
+        0x93, 0xf4,
+    ];
+    spki_der[59..91].copy_from_slice(&y_sqrt_b);
+    assert_eq!(remote_pairing_validate_p256_spki_der(&spki_der), 0);
+    // P2-4: (X = 0, Y = 0) and (X = 1, Y = 0) rejected!
+    spki_der[59..91].fill(0);
+    assert_eq!(remote_pairing_validate_p256_spki_der(&spki_der), 3);
+    spki_der[58] = 1;
+    assert_eq!(remote_pairing_validate_p256_spki_der(&spki_der), 3);
+    spki_der[90] = 2;
+    // X = p (NIST P-256 prime) -> rejected!
+    let p256_p: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff,
+    ];
+    spki_der[27..59].copy_from_slice(&p256_p);
+    assert_eq!(remote_pairing_validate_p256_spki_der(&spki_der), 3);
+    spki_der[58] = 0xfe; // X = p - 1 -> valid field element!
+    assert_eq!(remote_pairing_validate_p256_spki_der(&spki_der), 0);
+    spki_der[59..91].copy_from_slice(&p256_p); // Y = p -> rejected!
+    assert_eq!(remote_pairing_validate_p256_spki_der(&spki_der), 3);
+
+    assert_eq!(
+        remote_pairing_sanitize_label_span(b"  iPhone 16  "),
+        Some([2, 11, 9])
+    );
+    // Bug Fix #22: control-wrapped spaces -> None (use default label!)
+    assert_eq!(
+        remote_pairing_sanitize_label_span(b"\x01   \x02"),
+        None
+    );
+
+    // 78-81. QR URI (Bug Fix #23), QR version, GF(256), BCH bits
+    assert_eq!(
+        remote_validate_pairing_qr_uri(
+            b"https://mac.tailnet.ts.net:43443/pair#v=1&wid=0123456789abcdef0123456789abcdef&fp=0123456789abcdef"
+        ),
+        0
+    );
+    assert_eq!(
+        remote_validate_pairing_qr_uri(
+            b"https://mac.tailnet.ts.net:43443/pair#v=1&wid=SECRET_TOKEN&fp=0123456789abcdef"
+        ),
+        6
+    );
+    assert_eq!(
+        remote_validate_pairing_qr_uri(
+            b"agentsquarters://pair#v=1&wid=0123456789abcdef0123456789abcdef&fp=0123456789abcdef&lan=192.168.1.42:43443&spki=sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ),
+        0
+    );
+    let (qv1, qs1) = remote_qr_select_version(14);
+    assert_eq!(qv1, 1);
+    assert_eq!(qs1[0], 21);
+    let (qv12, qs12) = remote_qr_select_version(287);
+    assert_eq!(qv12, 12);
+    assert_eq!(qs12[0], 65);
+    assert_eq!(remote_qr_select_version(288).0, 0);
+    assert_eq!(remote_qr_gf_mul(0x57, 0x83), 0x31);
+    assert_eq!(remote_qr_gf_mul(0x80, 0x02), 0x1d);
+    assert_eq!(
+        remote_qr_format_and_version_bits(7, 0),
+        Some([0x5412, 0x07c94])
+    );
+    assert_eq!(remote_qr_format_and_version_bits(1, 0), Some([0x5412, 0]));
+    assert_eq!(remote_qr_format_and_version_bits(13, 0), None);
+
+    // 82-88. Guards, keep-awake, rolling rotation (Bug Fixes #24 & #25)
+    assert_eq!(remote_dpop_jti_decision(false, 0, 16), 0);
+    assert_eq!(remote_dpop_jti_decision(true, 0, 16), 1);
+    assert_eq!(remote_dpop_jti_decision(false, 16, 16), 2);
+    assert!(remote_dpop_jti_is_expired(10, 200));
+    assert!(!remote_dpop_jti_is_expired(20, 200));
+    assert_eq!(remote_sse_can_acquire(15, 3), 0);
+    assert_eq!(remote_sse_can_acquire(16, 0), 1);
+    assert_eq!(remote_sse_can_acquire(4, 4), 2);
+    assert!(remote_keep_awake_wants_awake(0, 2, 1));
+    assert!(!remote_keep_awake_wants_awake(2, 2, 1));
+
+    assert_eq!(
+        remote_session_verify_token_step(
+            true, false, false, 1, 1, 0, 0, true, 1000, 5000, 9000, 2, false, 0, false, 0
+        ),
+        (3, [9000, 31_000])
+    );
+    // Bug Fix #24: host_epoch == 0 rejected!
+    assert_eq!(
+        remote_session_verify_token_step(
+            true, false, false, 0, 0, 0, 0, true, 1000, 5000, 9000, 1, false, 0, false, 0
+        )
+        .0,
+        0
+    );
+    // Bug Fix #25: staging hash equal to prev_token_hash or pending_token_hash rejected!
+    assert_eq!(
+        remote_session_stage_pending_step(
+            true, false, false, 1, 1, true, 10_000, 50_000, 90_000, true, false, true, false,
+            false, 0
+        ),
+        3
+    );
+    assert_eq!(
+        remote_session_stage_pending_step(
+            true, false, false, 1, 1, true, 10_000, 50_000, 90_000, true, false, false, true,
+            false, 0
+        ),
+        3
+    );
+    assert_eq!(
+        remote_refresh_rotate_step(true, false, true, 1, 1, true, 1000, 5000, 9000).0,
+        2
+    );
+
+    // 89-94. Transport IP, port combine, bind error
+    assert!(remote_is_tailscale_ipv4(100, 64, 0, 1));
+    assert!(!remote_is_tailscale_ipv4(100, 63, 0, 1));
+    assert!(remote_is_tailscale_ipv6(0xfd7a, 0x115c, 0xa1e0));
+    assert!(!remote_is_tailscale_ipv6(0xfd7a, 0x115c, 0x0000));
+    assert_eq!(remote_validate_lan_bind_ipv4(0, 0, 0, 0, true), 1);
+    assert_eq!(remote_validate_lan_bind_ipv4(192, 168, 1, 10, false), 0);
+    assert_eq!(
+        remote_validate_lan_bind_ipv6(0xfd00, 0, 0, 0, 0, 0, 0, 1, false),
+        0
+    );
+    assert_eq!(
+        remote_combine_origin_and_port(b"https://mac.ts.net", 43443),
+        (1, 43443)
+    );
+    assert_eq!(
+        remote_combine_origin_and_port(b"https://mac.ts.net:43443", 8443).0,
+        3
+    );
+    assert_eq!(remote_classify_bind_error(b"Address already in use"), 0);
+    assert_eq!(remote_classify_bind_error(b"Permission denied"), 1);
+    assert_eq!(
+        remote_classify_bind_error(b"Cannot assign requested address"),
+        2
+    );
+    assert_eq!(remote_classify_bind_error(b"unexpected failure"), 3);
+
+    // 95. X.509 DER SPKI extractor (Bug Fix #26 + P2-7: strict RFC 5280 TBS tags, SPKI > 2, sigAlg + sigVal)
+    let valid_der: [u8; 25] = [
+        48, 22, 48, 15, 2, 1, 1, 48, 0, 48, 0, 48, 0, 48, 0, 48, 2, 5, 0, 48, 0, 3, 1, 0, 0,
+    ];
+    assert_eq!(remote_extract_x509_spki_span(&valid_der[..24]), (0, [15, 4]));
+    assert_eq!(remote_extract_x509_spki_span(&valid_der).0, 3); // trailing byte after outer SEQUENCE rejected!
+    let bad_der: [u8; 25] = [
+        48, 129, 22, 48, 15, 2, 1, 1, 48, 0, 48, 0, 48, 0, 48, 0, 48, 2, 5, 0, 48, 0, 3, 1, 0,
+    ];
+    assert_eq!(remote_extract_x509_spki_span(&bad_der).0, 1); // non-minimal DER len rejected!
+    // P2-7 regressions: missing sigAlg/sigVal, wrong serial tag, empty SPKI, trailing byte inside outer SEQUENCE
+    let no_sig_der: [u8; 19] = [
+        48, 17, 48, 15, 2, 1, 1, 48, 0, 48, 0, 48, 0, 48, 0, 48, 2, 5, 0,
+    ];
+    assert_eq!(remote_extract_x509_spki_span(&no_sig_der).0, 1);
+    let bad_serial_der: [u8; 24] = [
+        48, 22, 48, 15, 48, 1, 1, 48, 0, 48, 0, 48, 0, 48, 0, 48, 2, 5, 0, 48, 0, 3, 1, 0,
+    ];
+    assert_eq!(remote_extract_x509_spki_span(&bad_serial_der).0, 2);
+    let empty_spki_der: [u8; 22] = [
+        48, 20, 48, 13, 2, 1, 1, 48, 0, 48, 0, 48, 0, 48, 0, 48, 0, 48, 0, 3, 1, 0,
+    ];
+    assert_eq!(remote_extract_x509_spki_span(&empty_spki_der).0, 2);
+    let inner_trail_der: [u8; 25] = [
+        48, 23, 48, 15, 2, 1, 1, 48, 0, 48, 0, 48, 0, 48, 0, 48, 2, 5, 0, 48, 0, 3, 1, 0, 5,
+    ];
+    assert_eq!(remote_extract_x509_spki_span(&inner_trail_der).0, 3);
+
+    // 96-99. PEM (Bug Fix #27 + P2-5), LocalAPI HTTP (Bug Fix #28 + P2-6), Chunked (Bug Fix #29 + P2-8), NetWatch
+    let good_pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n";
+    assert_eq!(remote_validate_combined_pem(good_pem), (0, [1, 1]));
+    let padded_pem = b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n-----BEGIN EC PRIVATE KEY-----\nAAA=\n-----END EC PRIVATE KEY-----\n";
+    assert_eq!(remote_validate_combined_pem(padded_pem), (0, [1, 1]));
+    let mismatch_pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END PRIVATE KEY-----\n";
+    assert_eq!(remote_validate_combined_pem(mismatch_pem).0, 2);
+    let unterm_pem = b"-----BEGIN CERTIFICATE-----\nAAAA\n";
+    assert_eq!(remote_validate_combined_pem(unterm_pem).0, 4);
+    // P2-5 regressions: label start/end, double space, non-CERTIFICATE label, bad base64 body/padding
+    for bad_pem in [
+        &b"-----BEGIN -CERTIFICATE-----\nAAAA\n-----END -CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n"[..],
+        b"-----BEGIN CERTIFICATE -----\nAAAA\n-----END CERTIFICATE -----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE  KEY-----\nBBBB\n-----END PRIVATE  KEY-----\n",
+        b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+        b"-----BEGIN CERTIFICATE-----\nAA!A\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+        b"-----BEGIN CERTIFICATE-----\nAA=A\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+        b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+    ] {
+        assert_ne!(remote_validate_combined_pem(bad_pem).0, 0, "bad_pem={bad_pem:?}");
+    }
+
+    assert_eq!(
+        remote_parse_localapi_http_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ),
+        (0, [47, 1])
+    );
+    assert_eq!(
+        remote_parse_localapi_http_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+        ),
+        (0, [53, 1])
+    );
+    // Bug Fix #28: fake 200 in 500 reason phrase rejected; "not-chunked" is NOT chunked!
+    assert_eq!(
+        remote_parse_localapi_http_head(b"HTTP/1.1 500 Internal 200 Error\r\n\r\n").0,
+        3
+    );
+    assert_eq!(
+        remote_parse_localapi_http_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: not-chunked\r\n\r\nbody"
+        ),
+        (0, [51, 0])
+    );
+    // P2-6 regressions: bare LF/CR, colonless line, OWS around field-name, non-final `chunked, gzip`, duplicate TE after chunked
+    for bad_head in [
+        &b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nX-A: 1\nX-B: 2\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nNoColonHeaderLine\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n Transfer-Encoding: chunked\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+    ] {
+        assert_eq!(
+            remote_parse_localapi_http_head(bad_head).0,
+            2,
+            "bad_head={bad_head:?}"
+        );
+    }
+
+    assert_eq!(
+        remote_validate_chunked_body(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),
+        (0, 9)
+    );
+    assert_eq!(
+        remote_validate_chunked_body(b"5;ext=1\r\nhello\r\n0\r\n\r\n"),
+        (0, 5)
+    );
+    // Bug Fix #29 + P2-8: overflow hex, `+5`, bare OWS without `;`, bare `;`, missing final CRLF, garbage trailer all rejected!
+    assert_eq!(
+        remote_validate_chunked_body(b"ffffffffffffffff\r\nxx\r\n0\r\n\r\n").0,
+        3
+    );
+    assert_eq!(remote_validate_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n").0, 2);
+    assert_eq!(remote_validate_chunked_body(b"5 \r\nhello\r\n0\r\n\r\n").0, 2);
+    assert_eq!(remote_validate_chunked_body(b"5;\r\nhello\r\n0\r\n\r\n").0, 2);
+    assert_eq!(remote_validate_chunked_body(b"5; \r\nhello\r\n0\r\n\r\n").0, 2);
+    assert_eq!(remote_validate_chunked_body(b"0\r\n").0, 4);
+    assert_eq!(remote_validate_chunked_body(b"0\r\nGARBAGE").0, 4);
+
+    assert_eq!(
+        remote_detect_network_change(true, b"HomeWiFi", true, b"CafeWiFi", false, false, true),
+        1
+    );
+    assert_eq!(
+        remote_detect_network_change(true, b"HomeWiFi", true, b"HomeWiFi", false, false, false),
+        2
+    );
+    assert_eq!(
+        remote_detect_network_change(true, b"HomeWiFi", true, b"HomeWiFi", false, false, true),
+        0
+    );
+
+    // ═════════════════════════════════════════════════════════════════════════════════
+    // ADVERSARIAL REVIEW REGRESSIONS (P1-1, P1-2, P1-3, P2-8)
+    // ═════════════════════════════════════════════════════════════════════════════════
+
+    // P1-1: `remote_check_public_auth_post_csrf` scans full slice & rejects non-ASCII / ctrl
+    for bad_hdr in [&b"\xff"[..], b"\xc2\xa0", b"a\x00b", b"\r\na", b"ok\xff", b"   "] {
+        assert!(
+            !remote_check_public_auth_post_csrf(
+                false,
+                false,
+                b"",
+                b"/v1/remote/pair/requests/id/redeem",
+                true,
+                bad_hdr,
+                false,
+                b""
+            ),
+            "pairing_secret={bad_hdr:?}"
+        );
+        assert!(
+            !remote_check_public_auth_post_csrf(
+                false,
+                false,
+                b"",
+                b"/v1/remote/auth/refresh",
+                false,
+                b"",
+                true,
+                bad_hdr
+            ),
+            "dpop={bad_hdr:?}"
+        );
+    }
+    assert!(remote_check_public_auth_post_csrf(
+        false,
+        false,
+        b"",
+        b"/v1/remote/pair/requests/id/redeem",
+        true,
+        b"  secret_tok_1  ",
+        false,
+        b""
+    ));
+    assert!(remote_check_public_auth_post_csrf(
+        false,
+        false,
+        b"",
+        b"/v1/remote/auth/refresh",
+        false,
+        b"",
+        true,
+        b"aa.bb.cc"
+    ));
+
+    // P1-2: strict RFC 5952 §4.2 & §5 canonical IPv6
+    for good_v6 in [
+        "https://[fd00::1]:43443",
+        "https://[2001:db8::1]:43443",
+        "https://[fd00:0:0:1::1]:43443",
+        "https://[::ffff:192.168.1.1]:43443",
+        "https://[1:2:3:4:5:6:7:8]:43443",
+        "https://[1:0:2:0:3:0:4:5]:43443",
+    ] {
+        assert_eq!(
+            remote_validate_canonical_origin(good_v6.as_bytes()),
+            (0, 43443),
+            "should accept canonical RFC 5952 {good_v6}"
+        );
+    }
+    for bad_v6 in [
+        "https://[2001:db8:0:0:0:0:0:1]:43443",
+        "https://[fd00:0:0:0:1::1]:43443",
+        "https://[2001:db8:0:0:1::1]:43443",
+        "https://[1:2:3:4:5:6:7::]:43443",
+        "https://[1::2:3:4:5:6:7]:43443",
+        "https://[fd00::0:1]:43443",
+        "https://[::ffff:c0a8:101]:43443",
+        "https://[0:0:0:0:0:ffff:192.168.1.1]:43443",
+        "https://[2001:db8::192.168.1.1]:43443",
+        "https://[::192.168.1.1]:43443",
+        "https://[::7f00:1]:43443",
+    ] {
+        assert_eq!(
+            remote_validate_canonical_origin(bad_v6.as_bytes()).0,
+            3,
+            "should reject non-canonical/forbidden {bad_v6}"
+        );
+    }
+
+    // P1-3: non-ASCII / invalid UTF-8 / Unicode ctrl/ws & empty cookie name across 6 validators
+    assert_eq!(
+        remote_extract_cookie_span(b"=junk; __Host-aq-remote=ok", 1, false, 0).0,
+        4
+    );
+    assert_eq!(
+        remote_extract_cookie_span(b"a=\xff; __Host-aq-remote=ok", 1, false, 0).0,
+        4
+    );
+    assert_eq!(
+        remote_extract_cookie_span(b"__Host-aq-remote=ok\x7f", 1, false, 0).0,
+        4
+    );
+    assert_eq!(
+        remote_extract_cookie_span(b"__Host-aq-remote=a\"b", 1, false, 0).0,
+        4
+    );
+    assert_eq!(
+        remote_validate_transport_header_policy(
+            false, false, false, false, false, true, b"DPoP \xff\xfe", true, false, true, host,
+            false, b"", false, b"", true, orig, orig
+        ),
+        5
+    );
+    for bad_u8 in [&b"bad\xffx"[..], b"a\xc2\x85b", b"a\xc2\xa0b", b"a\xe2\x80\xaeb"] {
+        let mut route = b"/v1/".to_vec();
+        route.extend_from_slice(bad_u8);
+        assert_eq!(sdk_validate_v1_route_path(&route).0, 2, "route={bad_u8:?}");
+        assert_eq!(
+            remote_validate_host_profile_header(bad_u8, valid_b64_32, 1, 1),
+            1,
+            "host_id={bad_u8:?}"
+        );
+        assert_eq!(
+            remote_validate_route_advertisement(
+                1,
+                b"https://192.168.1.42:43443",
+                true,
+                valid_spki,
+                true,
+                bad_u8
+            ),
+            4,
+            "bonjour={bad_u8:?}"
+        );
+        assert_eq!(
+            remote_validate_dpop_claims(
+                b"dpop+jwt", b"ES256", b"EC", b"P-256", 32, 32, 64, b"POST", b"POST", 1000, 1030,
+                bad_u8
+            ),
+            6,
+            "jti={bad_u8:?}"
+        );
+    }
+
+    // P2-8: impossible unpadded base64url segment length `len % 4 == 1` in DPoP JWS
+    assert_eq!(remote_validate_dpop_jwt_structure(b"a.b.c").0, 3);
+    assert_eq!(remote_validate_dpop_jwt_structure(b"aaaaa.bb.cc").0, 3);
+    assert_eq!(remote_validate_dpop_jwt_structure(b"aa.bb.cc").0, 0);
 }

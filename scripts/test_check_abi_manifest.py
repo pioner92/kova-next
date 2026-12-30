@@ -113,9 +113,9 @@ class TestCheckAbiManifest(unittest.TestCase):
             self.assertTrue(data["ok"])
             self.assertEqual(data["schema"], "kova-evidence-v1")
             self.assertEqual(data["status"], "pass")
-            self.assertEqual(data["summary"]["abi_version"], 24)
+            self.assertEqual(data["summary"]["abi_version"], 25)
             self.assertEqual(data["summary"]["canonical_enums"], 5)
-            self.assertEqual(data["summary"]["expected_exports"], 1121)
+            self.assertEqual(data["summary"]["expected_exports"], 1220)
             self.assertEqual(data["summary"]["error_count"], 0)
             self.assertLess(data["duration_ms"], 200.0)
 
@@ -124,7 +124,7 @@ class TestCheckAbiManifest(unittest.TestCase):
             self.assertEqual(ev_disk["schema"], "kova-evidence-v1")
             self.assertTrue(ev_disk["ok"])
             self.assertEqual(ev_disk["overall_status"], "pass")
-            self.assertEqual(ev_disk["summary"]["expected_exports"], 1121)
+            self.assertEqual(ev_disk["summary"]["expected_exports"], 1220)
             ev_validator = SCRIPTS_DIR / "evidence_v1.py"
             if ev_validator.is_file():
                 vres = subprocess.run(
@@ -275,11 +275,11 @@ class TestCheckAbiManifest(unittest.TestCase):
             self.assertIn("RUST_CRATE_ENUM_MISMATCH", error_codes(data))
 
     def test_09_abi_version_mismatch_build_rs_lib_rs_bridge_fails_closed(self) -> None:
-        """ABI version drift in build.rs (23 vs 24), lib.rs, or bridge.kova must fail closed."""
+        """ABI version drift in build.rs (24 vs 25), lib.rs, or bridge.kova must fail closed."""
         td, lang_copy, _ = self._make_fixture(include_aq=False)
         with td:
             b = lang_copy / "rust_bridge/rust_crate/build.rs"
-            self._replace_exact(b, "UINT32_C(24)", "UINT32_C(23)")
+            self._replace_exact(b, "UINT32_C(25)", "UINT32_C(24)")
             rc, data = run_validator(lang_copy)
             self.assertNotEqual(rc, 0)
             codes = error_codes(data)
@@ -290,8 +290,8 @@ class TestCheckAbiManifest(unittest.TestCase):
             lib = lang_copy2 / "rust_bridge/rust_crate/src/lib.rs"
             self._replace_exact(
                 lib,
+                "pub const EXPECTED_ABI_VERSION: u32 = 25;",
                 "pub const EXPECTED_ABI_VERSION: u32 = 24;",
-                "pub const EXPECTED_ABI_VERSION: u32 = 23;",
             )
             rc2, data2 = run_validator(lang_copy2)
             self.assertNotEqual(rc2, 0)
@@ -302,8 +302,8 @@ class TestCheckAbiManifest(unittest.TestCase):
             br = lang_copy3 / "rust_bridge/kova_ffi/src/bridge.kova"
             self._replace_exact(
                 br,
-                "export c const AQ_BRIDGE_ABI_VERSION: u32 = 24",
                 "export c const AQ_BRIDGE_ABI_VERSION: u32 = 25",
+                "export c const AQ_BRIDGE_ABI_VERSION: u32 = 26",
             )
             rc3, data3 = run_validator(lang_copy3)
             self.assertNotEqual(rc3, 0)
@@ -454,7 +454,7 @@ class TestCheckAbiManifest(unittest.TestCase):
             )
             self._replace_exact(
                 lang_copy / "rust_bridge/rust_crate/build.rs",
-                "UINT32_C(24)",
+                "UINT32_C(25)",
                 "UINT32_C(16)",
             )
             self._replace_exact(
