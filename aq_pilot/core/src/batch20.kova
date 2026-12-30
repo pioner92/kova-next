@@ -1,0 +1,2785 @@
+//! Verified Batch Kova-20 domain policies (ABI v23 — first post-`aq-core` migration wave
+//! covering pure logic across `crates/profile`, `crates/scoped-read-api`, and `crates/cli`,
+//! with 14 audited Rust boundary/security/validation bugs fixed cleanly in Kova Next):
+//!
+//!   Part A (`crates/profile/src/` — 22 functions):
+//!     1. `profile/lib.rs`: POSIX single-process PID validation (`1..=i32::MAX`, fixes `pid as pid_t`
+//!        negative wrap / `kill(-1, 0)` bug), profile name validation (blocks `/`, `\`, `..`, `.`,
+//!        NUL, whitespace, and reserved namespace), `AQ_PROFILE_DIR` env override validation,
+//!        primary/legacy/override directory choice, fail-closed `present_or_held`, lock retry
+//!        policy (`10` attempts / `5ms`), 64-hex owner token validation, and `InstanceMetadata`
+//!        integrity validation.
+//!     2. `profile/ordinary_path.rs` (EN-69): ASCII-CI `.aq-preserve-isolated-v1` detector,
+//!        lexical path validator (rejects NUL bytes explicitly and prevents component-padding
+//!        downgrade of `Reserved`), strict pre-pop traversal step/queue/symlink-hop bounds
+//!        (fixes off-by-one `pending.len() > 256` after pop), resolve state transition, anchor
+//!        custody check, and `ProfilePathClass` fault classifier.
+//!     3. `profile/ordinary_socket.rs` (EN-69): Unix `sun_path` + direct `control.sock` + NUL +
+//!        reserved-parent validator (fixes missing Darwin `103` / Linux `107` `sun_path` limit),
+//!        direct singular socket predicate (`is_socket && nlink == 1`), and recheck invariant.
+//!     4. `profile/profile_lock.rs`: `direct_file`, `same_file`, and `open_named_lock` precheck.
+//!     5. `profile/ordinary_probe.rs`: symlink-aware stale metadata predicate (fixes `.exists()`
+//!        dangling-symlink blind spot) and locked probe classifier (fixes empty `instance_id` and
+//!        invalid `pid` accepted as `Running`).
+//!
+//!   Part B (`crates/scoped-read-api/src/` — 16 functions):
+//!     6. `scoped-read-api/query.rs`: ASCII selector validator (`1..=64`), overflow-proof single-pass
+//!        exact mathematical integer JSON limit parser (`1..=50`, fixes hardcoded 8194 exponent cap
+//!        and unchecked `as i64` casts), 7-operation catalog parser, capability/revision/request/
+//!        response bounds lookup, and strict RFC 8259 JSON object-shape check.
+//!     7. `scoped-read-api/dto.rs` & `lib.rs`: per-operation arg bitmask, combined request envelope
+//!        gate, UTF-8 item byte cap (`8192`), strict page-bounds validator (fixes silent `limit`
+//!        clamping / `limit == 0` acceptance and cursor self-loop), `CardText` excerpt invariant,
+//!        operation-to-body 1-to-1 correlation, overflow-safe `LimitedBuffer` write guard, and
+//!        closed 6-enum wire vocabulary validator.
+//!
+//!   Part C (`crates/cli/src/` — 30 functions):
+//!     8. `cli/ext.rs`: bounded `SO_RCVTIMEO`-safe timeout clamp (`1..=3600`s, fixes unbounded
+//!        `u64::MAX` `EINVAL`), extension `module`/`op` identifier validator, and exit code.
+//!     9. `cli/ordinary_open.rs`: loopback-only `host:port` validator and safe bootstrap code
+//!        validator (fixes raw HTML attribute injection / XSS / open redirect in `open.html`),
+//!        `wait_until_ready` deadline state transition (`60s` / `5s` rival cap), and probe dispatch.
+//!    10. `cli/preserve_isolated.rs`: pilot name validator (blocks `-flag` injection & traversal),
+//!        symmetric `1..=32768` frame length check (fixes `send()` accepting 0-byte frames),
+//!        bounded 256-byte operator command parser with key identifier validation, checked `u64`
+//!        request ID increment, and frame correlation check.
+//!    11. `cli/remote.rs` (RA-21): transport/scope/6-digit SAS parsers, canonical `https://` origin
+//!        validator (fixes unvalidated `--origin`), effective TLS port (`43443` default, rejects `0`),
+//!        entity ID validator, fail-closed device active/revoked classifier (matching server
+//!        `Option::is_some()` semantics on `revoked_at_ms`), and human-output format mode.
+//!    12. `cli/reports.rs` (BR-45/BR-46): `BugStanding` parser, settle-state parser preserving
+//!        distinct BR-46 `"new"` tag (`0`) vs allowed settle states (`1..=3`) and invalid (`255`),
+//!        response verdict (fixes ignored `response.ok == false`), report filter matcher, and
+//!        attribution mode.
+//!    13. `cli/main.rs`: status exit codes (`0/3/4`), stop probe action & response exit codes
+//!        (`0/1/2`), pair TTL validator (`1..=3600`s), and pair response exit code (fixes empty
+//!        `bootstrap_code` exiting `0`).
+
+// ── Shared pure constants & helpers (no_alloc, no_panic, pure, zero requires) ────────────────
+
+const B20_USIZE_MAX: usize = 18446744073709551615
+const B20_U64_MAX: u64 = 18446744073709551615
+const B20_POSIX_PID_MAX: u32 = 2147483647
+const B20_PROFILE_NAME_MAX: usize = 64
+const B20_OWNER_TOKEN_HEX_LEN: usize = 64
+const B20_MAX_PATH_BYTES: usize = 4096
+const B20_MAX_COMPONENTS: usize = 128
+const B20_MAX_STEPS: usize = 256
+const B20_MAX_LINK_HOPS: usize = 32
+const B20_SUN_PATH_MAX_LINUX: usize = 107
+const B20_LOCK_RETRY_MAX_ATTEMPTS: u8 = 10
+
+const B20_SCOPED_MAX_SELECTOR_BYTES: usize = 64
+const B20_SCOPED_MAX_PAGE: usize = 50
+const B20_SCOPED_MAX_ITEM_BYTES: usize = 8192
+const B20_SCOPED_STATUS_REQUEST_BYTES: usize = 4096
+const B20_SCOPED_READ_REQUEST_BYTES: usize = 8192
+const B20_SCOPED_STATUS_RESPONSE_BYTES: usize = 16384
+const B20_SCOPED_READ_RESPONSE_BYTES: usize = 65536
+
+const B20_CLI_EXT_MAX_TIMEOUT_SECS: u64 = 3600
+const B20_CLI_EXT_MAX_MODULE_LEN: usize = 32
+const B20_CLI_EXT_MAX_OP_LEN: usize = 64
+const B20_CLI_OPEN_RIVAL_START_LIMIT_MS: u64 = 5000
+const B20_CLI_BOOTSTRAP_CODE_MAX: usize = 256
+const B20_CLI_PRESERVE_NAME_MAX: usize = 40
+const B20_CLI_PRESERVE_MAX_FRAME: usize = 32768
+const B20_CLI_PRESERVE_MAX_LINE: usize = 256
+const B20_CLI_REMOTE_DEFAULT_PORT: u16 = 43443
+const B20_CLI_REMOTE_ORIGIN_MAX: usize = 267
+const B20_CLI_REMOTE_ENTITY_ID_MAX: usize = 128
+const B20_CLI_PAIR_MAX_TTL_SECS: u64 = 3600
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b20_is_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+fn b20_is_alpha(b: u8) bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b20_is_alpha(b) || b20_is_digit(b))
+fn b20_is_alnum(b: u8) bool {
+    return b20_is_alpha(b) || b20_is_digit(b)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 97 && b <= 122)
+fn b20_is_lower(b: u8) bool {
+    return b >= 97 && b <= 122
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 97 && b <= 102))
+fn b20_is_lower_hex(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 15
+fn b20_lower_hex_val(b: u8) u16 {
+    if b >= 48 && b <= 57 {
+        return u16(b - 48)
+    }
+    if b >= 97 && b <= 102 {
+        return u16(b - 87)
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+fn b20_is_hex(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 9 || b == 10 || b == 11 || b == 12 || b == 13 || b == 32)
+fn b20_is_ascii_ws(b: u8) bool {
+    return b == 9 || b == 10 || b == 11 || b == 12 || b == 13 || b == 32
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b == 9 || b == 10 || b == 13 || b == 32)
+fn b20_is_json_ws(b: u8) bool {
+    return b == 9 || b == 10 || b == 13 || b == 32
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (b >= 65 && b <= 90) ==> result == b + 32
+//@ ensures (b < 65 || b > 90) ==> result == b
+fn b20_to_lower(b: u8) u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b20_eq_bytes(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= a.len()
+    //@ decreases a.len() - i
+    for i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > a.len()) ==> !result
+fn b20_eq_range(a: []u8, lo: usize, hi: usize, b: []u8) bool {
+    if lo > hi || hi > a.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= len
+    //@ decreases len - i
+    for i < len {
+        if a[lo + i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > a.len()) ==> !result
+//@ ensures (lo <= hi && hi <= a.len() && hi - lo != b.len()) ==> !result
+fn b20_eq_range_ci(a: []u8, lo: usize, hi: usize, b: []u8) bool {
+    if lo > hi || hi > a.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= len
+    //@ decreases len - i
+    for i < len {
+        if b20_to_lower(a[lo + i]) != b20_to_lower(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() == 0 ==> !result
+fn b20_has_nul_byte(s: []u8) bool {
+    var i: usize = 0
+    //@ invariant i <= s.len()
+    //@ decreases s.len() - i
+    for i < s.len() {
+        if s[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Checks whether `s[lo..hi]` equals `.aq-preserve-isolated-v1` (24 bytes) ASCII case-insensitively.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > s.len()) ==> !result
+//@ ensures (lo <= hi && hi <= s.len() && hi - lo != 24) ==> !result
+fn b20_is_reserved_range(s: []u8, lo: usize, hi: usize) bool {
+    return b20_eq_range_ci(s, lo, hi, ".aq-preserve-isolated-v1".bytes())
+}
+
+/// Checks whether any `/` or NUL-separated segment in `s[0..limit]` matches `.aq-preserve-isolated-v1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures limit > s.len() ==> !result
+fn b20_path_has_reserved_segment(s: []u8, limit: usize) bool {
+    if limit > s.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= limit
+    //@ decreases limit - i
+    for i < limit {
+        if s[i] == 47 || s[i] == 0 {
+            i += 1
+            continue
+        }
+        let seg_start: usize = i
+        //@ invariant seg_start <= i && i <= limit
+        //@ decreases limit - i
+        for i < limit && s[i] != 47 && s[i] != 0 {
+            i += 1
+        }
+        if b20_is_reserved_range(s, seg_start, i) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Parses exact decimal TCP/UDP port `1..=65535` from `s[lo..hi]` with no leading zeros.
+/// Returns `0` on invalid input.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> result == 0
+fn b20_parse_nonzero_port_range(s: []u8, lo: usize, hi: usize) u16 {
+    if lo >= hi || hi > s.len() {
+        return 0
+    }
+    let len: usize = hi - lo
+    if len > 5 || s[lo] == 48 {
+        return 0
+    }
+    var acc: u32 = 0
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi && acc <= 65535
+    //@ decreases hi - i
+    for i < hi {
+        let b: u8 = s[i]
+        if !b20_is_digit(b) {
+            return 0
+        }
+        let next: u32 = acc * 10 + u32(b - 48)
+        if next > 65535 {
+            return 0
+        }
+        acc = next
+        i += 1
+    }
+    if acc == 0 {
+        return 0
+    }
+    return u16(acc)
+}
+
+/// Validates a non-empty identifier (`1..=max_len` bytes, starts with ASCII alnum, `[A-Za-z0-9._-]`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+//@ ensures (lo <= hi && hi <= s.len() && hi - lo > max_len) ==> !result
+fn b20_is_safe_ident_range(s: []u8, lo: usize, hi: usize, max_len: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len > max_len {
+        return false
+    }
+    if !b20_is_alnum(s[lo]) {
+        return false
+    }
+    var i: usize = lo + 1
+    //@ invariant lo + 1 <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let b: u8 = s[i]
+        if !b20_is_alnum(b) && b != 46 && b != 45 && b != 95 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Validates a managed-preserve name matching `marker::safe_name` (`1..=40` bytes in
+/// `[A-Za-z0-9_-]`, forbidding `.`, allowing leading `_`), optionally rejecting leading `-`
+/// to prevent CLI argv flag injection.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+//@ ensures (lo <= hi && hi <= s.len() && hi - lo > B20_CLI_PRESERVE_NAME_MAX) ==> !result
+fn b20_is_preserve_safe_name_range(s: []u8, lo: usize, hi: usize, reject_leading_dash: bool) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len > B20_CLI_PRESERVE_NAME_MAX {
+        return false
+    }
+    if reject_leading_dash && s[lo] == 45 {
+        return false
+    }
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let b: u8 = s[i]
+        if !b20_is_alnum(b) && b != 45 && b != 95 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Exact `crates/remote/src/model/transport.rs:193-195` `is_forbidden_ipv4`:
+/// loopback (`127.0.0.0/8`), unspecified (`0.0.0.0/8`), broadcast (`255.255.255.255`),
+/// and multicast (`224.0.0.0/4`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (o0 == 127 || o0 == 0 || (o0 == 255 && o1 == 255 && o2 == 255 && o3 == 255) || (o0 >= 224 && o0 <= 239))
+fn b20_is_forbidden_ipv4(o0: u8, o1: u8, o2: u8, o3: u8) bool {
+    return (
+        o0 == 127
+        || o0 == 0
+        || (o0 == 255 && o1 == 255 && o2 == 255 && o3 == 255)
+        || (o0 >= 224 && o0 <= 239)
+    )
+}
+
+struct B20Ipv4Tail {
+    pub ok: bool,
+    pub seg_hi: u16,
+    pub seg_lo: u16,
+}
+
+/// Parses canonical dotted-decimal IPv4 (`o0.o1.o2.o3`, no leading zeros) from `s[lo..hi]`
+/// into two packed 16-bit IPv6 tail segments (`(o0<<8)|o1`, `(o2<<8)|o3`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result.ok
+fn b20_parse_ipv4_tail(s: []u8, lo: usize, hi: usize) B20Ipv4Tail {
+    if lo >= hi || hi > s.len() {
+        return B20Ipv4Tail{ ok: false, seg_hi: 0, seg_lo: 0 }
+    }
+    if s[lo] == 46 || s[hi - 1] == 46 {
+        return B20Ipv4Tail{ ok: false, seg_hi: 0, seg_lo: 0 }
+    }
+    var i: usize = lo
+    var count: usize = 0
+    var o0: u8 = 0
+    var o1: u8 = 0
+    var o2: u8 = 0
+    var o3: u8 = 0
+    //@ invariant lo <= i && i <= hi && count <= 4
+    //@ decreases hi - i
+    for i < hi {
+        if count >= 4 {
+            return B20Ipv4Tail{ ok: false, seg_hi: 0, seg_lo: 0 }
+        }
+        let start: usize = i
+        var val: u32 = 0
+        //@ invariant start <= i && i <= hi && val <= 255
+        //@ decreases hi - i
+        for i < hi && s[i] != 46 {
+            let b: u8 = s[i]
+            if !b20_is_digit(b) {
+                return B20Ipv4Tail{ ok: false, seg_hi: 0, seg_lo: 0 }
+            }
+            let next: u32 = val * 10 + u32(b - 48)
+            if next > 255 {
+                return B20Ipv4Tail{ ok: false, seg_hi: 0, seg_lo: 0 }
+            }
+            val = next
+            i += 1
+        }
+        let dlen: usize = i - start
+        if dlen == 0 || (dlen > 1 && s[start] == 48) {
+            return B20Ipv4Tail{ ok: false, seg_hi: 0, seg_lo: 0 }
+        }
+        let oct: u8 = u8(val)
+        if count == 0 {
+            o0 = oct
+        } else if count == 1 {
+            o1 = oct
+        } else if count == 2 {
+            o2 = oct
+        } else {
+            o3 = oct
+        }
+        count += 1
+        if i < hi {
+            i += 1
+        }
+    }
+    if count != 4 {
+        return B20Ipv4Tail{ ok: false, seg_hi: 0, seg_lo: 0 }
+    }
+    return B20Ipv4Tail{ ok: true, seg_hi: u16(o0) * 256 + u16(o1), seg_lo: u16(o2) * 256 + u16(o3) }
+}
+
+/// Validates a canonical lowercase remote DNS or IPv4 host inside `s[lo..hi]` matching
+/// `crates/remote/src/model/transport.rs:213-283`:
+///   - rejects uppercase ASCII, leading/trailing/empty `.` labels, labels >63 or `-`-bounded
+///   - canonical IPv4 rejects loopback (`127/8`), `0/8`, broadcast (`255.255.255.255`), multicast (`224/4`)
+///   - DNS rejects `localhost`, `*.localhost`, numeric-only TLD (`foo.123`), and `0x[0-9a-f]*` hex-numeric TLD (`0x7f000001`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b20_valid_remote_dns_or_ipv4_host(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len > 253 {
+        return false
+    }
+    if s[lo] == 46 || s[hi - 1] == 46 {
+        return false
+    }
+    var i: usize = lo
+    var label_count: usize = 0
+    var all_numeric_labels: bool = true
+    var ipv4_ok: bool = true
+    var o0: u8 = 0
+    var o1: u8 = 0
+    var o2: u8 = 0
+    var o3: u8 = 0
+    var last_lo: usize = lo
+    var last_hi: usize = lo
+    var last_has_lower: bool = false
+    //@ invariant lo <= i && i <= hi && lo <= last_lo && last_lo <= last_hi && last_hi <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let lbl_start: usize = i
+        var lbl_all_digits: bool = true
+        var lbl_has_lower: bool = false
+        var oct_val: u32 = 0
+        //@ invariant lbl_start <= i && i <= hi && oct_val <= 2559
+        //@ decreases hi - i
+        for i < hi && s[i] != 46 {
+            let b: u8 = s[i]
+            if !b20_is_lower(b) && !b20_is_digit(b) && b != 45 {
+                return false
+            }
+            if b20_is_lower(b) {
+                lbl_has_lower = true
+                lbl_all_digits = false
+            } else if b20_is_digit(b) {
+                if oct_val <= 255 {
+                    oct_val = oct_val * 10 + u32(b - 48)
+                }
+            } else {
+                lbl_all_digits = false
+            }
+            i += 1
+        }
+        let lbl_len: usize = i - lbl_start
+        if lbl_len == 0 || lbl_len > 63 {
+            return false
+        }
+        if s[lbl_start] == 45 || s[i - 1] == 45 {
+            return false
+        }
+        last_lo = lbl_start
+        last_hi = i
+        last_has_lower = lbl_has_lower
+        if lbl_all_digits {
+            if (lbl_len > 1 && s[lbl_start] == 48) || oct_val > 255 {
+                ipv4_ok = false
+            } else {
+                let oct: u8 = u8(oct_val)
+                if label_count == 0 {
+                    o0 = oct
+                } else if label_count == 1 {
+                    o1 = oct
+                } else if label_count == 2 {
+                    o2 = oct
+                } else if label_count == 3 {
+                    o3 = oct
+                }
+            }
+        } else {
+            all_numeric_labels = false
+        }
+        if label_count < 256 {
+            label_count += 1
+        }
+        if i < hi {
+            i += 1
+        }
+    }
+    if all_numeric_labels {
+        return label_count == 4 && ipv4_ok && !b20_is_forbidden_ipv4(o0, o1, o2, o3)
+    }
+    if b20_eq_range(s, lo, hi, "localhost".bytes()) {
+        return false
+    }
+    if len > 10 && b20_eq_range(s, hi - 10, hi, ".localhost".bytes()) {
+        return false
+    }
+    if !last_has_lower {
+        return false
+    }
+    // Reject `0x[0-9a-f]*` hex-numeric final label (matches transport.rs:276-279).
+    if last_hi - last_lo >= 2 && s[last_lo] == 48 && s[last_lo + 1] == 120 {
+        var all_hex_rest: bool = true
+        var k: usize = last_lo + 2
+        //@ invariant last_lo + 2 <= k && k <= last_hi
+        //@ decreases last_hi - k
+        for k < last_hi {
+            if !b20_is_lower_hex(s[k]) {
+                all_hex_rest = false
+                break
+            }
+            k += 1
+        }
+        if all_hex_rest {
+            return false
+        }
+    }
+    return label_count >= 1
+}
+
+/// Validates a canonical lowercase remote IPv6 literal body inside `[ ... ]` (`s[lo..hi]`)
+/// matching `crates/remote/src/model/transport.rs:217-239` + RFC 4291 / RFC 6052:
+///   - strictly lowercase hex `[0-9a-f]`, supports up to 8 colons (7-group + leading/trailing `::`)
+///     and optional dotted-quad IPv4 tail (`[64:ff9b::192.0.2.33]`)
+///   - decodes exact 8 16-bit segments and rejects `::`, `::1`, `ff00::/8`, and IPv4-mapped
+///     (`::ffff:x.x.x.x`) or IPv4-compatible (`::x.x.x.x`) addresses with forbidden embedded IPv4.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo >= hi || hi > s.len()) ==> !result
+fn b20_valid_remote_ipv6_body(s: []u8, lo: usize, hi: usize) bool {
+    if lo >= hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len < 2 || len > 45 {
+        return false
+    }
+    var left: [8]u16 = [0, 0, 0, 0, 0, 0, 0, 0]
+    var right: [8]u16 = [0, 0, 0, 0, 0, 0, 0, 0]
+    var left_len: usize = 0
+    var right_len: usize = 0
+    var saw_dc: bool = false
+    var i: usize = lo
+    if s[i] == 58 {
+        if i + 1 >= hi || s[i + 1] != 58 {
+            return false
+        }
+        saw_dc = true
+        i += 2
+        if i == hi || s[i] == 58 {
+            // Bare `::` (unspecified) or `:::` (malformed) is always rejected.
+            return false
+        }
+    }
+    //@ invariant lo <= i && i <= hi && left_len <= 8 && right_len <= 8
+    //@ decreases hi - i
+    for i < hi {
+        let tok_start: usize = i
+        var j: usize = i
+        var saw_dot: bool = false
+        //@ invariant tok_start <= j && j <= hi
+        //@ decreases hi - j
+        for j < hi && s[j] != 58 {
+            if s[j] == 46 {
+                saw_dot = true
+            }
+            j += 1
+        }
+        if saw_dot {
+            if j != hi {
+                return false
+            }
+            let tail: B20Ipv4Tail = b20_parse_ipv4_tail(s, tok_start, hi)
+            if !tail.ok {
+                return false
+            }
+            if !saw_dc {
+                if left_len > 6 {
+                    return false
+                }
+                left[left_len] = tail.seg_hi
+                left[left_len + 1] = tail.seg_lo
+                left_len += 2
+            } else {
+                if right_len > 6 {
+                    return false
+                }
+                right[right_len] = tail.seg_hi
+                right[right_len + 1] = tail.seg_lo
+                right_len += 2
+            }
+            i = hi
+            break
+        }
+        let tok_len: usize = j - tok_start
+        if tok_len == 0 || tok_len > 4 {
+            return false
+        }
+        var acc: u16 = 0
+        var k: usize = tok_start
+        //@ invariant tok_start <= k && k <= j && (k - tok_start) <= 4
+        //@ invariant (k - tok_start == 0 ==> acc == 0) && (k - tok_start == 1 ==> acc <= 15) && (k - tok_start == 2 ==> acc <= 255) && (k - tok_start == 3 ==> acc <= 4095)
+        //@ decreases j - k
+        for k < j {
+            let b: u8 = s[k]
+            if !b20_is_lower_hex(b) {
+                return false
+            }
+            acc = acc * 16 + b20_lower_hex_val(b)
+            k += 1
+        }
+        if !saw_dc {
+            if left_len >= 8 {
+                return false
+            }
+            left[left_len] = acc
+            left_len += 1
+        } else {
+            if right_len >= 8 {
+                return false
+            }
+            right[right_len] = acc
+            right_len += 1
+        }
+        i = j
+        if i == hi {
+            break
+        }
+        // s[i] == ':'
+        i += 1
+        if i == hi {
+            return false
+        }
+        if s[i] == 58 {
+            if saw_dc {
+                return false
+            }
+            saw_dc = true
+            i += 1
+            if i == hi {
+                break
+            }
+            if s[i] == 58 {
+                return false
+            }
+        }
+    }
+    if !saw_dc {
+        if left_len != 8 || right_len != 0 {
+            return false
+        }
+    } else {
+        if left_len + right_len > 7 {
+            return false
+        }
+    }
+    var segs: [8]u16 = [0, 0, 0, 0, 0, 0, 0, 0]
+    var li: usize = 0
+    //@ invariant li <= left_len && left_len <= 8
+    //@ decreases left_len - li
+    for li < left_len {
+        segs[li] = left[li]
+        li += 1
+    }
+    let right_base: usize = 8 - right_len
+    var ri: usize = 0
+    //@ invariant ri <= right_len && right_base + right_len == 8
+    //@ decreases right_len - ri
+    for ri < right_len {
+        segs[right_base + ri] = right[ri]
+        ri += 1
+    }
+    // Multicast ff00::/8
+    if segs[0] >= 65280 {
+        return false
+    }
+    let zero_0_4: bool = (
+        segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0
+    )
+    // Unspecified ::, loopback ::1, and IPv4-compatible ::/96
+    if zero_0_4 && segs[5] == 0 {
+        if segs[6] == 0 && (segs[7] == 0 || segs[7] == 1) {
+            return false
+        }
+        let o0: u8 = u8(segs[6] / 256)
+        let o1: u8 = u8(segs[6] % 256)
+        let o2: u8 = u8(segs[7] / 256)
+        let o3: u8 = u8(segs[7] % 256)
+        if b20_is_forbidden_ipv4(o0, o1, o2, o3) {
+            return false
+        }
+    }
+    // IPv4-mapped ::ffff:0:0/96
+    if zero_0_4 && segs[5] == 65535 {
+        let o0: u8 = u8(segs[6] / 256)
+        let o1: u8 = u8(segs[6] % 256)
+        let o2: u8 = u8(segs[7] / 256)
+        let o3: u8 = u8(segs[7] % 256)
+        if b20_is_forbidden_ipv4(o0, o1, o2, o3) {
+            return false
+        }
+    }
+    return true
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// PART A: crates/profile/src/ (22 functions)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+// ── 1. crates/profile/src/lib.rs (8 functions) ───────────────────────────────────────────────
+
+/// Bug-fix #1 (`crates/profile/src/lib.rs:265-277`, `is_pid_alive`):
+/// Rust cast `pid as libc::pid_t` wraps `pid >= 2_147_483_648` to negative `i32` (`u32::MAX`
+/// becomes `kill(-1, 0)`, probing ALL user processes; other values probe process group `-pgid`).
+/// Valid single-process POSIX PIDs strictly lie in `1..=i32::MAX` (`2147483647`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (pid >= 1 && pid <= B20_POSIX_PID_MAX)
+pub fn profile_is_valid_posix_pid(pid: u32) bool {
+    return pid >= 1 && pid <= B20_POSIX_PID_MAX
+}
+
+/// Bug-fix #2 (`crates/profile/src/lib.rs:80-105`, `default_profile_path_in_home`):
+/// Validates profile name before joining into `.agentsquarters/profiles/<profile>`, blocking
+/// absolute-path override (`/etc/...`), traversal (`..`, `a/b`), leading `.`, leading `-`
+/// (CLI `--profile` flag injection), NUL/whitespace, and the reserved `.aq-preserve-isolated-v1`
+/// namespace.
+/// Returns: `0=Ok`, `1=Empty`, `2=TooLong(>64)`, `3=ReservedNamespace`,
+/// `4=PathTraversalOrLeadingDot`, `5=InvalidCharOrLeadingDash`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures name.len() == 0 ==> result == 1
+//@ ensures name.len() > B20_PROFILE_NAME_MAX ==> result == 2
+pub fn profile_validate_name(name: []u8) u8 {
+    let n: usize = name.len()
+    if n == 0 {
+        return 1
+    }
+    if n > B20_PROFILE_NAME_MAX {
+        return 2
+    }
+    if b20_is_reserved_range(name, 0, n) {
+        return 3
+    }
+    if name[0] == 46 || name[0] == 47 || name[0] == 92 {
+        return 4
+    }
+    if name[0] == 45 {
+        return 5
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = name[i]
+        if b == 47 || b == 92 {
+            return 4
+        }
+        if !b20_is_alnum(b) && b != 46 && b != 45 && b != 95 {
+            return 5
+        }
+        i += 1
+    }
+    return 0
+}
+
+/// Bug-fix #2 + EN-69 fail-closed (`crates/profile/src/lib.rs:81`, `AQ_PROFILE_DIR`):
+/// Classifies `AQ_PROFILE_DIR` so callers distinguish unset/empty from refused values (never
+/// falling through to primary/legacy when `AQ_PROFILE_DIR` is malformed or reserved!):
+///   `0=EmptyUnset`, `1=Valid`, `2=RefusedInvalid` (whitespace-only, NUL, `>4096`),
+///   `3=RefusedReserved` (contains `.aq-preserve-isolated-v1` segment within `<=4096` bytes).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures val.len() == 0 ==> result == 0
+//@ ensures val.len() > B20_MAX_PATH_BYTES ==> result == 2
+pub fn profile_validate_env_dir_override(val: []u8) u8 {
+    let n: usize = val.len()
+    if n == 0 {
+        return 0
+    }
+    if n > B20_MAX_PATH_BYTES {
+        return 2
+    }
+    if b20_path_has_reserved_segment(val, n) {
+        return 3
+    }
+    var saw_non_ws: bool = false
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = val[i]
+        if b == 0 {
+            return 2
+        }
+        if !b20_is_ascii_ws(b) {
+            saw_non_ws = true
+        }
+        i += 1
+    }
+    if !saw_non_ws {
+        return 2
+    }
+    return 1
+}
+
+/// Pure EN-69 fail-closed directory resolution policy combining `resolve_profile_dir`,
+/// `default_profile_dir`, and `default_profile_path_in_home`:
+///   `env_override_tag`: `0=EmptyUnset`, `1=Valid`, `>=2=Refused` (from `profile_validate_env_dir_override`).
+///   Returns: `0=ExplicitDir`, `1=EnvOverride`, `2=PrimaryExistingOrHeld`,
+///   `3=LegacyExistingOrHeld`, `4=PrimaryFreshDefault`, `5=RefuseEnvOverride`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures has_explicit_dir ==> result == 0
+//@ ensures (!has_explicit_dir && env_override_tag == 1) ==> result == 1
+//@ ensures (!has_explicit_dir && env_override_tag >= 2) ==> result == 5
+//@ ensures (!has_explicit_dir && env_override_tag == 0 && primary_present_or_held) ==> result == 2
+//@ ensures (!has_explicit_dir && env_override_tag == 0 && !primary_present_or_held && legacy_present_or_held) ==> result == 3
+//@ ensures (!has_explicit_dir && env_override_tag == 0 && !primary_present_or_held && !legacy_present_or_held) ==> result == 4
+pub fn profile_default_dir_choice(
+    has_explicit_dir: bool,
+    env_override_tag: u8,
+    primary_present_or_held: bool,
+    legacy_present_or_held: bool,
+) u8 {
+    if has_explicit_dir {
+        return 0
+    }
+    if env_override_tag == 1 {
+        return 1
+    }
+    if env_override_tag >= 2 {
+        return 5
+    }
+    if primary_present_or_held {
+        return 2
+    }
+    if legacy_present_or_held {
+        return 3
+    }
+    return 4
+}
+
+/// EN-69 fail-closed `present_or_held`: an unauthorized/refused candidate is ALWAYS treated as
+/// held (`true`) so an ordinary caller never silently skips a refused primary to boot legacy.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (!authorized_ok || exists_or_non_notfound)
+pub fn profile_present_or_held(authorized_ok: bool, exists_or_non_notfound: bool) bool {
+    return !authorized_ok || exists_or_non_notfound
+}
+
+/// `acquire_profile_lock` bounded retry policy (`10` attempts, `5ms` sleep between retries):
+///   `lock_result_tag`: `0=Acquired`, `1=WouldBlock`, `2=IoError`.
+///   Returns: `0=Acquired`, `1=RetryAfterSleep`, `2=HeldByAnotherInstance`, `3=LockError`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures lock_result_tag == 0 ==> result == 0
+//@ ensures (lock_result_tag == 1 && attempt + 1 < B20_LOCK_RETRY_MAX_ATTEMPTS) ==> result == 1
+//@ ensures (lock_result_tag == 1 && attempt + 1 >= B20_LOCK_RETRY_MAX_ATTEMPTS) ==> result == 2
+//@ ensures lock_result_tag > 1 ==> result == 3
+pub fn profile_lock_retry_action(attempt: u8, lock_result_tag: u8) u8 {
+    if lock_result_tag == 0 {
+        return 0
+    }
+    if lock_result_tag == 1 {
+        if attempt < B20_LOCK_RETRY_MAX_ATTEMPTS - 1 {
+            return 1
+        }
+        return 2
+    }
+    return 3
+}
+
+/// Bug-fix #6 (`crates/profile/src/lib.rs:234-247`, `load_or_create_owner_token`):
+/// Trims outer ASCII whitespace and requires exact 64 ASCII hex chars (`random_hex(32)`),
+/// rejecting weak 1-byte tokens or tokens with embedded newlines/control chars.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() < B20_OWNER_TOKEN_HEX_LEN ==> !result
+pub fn profile_validate_owner_token(raw: []u8) bool {
+    let n: usize = raw.len()
+    if n < B20_OWNER_TOKEN_HEX_LEN {
+        return false
+    }
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b20_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b20_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if hi - lo != B20_OWNER_TOKEN_HEX_LEN {
+        return false
+    }
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        if !b20_is_hex(raw[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Validates parsed `InstanceMetadata` fields before trusting `instance.json`:
+///   `0=Ok`, `1=InvalidProfileName`, `2=InvalidInstanceId`, `3=InvalidPid`,
+///   `4=InvalidTimestamp`, `5=InvalidControlSocket`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn profile_validate_instance_metadata(
+    profile_name: []u8,
+    instance_id: []u8,
+    pid: u32,
+    started_at_ms: u64,
+    control_socket: []u8,
+    max_sun_path: usize,
+) u8 {
+    if profile_validate_name(profile_name) != 0 {
+        return 1
+    }
+    if !b20_is_safe_ident_range(instance_id, 0, instance_id.len(), 128) {
+        return 2
+    }
+    if !profile_is_valid_posix_pid(pid) {
+        return 3
+    }
+    if started_at_ms == 0 {
+        return 4
+    }
+    if profile_ordinary_socket_validate_path(control_socket, max_sun_path) != 0 {
+        return 5
+    }
+    return 0
+}
+
+// ── 2. crates/profile/src/ordinary_path.rs (6 functions) ─────────────────────────────────────
+
+/// EN-69: returns true iff `comp` equals `.aq-preserve-isolated-v1` ASCII case-insensitively.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures comp.len() != 24 ==> !result
+pub fn profile_is_reserved_component(comp: []u8) bool {
+    return b20_is_reserved_range(comp, 0, comp.len())
+}
+
+/// Bug-fix #3a (`crates/profile/src/ordinary_path.rs:89-103`, `check_path`):
+/// Rejects empty paths, `> 4096` bytes, and embedded NUL (`0x00`) bytes explicitly; checks for
+/// any ASCII-CI `.aq-preserve-isolated-v1` segment BEFORE NUL and component-count checks so
+/// neither NUL bytes nor `> 128`-component padding can downgrade `Reserved` to `HeldAmbiguous`.
+/// Returns: `0=Ok`, `1=Reserved`, `2=HeldEmpty`, `3=HeldTooLong`, `4=HeldNulByte`,
+/// `5=HeldTooManyComponents`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures path.len() == 0 ==> result == 2
+//@ ensures path.len() > B20_MAX_PATH_BYTES ==> result == 3
+pub fn profile_ordinary_check_lexical_path(path: []u8) u8 {
+    let n: usize = path.len()
+    if n == 0 {
+        return 2
+    }
+    if n > B20_MAX_PATH_BYTES {
+        return 3
+    }
+    var comp_count: usize = 0
+    var has_root: bool = false
+    if path[0] == 47 {
+        has_root = true
+        comp_count = 1
+    }
+    var saw_reserved: bool = false
+    var has_nul: bool = false
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if path[i] == 47 {
+            i += 1
+            continue
+        }
+        if path[i] == 0 {
+            has_nul = true
+            i += 1
+            continue
+        }
+        let seg_start: usize = i
+        //@ invariant seg_start <= i && i <= n
+        //@ decreases n - i
+        for i < n && path[i] != 47 && path[i] != 0 {
+            i += 1
+        }
+        let seg_len: usize = i - seg_start
+        if b20_is_reserved_range(path, seg_start, i) {
+            saw_reserved = true
+        }
+        if seg_len == 1 && path[seg_start] == 46 {
+            if !has_root && comp_count == 0 {
+                comp_count = 1
+            }
+        } else if comp_count <= B20_MAX_COMPONENTS {
+            comp_count += 1
+        }
+    }
+    if saw_reserved {
+        return 1
+    }
+    if has_nul {
+        return 4
+    }
+    if comp_count > B20_MAX_COMPONENTS {
+        return 5
+    }
+    return 0
+}
+
+/// Bug-fix #3b (`crates/profile/src/ordinary_path.rs:177-181`):
+/// Strict pre-pop traversal budget check (`steps_so_far < 256 && pending_len <= 256 && link_hops <= 32`),
+/// fixing the Rust off-by-one where `pending.len() > 256` was checked AFTER `pop_front()`.
+/// Returns: `0=Ok`, `1=HeldStepBounds`, `2=HeldSymlinkBounds`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures link_hops > B20_MAX_LINK_HOPS ==> result == 2
+//@ ensures (link_hops <= B20_MAX_LINK_HOPS && (steps_so_far >= B20_MAX_STEPS || pending_len > B20_MAX_STEPS)) ==> result == 1
+//@ ensures (link_hops <= B20_MAX_LINK_HOPS && steps_so_far < B20_MAX_STEPS && pending_len <= B20_MAX_STEPS) ==> result == 0
+pub fn profile_ordinary_step_verdict(steps_so_far: usize, pending_len: usize, link_hops: usize) u8 {
+    if link_hops > B20_MAX_LINK_HOPS {
+        return 2
+    }
+    if steps_so_far >= B20_MAX_STEPS || pending_len > B20_MAX_STEPS {
+        return 1
+    }
+    return 0
+}
+
+/// Pure `resolve()` state transition per queue part:
+///   `part_tag`: `0=Root`, `1=Parent`, `2=LinkEnd`, `3=Name`.
+///   `entry_kind_tag`: `0=Dir`, `1=Symlink`, `2=NotFound`, `3=OtherFile`, `4=Error`.
+///   Returns: `0=AdvanceDir`, `1=FollowSymlink`, `2=PushMissing`, `3=PopParent`, `4=LinkEndOk`,
+///   `5=FaultReserved`, `6=FaultHeldParentOfMissing`, `7=FaultHeldDanglingAlias`,
+///   `8=FaultHeldNotDir`, `9=FaultHeldError`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 9
+//@ ensures (part_tag == 3 && is_reserved_name) ==> result == 5
+//@ ensures (part_tag == 1 && has_missing) ==> result == 6
+//@ ensures (part_tag == 2 && has_missing) ==> result == 7
+pub fn profile_ordinary_part_transition(
+    part_tag: u8,
+    has_missing: bool,
+    entry_kind_tag: u8,
+    is_reserved_name: bool,
+) u8 {
+    if part_tag == 0 {
+        if entry_kind_tag == 0 {
+            return 0
+        }
+        if entry_kind_tag == 4 {
+            return 9
+        }
+        return 8
+    }
+    if part_tag == 1 {
+        if has_missing {
+            return 6
+        }
+        return 3
+    }
+    if part_tag == 2 {
+        if has_missing {
+            return 7
+        }
+        return 4
+    }
+    if part_tag == 3 {
+        if is_reserved_name {
+            return 5
+        }
+        if has_missing {
+            return 2
+        }
+        if entry_kind_tag == 0 {
+            return 0
+        }
+        if entry_kind_tag == 1 {
+            return 1
+        }
+        if entry_kind_tag == 2 {
+            return 2
+        }
+        if entry_kind_tag == 3 {
+            return 8
+        }
+        return 9
+    }
+    return 9
+}
+
+/// Pure `remember()` anchor custody invariant (`MAX_STEPS = 256`):
+///   Returns `0=Ok`, `1=HeldIdentityChanged`, `2=HeldAnchorBounds`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (found_existing && identity_matches) ==> result == 0
+//@ ensures (found_existing && !identity_matches) ==> result == 1
+//@ ensures (!found_existing && anchor_count < B20_MAX_STEPS) ==> result == 0
+//@ ensures (!found_existing && anchor_count >= B20_MAX_STEPS) ==> result == 2
+pub fn profile_ordinary_anchor_verdict(
+    anchor_count: usize,
+    found_existing: bool,
+    identity_matches: bool,
+) u8 {
+    if found_existing {
+        if identity_matches {
+            return 0
+        }
+        return 1
+    }
+    if anchor_count < B20_MAX_STEPS {
+        return 0
+    }
+    return 2
+}
+
+/// Maps internal resolution outcome tag (`0=Ok`, `1=Reserved`, `>=2=Held*`) to `ProfilePathClass`:
+///   `0=Ordinary`, `1=Reserved`, `2=HeldAmbiguous`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures fault_tag == 0 ==> result == 0
+//@ ensures fault_tag == 1 ==> result == 1
+//@ ensures fault_tag >= 2 ==> result == 2
+pub fn profile_ordinary_classify_fault(fault_tag: u8) u8 {
+    if fault_tag == 0 {
+        return 0
+    }
+    if fault_tag == 1 {
+        return 1
+    }
+    return 2
+}
+
+// ── 3. crates/profile/src/ordinary_socket.rs (3 functions) ───────────────────────────────────
+
+/// Bug-fix #4 (`crates/profile/src/ordinary_socket.rs:33-83`):
+/// Validates ordinary control socket path BEFORE parent authorization / `connect()`, enforcing:
+///   - non-empty (`1=Empty`)
+///   - no NUL byte (`2=NulByte`)
+///   - exact `"control.sock"` or direct suffix `"/control.sock"` (`3=NotDirectControlSock`)
+///   - no ASCII-CI `.aq-preserve-isolated-v1` parent segment (`4=ReservedParent`)
+///   - Unix `sockaddr_un.sun_path` cap `path.len() <= min(max_sun_path_bytes, 107)`
+///     (`103` on Darwin, `107` on Linux) (`5=ExceedsSunPath`)
+/// Returns `0=Ok` iff all checks pass.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures path.len() == 0 ==> result == 1
+pub fn profile_ordinary_socket_validate_path(path: []u8, max_sun_path_bytes: usize) u8 {
+    let n: usize = path.len()
+    if n == 0 {
+        return 1
+    }
+    if b20_has_nul_byte(path) {
+        return 2
+    }
+    let exact_bare: bool = b20_eq_bytes(path, "control.sock".bytes())
+    let direct_suffix: bool = n >= 13 && b20_eq_range(path, n - 13, n, "/control.sock".bytes())
+    if !exact_bare && !direct_suffix {
+        return 3
+    }
+    if direct_suffix && b20_path_has_reserved_segment(path, n - 13) {
+        return 4
+    }
+    var eff_cap: usize = max_sun_path_bytes
+    if eff_cap > B20_SUN_PATH_MAX_LINUX {
+        eff_cap = B20_SUN_PATH_MAX_LINUX
+    }
+    if n > eff_cap {
+        return 5
+    }
+    return 0
+}
+
+/// Exact `socket_identity` check: direct singular Unix socket (`is_socket && nlink == 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_socket && nlink == 1)
+pub fn profile_ordinary_socket_direct_singular(is_socket: bool, nlink: u64) bool {
+    return is_socket && nlink == 1
+}
+
+/// Exact `OrdinaryControlAddress::recheck` identity stability predicate.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (cur_is_socket && cur_nlink == 1 && init_dev == cur_dev && init_ino == cur_ino && canon_matches)
+pub fn profile_ordinary_socket_identity_unchanged(
+    init_dev: u64,
+    init_ino: u64,
+    cur_is_socket: bool,
+    cur_nlink: u64,
+    cur_dev: u64,
+    cur_ino: u64,
+    canon_matches: bool,
+) bool {
+    return (
+        cur_is_socket
+        && cur_nlink == 1
+        && init_dev == cur_dev
+        && init_ino == cur_ino
+        && canon_matches
+    )
+}
+
+// ── 4. crates/profile/src/profile_lock.rs (3 functions) ──────────────────────────────────────
+
+/// Exact `profile_lock::direct_file`: direct singular regular file (`is_regular_file && nlink == 1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_regular_file && nlink == 1)
+pub fn profile_lock_direct_file(is_regular_file: bool, nlink: u64) bool {
+    return is_regular_file && nlink == 1
+}
+
+/// Exact `profile_lock::same_file`: both open fd and named path are direct singular regular files
+/// sharing `(dev, ino)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (open_is_file && open_nlink == 1 && named_is_file && named_nlink == 1 && open_dev == named_dev && open_ino == named_ino)
+pub fn profile_lock_same_file(
+    open_is_file: bool,
+    open_nlink: u64,
+    open_dev: u64,
+    open_ino: u64,
+    named_is_file: bool,
+    named_nlink: u64,
+    named_dev: u64,
+    named_ino: u64,
+) bool {
+    return (
+        profile_lock_direct_file(open_is_file, open_nlink)
+        && profile_lock_direct_file(named_is_file, named_nlink)
+        && open_dev == named_dev
+        && open_ino == named_ino
+    )
+}
+
+/// Pure `open_named_lock` pre-open stat decision:
+///   `stat_tag`: `0=Exists`, `1=NotFound`, `2=IoError`.
+///   Returns: `0=ProceedWithExisting`, `1=ProceedCreateNew`, `2=ReturnAbsentNone`,
+///   `3=ErrNotDirectRegular`, `4=ErrUnavailable`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (stat_tag == 0 && is_regular_file && nlink == 1) ==> result == 0
+//@ ensures (stat_tag == 0 && (!is_regular_file || nlink != 1)) ==> result == 3
+//@ ensures (stat_tag == 1 && create) ==> result == 1
+//@ ensures (stat_tag == 1 && !create) ==> result == 2
+//@ ensures stat_tag >= 2 ==> result == 4
+pub fn profile_lock_open_precheck(
+    stat_tag: u8,
+    is_regular_file: bool,
+    nlink: u64,
+    create: bool,
+) u8 {
+    if stat_tag == 0 {
+        if profile_lock_direct_file(is_regular_file, nlink) {
+            return 0
+        }
+        return 3
+    }
+    if stat_tag == 1 {
+        if create {
+            return 1
+        }
+        return 2
+    }
+    return 4
+}
+
+// ── 5. crates/profile/src/ordinary_probe.rs (2 functions) ────────────────────────────────────
+
+/// Bug-fix #5a (`crates/profile/src/ordinary_probe.rs:22`):
+/// Symlink-aware stale metadata indicator (caller supplies `symlink_metadata().is_ok()` rather
+/// than `.exists()` so dangling symlinks at `instance.json` / `control.sock` are detected).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (inst_entry_exists || sock_entry_exists)
+pub fn profile_probe_stale_metadata(inst_entry_exists: bool, sock_entry_exists: bool) bool {
+    return inst_entry_exists || sock_entry_exists
+}
+
+/// Bug-fix #5b (`crates/profile/src/ordinary_probe.rs:46-106`):
+/// Pure locked-profile probe classification. Unlike the Rust code which accepted empty `"" == ""`
+/// `instance_id` and invalid `pid == 0` / `pid > i32::MAX` as `Running`, this requires:
+///   - custody recheck passed
+///   - `resp_ok && has_status && has_meta`
+///   - non-empty `meta_instance_id` equal to `status_instance_id`
+///   - valid POSIX single-process PIDs (`1..=i32::MAX`) in both metadata and live status
+/// Returns: `0=Running`, `1=RefusedRecheckFailed`, `2=UnreachableControlError`,
+/// `3=UnreachableMissingStatus`, `4=UnreachableMissingMetadata`,
+/// `5=UnreachableInstanceMismatch`, `6=UnreachableInvalidPid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures !recheck_ok ==> result == 1
+//@ ensures (recheck_ok && !resp_ok) ==> result == 2
+//@ ensures (recheck_ok && resp_ok && !has_status) ==> result == 3
+//@ ensures (recheck_ok && resp_ok && has_status && !has_meta) ==> result == 4
+pub fn profile_probe_classify_locked(
+    recheck_ok: bool,
+    has_meta: bool,
+    meta_instance_id: []u8,
+    meta_pid: u32,
+    resp_ok: bool,
+    has_status: bool,
+    status_instance_id: []u8,
+    status_pid: u32,
+) u8 {
+    if !recheck_ok {
+        return 1
+    }
+    if !resp_ok {
+        return 2
+    }
+    if !has_status {
+        return 3
+    }
+    if !has_meta {
+        return 4
+    }
+    if meta_instance_id.len() == 0 || !b20_eq_bytes(meta_instance_id, status_instance_id) {
+        return 5
+    }
+    if !profile_is_valid_posix_pid(meta_pid) || !profile_is_valid_posix_pid(status_pid) {
+        return 6
+    }
+    return 0
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// PART B: crates/scoped-read-api/src/ (16 functions)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+// ── 6. crates/scoped-read-api/src/query.rs (8 functions) ─────────────────────────────────────
+
+/// Exact `scoped-read-api::query::valid_selector`: `1..=64` ASCII bytes in `[A-Za-z0-9_-]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (value.len() == 0 || value.len() > B20_SCOPED_MAX_SELECTOR_BYTES) ==> !result
+pub fn scoped_read_valid_selector(value: []u8) bool {
+    let n: usize = value.len()
+    if n == 0 || n > B20_SCOPED_MAX_SELECTOR_BYTES {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = value[i]
+        if !b20_is_alnum(b) && b != 95 && b != 45 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Bug-fix #7a (`crates/scoped-read-api/src/query.rs:57-135`, `exact_page_limit`):
+/// Overflow-proof single-pass RFC 8259 JSON decimal parser accepting ONLY exact mathematical
+/// integers in `1..=50` (returning `0` on any invalid or out-of-range token).
+/// Eliminates the hardcoded `8194` exponent cap and unchecked `as i64` casts; works cleanly
+/// for arbitrary slice lengths without overflow or f64 rounding drift.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= B20_SCOPED_MAX_PAGE
+//@ ensures raw.len() == 0 ==> result == 0
+pub fn scoped_read_exact_page_limit(raw: []u8) usize {
+    let n: usize = raw.len()
+    if n == 0 || !b20_is_digit(raw[0]) {
+        return 0
+    }
+    var i: usize = 0
+    var total_digits: usize = 0
+    var frac_digits: usize = 0
+    var has_nonzero: bool = false
+    var first_nz: usize = 0
+    var last_nz: usize = 0
+    var d0: usize = 0
+    var d1: usize = 0
+    // Integer part digits.
+    //@ invariant i <= n && total_digits == i && d0 <= 9 && d1 <= 9 && (!has_nonzero || (first_nz <= last_nz && last_nz < total_digits))
+    //@ decreases n - i
+    for i < n && b20_is_digit(raw[i]) {
+        let val: usize = usize(raw[i] - 48)
+        if !has_nonzero {
+            if val != 0 {
+                has_nonzero = true
+                first_nz = total_digits
+                last_nz = total_digits
+                d0 = val
+            }
+        } else {
+            if total_digits == first_nz + 1 {
+                d1 = val
+            }
+            if val != 0 {
+                last_nz = total_digits
+            }
+        }
+        total_digits += 1
+        i += 1
+    }
+    if total_digits == 0 || (total_digits > 1 && raw[0] == 48) {
+        return 0
+    }
+    // Optional fractional part.
+    if i < n && raw[i] == 46 {
+        i += 1
+        //@ invariant i <= n && total_digits <= i && frac_digits <= total_digits && d0 <= 9 && d1 <= 9 && (!has_nonzero || (first_nz <= last_nz && last_nz < total_digits))
+        //@ decreases n - i
+        for i < n && b20_is_digit(raw[i]) {
+            let val: usize = usize(raw[i] - 48)
+            if !has_nonzero {
+                if val != 0 {
+                    has_nonzero = true
+                    first_nz = total_digits
+                    last_nz = total_digits
+                    d0 = val
+                }
+            } else {
+                if total_digits == first_nz + 1 {
+                    d1 = val
+                }
+                if val != 0 {
+                    last_nz = total_digits
+                }
+            }
+            total_digits += 1
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 {
+            return 0
+        }
+    }
+    // Optional exponent part.
+    var exp_neg: bool = false
+    var exp_abs: usize = 0
+    let max_before_mul: usize = (B20_USIZE_MAX - 9) / 10
+    if i < n && (raw[i] == 101 || raw[i] == 69) {
+        i += 1
+        if i < n && (raw[i] == 43 || raw[i] == 45) {
+            exp_neg = raw[i] == 45
+            i += 1
+        }
+        let exp_start: usize = i
+        //@ invariant exp_start <= i && i <= n && exp_abs <= n
+        //@ decreases n - i
+        for i < n && b20_is_digit(raw[i]) {
+            if exp_abs > max_before_mul {
+                return 0
+            }
+            exp_abs = exp_abs * 10 + usize(raw[i] - 48)
+            if exp_abs > n {
+                return 0
+            }
+            i += 1
+        }
+        if i == exp_start {
+            return 0
+        }
+    }
+    if i != n || !has_nonzero {
+        return 0
+    }
+    let significant: usize = last_nz - first_nz + 1
+    if significant > 2 {
+        return 0
+    }
+    let trailing: usize = total_digits - 1 - last_nz
+    var scale: usize = 0
+    if !exp_neg {
+        if trailing >= frac_digits {
+            let net: usize = trailing - frac_digits
+            if exp_abs > 1 || net > 1 || exp_abs + net > 1 {
+                return 0
+            }
+            scale = exp_abs + net
+        } else {
+            let deficit: usize = frac_digits - trailing
+            if exp_abs < deficit || exp_abs - deficit > 1 {
+                return 0
+            }
+            scale = exp_abs - deficit
+        }
+    } else {
+        if trailing < frac_digits {
+            return 0
+        }
+        let net: usize = trailing - frac_digits
+        if net < exp_abs || net - exp_abs > 1 {
+            return 0
+        }
+        scale = net - exp_abs
+    }
+    if significant + scale > 2 {
+        return 0
+    }
+    var value: usize = d0
+    if significant == 2 {
+        value = d0 * 10 + d1
+    } else if scale == 1 {
+        value = d0 * 10
+    }
+    if value < 1 || value > B20_SCOPED_MAX_PAGE {
+        return 0
+    }
+    return value
+}
+
+/// Parses wire operation string into canonical tag `0..=6`, or `255` on unknown:
+///   `0="projects.list"`, `1="threads.list"`, `2="thread.status"`, `3="backlog.list"`,
+///   `4="backlog.card"`, `5="backlog.card.text"`, `6="thread.answers.list"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6 || result == 255
+pub fn scoped_read_parse_operation(name: []u8) u8 {
+    if b20_eq_bytes(name, "projects.list".bytes()) {
+        return 0
+    }
+    if b20_eq_bytes(name, "threads.list".bytes()) {
+        return 1
+    }
+    if b20_eq_bytes(name, "thread.status".bytes()) {
+        return 2
+    }
+    if b20_eq_bytes(name, "backlog.list".bytes()) {
+        return 3
+    }
+    if b20_eq_bytes(name, "backlog.card".bytes()) {
+        return 4
+    }
+    if b20_eq_bytes(name, "backlog.card.text".bytes()) {
+        return 5
+    }
+    if b20_eq_bytes(name, "thread.answers.list".bytes()) {
+        return 6
+    }
+    return 255
+}
+
+/// Maps `Operation` tag (`0..=6`) to required `Capability` tag:
+///   `255=None` (`0..=2`), `0=BacklogStatus` (`3..=4`), `1=BacklogContent` (`5`),
+///   `2=ThreadAnswers` (`6`), `254=InvalidOp` (`> 6`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures op_tag <= 2 ==> result == 255
+//@ ensures (op_tag == 3 || op_tag == 4) ==> result == 0
+//@ ensures op_tag == 5 ==> result == 1
+//@ ensures op_tag == 6 ==> result == 2
+//@ ensures op_tag > 6 ==> result == 254
+pub fn scoped_read_operation_capability(op_tag: u8) u8 {
+    if op_tag <= 2 {
+        return 255
+    }
+    if op_tag == 3 || op_tag == 4 {
+        return 0
+    }
+    if op_tag == 5 {
+        return 1
+    }
+    if op_tag == 6 {
+        return 2
+    }
+    return 254
+}
+
+/// Exact `Operation::revision` check: `0..=2` -> `"aq.outside.status.v1"`,
+/// `3..=6` -> `"aq.outside.read.v1"`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures op_tag > 6 ==> !result
+pub fn scoped_read_operation_revision_matches(op_tag: u8, revision: []u8) bool {
+    if op_tag <= 2 {
+        return b20_eq_bytes(revision, "aq.outside.status.v1".bytes())
+    }
+    if op_tag <= 6 {
+        return b20_eq_bytes(revision, "aq.outside.read.v1".bytes())
+    }
+    return false
+}
+
+/// Exact `Operation::request_bytes`: `4096` (`0..=2`), `8192` (`3..=6`), `0` (invalid).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures op_tag <= 2 ==> result == B20_SCOPED_STATUS_REQUEST_BYTES
+//@ ensures (op_tag >= 3 && op_tag <= 6) ==> result == B20_SCOPED_READ_REQUEST_BYTES
+//@ ensures op_tag > 6 ==> result == 0
+pub fn scoped_read_operation_request_bytes(op_tag: u8) usize {
+    if op_tag <= 2 {
+        return B20_SCOPED_STATUS_REQUEST_BYTES
+    }
+    if op_tag <= 6 {
+        return B20_SCOPED_READ_REQUEST_BYTES
+    }
+    return 0
+}
+
+/// Exact `Operation::response_bytes`: `16384` (`0..=2`), `65536` (`3..=6`), `0` (invalid).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures op_tag <= 2 ==> result == B20_SCOPED_STATUS_RESPONSE_BYTES
+//@ ensures (op_tag >= 3 && op_tag <= 6) ==> result == B20_SCOPED_READ_RESPONSE_BYTES
+//@ ensures op_tag > 6 ==> result == 0
+pub fn scoped_read_operation_response_bytes(op_tag: u8) usize {
+    if op_tag <= 2 {
+        return B20_SCOPED_STATUS_RESPONSE_BYTES
+    }
+    if op_tag <= 6 {
+        return B20_SCOPED_READ_RESPONSE_BYTES
+    }
+    return 0
+}
+
+/// Exact `scoped-read-api::query::object_shape`: skips only RFC 8259 whitespace (` `, `\t`, `\r`, `\n`)
+/// and requires first non-whitespace byte to be `'{'`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() == 0 ==> !result
+pub fn scoped_read_object_shape(raw: []u8) bool {
+    let n: usize = raw.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n && b20_is_json_ws(raw[i]) {
+        i += 1
+    }
+    if i >= n {
+        return false
+    }
+    return raw[i] == 123
+}
+
+// ── 7. crates/scoped-read-api/src/dto.rs & lib.rs (8 functions) ──────────────────────────────
+
+/// Per-operation required/supported query-argument bitmask:
+///   bit 0 (`1`): paged (`Projects=0`, `Threads=1`, `Backlog=3`, `Answers=6`)
+///   bit 1 (`2`): `project_ref` (`1..=6`)
+///   bit 2 (`4`): `thread_ref` (`ThreadStatus=2`, `Answers=6`)
+///   bit 3 (`8`): `card_ref` (`Card=4`, `CardText=5`)
+/// Returns `0` for `op_tag > 6`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures op_tag > 6 ==> result == 0
+//@ ensures result <= 15
+pub fn scoped_read_operation_arg_mask(op_tag: u8) u8 {
+    match op_tag {
+        0 => return 1
+        1 => return 3
+        2 => return 6
+        3 => return 3
+        4 => return 10
+        5 => return 10
+        6 => return 7
+        _ => return 0
+    }
+}
+
+/// Combined request envelope admission check: object shape, valid operation, matching revision,
+/// and exact per-operation byte bound.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!is_object || op_tag > 6) ==> !result
+pub fn scoped_read_request_envelope_ok(
+    op_tag: u8,
+    revision: []u8,
+    raw_len: usize,
+    is_object: bool,
+) bool {
+    if !is_object || op_tag > 6 {
+        return false
+    }
+    let limit: usize = scoped_read_operation_request_bytes(op_tag)
+    if raw_len > limit {
+        return false
+    }
+    return scoped_read_operation_revision_matches(op_tag, revision)
+}
+
+/// Exact `dto::bounded`: UTF-8 byte length `<= 8192` (`MAX_ITEM_BYTES`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> byte_len <= B20_SCOPED_MAX_ITEM_BYTES
+pub fn scoped_read_item_text_bounded(byte_len: usize) bool {
+    return byte_len <= B20_SCOPED_MAX_ITEM_BYTES
+}
+
+/// Bug-fix #7b (`crates/scoped-read-api/src/dto.rs:119-133`, `valid_page`):
+/// Strictly requires paged operation (`0, 1, 3, 6`), `1 <= query_limit <= 50` (no silent clamping
+/// or `limit == 0` acceptance), `item_count <= query_limit`, no `next_cursor` on empty page,
+/// no duplicate item keys, and no cursor self-loop (`next_cursor == query_cursor`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (query_limit == 0 || query_limit > B20_SCOPED_MAX_PAGE) ==> !result
+//@ ensures (item_count > query_limit) ==> !result
+//@ ensures (item_count == 0 && has_next_cursor) ==> !result
+//@ ensures has_duplicate_key ==> !result
+//@ ensures (has_query_cursor && has_next_cursor && next_cursor_equals_query) ==> !result
+pub fn scoped_read_valid_page_bounds(
+    op_tag: u8,
+    query_limit: usize,
+    item_count: usize,
+    has_next_cursor: bool,
+    has_duplicate_key: bool,
+    has_query_cursor: bool,
+    next_cursor_equals_query: bool,
+) bool {
+    let is_paged: bool = op_tag == 0 || op_tag == 1 || op_tag == 3 || op_tag == 6
+    if !is_paged {
+        return false
+    }
+    if query_limit == 0 || query_limit > B20_SCOPED_MAX_PAGE {
+        return false
+    }
+    if item_count > query_limit {
+        return false
+    }
+    if item_count == 0 && has_next_cursor {
+        return false
+    }
+    if has_duplicate_key {
+        return false
+    }
+    if has_query_cursor && has_next_cursor && next_cursor_equals_query {
+        return false
+    }
+    return true
+}
+
+/// Exact `Body::CardText` excerpt shape & bounds invariant:
+/// `1..=2` excerpts, valid `Field` tags (`0=Title`, `1=Description`), distinct fields when `2`,
+/// and each text `<= 8192` UTF-8 bytes.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (excerpt_count == 0 || excerpt_count > 2) ==> !result
+//@ ensures (excerpt_count == 2 && field0_tag == field1_tag) ==> !result
+pub fn scoped_read_valid_card_text_excerpts(
+    excerpt_count: usize,
+    field0_tag: u8,
+    text0_bytes: usize,
+    field1_tag: u8,
+    text1_bytes: usize,
+) bool {
+    if excerpt_count == 1 {
+        return field0_tag <= 1 && text0_bytes <= B20_SCOPED_MAX_ITEM_BYTES
+    }
+    if excerpt_count == 2 {
+        return (
+            field0_tag <= 1
+            && field1_tag <= 1
+            && field0_tag != field1_tag
+            && text0_bytes <= B20_SCOPED_MAX_ITEM_BYTES
+            && text1_bytes <= B20_SCOPED_MAX_ITEM_BYTES
+        )
+    }
+    return false
+}
+
+/// Exact 1-to-1 correlation between `Operation` (`0..=6`) and `Body` (`0..=6`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (op_tag <= 6 && op_tag == body_tag)
+pub fn scoped_read_body_matches_operation(op_tag: u8, body_tag: u8) bool {
+    return op_tag <= 6 && op_tag == body_tag
+}
+
+/// Overflow-safe `LimitedBuffer::write` capacity guard (`used <= limit && add <= limit - used`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (used <= limit && add <= limit - used)
+pub fn scoped_read_limited_buffer_can_write(used: usize, add: usize, limit: usize) bool {
+    return used <= limit && add <= limit - used
+}
+
+/// Closed wire vocabulary validator for all 6 `scoped-read-api` enums:
+///   `0=Code(0..=3)`, `1=ThreadStatus(0..=3)`, `2=Stage(0..=5)`,
+///   `3=Activity(0..=6)`, `4=Field(0..=1)`, `5=Rendition(0..=1)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures enum_kind > 5 ==> !result
+pub fn scoped_read_enum_tag_valid(enum_kind: u8, tag: u8) bool {
+    match enum_kind {
+        0 => return tag <= 3
+        1 => return tag <= 3
+        2 => return tag <= 5
+        3 => return tag <= 6
+        4 => return tag <= 1
+        5 => return tag <= 1
+        _ => return false
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// PART C: crates/cli/src/ (30 functions)
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+// ── 8. crates/cli/src/ext.rs (3 functions) ───────────────────────────────────────────────────
+
+/// Bug-fix #13a (`crates/cli/src/ext.rs:49`):
+/// Clamps `--timeout-secs` to `[1, 3600]`, preventing both 0s timeouts and `u64::MAX` overflows
+/// in `setsockopt(SO_RCVTIMEO)` (`EINVAL` on Darwin/Linux).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= B20_CLI_EXT_MAX_TIMEOUT_SECS
+//@ ensures timeout_secs == 0 ==> result == 1
+//@ ensures timeout_secs > B20_CLI_EXT_MAX_TIMEOUT_SECS ==> result == B20_CLI_EXT_MAX_TIMEOUT_SECS
+//@ ensures (timeout_secs >= 1 && timeout_secs <= B20_CLI_EXT_MAX_TIMEOUT_SECS) ==> result == timeout_secs
+pub fn cli_ext_clamp_timeout_secs(timeout_secs: u64) u64 {
+    if timeout_secs < 1 {
+        return 1
+    }
+    if timeout_secs > B20_CLI_EXT_MAX_TIMEOUT_SECS {
+        return B20_CLI_EXT_MAX_TIMEOUT_SECS
+    }
+    return timeout_secs
+}
+
+/// Bug-fix #13b (`crates/cli/src/ext.rs:41-45`, matching `crates/engine/src/control.rs:173-178`,
+/// `validate_module_id`, and `validate_control_op`):
+/// Requires lowercase ASCII start `[a-z]` and lowercase body `[a-z0-9_-]`; when `allow_dot_op`
+/// is `false` (module ID), enforces `<= 32` bytes and forbids `.`; when `allow_dot_op` is `true`
+/// (control op), enforces `<= 64` bytes and allows `.` (e.g. `"pair.open"`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (s.len() == 0 || (!allow_dot_op && s.len() > B20_CLI_EXT_MAX_MODULE_LEN) || s.len() > B20_CLI_EXT_MAX_OP_LEN) ==> !result
+pub fn cli_ext_validate_ident(s: []u8, allow_dot_op: bool) bool {
+    let n: usize = s.len()
+    var max_len: usize = B20_CLI_EXT_MAX_MODULE_LEN
+    if allow_dot_op {
+        max_len = B20_CLI_EXT_MAX_OP_LEN
+    }
+    if n == 0 || n > max_len {
+        return false
+    }
+    if !b20_is_lower(s[0]) {
+        return false
+    }
+    var i: usize = 1
+    //@ invariant 1 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = s[i]
+        let ok: bool = (
+            b20_is_lower(b) || b20_is_digit(b) || b == 95 || b == 45 || (allow_dot_op && b == 46)
+        )
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `cmd_ext` exit code rule: `0` iff JSON parsed, control request succeeded, and `resp.ok == true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (json_valid && request_ok && resp_ok) ==> result == 0
+//@ ensures (!json_valid || !request_ok || !resp_ok) ==> result == 1
+pub fn cli_ext_exit_code(json_valid: bool, request_ok: bool, resp_ok: bool) i32 {
+    if json_valid && request_ok && resp_ok {
+        return 0
+    }
+    return 1
+}
+
+// ── 9. crates/cli/src/ordinary_open.rs (4 functions) ─────────────────────────────────────────
+
+/// Bug-fix #8a (`crates/cli/src/ordinary_open.rs:153`):
+/// Strictly validates `http_addr` before interpolating into `open.html` POST form `action="..."`,
+/// allowing ONLY loopback hosts (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`) with
+/// exact nonzero port `1..=65535` (blocks HTML attribute injection, XSS, and external redirect).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures addr.len() < 7 ==> !result
+pub fn cli_open_validate_http_addr(addr: []u8) bool {
+    let n: usize = addr.len()
+    if n < 7 || n > 20 {
+        return false
+    }
+    if n >= 11 && b20_eq_range(addr, 0, 10, "127.0.0.1:".bytes()) {
+        return b20_parse_nonzero_port_range(addr, 10, n) != 0
+    }
+    if n >= 11 && b20_eq_range(addr, 0, 10, "localhost:".bytes()) {
+        return b20_parse_nonzero_port_range(addr, 10, n) != 0
+    }
+    if b20_eq_range(addr, 0, 6, "[::1]:".bytes()) {
+        return b20_parse_nonzero_port_range(addr, 6, n) != 0
+    }
+    return false
+}
+
+/// Bug-fix #8b (`crates/cli/src/ordinary_open.rs:143, 154`):
+/// Strictly validates bootstrap auth code before interpolating into `<input value="{code}">`,
+/// requiring `1..=256` bytes strictly in `[A-Za-z0-9._~-]` (zero `"`, `'`, `<`, `>`, `&`,
+/// whitespace, or control chars).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (code.len() == 0 || code.len() > B20_CLI_BOOTSTRAP_CODE_MAX) ==> !result
+pub fn cli_open_validate_bootstrap_code(code: []u8) bool {
+    let n: usize = code.len()
+    if n == 0 || n > B20_CLI_BOOTSTRAP_CODE_MAX {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = code[i]
+        if !b20_is_alnum(b) && b != 46 && b != 95 && b != 126 && b != 45 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Pure `ordinary_open::wait_until_ready` deadline state transition (`RIVAL_START_LIMIT = 5000ms`):
+///   `probe_tag`: `0=Running`, `1=Stopped`, `2=Unreachable`.
+///   Writes updated deadline into `out_deadline[0]`.
+///   Returns: `0=Ready`, `1=TimedOutAfterExit`, `2=TimedOutStillAlive`, `3=ContinuePoll`,
+///   or `255=OutputBufferTooSmall`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_deadline.len() < 1 ==> result == 255
+//@ ensures (out_deadline.len() >= 1 && probe_tag == 0) ==> result == 0
+//@ ensures out_deadline.len() >= 1 ==> result <= 3
+pub fn cli_open_wait_step(
+    probe_tag: u8,
+    child_exited_now: bool,
+    already_exited: bool,
+    now_ms: u64,
+    deadline_ms: u64,
+    out_deadline: mut []u64,
+) u8 {
+    if out_deadline.len() < 1 {
+        return 255
+    }
+    if probe_tag == 0 {
+        out_deadline[0] = deadline_ms
+        return 0
+    }
+    var eff_deadline: u64 = deadline_ms
+    let exited: bool = already_exited || child_exited_now
+    if !already_exited && child_exited_now {
+        var rival_end: u64 = B20_U64_MAX
+        if now_ms <= B20_U64_MAX - B20_CLI_OPEN_RIVAL_START_LIMIT_MS {
+            rival_end = now_ms + B20_CLI_OPEN_RIVAL_START_LIMIT_MS
+        }
+        if rival_end < eff_deadline {
+            eff_deadline = rival_end
+        }
+    }
+    out_deadline[0] = eff_deadline
+    if now_ms >= eff_deadline {
+        if exited {
+            return 1
+        }
+        return 2
+    }
+    return 3
+}
+
+/// `cmd_open` initial probe dispatch: `0=Running -> 0 (UseRunning)`,
+/// `1=Stopped -> 1 (SpawnEngine)`, `2=Unreachable/unknown -> 2 (Exit4Unreachable)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures probe_tag == 0 ==> result == 0
+//@ ensures probe_tag == 1 ==> result == 1
+//@ ensures probe_tag >= 2 ==> result == 2
+pub fn cli_open_probe_action(probe_tag: u8) u8 {
+    if probe_tag == 0 {
+        return 0
+    }
+    if probe_tag == 1 {
+        return 1
+    }
+    return 2
+}
+
+// ── 10. crates/cli/src/preserve_isolated.rs (5 functions) ────────────────────────────────────
+
+/// Bug-fix #9a (`crates/cli/src/preserve_isolated.rs:80-88`, matching `marker::safe_name`):
+/// Validates `--new-name` passed to `--aq-preserve-isolated-launcher <name>`: `1..=40` bytes
+/// strictly in `[A-Za-z0-9_-]` (forbidding `.`, allowing leading `_`) and rejecting leading `-`
+/// to block CLI argv flag injection.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (name.len() == 0 || name.len() > B20_CLI_PRESERVE_NAME_MAX) ==> !result
+pub fn cli_preserve_validate_pilot_name(name: []u8) bool {
+    return b20_is_preserve_safe_name_range(name, 0, name.len(), true)
+}
+
+/// Bug-fix #9b (`crates/cli/src/preserve_isolated.rs:54, 66`):
+/// Symmetric frame length bound (`1..=32768`) for BOTH `send()` and `receive()` (fixes `send()`
+/// failing to reject 0-byte frames that `receive()` rejects).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (len >= 1 && len <= B20_CLI_PRESERVE_MAX_FRAME)
+pub fn cli_preserve_valid_frame_len(len: usize) bool {
+    return len >= 1 && len <= B20_CLI_PRESERVE_MAX_FRAME
+}
+
+/// Bug-fix #9c (`crates/cli/src/preserve_isolated.rs:105-124`):
+/// Bounded 256-byte operator command parser with strict key identifier validation.
+/// Returns command/status tag:
+///   `0=Status`, `1=Output`, `2=Start`, `3=Restart`, `4=Stop`, `5=Upgrade` (writes key `[lo, hi]`
+///   into `out_key_span[0..2]` for `2..=5`),
+///   `10=Eof`, `11=Incomplete`, `12=BlankSkip`, `13=UsageError`, `14=InvalidKey`,
+///   `255=OutputBufferTooSmall`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_key_span.len() < 2 ==> result == 255
+//@ ensures (out_key_span.len() >= 2 && line.len() == 0) ==> result == 10
+//@ ensures (out_key_span.len() >= 2 && line.len() > B20_CLI_PRESERVE_MAX_LINE) ==> result == 11
+//@ ensures (result >= 2 && result <= 5) ==> (out_key_span.len() >= 2 && out_key_span[0] < out_key_span[1] && out_key_span[1] <= line.len())
+pub fn cli_preserve_parse_operator_line(line: []u8, out_key_span: mut []usize) u8 {
+    if out_key_span.len() < 2 {
+        return 255
+    }
+    out_key_span[0] = 0
+    out_key_span[1] = 0
+    let n: usize = line.len()
+    if n == 0 {
+        return 10
+    }
+    if n > B20_CLI_PRESERVE_MAX_LINE || line[n - 1] != 10 {
+        return 11
+    }
+    var end: usize = n - 1
+    if end > 0 && line[end - 1] == 13 {
+        end -= 1
+    }
+    var i: usize = 0
+    //@ invariant i <= end
+    //@ decreases end - i
+    for i < end && (line[i] == 32 || line[i] == 9) {
+        i += 1
+    }
+    if i == end {
+        return 12
+    }
+    let op_lo: usize = i
+    //@ invariant op_lo <= i && i <= end
+    //@ decreases end - i
+    for i < end && line[i] != 32 && line[i] != 9 {
+        i += 1
+    }
+    let op_hi: usize = i
+    //@ invariant op_hi <= i && i <= end
+    //@ decreases end - i
+    for i < end && (line[i] == 32 || line[i] == 9) {
+        i += 1
+    }
+    var has_key: bool = false
+    var key_lo: usize = 0
+    var key_hi: usize = 0
+    if i < end {
+        has_key = true
+        key_lo = i
+        //@ invariant key_lo <= i && i <= end
+        //@ decreases end - i
+        for i < end && line[i] != 32 && line[i] != 9 {
+            i += 1
+        }
+        key_hi = i
+        //@ invariant key_hi <= i && i <= end
+        //@ decreases end - i
+        for i < end && (line[i] == 32 || line[i] == 9) {
+            i += 1
+        }
+        if i < end {
+            return 13
+        }
+    }
+    if b20_eq_range(line, op_lo, op_hi, "status".bytes()) {
+        if has_key {
+            return 13
+        }
+        return 0
+    }
+    if b20_eq_range(line, op_lo, op_hi, "output".bytes()) {
+        if has_key {
+            return 13
+        }
+        return 1
+    }
+    var cmd_tag: u8 = 13
+    if b20_eq_range(line, op_lo, op_hi, "start".bytes()) {
+        cmd_tag = 2
+    } else if b20_eq_range(line, op_lo, op_hi, "restart".bytes()) {
+        cmd_tag = 3
+    } else if b20_eq_range(line, op_lo, op_hi, "stop".bytes()) {
+        cmd_tag = 4
+    } else if b20_eq_range(line, op_lo, op_hi, "upgrade".bytes()) {
+        cmd_tag = 5
+    }
+    if cmd_tag == 13 || !has_key {
+        return 13
+    }
+    if !b20_is_preserve_safe_name_range(line, key_lo, key_hi, false) {
+        return 14
+    }
+    out_key_span[0] = key_lo
+    out_key_span[1] = key_hi
+    return cmd_tag
+}
+
+/// Bug-fix #9c (`crates/cli/src/preserve_isolated.rs:124`):
+/// Checked operator request ID increment returning `0` on `u64::MAX` exhaustion instead of wrap/panic.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures cur_id == B20_U64_MAX ==> result == 0
+//@ ensures cur_id < B20_U64_MAX ==> result == cur_id + 1
+pub fn cli_preserve_next_request_id(cur_id: u64) u64 {
+    if cur_id == B20_U64_MAX {
+        return 0
+    }
+    return cur_id + 1
+}
+
+/// Exact `preserve_isolated::receive` correlation rule (`id == expected_id && body.ok is bool`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (has_resp_id && resp_id == expected_id && has_bool_ok)
+pub fn cli_preserve_frame_correlates(
+    expected_id: u64,
+    has_resp_id: bool,
+    resp_id: u64,
+    has_bool_ok: bool,
+) bool {
+    return has_resp_id && resp_id == expected_id && has_bool_ok
+}
+
+// ── 11. crates/cli/src/remote.rs (8 functions) ───────────────────────────────────────────────
+
+/// Exact `remote::parse_transport` (trim + ASCII-CI):
+///   `0=tailscale_direct_tls`, `1=direct_lan_tls`, `2=tailscale_serve_fallback`,
+///   `3=e2ee_relay`, `255=invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+pub fn cli_remote_parse_transport(raw: []u8) u8 {
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b20_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b20_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if (
+        b20_eq_range_ci(raw, lo, hi, "tailscale".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "tailscale_direct".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "tailscale_direct_tls".bytes())
+    ) {
+        return 0
+    }
+    if (
+        b20_eq_range_ci(raw, lo, hi, "lan".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "direct_lan".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "direct_lan_tls".bytes())
+    ) {
+        return 1
+    }
+    if (
+        b20_eq_range_ci(raw, lo, hi, "fallback".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "tailscale_serve".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "tailscale_serve_fallback".bytes())
+    ) {
+        return 2
+    }
+    if (
+        b20_eq_range_ci(raw, lo, hi, "relay".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "e2ee_relay".bytes())
+    ) {
+        return 3
+    }
+    return 255
+}
+
+/// Exact `remote::parse_scope` (trim + ASCII-CI):
+///   `0=owner_full`, `1=observer_readonly`, `255=invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1 || result == 255
+pub fn cli_remote_parse_scope(raw: []u8) u8 {
+    let n: usize = raw.len()
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b20_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b20_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if (
+        b20_eq_range_ci(raw, lo, hi, "owner".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "owner_full".bytes())
+    ) {
+        return 0
+    }
+    if (
+        b20_eq_range_ci(raw, lo, hi, "observer".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "readonly".bytes())
+        || b20_eq_range_ci(raw, lo, hi, "observer_readonly".bytes())
+    ) {
+        return 1
+    }
+    return 255
+}
+
+/// Exact `remote::parse_sas`: trimmed length == `6` and all 6 bytes are ASCII digits.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures raw.len() < 6 ==> !result
+pub fn cli_remote_parse_sas(raw: []u8) bool {
+    let n: usize = raw.len()
+    if n < 6 {
+        return false
+    }
+    var lo: usize = 0
+    //@ invariant lo <= n
+    //@ decreases n - lo
+    for lo < n && b20_is_ascii_ws(raw[lo]) {
+        lo += 1
+    }
+    var hi: usize = n
+    //@ invariant lo <= hi && hi <= n
+    //@ decreases hi - lo
+    for hi > lo && b20_is_ascii_ws(raw[hi - 1]) {
+        hi -= 1
+    }
+    if hi - lo != 6 {
+        return false
+    }
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        if !b20_is_digit(raw[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Bug-fix #10a (`crates/cli/src/remote.rs:38-40`, matching `crates/remote/src/model/transport.rs:193-283`):
+/// Strictly validates canonical lowercase HTTPS origins `https://<host>[:<port>]` (`<= 267` bytes),
+/// rejecting uppercase hosts, `http://`, userinfo `@`, paths `/`, queries `?`, fragments `#`,
+/// `localhost`/`*.localhost`, numeric/hex TLDs (`foo.123`, `0x7f000001`), loopback/0/broadcast/
+/// multicast IPv4, `::`/`::1`/`ff00::/8` and forbidden IPv4-mapped/compatible IPv6, and port `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (origin.len() <= 8 || origin.len() > B20_CLI_REMOTE_ORIGIN_MAX) ==> !result
+pub fn cli_remote_validate_https_origin(origin: []u8) bool {
+    let n: usize = origin.len()
+    if n <= 8 || n > B20_CLI_REMOTE_ORIGIN_MAX {
+        return false
+    }
+    if !b20_eq_range(origin, 0, 8, "https://".bytes()) {
+        return false
+    }
+    if origin[8] == 91 {
+        // Bracketed IPv6 literal: https://[...][:port]
+        var close: usize = 9
+        //@ invariant 9 <= close && close <= n
+        //@ decreases n - close
+        for close < n && origin[close] != 93 {
+            close += 1
+        }
+        if close >= n {
+            return false
+        }
+        if !b20_valid_remote_ipv6_body(origin, 9, close) {
+            return false
+        }
+        if close + 1 == n {
+            return true
+        }
+        if origin[close + 1] != 58 {
+            return false
+        }
+        return b20_parse_nonzero_port_range(origin, close + 2, n) != 0
+    }
+    var colon: usize = 8
+    //@ invariant 8 <= colon && colon <= n
+    //@ decreases n - colon
+    for colon < n && origin[colon] != 58 {
+        colon += 1
+    }
+    if !b20_valid_remote_dns_or_ipv4_host(origin, 8, colon) {
+        return false
+    }
+    if colon == n {
+        return true
+    }
+    return b20_parse_nonzero_port_range(origin, colon + 1, n) != 0
+}
+
+/// Bug-fix #10b (`crates/cli/src/remote.rs:41-43`, `RemoteCommand::Enable --port`):
+/// Resolves optional TLS listen port: defaults to `43443` when omitted; returns `0` (invalid)
+/// when caller explicitly passes `--port 0`; otherwise returns `port` (`1..=65535`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !has_port ==> result == B20_CLI_REMOTE_DEFAULT_PORT
+//@ ensures (has_port && port == 0) ==> result == 0
+//@ ensures (has_port && port > 0) ==> result == port
+pub fn cli_remote_effective_port(has_port: bool, port: u16) u16 {
+    if !has_port {
+        return B20_CLI_REMOTE_DEFAULT_PORT
+    }
+    return port
+}
+
+/// Bug-fix #10c (`crates/cli/src/remote.rs:64-87`):
+/// Validates `request_id`, `device_id`, and `window_id` (`1..=128` bytes, ASCII `[A-Za-z0-9._:-]`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (id.len() == 0 || id.len() > B20_CLI_REMOTE_ENTITY_ID_MAX) ==> !result
+pub fn cli_remote_validate_entity_id(id: []u8) bool {
+    let n: usize = id.len()
+    if n == 0 || n > B20_CLI_REMOTE_ENTITY_ID_MAX {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let b: u8 = id[i]
+        if !b20_is_alnum(b) && b != 46 && b != 95 && b != 58 && b != 45 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Fail-closed paired device state classifier matching server SQLite/Rust `Option::is_some()`
+/// semantics (`crates/cli/src/remote.rs:270-274`): any present `revoked_at_ms` (including `0`)
+/// is classified `1=Revoked`; absent (`!has_revoked_at`) is `0=Active`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+//@ ensures has_revoked_at ==> result == 1
+//@ ensures !has_revoked_at ==> result == 0
+pub fn cli_remote_device_state_tag(has_revoked_at: bool, revoked_at_ms: u64) u8 {
+    if has_revoked_at && (revoked_at_ms == 0 || revoked_at_ms > 0) {
+        return 1
+    }
+    return 0
+}
+
+/// `remote::format_human` output mode for the 10 `RemoteCommand` variants (`0..=9`):
+///   `0=SummaryLine` (`Status/Enable/Resume/Disable`), `1=NoPairedDevices` (`Devices`, 0),
+///   `2=DevicesTsv` (`Devices`, >0), `3=RevokedLine` (`Revoke`), `4=KilledAllLine` (`KillAll`),
+///   `5=PrettyJson` (`PairOpen/Approve/Reject` or unknown).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures cmd_tag <= 3 ==> result == 0
+//@ ensures (cmd_tag == 7 && devices_count == 0) ==> result == 1
+//@ ensures (cmd_tag == 7 && devices_count > 0) ==> result == 2
+//@ ensures cmd_tag == 8 ==> result == 3
+//@ ensures cmd_tag == 9 ==> result == 4
+pub fn cli_remote_human_format_mode(cmd_tag: u8, devices_count: usize) u8 {
+    if cmd_tag <= 3 {
+        return 0
+    }
+    if cmd_tag == 7 {
+        if devices_count == 0 {
+            return 1
+        }
+        return 2
+    }
+    if cmd_tag == 8 {
+        return 3
+    }
+    if cmd_tag == 9 {
+        return 4
+    }
+    return 5
+}
+
+// ── 12. crates/cli/src/reports.rs (5 functions) ──────────────────────────────────────────────
+
+/// Exact `reports::standing` parser (strict lowercase, no whitespace trimming):
+///   `0="new"`, `1="confirmed"`, `2="in_work"`, `3="fixed"`, `4="not_a_bug"`, `255=invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4 || result == 255
+pub fn cli_reports_parse_standing(word: []u8) u8 {
+    if b20_eq_bytes(word, "new".bytes()) {
+        return 0
+    }
+    if b20_eq_bytes(word, "confirmed".bytes()) {
+        return 1
+    }
+    if b20_eq_bytes(word, "in_work".bytes()) {
+        return 2
+    }
+    if b20_eq_bytes(word, "fixed".bytes()) {
+        return 3
+    }
+    if b20_eq_bytes(word, "not_a_bug".bytes()) {
+        return 4
+    }
+    return 255
+}
+
+/// Bug-fix #11 + BR-46 parity (`crates/cli/src/reports.rs:56-59`, matching `batch13.kova:171`):
+/// Returns `0` for `"new"` (`NewForbiddenForCli`), `1` for `"confirmed"`, `2` for `"fixed"`,
+/// `3` for `"not_a_bug"`, and `255` for invalid words, letting callers allow only `1..=3`
+/// while preserving BR-46's distinct exit-1 `"only the user"` message for `"new"` vs clap exit-2.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3 || result == 255
+pub fn cli_reports_parse_settle_state(word: []u8) u8 {
+    if b20_eq_bytes(word, "new".bytes()) {
+        return 0
+    }
+    if b20_eq_bytes(word, "confirmed".bytes()) {
+        return 1
+    }
+    if b20_eq_bytes(word, "fixed".bytes()) {
+        return 2
+    }
+    if b20_eq_bytes(word, "not_a_bug".bytes()) {
+        return 3
+    }
+    return 255
+}
+
+/// Bug-fix #12 (`crates/cli/src/reports.rs:91-94`):
+/// Rust ignored `response.ok == false` when `response.data` was `Some` and `response.error` was
+/// `None`. Requires `resp_ok && has_data && !has_error` for `0=Ok`:
+///   `0=Ok`, `1=EngineError`, `2=NotOkWithoutError`, `3=NoData`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures has_error ==> result == 1
+//@ ensures (!has_error && !resp_ok) ==> result == 2
+//@ ensures (!has_error && resp_ok && !has_data) ==> result == 3
+//@ ensures (!has_error && resp_ok && has_data) ==> result == 0
+pub fn cli_reports_response_verdict(resp_ok: bool, has_data: bool, has_error: bool) u8 {
+    if has_error {
+        return 1
+    }
+    if !resp_ok {
+        return 2
+    }
+    if !has_data {
+        return 3
+    }
+    return 0
+}
+
+/// Exact `reports::printed` standing filter: with explicit `--state`, exact match; without it,
+/// unsettled reports only (`0=New`, `1=Confirmed`, `2=InWork`; excludes `3=Fixed`, `4=NotABug`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures view_standing_tag > 4 ==> !result
+//@ ensures (view_standing_tag <= 4 && has_filter) ==> (result <==> (filter_standing_tag <= 4 && view_standing_tag == filter_standing_tag))
+//@ ensures (view_standing_tag <= 4 && !has_filter) ==> (result <==> view_standing_tag <= 2)
+pub fn cli_reports_filter_matches(
+    view_standing_tag: u8,
+    has_filter: bool,
+    filter_standing_tag: u8,
+) bool {
+    if view_standing_tag > 4 {
+        return false
+    }
+    if has_filter {
+        return filter_standing_tag <= 4 && view_standing_tag == filter_standing_tag
+    }
+    return view_standing_tag <= 2
+}
+
+/// `reports::line` attribution mode: `1=AgentInProject` iff both `project_name` and `agent_name`
+/// are non-empty, else `0=TheUser`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 1
+//@ ensures (project_name.len() > 0 && agent_name.len() > 0) ==> result == 1
+//@ ensures (project_name.len() == 0 || agent_name.len() == 0) ==> result == 0
+pub fn cli_reports_line_attribution_mode(project_name: []u8, agent_name: []u8) u8 {
+    if project_name.len() > 0 && agent_name.len() > 0 {
+        return 1
+    }
+    return 0
+}
+
+// ── 13. crates/cli/src/main.rs (5 functions) ─────────────────────────────────────────────────
+
+/// `cmd_status` (and probe-gated subcommands) exit code convention:
+///   `0=Running -> 0`, `1=Stopped -> 3`, `2=Unreachable/unknown -> 4`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures probe_tag == 0 ==> result == 0
+//@ ensures probe_tag == 1 ==> result == 3
+//@ ensures probe_tag >= 2 ==> result == 4
+pub fn cli_status_exit_code(probe_tag: u8) i32 {
+    if probe_tag == 0 {
+        return 0
+    }
+    if probe_tag == 1 {
+        return 3
+    }
+    return 4
+}
+
+/// `cmd_stop` pre-request probe action:
+///   `0=Running -> 0 (SendStop)`, `1=Stopped -> 1 (AlreadyStoppedExit0)`,
+///   `2=Unreachable/unknown -> 2 (Exit4Unreachable)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures probe_tag == 0 ==> result == 0
+//@ ensures probe_tag == 1 ==> result == 1
+//@ ensures probe_tag >= 2 ==> result == 2
+pub fn cli_stop_probe_action(probe_tag: u8) u8 {
+    if probe_tag == 0 {
+        return 0
+    }
+    if probe_tag == 1 {
+        return 1
+    }
+    return 2
+}
+
+/// `cmd_stop` response exit code: `0=ProceedToWait`, `2=ConfirmationRequired`, `1=Error`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures !transport_ok ==> result == 1
+//@ ensures (transport_ok && resp_ok) ==> result == 0
+//@ ensures (transport_ok && !resp_ok && err_is_confirmation_required) ==> result == 2
+//@ ensures (transport_ok && !resp_ok && !err_is_confirmation_required) ==> result == 1
+pub fn cli_stop_response_exit_code(
+    transport_ok: bool,
+    resp_ok: bool,
+    err_is_confirmation_required: bool,
+) i32 {
+    if !transport_ok {
+        return 1
+    }
+    if resp_ok {
+        return 0
+    }
+    if err_is_confirmation_required {
+        return 2
+    }
+    return 1
+}
+
+/// Bug-fix #14a (`crates/cli/src/main.rs:76-77, 273`):
+/// Validates `--ttl-secs` for `aq-cli pair`, enforcing `1..=3600` seconds (rejects `0` and
+/// unbounded huge TTL values).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (ttl_secs >= 1 && ttl_secs <= B20_CLI_PAIR_MAX_TTL_SECS)
+pub fn cli_pair_validate_ttl_secs(ttl_secs: u64) bool {
+    return ttl_secs >= 1 && ttl_secs <= B20_CLI_PAIR_MAX_TTL_SECS
+}
+
+/// Bug-fix #14b (`crates/cli/src/main.rs:297-303`, `cmd_pair`):
+/// Rust exited `0` and printed a blank line on `Some("")` bootstrap code. Requires valid
+/// transport, `resp_ok`, `has_code`, and a safe non-empty bootstrap code (`1..=256`, `[A-Za-z0-9._~-]`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!transport_ok || !resp_ok || !has_code || code.len() == 0) ==> result == 1
+//@ ensures result == 0 || result == 1
+pub fn cli_pair_response_exit_code(
+    transport_ok: bool,
+    resp_ok: bool,
+    has_code: bool,
+    code: []u8,
+) i32 {
+    if !transport_ok || !resp_ok || !has_code {
+        return 1
+    }
+    if !cli_open_validate_bootstrap_code(code) {
+        return 1
+    }
+    return 0
+}

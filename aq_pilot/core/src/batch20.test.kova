@@ -1,0 +1,566 @@
+import std::testing
+
+test "batch20 part A: profile lib, ordinary_path, ordinary_socket, profile_lock, ordinary_probe" {
+    // 1. profile/lib.rs + Bug #1, #2, #6
+    testing::expect(!profile_is_valid_posix_pid(0))
+    testing::expect(profile_is_valid_posix_pid(1))
+    testing::expect(profile_is_valid_posix_pid(2147483647))
+    testing::expect(!profile_is_valid_posix_pid(2147483648))
+    testing::expect(!profile_is_valid_posix_pid(4294967295))
+
+    testing::expect(profile_validate_name("default".bytes()) == 0)
+    testing::expect(profile_validate_name("work_profile-2.a".bytes()) == 0)
+    testing::expect(profile_validate_name("".bytes()) == 1)
+    testing::expect(
+        profile_validate_name(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".bytes(),
+        )
+        == 2,
+    )
+    testing::expect(profile_validate_name(".aq-preserve-isolated-v1".bytes()) == 3)
+    testing::expect(profile_validate_name(".AQ-PRESERVE-ISOLATED-V1".bytes()) == 3)
+    testing::expect(profile_validate_name("..".bytes()) == 4)
+    testing::expect(profile_validate_name(".".bytes()) == 4)
+    testing::expect(profile_validate_name("/etc/passwd".bytes()) == 4)
+    testing::expect(profile_validate_name("a/b".bytes()) == 4)
+    testing::expect(profile_validate_name("a\\b".bytes()) == 4)
+    testing::expect(profile_validate_name("bad name".bytes()) == 5)
+    testing::expect(profile_validate_name("bad\x00name".bytes()) == 5)
+    // P2-3: leading '-' rejected to prevent clap flag injection
+    testing::expect(profile_validate_name("-flag".bytes()) == 5)
+    testing::expect(profile_validate_name("--profile".bytes()) == 5)
+
+    // P1-1: EN-69 fail-closed env override classification & choice
+    testing::expect(profile_validate_env_dir_override("".bytes()) == 0)
+    testing::expect(profile_validate_env_dir_override("/tmp/aq-prof".bytes()) == 1)
+    testing::expect(profile_validate_env_dir_override("   \t\n".bytes()) == 2)
+    testing::expect(profile_validate_env_dir_override("/tmp/a\x00b".bytes()) == 2)
+    testing::expect(
+        profile_validate_env_dir_override("/tmp/.aq-preserve-isolated-v1/p".bytes()) == 3,
+    )
+    testing::expect(
+        profile_validate_env_dir_override("/tmp/.aq-preserve-isolated-v1\x00/p".bytes()) == 3,
+    )
+
+    testing::expect(profile_default_dir_choice(true, 1, true, true) == 0)
+    testing::expect(profile_default_dir_choice(true, 3, true, true) == 0)
+    testing::expect(profile_default_dir_choice(false, 1, true, true) == 1)
+    testing::expect(profile_default_dir_choice(false, 2, true, true) == 5)
+    testing::expect(profile_default_dir_choice(false, 3, true, true) == 5)
+    testing::expect(profile_default_dir_choice(false, 0, true, true) == 2)
+    testing::expect(profile_default_dir_choice(false, 0, false, true) == 3)
+    testing::expect(profile_default_dir_choice(false, 0, false, false) == 4)
+
+    testing::expect(profile_present_or_held(false, false))
+    testing::expect(profile_present_or_held(true, true))
+    testing::expect(!profile_present_or_held(true, false))
+
+    testing::expect(profile_lock_retry_action(0, 0) == 0)
+    testing::expect(profile_lock_retry_action(0, 1) == 1)
+    testing::expect(profile_lock_retry_action(8, 1) == 1)
+    testing::expect(profile_lock_retry_action(9, 1) == 2)
+    testing::expect(profile_lock_retry_action(0, 2) == 3)
+
+    testing::expect(
+        profile_validate_owner_token(
+            "  0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF\n".bytes(),
+        ),
+    )
+    testing::expect(!profile_validate_owner_token("short".bytes()))
+    testing::expect(
+        !profile_validate_owner_token(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg".bytes(),
+        ),
+    )
+
+    testing::expect(
+        profile_validate_instance_metadata(
+            "default".bytes(),
+            "inst_01".bytes(),
+            4242,
+            1797900000000,
+            "/tmp/aq/control.sock".bytes(),
+            103,
+        )
+        == 0,
+    )
+    testing::expect(
+        profile_validate_instance_metadata(
+            "../evil".bytes(),
+            "inst_01".bytes(),
+            4242,
+            1797900000000,
+            "/tmp/aq/control.sock".bytes(),
+            103,
+        )
+        == 1,
+    )
+    testing::expect(
+        profile_validate_instance_metadata(
+            "default".bytes(),
+            "".bytes(),
+            4242,
+            1797900000000,
+            "/tmp/aq/control.sock".bytes(),
+            103,
+        )
+        == 2,
+    )
+    testing::expect(
+        profile_validate_instance_metadata(
+            "default".bytes(),
+            "inst_01".bytes(),
+            4294967295,
+            1797900000000,
+            "/tmp/aq/control.sock".bytes(),
+            103,
+        )
+        == 3,
+    )
+    testing::expect(
+        profile_validate_instance_metadata(
+            "default".bytes(),
+            "inst_01".bytes(),
+            4242,
+            0,
+            "/tmp/aq/control.sock".bytes(),
+            103,
+        )
+        == 4,
+    )
+    testing::expect(
+        profile_validate_instance_metadata(
+            "default".bytes(),
+            "inst_01".bytes(),
+            4242,
+            1797900000000,
+            "/tmp/aq/other.sock".bytes(),
+            103,
+        )
+        == 5,
+    )
+
+    // 2. profile/ordinary_path.rs + Bug #3
+    testing::expect(profile_is_reserved_component(".aq-preserve-isolated-v1".bytes()))
+    testing::expect(profile_is_reserved_component(".AQ-Preserve-Isolated-V1".bytes()))
+    testing::expect(!profile_is_reserved_component(".aq-preserve-isolated-v2".bytes()))
+    testing::expect(profile_ordinary_check_lexical_path("/tmp/ordinary".bytes()) == 0)
+    testing::expect(
+        profile_ordinary_check_lexical_path("/tmp/.aq-preserve-isolated-v1/../ordinary".bytes())
+        == 1,
+    )
+    testing::expect(profile_ordinary_check_lexical_path("".bytes()) == 2)
+    testing::expect(profile_ordinary_check_lexical_path("/tmp/a\x00b".bytes()) == 4)
+    // P2-3: NUL byte cannot downgrade Reserved to HeldAmbiguous
+    testing::expect(
+        profile_ordinary_check_lexical_path("/tmp/.aq-preserve-isolated-v1/a\x00b".bytes()) == 1,
+    )
+    testing::expect(
+        profile_ordinary_check_lexical_path("/tmp/.aq-preserve-isolated-v1\x00/ordinary".bytes())
+        == 1,
+    )
+
+    testing::expect(profile_ordinary_step_verdict(0, 256, 32) == 0)
+    testing::expect(profile_ordinary_step_verdict(256, 1, 0) == 1)
+    testing::expect(profile_ordinary_step_verdict(0, 257, 0) == 1)
+    testing::expect(profile_ordinary_step_verdict(0, 1, 33) == 2)
+
+    testing::expect(profile_ordinary_part_transition(0, false, 0, false) == 0)
+    testing::expect(profile_ordinary_part_transition(1, true, 0, false) == 6)
+    testing::expect(profile_ordinary_part_transition(1, false, 0, false) == 3)
+    testing::expect(profile_ordinary_part_transition(2, true, 0, false) == 7)
+    testing::expect(profile_ordinary_part_transition(2, false, 0, false) == 4)
+    testing::expect(profile_ordinary_part_transition(3, false, 0, true) == 5)
+    testing::expect(profile_ordinary_part_transition(3, false, 1, false) == 1)
+    testing::expect(profile_ordinary_part_transition(3, false, 2, false) == 2)
+    testing::expect(profile_ordinary_part_transition(3, false, 3, false) == 8)
+
+    testing::expect(profile_ordinary_anchor_verdict(10, true, true) == 0)
+    testing::expect(profile_ordinary_anchor_verdict(10, true, false) == 1)
+    testing::expect(profile_ordinary_anchor_verdict(255, false, false) == 0)
+    testing::expect(profile_ordinary_anchor_verdict(256, false, false) == 2)
+
+    testing::expect(profile_ordinary_classify_fault(0) == 0)
+    testing::expect(profile_ordinary_classify_fault(1) == 1)
+    testing::expect(profile_ordinary_classify_fault(4) == 2)
+
+    // 3. profile/ordinary_socket.rs + Bug #4
+    testing::expect(profile_ordinary_socket_validate_path("control.sock".bytes(), 103) == 0)
+    testing::expect(profile_ordinary_socket_validate_path("/tmp/aq/control.sock".bytes(), 103) == 0)
+    testing::expect(profile_ordinary_socket_validate_path("".bytes(), 103) == 1)
+    testing::expect(
+        profile_ordinary_socket_validate_path("/tmp/a\x00/control.sock".bytes(), 103) == 2,
+    )
+    testing::expect(
+        profile_ordinary_socket_validate_path("/tmp/aq/control.sock/".bytes(), 103) == 3,
+    )
+    testing::expect(
+        profile_ordinary_socket_validate_path("/tmp/aq/xcontrol.sock".bytes(), 103) == 3,
+    )
+    testing::expect(
+        profile_ordinary_socket_validate_path(
+            "/tmp/.AQ-PRESERVE-ISOLATED-V1/control.sock".bytes(),
+            103,
+        )
+        == 4,
+    )
+    // 104-byte path: fails Darwin 103, passes Linux 107.
+    let long_sock: []u8 = "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/control.sock".bytes()
+    testing::expect(long_sock.len() == 104)
+    testing::expect(profile_ordinary_socket_validate_path(long_sock, 103) == 5)
+    testing::expect(profile_ordinary_socket_validate_path(long_sock, 107) == 0)
+    testing::expect(profile_ordinary_socket_direct_singular(true, 1))
+    testing::expect(!profile_ordinary_socket_direct_singular(true, 2))
+    testing::expect(!profile_ordinary_socket_direct_singular(false, 1))
+    testing::expect(profile_ordinary_socket_identity_unchanged(1, 2, true, 1, 1, 2, true))
+    testing::expect(!profile_ordinary_socket_identity_unchanged(1, 2, true, 1, 1, 3, true))
+    testing::expect(!profile_ordinary_socket_identity_unchanged(1, 2, true, 1, 1, 2, false))
+
+    // 4. profile/profile_lock.rs
+    testing::expect(profile_lock_direct_file(true, 1))
+    testing::expect(!profile_lock_direct_file(true, 2))
+    testing::expect(profile_lock_same_file(true, 1, 7, 99, true, 1, 7, 99))
+    testing::expect(!profile_lock_same_file(true, 1, 7, 99, true, 1, 7, 100))
+    testing::expect(profile_lock_open_precheck(0, true, 1, false) == 0)
+    testing::expect(profile_lock_open_precheck(0, false, 1, true) == 3)
+    testing::expect(profile_lock_open_precheck(1, false, 0, true) == 1)
+    testing::expect(profile_lock_open_precheck(1, false, 0, false) == 2)
+    testing::expect(profile_lock_open_precheck(2, false, 0, true) == 4)
+
+    // 5. profile/ordinary_probe.rs + Bug #5
+    testing::expect(profile_probe_stale_metadata(true, false))
+    testing::expect(profile_probe_stale_metadata(false, true))
+    testing::expect(!profile_probe_stale_metadata(false, false))
+    testing::expect(
+        profile_probe_classify_locked(
+            true,
+            true,
+            "inst-1".bytes(),
+            1234,
+            true,
+            true,
+            "inst-1".bytes(),
+            1234,
+        )
+        == 0,
+    )
+    testing::expect(
+        profile_probe_classify_locked(true, true, "".bytes(), 1234, true, true, "".bytes(), 1234)
+        == 5,
+    )
+    testing::expect(
+        profile_probe_classify_locked(
+            true,
+            true,
+            "inst-1".bytes(),
+            4294967295,
+            true,
+            true,
+            "inst-1".bytes(),
+            1234,
+        )
+        == 6,
+    )
+    testing::expect(
+        profile_probe_classify_locked(
+            false,
+            true,
+            "inst-1".bytes(),
+            1,
+            true,
+            true,
+            "inst-1".bytes(),
+            1,
+        )
+        == 1,
+    )
+}
+
+test "batch20 part B: scoped-read-api query and dto invariants" {
+    // 6. query.rs + Bug #7a
+    testing::expect(scoped_read_valid_selector("_-aZ09".bytes()))
+    testing::expect(!scoped_read_valid_selector("".bytes()))
+    testing::expect(!scoped_read_valid_selector("a.b".bytes()))
+    testing::expect(!scoped_read_valid_selector("a/b".bytes()))
+
+    testing::expect(scoped_read_exact_page_limit("1".bytes()) == 1)
+    testing::expect(scoped_read_exact_page_limit("50".bytes()) == 50)
+    testing::expect(scoped_read_exact_page_limit("1.0".bytes()) == 1)
+    testing::expect(scoped_read_exact_page_limit("50.0000".bytes()) == 50)
+    testing::expect(scoped_read_exact_page_limit("0.0001e4".bytes()) == 1)
+    testing::expect(scoped_read_exact_page_limit("50e+000".bytes()) == 50)
+    testing::expect(scoped_read_exact_page_limit("50E00".bytes()) == 50)
+    testing::expect(scoped_read_exact_page_limit("5000e-2".bytes()) == 50)
+    testing::expect(scoped_read_exact_page_limit("0.5e1".bytes()) == 5)
+    testing::expect(scoped_read_exact_page_limit("10.0e-1".bytes()) == 1)
+    testing::expect(scoped_read_exact_page_limit("1000.000e-3".bytes()) == 1)
+    testing::expect(scoped_read_exact_page_limit("0".bytes()) == 0)
+    testing::expect(scoped_read_exact_page_limit("-1".bytes()) == 0)
+    testing::expect(scoped_read_exact_page_limit("51".bytes()) == 0)
+    testing::expect(scoped_read_exact_page_limit("01".bytes()) == 0)
+    testing::expect(scoped_read_exact_page_limit("1.0000000000000000001".bytes()) == 0)
+    testing::expect(scoped_read_exact_page_limit("1e99999".bytes()) == 0)
+    testing::expect(scoped_read_exact_page_limit("1.".bytes()) == 0)
+    testing::expect(scoped_read_exact_page_limit("1e".bytes()) == 0)
+
+    testing::expect(scoped_read_parse_operation("projects.list".bytes()) == 0)
+    testing::expect(scoped_read_parse_operation("threads.list".bytes()) == 1)
+    testing::expect(scoped_read_parse_operation("thread.status".bytes()) == 2)
+    testing::expect(scoped_read_parse_operation("backlog.list".bytes()) == 3)
+    testing::expect(scoped_read_parse_operation("backlog.card".bytes()) == 4)
+    testing::expect(scoped_read_parse_operation("backlog.card.text".bytes()) == 5)
+    testing::expect(scoped_read_parse_operation("thread.answers.list".bytes()) == 6)
+    testing::expect(scoped_read_parse_operation("thread.send".bytes()) == 255)
+
+    testing::expect(scoped_read_operation_capability(0) == 255)
+    testing::expect(scoped_read_operation_capability(3) == 0)
+    testing::expect(scoped_read_operation_capability(5) == 1)
+    testing::expect(scoped_read_operation_capability(6) == 2)
+    testing::expect(scoped_read_operation_capability(7) == 254)
+
+    testing::expect(scoped_read_operation_revision_matches(0, "aq.outside.status.v1".bytes()))
+    testing::expect(!scoped_read_operation_revision_matches(0, "aq.outside.read.v1".bytes()))
+    testing::expect(scoped_read_operation_revision_matches(3, "aq.outside.read.v1".bytes()))
+    testing::expect(!scoped_read_operation_revision_matches(3, "aq.outside.status.v1".bytes()))
+    testing::expect(scoped_read_operation_request_bytes(2) == 4096)
+    testing::expect(scoped_read_operation_request_bytes(3) == 8192)
+    testing::expect(scoped_read_operation_response_bytes(2) == 16384)
+    testing::expect(scoped_read_operation_response_bytes(6) == 65536)
+
+    testing::expect(scoped_read_object_shape(" \t\r\n{\"a\":1}".bytes()))
+    testing::expect(!scoped_read_object_shape("[]".bytes()))
+    testing::expect(!scoped_read_object_shape("\xc2\xa0{}".bytes()))
+
+    // 7. dto.rs & lib.rs + Bug #7b
+    testing::expect(scoped_read_operation_arg_mask(0) == 1)
+    testing::expect(scoped_read_operation_arg_mask(6) == 7)
+    testing::expect(scoped_read_operation_arg_mask(5) == 10)
+    testing::expect(scoped_read_request_envelope_ok(0, "aq.outside.status.v1".bytes(), 4096, true))
+    testing::expect(!scoped_read_request_envelope_ok(0, "aq.outside.status.v1".bytes(), 4097, true))
+    testing::expect(scoped_read_item_text_bounded(8192))
+    testing::expect(!scoped_read_item_text_bounded(8193))
+
+    testing::expect(scoped_read_valid_page_bounds(0, 50, 50, true, false, false, false))
+    testing::expect(!scoped_read_valid_page_bounds(0, 0, 0, false, false, false, false))
+    testing::expect(!scoped_read_valid_page_bounds(0, 51, 1, false, false, false, false))
+    testing::expect(!scoped_read_valid_page_bounds(0, 10, 0, true, false, false, false))
+    testing::expect(!scoped_read_valid_page_bounds(0, 10, 2, false, true, false, false))
+    testing::expect(!scoped_read_valid_page_bounds(0, 10, 2, true, false, true, true))
+    testing::expect(!scoped_read_valid_page_bounds(2, 10, 1, false, false, false, false))
+
+    testing::expect(scoped_read_valid_card_text_excerpts(1, 0, 100, 0, 0))
+    testing::expect(scoped_read_valid_card_text_excerpts(2, 0, 8192, 1, 0))
+    testing::expect(!scoped_read_valid_card_text_excerpts(2, 0, 10, 0, 10))
+    testing::expect(!scoped_read_valid_card_text_excerpts(0, 0, 0, 0, 0))
+    testing::expect(!scoped_read_valid_card_text_excerpts(3, 0, 1, 1, 1))
+
+    testing::expect(scoped_read_body_matches_operation(6, 6))
+    testing::expect(!scoped_read_body_matches_operation(6, 5))
+    testing::expect(!scoped_read_body_matches_operation(7, 7))
+
+    testing::expect(scoped_read_limited_buffer_can_write(10, 6, 16))
+    testing::expect(!scoped_read_limited_buffer_can_write(10, 7, 16))
+    testing::expect(!scoped_read_limited_buffer_can_write(17, 0, 16))
+
+    testing::expect(scoped_read_enum_tag_valid(0, 3))
+    testing::expect(!scoped_read_enum_tag_valid(0, 4))
+    testing::expect(scoped_read_enum_tag_valid(3, 6))
+    testing::expect(!scoped_read_enum_tag_valid(3, 7))
+}
+
+test "batch20 part C: cli ext, ordinary_open, preserve_isolated, remote, reports, main" {
+    // 8. ext.rs + Bug #13 + P2-1
+    testing::expect(cli_ext_clamp_timeout_secs(0) == 1)
+    testing::expect(cli_ext_clamp_timeout_secs(30) == 30)
+    testing::expect(cli_ext_clamp_timeout_secs(999999999) == 3600)
+    testing::expect(cli_ext_validate_ident("remote".bytes(), false))
+    testing::expect(cli_ext_validate_ident("voice-gemini".bytes(), false))
+    testing::expect(cli_ext_validate_ident("mod_01".bytes(), false))
+    testing::expect(!cli_ext_validate_ident("pair.open".bytes(), false))
+    testing::expect(cli_ext_validate_ident("pair.open".bytes(), true))
+    testing::expect(cli_ext_validate_ident("revoke-device".bytes(), true))
+    testing::expect(!cli_ext_validate_ident("Remote".bytes(), false))
+    testing::expect(!cli_ext_validate_ident("1mod".bytes(), false))
+    testing::expect(!cli_ext_validate_ident("Pair.open".bytes(), true))
+    testing::expect(!cli_ext_validate_ident("abcdefghijklmnopqrstuvwxyz0123456".bytes(), false))
+    testing::expect(cli_ext_validate_ident("abcdefghijklmnopqrstuvwxyz0123456".bytes(), true))
+    testing::expect(!cli_ext_validate_ident("".bytes(), false))
+    testing::expect(!cli_ext_validate_ident("-bad".bytes(), true))
+    testing::expect(!cli_ext_validate_ident("a/b".bytes(), true))
+    testing::expect(cli_ext_exit_code(true, true, true) == 0)
+    testing::expect(cli_ext_exit_code(true, true, false) == 1)
+
+    // 9. ordinary_open.rs + Bug #8
+    testing::expect(cli_open_validate_http_addr("127.0.0.1:43210".bytes()))
+    testing::expect(cli_open_validate_http_addr("localhost:8080".bytes()))
+    testing::expect(cli_open_validate_http_addr("[::1]:3000".bytes()))
+    testing::expect(!cli_open_validate_http_addr("127.0.0.1:0".bytes()))
+    testing::expect(!cli_open_validate_http_addr("127.0.0.1:65536".bytes()))
+    testing::expect(!cli_open_validate_http_addr("evil.com:80".bytes()))
+    testing::expect(!cli_open_validate_http_addr("127.0.0.1:80\" onclick=\"x".bytes()))
+
+    testing::expect(cli_open_validate_bootstrap_code("tok_ABC-123.xyz~".bytes()))
+    testing::expect(!cli_open_validate_bootstrap_code("".bytes()))
+    testing::expect(!cli_open_validate_bootstrap_code("bad\"code".bytes()))
+    testing::expect(!cli_open_validate_bootstrap_code("bad<script>".bytes()))
+
+    var dl: [1]u64 = [0]
+    testing::expect(cli_open_wait_step(0, false, false, 100, 60000, mut dl[0..]) == 0)
+    testing::expect(dl[0] == 60000)
+    testing::expect(cli_open_wait_step(1, true, false, 1000, 60000, mut dl[0..]) == 3)
+    testing::expect(dl[0] == 6000)
+    testing::expect(cli_open_wait_step(1, false, true, 6000, 6000, mut dl[0..]) == 1)
+    testing::expect(cli_open_wait_step(1, false, false, 60000, 60000, mut dl[0..]) == 2)
+    testing::expect(cli_open_probe_action(0) == 0)
+    testing::expect(cli_open_probe_action(1) == 1)
+    testing::expect(cli_open_probe_action(2) == 2)
+
+    // 10. preserve_isolated.rs + Bug #9 + P1-5
+    testing::expect(cli_preserve_validate_pilot_name("pilot-1".bytes()))
+    testing::expect(cli_preserve_validate_pilot_name("_pilot_ok".bytes()))
+    testing::expect(
+        cli_preserve_validate_pilot_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".bytes()),
+    )
+    testing::expect(
+        !cli_preserve_validate_pilot_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".bytes()),
+    )
+    testing::expect(!cli_preserve_validate_pilot_name("pilot.1".bytes()))
+    testing::expect(!cli_preserve_validate_pilot_name("-flag".bytes()))
+    testing::expect(!cli_preserve_validate_pilot_name(".aq-preserve-isolated-v1".bytes()))
+    testing::expect(!cli_preserve_validate_pilot_name("a/b".bytes()))
+    testing::expect(!cli_preserve_valid_frame_len(0))
+    testing::expect(cli_preserve_valid_frame_len(1))
+    testing::expect(cli_preserve_valid_frame_len(32768))
+    testing::expect(!cli_preserve_valid_frame_len(32769))
+
+    var span: [2]usize = [0, 0]
+    testing::expect(cli_preserve_parse_operator_line("status\n".bytes(), mut span[0..]) == 0)
+    testing::expect(cli_preserve_parse_operator_line("output\r\n".bytes(), mut span[0..]) == 1)
+    testing::expect(cli_preserve_parse_operator_line("start job-1\n".bytes(), mut span[0..]) == 2)
+    testing::expect(span[0] == 6 && span[1] == 11)
+    testing::expect(cli_preserve_parse_operator_line("start _job1\n".bytes(), mut span[0..]) == 2)
+    testing::expect(cli_preserve_parse_operator_line("start -job1\n".bytes(), mut span[0..]) == 2)
+    testing::expect(cli_preserve_parse_operator_line("stop job_2\n".bytes(), mut span[0..]) == 4)
+    testing::expect(
+        cli_preserve_parse_operator_line("start bad.dot\n".bytes(), mut span[0..]) == 14,
+    )
+    testing::expect(
+        cli_preserve_parse_operator_line(
+            "start aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".bytes(),
+            mut span[0..],
+        )
+        == 14,
+    )
+    testing::expect(cli_preserve_parse_operator_line("status extra\n".bytes(), mut span[0..]) == 13)
+    testing::expect(cli_preserve_parse_operator_line("   \n".bytes(), mut span[0..]) == 12)
+    testing::expect(cli_preserve_parse_operator_line("status".bytes(), mut span[0..]) == 11)
+    testing::expect(cli_preserve_parse_operator_line("".bytes(), mut span[0..]) == 10)
+    testing::expect(cli_preserve_next_request_id(1) == 2)
+    testing::expect(cli_preserve_next_request_id(B20_U64_MAX) == 0)
+    testing::expect(cli_preserve_frame_correlates(5, true, 5, true))
+    testing::expect(!cli_preserve_frame_correlates(5, true, 6, true))
+
+    // 11. remote.rs + Bug #10
+    testing::expect(cli_remote_parse_transport(" Tailscale_Direct_TLS ".bytes()) == 0)
+    testing::expect(cli_remote_parse_transport("lan".bytes()) == 1)
+    testing::expect(cli_remote_parse_transport("fallback".bytes()) == 2)
+    testing::expect(cli_remote_parse_transport("relay".bytes()) == 3)
+    testing::expect(cli_remote_parse_transport("ssh".bytes()) == 255)
+    testing::expect(cli_remote_parse_scope("OWNER".bytes()) == 0)
+    testing::expect(cli_remote_parse_scope(" readonly ".bytes()) == 1)
+    testing::expect(cli_remote_parse_scope("admin".bytes()) == 255)
+    testing::expect(cli_remote_parse_sas(" 042819 ".bytes()))
+    testing::expect(!cli_remote_parse_sas("12345".bytes()))
+    testing::expect(!cli_remote_parse_sas("12ab56".bytes()))
+
+    // P1-2 & P1-3: remote origin parity with crates/remote/src/model/transport.rs:193-283
+    testing::expect(cli_remote_validate_https_origin("https://mac.tailnet.ts.net:43443".bytes()))
+    testing::expect(cli_remote_validate_https_origin("https://192.168.1.20:43443".bytes()))
+    testing::expect(cli_remote_validate_https_origin("https://[fd7a:115c:a1e0::1]:43443".bytes()))
+    testing::expect(
+        cli_remote_validate_https_origin(
+            "https://[fd7a:115c:a1e0:ab12:4843:cd96:6251::]:43443".bytes(),
+        ),
+    )
+    testing::expect(cli_remote_validate_https_origin("https://[::1:2:3:4:5:6:7]".bytes()))
+    testing::expect(cli_remote_validate_https_origin("https://[64:ff9b::192.0.2.33]:43443".bytes()))
+    testing::expect(cli_remote_validate_https_origin("https://[::ffff:192.168.1.1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[::1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[::]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[ff02::1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[::ffff:7f00:1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[::ffff:127.0.0.1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[::127.0.0.1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[::7f00:1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://[FD7A::1]".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://127.0.0.1:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://0.0.0.0:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://255.255.255.255:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://224.0.0.1:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://localhost:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://sub.localhost:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://0x7f000001:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://foo.123:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://Mac.Tailnet.ts.net:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("http://mac.tailnet.ts.net:43443".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://user@mac.tailnet.ts.net".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://mac.tailnet.ts.net/path".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://mac.tailnet.ts.net:0".bytes()))
+    testing::expect(!cli_remote_validate_https_origin("https://999.1.2.3:43443".bytes()))
+
+    testing::expect(cli_remote_effective_port(false, 0) == 43443)
+    testing::expect(cli_remote_effective_port(true, 0) == 0)
+    testing::expect(cli_remote_effective_port(true, 8443) == 8443)
+    testing::expect(cli_remote_validate_entity_id("req-123:win_1".bytes()))
+    testing::expect(!cli_remote_validate_entity_id("".bytes()))
+    testing::expect(!cli_remote_validate_entity_id("req 123".bytes()))
+    // P2-2: fail-closed Option::is_some() semantics
+    testing::expect(cli_remote_device_state_tag(false, 0) == 0)
+    testing::expect(cli_remote_device_state_tag(true, 0) == 1)
+    testing::expect(cli_remote_device_state_tag(true, 1797900000000) == 1)
+    testing::expect(cli_remote_human_format_mode(0, 0) == 0)
+    testing::expect(cli_remote_human_format_mode(7, 0) == 1)
+    testing::expect(cli_remote_human_format_mode(7, 2) == 2)
+    testing::expect(cli_remote_human_format_mode(8, 0) == 3)
+    testing::expect(cli_remote_human_format_mode(9, 0) == 4)
+    testing::expect(cli_remote_human_format_mode(4, 0) == 5)
+
+    // 12. reports.rs + Bug #11, #12 + P1-4 (BR-46 parity: "new" -> 0, invalid -> 255)
+    testing::expect(cli_reports_parse_standing("new".bytes()) == 0)
+    testing::expect(cli_reports_parse_standing("in_work".bytes()) == 2)
+    testing::expect(cli_reports_parse_standing("not_a_bug".bytes()) == 4)
+    testing::expect(cli_reports_parse_standing("NEW".bytes()) == 255)
+    testing::expect(cli_reports_parse_settle_state("new".bytes()) == 0)
+    testing::expect(cli_reports_parse_settle_state("confirmed".bytes()) == 1)
+    testing::expect(cli_reports_parse_settle_state("fixed".bytes()) == 2)
+    testing::expect(cli_reports_parse_settle_state("not_a_bug".bytes()) == 3)
+    testing::expect(cli_reports_parse_settle_state("bogus".bytes()) == 255)
+    testing::expect(cli_reports_response_verdict(true, true, false) == 0)
+    testing::expect(cli_reports_response_verdict(false, true, false) == 2)
+    testing::expect(cli_reports_response_verdict(true, false, false) == 3)
+    testing::expect(cli_reports_response_verdict(false, false, true) == 1)
+    testing::expect(cli_reports_filter_matches(0, false, 0))
+    testing::expect(!cli_reports_filter_matches(3, false, 0))
+    testing::expect(cli_reports_filter_matches(3, true, 3))
+    testing::expect(!cli_reports_filter_matches(2, true, 3))
+    testing::expect(cli_reports_line_attribution_mode("proj".bytes(), "dev".bytes()) == 1)
+    testing::expect(cli_reports_line_attribution_mode("proj".bytes(), "".bytes()) == 0)
+
+    // 13. main.rs + Bug #14
+    testing::expect(cli_status_exit_code(0) == 0)
+    testing::expect(cli_status_exit_code(1) == 3)
+    testing::expect(cli_status_exit_code(2) == 4)
+    testing::expect(cli_stop_probe_action(0) == 0)
+    testing::expect(cli_stop_probe_action(1) == 1)
+    testing::expect(cli_stop_probe_action(2) == 2)
+    testing::expect(cli_stop_response_exit_code(true, true, false) == 0)
+    testing::expect(cli_stop_response_exit_code(true, false, true) == 2)
+    testing::expect(cli_stop_response_exit_code(true, false, false) == 1)
+    testing::expect(cli_stop_response_exit_code(false, true, false) == 1)
+    testing::expect(!cli_pair_validate_ttl_secs(0))
+    testing::expect(cli_pair_validate_ttl_secs(60))
+    testing::expect(!cli_pair_validate_ttl_secs(3601))
+    testing::expect(cli_pair_response_exit_code(true, true, true, "pair_code_123".bytes()) == 0)
+    testing::expect(cli_pair_response_exit_code(true, true, true, "".bytes()) == 1)
+    testing::expect(cli_pair_response_exit_code(true, false, true, "pair_code_123".bytes()) == 1)
+}

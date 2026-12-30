@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 22);
+    assert_eq!(EXPECTED_ABI_VERSION, 23);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3393,7 +3393,7 @@ fn batch18_abi_v21_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 22);
+    assert_eq!(EXPECTED_ABI_VERSION, 23);
 
     // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
 
@@ -3924,7 +3924,7 @@ fn batch19_abi_v22_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 22);
+    assert_eq!(EXPECTED_ABI_VERSION, 23);
 
     // ── Part A (1..9) ───────────────────────────────────────────────────────────────────────
 
@@ -4462,4 +4462,701 @@ fn batch19_abi_v22_parity() {
     assert_eq!(wake_prompts_unanswered_mail_mode(2), 4);
     assert_eq!(wake_prompts_unanswered_mail_mode(4), 4);
     assert_eq!(wake_prompts_unanswered_mail_mode(9), 255);
+}
+
+#[test]
+fn batch20_abi_v23_parity_and_bugfix_regressions() {
+    use aq_kova_bridge::*;
+
+    assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
+    assert_eq!(EXPECTED_ABI_VERSION, 23);
+
+    // ── Part A: crates/profile/src/ (22 functions) ──────────────────────────────────────────
+
+    // 1. profile/lib.rs — Bug #1 (pid as libc::pid_t wrap to -1 / -pgid)
+    assert!(!profile_is_valid_posix_pid(0));
+    assert!(profile_is_valid_posix_pid(1));
+    assert!(profile_is_valid_posix_pid(i32::MAX as u32));
+    assert!(!profile_is_valid_posix_pid((i32::MAX as u32) + 1));
+    assert!(!profile_is_valid_posix_pid(u32::MAX));
+
+    // Bug #2 (profile name traversal / absolute override / reserved namespace)
+    assert_eq!(profile_validate_name(b"default"), 0);
+    assert_eq!(profile_validate_name(b"work_01-a.b"), 0);
+    assert_eq!(profile_validate_name(b""), 1);
+    let len65 = vec![b'a'; 65];
+    assert_eq!(profile_validate_name(&len65), 2);
+    assert_eq!(profile_validate_name(b".aq-preserve-isolated-v1"), 3);
+    assert_eq!(profile_validate_name(b".AQ-PRESERVE-ISOLATED-V1"), 3);
+    assert_eq!(profile_validate_name(b"/etc/passwd"), 4);
+    assert_eq!(profile_validate_name(b".."), 4);
+    assert_eq!(profile_validate_name(b"."), 4);
+    assert_eq!(profile_validate_name(b"a/b"), 4);
+    assert_eq!(profile_validate_name(b"a\\b"), 4);
+    assert_eq!(profile_validate_name(b"bad name"), 5);
+    assert_eq!(profile_validate_name(b"bad\0name"), 5);
+    // P2-3: leading '-' blocked to prevent clap flag injection
+    assert_eq!(profile_validate_name(b"-flag"), 5);
+    assert_eq!(profile_validate_name(b"--profile"), 5);
+
+    // P1-1: EN-69 fail-closed AQ_PROFILE_DIR classification & choice (never falls through on refused)
+    assert_eq!(profile_validate_env_dir_override(b""), 0);
+    assert_eq!(profile_validate_env_dir_override(b"/tmp/aq-profile"), 1);
+    assert_eq!(profile_validate_env_dir_override(b"   \t\r\n"), 2);
+    assert_eq!(profile_validate_env_dir_override(b"/tmp/a\0b"), 2);
+    assert_eq!(
+        profile_validate_env_dir_override(b"/tmp/.aq-preserve-isolated-v1/p"),
+        3
+    );
+    assert_eq!(
+        profile_validate_env_dir_override(b"/tmp/.aq-preserve-isolated-v1\0/p"),
+        3
+    );
+
+    // Directory selection & EN-69 fail-closed present_or_held
+    assert_eq!(profile_default_dir_choice(true, 1, true, true), 0);
+    assert_eq!(profile_default_dir_choice(true, 3, true, true), 0);
+    assert_eq!(profile_default_dir_choice(false, 1, true, true), 1);
+    assert_eq!(profile_default_dir_choice(false, 2, true, true), 5);
+    assert_eq!(profile_default_dir_choice(false, 3, true, true), 5);
+    assert_eq!(profile_default_dir_choice(false, 0, true, true), 2);
+    assert_eq!(profile_default_dir_choice(false, 0, false, true), 3);
+    assert_eq!(profile_default_dir_choice(false, 0, false, false), 4);
+    assert!(profile_present_or_held(false, false));
+    assert!(profile_present_or_held(true, true));
+    assert!(!profile_present_or_held(true, false));
+
+    // Lock retry schedule (10 attempts, sleep on 0..=8, fail on 9)
+    assert_eq!(profile_lock_retry_action(0, 0), 0);
+    assert_eq!(profile_lock_retry_action(0, 1), 1);
+    assert_eq!(profile_lock_retry_action(8, 1), 1);
+    assert_eq!(profile_lock_retry_action(9, 1), 2);
+    assert_eq!(profile_lock_retry_action(0, 2), 3);
+
+    // Bug #6 (owner.token must be 64 hex chars after trim, not arbitrary 1-byte/control text)
+    let hex64 = b"  0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF\n";
+    assert!(profile_validate_owner_token(hex64));
+    assert!(!profile_validate_owner_token(b"x"));
+    assert!(!profile_validate_owner_token(
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"
+    ));
+
+    // InstanceMetadata validation
+    assert_eq!(
+        profile_validate_instance_metadata(
+            b"default",
+            b"inst-01",
+            4242,
+            1_797_900_000_000,
+            b"/tmp/aq/control.sock",
+            103
+        ),
+        0
+    );
+    assert_eq!(
+        profile_validate_instance_metadata(
+            b"../evil",
+            b"inst-01",
+            4242,
+            1_797_900_000_000,
+            b"/tmp/aq/control.sock",
+            103
+        ),
+        1
+    );
+    assert_eq!(
+        profile_validate_instance_metadata(
+            b"default",
+            b"",
+            4242,
+            1_797_900_000_000,
+            b"/tmp/aq/control.sock",
+            103
+        ),
+        2
+    );
+    assert_eq!(
+        profile_validate_instance_metadata(
+            b"default",
+            b"inst-01",
+            u32::MAX,
+            1_797_900_000_000,
+            b"/tmp/aq/control.sock",
+            103
+        ),
+        3
+    );
+    assert_eq!(
+        profile_validate_instance_metadata(
+            b"default",
+            b"inst-01",
+            4242,
+            0,
+            b"/tmp/aq/control.sock",
+            103
+        ),
+        4
+    );
+    assert_eq!(
+        profile_validate_instance_metadata(
+            b"default",
+            b"inst-01",
+            4242,
+            1_797_900_000_000,
+            b"/tmp/aq/other.sock",
+            103
+        ),
+        5
+    );
+
+    // 2. profile/ordinary_path.rs — Bug #3a (NUL byte & component padding downgrade) + Bug #3b (off-by-one pending)
+    assert!(profile_is_reserved_component(b".aq-preserve-isolated-v1"));
+    assert!(profile_is_reserved_component(b".AQ-Preserve-Isolated-V1"));
+    assert!(!profile_is_reserved_component(b".aq-preserve-isolated-v2"));
+    assert_eq!(profile_ordinary_check_lexical_path(b"/tmp/ordinary"), 0);
+    assert_eq!(
+        profile_ordinary_check_lexical_path(b"/tmp/.aq-preserve-isolated-v1/../ordinary"),
+        1
+    );
+    assert_eq!(profile_ordinary_check_lexical_path(b""), 2);
+    let over_4096 = vec![b'a'; 4097];
+    assert_eq!(profile_ordinary_check_lexical_path(&over_4096), 3);
+    assert_eq!(profile_ordinary_check_lexical_path(b"/tmp/a\0b"), 4);
+    // P2-3: NUL byte cannot downgrade Reserved to HeldAmbiguous
+    assert_eq!(
+        profile_ordinary_check_lexical_path(b"/tmp/.aq-preserve-isolated-v1/a\0b"),
+        1
+    );
+    assert_eq!(
+        profile_ordinary_check_lexical_path(b"/tmp/.aq-preserve-isolated-v1\0/ordinary"),
+        1
+    );
+    // 130 components without reserved -> HeldTooManyComponents (5)
+    let many_comps = "/a".repeat(130);
+    assert_eq!(
+        profile_ordinary_check_lexical_path(many_comps.as_bytes()),
+        5
+    );
+    // 130 components WITH reserved -> still Reserved (1), never downgraded to Held!
+    let padded_reserved = format!("{}/.aq-preserve-isolated-v1", "/a".repeat(130));
+    assert_eq!(
+        profile_ordinary_check_lexical_path(padded_reserved.as_bytes()),
+        1
+    );
+
+    assert_eq!(profile_ordinary_step_verdict(255, 256, 32), 0);
+    assert_eq!(profile_ordinary_step_verdict(256, 0, 0), 1);
+    assert_eq!(profile_ordinary_step_verdict(0, 257, 0), 1);
+    assert_eq!(profile_ordinary_step_verdict(0, 0, 33), 2);
+
+    assert_eq!(profile_ordinary_part_transition(0, false, 0, false), 0);
+    assert_eq!(profile_ordinary_part_transition(1, true, 0, false), 6);
+    assert_eq!(profile_ordinary_part_transition(1, false, 0, false), 3);
+    assert_eq!(profile_ordinary_part_transition(2, true, 0, false), 7);
+    assert_eq!(profile_ordinary_part_transition(2, false, 0, false), 4);
+    assert_eq!(profile_ordinary_part_transition(3, false, 0, true), 5);
+    assert_eq!(profile_ordinary_part_transition(3, false, 1, false), 1);
+    assert_eq!(profile_ordinary_part_transition(3, false, 2, false), 2);
+    assert_eq!(profile_ordinary_part_transition(3, false, 3, false), 8);
+    assert_eq!(profile_ordinary_anchor_verdict(10, true, true), 0);
+    assert_eq!(profile_ordinary_anchor_verdict(10, true, false), 1);
+    assert_eq!(profile_ordinary_anchor_verdict(255, false, false), 0);
+    assert_eq!(profile_ordinary_anchor_verdict(256, false, false), 2);
+    assert_eq!(profile_ordinary_classify_fault(0), 0);
+    assert_eq!(profile_ordinary_classify_fault(1), 1);
+    assert_eq!(profile_ordinary_classify_fault(5), 2);
+
+    // 3. profile/ordinary_socket.rs — Bug #4 (Darwin 103 / Linux 107 sun_path + NUL)
+    assert_eq!(
+        profile_ordinary_socket_validate_path(b"control.sock", 103),
+        0
+    );
+    assert_eq!(
+        profile_ordinary_socket_validate_path(b"/tmp/aq/control.sock", 103),
+        0
+    );
+    assert_eq!(profile_ordinary_socket_validate_path(b"", 103), 1);
+    assert_eq!(
+        profile_ordinary_socket_validate_path(b"/tmp/a\0b/control.sock", 103),
+        2
+    );
+    assert_eq!(
+        profile_ordinary_socket_validate_path(b"/tmp/aq/control.sock/", 103),
+        3
+    );
+    assert_eq!(
+        profile_ordinary_socket_validate_path(b"/tmp/aq/control.sock/.", 103),
+        3
+    );
+    assert_eq!(
+        profile_ordinary_socket_validate_path(b"/tmp/.aq-preserve-isolated-v1/control.sock", 103),
+        4
+    );
+    let sock_103 = format!("/{}/control.sock", "a".repeat(89));
+    assert_eq!(sock_103.len(), 103);
+    assert_eq!(
+        profile_ordinary_socket_validate_path(sock_103.as_bytes(), 103),
+        0
+    );
+    let sock_104 = format!("/{}/control.sock", "a".repeat(90));
+    assert_eq!(sock_104.len(), 104);
+    assert_eq!(
+        profile_ordinary_socket_validate_path(sock_104.as_bytes(), 103),
+        5
+    );
+    assert_eq!(
+        profile_ordinary_socket_validate_path(sock_104.as_bytes(), 107),
+        0
+    );
+    let sock_108 = format!("/{}/control.sock", "a".repeat(94));
+    assert_eq!(sock_108.len(), 108);
+    assert_eq!(
+        profile_ordinary_socket_validate_path(sock_108.as_bytes(), 256),
+        5
+    );
+    assert!(profile_ordinary_socket_direct_singular(true, 1));
+    assert!(!profile_ordinary_socket_direct_singular(true, 2));
+    assert!(profile_ordinary_socket_identity_unchanged(
+        7, 42, true, 1, 7, 42, true
+    ));
+    assert!(!profile_ordinary_socket_identity_unchanged(
+        7, 42, true, 1, 7, 43, true
+    ));
+
+    // 4. profile/profile_lock.rs
+    assert!(profile_lock_direct_file(true, 1));
+    assert!(!profile_lock_direct_file(false, 1));
+    assert!(!profile_lock_direct_file(true, 2));
+    assert!(profile_lock_same_file(true, 1, 9, 100, true, 1, 9, 100));
+    assert!(!profile_lock_same_file(true, 1, 9, 100, true, 1, 9, 101));
+    assert_eq!(profile_lock_open_precheck(0, true, 1, false), 0);
+    assert_eq!(profile_lock_open_precheck(0, true, 2, false), 3);
+    assert_eq!(profile_lock_open_precheck(1, false, 0, true), 1);
+    assert_eq!(profile_lock_open_precheck(1, false, 0, false), 2);
+    assert_eq!(profile_lock_open_precheck(2, false, 0, true), 4);
+
+    // 5. profile/ordinary_probe.rs — Bug #5 (stale dangling symlink + empty instance_id / bad pid)
+    assert!(profile_probe_stale_metadata(true, false));
+    assert!(profile_probe_stale_metadata(false, true));
+    assert!(!profile_probe_stale_metadata(false, false));
+    assert_eq!(
+        profile_probe_classify_locked(true, true, b"inst-1", 1234, true, true, b"inst-1", 1234),
+        0
+    );
+    assert_eq!(
+        profile_probe_classify_locked(false, true, b"inst-1", 1234, true, true, b"inst-1", 1234),
+        1
+    );
+    assert_eq!(
+        profile_probe_classify_locked(true, true, b"inst-1", 1234, false, true, b"inst-1", 1234),
+        2
+    );
+    assert_eq!(
+        profile_probe_classify_locked(true, true, b"inst-1", 1234, true, false, b"inst-1", 1234),
+        3
+    );
+    assert_eq!(
+        profile_probe_classify_locked(true, false, b"", 0, true, true, b"inst-1", 1234),
+        4
+    );
+    assert_eq!(
+        profile_probe_classify_locked(true, true, b"", 1234, true, true, b"", 1234),
+        5
+    );
+    assert_eq!(
+        profile_probe_classify_locked(true, true, b"inst-1", u32::MAX, true, true, b"inst-1", 1234),
+        6
+    );
+
+    // ── Part B: crates/scoped-read-api/src/ (16 functions) ──────────────────────────────────
+
+    // 6. query.rs — Bug #7a (overflow-proof exact_page_limit including >8192-byte tokens)
+    assert!(scoped_read_valid_selector(b"q"));
+    assert!(scoped_read_valid_selector(b"_-aZ09"));
+    assert!(scoped_read_valid_selector(&[b'A'; 64]));
+    assert!(!scoped_read_valid_selector(b""));
+    assert!(!scoped_read_valid_selector(&[b'A'; 65]));
+    assert!(!scoped_read_valid_selector(b"a.b"));
+    assert!(!scoped_read_valid_selector(b"a/b"));
+
+    for (tok, expected) in [
+        ("1", 1usize),
+        ("50", 50),
+        ("1.0", 1),
+        ("50.0000", 50),
+        ("0.0001e4", 1),
+        ("50e+000", 50),
+        ("50E00", 50),
+        ("5000e-2", 50),
+        ("0.5e1", 5),
+        ("10.0e-1", 1),
+        ("1000.000e-3", 1),
+        ("0", 0),
+        ("-0", 0),
+        ("-1", 0),
+        ("51", 0),
+        ("50.1", 0),
+        ("0.1", 0),
+        ("01", 0),
+        ("1.0000000000000000001", 0),
+        ("49.9999999999999999999", 0),
+        ("1e99999", 0),
+        ("1e-99999", 0),
+        ("1e9223372036854775807", 0),
+        ("1e", 0),
+        ("1.", 0),
+    ] {
+        assert_eq!(
+            scoped_read_exact_page_limit(tok.as_bytes()),
+            expected,
+            "token={tok}"
+        );
+    }
+    let zeros_9000 = "0".repeat(9000);
+    // Rust's hardcoded 8194 cap rejected this valid mathematical 1; Kova handles arbitrary length!
+    let big_exact = format!("1{zeros_9000}e-9000");
+    assert_eq!(scoped_read_exact_page_limit(big_exact.as_bytes()), 1);
+    let big_exp_zeros = format!("1e{zeros_9000}");
+    assert_eq!(scoped_read_exact_page_limit(big_exp_zeros.as_bytes()), 1);
+
+    assert_eq!(scoped_read_parse_operation(b"projects.list"), 0);
+    assert_eq!(scoped_read_parse_operation(b"threads.list"), 1);
+    assert_eq!(scoped_read_parse_operation(b"thread.status"), 2);
+    assert_eq!(scoped_read_parse_operation(b"backlog.list"), 3);
+    assert_eq!(scoped_read_parse_operation(b"backlog.card"), 4);
+    assert_eq!(scoped_read_parse_operation(b"backlog.card.text"), 5);
+    assert_eq!(scoped_read_parse_operation(b"thread.answers.list"), 6);
+    assert_eq!(scoped_read_parse_operation(b"thread.send"), 255);
+
+    assert_eq!(scoped_read_operation_capability(0), 255);
+    assert_eq!(scoped_read_operation_capability(3), 0);
+    assert_eq!(scoped_read_operation_capability(5), 1);
+    assert_eq!(scoped_read_operation_capability(6), 2);
+    assert_eq!(scoped_read_operation_capability(7), 254);
+
+    assert!(scoped_read_operation_revision_matches(
+        0,
+        b"aq.outside.status.v1"
+    ));
+    assert!(!scoped_read_operation_revision_matches(
+        0,
+        b"aq.outside.read.v1"
+    ));
+    assert!(scoped_read_operation_revision_matches(
+        3,
+        b"aq.outside.read.v1"
+    ));
+    assert_eq!(scoped_read_operation_request_bytes(0), 4096);
+    assert_eq!(scoped_read_operation_request_bytes(3), 8192);
+    assert_eq!(scoped_read_operation_response_bytes(0), 16384);
+    assert_eq!(scoped_read_operation_response_bytes(6), 65536);
+    assert!(scoped_read_object_shape(b" \r\n\t{}"));
+    assert!(!scoped_read_object_shape(b"\xc2\xa0{}"));
+    assert!(!scoped_read_object_shape(b"[]"));
+
+    // 7. dto.rs & lib.rs — Bug #7b (strict limit 1..=50 + cursor self-loop guard)
+    assert_eq!(scoped_read_operation_arg_mask(0), 1);
+    assert_eq!(scoped_read_operation_arg_mask(2), 6);
+    assert_eq!(scoped_read_operation_arg_mask(5), 10);
+    assert_eq!(scoped_read_operation_arg_mask(6), 7);
+    assert!(scoped_read_request_envelope_ok(
+        0,
+        b"aq.outside.status.v1",
+        4096,
+        true
+    ));
+    assert!(!scoped_read_request_envelope_ok(
+        0,
+        b"aq.outside.status.v1",
+        4097,
+        true
+    ));
+    assert!(scoped_read_item_text_bounded(8192));
+    assert!(!scoped_read_item_text_bounded(8193));
+    assert!(scoped_read_valid_page_bounds(
+        0, 50, 50, true, false, false, false
+    ));
+    assert!(!scoped_read_valid_page_bounds(
+        0, 0, 0, false, false, false, false
+    ));
+    assert!(!scoped_read_valid_page_bounds(
+        0, 51, 1, false, false, false, false
+    ));
+    assert!(!scoped_read_valid_page_bounds(
+        0, 10, 0, true, false, false, false
+    ));
+    assert!(!scoped_read_valid_page_bounds(
+        0, 10, 2, false, true, false, false
+    ));
+    assert!(!scoped_read_valid_page_bounds(
+        0, 10, 2, true, false, true, true
+    ));
+    assert!(scoped_read_valid_card_text_excerpts(1, 0, 8192, 0, 0));
+    assert!(scoped_read_valid_card_text_excerpts(2, 0, 100, 1, 0));
+    assert!(!scoped_read_valid_card_text_excerpts(2, 1, 10, 1, 10));
+    assert!(!scoped_read_valid_card_text_excerpts(0, 0, 0, 0, 0));
+    assert!(scoped_read_body_matches_operation(5, 5));
+    assert!(!scoped_read_body_matches_operation(5, 4));
+    assert!(scoped_read_limited_buffer_can_write(10, 6, 16));
+    assert!(!scoped_read_limited_buffer_can_write(10, 7, 16));
+    assert!(!scoped_read_limited_buffer_can_write(usize::MAX, 1, 16));
+    assert!(scoped_read_enum_tag_valid(0, 3));
+    assert!(!scoped_read_enum_tag_valid(0, 4));
+    assert!(scoped_read_enum_tag_valid(3, 6));
+    assert!(!scoped_read_enum_tag_valid(3, 7));
+
+    // ── Part C: crates/cli/src/ (30 functions) ──────────────────────────────────────────────
+
+    // 8. ext.rs — Bug #13 + P2-1 (control.rs / engine-sdk lowercase module <=32 vs dot-op <=64)
+    assert_eq!(cli_ext_clamp_timeout_secs(0), 1);
+    assert_eq!(cli_ext_clamp_timeout_secs(30), 30);
+    assert_eq!(cli_ext_clamp_timeout_secs(u64::MAX), 3600);
+    assert!(cli_ext_validate_ident(b"remote", false));
+    assert!(cli_ext_validate_ident(b"voice-gemini", false));
+    assert!(cli_ext_validate_ident(b"mod_01", false));
+    assert!(!cli_ext_validate_ident(b"pair.open", false));
+    assert!(cli_ext_validate_ident(b"pair.open", true));
+    assert!(cli_ext_validate_ident(b"revoke-device", true));
+    assert!(!cli_ext_validate_ident(b"Browser", false));
+    assert!(!cli_ext_validate_ident(b"1mod", false));
+    assert!(!cli_ext_validate_ident(b"Pair.open", true));
+    assert!(!cli_ext_validate_ident(
+        b"abcdefghijklmnopqrstuvwxyz0123456",
+        false
+    ));
+    assert!(cli_ext_validate_ident(
+        b"abcdefghijklmnopqrstuvwxyz0123456",
+        true
+    ));
+    assert!(!cli_ext_validate_ident(b"", false));
+    assert!(!cli_ext_validate_ident(b"-evil", true));
+    assert!(!cli_ext_validate_ident(b"a b", true));
+    assert_eq!(cli_ext_exit_code(true, true, true), 0);
+    assert_eq!(cli_ext_exit_code(false, true, true), 1);
+
+    // 9. ordinary_open.rs — Bug #8 (HTML attribute injection / XSS / redirect guard)
+    assert!(cli_open_validate_http_addr(b"127.0.0.1:43210"));
+    assert!(cli_open_validate_http_addr(b"localhost:8080"));
+    assert!(cli_open_validate_http_addr(b"[::1]:3000"));
+    assert!(!cli_open_validate_http_addr(b"127.0.0.1:0"));
+    assert!(!cli_open_validate_http_addr(b"127.0.0.1:65536"));
+    assert!(!cli_open_validate_http_addr(b"attacker.example:443"));
+    assert!(!cli_open_validate_http_addr(
+        b"127.0.0.1:80\" onsubmit=\"alert(1)"
+    ));
+    assert!(cli_open_validate_bootstrap_code(b"code_ABC-123.xyz~"));
+    assert!(!cli_open_validate_bootstrap_code(b""));
+    assert!(!cli_open_validate_bootstrap_code(
+        b"x\" onfocus=\"evil()"
+    ));
+    assert!(!cli_open_validate_bootstrap_code(b"<script>"));
+    assert_eq!(cli_open_wait_step(0, false, false, 100, 60_000), (0, 60_000));
+    assert_eq!(cli_open_wait_step(1, true, false, 1_000, 60_000), (3, 6_000));
+    assert_eq!(cli_open_wait_step(1, false, true, 6_000, 6_000), (1, 6_000));
+    assert_eq!(
+        cli_open_wait_step(1, false, false, 60_000, 60_000),
+        (2, 60_000)
+    );
+    assert_eq!(cli_open_probe_action(0), 0);
+    assert_eq!(cli_open_probe_action(1), 1);
+    assert_eq!(cli_open_probe_action(2), 2);
+
+    // 10. preserve_isolated.rs — Bug #9 + P1-5 (marker::safe_name 1..=40, [A-Za-z0-9_-], no '.', argv '-' guard)
+    assert!(cli_preserve_validate_pilot_name(b"pilot-1"));
+    assert!(cli_preserve_validate_pilot_name(b"_pilot_ok"));
+    assert!(cli_preserve_validate_pilot_name(&[b'a'; 40]));
+    assert!(!cli_preserve_validate_pilot_name(&[b'a'; 41]));
+    assert!(!cli_preserve_validate_pilot_name(b"pilot.1"));
+    assert!(!cli_preserve_validate_pilot_name(b"--evil-flag"));
+    assert!(!cli_preserve_validate_pilot_name(
+        b".aq-preserve-isolated-v1"
+    ));
+    assert!(!cli_preserve_validate_pilot_name(b"../escape"));
+    assert!(!cli_preserve_valid_frame_len(0));
+    assert!(cli_preserve_valid_frame_len(1));
+    assert!(cli_preserve_valid_frame_len(32_768));
+    assert!(!cli_preserve_valid_frame_len(32_769));
+    assert_eq!(cli_preserve_parse_operator_line(b"status\n"), (0, 0, 0));
+    assert_eq!(cli_preserve_parse_operator_line(b"output\r\n"), (1, 0, 0));
+    assert_eq!(
+        cli_preserve_parse_operator_line(b"start job-1\n"),
+        (2, 6, 11)
+    );
+    assert_eq!(
+        cli_preserve_parse_operator_line(b"start _job1\n"),
+        (2, 6, 11)
+    );
+    assert_eq!(
+        cli_preserve_parse_operator_line(b"start -job1\n"),
+        (2, 6, 11)
+    );
+    assert_eq!(
+        cli_preserve_parse_operator_line(b"upgrade job_9\n"),
+        (5, 8, 13)
+    );
+    assert_eq!(
+        cli_preserve_parse_operator_line(b"start bad.dot\n"),
+        (14, 0, 0)
+    );
+    let over40 = format!("start {}\n", "a".repeat(41));
+    assert_eq!(
+        cli_preserve_parse_operator_line(over40.as_bytes()),
+        (14, 0, 0)
+    );
+    assert_eq!(
+        cli_preserve_parse_operator_line(b"status extra\n"),
+        (13, 0, 0)
+    );
+    assert_eq!(cli_preserve_parse_operator_line(b"   \n"), (12, 0, 0));
+    assert_eq!(cli_preserve_parse_operator_line(b"status"), (11, 0, 0));
+    assert_eq!(cli_preserve_parse_operator_line(b""), (10, 0, 0));
+    assert_eq!(cli_preserve_next_request_id(1), 2);
+    assert_eq!(cli_preserve_next_request_id(u64::MAX), 0);
+    assert!(cli_preserve_frame_correlates(5, true, 5, true));
+    assert!(!cli_preserve_frame_correlates(5, true, 5, false));
+
+    // 11. remote.rs — Bug #10 (HTTPS origin validation, port 0, entity IDs, revoked_at_ms == 0)
+    assert_eq!(cli_remote_parse_transport(b" Tailscale_Direct_TLS "), 0);
+    assert_eq!(cli_remote_parse_transport(b"direct_lan"), 1);
+    assert_eq!(cli_remote_parse_transport(b"tailscale_serve_fallback"), 2);
+    assert_eq!(cli_remote_parse_transport(b"e2ee_relay"), 3);
+    assert_eq!(cli_remote_parse_transport(b"http"), 255);
+    assert_eq!(cli_remote_parse_scope(b"owner"), 0);
+    assert_eq!(cli_remote_parse_scope(b"observer_readonly"), 1);
+    assert_eq!(cli_remote_parse_scope(b"root"), 255);
+    assert!(cli_remote_parse_sas(b" 042819 "));
+    assert!(!cli_remote_parse_sas(b"12345"));
+    assert!(!cli_remote_parse_sas(b"12ab56"));
+
+    // P1-2 & P1-3: full parity with crates/remote/src/model/transport.rs:193-283 + 267-byte max
+    assert!(cli_remote_validate_https_origin(
+        b"https://mac.tailnet.ts.net:43443"
+    ));
+    assert!(cli_remote_validate_https_origin(
+        b"https://100.64.1.2:43443"
+    ));
+    assert!(cli_remote_validate_https_origin(
+        b"https://[fd7a:115c:a1e0::1]:43443"
+    ));
+    assert!(cli_remote_validate_https_origin(
+        b"https://[fd7a:115c:a1e0:ab12:4843:cd96:6251::]:43443"
+    ));
+    assert!(cli_remote_validate_https_origin(
+        b"https://[::1:2:3:4:5:6:7]"
+    ));
+    assert!(cli_remote_validate_https_origin(
+        b"https://[64:ff9b::192.0.2.33]:43443"
+    ));
+    assert!(cli_remote_validate_https_origin(
+        b"https://[::ffff:192.168.1.1]"
+    ));
+    // Max-length 253-byte DNS + 8-byte "https://" + 6-byte ":43443" = 267 bytes
+    let max_dns = format!(
+        "https://{}.{}.{}.{}.{}:43443",
+        "a".repeat(61),
+        "b".repeat(61),
+        "c".repeat(61),
+        "d".repeat(61),
+        "e".repeat(5)
+    );
+    assert_eq!(max_dns.len(), 267);
+    assert!(cli_remote_validate_https_origin(max_dns.as_bytes()));
+    // Forbidden hosts per transport.rs:193-283
+    for forbidden in [
+        "https://[::1]",
+        "https://[::]",
+        "https://[ff02::1]",
+        "https://[::ffff:7f00:1]",
+        "https://[::ffff:127.0.0.1]",
+        "https://[::127.0.0.1]",
+        "https://[::7f00:1]",
+        "https://[FD7A::1]",
+        "https://127.0.0.1:43443",
+        "https://0.0.0.0:43443",
+        "https://255.255.255.255:43443",
+        "https://224.0.0.1:43443",
+        "https://localhost:43443",
+        "https://sub.localhost:43443",
+        "https://0x7f000001:43443",
+        "https://foo.123:43443",
+        "https://Mac.Tailnet.ts.net:43443",
+        "http://mac.tailnet.ts.net:43443",
+        "https://user:pass@mac.tailnet.ts.net",
+        "https://mac.tailnet.ts.net/extra",
+        "https://mac.tailnet.ts.net:0",
+        "https://999.1.2.3:43443",
+        "https://[1:2::3::4]",
+    ] {
+        assert!(
+            !cli_remote_validate_https_origin(forbidden.as_bytes()),
+            "should reject {forbidden}"
+        );
+    }
+    assert_eq!(cli_remote_effective_port(false, 0), 43_443);
+    assert_eq!(cli_remote_effective_port(true, 0), 0);
+    assert_eq!(cli_remote_effective_port(true, 8443), 8443);
+    assert!(cli_remote_validate_entity_id(b"req-123:win_1"));
+    assert!(!cli_remote_validate_entity_id(b""));
+    assert!(!cli_remote_validate_entity_id(b"bad id"));
+    // P2-2: fail-closed Option::is_some() semantics (Some(0) -> Revoked=1)
+    assert_eq!(cli_remote_device_state_tag(false, 0), 0);
+    assert_eq!(cli_remote_device_state_tag(true, 0), 1);
+    assert_eq!(cli_remote_device_state_tag(true, 1_797_900_000_000), 1);
+    assert_eq!(cli_remote_human_format_mode(0, 0), 0);
+    assert_eq!(cli_remote_human_format_mode(7, 0), 1);
+    assert_eq!(cli_remote_human_format_mode(7, 3), 2);
+    assert_eq!(cli_remote_human_format_mode(8, 0), 3);
+    assert_eq!(cli_remote_human_format_mode(9, 0), 4);
+    assert_eq!(cli_remote_human_format_mode(4, 0), 5);
+
+    // 12. reports.rs — Bug #11 + P1-4 (BR-46 parity: "new" -> 0, invalid -> 255) + Bug #12
+    assert_eq!(cli_reports_parse_standing(b"new"), 0);
+    assert_eq!(cli_reports_parse_standing(b"confirmed"), 1);
+    assert_eq!(cli_reports_parse_standing(b"in_work"), 2);
+    assert_eq!(cli_reports_parse_standing(b"fixed"), 3);
+    assert_eq!(cli_reports_parse_standing(b"not_a_bug"), 4);
+    assert_eq!(cli_reports_parse_standing(b"NEW"), 255);
+    assert_eq!(cli_reports_parse_settle_state(b"new"), 0);
+    assert_eq!(cli_reports_parse_settle_state(b"confirmed"), 1);
+    assert_eq!(cli_reports_parse_settle_state(b"fixed"), 2);
+    assert_eq!(cli_reports_parse_settle_state(b"not_a_bug"), 3);
+    assert_eq!(cli_reports_parse_settle_state(b"bogus"), 255);
+    assert_eq!(cli_reports_response_verdict(true, true, false), 0);
+    assert_eq!(cli_reports_response_verdict(true, true, true), 1);
+    assert_eq!(cli_reports_response_verdict(false, true, false), 2);
+    assert_eq!(cli_reports_response_verdict(true, false, false), 3);
+    assert!(cli_reports_filter_matches(0, false, 0));
+    assert!(!cli_reports_filter_matches(3, false, 0));
+    assert!(cli_reports_filter_matches(3, true, 3));
+    assert!(!cli_reports_filter_matches(1, true, 3));
+    assert_eq!(cli_reports_line_attribution_mode(b"proj", b"dev"), 1);
+    assert_eq!(cli_reports_line_attribution_mode(b"proj", b""), 0);
+
+    // 13. main.rs — Bug #14 (pair TTL 1..=3600 + non-empty safe bootstrap code)
+    assert_eq!(cli_status_exit_code(0), 0);
+    assert_eq!(cli_status_exit_code(1), 3);
+    assert_eq!(cli_status_exit_code(2), 4);
+    assert_eq!(cli_stop_probe_action(0), 0);
+    assert_eq!(cli_stop_probe_action(1), 1);
+    assert_eq!(cli_stop_probe_action(2), 2);
+    assert_eq!(cli_stop_response_exit_code(true, true, false), 0);
+    assert_eq!(cli_stop_response_exit_code(true, false, true), 2);
+    assert_eq!(cli_stop_response_exit_code(true, false, false), 1);
+    assert_eq!(cli_stop_response_exit_code(false, true, false), 1);
+    assert!(!cli_pair_validate_ttl_secs(0));
+    assert!(cli_pair_validate_ttl_secs(60));
+    assert!(!cli_pair_validate_ttl_secs(3601));
+    assert_eq!(
+        cli_pair_response_exit_code(true, true, true, b"pair_code_123"),
+        0
+    );
+    assert_eq!(cli_pair_response_exit_code(true, true, true, b""), 1);
+    assert_eq!(
+        cli_pair_response_exit_code(true, true, true, b"bad\"code"),
+        1
+    );
+    assert_eq!(
+        cli_pair_response_exit_code(true, false, true, b"pair_code_123"),
+        1
+    );
 }

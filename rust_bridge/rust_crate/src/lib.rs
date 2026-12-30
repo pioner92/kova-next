@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 22;
+pub const EXPECTED_ABI_VERSION: u32 = 23;
 
 mod ffi {
     use std::ffi::c_char;
@@ -4235,6 +4235,76 @@ mod ffi {
             review: bool,
         ) -> u8;
         pub fn aq_bridge_wake_prompts_unanswered_mail_mode(mail_status_tag: u8) -> u8;
+
+        // Batch Kova-20 (ABI v23)
+        pub fn aq_bridge_profile_is_valid_posix_pid(pid: u32) -> bool;
+        pub fn aq_bridge_profile_validate_name(name: *const u8, name_len: usize) -> u8;
+        pub fn aq_bridge_profile_validate_env_dir_override(val: *const u8, val_len: usize) -> u8;
+        pub fn aq_bridge_profile_default_dir_choice(has_explicit_dir: bool, env_override_tag: u8, primary_present_or_held: bool, legacy_present_or_held: bool) -> u8;
+        pub fn aq_bridge_profile_present_or_held(authorized_ok: bool, exists_or_non_notfound: bool) -> bool;
+        pub fn aq_bridge_profile_lock_retry_action(attempt: u8, lock_result_tag: u8) -> u8;
+        pub fn aq_bridge_profile_validate_owner_token(raw: *const u8, raw_len: usize) -> bool;
+        pub fn aq_bridge_profile_validate_instance_metadata(profile_name: *const u8, profile_name_len: usize, instance_id: *const u8, instance_id_len: usize, pid: u32, started_at_ms: u64, control_socket: *const u8, control_socket_len: usize, max_sun_path: usize) -> u8;
+        pub fn aq_bridge_profile_is_reserved_component(comp: *const u8, comp_len: usize) -> bool;
+        pub fn aq_bridge_profile_ordinary_check_lexical_path(path: *const u8, path_len: usize) -> u8;
+        pub fn aq_bridge_profile_ordinary_step_verdict(steps_so_far: usize, pending_len: usize, link_hops: usize) -> u8;
+        pub fn aq_bridge_profile_ordinary_part_transition(part_tag: u8, has_missing: bool, entry_kind_tag: u8, is_reserved_name: bool) -> u8;
+        pub fn aq_bridge_profile_ordinary_anchor_verdict(anchor_count: usize, found_existing: bool, identity_matches: bool) -> u8;
+        pub fn aq_bridge_profile_ordinary_classify_fault(fault_tag: u8) -> u8;
+        pub fn aq_bridge_profile_ordinary_socket_validate_path(path: *const u8, path_len: usize, max_sun_path_bytes: usize) -> u8;
+        pub fn aq_bridge_profile_ordinary_socket_direct_singular(is_socket: bool, nlink: u64) -> bool;
+        pub fn aq_bridge_profile_ordinary_socket_identity_unchanged(init_dev: u64, init_ino: u64, cur_is_socket: bool, cur_nlink: u64, cur_dev: u64, cur_ino: u64, canon_matches: bool) -> bool;
+        pub fn aq_bridge_profile_lock_direct_file(is_regular_file: bool, nlink: u64) -> bool;
+        pub fn aq_bridge_profile_lock_same_file(open_is_file: bool, open_nlink: u64, open_dev: u64, open_ino: u64, named_is_file: bool, named_nlink: u64, named_dev: u64, named_ino: u64) -> bool;
+        pub fn aq_bridge_profile_lock_open_precheck(stat_tag: u8, is_regular_file: bool, nlink: u64, create: bool) -> u8;
+        pub fn aq_bridge_profile_probe_stale_metadata(inst_entry_exists: bool, sock_entry_exists: bool) -> bool;
+        pub fn aq_bridge_profile_probe_classify_locked(recheck_ok: bool, has_meta: bool, meta_instance_id: *const u8, meta_instance_id_len: usize, meta_pid: u32, resp_ok: bool, has_status: bool, status_instance_id: *const u8, status_instance_id_len: usize, status_pid: u32) -> u8;
+        pub fn aq_bridge_scoped_read_valid_selector(value: *const u8, value_len: usize) -> bool;
+        pub fn aq_bridge_scoped_read_exact_page_limit(raw: *const u8, raw_len: usize) -> usize;
+        pub fn aq_bridge_scoped_read_parse_operation(name: *const u8, name_len: usize) -> u8;
+        pub fn aq_bridge_scoped_read_operation_capability(op_tag: u8) -> u8;
+        pub fn aq_bridge_scoped_read_operation_revision_matches(op_tag: u8, revision: *const u8, revision_len: usize) -> bool;
+        pub fn aq_bridge_scoped_read_operation_request_bytes(op_tag: u8) -> usize;
+        pub fn aq_bridge_scoped_read_operation_response_bytes(op_tag: u8) -> usize;
+        pub fn aq_bridge_scoped_read_object_shape(raw: *const u8, raw_len: usize) -> bool;
+        pub fn aq_bridge_scoped_read_operation_arg_mask(op_tag: u8) -> u8;
+        pub fn aq_bridge_scoped_read_request_envelope_ok(op_tag: u8, revision: *const u8, revision_len: usize, raw_len: usize, is_object: bool) -> bool;
+        pub fn aq_bridge_scoped_read_item_text_bounded(byte_len: usize) -> bool;
+        pub fn aq_bridge_scoped_read_valid_page_bounds(op_tag: u8, query_limit: usize, item_count: usize, has_next_cursor: bool, has_duplicate_key: bool, has_query_cursor: bool, next_cursor_equals_query: bool) -> bool;
+        pub fn aq_bridge_scoped_read_valid_card_text_excerpts(excerpt_count: usize, field0_tag: u8, text0_bytes: usize, field1_tag: u8, text1_bytes: usize) -> bool;
+        pub fn aq_bridge_scoped_read_body_matches_operation(op_tag: u8, body_tag: u8) -> bool;
+        pub fn aq_bridge_scoped_read_limited_buffer_can_write(used: usize, add: usize, limit: usize) -> bool;
+        pub fn aq_bridge_scoped_read_enum_tag_valid(enum_kind: u8, tag: u8) -> bool;
+        pub fn aq_bridge_cli_ext_clamp_timeout_secs(timeout_secs: u64) -> u64;
+        pub fn aq_bridge_cli_ext_validate_ident(s: *const u8, s_len: usize, allow_dot_op: bool) -> bool;
+        pub fn aq_bridge_cli_ext_exit_code(json_valid: bool, request_ok: bool, resp_ok: bool) -> i32;
+        pub fn aq_bridge_cli_open_validate_http_addr(addr: *const u8, addr_len: usize) -> bool;
+        pub fn aq_bridge_cli_open_validate_bootstrap_code(code: *const u8, code_len: usize) -> bool;
+        pub fn aq_bridge_cli_open_wait_step(probe_tag: u8, child_exited_now: bool, already_exited: bool, now_ms: u64, deadline_ms: u64, out_deadline: *mut u64, out_deadline_len: usize) -> u8;
+        pub fn aq_bridge_cli_open_probe_action(probe_tag: u8) -> u8;
+        pub fn aq_bridge_cli_preserve_validate_pilot_name(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_cli_preserve_valid_frame_len(len: usize) -> bool;
+        pub fn aq_bridge_cli_preserve_parse_operator_line(line: *const u8, line_len: usize, out_key_span: *mut usize, out_key_span_len: usize) -> u8;
+        pub fn aq_bridge_cli_preserve_next_request_id(cur_id: u64) -> u64;
+        pub fn aq_bridge_cli_preserve_frame_correlates(expected_id: u64, has_resp_id: bool, resp_id: u64, has_bool_ok: bool) -> bool;
+        pub fn aq_bridge_cli_remote_parse_transport(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_cli_remote_parse_scope(raw: *const u8, raw_len: usize) -> u8;
+        pub fn aq_bridge_cli_remote_parse_sas(raw: *const u8, raw_len: usize) -> bool;
+        pub fn aq_bridge_cli_remote_validate_https_origin(origin: *const u8, origin_len: usize) -> bool;
+        pub fn aq_bridge_cli_remote_effective_port(has_port: bool, port: u16) -> u16;
+        pub fn aq_bridge_cli_remote_validate_entity_id(id: *const u8, id_len: usize) -> bool;
+        pub fn aq_bridge_cli_remote_device_state_tag(has_revoked_at: bool, revoked_at_ms: u64) -> u8;
+        pub fn aq_bridge_cli_remote_human_format_mode(cmd_tag: u8, devices_count: usize) -> u8;
+        pub fn aq_bridge_cli_reports_parse_standing(word: *const u8, word_len: usize) -> u8;
+        pub fn aq_bridge_cli_reports_parse_settle_state(word: *const u8, word_len: usize) -> u8;
+        pub fn aq_bridge_cli_reports_response_verdict(resp_ok: bool, has_data: bool, has_error: bool) -> u8;
+        pub fn aq_bridge_cli_reports_filter_matches(view_standing_tag: u8, has_filter: bool, filter_standing_tag: u8) -> bool;
+        pub fn aq_bridge_cli_reports_line_attribution_mode(project_name: *const u8, project_name_len: usize, agent_name: *const u8, agent_name_len: usize) -> u8;
+        pub fn aq_bridge_cli_status_exit_code(probe_tag: u8) -> i32;
+        pub fn aq_bridge_cli_stop_probe_action(probe_tag: u8) -> u8;
+        pub fn aq_bridge_cli_stop_response_exit_code(transport_ok: bool, resp_ok: bool, err_is_confirmation_required: bool) -> i32;
+        pub fn aq_bridge_cli_pair_validate_ttl_secs(ttl_secs: u64) -> bool;
+        pub fn aq_bridge_cli_pair_response_exit_code(transport_ok: bool, resp_ok: bool, has_code: bool, code: *const u8, code_len: usize) -> i32;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -15924,4 +15994,307 @@ pub fn wake_prompts_waiting_letters_mode(
 
 pub fn wake_prompts_unanswered_mail_mode(mail_status_tag: u8) -> u8 {
     unsafe { ffi::aq_bridge_wake_prompts_unanswered_mail_mode(mail_status_tag) }
+}
+
+// ── Batch Kova-20 (ABI v23: crates/profile, crates/scoped-read-api, crates/cli) ────────────
+
+pub fn profile_is_valid_posix_pid(pid: u32) -> bool {
+    unsafe { ffi::aq_bridge_profile_is_valid_posix_pid(pid) }
+}
+
+pub fn profile_validate_name(name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_profile_validate_name(name.as_ptr(), name.len()) }
+}
+
+pub fn profile_validate_env_dir_override(val: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_profile_validate_env_dir_override(val.as_ptr(), val.len()) }
+}
+
+pub fn profile_default_dir_choice(has_explicit_dir: bool, env_override_tag: u8, primary_present_or_held: bool, legacy_present_or_held: bool) -> u8 {
+    unsafe { ffi::aq_bridge_profile_default_dir_choice(has_explicit_dir, env_override_tag, primary_present_or_held, legacy_present_or_held) }
+}
+
+pub fn profile_present_or_held(authorized_ok: bool, exists_or_non_notfound: bool) -> bool {
+    unsafe { ffi::aq_bridge_profile_present_or_held(authorized_ok, exists_or_non_notfound) }
+}
+
+pub fn profile_lock_retry_action(attempt: u8, lock_result_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_profile_lock_retry_action(attempt, lock_result_tag) }
+}
+
+pub fn profile_validate_owner_token(raw: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_profile_validate_owner_token(raw.as_ptr(), raw.len()) }
+}
+
+pub fn profile_validate_instance_metadata(profile_name: &[u8], instance_id: &[u8], pid: u32, started_at_ms: u64, control_socket: &[u8], max_sun_path: usize) -> u8 {
+    unsafe { ffi::aq_bridge_profile_validate_instance_metadata(profile_name.as_ptr(), profile_name.len(), instance_id.as_ptr(), instance_id.len(), pid, started_at_ms, control_socket.as_ptr(), control_socket.len(), max_sun_path) }
+}
+
+pub fn profile_is_reserved_component(comp: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_profile_is_reserved_component(comp.as_ptr(), comp.len()) }
+}
+
+pub fn profile_ordinary_check_lexical_path(path: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_profile_ordinary_check_lexical_path(path.as_ptr(), path.len()) }
+}
+
+pub fn profile_ordinary_step_verdict(steps_so_far: usize, pending_len: usize, link_hops: usize) -> u8 {
+    unsafe { ffi::aq_bridge_profile_ordinary_step_verdict(steps_so_far, pending_len, link_hops) }
+}
+
+pub fn profile_ordinary_part_transition(part_tag: u8, has_missing: bool, entry_kind_tag: u8, is_reserved_name: bool) -> u8 {
+    unsafe { ffi::aq_bridge_profile_ordinary_part_transition(part_tag, has_missing, entry_kind_tag, is_reserved_name) }
+}
+
+pub fn profile_ordinary_anchor_verdict(anchor_count: usize, found_existing: bool, identity_matches: bool) -> u8 {
+    unsafe { ffi::aq_bridge_profile_ordinary_anchor_verdict(anchor_count, found_existing, identity_matches) }
+}
+
+pub fn profile_ordinary_classify_fault(fault_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_profile_ordinary_classify_fault(fault_tag) }
+}
+
+pub fn profile_ordinary_socket_validate_path(path: &[u8], max_sun_path_bytes: usize) -> u8 {
+    unsafe { ffi::aq_bridge_profile_ordinary_socket_validate_path(path.as_ptr(), path.len(), max_sun_path_bytes) }
+}
+
+pub fn profile_ordinary_socket_direct_singular(is_socket: bool, nlink: u64) -> bool {
+    unsafe { ffi::aq_bridge_profile_ordinary_socket_direct_singular(is_socket, nlink) }
+}
+
+pub fn profile_ordinary_socket_identity_unchanged(init_dev: u64, init_ino: u64, cur_is_socket: bool, cur_nlink: u64, cur_dev: u64, cur_ino: u64, canon_matches: bool) -> bool {
+    unsafe { ffi::aq_bridge_profile_ordinary_socket_identity_unchanged(init_dev, init_ino, cur_is_socket, cur_nlink, cur_dev, cur_ino, canon_matches) }
+}
+
+pub fn profile_lock_direct_file(is_regular_file: bool, nlink: u64) -> bool {
+    unsafe { ffi::aq_bridge_profile_lock_direct_file(is_regular_file, nlink) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn profile_lock_same_file(open_is_file: bool, open_nlink: u64, open_dev: u64, open_ino: u64, named_is_file: bool, named_nlink: u64, named_dev: u64, named_ino: u64) -> bool {
+    unsafe { ffi::aq_bridge_profile_lock_same_file(open_is_file, open_nlink, open_dev, open_ino, named_is_file, named_nlink, named_dev, named_ino) }
+}
+
+pub fn profile_lock_open_precheck(stat_tag: u8, is_regular_file: bool, nlink: u64, create: bool) -> u8 {
+    unsafe { ffi::aq_bridge_profile_lock_open_precheck(stat_tag, is_regular_file, nlink, create) }
+}
+
+pub fn profile_probe_stale_metadata(inst_entry_exists: bool, sock_entry_exists: bool) -> bool {
+    unsafe { ffi::aq_bridge_profile_probe_stale_metadata(inst_entry_exists, sock_entry_exists) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn profile_probe_classify_locked(recheck_ok: bool, has_meta: bool, meta_instance_id: &[u8], meta_pid: u32, resp_ok: bool, has_status: bool, status_instance_id: &[u8], status_pid: u32) -> u8 {
+    unsafe { ffi::aq_bridge_profile_probe_classify_locked(recheck_ok, has_meta, meta_instance_id.as_ptr(), meta_instance_id.len(), meta_pid, resp_ok, has_status, status_instance_id.as_ptr(), status_instance_id.len(), status_pid) }
+}
+
+pub fn scoped_read_valid_selector(value: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_valid_selector(value.as_ptr(), value.len()) }
+}
+
+pub fn scoped_read_exact_page_limit(raw: &[u8]) -> usize {
+    unsafe { ffi::aq_bridge_scoped_read_exact_page_limit(raw.as_ptr(), raw.len()) }
+}
+
+pub fn scoped_read_parse_operation(name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_scoped_read_parse_operation(name.as_ptr(), name.len()) }
+}
+
+pub fn scoped_read_operation_capability(op_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_scoped_read_operation_capability(op_tag) }
+}
+
+pub fn scoped_read_operation_revision_matches(op_tag: u8, revision: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_operation_revision_matches(op_tag, revision.as_ptr(), revision.len()) }
+}
+
+pub fn scoped_read_operation_request_bytes(op_tag: u8) -> usize {
+    unsafe { ffi::aq_bridge_scoped_read_operation_request_bytes(op_tag) }
+}
+
+pub fn scoped_read_operation_response_bytes(op_tag: u8) -> usize {
+    unsafe { ffi::aq_bridge_scoped_read_operation_response_bytes(op_tag) }
+}
+
+pub fn scoped_read_object_shape(raw: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_object_shape(raw.as_ptr(), raw.len()) }
+}
+
+pub fn scoped_read_operation_arg_mask(op_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_scoped_read_operation_arg_mask(op_tag) }
+}
+
+pub fn scoped_read_request_envelope_ok(op_tag: u8, revision: &[u8], raw_len: usize, is_object: bool) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_request_envelope_ok(op_tag, revision.as_ptr(), revision.len(), raw_len, is_object) }
+}
+
+pub fn scoped_read_item_text_bounded(byte_len: usize) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_item_text_bounded(byte_len) }
+}
+
+pub fn scoped_read_valid_page_bounds(op_tag: u8, query_limit: usize, item_count: usize, has_next_cursor: bool, has_duplicate_key: bool, has_query_cursor: bool, next_cursor_equals_query: bool) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_valid_page_bounds(op_tag, query_limit, item_count, has_next_cursor, has_duplicate_key, has_query_cursor, next_cursor_equals_query) }
+}
+
+pub fn scoped_read_valid_card_text_excerpts(excerpt_count: usize, field0_tag: u8, text0_bytes: usize, field1_tag: u8, text1_bytes: usize) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_valid_card_text_excerpts(excerpt_count, field0_tag, text0_bytes, field1_tag, text1_bytes) }
+}
+
+pub fn scoped_read_body_matches_operation(op_tag: u8, body_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_body_matches_operation(op_tag, body_tag) }
+}
+
+pub fn scoped_read_limited_buffer_can_write(used: usize, add: usize, limit: usize) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_limited_buffer_can_write(used, add, limit) }
+}
+
+pub fn scoped_read_enum_tag_valid(enum_kind: u8, tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_scoped_read_enum_tag_valid(enum_kind, tag) }
+}
+
+pub fn cli_ext_clamp_timeout_secs(timeout_secs: u64) -> u64 {
+    unsafe { ffi::aq_bridge_cli_ext_clamp_timeout_secs(timeout_secs) }
+}
+
+pub fn cli_ext_validate_ident(s: &[u8], allow_dot_op: bool) -> bool {
+    unsafe { ffi::aq_bridge_cli_ext_validate_ident(s.as_ptr(), s.len(), allow_dot_op) }
+}
+
+pub fn cli_ext_exit_code(json_valid: bool, request_ok: bool, resp_ok: bool) -> i32 {
+    unsafe { ffi::aq_bridge_cli_ext_exit_code(json_valid, request_ok, resp_ok) }
+}
+
+pub fn cli_open_validate_http_addr(addr: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_cli_open_validate_http_addr(addr.as_ptr(), addr.len()) }
+}
+
+pub fn cli_open_validate_bootstrap_code(code: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_cli_open_validate_bootstrap_code(code.as_ptr(), code.len()) }
+}
+
+pub fn cli_open_wait_step(
+    probe_tag: u8,
+    child_exited_now: bool,
+    already_exited: bool,
+    now_ms: u64,
+    deadline_ms: u64,
+) -> (u8, u64) {
+    let mut out = [0u64; 1];
+    let tag = unsafe {
+        ffi::aq_bridge_cli_open_wait_step(
+            probe_tag,
+            child_exited_now,
+            already_exited,
+            now_ms,
+            deadline_ms,
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    (tag, out[0])
+}
+
+pub fn cli_open_probe_action(probe_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_cli_open_probe_action(probe_tag) }
+}
+
+pub fn cli_preserve_validate_pilot_name(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_cli_preserve_validate_pilot_name(name.as_ptr(), name.len()) }
+}
+
+pub fn cli_preserve_valid_frame_len(len: usize) -> bool {
+    unsafe { ffi::aq_bridge_cli_preserve_valid_frame_len(len) }
+}
+
+pub fn cli_preserve_parse_operator_line(line: &[u8]) -> (u8, usize, usize) {
+    let mut out = [0usize; 2];
+    let tag = unsafe {
+        ffi::aq_bridge_cli_preserve_parse_operator_line(
+            line.as_ptr(),
+            line.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    (tag, out[0], out[1])
+}
+
+pub fn cli_preserve_next_request_id(cur_id: u64) -> u64 {
+    unsafe { ffi::aq_bridge_cli_preserve_next_request_id(cur_id) }
+}
+
+pub fn cli_preserve_frame_correlates(expected_id: u64, has_resp_id: bool, resp_id: u64, has_bool_ok: bool) -> bool {
+    unsafe { ffi::aq_bridge_cli_preserve_frame_correlates(expected_id, has_resp_id, resp_id, has_bool_ok) }
+}
+
+pub fn cli_remote_parse_transport(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_cli_remote_parse_transport(raw.as_ptr(), raw.len()) }
+}
+
+pub fn cli_remote_parse_scope(raw: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_cli_remote_parse_scope(raw.as_ptr(), raw.len()) }
+}
+
+pub fn cli_remote_parse_sas(raw: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_cli_remote_parse_sas(raw.as_ptr(), raw.len()) }
+}
+
+pub fn cli_remote_validate_https_origin(origin: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_cli_remote_validate_https_origin(origin.as_ptr(), origin.len()) }
+}
+
+pub fn cli_remote_effective_port(has_port: bool, port: u16) -> u16 {
+    unsafe { ffi::aq_bridge_cli_remote_effective_port(has_port, port) }
+}
+
+pub fn cli_remote_validate_entity_id(id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_cli_remote_validate_entity_id(id.as_ptr(), id.len()) }
+}
+
+pub fn cli_remote_device_state_tag(has_revoked_at: bool, revoked_at_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_cli_remote_device_state_tag(has_revoked_at, revoked_at_ms) }
+}
+
+pub fn cli_remote_human_format_mode(cmd_tag: u8, devices_count: usize) -> u8 {
+    unsafe { ffi::aq_bridge_cli_remote_human_format_mode(cmd_tag, devices_count) }
+}
+
+pub fn cli_reports_parse_standing(word: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_cli_reports_parse_standing(word.as_ptr(), word.len()) }
+}
+
+pub fn cli_reports_parse_settle_state(word: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_cli_reports_parse_settle_state(word.as_ptr(), word.len()) }
+}
+
+pub fn cli_reports_response_verdict(resp_ok: bool, has_data: bool, has_error: bool) -> u8 {
+    unsafe { ffi::aq_bridge_cli_reports_response_verdict(resp_ok, has_data, has_error) }
+}
+
+pub fn cli_reports_filter_matches(view_standing_tag: u8, has_filter: bool, filter_standing_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_cli_reports_filter_matches(view_standing_tag, has_filter, filter_standing_tag) }
+}
+
+pub fn cli_reports_line_attribution_mode(project_name: &[u8], agent_name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_cli_reports_line_attribution_mode(project_name.as_ptr(), project_name.len(), agent_name.as_ptr(), agent_name.len()) }
+}
+
+pub fn cli_status_exit_code(probe_tag: u8) -> i32 {
+    unsafe { ffi::aq_bridge_cli_status_exit_code(probe_tag) }
+}
+
+pub fn cli_stop_probe_action(probe_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_cli_stop_probe_action(probe_tag) }
+}
+
+pub fn cli_stop_response_exit_code(transport_ok: bool, resp_ok: bool, err_is_confirmation_required: bool) -> i32 {
+    unsafe { ffi::aq_bridge_cli_stop_response_exit_code(transport_ok, resp_ok, err_is_confirmation_required) }
+}
+
+pub fn cli_pair_validate_ttl_secs(ttl_secs: u64) -> bool {
+    unsafe { ffi::aq_bridge_cli_pair_validate_ttl_secs(ttl_secs) }
+}
+
+pub fn cli_pair_response_exit_code(transport_ok: bool, resp_ok: bool, has_code: bool, code: &[u8]) -> i32 {
+    unsafe { ffi::aq_bridge_cli_pair_response_exit_code(transport_ok, resp_ok, has_code, code.as_ptr(), code.len()) }
 }
