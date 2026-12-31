@@ -1,0 +1,3923 @@
+//! Verified Batch Kova-25 domain policies (ABI v28 — sixth post-`aq-core` migration wave
+//! covering remaining pure non-I/O security, validation, parsing, policy, budget, and state-machine
+//! logic across `crates/store/src/` and `crates/engine/src/`, with 34 audited Rust boundary,
+//! UTF-8, overflow, injection, and state-machine bugs fixed cleanly in Kova Next):
+//!
+//!   Part A (`crates/store/src/` — 56 exported `store_*` functions):
+//!     1. `store/module_tx/{core_ops,relay_ops,usage_ops}.rs` (10 functions):
+//!        hardened `client_id` validator (rejects invisible zero-width/bidi/BOM scalars & invalid
+//!        UTF-8, Bug Fix #1), canonical lowercase draft-key UUID validator (closes SQLite `BINARY`
+//!        case-mismatch duplicates, Bug Fix #2), hardened `clear_client_drafts_prefix` validator
+//!        (enforces `<= 128`, rejects whitespace/bidi/`U+10FFFF` range-boundary hazards, Bug Fix
+//!        #3), strict channel-name validator (rejects raw control bytes `\r`/`\n`/`\t` before
+//!        space trimming, Bug Fix #4), checked lease/expiry bounds validator (closes unchecked
+//!        `u64 as i64` negative-wrap and enforces expiry/TTL bounds, Bug Fix #5), policy wake
+//!        input validator & label sanitizer, hardened relayed-actor validator (rejects empty &
+//!        whitespace/control-padded `"owner "`/`"engine"`, Bug Fix #6), overflow-safe relayed
+//!        decision state guard (blocks `revision + 1` wrap at `i64::MAX`, Bug Fix #7), and
+//!        checked 5-column standalone usage/pricing validator.
+//!     2. `store/module_migrations.rs` (6 functions):
+//!        hardened module-ID validator (rejects reserved `"sqlite"`, Bug Fix #8), strict positive
+//!        monotonic migration version validator, downgrade checker (rejects corrupt negative
+//!        versions in `module_migrations`, Bug Fix #9), symmetric `sqlite_master` ownership diff
+//!        guard (requires valid `module_id` & non-empty suffix after `<module_id>_`, Bug Fix #10),
+//!        core-to-module FK prohibition check, and pending-migration counter with downgrade guard.
+//!     3. `store/agents/session_preferences.rs` (5 functions):
+//!        canonical lowercase UUID predicate, `auto_end_minutes <= 1440` validator, worker
+//!        eligibility guard, `(client_id, draft_key)` pair validator, and pending-clear decision.
+//!     4. `store/scoped_read/{membership,resource/vfs,resource/vfs/{callbacks,attest}}.rs`
+//!        (9 functions): hardened `InternalId` validator (rejects C0/C1 controls & invalid UTF-8
+//!        beyond bare NUL, Bug Fix #11), agent & conversation root membership row validators,
+//!        strict SQLite open-flags classifier (fail-closed on negative or contradictory flags,
+//!        Bug Fix #12), exact extra-pager flag detector (`0x5600` = `TEMP_DB|TRANSIENT_DB|
+//!        TEMP_JOURNAL|SUPER_JOURNAL`), non-zero overflow-safe VFS token serial step (guards `0`
+//!        sentinel & `u64::MAX`, Bug Fix #13), pinned Unix v3 IO-methods shape validator,
+//!        `xFileControl` lane & `SET_LOCKPROXYFILE` guard, and `measure_file` preflight check
+//!        (explicitly guards non-negative `limit` & `path_size`, Bug Fix #14).
+//!     5. `store/agent_setup.rs` (4 functions):
+//!        effective `ask_user` & `memory_mode` resolvers (archived vs live precedence, fail-closed
+//!        on unknown tags), `browser_if_readable` error mapper, and `setup_for_new_work` dispatch.
+//!     6. `store/knowledge/{prompts,skills,notes,notes_rows,library_history}.rs` (8 functions):
+//!        whitespace-only & UTF-8 hardened prompt/skill field validators (Bug Fixes #15 & #16),
+//!        overflow-safe revision CAS guard (blocks `revision += 1` at `i64::MAX`, Bug Fix #17),
+//!        hardened note-title span validator (rejects embedded `\r`/`\n`/`\0` controls & enforces
+//!        200-char limit, Bug Fix #18), complete `notes::edited` & `delete_note_page` guards,
+//!        idempotent overflow-checked archive timestamp selector, and agent secret read/restore
+//!        guard.
+//!     7. `store/backlog/{worktrees,worktree_lifecycle,worktree_setup_ledger}.rs` (7 functions):
+//!        merge outcome mapper, `can_merge_now`, `reserve_removal`, `validate_ack`, hardened
+//!        `acknowledge_integration` receipt matcher (rejects empty branch after `"refs/heads/"`,
+//!        Bug Fix #19), `arm_setup_attempt` CAS guard, and overflow-safe `settle_setup_cas` step
+//!        (blocks `ledger.revision += 1` wrap, Bug Fix #20).
+//!     8. `store/prepared/{mod,clock,sending}.rs` & `store/ops/{ownership,runs_guards}.rs`
+//!        (7 functions): prepared message body validator, due-message dispatch gate, reader/fork
+//!        eligibility guard, fail-closed blocking ownership state predicate (Bug Fix #21),
+//!        overflow-safe boot `crash_bound_ms` freeze (closes `u64 as i64` negative-wrap on
+//!        `last_alive_ms`, Bug Fix #22), ownership state transition FSM, and CM-92 restore
+//!        eligibility guard.
+//!
+//!   Part B (`crates/engine/src/` — 56 exported `engine_*` functions):
+//!     9. `engine/mcp/{catalog,projects}.rs` (8 functions):
+//!        tool catalog priority/ordering classifier (`FIRST[18]`, needed groups, `LAST[8]`),
+//!        always-load predicate, hardened `tools_for_program` truncation splitter (respects
+//!        `most == 0` instead of returning 1 tool, Bug Fix #23), UTF-8-validated `first_sentence`
+//!        span extractor, caller redaction bitmask, assistant-only tool predicate, assistant reach
+//!        classifier, and `why_out_of_reach` verdict.
+//!    10. `engine/mcp/memory.rs` (7 functions):
+//!        tool dispatch router, LB-130 read-access gate, hardened LB-103 consent classifier (fails
+//!        closed on `MemoryMode::Off` & unknown tags, Bug Fix #24), write-mode parser, hardened
+//!        `save_memory` argument validator (rejects contradictory `mode="move"` + `restore`
+//!        combination, Bug Fix #25), identity-bound CAS reconciler, and LB-45 version-visibility
+//!        predicate.
+//!    11. `engine/mcp/{knowledge,commands}.rs` (9 functions):
+//!        `show` option allowlist validator, secret withheld-reason priority classifier, prompt
+//!        project-scope gate, underflow-safe toolkit hidden-skill counter (fixes unchecked
+//!        `skill_ids.len() - skills.len()` panic, Bug Fix #26), lesson submit note classifier,
+//!        commands dispatch router with restricted-session enforcement, run visibility gate,
+//!        command mutation & secret-placeholder guard, and hardened command folder-name validator
+//!        (rejects `'\\'`, controls, empty/whitespace, `.` and `..`, Bug Fix #27).
+//!    12. `engine/ops/secret_vault{,.rs,/system.rs,/cipher.rs}` (6 functions):
+//!        hardened canonical `vault_key_id` validator (rejects `':'` delimiter injection,
+//!        non-empty `global` scope_id, & invalid module IDs, Bug Fix #28), macOS Keychain status
+//!        availability / item-found / creation-error classifiers, hardened `ARV3:` ciphertext
+//!        envelope validator (verifies even hex length `>= 56` for 12B nonce + 16B tag, Bug Fix
+//!        #29), and `finish_change_if_pending` action FSM.
+//!    13. `engine/state/{lifecycle,journal,runs,background}.rs` (9 functions):
+//!        awake-for-work classifier, local desktop window predicate, grace transition event
+//!        selector, overflow-safe SSE connection refcount FSM (fixes unchecked `+= 1`, Bug Fix
+//!        #30), `StoreGuard::drop` action bitmask, run silence thresholds (`60s` model / `15m`
+//!        program), overflow-safe `ActiveRun::silence` check (fixes unchecked `since_ms +
+//!        patience`, Bug Fix #31), background-to-process kind mapper, and UTF-8 scalar-safe
+//!        240-char background title span trimmer.
+//!    14. `engine/notices{,.rs,/scope.rs,/direct.rs}` (6 functions):
+//!        clock-skew-safe `Offer::is_open` check (rejects backward `now_ms < since_ms` stale
+//!        retention, Bug Fix #32), notice channel selector, event project-attribution mode,
+//!        fail-closed SSE `notice_allowed_for_scope` filter, 60s direct-call rate limiter, and
+//!        direct notification eligibility dispatcher.
+//!    15. `engine/outside_fixture/registry.rs` (5 functions):
+//!        checked generation advance, peer connect guard, approval expiry/identity check,
+//!        occurrence-bounded rate-limited `admit` FSM (rejects `occurrence == 0` & guards `next`
+//!        increment, Bug Fix #33), and overflow-safe `release` FSM (fixes unchecked
+//!        `occurrence_id + 1`, Bug Fix #34).
+//!    16. `engine/ops/{command_launch,restore,command_receipt}.rs` (6 functions):
+//!        dev-command launch preflight gate, `ShellEnd` outcome mapper, complete AR2-1/P1-3
+//!        canonical folder restore revalidation gate, retryable `StoreError` classifier,
+//!        fast/patient persistence retry FSM (`50/150/500/1500ms` -> `10s`), and terminal
+//!        pending-status annotator.
+
+// ── Shared pure constants & helpers (no_alloc, no_panic, pure, zero requires) ────────────────
+
+const B25_USIZE_MAX: usize = 18446744073709551615
+const B25_U64_MAX: u64 = 18446744073709551615
+const B25_I64_MAX: i64 = 9223372036854775807
+const B25_I64_MAX_U64: u64 = 9223372036854775807
+
+const B25_AUTO_END_MAX_MINUTES: u32 = 1440
+const B25_NOTE_TITLE_MAX_CHARS: usize = 200
+const B25_BG_TITLE_MAX_CHARS: usize = 240
+
+const B25_SQLITE_OPEN_MAIN_DB: i32 = 256
+const B25_SQLITE_OPEN_WAL: i32 = 524288
+// TEMP_DB (0x200) | TRANSIENT_DB (0x400) | TEMP_JOURNAL (0x1000) | SUPER_JOURNAL (0x4000)
+const B25_SQLITE_OPEN_EXTRA_PAGER_MASK: i32 = 22016
+const B25_SQLITE_FCNTL_SET_LOCKPROXYFILE: i32 = 3
+
+const B25_ERR_SEC_SUCCESS: i32 = 0
+const B25_ERR_SEC_DUPLICATE_ITEM: i32 = -25299
+const B25_ERR_SEC_ITEM_NOT_FOUND: i32 = -25300
+
+const B25_SILENCE_PROGRAM_MS: u64 = 900000
+const B25_SILENCE_MODEL_MS: u64 = 60000
+const B25_NOTICE_CLAIMED_WITHIN_MS: u64 = 60000
+const B25_DIRECT_CALL_WINDOW_MS: u64 = 60000
+
+const B25_FIXTURE_MAX_OCCURRENCES: u64 = 256
+const B25_FIXTURE_RATE_LIMIT: u32 = 64
+const B25_FIXTURE_RATE_WINDOW_MS: u64 = 1000
+
+const B25_RECEIPT_FAST_0_MS: u64 = 50
+const B25_RECEIPT_FAST_1_MS: u64 = 150
+const B25_RECEIPT_FAST_2_MS: u64 = 500
+const B25_RECEIPT_FAST_3_MS: u64 = 1500
+const B25_RECEIPT_PATIENT_MS: u64 = 10000
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 48 && b <= 57)
+fn b25_is_digit(b: u8) bool {
+    return b >= 48 && b <= 57
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 97 && b <= 122)
+fn b25_is_lower(b: u8) bool {
+    return b >= 97 && b <= 122
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 97 && b <= 102))
+fn b25_is_lower_hex(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> ((b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70))
+fn b25_is_hex(b: u8) bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (b >= 128 && b <= 191)
+fn b25_is_utf8_cont(b: u8) bool {
+    return b >= 128 && b <= 191
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (i >= hi || hi > s.len()) ==> result == 0
+//@ ensures result > 0 ==> i + result <= hi
+fn b25_utf8_scalar_len(s: []u8, i: usize, hi: usize) usize {
+    if i >= hi || hi > s.len() {
+        return 0
+    }
+    let b0: u8 = s[i]
+    if b0 < 128 {
+        return 1
+    }
+    if b0 >= 194 && b0 <= 223 {
+        if hi - i < 2 {
+            return 0
+        }
+        if !b25_is_utf8_cont(s[i + 1]) {
+            return 0
+        }
+        return 2
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if hi - i < 3 {
+            return 0
+        }
+        let b1: u8 = s[i + 1]
+        let b2: u8 = s[i + 2]
+        if !b25_is_utf8_cont(b1) || !b25_is_utf8_cont(b2) {
+            return 0
+        }
+        if b0 == 224 && b1 < 160 {
+            return 0
+        }
+        if b0 == 237 && b1 >= 160 {
+            return 0
+        }
+        return 3
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if hi - i < 4 {
+            return 0
+        }
+        let b1: u8 = s[i + 1]
+        let b2: u8 = s[i + 2]
+        let b3: u8 = s[i + 3]
+        if !b25_is_utf8_cont(b1) || !b25_is_utf8_cont(b2) || !b25_is_utf8_cont(b3) {
+            return 0
+        }
+        if b0 == 240 && b1 < 144 {
+            return 0
+        }
+        if b0 == 244 && b1 > 143 {
+            return 0
+        }
+        return 4
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b25_decode_utf8_cp(s: []u8, i: usize, step: usize) u32 {
+    if i >= s.len() {
+        return 0
+    }
+    let rem: usize = s.len() - i
+    if step == 1 {
+        return u32(s[i])
+    }
+    if step == 2 && rem >= 2 {
+        return (u32(s[i] & 31) << 6) | u32(s[i + 1] & 63)
+    }
+    if step == 3 && rem >= 3 {
+        return (u32(s[i] & 15) << 12) | (u32(s[i + 1] & 63) << 6) | u32(s[i + 2] & 63)
+    }
+    if step == 4 && rem >= 4 {
+        return (
+            (u32(s[i] & 7) << 18)
+            | (u32(s[i + 1] & 63) << 12)
+            | (u32(s[i + 2] & 63) << 6)
+            | u32(s[i + 3] & 63)
+        )
+    }
+    return 0
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b25_is_unicode_ws(cp: u32) bool {
+    if cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 {
+        return true
+    }
+    if cp == 133 || cp == 160 || cp == 5760 {
+        return true
+    }
+    if (
+        (cp >= 8192 && cp <= 8202)
+        || cp == 8232
+        || cp == 8233
+        || cp == 8239
+        || cp == 8287
+        || cp == 12288
+    ) {
+        return true
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (cp <= 31 || (cp >= 127 && cp <= 159))
+fn b25_is_unicode_ctrl(cp: u32) bool {
+    return cp <= 31 || (cp >= 127 && cp <= 159)
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b25_is_unicode_bidi_or_bom(cp: u32) bool {
+    if cp == 1564 || (cp >= 8203 && cp <= 8207) {
+        return true
+    }
+    if (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297) || cp == 65279 {
+        return true
+    }
+    return false
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures a.len() != b.len() ==> !result
+fn b25_eq_bytes(a: []u8, b: []u8) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= a.len()
+    //@ decreases a.len() - i
+    for i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > s.len()) ==> !result
+fn b25_eq_range(s: []u8, lo: usize, hi: usize, lit: []u8) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    if hi - lo != lit.len() {
+        return false
+    }
+    var i: usize = 0
+    let n: usize = lit.len()
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        if s[lo + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures s.len() < pfx.len() ==> !result
+fn b25_starts_with(s: []u8, pfx: []u8) bool {
+    if s.len() < pfx.len() {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= pfx.len()
+    //@ decreases pfx.len() - i
+    for i < pfx.len() {
+        if s[i] != pfx[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b25_is_valid_utf8(s: []u8) bool {
+    let n: usize = s.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let step: usize = b25_utf8_scalar_len(s, i, n)
+        if step == 0 {
+            return false
+        }
+        i += step
+    }
+    return true
+}
+
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > s.len()) ==> !result
+fn b25_is_valid_utf8_no_ctrl_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let step: usize = b25_utf8_scalar_len(s, i, hi)
+        if step == 0 {
+            return false
+        }
+        let cp: u32 = b25_decode_utf8_cp(s, i, step)
+        if b25_is_unicode_ctrl(cp) {
+            return false
+        }
+        i += step
+    }
+    return true
+}
+
+/// Validates RFC 3629 UTF-8 with zero control, whitespace, or bidi/BOM scalars in `s[lo..<hi]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > s.len()) ==> !result
+fn b25_is_clean_token_utf8_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    var i: usize = lo
+    //@ invariant lo <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let step: usize = b25_utf8_scalar_len(s, i, hi)
+        if step == 0 {
+            return false
+        }
+        let cp: u32 = b25_decode_utf8_cp(s, i, step)
+        if b25_is_unicode_ctrl(cp) || b25_is_unicode_ws(cp) || b25_is_unicode_bidi_or_bom(cp) {
+            return false
+        }
+        i += step
+    }
+    return true
+}
+
+/// Returns byte index of first non-Unicode-whitespace scalar in `s` (or `s.len()` if all WS or invalid UTF-8).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= s.len()
+fn b25_trim_ws_lo(s: []u8) usize {
+    let n: usize = s.len()
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let step: usize = b25_utf8_scalar_len(s, i, n)
+        if step == 0 {
+            return n
+        }
+        let cp: u32 = b25_decode_utf8_cp(s, i, step)
+        if !b25_is_unicode_ws(cp) {
+            return i
+        }
+        i += step
+    }
+    return n
+}
+
+/// Returns end byte index after last non-Unicode-whitespace scalar in `s[lo..<s.len()]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures lo <= s.len() ==> (lo <= result && result <= s.len())
+//@ ensures lo > s.len() ==> result == 0
+fn b25_trim_ws_hi(s: []u8, lo: usize) usize {
+    let n: usize = s.len()
+    if lo > n {
+        return 0
+    }
+    var i: usize = lo
+    var last_end: usize = lo
+    //@ invariant lo <= i && i <= n
+    //@ invariant lo <= last_end && last_end <= i
+    //@ decreases n - i
+    for i < n {
+        let step: usize = b25_utf8_scalar_len(s, i, n)
+        if step == 0 {
+            return lo
+        }
+        let cp: u32 = b25_decode_utf8_cp(s, i, step)
+        if !b25_is_unicode_ws(cp) {
+            last_end = i + step
+        }
+        i += step
+    }
+    return last_end
+}
+
+/// Canonical 36-byte lowercase ASCII hex UUID (`8-4-4-4-12`) in `s[lo..<hi]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > s.len() || hi - lo != 36) ==> !result
+fn b25_is_lower_uuid_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    if hi - lo != 36 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= 36
+    //@ decreases 36 - i
+    for i < 36 {
+        let b: u8 = s[lo + i]
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 {
+                return false
+            }
+        } else if !b25_is_lower_hex(b) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Canonical lowercase module identifier (`1..=32` bytes, `^[a-z][a-z0-9_-]*$`, rejecting `"sqlite"`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > s.len() || hi - lo == 0 || hi - lo > 32) ==> !result
+fn b25_is_valid_module_id_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len == 0 || len > 32 {
+        return false
+    }
+    if b25_eq_range(s, lo, hi, "sqlite".bytes()) {
+        return false
+    }
+    if !b25_is_lower(s[lo]) {
+        return false
+    }
+    var i: usize = lo + 1
+    //@ invariant lo + 1 <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let b: u8 = s[i]
+        if !b25_is_lower(b) && !b25_is_digit(b) && b != 95 && b != 45 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Checks whether `name` strictly starts with `<module_id>_` AND has a non-empty suffix after `_`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (module_id.len() == 0 || name.len() <= module_id.len() + 1) ==> !result
+fn b25_has_owned_prefix(name: []u8, module_id: []u8) bool {
+    if !b25_is_valid_module_id_range(module_id, 0, module_id.len()) {
+        return false
+    }
+    let mlen: usize = module_id.len()
+    if name.len() <= mlen + 1 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= mlen
+    //@ decreases mlen - i
+    for i < mlen {
+        if name[i] != module_id[i] {
+            return false
+        }
+        i += 1
+    }
+    return name[mlen] == 95
+}
+
+/// Validates a channel name in `s[lo..<hi]` (`1..=32` bytes, `^[a-z][a-z0-9_-]*$`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (lo > hi || hi > s.len() || hi - lo == 0 || hi - lo > 32) ==> !result
+fn b25_is_valid_channel_range(s: []u8, lo: usize, hi: usize) bool {
+    if lo > hi || hi > s.len() {
+        return false
+    }
+    let len: usize = hi - lo
+    if len == 0 || len > 32 {
+        return false
+    }
+    if !b25_is_lower(s[lo]) {
+        return false
+    }
+    var i: usize = lo + 1
+    //@ invariant lo + 1 <= i && i <= hi
+    //@ decreases hi - i
+    for i < hi {
+        let b: u8 = s[i]
+        if !b25_is_lower(b) && !b25_is_digit(b) && b != 95 && b != 45 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Overflow-safe saturating `u64` addition.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= a && result >= b
+fn b25_sat_add_u64(a: u64, b: u64) u64 {
+    if a > B25_U64_MAX - b {
+        return B25_U64_MAX
+    }
+    return a + b
+}
+
+// ============================================================================================
+// PART A: `crates/store/src/` (56 exported `store_*` functions)
+// ============================================================================================
+
+// ── A1: `store/module_tx/{core_ops,relay_ops,usage_ops}.rs` (10 functions) ──────────────────
+
+/// Hardened `module_tx/core_ops.rs::validate_client_id` (Bug Fix #1).
+/// Enforces `1..=128` bytes, valid RFC 3629 UTF-8, and rejects Unicode controls, whitespace,
+/// and invisible zero-width/bidi/BOM formatting scalars (`U+200B`, `U+202E`, `U+FEFF`, etc.).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (client_id.len() == 0 || client_id.len() > 128) ==> !result
+pub fn store_module_tx_validate_client_id(client_id: []u8) bool {
+    if client_id.len() == 0 || client_id.len() > 128 {
+        return false
+    }
+    return b25_is_clean_token_utf8_range(client_id, 0, client_id.len())
+}
+
+/// Hardened `module_tx/core_ops.rs::validate_draft_key` (Bug Fix #2).
+/// Accepts either `<uuid>` (36B) or `new-<uuid>` (40B) where `<uuid>` is canonical lowercase
+/// ASCII hex (`8-4-4-4-12`), preventing SQLite `BINARY` case-mismatch draft duplicates.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (key.len() != 36 && key.len() != 40) ==> !result
+pub fn store_module_tx_validate_draft_key(key: []u8) bool {
+    if key.len() == 36 {
+        return b25_is_lower_uuid_range(key, 0, 36)
+    }
+    if key.len() == 40 && b25_starts_with(key, "new-".bytes()) {
+        return b25_is_lower_uuid_range(key, 4, 40)
+    }
+    return false
+}
+
+/// Hardened `module_tx/core_ops.rs::clear_client_drafts_prefix` guard (Bug Fix #3).
+/// Enforces `1..=128` bytes, valid RFC 3629 UTF-8, rejects Unicode controls, whitespace,
+/// bidi/BOM, AND rejects `U+10FFFF` (sentinel boundary of `BETWEEN ?2 AND ?2 || char(1114111)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (prefix.len() == 0 || prefix.len() > 128) ==> !result
+pub fn store_module_tx_validate_draft_prefix(prefix: []u8) bool {
+    let n: usize = prefix.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let step: usize = b25_utf8_scalar_len(prefix, i, n)
+        if step == 0 {
+            return false
+        }
+        let cp: u32 = b25_decode_utf8_cp(prefix, i, step)
+        if (
+            b25_is_unicode_ctrl(cp)
+            || b25_is_unicode_ws(cp)
+            || b25_is_unicode_bidi_or_bom(cp)
+            || cp == 1114111
+        ) {
+            return false
+        }
+        i += step
+    }
+    return true
+}
+
+/// Hardened `module_tx/core_ops.rs::validate_channel_name` (Bug Fix #4).
+/// Rejects invalid UTF-8 and raw control characters (`\r`, `\n`, `\t`, `\0`, C1 controls) BEFORE
+/// trimming horizontal Unicode whitespace, then enforces `^[a-z][a-z0-9_-]{0,31}$`.
+/// Writes `[lo, hi]` into `out_span[0..2]` ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_span.len() < 2 ==> !result
+pub fn store_module_tx_validate_channel_name(channel: []u8, out_span: mut []usize) bool {
+    if out_span.len() < 2 {
+        return false
+    }
+    let n: usize = channel.len()
+    if n == 0 || !b25_is_valid_utf8_no_ctrl_range(channel, 0, n) {
+        return false
+    }
+    let lo: usize = b25_trim_ws_lo(channel)
+    let hi: usize = b25_trim_ws_hi(channel, lo)
+    if !b25_is_valid_channel_range(channel, lo, hi) {
+        return false
+    }
+    out_span[0] = lo
+    out_span[1] = hi
+    return true
+}
+
+/// Checked draft lease / expiry bounds validator (`module_tx/core_ops.rs`, Bug Fix #5).
+/// Closes unchecked `u64 as i64` wraparound to negative SQLite integers and enforces lease bounds:
+/// `0 = Valid`, `1 = OverflowsI64`, `2 = AlreadyExpired`, `3 = ExceedsMaxTtl`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures now_ms > 9223372036854775807 ==> result == 1
+pub fn store_module_tx_validate_expiry_ms(
+    has_expiry: bool,
+    expires_at_ms: u64,
+    now_ms: u64,
+    max_ttl_ms: u64,
+) u8 {
+    if now_ms > B25_I64_MAX_U64 {
+        return 1
+    }
+    if !has_expiry {
+        return 0
+    }
+    if expires_at_ms > B25_I64_MAX_U64 {
+        return 1
+    }
+    if expires_at_ms < now_ms {
+        return 2
+    }
+    if max_ttl_ms > 0 && expires_at_ms - now_ms > max_ttl_ms {
+        return 3
+    }
+    return 0
+}
+
+/// Validates `module_tx/core_ops.rs::enqueue_policy_wake` inputs (`source_tag == 0` User,
+/// `!has_task_id`, valid channel, and clean bounded logical `source_id` without controls/bidi).
+/// Returns: `0=Valid`, `1=BadChannel`, `2=ForbiddenSource`, `3=ForbiddenTaskId`, `4=BadSourceId`,
+/// `5=BufferTooSmall`. Writes `[ch_lo, ch_hi, sid_lo, sid_hi]` into `out_spans[0..4]` ONLY on `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures out_spans.len() < 4 ==> result == 5
+pub fn store_module_tx_validate_policy_wake_input(
+    source_tag: u8,
+    has_task_id: bool,
+    channel: []u8,
+    source_id: []u8,
+    out_spans: mut []usize,
+) u8 {
+    if out_spans.len() < 4 {
+        return 5
+    }
+    let cn: usize = channel.len()
+    if cn == 0 || !b25_is_valid_utf8_no_ctrl_range(channel, 0, cn) {
+        return 1
+    }
+    let ch_lo: usize = b25_trim_ws_lo(channel)
+    let ch_hi: usize = b25_trim_ws_hi(channel, ch_lo)
+    if !b25_is_valid_channel_range(channel, ch_lo, ch_hi) {
+        return 1
+    }
+    if source_tag != 0 {
+        return 2
+    }
+    if has_task_id {
+        return 3
+    }
+    let sn: usize = source_id.len()
+    if sn == 0 || !b25_is_valid_utf8_no_ctrl_range(source_id, 0, sn) {
+        return 4
+    }
+    let sid_lo: usize = b25_trim_ws_lo(source_id)
+    let sid_hi: usize = b25_trim_ws_hi(source_id, sid_lo)
+    if sid_lo >= sid_hi || sid_hi - sid_lo > 128 {
+        return 4
+    }
+    if !b25_is_clean_token_utf8_range(source_id, sid_lo, sid_hi) {
+        return 4
+    }
+    out_spans[0] = ch_lo
+    out_spans[1] = ch_hi
+    out_spans[2] = sid_lo
+    out_spans[3] = sid_hi
+    return 0
+}
+
+/// Sanitizes policy-wake `WakeLabel` authority fields (`module_tx/core_ops.rs`).
+/// Unconditionally strips `steer_into` (`out[1] = 0`) and `Sender::Person` (`from_tag == 0 -> 255`);
+/// preserves `Sender::Agent(1)`; maps `None(255)` or unknown tags fail-closed to `255`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_sanitized.len() < 2 ==> !result
+//@ ensures out_sanitized.len() >= 2 ==> result
+pub fn store_module_tx_sanitize_policy_wake_label(
+    from_tag: u8,
+    _: bool,
+    out_sanitized: mut []u8,
+) bool {
+    if out_sanitized.len() < 2 {
+        return false
+    }
+    var clean_from: u8 = 255
+    if from_tag == 1 {
+        clean_from = 1
+    }
+    out_sanitized[0] = clean_from
+    out_sanitized[1] = 0
+    return true
+}
+
+/// Hardened actor guard for `module_tx/relay_ops.rs` (`answer_decision_relayed`, `send_relayed_mail`,
+/// Bug Fix #6). Rejects empty, `> 128` bytes, `"owner"`, `"engine"`, invalid UTF-8, or any
+/// Unicode control/whitespace/bidi/BOM; for decision relay (`!is_mail`), requires `actor == relayed_by`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (actor.len() == 0 || actor.len() > 128) ==> !result
+pub fn store_module_tx_validate_relayed_actor(actor: []u8, relayed_by: []u8, is_mail: bool) bool {
+    if actor.len() == 0 || actor.len() > 128 {
+        return false
+    }
+    if !b25_is_clean_token_utf8_range(actor, 0, actor.len()) {
+        return false
+    }
+    if b25_eq_bytes(actor, "owner".bytes()) || b25_eq_bytes(actor, "engine".bytes()) {
+        return false
+    }
+    if !is_mail {
+        if !b25_eq_bytes(actor, relayed_by) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Overflow-safe decision relay state guard (`module_tx/relay_ops.rs`, Bug Fix #7).
+/// `state_tag`: `0=Open`; `kind_tag`: `0=AskUser`. Rejects `current_rev >= i64::MAX` to prevent
+/// `revision + 1` SQLite signed wraparound.
+/// Returns: `0=Allowed`, `1=NotOpen`, `2=ForbiddenKindOrAction`, `3=RevisionConflict`, `4=RevisionOverflow`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn store_module_tx_validate_relayed_decision_state(
+    state_tag: u8,
+    kind_tag: u8,
+    has_action: bool,
+    has_expected_rev: bool,
+    expected_rev: u64,
+    current_rev: u64,
+) u8 {
+    if state_tag != 0 {
+        return 1
+    }
+    if kind_tag != 0 || has_action {
+        return 2
+    }
+    if has_expected_rev && expected_rev != current_rev {
+        return 3
+    }
+    if current_rev >= B25_I64_MAX_U64 {
+        return 4
+    }
+    return 0
+}
+
+/// Validates standalone module usage record invariants (`module_tx/usage_ops.rs` +
+/// `telemetry/counts.rs::for_sqlite`): timestamps `started <= ended <= i64::MAX`, all 5 token
+/// counts `>= 0` with checked sum `<= i64::MAX`, and `pricing_tag` (`0=Exact`, `1=Unknown`) cost rules.
+/// Returns: `0=Ok`, `1=BadTimestamps`, `2=NegativeTokens`, `3=TokenSumOverflow`, `4=BadPricingOrCost`,
+/// `5=BufferTooSmall`. Writes `[stored_is_partial(0|1), use_zero_cost(0|1)]` into `out_flags[0..2]` ONLY on `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures out_flags.len() < 2 ==> result == 5
+pub fn store_module_tx_validate_standalone_usage(
+    started_at_ms: u64,
+    ended_at_ms: u64,
+    t0: i64,
+    t1: i64,
+    t2: i64,
+    t3: i64,
+    t4: i64,
+    has_cost: bool,
+    cost_is_finite_nonneg: bool,
+    pricing_tag: u8,
+    is_partial: bool,
+    out_flags: mut []u8,
+) u8 {
+    if out_flags.len() < 2 {
+        return 5
+    }
+    if started_at_ms > ended_at_ms || ended_at_ms > B25_I64_MAX_U64 {
+        return 1
+    }
+    if t0 < 0 || t1 < 0 || t2 < 0 || t3 < 0 || t4 < 0 {
+        return 2
+    }
+    var rem: i64 = B25_I64_MAX
+    if t0 > rem {
+        return 3
+    }
+    rem -= t0
+    if t1 > rem {
+        return 3
+    }
+    rem -= t1
+    if t2 > rem {
+        return 3
+    }
+    rem -= t2
+    if t3 > rem {
+        return 3
+    }
+    rem -= t3
+    if t4 > rem {
+        return 3
+    }
+    var stored_partial: u8 = 0
+    var use_zero: u8 = 0
+    if pricing_tag == 0 {
+        if !has_cost || !cost_is_finite_nonneg {
+            return 4
+        }
+        if is_partial {
+            stored_partial = 1
+        }
+    } else if pricing_tag == 1 {
+        if has_cost {
+            if !cost_is_finite_nonneg {
+                return 4
+            }
+        } else {
+            use_zero = 1
+        }
+        stored_partial = 1
+    } else {
+        return 4
+    }
+    out_flags[0] = stored_partial
+    out_flags[1] = use_zero
+    return 0
+}
+
+// ── A2: `store/module_migrations.rs` (6 functions) ──────────────────────────────────────────
+
+/// Hardened `module_migrations.rs::validate_module_id_str` (Bug Fix #8).
+/// Enforces `^[a-z][a-z0-9_-]{0,31}$` AND rejects reserved `"sqlite"` (blocking `sqlite_*`
+/// internal SQLite schema-table prefix aliasing).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (id.len() == 0 || id.len() > 32) ==> !result
+pub fn store_module_mig_validate_module_id(id: []u8) bool {
+    return b25_is_valid_module_id_range(id, 0, id.len())
+}
+
+/// Validates strictly positive, strictly ascending migration version sequence (`module_migrations.rs`).
+/// Returns: `0=Valid`, `1=NonPositive (<= 0)`, `2=Duplicate (== prev)`, `3=NonMonotonic (< prev)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures versions.len() == 0 ==> result == 0
+pub fn store_module_mig_validate_versions(versions: []i64) u8 {
+    var prev: i64 = 0
+    var i: usize = 0
+    let n: usize = versions.len()
+    //@ invariant i <= n
+    //@ invariant prev >= 0
+    //@ decreases n - i
+    for i < n {
+        let v: i64 = versions[i]
+        if v <= 0 {
+            return 1
+        }
+        if v == prev {
+            return 2
+        }
+        if v < prev {
+            return 3
+        }
+        prev = v
+        i += 1
+    }
+    return 0
+}
+
+/// Downgrade & corruption check between DB `current_version` and `max_compiled` (`module_migrations.rs`,
+/// Bug Fix #9). Rejects negative versions (`3=CorruptNegativeVersion`) instead of silently
+/// treating negative DB rows as pending upgrades.
+/// Returns: `0=UpToDate`, `1=NeedsUpgrade`, `2=DowngradeBlocked`, `3=CorruptNegativeVersion`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures (current_version < 0 || max_compiled < 0) ==> result == 3
+pub fn store_module_mig_check_downgrade(current_version: i64, max_compiled: i64) u8 {
+    if current_version < 0 || max_compiled < 0 {
+        return 3
+    }
+    if current_version > max_compiled {
+        return 2
+    }
+    if current_version < max_compiled {
+        return 1
+    }
+    return 0
+}
+
+/// Hardened symmetric `sqlite_master` ownership diff entry check (`module_migrations.rs`, Bug Fix #10).
+/// `obj_type_tag`: `0=table, 1=index, 2=trigger, 3=view` (unknown tags fail closed `false`).
+/// Requires valid `module_id` and non-empty suffix after `<module_id>_`; for added/modified
+/// triggers (`2`) and indexes (`1`), also requires `tbl_name` to have non-empty `<module_id>_` prefix.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures obj_type_tag > 3 ==> !result
+pub fn store_module_mig_diff_entry_allowed(
+    module_id: []u8,
+    obj_type_tag: u8,
+    name: []u8,
+    tbl_name: []u8,
+    is_removal: bool,
+) bool {
+    if obj_type_tag > 3 {
+        return false
+    }
+    if !b25_has_owned_prefix(name, module_id) {
+        return false
+    }
+    if !is_removal && (obj_type_tag == 1 || obj_type_tag == 2) {
+        if !b25_has_owned_prefix(tbl_name, module_id) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Enforces that NO core table may reference any module-owned table via foreign key
+/// (`module_migrations.rs::verify_module_migration_diff`).
+/// Rejects invalid `module_id` or empty table names.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (core_table.len() == 0 || referenced_table.len() == 0) ==> !result
+pub fn store_module_mig_core_fk_allowed(
+    module_id: []u8,
+    core_table: []u8,
+    referenced_table: []u8,
+) bool {
+    if !b25_is_valid_module_id_range(module_id, 0, module_id.len()) {
+        return false
+    }
+    if core_table.len() == 0 || referenced_table.len() == 0 {
+        return false
+    }
+    if b25_has_owned_prefix(core_table, module_id) {
+        return true
+    }
+    return !b25_has_owned_prefix(referenced_table, module_id)
+}
+
+/// Validates migration sequence, checks downgrade against `current_version`, and counts pending
+/// migrations (`> current_version`).
+/// Returns: `0=Ok`, `1=NonPositive`, `2=Duplicate`, `3=NonMonotonic`, `4=DowngradeBlocked`,
+/// `5=CorruptCurrentVersion (< 0)`, `6=BufferTooSmall`. Writes `out_count[0]` ONLY on `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+//@ ensures out_count.len() < 1 ==> result == 6
+pub fn store_module_mig_count_pending(
+    versions: []i64,
+    current_version: i64,
+    out_count: mut []usize,
+) u8 {
+    if out_count.len() < 1 {
+        return 6
+    }
+    if current_version < 0 {
+        return 5
+    }
+    var prev: i64 = 0
+    var pending: usize = 0
+    var i: usize = 0
+    let n: usize = versions.len()
+    //@ invariant i <= n
+    //@ invariant prev >= 0
+    //@ invariant pending <= i
+    //@ decreases n - i
+    for i < n {
+        let v: i64 = versions[i]
+        if v <= 0 {
+            return 1
+        }
+        if v == prev {
+            return 2
+        }
+        if v < prev {
+            return 3
+        }
+        if v > current_version {
+            pending += 1
+        }
+        prev = v
+        i += 1
+    }
+    if current_version > prev {
+        return 4
+    }
+    out_count[0] = pending
+    return 0
+}
+
+// ── A3: `store/agents/session_preferences.rs` (5 functions) ─────────────────────────────────
+
+/// Canonical 36-byte lowercase ASCII hex UUID validator (`agents/session_preferences.rs::is_uuid`,
+/// Bug Fix #2).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures id.len() != 36 ==> !result
+pub fn store_session_pref_is_uuid(id: []u8) bool {
+    return b25_is_lower_uuid_range(id, 0, id.len())
+}
+
+/// Validates `worker_session_settings.auto_end_minutes` (`0..=1440`; `session_preferences.rs`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (minutes <= 1440)
+pub fn store_session_pref_auto_end_minutes_valid(minutes: u32) bool {
+    return minutes <= B25_AUTO_END_MAX_MINUTES
+}
+
+/// Worker preference eligibility check (`agents/session_preferences.rs::preference`).
+/// Canonical `AgentKind`: `0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (agent_kind_tag == 2 && !is_archived && (!has_project || project_is_open))
+pub fn store_session_pref_worker_eligible(
+    agent_kind_tag: u8,
+    is_archived: bool,
+    has_project: bool,
+    project_is_open: bool,
+) bool {
+    return agent_kind_tag == 2 && !is_archived && (!has_project || project_is_open)
+}
+
+/// Validates a browser `(client_id, draft_key)` pair (`agents/session_preferences.rs::set_worker_drafts`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures client_id.len() != 36 ==> !result
+pub fn store_session_pref_validate_draft_pair(client_id: []u8, draft_key: []u8) bool {
+    if !b25_is_lower_uuid_range(client_id, 0, client_id.len()) {
+        return false
+    }
+    return store_module_tx_validate_draft_key(draft_key)
+}
+
+/// Pending-session-end cleanup decision (`agents/session_preferences.rs`).
+/// Returns: `0=NoChange`, `1=ClearGlobalPending (minutes == 0)`, `2=ClearAgentPendingAndUpdate`,
+/// `3=InvalidMinutes (> 1440)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures minutes > 1440 ==> result == 3
+pub fn store_session_pref_should_clear_pending(
+    old_enabled: bool,
+    new_enabled: bool,
+    minutes: u32,
+) u8 {
+    if minutes > B25_AUTO_END_MAX_MINUTES {
+        return 3
+    }
+    if minutes == 0 {
+        return 1
+    }
+    if old_enabled != new_enabled {
+        return 2
+    }
+    return 0
+}
+
+// ── A4: `store/scoped_read/{membership,resource/vfs*}.rs` (9 functions) ─────────────────────
+
+/// Hardened `scoped_read/membership.rs::InternalId::checked` (Bug Fix #11).
+/// Enforces `1..=128` bytes, valid RFC 3629 UTF-8, and rejects all C0/C1 Unicode controls
+/// (hardening beyond bare NUL check).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (bytes.len() == 0 || bytes.len() > 128) ==> !result
+pub fn store_scoped_mem_validate_internal_id(bytes: []u8) bool {
+    if bytes.len() == 0 || bytes.len() > 128 {
+        return false
+    }
+    return b25_is_valid_utf8_no_ctrl_range(bytes, 0, bytes.len())
+}
+
+/// Validates checked `agents` row columns for scoped membership (`scoped_read/membership.rs::agent_values`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!id_matches_selected || !archived_is_null || occurrence < 0) ==> !result
+pub fn store_scoped_mem_agent_row_valid(
+    kind: []u8,
+    scope_kind: []u8,
+    archived_is_null: bool,
+    occurrence: i64,
+    id_matches_selected: bool,
+) bool {
+    if !id_matches_selected || !archived_is_null || occurrence < 0 {
+        return false
+    }
+    if !b25_eq_bytes(scope_kind, "project".bytes()) {
+        return false
+    }
+    return (
+        b25_eq_bytes(kind, "project_orchestrator".bytes())
+        || b25_eq_bytes(kind, "worker".bytes())
+        || b25_eq_bytes(kind, "ephemeral".bytes())
+    )
+}
+
+/// Validates checked `conversations` root row & selected-project/agent bindings
+/// (`scoped_read/membership.rs::conversation_values` + `in_selected_project` + `with_agent`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures occurrence < 0 ==> !result
+pub fn store_scoped_mem_conv_row_valid(
+    put_away_null: bool,
+    parent_null: bool,
+    lineage_null: bool,
+    fork_session_null: bool,
+    fork_place_null: bool,
+    occurrence: i64,
+    id_matches_selected: bool,
+    project_matches: bool,
+    agent_matches: bool,
+) bool {
+    return (
+        put_away_null
+        && parent_null
+        && lineage_null
+        && fork_session_null
+        && fork_place_null
+        && occurrence >= 0
+        && id_matches_selected
+        && project_matches
+        && agent_matches
+    )
+}
+
+/// Classifies SQLite `xOpen` flags into `FileKind` (`scoped_read/resource/vfs.rs::next_token`,
+/// Bug Fix #12). Fails closed (`2=Other`) on negative flags or simultaneous `MAIN_DB | WAL`.
+/// Returns: `0=Database`, `1=Wal`, `2=Other`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures flags < 0 ==> result == 2
+pub fn store_scoped_vfs_classify_open_flags(flags: i32) u8 {
+    if flags < 0 {
+        return 2
+    }
+    let is_main: bool = (flags & B25_SQLITE_OPEN_MAIN_DB) != 0
+    let is_wal: bool = (flags & B25_SQLITE_OPEN_WAL) != 0
+    if is_main && !is_wal {
+        return 0
+    }
+    if is_wal && !is_main {
+        return 1
+    }
+    return 2
+}
+
+/// Detects extra SQLite pager open flags requiring monotone A retirement (`resource/vfs.rs::vfs_open`).
+/// Exact mask `0x5600` (`TEMP_DB | TRANSIENT_DB | TEMP_JOURNAL | SUPER_JOURNAL`) or second `MAIN_DB`.
+/// Negative flags fail closed (`true`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures flags < 0 ==> result
+pub fn store_scoped_vfs_is_extra_pager(flags: i32, main_already_seen: bool) bool {
+    if flags < 0 {
+        return true
+    }
+    if (flags & B25_SQLITE_OPEN_EXTRA_PAGER_MASK) != 0 {
+        return true
+    }
+    return (flags & B25_SQLITE_OPEN_MAIN_DB) != 0 && main_already_seen
+}
+
+/// Non-zero overflow-safe VFS token serial step (`resource/vfs.rs::next_token`, Bug Fix #13).
+/// Rejects reserved `current == 0` and saturating `u64::MAX`; writes `current + 1` into `out_next[0]`
+/// ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_next.len() < 1 || current == 0 || current == 18446744073709551615) ==> !result
+pub fn store_scoped_vfs_next_serial(current: u64, out_next: mut []u64) bool {
+    if out_next.len() < 1 || current == 0 || current == B25_U64_MAX {
+        return false
+    }
+    out_next[0] = current + 1
+    return true
+}
+
+/// Exact pinned Unix local v3 `sqlite3_io_methods` capability shape check (`resource/vfs.rs::vfs_open`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures i_version != 3 ==> !result
+pub fn store_scoped_vfs_io_methods_valid(
+    is_main_db: bool,
+    i_version: i32,
+    has_shm_map: bool,
+    has_required_v1: bool,
+    has_shm_rest: bool,
+    has_fetch: bool,
+    has_unfetch: bool,
+) bool {
+    if i_version != 3 || !has_required_v1 {
+        return false
+    }
+    if is_main_db != has_shm_map {
+        return false
+    }
+    if has_shm_map && !has_shm_rest {
+        return false
+    }
+    return has_fetch == has_unfetch
+}
+
+/// `xFileControl` gate (`resource/vfs/callbacks.rs::file_control`).
+/// Refuses any scoped-lane control AND refuses `SQLITE_FCNTL_SET_LOCKPROXYFILE (3)` even in
+/// the ordinary lane so the immutable local v3 method table cannot be swapped to v1 proxy methods.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (is_ordinary && op != 3)
+pub fn store_scoped_vfs_file_control_allowed(is_ordinary: bool, op: i32) bool {
+    return is_ordinary && op != B25_SQLITE_FCNTL_SET_LOCKPROXYFILE
+}
+
+/// Preflight file measurement check (`resource/vfs/attest.rs::measure_file`, Bug Fix #14).
+/// Explicitly verifies non-negative `size`, `path_size`, and `limit` with `size == path_size <= limit`,
+/// and requires `SQLITE_FCNTL_HAS_MOVED == 0` for `Database` handles.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (size < 0 || path_size < 0 || limit < 0 || size > limit || size != path_size) ==> !result
+pub fn store_scoped_vfs_measure_check(
+    warm_matches: bool,
+    budget_ok: bool,
+    identity_matches: bool,
+    is_database: bool,
+    moved_rc_ok: bool,
+    moved_val: i32,
+    size_rc_ok: bool,
+    size: i64,
+    path_size: i64,
+    limit: i64,
+) bool {
+    if !warm_matches || !budget_ok || !identity_matches || !size_rc_ok {
+        return false
+    }
+    if is_database && (!moved_rc_ok || moved_val != 0) {
+        return false
+    }
+    if size < 0 || path_size < 0 || limit < 0 {
+        return false
+    }
+    return size == path_size && size <= limit
+}
+
+// ── A5: `store/agent_setup.rs` (4 functions) ────────────────────────────────────────────────
+
+/// Effective `ask_user_enabled` resolver (`store/agent_setup.rs::effective_tool_policy`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_archived ==> result == base_ask_user
+//@ ensures !is_archived ==> result == (setting_ask_user && !asks_nobody)
+pub fn store_agent_setup_effective_ask_user(
+    is_archived: bool,
+    base_ask_user: bool,
+    setting_ask_user: bool,
+    asks_nobody: bool,
+) bool {
+    if is_archived {
+        return base_ask_user
+    }
+    return setting_ask_user && !asks_nobody
+}
+
+/// Effective `MemoryMode` resolver (`store/agent_setup.rs::effective_tool_policy`).
+/// Canonical 5-variant `MemoryMode`: `0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`; any unknown tag
+/// `> 4` fails closed to `1 (Off)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn store_agent_setup_effective_memory_mode(
+    is_archived: bool,
+    base_mode_tag: u8,
+    setting_mode_tag: u8,
+) u8 {
+    var chosen: u8 = setting_mode_tag
+    if is_archived {
+        chosen = base_mode_tag
+    }
+    if chosen > 4 {
+        return 1
+    }
+    return chosen
+}
+
+/// `store/agent_setup.rs::browser_if_readable` error mapper.
+/// Returns: `0=OkFalse`, `1=OkTrue`, `2=PropagateErr`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn store_agent_setup_browser_if_readable(
+    is_ok: bool,
+    ok_val: bool,
+    err_is_unreadable: bool,
+) u8 {
+    if is_ok {
+        if ok_val {
+            return 1
+        }
+        return 0
+    }
+    if err_is_unreadable {
+        return 0
+    }
+    return 2
+}
+
+/// `store/agent_setup.rs::setup_for_new_work` dispatch table.
+/// Canonical `NewWork`: `0=Role, 1=Ticket, 2=Team`; canonical `TicketExecutor`: `0=Agent, 1=Team`.
+/// Returns: `0=None`, `1=NewRoleSetup`, `2=TicketTemplateSetup`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn store_agent_setup_new_work_dispatch(work_kind_tag: u8, executor_kind_tag: u8) u8 {
+    if work_kind_tag == 0 {
+        return 1
+    }
+    if work_kind_tag == 1 && executor_kind_tag == 0 {
+        return 2
+    }
+    return 0
+}
+
+// ── A6: `store/knowledge/{prompts,skills,notes,notes_rows,library_history}.rs` (8 functions) ─
+
+/// Hardened `knowledge/prompts.rs::check` (Bug Fix #15).
+/// Rejects invalid UTF-8, whitespace-only titles or contents, and secret-bearing fields.
+/// Returns: `0=Valid`, `1=EmptyTitle`, `2=EmptyContent`, `3=ContainsSecret`, `4=InvalidUtf8`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn store_knowledge_validate_prompt_fields(title: []u8, content: []u8, has_secret: bool) u8 {
+    if !b25_is_valid_utf8(title) || !b25_is_valid_utf8(content) {
+        return 4
+    }
+    let tlo: usize = b25_trim_ws_lo(title)
+    if tlo >= title.len() {
+        return 1
+    }
+    let clo: usize = b25_trim_ws_lo(content)
+    if clo >= content.len() {
+        return 2
+    }
+    if has_secret {
+        return 3
+    }
+    return 0
+}
+
+/// Hardened `knowledge/skills.rs::check` (Bug Fix #16).
+/// Rejects invalid UTF-8, whitespace-only names, and secret-bearing fields.
+/// Returns: `0=Valid`, `1=EmptyName`, `2=ContainsSecret`, `3=InvalidUtf8`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn store_knowledge_validate_skill_fields(name: []u8, has_secret: bool) u8 {
+    if !b25_is_valid_utf8(name) {
+        return 3
+    }
+    if b25_trim_ws_lo(name) >= name.len() {
+        return 1
+    }
+    if has_secret {
+        return 2
+    }
+    return 0
+}
+
+/// Overflow-safe revision CAS check (`knowledge/{prompts,skills,notes}.rs`, Bug Fix #17).
+/// Blocks `revision += 1` wraparound at `i64::MAX`.
+/// Returns: `0=Ok`, `1=Outdated`, `2=RevisionOverflow`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn store_knowledge_check_revision_match(has_seen: bool, seen: u64, current: u64) u8 {
+    if has_seen && seen != current {
+        return 1
+    }
+    if current >= B25_I64_MAX_U64 {
+        return 2
+    }
+    return 0
+}
+
+/// Hardened `knowledge/notes_rows.rs::a_title` span extractor (Bug Fix #18).
+/// Validates RFC 3629 UTF-8, trims leading/trailing Unicode whitespace first (matching Rust `.trim()`),
+/// rejects embedded C0/C1 control characters strictly inside the trimmed span `[lo, hi)`, requires
+/// non-empty result, and enforces `LibraryText::NoteTitle` limit (`max(200, prev_chars)`, where
+/// `prev_chars == 0` for new notes and `> 0` grandfathers legacy longer titles on edit).
+/// Returns: `0=Ok`, `1=Empty`, `2=ControlChar`, `3=InvalidUtf8`, `4=TooLong`, `5=BufferTooSmall`.
+/// Writes `[lo, hi]` into `out_span[0..2]` ONLY on `0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+//@ ensures out_span.len() < 2 ==> result == 5
+pub fn store_knowledge_note_title_span(
+    raw_title: []u8,
+    prev_chars: usize,
+    out_span: mut []usize,
+) u8 {
+    if out_span.len() < 2 {
+        return 5
+    }
+    if !b25_is_valid_utf8(raw_title) {
+        return 3
+    }
+    let lo: usize = b25_trim_ws_lo(raw_title)
+    let hi: usize = b25_trim_ws_hi(raw_title, lo)
+    if lo >= hi {
+        return 1
+    }
+    var limit: usize = B25_NOTE_TITLE_MAX_CHARS
+    if prev_chars > limit {
+        limit = prev_chars
+    }
+    var chars: usize = 0
+    var pos: usize = lo
+    //@ invariant lo <= pos && pos <= hi
+    //@ invariant chars <= pos - lo
+    //@ decreases hi - pos
+    for pos < hi {
+        let step: usize = b25_utf8_scalar_len(raw_title, pos, hi)
+        if step == 0 {
+            return 3
+        }
+        let cp: u32 = b25_decode_utf8_cp(raw_title, pos, step)
+        if b25_is_unicode_ctrl(cp) {
+            return 2
+        }
+        chars += 1
+        if chars > limit {
+            return 4
+        }
+        pos += step
+    }
+    out_span[0] = lo
+    out_span[1] = hi
+    return 0
+}
+
+/// Complete `knowledge/notes.rs::edited` authorization & CAS precondition table.
+/// Returns: `0=Allowed`, `1=Archived`, `2=Outdated`, `3=MissingSeen`, `4=EmptyEdit`,
+/// `5=AgentWipeForbidden`, `6=VersionOverflow`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+pub fn store_knowledge_note_edit_guard(
+    is_archived: bool,
+    is_move: bool,
+    has_title: bool,
+    has_text: bool,
+    is_partial: bool,
+    has_seen: bool,
+    seen: u64,
+    current_version: u64,
+    is_wiped: bool,
+    is_agent: bool,
+) u8 {
+    if is_archived {
+        return 1
+    }
+    if has_seen && seen != current_version {
+        return 2
+    }
+    if !has_seen && (is_move || has_title || !is_partial) {
+        return 3
+    }
+    if !is_move && !has_title && !has_text {
+        return 4
+    }
+    if is_wiped && is_agent {
+        return 5
+    }
+    if current_version >= B25_I64_MAX_U64 {
+        return 6
+    }
+    return 0
+}
+
+/// `knowledge/notes.rs::delete_note_page_command` guard.
+/// Returns: `0=Allowed`, `1=AgentForbidden`, `2=NotArchived`, `3=Outdated`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn store_knowledge_note_delete_guard(
+    is_agent: bool,
+    is_archived: bool,
+    seen: u64,
+    current_version: u64,
+) u8 {
+    if is_agent {
+        return 1
+    }
+    if !is_archived {
+        return 2
+    }
+    if seen != current_version {
+        return 3
+    }
+    return 0
+}
+
+/// Idempotent overflow-checked `knowledge/notes.rs::archive_note_page_command` timestamp selector.
+/// Returns: `0=Cleared (unarchived)`, `1=Archived`, `2=TimestampOverflow`, `3=BufferTooSmall`.
+/// Writes `out_ts[0]` ONLY on `0` or `1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures out_ts.len() < 1 ==> result == 3
+pub fn store_knowledge_note_archive_timestamp(
+    is_archived: bool,
+    has_existing_at: bool,
+    existing_at_ms: u64,
+    now_ms: u64,
+    out_ts: mut []u64,
+) u8 {
+    if out_ts.len() < 1 {
+        return 3
+    }
+    if !is_archived {
+        out_ts[0] = 0
+        return 0
+    }
+    var since: u64 = now_ms
+    if has_existing_at {
+        since = existing_at_ms
+    }
+    if since > B25_I64_MAX_U64 {
+        return 2
+    }
+    out_ts[0] = since
+    return 1
+}
+
+/// Library secret-screening guard for agent reads and restores (`knowledge/library_history.rs`).
+/// Returns: `0=Allowed`, `1=InvalidInputRestoreBlocked`, `2=ForbiddenAgentRead`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn store_knowledge_library_agent_secret_guard(has_secret: bool, is_restore: bool) u8 {
+    if !has_secret {
+        return 0
+    }
+    if is_restore {
+        return 1
+    }
+    return 2
+}
+
+// ── A7: `store/backlog/{worktrees,worktree_lifecycle,worktree_setup_ledger}.rs` (7 functions) ─
+
+/// `backlog/worktrees.rs::MergeResult::outcome` tag mapper.
+/// `kind_tag`: `0=Merged`, `1=Failed`. Returns: `0=merged`, `1=nothing_new`, `2=failed`, `255=invalid`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures kind_tag > 1 ==> result == 255
+pub fn store_worktree_merge_result_outcome(kind_tag: u8, has_commit: bool) u8 {
+    if kind_tag == 0 {
+        if has_commit {
+            return 0
+        }
+        return 1
+    }
+    if kind_tag == 1 {
+        return 2
+    }
+    return 255
+}
+
+/// `backlog/worktrees.rs::can_merge_now`: queued merge with neither agent working nor active setup.
+/// Canonical `MergeState`: `0=None, 1=Queued, 2=Merged, 3=ExternalVerified, 4=Failed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (merge_state_tag == 1 && !agent_working && !in_setup)
+pub fn store_worktree_can_merge_now(merge_state_tag: u8, agent_working: bool, in_setup: bool) bool {
+    return merge_state_tag == 1 && !agent_working && !in_setup
+}
+
+/// `backlog/worktree_lifecycle.rs::reserve_removal` quiescence & occurrence guard.
+/// `state_tag`: `0=Active, 1=Missing, 2=Removed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn store_worktree_reserve_removal_allowed(
+    wt_matches: bool,
+    seq_matches: bool,
+    state_tag: u8,
+    agent_working: bool,
+    command_running: bool,
+    in_setup: bool,
+    team_running: bool,
+) bool {
+    return (
+        wt_matches
+        && seq_matches
+        && state_tag == 0
+        && !agent_working
+        && !command_running
+        && !in_setup
+        && !team_running
+    )
+}
+
+/// `backlog/worktree_lifecycle.rs::validate_ack` preflight guard.
+/// Requires open project, bound task, `Active(0)` state, `!keep`, canonical `merge_state` in
+/// `{None(0), ExternalVerified(3)}`, complete quiescence, decided setup, exact row match,
+/// and available result.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn store_worktree_validate_ack(
+    project_open: bool,
+    has_task: bool,
+    state_tag: u8,
+    keep: bool,
+    merge_state_tag: u8,
+    agent_working: bool,
+    command_running: bool,
+    ticket_open: bool,
+    in_setup: bool,
+    setup_undecided: bool,
+    team_running: bool,
+    wt_matches: bool,
+    result_available: bool,
+) bool {
+    let merge_ok: bool = merge_state_tag == 0 || merge_state_tag == 3
+    return (
+        project_open
+        && has_task
+        && state_tag == 0
+        && !keep
+        && merge_ok
+        && !agent_working
+        && !command_running
+        && !ticket_open
+        && !in_setup
+        && !setup_undecided
+        && !team_running
+        && wt_matches
+        && result_available
+    )
+}
+
+/// Hardened `backlog/worktree_lifecycle.rs::acknowledge_integration_command` receipt matcher
+/// (Bug Fix #19). Requires owner actor without `execution_id`, exact `"refs/heads/<branch>"`
+/// with non-empty control-free branch & target names (closing empty `"refs/heads/"` acceptance),
+/// and target match unless `retarget` is explicitly requested.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (!is_owner_actor || has_exec_id || !seq_matches || !provenance_is_ext_verified) ==> !result
+pub fn store_worktree_ack_receipt_matches(
+    is_owner_actor: bool,
+    has_exec_id: bool,
+    seq_matches: bool,
+    provenance_is_ext_verified: bool,
+    source_ref: []u8,
+    branch_name: []u8,
+    target_ref: []u8,
+    has_expected_target: bool,
+    expected_target: []u8,
+    retarget: bool,
+    repo_matches: bool,
+    checkout_matches: bool,
+) bool {
+    if (
+        !is_owner_actor
+        || has_exec_id
+        || !seq_matches
+        || !provenance_is_ext_verified
+        || !repo_matches
+        || !checkout_matches
+    ) {
+        return false
+    }
+    let pfx: []u8 = "refs/heads/".bytes()
+    if (
+        branch_name.len() == 0
+        || !b25_is_valid_utf8_no_ctrl_range(branch_name, 0, branch_name.len())
+    ) {
+        return false
+    }
+    if !b25_starts_with(source_ref, pfx) {
+        return false
+    }
+    if !b25_eq_range(source_ref, pfx.len(), source_ref.len(), branch_name) {
+        return false
+    }
+    if !b25_starts_with(target_ref, pfx) || target_ref.len() <= pfx.len() {
+        return false
+    }
+    if !b25_is_valid_utf8_no_ctrl_range(target_ref, pfx.len(), target_ref.len()) {
+        return false
+    }
+    if !retarget {
+        if !has_expected_target {
+            return false
+        }
+        if !b25_eq_range(target_ref, pfx.len(), target_ref.len(), expected_target) {
+            return false
+        }
+    }
+    return true
+}
+
+/// `backlog/worktree_setup_ledger.rs::arm_setup_attempt` two-sided Reserved->Armed CAS guard.
+/// `wt_state_tag`: `0=Active`; `setup_state_tag`: `2=Running`; `attempt_phase_tag`: `0=Reserved`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn store_worktree_setup_arm_cas_ok(
+    wt_state_tag: u8,
+    setup_state_tag: u8,
+    ledger_corrupt: bool,
+    gen_matches: bool,
+    rev_matches: bool,
+    has_attempt: bool,
+    attempt_matches: bool,
+    attempt_phase_tag: u8,
+    attempt_cancelled: bool,
+) bool {
+    return (
+        wt_state_tag == 0
+        && setup_state_tag == 2
+        && !ledger_corrupt
+        && gen_matches
+        && rev_matches
+        && has_attempt
+        && attempt_matches
+        && attempt_phase_tag == 0
+        && !attempt_cancelled
+    )
+}
+
+/// Overflow-safe `backlog/worktree_setup_ledger.rs::settle_setup_cas` guard & state transition
+/// (Bug Fix #20). Blocks `ledger.revision += 1` wraparound at `u64::MAX`, verifies running state
+/// and CAS fields, and writes next `SetupState` tag (`3=Ready, 4=Failed, 5=Interrupted`) into
+/// `out_next_state[0]` ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_next_state.len() < 1 ==> !result
+//@ ensures ledger_rev == 18446744073709551615 ==> !result
+pub fn store_worktree_setup_settle_cas_ok(
+    setup_state_tag: u8,
+    has_expected_gen: bool,
+    gen_matches: bool,
+    has_expected_rev: bool,
+    ledger_rev: u64,
+    expected_rev: u64,
+    has_expected_attempt: bool,
+    attempt_matches: bool,
+    has_failure: bool,
+    is_engine_ended: bool,
+    out_next_state: mut []u8,
+) bool {
+    if out_next_state.len() < 1 {
+        return false
+    }
+    if setup_state_tag != 2 || ledger_rev == B25_U64_MAX {
+        return false
+    }
+    if has_expected_gen && !gen_matches {
+        return false
+    }
+    if has_expected_rev && ledger_rev < expected_rev {
+        return false
+    }
+    if has_expected_attempt && !attempt_matches {
+        return false
+    }
+    var next: u8 = 3
+    if has_failure {
+        if is_engine_ended {
+            next = 5
+        } else {
+            next = 4
+        }
+    }
+    out_next_state[0] = next
+    return true
+}
+
+// ── A8: `store/prepared/{mod,clock,sending}.rs` & `store/ops/{ownership,runs_guards}.rs` (7) ─
+
+/// `prepared/mod.rs::checked_tx`: requires valid UTF-8 and either attached files or non-blank text.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn store_prepared_message_body_valid(text: []u8, file_count: usize) bool {
+    if !b25_is_valid_utf8(text) {
+        return false
+    }
+    if file_count > 0 {
+        return true
+    }
+    return b25_trim_ws_lo(text) < text.len()
+}
+
+/// `prepared/clock.rs::send_due_messages` eligibility gate.
+/// Returns: `0=Skip`, `1=BlockedPaused`, `2=SendNow`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn store_prepared_can_send_due(
+    has_last_turn_ahead: bool,
+    is_edited: bool,
+    has_send_at: bool,
+    send_at_ms: u64,
+    now_ms: u64,
+    is_paused: bool,
+) u8 {
+    if has_last_turn_ahead || is_edited || !has_send_at || send_at_ms > now_ms {
+        return 0
+    }
+    if is_paused {
+        return 1
+    }
+    return 2
+}
+
+/// `prepared/sending.rs::{refuse_reader,fork_of_tx}` target eligibility gate.
+/// Returns: `0=Allowed`, `1=AssistantNoOther`, `2=SameAgent`, `3=AssistantNoFork`, `4=NoConversationForFork`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn store_prepared_reader_allowed(
+    has_project: bool,
+    from_eq_to: bool,
+    reader_is_other: bool,
+    reader_is_fork: bool,
+    has_conversation: bool,
+) u8 {
+    if reader_is_other {
+        if !has_project {
+            return 1
+        }
+        if from_eq_to {
+            return 2
+        }
+        return 0
+    }
+    if reader_is_fork {
+        if !has_project {
+            return 3
+        }
+        if !has_conversation {
+            return 4
+        }
+    }
+    return 0
+}
+
+/// Fail-closed blocking `process_ownership` state predicate (`ops/ownership.rs`, Bug Fix #21).
+/// `state_tag`: `0=Active, 1=PendingCleanup, 2=Unresolved, 3=Cleaned`. Unknown tags `> 3` fail
+/// closed (`true`) so corrupt rows never unblock unsafe duplicate launches.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures state_tag > 3 ==> result
+//@ ensures state_tag == 3 ==> !result
+pub fn store_ownership_state_is_blocking(state_tag: u8, folder_scoped: bool) bool {
+    if state_tag > 3 {
+        return true
+    }
+    if state_tag == 3 {
+        return false
+    }
+    if folder_scoped {
+        return state_tag == 1 || state_tag == 2
+    }
+    return true
+}
+
+/// Overflow-safe P0-2 boot `crash_bound_ms` freeze (`ops/ownership.rs`, Bug Fix #22).
+/// Rejects timestamps `> i64::MAX` (preventing negative SQLite cast wraparound), preserves any
+/// existing frozen bound, and otherwise takes `max(last_alive_ms, started_at_ms)` (NEVER `now_ms`).
+/// Writes `out_bound[0]` ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_bound.len() < 1 ==> !result
+pub fn store_ownership_stage_crash_bound(
+    has_existing_bound: bool,
+    existing_bound_ms: u64,
+    has_last_alive: bool,
+    last_alive_ms: u64,
+    started_at_ms: u64,
+    out_bound: mut []u64,
+) bool {
+    if out_bound.len() < 1 {
+        return false
+    }
+    if started_at_ms > B25_I64_MAX_U64 {
+        return false
+    }
+    if has_existing_bound {
+        if existing_bound_ms > B25_I64_MAX_U64 {
+            return false
+        }
+        out_bound[0] = existing_bound_ms
+        return true
+    }
+    if has_last_alive {
+        if last_alive_ms > B25_I64_MAX_U64 {
+            return false
+        }
+        if last_alive_ms > started_at_ms {
+            out_bound[0] = last_alive_ms
+        } else {
+            out_bound[0] = started_at_ms
+        }
+        return true
+    }
+    out_bound[0] = started_at_ms
+    return true
+}
+
+/// `process_ownership` state transition guard (`ops/ownership.rs`).
+/// `0=Active, 1=PendingCleanup, 2=Unresolved, 3=Cleaned`. Terminal `Cleaned(3)` allows no further
+/// transitions; non-cleaned states may only move to `{PendingCleanup, Unresolved, Cleaned}` (never
+/// back to `Active(0)`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (current_state_tag >= 3 || target_state_tag == 0 || target_state_tag > 3) ==> !result
+pub fn store_ownership_transition_allowed(current_state_tag: u8, target_state_tag: u8) bool {
+    if current_state_tag >= 3 || target_state_tag == 0 || target_state_tag > 3 {
+        return false
+    }
+    return true
+}
+
+/// CM-92 / AR2-2 restore eligibility guard (`ops/runs_guards.rs::take_commands_to_restore_with_context`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn store_runs_guards_restore_eligible(
+    cut_off: bool,
+    has_stop_requested: bool,
+    is_process_kind: bool,
+    project_open_unpaused: bool,
+    setting_restores_commands: bool,
+) bool {
+    return (
+        cut_off
+        && !has_stop_requested
+        && is_process_kind
+        && project_open_unpaused
+        && setting_restores_commands
+    )
+}
+
+// ============================================================================================
+// PART B: `crates/engine/src/` (56 exported `engine_*` functions)
+// ============================================================================================
+
+// ── B1: `engine/mcp/{catalog,projects}.rs` (8 functions) ────────────────────────────────────
+
+/// Returns `0..17` index in `mcp/catalog.rs::FIRST`, or `255` if absent.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 17 || result == 255
+fn b25_catalog_first_index(name: []u8) usize {
+    if b25_eq_bytes(name, "capabilities_get".bytes()) {
+        return 0
+    }
+    if b25_eq_bytes(name, "projects_list".bytes()) {
+        return 1
+    }
+    if b25_eq_bytes(name, "backlog_get".bytes()) {
+        return 2
+    }
+    if b25_eq_bytes(name, "backlog_update".bytes()) {
+        return 3
+    }
+    if b25_eq_bytes(name, "backlog_comment_add".bytes()) {
+        return 4
+    }
+    if b25_eq_bytes(name, "backlog_submit_for_review".bytes()) {
+        return 5
+    }
+    if b25_eq_bytes(name, "backlog_review".bytes()) {
+        return 6
+    }
+    if b25_eq_bytes(name, "agents_list_project".bytes()) {
+        return 7
+    }
+    if b25_eq_bytes(name, "agent_mail_send".bytes()) {
+        return 8
+    }
+    if b25_eq_bytes(name, "agent_mail_read".bytes()) {
+        return 9
+    }
+    if b25_eq_bytes(name, "delegation_update".bytes()) {
+        return 10
+    }
+    if b25_eq_bytes(name, "task_delegate".bytes()) {
+        return 11
+    }
+    if b25_eq_bytes(name, "ask_user".bytes()) {
+        return 12
+    }
+    if b25_eq_bytes(name, "session_update".bytes()) {
+        return 13
+    }
+    if b25_eq_bytes(name, "memory_list".bytes()) {
+        return 14
+    }
+    if b25_eq_bytes(name, "memory_get".bytes()) {
+        return 15
+    }
+    if b25_eq_bytes(name, "memory_save".bytes()) {
+        return 16
+    }
+    if b25_eq_bytes(name, "bug_report_file".bytes()) {
+        return 17
+    }
+    return 255
+}
+
+/// Returns `0..7` index in `mcp/catalog.rs::LAST`, or `255` if absent.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 7 || result == 255
+fn b25_catalog_last_index(name: []u8) usize {
+    if b25_eq_bytes(name, "backlog_columns".bytes()) {
+        return 0
+    }
+    if b25_eq_bytes(name, "backlog_column_save".bytes()) {
+        return 1
+    }
+    if b25_eq_bytes(name, "backlog_column_delete".bytes()) {
+        return 2
+    }
+    if b25_eq_bytes(name, "backlog_checklist_delete".bytes()) {
+        return 3
+    }
+    if b25_eq_bytes(name, "commands_delete".bytes()) {
+        return 4
+    }
+    if b25_eq_bytes(name, "trigger_delete".bytes()) {
+        return 5
+    }
+    if b25_eq_bytes(name, "backlog_delete".bytes()) {
+        return 6
+    }
+    if b25_eq_bytes(name, "team_delete".bytes()) {
+        return 7
+    }
+    return 255
+}
+
+/// Tool catalog priority/ordering key (`mcp/catalog.rs::place_in_list`, LB-125).
+/// Writes `[tier (0..=3), index]` into `out_place[0..2]` ONLY when `out_place.len() >= 2 && name.len() > 0`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_place.len() < 2 || name.len() == 0) ==> !result
+pub fn engine_mcp_catalog_tool_place(
+    name: []u8,
+    is_needed_group: bool,
+    out_place: mut []usize,
+) bool {
+    if out_place.len() < 2 || name.len() == 0 {
+        return false
+    }
+    let first_idx: usize = b25_catalog_first_index(name)
+    if first_idx <= 17 {
+        out_place[0] = 0
+        out_place[1] = first_idx
+        return true
+    }
+    let last_idx: usize = b25_catalog_last_index(name)
+    if last_idx <= 7 {
+        out_place[0] = 3
+        out_place[1] = last_idx
+        return true
+    }
+    if is_needed_group || b25_eq_bytes(name, "team_complete_step".bytes()) {
+        out_place[0] = 1
+        out_place[1] = 0
+        return true
+    }
+    out_place[0] = 2
+    out_place[1] = 0
+    return true
+}
+
+/// Predicate for tools tagged with always-load metadata (`mcp/catalog.rs::tools_for_program`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn engine_mcp_catalog_is_always_load(name: []u8) bool {
+    if b25_eq_bytes(name, "tools_more".bytes()) {
+        return true
+    }
+    return b25_catalog_first_index(name) <= 17
+}
+
+/// Hardened LB-127 `mcp/catalog.rs::tools_for_program` truncation planner (Bug Fix #23).
+/// Respects `most == 0` (`kept=0, insert_more=0, not_shown=total_tools`) instead of inserting
+/// `tools_more` and returning 1 tool when the caller requested 0.
+/// Writes `[kept, insert_more(0|1), more_pos, not_shown]` into `out_plan[0..4]`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_plan.len() < 4 ==> !result
+//@ ensures out_plan.len() >= 4 ==> result
+pub fn engine_mcp_catalog_program_split(
+    total_tools: usize,
+    has_most: bool,
+    most: usize,
+    out_plan: mut []usize,
+) bool {
+    if out_plan.len() < 4 {
+        return false
+    }
+    if !has_most || total_tools == 0 {
+        out_plan[0] = total_tools
+        out_plan[1] = 0
+        out_plan[2] = 0
+        out_plan[3] = 0
+        return true
+    }
+    if most == 0 {
+        out_plan[0] = 0
+        out_plan[1] = 0
+        out_plan[2] = 0
+        out_plan[3] = total_tools
+        return true
+    }
+    let cap: usize = most - 1
+    var kept: usize = total_tools
+    if cap < total_tools {
+        kept = cap
+    }
+    var more_pos: usize = 1
+    if kept < 1 {
+        more_pos = kept
+    }
+    out_plan[0] = kept
+    out_plan[1] = 1
+    out_plan[2] = more_pos
+    out_plan[3] = total_tools - kept
+    return true
+}
+
+/// Extracts byte end offset of the first sentence (`mcp/catalog.rs::first_sentence`).
+/// Validates RFC 3629 UTF-8, splits before the first `". "`, and trims trailing `'.'` bytes.
+/// Writes `end` into `out_end[0]` ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_end.len() < 1 ==> !result
+pub fn engine_mcp_catalog_first_sentence_end(description: []u8, out_end: mut []usize) bool {
+    if out_end.len() < 1 {
+        return false
+    }
+    let n: usize = description.len()
+    if !b25_is_valid_utf8(description) {
+        return false
+    }
+    var end: usize = n
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant end <= n
+    //@ decreases n - i
+    for i < n {
+        if description[i] == 46 && i + 1 < n && description[i + 1] == 32 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    //@ invariant end <= n
+    //@ decreases end
+    for end > 0 && description[end - 1] == 46 {
+        end -= 1
+    }
+    out_end[0] = end
+    return true
+}
+
+/// Caller schema-redaction bitmask (`mcp/catalog.rs::tools_for_caller`).
+/// Canonical `AgentKind`: `0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral`.
+/// Bit 0 (`1`): strip handing-out actions from `library_save`; bit 1 (`2`): strip news from
+/// `agents_list_project` for `Worker(2)` / `Ephemeral(3)`. Unknown `agent_kind_tag > 3` fails
+/// closed (`3` = both redactions).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures agent_kind_tag > 3 ==> result == 3
+pub fn engine_mcp_catalog_caller_redaction_flags(agent_kind_tag: u8, has_agents_save: bool) u8 {
+    if agent_kind_tag > 3 {
+        return 3
+    }
+    var flags: u8 = 0
+    if !has_agents_save {
+        flags = flags | 1
+    }
+    if agent_kind_tag == 2 || agent_kind_tag == 3 {
+        flags = flags | 2
+    }
+    return flags
+}
+
+/// Exact predicate for `mcp/projects.rs::ONLY_ASSISTANT` (6 tools).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn engine_mcp_catalog_is_only_assistant_tool(name: []u8) bool {
+    return (
+        b25_eq_bytes(name, "projects_list".bytes())
+        || b25_eq_bytes(name, "projects_save".bytes())
+        || b25_eq_bytes(name, "todos_list".bytes())
+        || b25_eq_bytes(name, "todos_save".bytes())
+        || b25_eq_bytes(name, "assistants_list".bytes())
+        || b25_eq_bytes(name, "assistant_create".bytes())
+    )
+}
+
+/// Helper: matches `Reach::OneProject` tool names from `mcp/projects.rs::reach_of`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+fn b25_is_assistant_one_project_tool(name: []u8) bool {
+    if (
+        b25_eq_bytes(name, "agents_list_project".bytes())
+        || b25_eq_bytes(name, "agents_get".bytes())
+        || b25_eq_bytes(name, "agents_recover".bytes())
+        || b25_eq_bytes(name, "agent_mail_send".bytes())
+        || b25_eq_bytes(name, "agent_mail_read".bytes())
+        || b25_eq_bytes(name, "agents_close".bytes())
+        || b25_eq_bytes(name, "lessons_submit".bytes())
+        || b25_eq_bytes(name, "lessons_review".bytes())
+        || b25_eq_bytes(name, "backlog_list".bytes())
+        || b25_eq_bytes(name, "backlog_get".bytes())
+        || b25_eq_bytes(name, "backlog_roadmap_get".bytes())
+        || b25_eq_bytes(name, "backlog_create".bytes())
+        || b25_eq_bytes(name, "backlog_update".bytes())
+        || b25_eq_bytes(name, "backlog_delete".bytes())
+        || b25_eq_bytes(name, "backlog_move".bytes())
+        || b25_eq_bytes(name, "backlog_start_next".bytes())
+        || b25_eq_bytes(name, "backlog_plan".bytes())
+        || b25_eq_bytes(name, "backlog_run_epic".bytes())
+        || b25_eq_bytes(name, "backlog_reorder".bytes())
+        || b25_eq_bytes(name, "backlog_link".bytes())
+        || b25_eq_bytes(name, "backlog_unlink".bytes())
+        || b25_eq_bytes(name, "backlog_checklist_add".bytes())
+        || b25_eq_bytes(name, "backlog_checklist_toggle".bytes())
+        || b25_eq_bytes(name, "backlog_checklist_delete".bytes())
+        || b25_eq_bytes(name, "backlog_comment_add".bytes())
+        || b25_eq_bytes(name, "backlog_columns".bytes())
+        || b25_eq_bytes(name, "backlog_column_save".bytes())
+        || b25_eq_bytes(name, "backlog_column_delete".bytes())
+        || b25_eq_bytes(name, "worktree_list".bytes())
+        || b25_eq_bytes(name, "worktree_create".bytes())
+    ) {
+        return true
+    }
+    return (
+        b25_eq_bytes(name, "ideas_list".bytes())
+        || b25_eq_bytes(name, "ideas_save".bytes())
+        || b25_eq_bytes(name, "ideas_promote".bytes())
+        || b25_eq_bytes(name, "ideas_return_tickets".bytes())
+        || b25_eq_bytes(name, "commands_list".bytes())
+        || b25_eq_bytes(name, "commands_run".bytes())
+        || b25_eq_bytes(name, "commands_propose".bytes())
+        || b25_eq_bytes(name, "commands_stop".bytes())
+        || b25_eq_bytes(name, "commands_output".bytes())
+        || b25_eq_bytes(name, "commands_create".bytes())
+        || b25_eq_bytes(name, "commands_update".bytes())
+        || b25_eq_bytes(name, "commands_delete".bytes())
+        || b25_eq_bytes(name, "commands_folders_apply".bytes())
+        || b25_eq_bytes(name, "secrets_list".bytes())
+        || b25_eq_bytes(name, "view_present".bytes())
+        || b25_eq_bytes(name, "team_list".bytes())
+        || b25_eq_bytes(name, "team_get".bytes())
+        || b25_eq_bytes(name, "team_save".bytes())
+        || b25_eq_bytes(name, "team_delete".bytes())
+        || b25_eq_bytes(name, "team_run_start".bytes())
+        || b25_eq_bytes(name, "team_run_list".bytes())
+        || b25_eq_bytes(name, "team_run_get".bytes())
+        || b25_eq_bytes(name, "team_post_note".bytes())
+        || b25_eq_bytes(name, "team_retry_step".bytes())
+        || b25_eq_bytes(name, "team_cancel_branch".bytes())
+        || b25_eq_bytes(name, "team_thaw_cycles".bytes())
+        || b25_eq_bytes(name, "team_finalize_run".bytes())
+        || b25_eq_bytes(name, "team_reopen_run".bytes())
+        || b25_eq_bytes(name, "team_cancel_run".bytes())
+    )
+}
+
+/// Exact `mcp/projects.rs::reach_of` classifier for Personal Assistant tool availability (AG-260).
+/// Returns: `0=OutOfReach`, `1=OneProject`, `2=OneUnless`, `3=OneForNew`, `4=OneIfNamed`, `5=NoProject`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn engine_mcp_catalog_assistant_reach(name: []u8) u8 {
+    if b25_is_assistant_one_project_tool(name) {
+        return 1
+    }
+    if (
+        b25_eq_bytes(name, "agents_save".bytes())
+        || b25_eq_bytes(name, "task_delegate".bytes())
+        || b25_eq_bytes(name, "project_stats_get".bytes())
+        || b25_eq_bytes(name, "trigger_list".bytes())
+        || b25_eq_bytes(name, "agents_context".bytes())
+    ) {
+        return 2
+    }
+    if b25_eq_bytes(name, "notes_save".bytes()) {
+        return 3
+    }
+    if (
+        b25_eq_bytes(name, "delegation_update".bytes())
+        || b25_eq_bytes(name, "memory_list".bytes())
+        || b25_eq_bytes(name, "memory_get".bytes())
+        || b25_eq_bytes(name, "prompts_list".bytes())
+        || b25_eq_bytes(name, "prompts_get".bytes())
+        || b25_eq_bytes(name, "skills_list".bytes())
+        || b25_eq_bytes(name, "skills_get".bytes())
+        || b25_eq_bytes(name, "library_save".bytes())
+        || b25_eq_bytes(name, "notes_list".bytes())
+        || b25_eq_bytes(name, "notes_get".bytes())
+        || b25_eq_bytes(name, "conversations_search".bytes())
+        || b25_eq_bytes(name, "trigger_get".bytes())
+        || b25_eq_bytes(name, "settings_get".bytes())
+        || b25_eq_bytes(name, "settings_set".bytes())
+        || b25_eq_bytes(name, "window_open".bytes())
+        || b25_eq_bytes(name, "errors_list".bytes())
+        || b25_eq_bytes(name, "decisions_list".bytes())
+        || b25_eq_bytes(name, "trigger_save".bytes())
+        || b25_eq_bytes(name, "trigger_run".bytes())
+        || b25_eq_bytes(name, "trigger_delete".bytes())
+    ) {
+        return 4
+    }
+    if (
+        engine_mcp_catalog_is_only_assistant_tool(name)
+        || b25_eq_bytes(name, "roles_list".bytes())
+        || b25_eq_bytes(name, "roles_get".bytes())
+        || b25_eq_bytes(name, "roles_save".bytes())
+        || b25_eq_bytes(name, "delegations_list".bytes())
+        || b25_eq_bytes(name, "ask_user".bytes())
+        || b25_eq_bytes(name, "notify_user".bytes())
+        || b25_eq_bytes(name, "decision_answer".bytes())
+        || b25_eq_bytes(name, "session_update".bytes())
+        || b25_eq_bytes(name, "quotas_get".bytes())
+        || b25_eq_bytes(name, "capabilities_get".bytes())
+        || b25_eq_bytes(name, "app_map".bytes())
+        || b25_eq_bytes(name, "memory_save".bytes())
+        || b25_eq_bytes(name, "memory_delete".bytes())
+        || b25_eq_bytes(name, "bug_report_file".bytes())
+        || b25_eq_bytes(name, "bug_reports_list".bytes())
+        || b25_eq_bytes(name, "bug_reports_get".bytes())
+        || b25_eq_bytes(name, "bug_reports_settle".bytes())
+    ) {
+        return 5
+    }
+    return 0
+}
+
+/// `mcp/projects.rs::why_out_of_reach` verdict.
+/// Canonical `AgentKind`: `0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral`.
+/// Returns: `0=InReach`, `1=OnlyAssistantHasIt`, `2=ProjectOnlyForAssistant`, `3=InvalidKind`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures agent_kind_tag > 3 ==> result == 3
+pub fn engine_mcp_catalog_why_out_of_reach(agent_kind_tag: u8, name: []u8) u8 {
+    if agent_kind_tag > 3 {
+        return 3
+    }
+    if agent_kind_tag != 0 {
+        if engine_mcp_catalog_is_only_assistant_tool(name) {
+            return 1
+        }
+        return 0
+    }
+    if engine_mcp_catalog_assistant_reach(name) == 0 {
+        return 2
+    }
+    return 0
+}
+
+// ── B2: `engine/mcp/memory.rs` (7 functions) ────────────────────────────────────────────────
+
+/// `mcp/memory.rs::dispatch` tool router.
+/// Returns: `0=Unknown`, `1=memory_list`, `2=memory_get`, `3=memory_save`, `4=memory_delete`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+pub fn engine_mcp_memory_dispatch_op(name: []u8) u8 {
+    if b25_eq_bytes(name, "memory_list".bytes()) {
+        return 1
+    }
+    if b25_eq_bytes(name, "memory_get".bytes()) {
+        return 2
+    }
+    if b25_eq_bytes(name, "memory_save".bytes()) {
+        return 3
+    }
+    if b25_eq_bytes(name, "memory_delete".bytes()) {
+        return 4
+    }
+    return 0
+}
+
+/// LB-130 `mcp/memory.rs::setup_to_read` access gate.
+/// `kind_tag`: `0=Global, 1=Folder, 2=Project, 3=Agent, 4=Assistant`.
+/// Canonical 5-variant `MemoryMode`: `0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`.
+/// Returns: `0=AllowedOwn`, `1=OwnMemoryOff`, `2=NameProjectRequired`, `3=PersonalNotInProject`,
+/// `4=ProjectMemoryOff`, `5=InvalidTag`, `6=AllowedProject`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 6
+pub fn engine_mcp_memory_read_access_gate(
+    has_named_project: bool,
+    has_kind: bool,
+    kind_tag: u8,
+    memory_mode_tag: u8,
+    sees_assistant_notes: bool,
+    project_memory_enabled: bool,
+) u8 {
+    if memory_mode_tag > 4 || (has_kind && kind_tag > 4) {
+        return 5
+    }
+    if !has_named_project {
+        if memory_mode_tag == 0 || memory_mode_tag == 1 {
+            return 1
+        }
+        if sees_assistant_notes && has_kind && (kind_tag == 1 || kind_tag == 2) {
+            return 2
+        }
+        return 0
+    }
+    if has_kind && (kind_tag == 3 || kind_tag == 4) {
+        return 3
+    }
+    if !project_memory_enabled {
+        return 4
+    }
+    return 6
+}
+
+/// Hardened LB-103 `mcp/memory.rs::require_consent` classifier (Bug Fix #24).
+/// Canonical 5-variant `MemoryMode`: `0=Inherit, 1=Off, 2=Ask, 3=Read, 4=Write`.
+/// Only `Ask(2)` and `Write(4)` permit memory writes; fails closed (`4=ForbiddenMemoryOff`) on
+/// `Inherit(0)`, `Off(1)`, `Read(3)`, or unknown tags `> 4`.
+/// Returns: `0=NoConsentNeeded`, `1=RequireAskConsent`, `2=RequireAskGlobalConsent`,
+/// `3=RequireAssistantGlobalQuote`, `4=ForbiddenMemoryOff`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (memory_mode_tag != 2 && memory_mode_tag != 4) ==> result == 4
+pub fn engine_mcp_memory_consent_mode(
+    memory_mode_tag: u8,
+    touches_global: bool,
+    is_assistant: bool,
+) u8 {
+    if memory_mode_tag != 2 && memory_mode_tag != 4 {
+        return 4
+    }
+    let asks: bool = memory_mode_tag == 2
+    let for_everybody: bool = touches_global && is_assistant
+    if !asks && !for_everybody {
+        return 0
+    }
+    if asks {
+        if for_everybody {
+            return 2
+        }
+        return 1
+    }
+    return 3
+}
+
+/// `mcp/memory.rs::{MODES,MEMORY_MODES}` parser.
+/// Returns: `0=Invalid`, `1=replace`, `2=append`, `3=edit`, `4=move` (only when `allow_move`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (!allow_move && result == 4) ==> false
+pub fn engine_mcp_memory_validate_mode(mode: []u8, allow_move: bool) u8 {
+    if b25_eq_bytes(mode, "replace".bytes()) {
+        return 1
+    }
+    if b25_eq_bytes(mode, "append".bytes()) {
+        return 2
+    }
+    if b25_eq_bytes(mode, "edit".bytes()) {
+        return 3
+    }
+    if allow_move && b25_eq_bytes(mode, "move".bytes()) {
+        return 4
+    }
+    return 0
+}
+
+/// Hardened `mcp/memory.rs::{save_memory,requested_change}` + `mcp/memory_history.rs::{move_memory,
+/// restore_memory}` argument conflict validator (Bug Fix #25).
+/// For `mode="move" (4)`, rejects any of `restore`, `find`, `content`, or `cue` (`7`);
+/// for `restore`, rejects any of `find`, `content`, or `cue` (`7`).
+/// Returns: `0=OkWriteOrMove`, `1=InvalidMode`, `2=MoveFieldRequiresMoveMode`,
+/// `3=FindRequiresEditMode`, `4=EditMissingFind`, `5=EditMissingContent`, `6=ReplaceMissingCue`,
+/// `7=MoveOrRestoreFieldConflict`, `8=OkRestore`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 8
+pub fn engine_mcp_memory_validate_save_args(
+    mode_tag: u8,
+    has_find: bool,
+    has_content: bool,
+    has_cue: bool,
+    has_move_field: bool,
+    has_restore_version: bool,
+) u8 {
+    if mode_tag == 0 || mode_tag > 4 {
+        return 1
+    }
+    if mode_tag != 4 && has_move_field {
+        return 2
+    }
+    if mode_tag == 4 {
+        if has_restore_version || has_find || has_content || has_cue {
+            return 7
+        }
+        return 0
+    }
+    if has_restore_version {
+        if has_find || has_content || has_cue {
+            return 7
+        }
+        return 8
+    }
+    if mode_tag != 3 && has_find {
+        return 3
+    }
+    if mode_tag == 3 {
+        if !has_find {
+            return 4
+        }
+        if !has_content {
+            return 5
+        }
+        return 0
+    }
+    if mode_tag == 1 && !has_cue {
+        return 6
+    }
+    return 0
+}
+
+/// Identity-bound CAS reconciler (`mcp/memory.rs::requested_cas`).
+/// Returns: `0=OkWithVersion`, `1=IdMismatch`, `2=VersionMismatch`, `3=OkNoVersion`, `4=BufferTooSmall`.
+/// Writes resolved version into `out_ver[0]` ONLY on `0` or `3`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures out_ver.len() < 1 ==> result == 4
+pub fn engine_mcp_memory_reconcile_cas(
+    has_rev: bool,
+    rev_ver: u64,
+    has_explicit_id: bool,
+    ids_match: bool,
+    has_explicit_ver: bool,
+    explicit_ver: u64,
+    out_ver: mut []u64,
+) u8 {
+    if out_ver.len() < 1 {
+        return 4
+    }
+    if has_rev {
+        if has_explicit_id && !ids_match {
+            return 1
+        }
+        if has_explicit_ver && explicit_ver != rev_ver {
+            return 2
+        }
+        out_ver[0] = rev_ver
+        return 0
+    }
+    if has_explicit_ver {
+        out_ver[0] = explicit_ver
+        return 0
+    }
+    out_ver[0] = 0
+    return 3
+}
+
+/// LB-45 `mcp/memory.rs::saved_answer` & `mcp/memory_history.rs::move_memory`: full `replace (1)`
+/// and `move (4)` both know the full entry and expose `version`/`revision`; partial modes
+/// (`append=2`, `edit=3`) and invalid modes return `false`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (mode_tag == 1 || mode_tag == 4)
+pub fn engine_mcp_memory_saved_includes_version(mode_tag: u8) bool {
+    return mode_tag == 1 || mode_tag == 4
+}
+
+// ── B3: `engine/mcp/{knowledge,commands}.rs` (9 functions) ──────────────────────────────────
+
+/// `mcp/knowledge.rs::shown` option allowlist validator.
+/// `allowed_mask`: bit 0 (`1`)=deleted, bit 1 (`2`)=lessons, bit 2 (`4`)=toolkits.
+/// Returns: `0=Rejected`, `1=deleted`, `2=lessons`, `3=toolkits`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn engine_mcp_knowledge_validate_show(word: []u8, allowed_mask: u8) u8 {
+    if (allowed_mask & 1) != 0 && b25_eq_bytes(word, "deleted".bytes()) {
+        return 1
+    }
+    if (allowed_mask & 2) != 0 && b25_eq_bytes(word, "lessons".bytes()) {
+        return 2
+    }
+    if (allowed_mask & 4) != 0 && b25_eq_bytes(word, "toolkits".bytes()) {
+        return 3
+    }
+    return 0
+}
+
+/// `mcp/knowledge.rs::withheld_reason` priority classifier.
+/// Returns: `0=None`, `1=SecretShape`, `2=HiddenValue`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn engine_mcp_knowledge_withheld_kind(has_secret_shape: bool, has_hidden_value: bool) u8 {
+    if has_secret_shape {
+        return 1
+    }
+    if has_hidden_value {
+        return 2
+    }
+    return 0
+}
+
+/// `mcp/knowledge.rs::requested_prompt` project-scope authorization predicate.
+/// `scope_kind_tag`: `0=Global`, `1=Project` (unknown tags fail closed `false`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures scope_kind_tag > 1 ==> !result
+pub fn engine_mcp_knowledge_prompt_scope_allowed(
+    scope_kind_tag: u8,
+    caller_has_project: bool,
+    project_ids_match: bool,
+) bool {
+    if scope_kind_tag == 0 {
+        return true
+    }
+    if scope_kind_tag == 1 {
+        return caller_has_project && project_ids_match
+    }
+    return false
+}
+
+/// Underflow-safe `mcp/knowledge.rs::list_toolkits` hidden-skill counter (Bug Fix #26).
+/// Replaces unchecked `toolkit.skill_ids.len() - skills.len()`; returns `false` (leaving
+/// `out_hidden` untouched) on `visible_included > total_skill_ids` or short buffer.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_hidden.len() < 1 || visible_included > total_skill_ids) ==> !result
+pub fn engine_mcp_knowledge_toolkit_hidden_count(
+    total_skill_ids: usize,
+    visible_included: usize,
+    out_hidden: mut []usize,
+) bool {
+    if out_hidden.len() < 1 || visible_included > total_skill_ids {
+        return false
+    }
+    out_hidden[0] = total_skill_ids - visible_included
+    return true
+}
+
+/// `mcp/knowledge.rs::handle_lessons_submit` note variant selector.
+/// Returns: `0=Pending`, `1=Refused`, `2=AcceptedRepeat`, `3=AcceptedOnce`, `255=BufferTooSmall`.
+/// Writes `out_flags[0] = 1` iff `!all_found` (append `not_written` warning), ONLY when `out_flags.len() >= 1`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_flags.len() < 1 ==> result == 255
+pub fn engine_mcp_knowledge_lesson_note_kind(
+    state: []u8,
+    counted: u64,
+    all_found: bool,
+    out_flags: mut []u8,
+) u8 {
+    if out_flags.len() < 1 {
+        return 255
+    }
+    if !all_found {
+        out_flags[0] = 1
+    } else {
+        out_flags[0] = 0
+    }
+    if b25_eq_bytes(state, "refused".bytes()) {
+        return 1
+    }
+    if b25_eq_bytes(state, "accepted".bytes()) {
+        if counted > 0 {
+            return 2
+        }
+        return 3
+    }
+    return 0
+}
+
+/// `mcp/commands.rs::dispatch` tool router with restricted-session enforcement.
+/// Returns: `0=Unknown`, `1=list`, `2=run`, `3=propose`, `4=stop`, `5=output`, `6=create`,
+/// `7=update`, `8=delete`, `9=folders_apply`, `254=ForbiddenRestricted`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn engine_mcp_commands_dispatch_op(name: []u8, is_restricted: bool) u8 {
+    if b25_eq_bytes(name, "commands_list".bytes()) {
+        return 1
+    }
+    if b25_eq_bytes(name, "commands_run".bytes()) {
+        if is_restricted {
+            return 254
+        }
+        return 2
+    }
+    if b25_eq_bytes(name, "commands_propose".bytes()) {
+        if is_restricted {
+            return 254
+        }
+        return 3
+    }
+    if b25_eq_bytes(name, "commands_stop".bytes()) {
+        if is_restricted {
+            return 254
+        }
+        return 4
+    }
+    if b25_eq_bytes(name, "commands_output".bytes()) {
+        return 5
+    }
+    if b25_eq_bytes(name, "commands_create".bytes()) {
+        return 6
+    }
+    if b25_eq_bytes(name, "commands_update".bytes()) {
+        return 7
+    }
+    if b25_eq_bytes(name, "commands_delete".bytes()) {
+        return 8
+    }
+    if b25_eq_bytes(name, "commands_folders_apply".bytes()) {
+        return 9
+    }
+    return 0
+}
+
+/// `mcp/commands.rs::visible_run` authorization gate.
+/// Returns: `0=Allowed`, `1=WrongProject`, `2=CommandNotVisible`, `3=NotProposerOfOneOff`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn engine_mcp_commands_visible_run_allowed(
+    project_matches: bool,
+    has_command_id: bool,
+    command_visible: bool,
+    started_by_caller: bool,
+) u8 {
+    if !project_matches {
+        return 1
+    }
+    if has_command_id {
+        if !command_visible {
+            return 2
+        }
+        return 0
+    }
+    if !started_by_caller {
+        return 3
+    }
+    return 0
+}
+
+/// `mcp/commands.rs::{changeable_command,without_a_secret,has_no_secret}` mutation guard.
+/// `scope_kind_tag`: `0=Global`, `1=Project`.
+/// Returns: `0=Allowed`, `1=NoWritePermission`, `2=NotVisible`, `3=GlobalUserOnly`,
+/// `4=ExistingHasSecret`, `5=NewLineHasSecret`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn engine_mcp_commands_mutate_guard(
+    can_write_commands: bool,
+    command_visible: bool,
+    scope_kind_tag: u8,
+    existing_has_secret: bool,
+    new_line_has_secret: bool,
+    is_folder_move: bool,
+) u8 {
+    if !can_write_commands {
+        return 1
+    }
+    if !command_visible {
+        return 2
+    }
+    if scope_kind_tag != 1 {
+        return 3
+    }
+    if !is_folder_move && existing_has_secret {
+        return 4
+    }
+    if !is_folder_move && new_line_has_secret {
+        return 5
+    }
+    return 0
+}
+
+/// Hardened `mcp/commands.rs::handle_folders_apply` folder-name validator (Bug Fix #27).
+/// Rejects empty/whitespace-only, `> 120` bytes, invalid UTF-8, `'/'`, `'\\'`, C0/C1 controls,
+/// bidi/BOM, `"."`, and `".."`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (name.len() == 0 || name.len() > 120) ==> !result
+pub fn engine_mcp_commands_validate_folder_name(name: []u8) bool {
+    let n: usize = name.len()
+    if n == 0 || n > 120 {
+        return false
+    }
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ decreases n - i
+    for i < n {
+        let step: usize = b25_utf8_scalar_len(name, i, n)
+        if step == 0 {
+            return false
+        }
+        let cp: u32 = b25_decode_utf8_cp(name, i, step)
+        if cp == 47 || cp == 92 || b25_is_unicode_ctrl(cp) || b25_is_unicode_bidi_or_bom(cp) {
+            return false
+        }
+        i += step
+    }
+    let lo: usize = b25_trim_ws_lo(name)
+    let hi: usize = b25_trim_ws_hi(name, lo)
+    if lo >= hi {
+        return false
+    }
+    if b25_eq_range(name, lo, hi, ".".bytes()) || b25_eq_range(name, lo, hi, "..".bytes()) {
+        return false
+    }
+    return true
+}
+
+// ── B4: `engine/ops/secret_vault{,.rs,/system.rs,/cipher.rs}` (6 functions) ─────────────────
+
+/// Hardened canonical `ops/secret_vault.rs::vault_key_id` validator (Bug Fix #28).
+/// Enforces exact `<scope_kind>:<scope_id>:<name>` with ZERO `':'` delimiter injection:
+/// - `global::<name>`: empty `scope_id`, clean non-empty `name` (`<= 128B`)
+/// - `project:<id>:<name>`: clean non-empty `scope_id` (`<= 128B`) and `name` (`<= 128B`)
+/// - `module:<mod_id>:<name>`: valid module ID (`^[a-z][a-z0-9_-]{0,31}$`, not `"sqlite"`)
+///   and clean non-empty `name` (`<= 128B`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures key_id.len() < 9 ==> !result
+pub fn engine_vault_validate_key_id(key_id: []u8) bool {
+    let n: usize = key_id.len()
+    if n < 9 || n > 300 {
+        return false
+    }
+    var c1: usize = n
+    var c2: usize = n
+    var i: usize = 0
+    //@ invariant i <= n
+    //@ invariant c1 <= n && c2 <= n
+    //@ decreases n - i
+    for i < n {
+        if key_id[i] == 58 {
+            if c1 == n {
+                c1 = i
+            } else if c2 == n {
+                c2 = i
+            } else {
+                // Third colon rejected: closes delimiter smuggling across namespaces.
+                return false
+            }
+        }
+        i += 1
+    }
+    if c1 == n || c2 == n || c2 <= c1 {
+        return false
+    }
+    let scope_lo: usize = c1 + 1
+    let scope_hi: usize = c2
+    let name_lo: usize = c2 + 1
+    let name_hi: usize = n
+    if name_lo >= name_hi || name_hi - name_lo > 128 {
+        return false
+    }
+    if !b25_is_clean_token_utf8_range(key_id, name_lo, name_hi) {
+        return false
+    }
+    if b25_eq_range(key_id, 0, c1, "global".bytes()) {
+        return scope_lo == scope_hi
+    }
+    if b25_eq_range(key_id, 0, c1, "project".bytes()) {
+        if scope_lo >= scope_hi || scope_hi - scope_lo > 128 {
+            return false
+        }
+        return b25_is_clean_token_utf8_range(key_id, scope_lo, scope_hi)
+    }
+    if b25_eq_range(key_id, 0, c1, "module".bytes()) {
+        return b25_is_valid_module_id_range(key_id, scope_lo, scope_hi)
+    }
+    return false
+}
+
+/// macOS `SecKeychainGetStatus` availability check (`ops/secret_vault/system.rs::ensure_available`).
+/// Requires `errSecSuccess (0)` AND both `UNLOCKED (1)` and `READABLE (2)` flags set.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sec_status != 0 ==> !result
+//@ ensures flags == 0 ==> !result
+pub fn engine_vault_keychain_status_available(sec_status: i32, flags: u32) bool {
+    return sec_status == B25_ERR_SEC_SUCCESS && (flags & 3) == 3
+}
+
+/// macOS `SecKeychainFindGenericPassword` status classifier (`ops/secret_vault/system.rs::item_found`).
+/// Returns: `0=NotFound (-25300)`, `1=Found (0)`, `2=Unavailable (any other error)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn engine_vault_keychain_item_found(sec_status: i32) u8 {
+    if sec_status == B25_ERR_SEC_SUCCESS {
+        return 1
+    }
+    if sec_status == B25_ERR_SEC_ITEM_NOT_FOUND {
+        return 0
+    }
+    return 2
+}
+
+/// macOS `add_generic_password` status classifier (`ops/secret_vault/system.rs::creation_failed`).
+/// Returns: `0=Ok (0)`, `1=DuplicateItem (-25299)`, `2=Unavailable (any other error)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn engine_vault_keychain_creation_error(sec_status: i32) u8 {
+    if sec_status == B25_ERR_SEC_SUCCESS {
+        return 0
+    }
+    if sec_status == B25_ERR_SEC_DUPLICATE_ITEM {
+        return 1
+    }
+    return 2
+}
+
+/// Hardened `ops/secret_vault/cipher.rs::current` envelope check (Bug Fix #29).
+/// Verifies `"ARV3:"` prefix followed by an even number of ASCII hex digits with length `>= 56`
+/// (12B AES-256-GCM nonce + 16B tag = 28 bytes = 56 hex chars).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures sealed.len() < 61 ==> !result
+pub fn engine_vault_cipher_is_current_envelope(sealed: []u8) bool {
+    if sealed.len() < 61 || !b25_starts_with(sealed, "ARV3:".bytes()) {
+        return false
+    }
+    let hex_len: usize = sealed.len() - 5
+    if (hex_len & 1) != 0 {
+        return false
+    }
+    var i: usize = 5
+    let n: usize = sealed.len()
+    //@ invariant 5 <= i && i <= n
+    //@ decreases n - i
+    for i < n {
+        if !b25_is_hex(sealed[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// `ops/secret_vault.rs::finish_change_if_pending` recovery action FSM.
+/// `next_state_tag`: `0=NotFound, 1=RegularFile, 2=Directory, 3=StatError`.
+/// Returns: `0=NoOpBeforeSeqlock`, `1=ErrDirStaging`, `2=ErrStatOrMissing`, `3=ErrDamaged`,
+/// `4=PromoteNext`, `5=RemoveNext`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn engine_vault_finish_change_action(
+    pending: bool,
+    next_state_tag: u8,
+    has_valid_command: bool,
+    was_accepted: bool,
+) u8 {
+    if next_state_tag == 2 {
+        return 1
+    }
+    if next_state_tag == 3 || next_state_tag > 3 {
+        return 2
+    }
+    if next_state_tag == 0 {
+        if pending {
+            return 2
+        }
+        return 0
+    }
+    if !has_valid_command {
+        return 3
+    }
+    if was_accepted {
+        return 4
+    }
+    return 5
+}
+
+// ── B5: `engine/state/{lifecycle,journal,runs,background}.rs` (9 functions) ─────────────────
+
+/// `state/lifecycle.rs::awake_for_work` classifier.
+/// Canonical `AwakeState`: `0=Off, 1=Idle, 2=Silent, 3=Holding, 4=Missing, 5=Failed`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result >= 1 && result <= 3
+pub fn engine_state_awake_for_work(is_heard_at_work: bool, silent_turns: usize) u8 {
+    if is_heard_at_work {
+        return 3
+    }
+    if silent_turns > 0 {
+        return 2
+    }
+    return 1
+}
+
+/// `state/lifecycle.rs::{knows_window,has_open_window}` local desktop origin predicate.
+/// `origin_tag`: `0=LocalDesktop, 1=ExternalNetwork` (excludes ExternalNetwork and unknown tags).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (origin_tag == 0 && client_known)
+pub fn engine_state_is_local_window(origin_tag: u8, client_known: bool) bool {
+    return origin_tag == 0 && client_known
+}
+
+/// `state/lifecycle.rs::announce_grace` event selector.
+/// Canonical 3-variant `EnginePhase`: `0=Running, 1=GraceShutdown, 2=Stopping`.
+/// Returns: `0=None`, `1=GraceCancelled`, `2=GraceStarted`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures (!changed || prev_phase_tag > 2 || next_phase_tag > 2) ==> result == 0
+pub fn engine_state_grace_event_kind(changed: bool, prev_phase_tag: u8, next_phase_tag: u8) u8 {
+    if !changed || prev_phase_tag > 2 || next_phase_tag > 2 {
+        return 0
+    }
+    if prev_phase_tag == 1 && next_phase_tag == 0 {
+        return 1
+    }
+    if next_phase_tag == 1 {
+        return 2
+    }
+    return 0
+}
+
+/// Overflow-safe SSE stream refcount transition (`state/lifecycle.rs::{on_sse_connect_with_origin,
+/// on_sse_disconnect}`, Bug Fix #30).
+/// Returns: `0=NoLifecycleChange`, `1=FirstConnected`, `2=LastDisconnected`, `3=Overflow`,
+/// `4=BufferTooSmall`. Writes `out_next[0]` ONLY on `0`, `1`, or `2`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures out_next.len() < 1 ==> result == 4
+pub fn engine_state_sse_conn_refcount_step(
+    current_count: usize,
+    is_connect: bool,
+    out_next: mut []usize,
+) u8 {
+    if out_next.len() < 1 {
+        return 4
+    }
+    if is_connect {
+        if current_count == B25_USIZE_MAX {
+            return 3
+        }
+        out_next[0] = current_count + 1
+        if current_count == 0 {
+            return 1
+        }
+        return 0
+    }
+    if current_count == 0 {
+        out_next[0] = 0
+        return 0
+    }
+    if current_count == 1 {
+        out_next[0] = 0
+        return 2
+    }
+    out_next[0] = current_count - 1
+    return 0
+}
+
+/// `state/journal.rs::StoreGuard::drop` action bitmask.
+/// Bit 0 (`1`): refresh policy authorities; bit 1 (`2`): publish events & bump change watch.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn engine_state_journal_drop_actions(
+    raw_changes_before: u64,
+    changes_before: u64,
+    now_changes: u64,
+) u8 {
+    var mask: u8 = 0
+    if now_changes != raw_changes_before {
+        mask = mask | 1
+    }
+    if now_changes != changes_before {
+        mask = mask | 2
+    }
+    return mask
+}
+
+/// `state/runs.rs` turn silence thresholds (`60_000 ms` HTTP model, `900_000 ms` local program).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures is_http_model ==> result == 60000
+//@ ensures !is_http_model ==> result == 900000
+pub fn engine_state_run_silence_threshold_ms(is_http_model: bool) u64 {
+    if is_http_model {
+        return B25_SILENCE_MODEL_MS
+    }
+    return B25_SILENCE_PROGRAM_MS
+}
+
+/// Overflow-safe `state/runs.rs::ActiveRun::silence` check (Bug Fix #31).
+/// Replaces unchecked `since_ms + patience` with saturating addition and rejects backward clocks.
+/// Returns: `0=NotSilent`, `1=SilentNoEnd`, `2=SilentWithEnd`, `3=BufferTooSmall`.
+/// Writes `out_ends[0]` ONLY on `2` (or `0` on `1`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+//@ ensures out_ends.len() < 1 ==> result == 3
+pub fn engine_state_run_silence_check(
+    last_sign_ms: u64,
+    now_ms: u64,
+    may_be_silent_ms: u64,
+    has_patience: bool,
+    patience_ms: u64,
+    out_ends: mut []u64,
+) u8 {
+    if out_ends.len() < 1 {
+        return 3
+    }
+    if now_ms < last_sign_ms || now_ms - last_sign_ms < may_be_silent_ms {
+        return 0
+    }
+    if !has_patience {
+        out_ends[0] = 0
+        return 1
+    }
+    out_ends[0] = b25_sat_add_u64(last_sign_ms, patience_ms)
+    return 2
+}
+
+/// `state/background.rs` mapping from `BackgroundKind` (`0=Command, 1=Subagent, 2=Tool`)
+/// to `ProcessKind` (`0=Command, 1=Subagent, 2=BackgroundTool`, invalid `> 2` -> `255`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures bg_kind_tag <= 2 ==> result == bg_kind_tag
+//@ ensures bg_kind_tag > 2 ==> result == 255
+pub fn engine_state_background_kind_to_process(bg_kind_tag: u8) u8 {
+    if bg_kind_tag <= 2 {
+        return bg_kind_tag
+    }
+    return 255
+}
+
+/// UTF-8 scalar-safe 240-char trimmed title span (`state/background.rs::replace`, CM-88).
+/// Validates RFC 3629 UTF-8, trims Unicode whitespace, and caps at 240 Unicode scalar values
+/// without splitting multi-byte scalars. Writes `[lo, hi]` into `out_span[0..2]` ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_span.len() < 2 ==> !result
+pub fn engine_state_background_title_span(raw_title: []u8, out_span: mut []usize) bool {
+    if out_span.len() < 2 {
+        return false
+    }
+    if !b25_is_valid_utf8(raw_title) {
+        return false
+    }
+    let lo: usize = b25_trim_ws_lo(raw_title)
+    let hi: usize = b25_trim_ws_hi(raw_title, lo)
+    var pos: usize = lo
+    var count: usize = 0
+    //@ invariant lo <= pos && pos <= hi
+    //@ invariant count <= 240
+    //@ decreases hi - pos
+    for pos < hi && count < B25_BG_TITLE_MAX_CHARS {
+        let step: usize = b25_utf8_scalar_len(raw_title, pos, hi)
+        if step == 0 {
+            return false
+        }
+        pos += step
+        count += 1
+    }
+    out_span[0] = lo
+    out_span[1] = pos
+    return true
+}
+
+// ── B6: `engine/notices{,.rs,/scope.rs,/direct.rs}` (6 functions) ───────────────────────────
+
+/// Clock-skew-safe `notices.rs::Offer::is_open` check (Bug Fix #32).
+/// Rejects backward clock (`now_ms < since_ms`) instead of holding stale offers open forever via
+/// `saturating_sub`, and enforces strict `< 60_000 ms` claim window.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (now_ms >= since_ms && now_ms - since_ms < 60000)
+pub fn engine_notice_offer_is_open(since_ms: u64, now_ms: u64) bool {
+    return now_ms >= since_ms && now_ms - since_ms < B25_NOTICE_CLAIMED_WITHIN_MS
+}
+
+/// `notices.rs::channel` selector (`0=Off, 1=WaitingForListener, 2=Window, 3=System`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn engine_notice_select_channel(
+    has_open_window: bool,
+    has_known_listener: bool,
+    app_rules_ok: bool,
+    without_windows: bool,
+    helper_available: bool,
+) u8 {
+    if has_open_window {
+        if has_known_listener {
+            return 2
+        }
+        return 1
+    }
+    if app_rules_ok && without_windows && helper_available {
+        return 3
+    }
+    return 0
+}
+
+/// `notices.rs::raise_with_projects` event `project_id` attribution mode.
+/// Returns: `0=FallbackNoticePlace (0)`, `1=UseSingleProject (1)`, `2=ClearMultiProject (>= 2)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+pub fn engine_notice_event_project_mode(project_id_count: usize) u8 {
+    if project_id_count == 0 {
+        return 0
+    }
+    if project_id_count == 1 {
+        return 1
+    }
+    return 2
+}
+
+/// Fail-closed SSE `notice.raised` scope filter (`notices/scope.rs::notice_allowed_for_scope`,
+/// RFC-001 §3.2.1). Multi-project bundles, evicted bundled tags (`agents`/`automations`), and
+/// `open_space` places fail closed under restricted `ProjectAccessScope::Only(...)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn engine_notice_scope_allowed(
+    scope_is_all: bool,
+    is_raised_kind: bool,
+    has_event_project: bool,
+    event_project_allowed: bool,
+    has_remembered: bool,
+    remembered_nonempty: bool,
+    remembered_all_allowed: bool,
+    tag_is_bundled: bool,
+    place_is_open_space: bool,
+    has_place_project: bool,
+    place_project_allowed: bool,
+) bool {
+    if scope_is_all || !is_raised_kind {
+        return true
+    }
+    if has_event_project && !event_project_allowed {
+        return false
+    }
+    if has_remembered {
+        return remembered_nonempty && remembered_all_allowed
+    }
+    if tag_is_bundled || place_is_open_space {
+        return false
+    }
+    if has_place_project && !place_project_allowed {
+        return false
+    }
+    return true
+}
+
+/// 60-second per-agent direct-call rate limiter (`notices/direct.rs::Calls::reserve`, HM-84).
+/// Returns: `0=Allowed`, `1=RateLimited (writes retry_after_secs in 1..=60 into out_retry_secs[0])`,
+/// `2=BufferTooSmall`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 2
+//@ ensures out_retry_secs.len() < 1 ==> result == 2
+pub fn engine_notice_direct_rate_limit(
+    has_last: bool,
+    elapsed_ms: u64,
+    out_retry_secs: mut []u64,
+) u8 {
+    if out_retry_secs.len() < 1 {
+        return 2
+    }
+    if !has_last || elapsed_ms >= B25_DIRECT_CALL_WINDOW_MS {
+        return 0
+    }
+    let elapsed_secs: u64 = elapsed_ms / 1000
+    out_retry_secs[0] = 60 - elapsed_secs
+    return 1
+}
+
+/// `notices/direct.rs::notify_user` eligibility dispatcher.
+/// `channel_tag`: `0=Off, 1=WaitingForListener, 2=Window, 3=System`.
+/// Returns: `0=SendWindow`, `1=SendSystem`, `2=RateLimited`, `3=Disabled`, `4=Quiet`, `5=NoListener`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 5
+pub fn engine_notice_direct_eligibility(
+    rate_limited: bool,
+    needs_you_enabled: bool,
+    announces_now: bool,
+    channel_tag: u8,
+) u8 {
+    if rate_limited {
+        return 2
+    }
+    if !needs_you_enabled {
+        return 3
+    }
+    if !announces_now {
+        return 4
+    }
+    if channel_tag == 2 {
+        return 0
+    }
+    if channel_tag == 3 {
+        return 1
+    }
+    return 5
+}
+
+// ── B7: `engine/outside_fixture/registry.rs` (5 functions) ──────────────────────────────────
+
+/// Checked generation advance (`outside_fixture/registry.rs::Registry::advance`).
+/// Refuses retired registries or `generation == u64::MAX`; writes `generation + 1` ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_next.len() < 1 || retired || generation == 18446744073709551615) ==> !result
+pub fn engine_fixture_advance_generation(retired: bool, generation: u64, out_next: mut []u64) bool {
+    if out_next.len() < 1 || retired || generation == B25_U64_MAX {
+        return false
+    }
+    out_next[0] = generation + 1
+    return true
+}
+
+/// Single-connection challenge-verified peer connect guard (`outside_fixture/registry.rs::connect`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn engine_fixture_connect_allowed(
+    peer_matches: bool,
+    retired: bool,
+    has_connection: bool,
+    has_challenge: bool,
+    challenge_matches: bool,
+) bool {
+    return peer_matches && !retired && !has_connection && has_challenge && challenge_matches
+}
+
+/// Approval expiry & generation/occurrence guard (`outside_fixture/registry.rs::{take,commit}_approval`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+pub fn engine_fixture_approval_valid(
+    connected: bool,
+    expected_alive: bool,
+    gen_matches: bool,
+    occ_matches: bool,
+    now_ms: u64,
+    expires_ms: u64,
+) bool {
+    return connected && expected_alive && gen_matches && occ_matches && now_ms < expires_ms
+}
+
+/// Bounded occurrence & rate-limit admission FSM (`outside_fixture/registry.rs::admit`, Bug Fix #33).
+/// Rejects `occurrence == 0`, out-of-sequence `occurrence != expected_next`, or `occurrence > 256`.
+/// Returns: `0=Close`, `1=DeniedRateLimited`, `2=DeniedInvalidRequest`, `3=DeniedUnavailable`,
+/// `4=AdmitRequest`. Writes `[next_occ, reset_window(0|1), next_rate]` into `out_next[0..3]`
+/// ONLY when returning `1..=4`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 4
+//@ ensures (out_next.len() < 3 || !connected || occurrence == 0 || occurrence != expected_next || occurrence > 256) ==> result == 0
+pub fn engine_fixture_admit_step(
+    connected: bool,
+    occurrence: u64,
+    expected_next: u64,
+    elapsed_since_rate_ms: u64,
+    cur_rate: u32,
+    request_valid: bool,
+    has_active_grant: bool,
+    out_next: mut []u64,
+) u8 {
+    if (
+        out_next.len() < 3
+        || !connected
+        || occurrence == 0
+        || occurrence != expected_next
+        || occurrence > B25_FIXTURE_MAX_OCCURRENCES
+    ) {
+        return 0
+    }
+    let next_occ: u64 = expected_next + 1
+    var reset_win: u64 = 0
+    var rate: u32 = cur_rate
+    if elapsed_since_rate_ms >= B25_FIXTURE_RATE_WINDOW_MS {
+        reset_win = 1
+        rate = 0
+    }
+    if rate >= B25_FIXTURE_RATE_LIMIT {
+        out_next[0] = next_occ
+        out_next[1] = reset_win
+        out_next[2] = u64(rate)
+        return 1
+    }
+    let next_rate: u32 = rate + 1
+    out_next[0] = next_occ
+    out_next[1] = reset_win
+    out_next[2] = u64(next_rate)
+    if !request_valid {
+        return 2
+    }
+    if !has_active_grant {
+        return 3
+    }
+    return 4
+}
+
+/// Overflow-safe release FSM (`outside_fixture/registry.rs::release`, Bug Fix #34).
+/// Fixes unchecked `request.occurrence_id + 1` via `req_occ < u64::MAX && next_occ == req_occ + 1`.
+/// Returns: `0=Sent`, `1=Denied`, `2=DeniedClearGrant`, `3=CloseAndRetire`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn engine_fixture_release_step(
+    connected: bool,
+    next_occ: u64,
+    req_occ: u64,
+    grant_ptr_eq: bool,
+    grant_conn_eq: bool,
+    peer_matches: bool,
+    now_ms: u64,
+    expires_ms: u64,
+    has_screened_bytes: bool,
+    frame_matches: bool,
+    write_ok: bool,
+) u8 {
+    if (
+        !connected
+        || req_occ == B25_U64_MAX
+        || next_occ != req_occ + 1
+        || !grant_ptr_eq
+        || !grant_conn_eq
+    ) {
+        return 1
+    }
+    if !peer_matches {
+        return 3
+    }
+    if now_ms >= expires_ms {
+        return 2
+    }
+    if !has_screened_bytes || !frame_matches {
+        return 1
+    }
+    if write_ok {
+        return 0
+    }
+    return 3
+}
+
+// ── B8: `engine/ops/{command_launch,restore,command_receipt}.rs` (6 functions) ──────────────
+
+/// `ops/command_launch.rs::start_dev_command` preflight gate.
+/// `scope_kind_tag`: `0=Global`, `1=Project`.
+/// Returns: `0=Allowed`, `1=ConflictStopping`, `2=ForbiddenOtherProject`, `3=InvalidScope`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn engine_ops_launch_can_start(
+    supervisor_closed: bool,
+    scope_kind_tag: u8,
+    project_matches: bool,
+) u8 {
+    if supervisor_closed {
+        return 1
+    }
+    if scope_kind_tag > 1 {
+        return 3
+    }
+    if scope_kind_tag == 1 && !project_matches {
+        return 2
+    }
+    return 0
+}
+
+/// `ops/command_launch.rs::supervise` `ShellEnd` outcome mapper.
+/// `end_kind_tag`: `0=StoppedEngineStops, 1=StoppedOther, 2=NeverBegan, 3=ExitedSuccess, 4=ExitedFailure`.
+/// Canonical `CommandRunState`: `0=Running, 1=Completed, 2=Failed, 3=Stopped, 4=Unknown`.
+/// Writes `[state_tag (1=Completed, 2=Failed, 3=Stopped), has_code(0|1), code, cut_off(0|1)]`
+/// into `out_outcome[0..4]` ONLY on `true`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures (out_outcome.len() < 4 || end_kind_tag > 4) ==> !result
+pub fn engine_ops_launch_shell_end_map(
+    end_kind_tag: u8,
+    has_exit_code: bool,
+    exit_code: i32,
+    out_outcome: mut []i64,
+) bool {
+    if out_outcome.len() < 4 || end_kind_tag > 4 {
+        return false
+    }
+    if end_kind_tag == 0 {
+        out_outcome[0] = 3
+        out_outcome[1] = 0
+        out_outcome[2] = 0
+        out_outcome[3] = 1
+        return true
+    }
+    if end_kind_tag == 1 {
+        out_outcome[0] = 3
+        out_outcome[1] = 0
+        out_outcome[2] = 0
+        out_outcome[3] = 0
+        return true
+    }
+    if end_kind_tag == 2 {
+        out_outcome[0] = 2
+        out_outcome[1] = 0
+        out_outcome[2] = 0
+        out_outcome[3] = 0
+        return true
+    }
+    if end_kind_tag == 3 {
+        out_outcome[0] = 1
+    } else {
+        out_outcome[0] = 2
+    }
+    if has_exit_code {
+        out_outcome[1] = 1
+        out_outcome[2] = i64(exit_code)
+    } else {
+        out_outcome[1] = 0
+        out_outcome[2] = 0
+    }
+    out_outcome[3] = 0
+    return true
+}
+
+/// Complete AR2-1 / P1-3 canonical folder & ownership restore revalidation gate
+/// (`ops/restore.rs::{restore,revalidate_restore_place}`).
+/// Returns: `0=Allowed`, `1=SkipStopIntent`, `2=UnresolvedOwnership`, `3=UnresolvedLegacyNoCanon`,
+/// `4=UnresolvedMissingDir`, `5=UnresolvedFolderKeyDrift`, `6=UnresolvedWorkspaceChanged`,
+/// `7=UnresolvedSymlinkEscape`, `8=UnresolvedFolderMoved`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 8
+pub fn engine_ops_restore_revalidate_gate(
+    has_stop_intent: bool,
+    ownership_blocked: bool,
+    has_persisted_canon: bool,
+    persisted_is_dir: bool,
+    has_expected_key: bool,
+    folder_key_matches: bool,
+    has_task_id: bool,
+    has_recorded_ws: bool,
+    ws_matches: bool,
+    within_root: bool,
+    canon_matches: bool,
+) u8 {
+    if has_stop_intent {
+        return 1
+    }
+    if ownership_blocked {
+        return 2
+    }
+    if !has_persisted_canon {
+        return 3
+    }
+    if !persisted_is_dir {
+        return 4
+    }
+    if has_expected_key && !folder_key_matches {
+        return 5
+    }
+    if !has_task_id && has_recorded_ws && !ws_matches {
+        return 6
+    }
+    if !within_root {
+        return 7
+    }
+    if !canon_matches {
+        return 8
+    }
+    return 0
+}
+
+/// `ops/command_receipt.rs::is_retryable_store_error`: canonical `StoreError` tags
+/// `Sqlite(0) | Io(2) | ReadBusy(12)` (matching `batch24.kova::store_error_to_api_code`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <==> (err_kind_tag == 0 || err_kind_tag == 2 || err_kind_tag == 12)
+pub fn engine_ops_receipt_is_retryable_store_err(err_kind_tag: u8) bool {
+    return err_kind_tag == 0 || err_kind_tag == 2 || err_kind_tag == 12
+}
+
+/// `ops/command_receipt.rs::persist_with_retry` fast/patient backoff FSM (`50/150/500/1500ms` -> `10s`).
+/// Returns: `0=StopFailed`, `1=WaitFastRetry`, `2=WaitPatientRetry`, `3=FinalAttemptOnShutdown`,
+/// `255=BufferTooSmall`.
+/// Writes `[status_tag (2=PersistencePending, 3=PersistenceFailed), delay_ms, next_fast_idx]`
+/// into `out_next[0..3]` ONLY when `out_next.len() >= 3` (aligned with `CommandRunPendingTerminal`).
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures out_next.len() < 3 ==> result == 255
+pub fn engine_ops_receipt_retry_step(
+    retryable: bool,
+    fast_idx: usize,
+    is_stopping: bool,
+    out_next: mut []u64,
+) u8 {
+    if out_next.len() < 3 {
+        return 255
+    }
+    if !retryable {
+        out_next[0] = 3
+        out_next[1] = 0
+        out_next[2] = u64(fast_idx)
+        return 0
+    }
+    if is_stopping {
+        out_next[0] = 3
+        out_next[1] = 0
+        out_next[2] = u64(fast_idx)
+        return 3
+    }
+    if fast_idx < 4 {
+        var delay: u64 = B25_RECEIPT_FAST_3_MS
+        if fast_idx == 0 {
+            delay = B25_RECEIPT_FAST_0_MS
+        } else if fast_idx == 1 {
+            delay = B25_RECEIPT_FAST_1_MS
+        } else if fast_idx == 2 {
+            delay = B25_RECEIPT_FAST_2_MS
+        }
+        out_next[0] = 2
+        out_next[1] = delay
+        out_next[2] = u64(fast_idx + 1)
+        return 1
+    }
+    out_next[0] = 3
+    out_next[1] = B25_RECEIPT_PATIENT_MS
+    out_next[2] = 4
+    return 2
+}
+
+/// `ops/command_receipt.rs::annotate_from_maps` terminal-pending status annotator.
+/// `CommandRunPendingTerminal`: `0=None, 1=Ending, 2=PersistencePending, 3=PersistenceFailed`.
+/// Unknown `pending_status_tag` when `has_pending_receipt` fails closed to `3 (PersistenceFailed)`.
+//@ no_alloc
+//@ no_panic
+//@ effects pure
+//@ ensures result <= 3
+pub fn engine_ops_receipt_annotate_terminal(
+    has_pending_receipt: bool,
+    pending_status_tag: u8,
+    is_ending: bool,
+    run_is_active: bool,
+) u8 {
+    if has_pending_receipt {
+        if pending_status_tag >= 1 && pending_status_tag <= 3 {
+            return pending_status_tag
+        }
+        return 3
+    }
+    if is_ending && run_is_active {
+        return 1
+    }
+    return 0
+}

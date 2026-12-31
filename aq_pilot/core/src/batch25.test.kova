@@ -1,0 +1,1186 @@
+import std::testing
+
+test "batch25 part A1-A3: module_tx (1..10), module_migrations (11..16), session_preferences (17..21)" {
+    let uuid_lo: []u8 = "01234567-89ab-cdef-0123-456789abcdef".bytes()
+    let uuid_hi: []u8 = "01234567-89AB-CDEF-0123-456789abcdef".bytes()
+    let new_uuid_lo: []u8 = "new-01234567-89ab-cdef-0123-456789abcdef".bytes()
+    let new_uuid_hi: []u8 = "new-01234567-89AB-CDEF-0123-456789abcdef".bytes()
+
+    // 1. store_module_tx_validate_client_id (Bug Fix #1: rejects invisible bidi/ZWSP/BOM & bad UTF-8)
+    testing::expect(store_module_tx_validate_client_id("demo:sess-1".bytes()))
+    testing::expect(!store_module_tx_validate_client_id("".bytes()))
+    testing::expect(!store_module_tx_validate_client_id("a b".bytes()))
+    testing::expect(!store_module_tx_validate_client_id("a\nb".bytes()))
+    let zwsp: [5]u8 = [97, 226, 128, 139, 98]
+    testing::expect(!store_module_tx_validate_client_id(zwsp[0..]))
+    let bom: [4]u8 = [239, 187, 191, 97]
+    testing::expect(!store_module_tx_validate_client_id(bom[0..]))
+    let bad_utf8: [2]u8 = [255, 97]
+    testing::expect(!store_module_tx_validate_client_id(bad_utf8[0..]))
+
+    // 2. store_module_tx_validate_draft_key (Bug Fix #2: canonical lowercase UUID only)
+    testing::expect(store_module_tx_validate_draft_key(uuid_lo))
+    testing::expect(store_module_tx_validate_draft_key(new_uuid_lo))
+    testing::expect(!store_module_tx_validate_draft_key(uuid_hi))
+    testing::expect(!store_module_tx_validate_draft_key(new_uuid_hi))
+    testing::expect(
+        !store_module_tx_validate_draft_key("old-01234567-89ab-cdef-0123-456789abcdef".bytes()),
+    )
+    testing::expect(!store_module_tx_validate_draft_key("some text".bytes()))
+
+    // 3. store_module_tx_validate_draft_prefix (Bug Fix #3: <=128, no WS/bidi/U+10FFFF)
+    testing::expect(store_module_tx_validate_draft_prefix("demo:".bytes()))
+    testing::expect(!store_module_tx_validate_draft_prefix("".bytes()))
+    testing::expect(!store_module_tx_validate_draft_prefix("demo :".bytes()))
+    testing::expect(!store_module_tx_validate_draft_prefix(zwsp[0..]))
+    // U+10FFFF = F4 8F BF BF
+    let max_scalar: [4]u8 = [244, 143, 191, 191]
+    testing::expect(!store_module_tx_validate_draft_prefix(max_scalar[0..]))
+
+    // 4. store_module_tx_validate_channel_name (Bug Fix #4: rejects raw \r/\n/\t before trimming)
+    var sp2: [2]usize = [0, 0]
+    testing::expect(store_module_tx_validate_channel_name("  audio_1-x  ".bytes(), mut sp2[0..]))
+    testing::expect(sp2[0] == 2 && sp2[1] == 11)
+    var sp2_err: [2]usize = [0, 0]
+    testing::expect(!store_module_tx_validate_channel_name("\naudio".bytes(), mut sp2_err[0..]))
+    testing::expect(sp2_err[0] == 0 && sp2_err[1] == 0)
+    testing::expect(!store_module_tx_validate_channel_name("\taudio".bytes(), mut sp2_err[0..]))
+    testing::expect(!store_module_tx_validate_channel_name("Audio".bytes(), mut sp2_err[0..]))
+    testing::expect(!store_module_tx_validate_channel_name("1abc".bytes(), mut sp2_err[0..]))
+    var sp1: [1]usize = [0]
+    testing::expect(!store_module_tx_validate_channel_name("audio".bytes(), mut sp1[0..]))
+
+    // 5. store_module_tx_validate_expiry_ms (Bug Fix #5: i64::MAX wrap & expiry/TTL bounds)
+    testing::expect(store_module_tx_validate_expiry_ms(false, 0, 1000, 604800000) == 0)
+    testing::expect(store_module_tx_validate_expiry_ms(true, 5000, 1000, 604800000) == 0)
+    testing::expect(store_module_tx_validate_expiry_ms(true, 9223372036854775808, 1000, 0) == 1)
+    testing::expect(store_module_tx_validate_expiry_ms(false, 0, 9223372036854775808, 0) == 1)
+    testing::expect(store_module_tx_validate_expiry_ms(true, 999, 1000, 604800000) == 2)
+    testing::expect(store_module_tx_validate_expiry_ms(true, 10000, 1000, 5000) == 3)
+
+    // 6. store_module_tx_validate_policy_wake_input
+    var sp4: [4]usize = [0, 0, 0, 0]
+    testing::expect(
+        store_module_tx_validate_policy_wake_input(
+            0,
+            false,
+            " audio ".bytes(),
+            " req-1 ".bytes(),
+            mut sp4[0..],
+        )
+        == 0,
+    )
+    testing::expect(sp4[0] == 1 && sp4[1] == 6 && sp4[2] == 1 && sp4[3] == 6)
+    var sp4_err: [4]usize = [0, 0, 0, 0]
+    testing::expect(
+        store_module_tx_validate_policy_wake_input(
+            1,
+            false,
+            "audio".bytes(),
+            "req-1".bytes(),
+            mut sp4_err[0..],
+        )
+        == 2,
+    )
+    testing::expect(sp4_err[0] == 0 && sp4_err[3] == 0)
+    testing::expect(
+        store_module_tx_validate_policy_wake_input(
+            0,
+            true,
+            "audio".bytes(),
+            "req-1".bytes(),
+            mut sp4_err[0..],
+        )
+        == 3,
+    )
+    testing::expect(
+        store_module_tx_validate_policy_wake_input(
+            0,
+            false,
+            "audio".bytes(),
+            "bad id".bytes(),
+            mut sp4_err[0..],
+        )
+        == 4,
+    )
+    testing::expect(
+        store_module_tx_validate_policy_wake_input(
+            0,
+            false,
+            "audio".bytes(),
+            "req-1".bytes(),
+            mut sp2_err[0..],
+        )
+        == 5,
+    )
+
+    // 7. store_module_tx_sanitize_policy_wake_label (canonical Sender: 0=Person, 1=Agent)
+    var b2: [2]u8 = [0, 0]
+    testing::expect(store_module_tx_sanitize_policy_wake_label(0, true, mut b2[0..]))
+    testing::expect(b2[0] == 255 && b2[1] == 0)
+    testing::expect(store_module_tx_sanitize_policy_wake_label(1, true, mut b2[0..]))
+    testing::expect(b2[0] == 1 && b2[1] == 0)
+    testing::expect(store_module_tx_sanitize_policy_wake_label(2, false, mut b2[0..]))
+    testing::expect(b2[0] == 255 && b2[1] == 0)
+    testing::expect(store_module_tx_sanitize_policy_wake_label(99, false, mut b2[0..]))
+    testing::expect(b2[0] == 255 && b2[1] == 0)
+
+    // 8. store_module_tx_validate_relayed_actor (Bug Fix #6: rejects empty/owner/engine/WS/bidi)
+    testing::expect(
+        store_module_tx_validate_relayed_actor("agent-1".bytes(), "agent-1".bytes(), false),
+    )
+    testing::expect(
+        !store_module_tx_validate_relayed_actor("agent-1".bytes(), "agent-2".bytes(), false),
+    )
+    testing::expect(store_module_tx_validate_relayed_actor("agent-1".bytes(), "".bytes(), true))
+    testing::expect(
+        !store_module_tx_validate_relayed_actor("owner".bytes(), "owner".bytes(), false),
+    )
+    testing::expect(
+        !store_module_tx_validate_relayed_actor("engine".bytes(), "engine".bytes(), true),
+    )
+    testing::expect(
+        !store_module_tx_validate_relayed_actor("owner ".bytes(), "owner ".bytes(), false),
+    )
+    testing::expect(!store_module_tx_validate_relayed_actor("".bytes(), "".bytes(), true))
+
+    // 9. store_module_tx_validate_relayed_decision_state (Bug Fix #7: blocks i64::MAX revision wrap)
+    testing::expect(store_module_tx_validate_relayed_decision_state(0, 0, false, true, 5, 5) == 0)
+    testing::expect(store_module_tx_validate_relayed_decision_state(1, 0, false, false, 0, 5) == 1)
+    testing::expect(store_module_tx_validate_relayed_decision_state(0, 1, false, false, 0, 5) == 2)
+    testing::expect(store_module_tx_validate_relayed_decision_state(0, 0, true, false, 0, 5) == 2)
+    testing::expect(store_module_tx_validate_relayed_decision_state(0, 0, false, true, 4, 5) == 3)
+    testing::expect(
+        store_module_tx_validate_relayed_decision_state(0, 0, false, false, 0, 9223372036854775807)
+        == 4,
+    )
+
+    // 10. store_module_tx_validate_standalone_usage
+    var f2: [2]u8 = [0, 0]
+    testing::expect(
+        store_module_tx_validate_standalone_usage(
+            10,
+            20,
+            1,
+            2,
+            3,
+            4,
+            5,
+            true,
+            true,
+            0,
+            false,
+            mut f2[0..],
+        )
+        == 0,
+    )
+    testing::expect(f2[0] == 0 && f2[1] == 0)
+    testing::expect(
+        store_module_tx_validate_standalone_usage(
+            10,
+            20,
+            1,
+            2,
+            3,
+            4,
+            5,
+            false,
+            false,
+            1,
+            false,
+            mut f2[0..],
+        )
+        == 0,
+    )
+    testing::expect(f2[0] == 1 && f2[1] == 1)
+    var f2_err: [2]u8 = [0, 0]
+    testing::expect(
+        store_module_tx_validate_standalone_usage(
+            30,
+            20,
+            0,
+            0,
+            0,
+            0,
+            0,
+            true,
+            true,
+            0,
+            false,
+            mut f2_err[0..],
+        )
+        == 1,
+    )
+    testing::expect(
+        store_module_tx_validate_standalone_usage(
+            10,
+            20,
+            -1,
+            0,
+            0,
+            0,
+            0,
+            true,
+            true,
+            0,
+            false,
+            mut f2_err[0..],
+        )
+        == 2,
+    )
+    testing::expect(
+        store_module_tx_validate_standalone_usage(
+            10,
+            20,
+            9223372036854775807,
+            1,
+            0,
+            0,
+            0,
+            true,
+            true,
+            0,
+            false,
+            mut f2_err[0..],
+        )
+        == 3,
+    )
+    testing::expect(
+        store_module_tx_validate_standalone_usage(
+            10,
+            20,
+            0,
+            0,
+            0,
+            0,
+            0,
+            false,
+            false,
+            0,
+            false,
+            mut f2_err[0..],
+        )
+        == 4,
+    )
+    testing::expect(f2_err[0] == 0 && f2_err[1] == 0)
+
+    // 11. store_module_mig_validate_module_id (Bug Fix #8: rejects "sqlite")
+    testing::expect(store_module_mig_validate_module_id("demo_1-a".bytes()))
+    testing::expect(!store_module_mig_validate_module_id("sqlite".bytes()))
+    testing::expect(!store_module_mig_validate_module_id("".bytes()))
+    testing::expect(!store_module_mig_validate_module_id("1demo".bytes()))
+    testing::expect(!store_module_mig_validate_module_id("Demo".bytes()))
+
+    // 12. store_module_mig_validate_versions (including empty slice)
+    let v_empty: [1]i64 = [1]
+    let v_ok: [3]i64 = [1, 2, 5]
+    let v_zero: [2]i64 = [0, 1]
+    let v_dup: [2]i64 = [1, 1]
+    let v_desc: [2]i64 = [2, 1]
+    testing::expect(store_module_mig_validate_versions(v_empty[0..<0]) == 0)
+    testing::expect(store_module_mig_validate_versions(v_ok[0..]) == 0)
+    testing::expect(store_module_mig_validate_versions(v_zero[0..]) == 1)
+    testing::expect(store_module_mig_validate_versions(v_dup[0..]) == 2)
+    testing::expect(store_module_mig_validate_versions(v_desc[0..]) == 3)
+
+    // 13. store_module_mig_check_downgrade (Bug Fix #9: rejects negative versions)
+    testing::expect(store_module_mig_check_downgrade(2, 2) == 0)
+    testing::expect(store_module_mig_check_downgrade(1, 2) == 1)
+    testing::expect(store_module_mig_check_downgrade(3, 2) == 2)
+    testing::expect(store_module_mig_check_downgrade(-1, 2) == 3)
+    testing::expect(store_module_mig_check_downgrade(0, -1) == 3)
+
+    // 14. store_module_mig_diff_entry_allowed (Bug Fix #10: non-empty suffix + valid module_id)
+    testing::expect(
+        store_module_mig_diff_entry_allowed(
+            "demo".bytes(),
+            0,
+            "demo_items".bytes(),
+            "demo_items".bytes(),
+            false,
+        ),
+    )
+    testing::expect(
+        !store_module_mig_diff_entry_allowed(
+            "demo".bytes(),
+            0,
+            "demo_".bytes(),
+            "demo_".bytes(),
+            false,
+        ),
+    )
+    testing::expect(
+        !store_module_mig_diff_entry_allowed(
+            "sqlite".bytes(),
+            0,
+            "sqlite_master".bytes(),
+            "sqlite_master".bytes(),
+            false,
+        ),
+    )
+    testing::expect(
+        !store_module_mig_diff_entry_allowed(
+            "demo".bytes(),
+            2,
+            "demo_trig".bytes(),
+            "agents".bytes(),
+            false,
+        ),
+    )
+    testing::expect(
+        store_module_mig_diff_entry_allowed(
+            "demo".bytes(),
+            2,
+            "demo_trig".bytes(),
+            "agents".bytes(),
+            true,
+        ),
+    )
+    testing::expect(
+        !store_module_mig_diff_entry_allowed(
+            "demo".bytes(),
+            4,
+            "demo_items".bytes(),
+            "demo_items".bytes(),
+            false,
+        ),
+    )
+
+    // 15. store_module_mig_core_fk_allowed
+    testing::expect(
+        store_module_mig_core_fk_allowed("demo".bytes(), "agents".bytes(), "projects".bytes()),
+    )
+    testing::expect(
+        store_module_mig_core_fk_allowed("demo".bytes(), "demo_items".bytes(), "agents".bytes()),
+    )
+    testing::expect(
+        !store_module_mig_core_fk_allowed("demo".bytes(), "agents".bytes(), "demo_items".bytes()),
+    )
+    testing::expect(
+        !store_module_mig_core_fk_allowed("sqlite".bytes(), "agents".bytes(), "projects".bytes()),
+    )
+
+    // 16. store_module_mig_count_pending (including empty slice)
+    var cnt: [1]usize = [0]
+    testing::expect(
+        store_module_mig_count_pending(v_empty[0..<0], 0, mut cnt[0..]) == 0 && cnt[0] == 0,
+    )
+    testing::expect(store_module_mig_count_pending(v_ok[0..], 1, mut cnt[0..]) == 0 && cnt[0] == 2)
+    var cnt_err: [1]usize = [0]
+    testing::expect(
+        store_module_mig_count_pending(v_ok[0..], 6, mut cnt_err[0..]) == 4 && cnt_err[0] == 0,
+    )
+    testing::expect(
+        store_module_mig_count_pending(v_ok[0..], -1, mut cnt_err[0..]) == 5 && cnt_err[0] == 0,
+    )
+
+    // 17..21. session_preferences (canonical AgentKind: 0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral)
+    testing::expect(store_session_pref_is_uuid(uuid_lo))
+    testing::expect(!store_session_pref_is_uuid(uuid_hi))
+    testing::expect(store_session_pref_auto_end_minutes_valid(0))
+    testing::expect(store_session_pref_auto_end_minutes_valid(1440))
+    testing::expect(!store_session_pref_auto_end_minutes_valid(1441))
+    testing::expect(store_session_pref_worker_eligible(2, false, true, true))
+    testing::expect(!store_session_pref_worker_eligible(1, false, true, true))
+    testing::expect(!store_session_pref_worker_eligible(0, false, true, true))
+    testing::expect(!store_session_pref_worker_eligible(2, true, true, true))
+    testing::expect(!store_session_pref_worker_eligible(2, false, true, false))
+    testing::expect(store_session_pref_validate_draft_pair(uuid_lo, new_uuid_lo))
+    testing::expect(!store_session_pref_validate_draft_pair(uuid_hi, new_uuid_lo))
+    testing::expect(store_session_pref_should_clear_pending(false, true, 0) == 1)
+    testing::expect(store_session_pref_should_clear_pending(false, true, 10) == 2)
+    testing::expect(store_session_pref_should_clear_pending(true, true, 10) == 0)
+    testing::expect(store_session_pref_should_clear_pending(false, true, 1441) == 3)
+}
+
+test "batch25 part A4-A8: scoped_read (22..30), agent_setup (31..34), knowledge (35..42), worktrees (43..49), prepared & ops (50..56)" {
+    // 22. store_scoped_mem_validate_internal_id (Bug Fix #11: rejects C0/C1 controls & bad UTF-8)
+    testing::expect(store_scoped_mem_validate_internal_id("proj-1".bytes()))
+    testing::expect(!store_scoped_mem_validate_internal_id("".bytes()))
+    testing::expect(!store_scoped_mem_validate_internal_id("proj\n1".bytes()))
+    let nul_id: [3]u8 = [97, 0, 98]
+    testing::expect(!store_scoped_mem_validate_internal_id(nul_id[0..]))
+    let c1_ctrl: [3]u8 = [97, 194, 133]
+    testing::expect(!store_scoped_mem_validate_internal_id(c1_ctrl[0..]))
+
+    // 23..24. scoped_read membership rows
+    testing::expect(
+        store_scoped_mem_agent_row_valid("worker".bytes(), "project".bytes(), true, 0, true),
+    )
+    testing::expect(
+        !store_scoped_mem_agent_row_valid(
+            "personal_assistant".bytes(),
+            "project".bytes(),
+            true,
+            0,
+            true,
+        ),
+    )
+    testing::expect(
+        !store_scoped_mem_agent_row_valid("worker".bytes(), "global".bytes(), true, 0, true),
+    )
+    testing::expect(
+        !store_scoped_mem_agent_row_valid("worker".bytes(), "project".bytes(), true, -1, true),
+    )
+    testing::expect(
+        store_scoped_mem_conv_row_valid(true, true, true, true, true, 0, true, true, true),
+    )
+    testing::expect(
+        !store_scoped_mem_conv_row_valid(false, true, true, true, true, 0, true, true, true),
+    )
+
+    // 25..30. scoped_read VFS (Bug Fixes #12, #13, #14)
+    testing::expect(store_scoped_vfs_classify_open_flags(256) == 0)
+    testing::expect(store_scoped_vfs_classify_open_flags(524288) == 1)
+    testing::expect(store_scoped_vfs_classify_open_flags(256 + 524288) == 2)
+    testing::expect(store_scoped_vfs_classify_open_flags(-1) == 2)
+    testing::expect(!store_scoped_vfs_is_extra_pager(256, false))
+    testing::expect(store_scoped_vfs_is_extra_pager(256, true))
+    testing::expect(store_scoped_vfs_is_extra_pager(16384, false))
+    testing::expect(store_scoped_vfs_is_extra_pager(-1, false))
+    var ser: [1]u64 = [0]
+    testing::expect(store_scoped_vfs_next_serial(1, mut ser[0..]) && ser[0] == 2)
+    var ser_err: [1]u64 = [0]
+    testing::expect(!store_scoped_vfs_next_serial(0, mut ser_err[0..]) && ser_err[0] == 0)
+    testing::expect(
+        !store_scoped_vfs_next_serial(18446744073709551615, mut ser_err[0..]) && ser_err[0] == 0,
+    )
+    testing::expect(store_scoped_vfs_io_methods_valid(true, 3, true, true, true, true, true))
+    testing::expect(store_scoped_vfs_io_methods_valid(false, 3, false, true, false, false, false))
+    testing::expect(!store_scoped_vfs_io_methods_valid(true, 3, false, true, true, true, true))
+    testing::expect(!store_scoped_vfs_io_methods_valid(true, 2, true, true, true, true, true))
+    testing::expect(store_scoped_vfs_file_control_allowed(true, 1))
+    testing::expect(!store_scoped_vfs_file_control_allowed(true, 3))
+    testing::expect(!store_scoped_vfs_file_control_allowed(false, 1))
+    testing::expect(
+        store_scoped_vfs_measure_check(true, true, true, true, true, 0, true, 4096, 4096, 8192),
+    )
+    testing::expect(
+        !store_scoped_vfs_measure_check(true, true, true, true, true, 1, true, 4096, 4096, 8192),
+    )
+    testing::expect(
+        !store_scoped_vfs_measure_check(true, true, true, false, false, 0, true, -1, -1, 8192),
+    )
+    testing::expect(
+        !store_scoped_vfs_measure_check(true, true, true, false, false, 0, true, 0, 0, -1),
+    )
+
+    // 31..34. agent_setup (canonical MemoryMode 0..=4; canonical NewWork 0=Role,1=Ticket,2=Team)
+    testing::expect(store_agent_setup_effective_ask_user(true, true, false, true))
+    testing::expect(!store_agent_setup_effective_ask_user(false, true, true, true))
+    testing::expect(store_agent_setup_effective_ask_user(false, false, true, false))
+    testing::expect(store_agent_setup_effective_memory_mode(false, 2, 4) == 4)
+    testing::expect(store_agent_setup_effective_memory_mode(true, 3, 4) == 3)
+    testing::expect(store_agent_setup_effective_memory_mode(false, 2, 99) == 1)
+    testing::expect(store_agent_setup_browser_if_readable(true, true, false) == 1)
+    testing::expect(store_agent_setup_browser_if_readable(false, false, true) == 0)
+    testing::expect(store_agent_setup_browser_if_readable(false, false, false) == 2)
+    testing::expect(store_agent_setup_new_work_dispatch(0, 0) == 1)
+    testing::expect(store_agent_setup_new_work_dispatch(1, 0) == 2)
+    testing::expect(store_agent_setup_new_work_dispatch(1, 1) == 0)
+    testing::expect(store_agent_setup_new_work_dispatch(2, 0) == 0)
+
+    // 35..42. knowledge (Bug Fixes #15, #16, #17, #18)
+    testing::expect(
+        store_knowledge_validate_prompt_fields("Title".bytes(), "Body".bytes(), false) == 0,
+    )
+    testing::expect(
+        store_knowledge_validate_prompt_fields("   ".bytes(), "Body".bytes(), false) == 1,
+    )
+    testing::expect(
+        store_knowledge_validate_prompt_fields("Title".bytes(), "\t ".bytes(), false) == 2,
+    )
+    testing::expect(
+        store_knowledge_validate_prompt_fields("Title".bytes(), "Body".bytes(), true) == 3,
+    )
+    testing::expect(store_knowledge_validate_skill_fields("Skill".bytes(), false) == 0)
+    testing::expect(store_knowledge_validate_skill_fields("  ".bytes(), false) == 1)
+    testing::expect(store_knowledge_validate_skill_fields("Skill".bytes(), true) == 2)
+    testing::expect(store_knowledge_check_revision_match(true, 4, 4) == 0)
+    testing::expect(store_knowledge_check_revision_match(true, 3, 4) == 1)
+    testing::expect(store_knowledge_check_revision_match(false, 0, 9223372036854775807) == 2)
+    var nsp: [2]usize = [0, 0]
+    testing::expect(store_knowledge_note_title_span("\t  Hello  \n".bytes(), 0, mut nsp[0..]) == 0)
+    testing::expect(nsp[0] == 3 && nsp[1] == 8)
+    var nsp_err: [2]usize = [0, 0]
+    testing::expect(
+        store_knowledge_note_title_span("Hello\nWorld".bytes(), 0, mut nsp_err[0..]) == 2,
+    )
+    testing::expect(nsp_err[0] == 0 && nsp_err[1] == 0)
+    testing::expect(store_knowledge_note_title_span("   ".bytes(), 0, mut nsp_err[0..]) == 1)
+    let long201: [201]u8 = [201]u8.filled(97)
+    testing::expect(store_knowledge_note_title_span(long201[0..], 0, mut nsp_err[0..]) == 4)
+    testing::expect(
+        store_knowledge_note_title_span(long201[0..], 220, mut nsp[0..]) == 0
+        && nsp[0] == 0
+        && nsp[1] == 201,
+    )
+    testing::expect(
+        store_knowledge_note_edit_guard(false, false, false, true, true, false, 0, 1, false, true)
+        == 0,
+    )
+    testing::expect(
+        store_knowledge_note_edit_guard(true, false, true, false, false, true, 1, 1, false, false)
+        == 1,
+    )
+    testing::expect(
+        store_knowledge_note_edit_guard(false, false, true, false, false, true, 1, 2, false, false)
+        == 2,
+    )
+    testing::expect(
+        store_knowledge_note_edit_guard(false, true, false, false, true, false, 0, 1, false, false)
+        == 3,
+    )
+    testing::expect(
+        store_knowledge_note_edit_guard(false, false, false, false, true, true, 1, 1, false, false)
+        == 4,
+    )
+    testing::expect(
+        store_knowledge_note_edit_guard(false, false, false, true, false, true, 1, 1, true, true)
+        == 5,
+    )
+    testing::expect(
+        store_knowledge_note_edit_guard(false, false, false, true, false, true, 1, 1, true, false)
+        == 0,
+    )
+    testing::expect(store_knowledge_note_delete_guard(false, true, 3, 3) == 0)
+    testing::expect(store_knowledge_note_delete_guard(true, true, 3, 3) == 1)
+    testing::expect(store_knowledge_note_delete_guard(false, false, 3, 3) == 2)
+    testing::expect(store_knowledge_note_delete_guard(false, true, 2, 3) == 3)
+    var ts1: [1]u64 = [0]
+    testing::expect(
+        store_knowledge_note_archive_timestamp(true, true, 100, 200, mut ts1[0..]) == 1
+        && ts1[0] == 100,
+    )
+    testing::expect(
+        store_knowledge_note_archive_timestamp(false, true, 100, 200, mut ts1[0..]) == 0
+        && ts1[0] == 0,
+    )
+    var ts_err: [1]u64 = [0]
+    testing::expect(
+        store_knowledge_note_archive_timestamp(true, false, 0, 9223372036854775808, mut ts_err[0..])
+            == 2
+        && ts_err[0] == 0,
+    )
+    testing::expect(store_knowledge_library_agent_secret_guard(false, false) == 0)
+    testing::expect(store_knowledge_library_agent_secret_guard(true, true) == 1)
+    testing::expect(store_knowledge_library_agent_secret_guard(true, false) == 2)
+
+    // 43..49. backlog/worktrees (Bug Fixes #19, #20)
+    testing::expect(store_worktree_merge_result_outcome(0, true) == 0)
+    testing::expect(store_worktree_merge_result_outcome(0, false) == 1)
+    testing::expect(store_worktree_merge_result_outcome(1, false) == 2)
+    testing::expect(store_worktree_merge_result_outcome(9, false) == 255)
+    testing::expect(store_worktree_can_merge_now(1, false, false))
+    testing::expect(!store_worktree_can_merge_now(1, true, false))
+    testing::expect(
+        store_worktree_reserve_removal_allowed(true, true, 0, false, false, false, false),
+    )
+    testing::expect(
+        !store_worktree_reserve_removal_allowed(true, true, 0, false, false, false, true),
+    )
+    testing::expect(
+        store_worktree_validate_ack(
+            true,
+            true,
+            0,
+            false,
+            3,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+        ),
+    )
+    testing::expect(
+        !store_worktree_validate_ack(
+            true,
+            true,
+            0,
+            false,
+            4,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+        ),
+    )
+    testing::expect(
+        !store_worktree_validate_ack(
+            true,
+            true,
+            0,
+            true,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+        ),
+    )
+    testing::expect(
+        store_worktree_ack_receipt_matches(
+            true,
+            false,
+            true,
+            true,
+            "refs/heads/feat".bytes(),
+            "feat".bytes(),
+            "refs/heads/main".bytes(),
+            true,
+            "main".bytes(),
+            false,
+            true,
+            true,
+        ),
+    )
+    // Bug Fix #19: empty branch/target after refs/heads/ rejected
+    testing::expect(
+        !store_worktree_ack_receipt_matches(
+            true,
+            false,
+            true,
+            true,
+            "refs/heads/feat".bytes(),
+            "feat".bytes(),
+            "refs/heads/".bytes(),
+            true,
+            "".bytes(),
+            true,
+            true,
+            true,
+        ),
+    )
+    testing::expect(store_worktree_setup_arm_cas_ok(0, 2, false, true, true, true, true, 0, false))
+    testing::expect(!store_worktree_setup_arm_cas_ok(0, 2, false, true, true, true, true, 0, true))
+    var st1: [1]u8 = [0]
+    testing::expect(
+        store_worktree_setup_settle_cas_ok(
+            2,
+            true,
+            true,
+            true,
+            5,
+            5,
+            true,
+            true,
+            false,
+            false,
+            mut st1[0..],
+        )
+        && st1[0] == 3,
+    )
+    testing::expect(
+        store_worktree_setup_settle_cas_ok(
+            2,
+            false,
+            false,
+            false,
+            5,
+            0,
+            false,
+            false,
+            true,
+            true,
+            mut st1[0..],
+        )
+        && st1[0] == 5,
+    )
+    var st_err: [1]u8 = [0]
+    // Bug Fix #20: revision == u64::MAX rejected without mutating out_next_state
+    testing::expect(
+        !store_worktree_setup_settle_cas_ok(
+            2,
+            false,
+            false,
+            false,
+            18446744073709551615,
+            0,
+            false,
+            false,
+            false,
+            false,
+            mut st_err[0..],
+        )
+        && st_err[0] == 0,
+    )
+
+    // 50..56. prepared & ops (Bug Fixes #21, #22)
+    testing::expect(store_prepared_message_body_valid("hello".bytes(), 0))
+    testing::expect(store_prepared_message_body_valid("   ".bytes(), 1))
+    testing::expect(!store_prepared_message_body_valid("   ".bytes(), 0))
+    testing::expect(store_prepared_can_send_due(false, false, true, 100, 100, false) == 2)
+    testing::expect(store_prepared_can_send_due(false, false, true, 100, 100, true) == 1)
+    testing::expect(store_prepared_can_send_due(false, false, true, 101, 100, false) == 0)
+    testing::expect(store_prepared_reader_allowed(false, false, true, false, false) == 1)
+    testing::expect(store_prepared_reader_allowed(true, true, true, false, false) == 2)
+    testing::expect(store_prepared_reader_allowed(false, false, false, true, true) == 3)
+    testing::expect(store_prepared_reader_allowed(true, false, false, true, false) == 4)
+    testing::expect(store_prepared_reader_allowed(true, false, false, true, true) == 0)
+    testing::expect(store_ownership_state_is_blocking(0, false))
+    testing::expect(!store_ownership_state_is_blocking(0, true))
+    testing::expect(store_ownership_state_is_blocking(1, true))
+    testing::expect(!store_ownership_state_is_blocking(3, false))
+    testing::expect(store_ownership_state_is_blocking(99, true))
+    var bnd: [1]u64 = [0]
+    testing::expect(
+        store_ownership_stage_crash_bound(true, 500, true, 900, 100, mut bnd[0..]) && bnd[0] == 500,
+    )
+    testing::expect(
+        store_ownership_stage_crash_bound(false, 0, true, 900, 100, mut bnd[0..]) && bnd[0] == 900,
+    )
+    testing::expect(
+        store_ownership_stage_crash_bound(false, 0, true, 50, 100, mut bnd[0..]) && bnd[0] == 100,
+    )
+    var bnd_err: [1]u64 = [0]
+    testing::expect(
+        !store_ownership_stage_crash_bound(
+            false,
+            0,
+            true,
+            9223372036854775808,
+            100,
+            mut bnd_err[0..],
+        )
+        && bnd_err[0] == 0,
+    )
+    testing::expect(store_ownership_transition_allowed(0, 1))
+    testing::expect(!store_ownership_transition_allowed(3, 1))
+    testing::expect(!store_ownership_transition_allowed(1, 0))
+    testing::expect(store_runs_guards_restore_eligible(true, false, true, true, true))
+    testing::expect(!store_runs_guards_restore_eligible(true, true, true, true, true))
+}
+
+test "batch25 part B1-B4: mcp catalog/memory/knowledge/commands (57..80) & secret_vault (81..86)" {
+    // 57..64. mcp catalog & projects (Bug Fix #23)
+    var pl2: [2]usize = [0, 0]
+    testing::expect(engine_mcp_catalog_tool_place("capabilities_get".bytes(), false, mut pl2[0..]))
+    testing::expect(pl2[0] == 0 && pl2[1] == 0)
+    testing::expect(engine_mcp_catalog_tool_place("team_delete".bytes(), false, mut pl2[0..]))
+    testing::expect(pl2[0] == 3 && pl2[1] == 7)
+    testing::expect(
+        engine_mcp_catalog_tool_place("team_complete_step".bytes(), false, mut pl2[0..]),
+    )
+    testing::expect(pl2[0] == 1 && pl2[1] == 0)
+    testing::expect(engine_mcp_catalog_tool_place("other_tool".bytes(), false, mut pl2[0..]))
+    testing::expect(pl2[0] == 2 && pl2[1] == 0)
+    testing::expect(engine_mcp_catalog_is_always_load("tools_more".bytes()))
+    testing::expect(engine_mcp_catalog_is_always_load("ask_user".bytes()))
+    testing::expect(!engine_mcp_catalog_is_always_load("team_delete".bytes()))
+    var plan4: [4]usize = [0, 0, 0, 0]
+    // Bug Fix #23: most == 0 returns 0 shown tools (insert_more=0), not 1
+    testing::expect(engine_mcp_catalog_program_split(10, true, 0, mut plan4[0..]))
+    testing::expect(plan4[0] == 0 && plan4[1] == 0 && plan4[3] == 10)
+    testing::expect(engine_mcp_catalog_program_split(10, true, 5, mut plan4[0..]))
+    testing::expect(plan4[0] == 4 && plan4[1] == 1 && plan4[2] == 1 && plan4[3] == 6)
+    testing::expect(engine_mcp_catalog_program_split(10, true, 1, mut plan4[0..]))
+    testing::expect(plan4[0] == 0 && plan4[1] == 1 && plan4[2] == 0 && plan4[3] == 10)
+    var end1: [1]usize = [0]
+    testing::expect(
+        engine_mcp_catalog_first_sentence_end("First... Second.".bytes(), mut end1[0..])
+        && end1[0] == 5,
+    )
+    // Canonical AgentKind: 0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral
+    testing::expect(engine_mcp_catalog_caller_redaction_flags(2, false) == 3)
+    testing::expect(engine_mcp_catalog_caller_redaction_flags(3, true) == 2)
+    testing::expect(engine_mcp_catalog_caller_redaction_flags(1, true) == 0)
+    testing::expect(engine_mcp_catalog_caller_redaction_flags(0, true) == 0)
+    testing::expect(engine_mcp_catalog_caller_redaction_flags(99, true) == 3)
+    testing::expect(engine_mcp_catalog_is_only_assistant_tool("projects_list".bytes()))
+    testing::expect(!engine_mcp_catalog_is_only_assistant_tool("backlog_get".bytes()))
+    testing::expect(engine_mcp_catalog_assistant_reach("backlog_get".bytes()) == 1)
+    testing::expect(engine_mcp_catalog_assistant_reach("agents_save".bytes()) == 2)
+    testing::expect(engine_mcp_catalog_assistant_reach("notes_save".bytes()) == 3)
+    testing::expect(engine_mcp_catalog_assistant_reach("memory_list".bytes()) == 4)
+    testing::expect(engine_mcp_catalog_assistant_reach("ask_user".bytes()) == 5)
+    testing::expect(engine_mcp_catalog_assistant_reach("team_complete_step".bytes()) == 0)
+    testing::expect(engine_mcp_catalog_why_out_of_reach(2, "projects_list".bytes()) == 1)
+    testing::expect(engine_mcp_catalog_why_out_of_reach(0, "team_complete_step".bytes()) == 2)
+    testing::expect(engine_mcp_catalog_why_out_of_reach(0, "projects_list".bytes()) == 0)
+    testing::expect(engine_mcp_catalog_why_out_of_reach(9, "projects_list".bytes()) == 3)
+
+    // 65..71. mcp memory (Bug Fixes #24, #25; canonical 5-variant MemoryMode: 0=Inherit,1=Off,2=Ask,3=Read,4=Write)
+    testing::expect(engine_mcp_memory_dispatch_op("memory_save".bytes()) == 3)
+    testing::expect(engine_mcp_memory_dispatch_op("other".bytes()) == 0)
+    testing::expect(engine_mcp_memory_read_access_gate(false, false, 0, 0, false, false) == 1)
+    testing::expect(engine_mcp_memory_read_access_gate(false, false, 0, 1, false, false) == 1)
+    testing::expect(engine_mcp_memory_read_access_gate(false, false, 0, 5, false, false) == 5)
+    testing::expect(engine_mcp_memory_read_access_gate(false, true, 2, 3, true, true) == 2)
+    testing::expect(engine_mcp_memory_read_access_gate(true, true, 4, 4, true, true) == 3)
+    testing::expect(engine_mcp_memory_read_access_gate(true, true, 2, 4, true, false) == 4)
+    testing::expect(engine_mcp_memory_read_access_gate(true, true, 2, 4, true, true) == 6)
+    // Bug Fix #24: Inherit(0)/Off(1)/Read(3) fail closed in consent_mode; Ask(2)/Write(4) permit writes
+    testing::expect(engine_mcp_memory_consent_mode(0, false, false) == 4)
+    testing::expect(engine_mcp_memory_consent_mode(1, false, false) == 4)
+    testing::expect(engine_mcp_memory_consent_mode(3, false, false) == 4)
+    testing::expect(engine_mcp_memory_consent_mode(2, true, true) == 2)
+    testing::expect(engine_mcp_memory_consent_mode(2, false, false) == 1)
+    testing::expect(engine_mcp_memory_consent_mode(4, true, true) == 3)
+    testing::expect(engine_mcp_memory_consent_mode(4, false, true) == 0)
+    testing::expect(engine_mcp_memory_validate_mode("move".bytes(), true) == 4)
+    testing::expect(engine_mcp_memory_validate_mode("move".bytes(), false) == 0)
+    // Bug Fix #25: move rejects restore/find/content/cue; restore rejects find/content/cue
+    testing::expect(engine_mcp_memory_validate_save_args(4, false, false, false, true, true) == 7)
+    testing::expect(engine_mcp_memory_validate_save_args(4, false, true, false, true, false) == 7)
+    testing::expect(engine_mcp_memory_validate_save_args(4, false, false, true, true, false) == 7)
+    testing::expect(engine_mcp_memory_validate_save_args(4, true, false, false, true, false) == 7)
+    testing::expect(engine_mcp_memory_validate_save_args(4, false, false, false, true, false) == 0)
+    testing::expect(engine_mcp_memory_validate_save_args(1, false, true, false, false, true) == 7)
+    testing::expect(engine_mcp_memory_validate_save_args(1, false, false, true, false, true) == 7)
+    testing::expect(engine_mcp_memory_validate_save_args(1, false, false, false, false, true) == 8)
+    testing::expect(engine_mcp_memory_validate_save_args(1, false, true, false, false, false) == 6)
+    testing::expect(engine_mcp_memory_validate_save_args(3, true, true, false, false, false) == 0)
+    var ver1: [1]u64 = [0]
+    testing::expect(
+        engine_mcp_memory_reconcile_cas(true, 9, true, true, true, 9, mut ver1[0..]) == 0
+        && ver1[0] == 9,
+    )
+    var ver_err: [1]u64 = [0]
+    testing::expect(
+        engine_mcp_memory_reconcile_cas(true, 9, true, false, false, 0, mut ver_err[0..]) == 1
+        && ver_err[0] == 0,
+    )
+    testing::expect(
+        engine_mcp_memory_reconcile_cas(true, 9, false, false, true, 8, mut ver_err[0..]) == 2
+        && ver_err[0] == 0,
+    )
+    testing::expect(engine_mcp_memory_saved_includes_version(1))
+    testing::expect(engine_mcp_memory_saved_includes_version(4))
+    testing::expect(!engine_mcp_memory_saved_includes_version(2))
+    testing::expect(!engine_mcp_memory_saved_includes_version(3))
+
+    // 72..80. mcp knowledge & commands (Bug Fixes #26, #27)
+    testing::expect(engine_mcp_knowledge_validate_show("deleted".bytes(), 1) == 1)
+    testing::expect(engine_mcp_knowledge_validate_show("toolkits".bytes(), 1) == 0)
+    testing::expect(engine_mcp_knowledge_withheld_kind(true, true) == 1)
+    testing::expect(engine_mcp_knowledge_withheld_kind(false, true) == 2)
+    testing::expect(engine_mcp_knowledge_withheld_kind(false, false) == 0)
+    testing::expect(engine_mcp_knowledge_prompt_scope_allowed(0, false, false))
+    testing::expect(engine_mcp_knowledge_prompt_scope_allowed(1, true, true))
+    testing::expect(!engine_mcp_knowledge_prompt_scope_allowed(1, true, false))
+    var hid1: [1]usize = [0]
+    testing::expect(engine_mcp_knowledge_toolkit_hidden_count(5, 3, mut hid1[0..]) && hid1[0] == 2)
+    var hid_err: [1]usize = [0]
+    // Bug Fix #26: visible > total returns false without panicking or mutating out_hidden
+    testing::expect(
+        !engine_mcp_knowledge_toolkit_hidden_count(2, 5, mut hid_err[0..]) && hid_err[0] == 0,
+    )
+    var flg1: [1]u8 = [0]
+    testing::expect(
+        engine_mcp_knowledge_lesson_note_kind("accepted".bytes(), 2, false, mut flg1[0..]) == 2
+        && flg1[0] == 1,
+    )
+    testing::expect(engine_mcp_commands_dispatch_op("commands_run".bytes(), true) == 254)
+    testing::expect(engine_mcp_commands_dispatch_op("commands_run".bytes(), false) == 2)
+    testing::expect(engine_mcp_commands_visible_run_allowed(true, false, false, false) == 3)
+    testing::expect(engine_mcp_commands_mutate_guard(true, true, 1, true, false, true) == 0)
+    testing::expect(engine_mcp_commands_mutate_guard(true, true, 1, true, false, false) == 4)
+    testing::expect(engine_mcp_commands_mutate_guard(true, true, 0, false, false, false) == 3)
+    // Bug Fix #27: folder name rejects backslash, control, ., .., empty
+    testing::expect(engine_mcp_commands_validate_folder_name("Backend".bytes()))
+    testing::expect(!engine_mcp_commands_validate_folder_name("a/b".bytes()))
+    testing::expect(!engine_mcp_commands_validate_folder_name("a\\b".bytes()))
+    testing::expect(!engine_mcp_commands_validate_folder_name("..".bytes()))
+    testing::expect(!engine_mcp_commands_validate_folder_name("bad\nname".bytes()))
+
+    // 81..86. secret_vault (Bug Fixes #28, #29)
+    testing::expect(engine_vault_validate_key_id("global::API_KEY".bytes()))
+    testing::expect(engine_vault_validate_key_id("project:p1:API_KEY".bytes()))
+    testing::expect(engine_vault_validate_key_id("module:demo:TOKEN".bytes()))
+    // Bug Fix #28: colon injection, non-empty global scope_id, and sqlite module_id rejected
+    testing::expect(!engine_vault_validate_key_id("global:p1:API_KEY".bytes()))
+    testing::expect(!engine_vault_validate_key_id("global::foo:bar".bytes()))
+    testing::expect(!engine_vault_validate_key_id("module:sqlite:TOKEN".bytes()))
+    testing::expect(!engine_vault_validate_key_id("project::API_KEY".bytes()))
+    testing::expect(engine_vault_keychain_status_available(0, 3))
+    testing::expect(!engine_vault_keychain_status_available(0, 1))
+    testing::expect(engine_vault_keychain_item_found(0) == 1)
+    testing::expect(engine_vault_keychain_item_found(-25300) == 0)
+    testing::expect(engine_vault_keychain_item_found(-25308) == 2)
+    testing::expect(engine_vault_keychain_creation_error(-25299) == 1)
+    testing::expect(engine_vault_keychain_creation_error(-1) == 2)
+    // Bug Fix #29: ARV3 envelope requires >= 56 even hex chars (12B nonce + 16B tag)
+    testing::expect(
+        engine_vault_cipher_is_current_envelope(
+            "ARV3:00112233445566778899aabbccddeeff00112233445566778899aabb".bytes(),
+        ),
+    )
+    testing::expect(!engine_vault_cipher_is_current_envelope("ARV3:short".bytes()))
+    testing::expect(
+        !engine_vault_cipher_is_current_envelope(
+            "ARV3:00112233445566778899aabbccddeeff00112233445566778899aabbc".bytes(),
+        ),
+    )
+    testing::expect(engine_vault_finish_change_action(false, 0, false, false) == 0)
+    testing::expect(engine_vault_finish_change_action(true, 0, false, false) == 2)
+    testing::expect(engine_vault_finish_change_action(false, 2, false, false) == 1)
+    testing::expect(engine_vault_finish_change_action(false, 1, true, true) == 4)
+    testing::expect(engine_vault_finish_change_action(false, 1, true, false) == 5)
+}
+
+test "batch25 part B5-B8: state (87..95), notices (96..101), fixture (102..106), ops launch/restore/receipt (107..112)" {
+    // 87..95. state (Bug Fixes #30, #31; canonical AwakeState 1=Idle,2=Silent,3=Holding; EnginePhase 0=Running,1=GraceShutdown,2=Stopping)
+    testing::expect(engine_state_awake_for_work(true, 0) == 3)
+    testing::expect(engine_state_awake_for_work(false, 1) == 2)
+    testing::expect(engine_state_awake_for_work(false, 0) == 1)
+    testing::expect(engine_state_is_local_window(0, true))
+    testing::expect(!engine_state_is_local_window(1, true))
+    testing::expect(engine_state_grace_event_kind(true, 1, 0) == 1)
+    testing::expect(engine_state_grace_event_kind(true, 0, 1) == 2)
+    testing::expect(engine_state_grace_event_kind(true, 3, 1) == 0)
+    testing::expect(engine_state_grace_event_kind(false, 0, 1) == 0)
+    var rc1: [1]usize = [0]
+    testing::expect(engine_state_sse_conn_refcount_step(0, true, mut rc1[0..]) == 1 && rc1[0] == 1)
+    testing::expect(engine_state_sse_conn_refcount_step(1, false, mut rc1[0..]) == 2 && rc1[0] == 0)
+    var rc_err: [1]usize = [0]
+    // Bug Fix #30: usize::MAX refcount overflow rejected without mutating out_next
+    testing::expect(
+        engine_state_sse_conn_refcount_step(18446744073709551615, true, mut rc_err[0..]) == 3
+        && rc_err[0] == 0,
+    )
+    testing::expect(engine_state_journal_drop_actions(5, 5, 6) == 3)
+    testing::expect(engine_state_journal_drop_actions(5, 6, 6) == 1)
+    testing::expect(engine_state_run_silence_threshold_ms(true) == 60000)
+    testing::expect(engine_state_run_silence_threshold_ms(false) == 900000)
+    var ends1: [1]u64 = [0]
+    // Bug Fix #31: saturating last_sign_ms + patience_ms avoids u64 overflow
+    testing::expect(
+        engine_state_run_silence_check(
+                18446744073709551600,
+                18446744073709551615,
+                10,
+                true,
+                100,
+                mut ends1[0..],
+            )
+            == 2
+        && ends1[0] == 18446744073709551615,
+    )
+    testing::expect(engine_state_background_kind_to_process(2) == 2)
+    testing::expect(engine_state_background_kind_to_process(9) == 255)
+    var bsp: [2]usize = [0, 0]
+    testing::expect(engine_state_background_title_span("  hello  ".bytes(), mut bsp[0..]))
+    testing::expect(bsp[0] == 2 && bsp[1] == 7)
+
+    // 96..101. notices (Bug Fix #32)
+    testing::expect(engine_notice_offer_is_open(1000, 60999))
+    testing::expect(!engine_notice_offer_is_open(1000, 61000))
+    // Bug Fix #32: backward clock (now_ms < since_ms) rejected
+    testing::expect(!engine_notice_offer_is_open(5000, 4999))
+    testing::expect(engine_notice_select_channel(true, true, false, false, false) == 2)
+    testing::expect(engine_notice_select_channel(true, false, false, false, false) == 1)
+    testing::expect(engine_notice_select_channel(false, false, true, true, true) == 3)
+    testing::expect(engine_notice_select_channel(false, false, true, false, true) == 0)
+    testing::expect(engine_notice_event_project_mode(0) == 0)
+    testing::expect(engine_notice_event_project_mode(1) == 1)
+    testing::expect(engine_notice_event_project_mode(2) == 2)
+    testing::expect(
+        !engine_notice_scope_allowed(
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        !engine_notice_scope_allowed(
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+    )
+    testing::expect(
+        engine_notice_scope_allowed(
+            false,
+            true,
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+        ),
+    )
+    var wait1: [1]u64 = [0]
+    testing::expect(engine_notice_direct_rate_limit(false, 0, mut wait1[0..]) == 0)
+    testing::expect(
+        engine_notice_direct_rate_limit(true, 59999, mut wait1[0..]) == 1 && wait1[0] == 1,
+    )
+    testing::expect(engine_notice_direct_rate_limit(true, 60000, mut wait1[0..]) == 0)
+    testing::expect(engine_notice_direct_eligibility(false, true, true, 2) == 0)
+    testing::expect(engine_notice_direct_eligibility(false, true, true, 3) == 1)
+    testing::expect(engine_notice_direct_eligibility(true, true, true, 2) == 2)
+    testing::expect(engine_notice_direct_eligibility(false, false, true, 2) == 3)
+    testing::expect(engine_notice_direct_eligibility(false, true, false, 2) == 4)
+    testing::expect(engine_notice_direct_eligibility(false, true, true, 1) == 5)
+
+    // 102..106. outside_fixture (Bug Fixes #33, #34)
+    var g1: [1]u64 = [0]
+    testing::expect(engine_fixture_advance_generation(false, 0, mut g1[0..]) && g1[0] == 1)
+    var g_err: [1]u64 = [0]
+    testing::expect(
+        !engine_fixture_advance_generation(false, 18446744073709551615, mut g_err[0..])
+        && g_err[0] == 0,
+    )
+    testing::expect(engine_fixture_connect_allowed(true, false, false, true, true))
+    testing::expect(!engine_fixture_connect_allowed(true, false, true, true, true))
+    testing::expect(engine_fixture_approval_valid(true, true, true, true, 100, 200))
+    testing::expect(!engine_fixture_approval_valid(true, true, true, true, 200, 200))
+    var ad3: [3]u64 = [0, 0, 0]
+    testing::expect(engine_fixture_admit_step(true, 1, 1, 0, 0, true, true, mut ad3[0..]) == 4)
+    testing::expect(ad3[0] == 2 && ad3[1] == 0 && ad3[2] == 1)
+    var ad_err: [3]u64 = [0, 0, 0]
+    // Bug Fix #33: occurrence == 0 rejected without mutating out_next
+    testing::expect(
+        engine_fixture_admit_step(true, 0, 0, 0, 0, true, true, mut ad_err[0..]) == 0
+        && ad_err[0] == 0,
+    )
+    // Bug Fix #34: req_occ == u64::MAX rejected without overflow
+    testing::expect(
+        engine_fixture_release_step(
+            true,
+            0,
+            18446744073709551615,
+            true,
+            true,
+            true,
+            100,
+            200,
+            true,
+            true,
+            true,
+        )
+        == 1,
+    )
+    testing::expect(
+        engine_fixture_release_step(true, 2, 1, true, true, true, 100, 200, true, true, true) == 0,
+    )
+    testing::expect(
+        engine_fixture_release_step(true, 2, 1, true, true, true, 200, 200, true, true, true) == 2,
+    )
+    testing::expect(
+        engine_fixture_release_step(true, 2, 1, true, true, false, 100, 200, true, true, true) == 3,
+    )
+
+    // 107..112. ops launch / restore / receipt (canonical CommandRunState 1=Completed,2=Failed,3=Stopped; StoreError 0=Sqlite,2=Io,12=ReadBusy; CommandRunPendingTerminal 2=Pending,3=Failed)
+    testing::expect(engine_ops_launch_can_start(false, 1, true) == 0)
+    testing::expect(engine_ops_launch_can_start(true, 1, true) == 1)
+    testing::expect(engine_ops_launch_can_start(false, 1, false) == 2)
+    testing::expect(engine_ops_launch_can_start(false, 9, true) == 3)
+    var out4: [4]i64 = [0, 0, 0, 0]
+    testing::expect(engine_ops_launch_shell_end_map(0, false, 0, mut out4[0..]))
+    testing::expect(out4[0] == 3 && out4[3] == 1)
+    testing::expect(engine_ops_launch_shell_end_map(3, true, 0, mut out4[0..]))
+    testing::expect(out4[0] == 1 && out4[1] == 1 && out4[2] == 0 && out4[3] == 0)
+    testing::expect(engine_ops_launch_shell_end_map(4, true, 1, mut out4[0..]))
+    testing::expect(out4[0] == 2 && out4[1] == 1 && out4[2] == 1 && out4[3] == 0)
+    testing::expect(
+        engine_ops_restore_revalidate_gate(
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+        )
+        == 0,
+    )
+    testing::expect(
+        engine_ops_restore_revalidate_gate(
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+        )
+        == 3,
+    )
+    testing::expect(
+        engine_ops_restore_revalidate_gate(
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+            true,
+        )
+        == 7,
+    )
+    testing::expect(engine_ops_receipt_is_retryable_store_err(0))
+    testing::expect(!engine_ops_receipt_is_retryable_store_err(1))
+    testing::expect(engine_ops_receipt_is_retryable_store_err(2))
+    testing::expect(engine_ops_receipt_is_retryable_store_err(12))
+    testing::expect(!engine_ops_receipt_is_retryable_store_err(3))
+    var rt3: [3]u64 = [0, 0, 0]
+    testing::expect(
+        engine_ops_receipt_retry_step(true, 0, false, mut rt3[0..]) == 1
+        && rt3[0] == 2
+        && rt3[1] == 50
+        && rt3[2] == 1,
+    )
+    testing::expect(
+        engine_ops_receipt_retry_step(true, 3, false, mut rt3[0..]) == 1
+        && rt3[0] == 2
+        && rt3[1] == 1500
+        && rt3[2] == 4,
+    )
+    testing::expect(
+        engine_ops_receipt_retry_step(true, 4, false, mut rt3[0..]) == 2
+        && rt3[0] == 3
+        && rt3[1] == 10000,
+    )
+    testing::expect(engine_ops_receipt_retry_step(true, 1, true, mut rt3[0..]) == 3 && rt3[0] == 3)
+    testing::expect(
+        engine_ops_receipt_retry_step(false, 0, false, mut rt3[0..]) == 0 && rt3[0] == 3,
+    )
+    testing::expect(engine_ops_receipt_annotate_terminal(true, 2, false, true) == 2)
+    testing::expect(engine_ops_receipt_annotate_terminal(true, 99, false, true) == 3)
+    testing::expect(engine_ops_receipt_annotate_terminal(false, 0, true, true) == 1)
+    testing::expect(engine_ops_receipt_annotate_terminal(false, 0, true, false) == 0)
+}

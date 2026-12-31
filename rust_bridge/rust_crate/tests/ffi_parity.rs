@@ -2962,7 +2962,7 @@ fn batch17_abi_v20_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 27);
+    assert_eq!(EXPECTED_ABI_VERSION, 28);
 
     // 1. changes.rs
     assert_eq!(change_kind_of(0), 0);
@@ -3393,7 +3393,7 @@ fn batch18_abi_v21_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 27);
+    assert_eq!(EXPECTED_ABI_VERSION, 28);
 
     // ── Part A (1..10) ──────────────────────────────────────────────────────────────────────
 
@@ -3924,7 +3924,7 @@ fn batch19_abi_v22_parity() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 27);
+    assert_eq!(EXPECTED_ABI_VERSION, 28);
 
     // ── Part A (1..9) ───────────────────────────────────────────────────────────────────────
 
@@ -4469,7 +4469,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
     use aq_kova_bridge::*;
 
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
-    assert_eq!(EXPECTED_ABI_VERSION, 27);
+    assert_eq!(EXPECTED_ABI_VERSION, 28);
 
     // ── Part A: crates/profile/src/ (22 functions) ──────────────────────────────────────────
 
@@ -5165,7 +5165,7 @@ fn batch20_abi_v23_parity_and_bugfix_regressions() {
 fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 27);
+    assert_eq!(abi_version(), 28);
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
 
     // ═════════════════════════════════════════════════════════════════════════════════
@@ -6427,7 +6427,7 @@ fn batch21_outside_mcp_browser_voice_abi_v24_parity_and_bug_fixes() {
 fn batch22_engine_sdk_and_remote_abi_v25_parity_and_bug_fixes() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 27);
+    assert_eq!(abi_version(), 28);
     assert_eq!(abi_version(), EXPECTED_ABI_VERSION);
 
     // ═════════════════════════════════════════════════════════════════════════════════
@@ -8105,7 +8105,7 @@ fn batch22_engine_sdk_and_remote_abi_v25_parity_and_bug_fixes() {
 fn batch23_voice_budget_conductor_policy_control_redaction_abi_v26() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 27);
+    assert_eq!(abi_version(), 28);
 
     // 1. voice_budget_clock_rollback_ok
     assert!(voice_budget_clock_rollback_ok(100_000, 100_000));
@@ -8820,8 +8820,8 @@ fn batch23_runtime_types_quotas_env_access_parsers_process_orphan_custody_abi_v2
 fn batch24_desktop_daemon_store_abi_v27() {
     use aq_kova_bridge::*;
 
-    assert_eq!(EXPECTED_ABI_VERSION, 27);
-    assert_eq!(abi_version(), 27);
+    assert_eq!(EXPECTED_ABI_VERSION, 28);
+    assert_eq!(abi_version(), 28);
 
     // ── Part A: crates/desktop/src/ (1..9, Bug Fixes #1..#4) ──
     let good_code = b"0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -9292,7 +9292,7 @@ fn batch24_desktop_daemon_store_abi_v27() {
 fn batch24_engine_abi_v27() {
     use aq_kova_bridge::*;
 
-    assert_eq!(abi_version(), 27);
+    assert_eq!(abi_version(), 28);
 
     // ── Part D1: auth, ws_guard, http errors & webhooks (63..74, Bug Fixes #17..#21) ──
     // 63..64. Bug Fix #17: saturating session expiry
@@ -9497,4 +9497,326 @@ fn batch24_engine_abi_v27() {
     assert!(!engine_discovery_is_skip_dir(b"my_repo"));
     assert!(engine_worktree_scheduler_can_admit(3, 4, true, false));
     assert!(!engine_worktree_scheduler_can_admit(4, 4, true, false));
+}
+
+#[test]
+fn batch25_abi_v28_store_and_engine_parity() {
+    use aq_kova_bridge::*;
+    assert_eq!(EXPECTED_ABI_VERSION, 28);
+    assert_eq!(abi_version(), 28);
+
+    // ── Part A1..A3: module_tx (1..10), module_migrations (11..16), session_preferences (17..21) ──
+    let uuid_lo = b"01234567-89ab-cdef-0123-456789abcdef";
+    let uuid_hi = b"01234567-89AB-CDEF-0123-456789abcdef";
+    let new_uuid_lo = b"new-01234567-89ab-cdef-0123-456789abcdef";
+    let new_uuid_hi = b"new-01234567-89AB-CDEF-0123-456789abcdef";
+
+    // 1. Bug Fix #1: invisible ZWSP/BOM & invalid UTF-8 rejected in client_id
+    assert!(store_module_tx_validate_client_id(b"demo:sess-1"));
+    assert!(!store_module_tx_validate_client_id(b""));
+    assert!(!store_module_tx_validate_client_id("a\u{200b}b".as_bytes()));
+    assert!(!store_module_tx_validate_client_id("\u{feff}a".as_bytes()));
+    assert!(!store_module_tx_validate_client_id(&[0xff, b'a']));
+
+    // 2. Bug Fix #2: canonical lowercase UUID only in draft_key
+    assert!(store_module_tx_validate_draft_key(uuid_lo));
+    assert!(store_module_tx_validate_draft_key(new_uuid_lo));
+    assert!(!store_module_tx_validate_draft_key(uuid_hi));
+    assert!(!store_module_tx_validate_draft_key(new_uuid_hi));
+
+    // 3. Bug Fix #3: draft prefix enforces <=128, no WS/bidi, no U+10FFFF
+    assert!(store_module_tx_validate_draft_prefix(b"demo:"));
+    assert!(!store_module_tx_validate_draft_prefix(b"demo :"));
+    assert!(!store_module_tx_validate_draft_prefix(&[b'a'; 129]));
+    assert!(!store_module_tx_validate_draft_prefix("\u{10ffff}".as_bytes()));
+
+    // 4. Bug Fix #4: channel name rejects raw \r/\n/\t before trimming
+    assert_eq!(store_module_tx_validate_channel_name(b"  audio_1-x  "), Some([2, 11]));
+    assert_eq!(store_module_tx_validate_channel_name(b"\naudio"), None);
+    assert_eq!(store_module_tx_validate_channel_name(b"\taudio"), None);
+    assert_eq!(store_module_tx_validate_channel_name(b"Audio"), None);
+
+    // 5. Bug Fix #5: expiry_ms rejects > i64::MAX, expired, and > max_ttl
+    assert_eq!(store_module_tx_validate_expiry_ms(false, 0, 1_000, 604_800_000), 0);
+    assert_eq!(store_module_tx_validate_expiry_ms(true, 5_000, 1_000, 604_800_000), 0);
+    assert_eq!(store_module_tx_validate_expiry_ms(true, (i64::MAX as u64) + 1, 1_000, 0), 1);
+    assert_eq!(store_module_tx_validate_expiry_ms(true, 999, 1_000, 604_800_000), 2);
+    assert_eq!(store_module_tx_validate_expiry_ms(true, 10_000, 1_000, 5_000), 3);
+
+    // 6..7. policy wake input & label sanitization
+    assert_eq!(
+        store_module_tx_validate_policy_wake_input(0, false, b" audio ", b" req-1 "),
+        (0, [1, 6, 1, 6])
+    );
+    assert_eq!(
+        store_module_tx_validate_policy_wake_input(1, false, b"audio", b"req-1"),
+        (2, [0, 0, 0, 0])
+    );
+    assert_eq!(
+        store_module_tx_validate_policy_wake_input(0, true, b"audio", b"req-1"),
+        (3, [0, 0, 0, 0])
+    );
+    assert_eq!(store_module_tx_sanitize_policy_wake_label(0, true), Some([255, 0]));
+    assert_eq!(store_module_tx_sanitize_policy_wake_label(1, true), Some([1, 0]));
+    assert_eq!(store_module_tx_sanitize_policy_wake_label(2, false), Some([255, 0]));
+    assert_eq!(store_module_tx_sanitize_policy_wake_label(99, false), Some([255, 0]));
+
+    // 8..10. Bug Fixes #6 & #7: relayed actor, decision revision overflow, standalone usage
+    assert!(store_module_tx_validate_relayed_actor(b"agent-1", b"agent-1", false));
+    assert!(!store_module_tx_validate_relayed_actor(b"owner ", b"owner ", false));
+    assert!(!store_module_tx_validate_relayed_actor(b"", b"", true));
+    assert_eq!(store_module_tx_validate_relayed_decision_state(0, 0, false, true, 5, 5), 0);
+    assert_eq!(
+        store_module_tx_validate_relayed_decision_state(0, 0, false, false, 0, i64::MAX as u64),
+        4
+    );
+    assert_eq!(
+        store_module_tx_validate_standalone_usage(10, 20, 1, 2, 3, 4, 5, true, true, 0, false),
+        (0, [0, 0])
+    );
+    assert_eq!(
+        store_module_tx_validate_standalone_usage(10, 20, 1, 2, 3, 4, 5, false, false, 1, false),
+        (0, [1, 1])
+    );
+    assert_eq!(
+        store_module_tx_validate_standalone_usage(10, 20, i64::MAX, 1, 0, 0, 0, true, true, 0, false),
+        (3, [0, 0])
+    );
+
+    // 11..16. module_migrations (Bug Fixes #8, #9, #10)
+    assert!(store_module_mig_validate_module_id(b"demo_1-a"));
+    assert!(!store_module_mig_validate_module_id(b"sqlite"));
+    assert_eq!(store_module_mig_validate_versions(&[]), 0);
+    assert_eq!(store_module_mig_validate_versions(&[1, 2, 5]), 0);
+    assert_eq!(store_module_mig_validate_versions(&[0, 1]), 1);
+    assert_eq!(store_module_mig_validate_versions(&[1, 1]), 2);
+    assert_eq!(store_module_mig_validate_versions(&[2, 1]), 3);
+    assert_eq!(store_module_mig_check_downgrade(2, 2), 0);
+    assert_eq!(store_module_mig_check_downgrade(1, 2), 1);
+    assert_eq!(store_module_mig_check_downgrade(3, 2), 2);
+    assert_eq!(store_module_mig_check_downgrade(-1, 2), 3);
+    assert!(store_module_mig_diff_entry_allowed(b"demo", 0, b"demo_items", b"demo_items", false));
+    assert!(!store_module_mig_diff_entry_allowed(b"demo", 0, b"demo_", b"demo_", false));
+    assert!(!store_module_mig_diff_entry_allowed(b"sqlite", 0, b"sqlite_master", b"sqlite_master", false));
+    assert!(!store_module_mig_diff_entry_allowed(b"demo", 2, b"demo_trig", b"agents", false));
+    assert!(store_module_mig_core_fk_allowed(b"demo", b"demo_items", b"agents"));
+    assert!(!store_module_mig_core_fk_allowed(b"demo", b"agents", b"demo_items"));
+    assert_eq!(store_module_mig_count_pending(&[], 0), (0, 0));
+    assert_eq!(store_module_mig_count_pending(&[1, 2, 5], 1), (0, 2));
+    assert_eq!(store_module_mig_count_pending(&[], 1), (4, 0));
+    assert_eq!(store_module_mig_count_pending(&[1, 2], -1), (5, 0));
+
+    // 17..21. session_preferences (canonical AgentKind: 0=PersonalAssistant, 1=ProjectOrchestrator, 2=Worker, 3=Ephemeral)
+    assert!(store_session_pref_is_uuid(uuid_lo));
+    assert!(!store_session_pref_is_uuid(uuid_hi));
+    assert!(store_session_pref_auto_end_minutes_valid(1440));
+    assert!(!store_session_pref_auto_end_minutes_valid(1441));
+    assert!(store_session_pref_worker_eligible(2, false, true, true));
+    assert!(!store_session_pref_worker_eligible(1, false, true, true));
+    assert!(!store_session_pref_worker_eligible(0, false, true, true));
+    assert!(store_session_pref_validate_draft_pair(uuid_lo, new_uuid_lo));
+    assert!(!store_session_pref_validate_draft_pair(uuid_hi, new_uuid_lo));
+    assert_eq!(store_session_pref_should_clear_pending(false, true, 0), 1);
+    assert_eq!(store_session_pref_should_clear_pending(false, true, 10), 2);
+    assert_eq!(store_session_pref_should_clear_pending(false, true, 1441), 3);
+
+    // ── Part A4..A8: scoped_read (22..30), agent_setup (31..34), knowledge (35..42), worktrees (43..49), prepared & ops (50..56) ──
+    // 22..30. Bug Fixes #11, #12, #13, #14
+    assert!(store_scoped_mem_validate_internal_id(b"proj-1"));
+    assert!(!store_scoped_mem_validate_internal_id(b"proj\n1"));
+    assert!(!store_scoped_mem_validate_internal_id("a\u{0085}b".as_bytes()));
+    assert!(store_scoped_mem_agent_row_valid(b"worker", b"project", true, 0, true));
+    assert!(!store_scoped_mem_agent_row_valid(b"worker", b"project", true, -1, true));
+    assert!(store_scoped_mem_conv_row_valid(true, true, true, true, true, 0, true, true, true));
+    assert_eq!(store_scoped_vfs_classify_open_flags(0x100), 0);
+    assert_eq!(store_scoped_vfs_classify_open_flags(0x80000), 1);
+    assert_eq!(store_scoped_vfs_classify_open_flags(0x100 | 0x80000), 2);
+    assert_eq!(store_scoped_vfs_classify_open_flags(-1), 2);
+    assert!(!store_scoped_vfs_is_extra_pager(0x100, false));
+    assert!(store_scoped_vfs_is_extra_pager(0x100, true));
+    assert!(store_scoped_vfs_is_extra_pager(0x4000, false));
+    assert_eq!(store_scoped_vfs_next_serial(1), Some(2));
+    assert_eq!(store_scoped_vfs_next_serial(0), None);
+    assert_eq!(store_scoped_vfs_next_serial(u64::MAX), None);
+    assert!(store_scoped_vfs_io_methods_valid(true, 3, true, true, true, true, true));
+    assert!(!store_scoped_vfs_io_methods_valid(true, 3, false, true, true, true, true));
+    assert!(store_scoped_vfs_file_control_allowed(true, 1));
+    assert!(!store_scoped_vfs_file_control_allowed(true, 3));
+    assert!(store_scoped_vfs_measure_check(true, true, true, true, true, 0, true, 4096, 4096, 8192));
+    assert!(!store_scoped_vfs_measure_check(true, true, true, false, false, 0, true, 0, 0, -1));
+
+    // 31..34. agent_setup (canonical MemoryMode 0..=4; canonical NewWork 0=Role,1=Ticket,2=Team)
+    assert!(store_agent_setup_effective_ask_user(true, true, false, true));
+    assert!(!store_agent_setup_effective_ask_user(false, true, true, true));
+    assert_eq!(store_agent_setup_effective_memory_mode(false, 2, 4), 4);
+    assert_eq!(store_agent_setup_effective_memory_mode(false, 2, 99), 1);
+    assert_eq!(store_agent_setup_browser_if_readable(false, false, true), 0);
+    assert_eq!(store_agent_setup_browser_if_readable(false, false, false), 2);
+    assert_eq!(store_agent_setup_new_work_dispatch(0, 0), 1);
+    assert_eq!(store_agent_setup_new_work_dispatch(1, 0), 2);
+    assert_eq!(store_agent_setup_new_work_dispatch(1, 1), 0);
+    assert_eq!(store_agent_setup_new_work_dispatch(2, 0), 0);
+
+    // 35..42. knowledge (Bug Fixes #15, #16, #17, #18)
+    assert_eq!(store_knowledge_validate_prompt_fields(b"   ", b"Body", false), 1);
+    assert_eq!(store_knowledge_validate_prompt_fields(b"Title", b"\t", false), 2);
+    assert_eq!(store_knowledge_validate_skill_fields(b"   ", false), 1);
+    assert_eq!(store_knowledge_check_revision_match(false, 0, i64::MAX as u64), 2);
+    assert_eq!(store_knowledge_note_title_span(b"\t  Hello  \n", 0), (0, [3, 8]));
+    assert_eq!(store_knowledge_note_title_span(b"Hello\nWorld", 0), (2, [0, 0]));
+    assert_eq!(store_knowledge_note_title_span(&[b'a'; 201], 0), (4, [0, 0]));
+    assert_eq!(store_knowledge_note_title_span(&[b'a'; 201], 220), (0, [0, 201]));
+    assert_eq!(store_knowledge_note_edit_guard(false, false, false, true, false, true, 1, 1, true, true), 5);
+    assert_eq!(store_knowledge_note_delete_guard(true, true, 1, 1), 1);
+    assert_eq!(store_knowledge_note_archive_timestamp(true, true, 100, 200), (1, 100));
+    assert_eq!(store_knowledge_note_archive_timestamp(true, false, 0, (i64::MAX as u64) + 1), (2, 0));
+    assert_eq!(store_knowledge_library_agent_secret_guard(true, false), 2);
+
+    // 43..49. worktrees (Bug Fixes #19, #20)
+    assert_eq!(store_worktree_merge_result_outcome(0, true), 0);
+    assert_eq!(store_worktree_merge_result_outcome(9, false), 255);
+    assert!(store_worktree_can_merge_now(1, false, false));
+    assert!(store_worktree_reserve_removal_allowed(true, true, 0, false, false, false, false));
+    assert!(store_worktree_validate_ack(true, true, 0, false, 3, false, false, false, false, false, false, true, true));
+    assert!(!store_worktree_validate_ack(true, true, 0, false, 4, false, false, false, false, false, false, true, true));
+    assert!(store_worktree_ack_receipt_matches(true, false, true, true, b"refs/heads/feat", b"feat", b"refs/heads/main", true, b"main", false, true, true));
+    assert!(!store_worktree_ack_receipt_matches(true, false, true, true, b"refs/heads/feat", b"feat", b"refs/heads/", false, b"", true, true, true));
+    assert!(store_worktree_setup_arm_cas_ok(0, 2, false, true, true, true, true, 0, false));
+    assert_eq!(store_worktree_setup_settle_cas_ok(2, true, true, true, 5, 5, true, true, false, false), Some(3));
+    assert_eq!(store_worktree_setup_settle_cas_ok(2, false, false, false, u64::MAX, 0, false, false, false, false), None);
+
+    // 50..56. prepared & ops (Bug Fixes #21, #22)
+    assert!(!store_prepared_message_body_valid(b"   ", 0));
+    assert!(store_prepared_message_body_valid(b"   ", 1));
+    assert_eq!(store_prepared_can_send_due(false, false, true, 100, 100, false), 2);
+    assert_eq!(store_prepared_reader_allowed(true, false, false, true, false), 4);
+    assert!(store_ownership_state_is_blocking(99, true));
+    assert!(!store_ownership_state_is_blocking(3, false));
+    assert_eq!(store_ownership_stage_crash_bound(false, 0, true, 900, 100), Some(900));
+    assert_eq!(store_ownership_stage_crash_bound(false, 0, true, (i64::MAX as u64) + 1, 100), None);
+    assert!(store_ownership_transition_allowed(0, 1));
+    assert!(!store_ownership_transition_allowed(3, 1));
+    assert!(store_runs_guards_restore_eligible(true, false, true, true, true));
+
+    // ── Part B1..B4: mcp (57..80) & secret_vault (81..86) ──
+    assert_eq!(engine_mcp_catalog_tool_place(b"capabilities_get", false), Some([0, 0]));
+    assert_eq!(engine_mcp_catalog_tool_place(b"team_delete", false), Some([3, 7]));
+    assert!(engine_mcp_catalog_is_always_load(b"tools_more"));
+    // Bug Fix #23: most == 0 returns 0 shown tools
+    assert_eq!(engine_mcp_catalog_program_split(10, true, 0), Some([0, 0, 0, 10]));
+    assert_eq!(engine_mcp_catalog_program_split(10, true, 5), Some([4, 1, 1, 6]));
+    assert_eq!(engine_mcp_catalog_first_sentence_end(b"First... Second."), Some(5));
+    assert_eq!(engine_mcp_catalog_caller_redaction_flags(2, false), 3);
+    assert_eq!(engine_mcp_catalog_caller_redaction_flags(1, true), 0);
+    assert!(engine_mcp_catalog_is_only_assistant_tool(b"projects_list"));
+    assert_eq!(engine_mcp_catalog_assistant_reach(b"backlog_get"), 1);
+    assert_eq!(engine_mcp_catalog_why_out_of_reach(0, b"team_complete_step"), 2);
+    assert_eq!(engine_mcp_catalog_why_out_of_reach(2, b"projects_list"), 1);
+
+    assert_eq!(engine_mcp_memory_dispatch_op(b"memory_save"), 3);
+    assert_eq!(engine_mcp_memory_read_access_gate(false, false, 0, 1, false, false), 1);
+    assert_eq!(engine_mcp_memory_read_access_gate(true, true, 4, 4, true, true), 3);
+    // Bug Fix #24: Inherit(0)/Off(1)/Read(3) fail closed; Ask(2)/Write(4) permit writes
+    assert_eq!(engine_mcp_memory_consent_mode(0, false, false), 4);
+    assert_eq!(engine_mcp_memory_consent_mode(1, false, false), 4);
+    assert_eq!(engine_mcp_memory_consent_mode(3, false, false), 4);
+    assert_eq!(engine_mcp_memory_consent_mode(2, true, true), 2);
+    assert_eq!(engine_mcp_memory_consent_mode(4, false, false), 0);
+    assert_eq!(engine_mcp_memory_validate_mode(b"move", true), 4);
+    // Bug Fix #25: move rejects restore/find/content/cue; restore rejects find/content/cue
+    assert_eq!(engine_mcp_memory_validate_save_args(4, false, false, false, true, true), 7);
+    assert_eq!(engine_mcp_memory_validate_save_args(4, false, true, false, true, false), 7);
+    assert_eq!(engine_mcp_memory_validate_save_args(1, false, true, false, false, true), 7);
+    assert_eq!(engine_mcp_memory_validate_save_args(1, false, false, false, false, true), 8);
+    assert_eq!(engine_mcp_memory_reconcile_cas(true, 9, true, true, true, 9), (0, 9));
+    assert_eq!(engine_mcp_memory_reconcile_cas(true, 9, true, false, false, 0), (1, 0));
+    assert!(engine_mcp_memory_saved_includes_version(1));
+    assert!(engine_mcp_memory_saved_includes_version(4));
+    assert!(!engine_mcp_memory_saved_includes_version(2));
+
+    assert_eq!(engine_mcp_knowledge_validate_show(b"deleted", 1), 1);
+    assert_eq!(engine_mcp_knowledge_withheld_kind(true, true), 1);
+    assert!(engine_mcp_knowledge_prompt_scope_allowed(1, true, true));
+    // Bug Fix #26: underflow-safe toolkit hidden count
+    assert_eq!(engine_mcp_knowledge_toolkit_hidden_count(5, 3), Some(2));
+    assert_eq!(engine_mcp_knowledge_toolkit_hidden_count(2, 5), None);
+    assert_eq!(engine_mcp_knowledge_lesson_note_kind(b"accepted", 2, false), (2, 1));
+    assert_eq!(engine_mcp_commands_dispatch_op(b"commands_run", true), 254);
+    assert_eq!(engine_mcp_commands_visible_run_allowed(true, false, false, false), 3);
+    assert_eq!(engine_mcp_commands_mutate_guard(true, true, 1, true, false, false), 4);
+    // Bug Fix #27: folder name rejects backslash, control, ..
+    assert!(engine_mcp_commands_validate_folder_name(b"Backend"));
+    assert!(!engine_mcp_commands_validate_folder_name(b"a\\b"));
+    assert!(!engine_mcp_commands_validate_folder_name(b".."));
+
+    // Bug Fix #28 & #29: vault_key_id & ARV3 envelope
+    assert!(engine_vault_validate_key_id(b"global::API_KEY"));
+    assert!(engine_vault_validate_key_id(b"module:demo:TOKEN"));
+    assert!(!engine_vault_validate_key_id(b"global::a:b"));
+    assert!(!engine_vault_validate_key_id(b"global:p1:API_KEY"));
+    assert!(!engine_vault_validate_key_id(b"module:sqlite:TOKEN"));
+    assert!(engine_vault_keychain_status_available(0, 3));
+    assert_eq!(engine_vault_keychain_item_found(-25300), 0);
+    assert_eq!(engine_vault_keychain_creation_error(-25299), 1);
+    assert!(engine_vault_cipher_is_current_envelope(
+        b"ARV3:00112233445566778899aabbccddeeff00112233445566778899aabb"
+    ));
+    assert!(!engine_vault_cipher_is_current_envelope(b"ARV3:short"));
+    assert_eq!(engine_vault_finish_change_action(false, 0, false, false), 0);
+
+    // ── Part B5..B8: state (87..95), notices (96..101), fixture (102..106), ops (107..112) ──
+    assert_eq!(engine_state_awake_for_work(true, 0), 3);
+    assert_eq!(engine_state_awake_for_work(false, 1), 2);
+    assert_eq!(engine_state_awake_for_work(false, 0), 1);
+    assert!(engine_state_is_local_window(0, true));
+    assert!(!engine_state_is_local_window(1, true));
+    assert_eq!(engine_state_grace_event_kind(true, 1, 0), 1);
+    assert_eq!(engine_state_grace_event_kind(true, 0, 1), 2);
+    assert_eq!(engine_state_grace_event_kind(true, 3, 1), 0);
+    // Bug Fix #30: usize::MAX refcount overflow guarded
+    assert_eq!(engine_state_sse_conn_refcount_step(usize::MAX, true), (3, 0));
+    assert_eq!(engine_state_journal_drop_actions(5, 5, 6), 3);
+    assert_eq!(engine_state_run_silence_threshold_ms(true), 60_000);
+    assert_eq!(engine_state_run_silence_threshold_ms(false), 900_000);
+    // Bug Fix #31: saturating silence ends_at_ms
+    assert_eq!(
+        engine_state_run_silence_check(u64::MAX - 15, u64::MAX, 10, true, 100),
+        (2, u64::MAX)
+    );
+    assert_eq!(engine_state_background_kind_to_process(2), 2);
+    assert_eq!(engine_state_background_title_span(b"  hello  "), Some([2, 7]));
+
+    // Bug Fix #32: backward clock rejected in Offer::is_open
+    assert!(engine_notice_offer_is_open(1_000, 60_999));
+    assert!(!engine_notice_offer_is_open(5_000, 4_999));
+    assert_eq!(engine_notice_select_channel(true, true, false, false, false), 2);
+    assert_eq!(engine_notice_event_project_mode(2), 2);
+    assert!(!engine_notice_scope_allowed(false, true, false, false, false, false, false, true, false, false, false));
+    assert_eq!(engine_notice_direct_rate_limit(true, 59_999), (1, 1));
+    assert_eq!(engine_notice_direct_eligibility(false, true, true, 3), 1);
+
+    // Bug Fixes #33 & #34: outside_fixture admit & release overflow guards
+    assert_eq!(engine_fixture_advance_generation(false, 0), Some(1));
+    assert_eq!(engine_fixture_advance_generation(false, u64::MAX), None);
+    assert!(engine_fixture_connect_allowed(true, false, false, true, true));
+    assert!(engine_fixture_approval_valid(true, true, true, true, 10, 20));
+    assert_eq!(engine_fixture_admit_step(true, 0, 0, 0, 0, true, true), (0, [0, 0, 0]));
+    assert_eq!(engine_fixture_admit_step(true, 1, 1, 0, 0, true, true), (4, [2, 0, 1]));
+    assert_eq!(engine_fixture_release_step(true, 0, u64::MAX, true, true, true, 10, 20, true, true, true), 1);
+    assert_eq!(engine_fixture_release_step(true, 2, 1, true, true, true, 10, 20, true, true, true), 0);
+
+    // ops launch / restore / receipt
+    assert_eq!(engine_ops_launch_can_start(true, 1, true), 1);
+    assert_eq!(engine_ops_launch_shell_end_map(0, false, 0), Some([3, 0, 0, 1]));
+    assert_eq!(engine_ops_launch_shell_end_map(3, true, 0), Some([1, 1, 0, 0]));
+    assert_eq!(engine_ops_launch_shell_end_map(4, true, 1), Some([2, 1, 1, 0]));
+    assert_eq!(engine_ops_restore_revalidate_gate(false, false, true, true, true, true, false, true, true, false, true), 7);
+    assert!(engine_ops_receipt_is_retryable_store_err(0));
+    assert!(!engine_ops_receipt_is_retryable_store_err(1));
+    assert!(engine_ops_receipt_is_retryable_store_err(2));
+    assert!(engine_ops_receipt_is_retryable_store_err(12));
+    assert!(!engine_ops_receipt_is_retryable_store_err(5));
+    assert_eq!(engine_ops_receipt_retry_step(true, 0, false), (1, [2, 50, 1]));
+    assert_eq!(engine_ops_receipt_retry_step(true, 4, false), (2, [3, 10_000, 4]));
+    assert_eq!(engine_ops_receipt_annotate_terminal(true, 99, false, true), 3);
 }

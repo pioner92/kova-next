@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 27;
+pub const EXPECTED_ABI_VERSION: u32 = 28;
 
 mod ffi {
     use std::ffi::c_char;
@@ -4704,6 +4704,120 @@ mod ffi {
         pub fn aq_bridge_engine_change_authorize_fenced(has_caller: bool, has_limits: bool, has_policy: bool, gate_tag: u8) -> bool;
         pub fn aq_bridge_engine_discovery_is_skip_dir(name: *const u8, name_len: usize) -> bool;
         pub fn aq_bridge_engine_worktree_scheduler_can_admit(active_count: usize, max_concurrency: usize, has_repo: bool, repo_is_busy: bool) -> bool;
+
+        // Batch Kova-25 (ABI v28): store (56) & engine (56)
+        pub fn aq_bridge_store_module_tx_validate_client_id(client_id: *const u8, client_id_len: usize) -> bool;
+        pub fn aq_bridge_store_module_tx_validate_draft_key(key: *const u8, key_len: usize) -> bool;
+        pub fn aq_bridge_store_module_tx_validate_draft_prefix(prefix: *const u8, prefix_len: usize) -> bool;
+        pub fn aq_bridge_store_module_tx_validate_channel_name(channel: *const u8, channel_len: usize, out_span: *mut usize, out_span_len: usize) -> bool;
+        pub fn aq_bridge_store_module_tx_validate_expiry_ms(has_expiry: bool, expires_at_ms: u64, now_ms: u64, max_ttl_ms: u64) -> u8;
+        pub fn aq_bridge_store_module_tx_validate_policy_wake_input(source_tag: u8, has_task_id: bool, channel: *const u8, channel_len: usize, source_id: *const u8, source_id_len: usize, out_spans: *mut usize, out_spans_len: usize) -> u8;
+        pub fn aq_bridge_store_module_tx_sanitize_policy_wake_label(from_tag: u8, has_steer_into: bool, out_sanitized: *mut u8, out_sanitized_len: usize) -> bool;
+        pub fn aq_bridge_store_module_tx_validate_relayed_actor(actor: *const u8, actor_len: usize, relayed_by: *const u8, relayed_by_len: usize, is_mail: bool) -> bool;
+        pub fn aq_bridge_store_module_tx_validate_relayed_decision_state(state_tag: u8, kind_tag: u8, has_action: bool, has_expected_rev: bool, expected_rev: u64, current_rev: u64) -> u8;
+        pub fn aq_bridge_store_module_tx_validate_standalone_usage(started_at_ms: u64, ended_at_ms: u64, t0: i64, t1: i64, t2: i64, t3: i64, t4: i64, has_cost: bool, cost_is_finite_nonneg: bool, pricing_tag: u8, is_partial: bool, out_flags: *mut u8, out_flags_len: usize) -> u8;
+        pub fn aq_bridge_store_module_mig_validate_module_id(id: *const u8, id_len: usize) -> bool;
+        pub fn aq_bridge_store_module_mig_validate_versions(versions: *const i64, versions_len: usize) -> u8;
+        pub fn aq_bridge_store_module_mig_check_downgrade(current_version: i64, max_compiled: i64) -> u8;
+        pub fn aq_bridge_store_module_mig_diff_entry_allowed(module_id: *const u8, module_id_len: usize, obj_type_tag: u8, name: *const u8, name_len: usize, tbl_name: *const u8, tbl_name_len: usize, is_removal: bool) -> bool;
+        pub fn aq_bridge_store_module_mig_core_fk_allowed(module_id: *const u8, module_id_len: usize, core_table: *const u8, core_table_len: usize, referenced_table: *const u8, referenced_table_len: usize) -> bool;
+        pub fn aq_bridge_store_module_mig_count_pending(versions: *const i64, versions_len: usize, current_version: i64, out_count: *mut usize, out_count_len: usize) -> u8;
+        pub fn aq_bridge_store_session_pref_is_uuid(id: *const u8, id_len: usize) -> bool;
+        pub fn aq_bridge_store_session_pref_auto_end_minutes_valid(minutes: u32) -> bool;
+        pub fn aq_bridge_store_session_pref_worker_eligible(agent_kind_tag: u8, is_archived: bool, has_project: bool, project_is_open: bool) -> bool;
+        pub fn aq_bridge_store_session_pref_validate_draft_pair(client_id: *const u8, client_id_len: usize, draft_key: *const u8, draft_key_len: usize) -> bool;
+        pub fn aq_bridge_store_session_pref_should_clear_pending(old_enabled: bool, new_enabled: bool, minutes: u32) -> u8;
+        pub fn aq_bridge_store_scoped_mem_validate_internal_id(bytes: *const u8, bytes_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_mem_agent_row_valid(kind: *const u8, kind_len: usize, scope_kind: *const u8, scope_kind_len: usize, archived_is_null: bool, occurrence: i64, id_matches_selected: bool) -> bool;
+        pub fn aq_bridge_store_scoped_mem_conv_row_valid(put_away_null: bool, parent_null: bool, lineage_null: bool, fork_session_null: bool, fork_place_null: bool, occurrence: i64, id_matches_selected: bool, project_matches: bool, agent_matches: bool) -> bool;
+        pub fn aq_bridge_store_scoped_vfs_classify_open_flags(flags: i32) -> u8;
+        pub fn aq_bridge_store_scoped_vfs_is_extra_pager(flags: i32, main_already_seen: bool) -> bool;
+        pub fn aq_bridge_store_scoped_vfs_next_serial(current: u64, out_next: *mut u64, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_scoped_vfs_io_methods_valid(is_main_db: bool, i_version: i32, has_shm_map: bool, has_required_v1: bool, has_shm_rest: bool, has_fetch: bool, has_unfetch: bool) -> bool;
+        pub fn aq_bridge_store_scoped_vfs_file_control_allowed(is_ordinary: bool, op: i32) -> bool;
+        pub fn aq_bridge_store_scoped_vfs_measure_check(warm_matches: bool, budget_ok: bool, identity_matches: bool, is_database: bool, moved_rc_ok: bool, moved_val: i32, size_rc_ok: bool, size: i64, path_size: i64, limit: i64) -> bool;
+        pub fn aq_bridge_store_agent_setup_effective_ask_user(is_archived: bool, base_ask_user: bool, setting_ask_user: bool, asks_nobody: bool) -> bool;
+        pub fn aq_bridge_store_agent_setup_effective_memory_mode(is_archived: bool, base_mode_tag: u8, setting_mode_tag: u8) -> u8;
+        pub fn aq_bridge_store_agent_setup_browser_if_readable(is_ok: bool, ok_val: bool, err_is_unreadable: bool) -> u8;
+        pub fn aq_bridge_store_agent_setup_new_work_dispatch(work_kind_tag: u8, executor_kind_tag: u8) -> u8;
+        pub fn aq_bridge_store_knowledge_validate_prompt_fields(title: *const u8, title_len: usize, content: *const u8, content_len: usize, has_secret: bool) -> u8;
+        pub fn aq_bridge_store_knowledge_validate_skill_fields(name: *const u8, name_len: usize, has_secret: bool) -> u8;
+        pub fn aq_bridge_store_knowledge_check_revision_match(has_seen: bool, seen: u64, current: u64) -> u8;
+        pub fn aq_bridge_store_knowledge_note_title_span(raw_title: *const u8, raw_title_len: usize, prev_chars: usize, out_span: *mut usize, out_span_len: usize) -> u8;
+        pub fn aq_bridge_store_knowledge_note_edit_guard(is_archived: bool, is_move: bool, has_title: bool, has_text: bool, is_partial: bool, has_seen: bool, seen: u64, current_version: u64, is_wiped: bool, is_agent: bool) -> u8;
+        pub fn aq_bridge_store_knowledge_note_delete_guard(is_agent: bool, is_archived: bool, seen: u64, current_version: u64) -> u8;
+        pub fn aq_bridge_store_knowledge_note_archive_timestamp(is_archived: bool, has_existing_at: bool, existing_at_ms: u64, now_ms: u64, out_ts: *mut u64, out_ts_len: usize) -> u8;
+        pub fn aq_bridge_store_knowledge_library_agent_secret_guard(has_secret: bool, is_restore: bool) -> u8;
+        pub fn aq_bridge_store_worktree_merge_result_outcome(kind_tag: u8, has_commit: bool) -> u8;
+        pub fn aq_bridge_store_worktree_can_merge_now(merge_state_tag: u8, agent_working: bool, in_setup: bool) -> bool;
+        pub fn aq_bridge_store_worktree_reserve_removal_allowed(wt_matches: bool, seq_matches: bool, state_tag: u8, agent_working: bool, command_running: bool, in_setup: bool, team_running: bool) -> bool;
+        pub fn aq_bridge_store_worktree_validate_ack(project_open: bool, has_task: bool, state_tag: u8, keep: bool, merge_state_tag: u8, agent_working: bool, command_running: bool, ticket_open: bool, in_setup: bool, setup_undecided: bool, team_running: bool, wt_matches: bool, result_available: bool) -> bool;
+        pub fn aq_bridge_store_worktree_ack_receipt_matches(is_owner_actor: bool, has_exec_id: bool, seq_matches: bool, provenance_is_ext_verified: bool, source_ref: *const u8, source_ref_len: usize, branch_name: *const u8, branch_name_len: usize, target_ref: *const u8, target_ref_len: usize, has_expected_target: bool, expected_target: *const u8, expected_target_len: usize, retarget: bool, repo_matches: bool, checkout_matches: bool) -> bool;
+        pub fn aq_bridge_store_worktree_setup_arm_cas_ok(wt_state_tag: u8, setup_state_tag: u8, ledger_corrupt: bool, gen_matches: bool, rev_matches: bool, has_attempt: bool, attempt_matches: bool, attempt_phase_tag: u8, attempt_cancelled: bool) -> bool;
+        pub fn aq_bridge_store_worktree_setup_settle_cas_ok(setup_state_tag: u8, has_expected_gen: bool, gen_matches: bool, has_expected_rev: bool, ledger_rev: u64, expected_rev: u64, has_expected_attempt: bool, attempt_matches: bool, has_failure: bool, is_engine_ended: bool, out_next_state: *mut u8, out_next_state_len: usize) -> bool;
+        pub fn aq_bridge_store_prepared_message_body_valid(text: *const u8, text_len: usize, file_count: usize) -> bool;
+        pub fn aq_bridge_store_prepared_can_send_due(has_last_turn_ahead: bool, is_edited: bool, has_send_at: bool, send_at_ms: u64, now_ms: u64, is_paused: bool) -> u8;
+        pub fn aq_bridge_store_prepared_reader_allowed(has_project: bool, from_eq_to: bool, reader_is_other: bool, reader_is_fork: bool, has_conversation: bool) -> u8;
+        pub fn aq_bridge_store_ownership_state_is_blocking(state_tag: u8, folder_scoped: bool) -> bool;
+        pub fn aq_bridge_store_ownership_stage_crash_bound(has_existing_bound: bool, existing_bound_ms: u64, has_last_alive: bool, last_alive_ms: u64, started_at_ms: u64, out_bound: *mut u64, out_bound_len: usize) -> bool;
+        pub fn aq_bridge_store_ownership_transition_allowed(current_state_tag: u8, target_state_tag: u8) -> bool;
+        pub fn aq_bridge_store_runs_guards_restore_eligible(cut_off: bool, has_stop_requested: bool, is_process_kind: bool, project_open_unpaused: bool, setting_restores_commands: bool) -> bool;
+        pub fn aq_bridge_engine_mcp_catalog_tool_place(name: *const u8, name_len: usize, is_needed_group: bool, out_place: *mut usize, out_place_len: usize) -> bool;
+        pub fn aq_bridge_engine_mcp_catalog_is_always_load(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_engine_mcp_catalog_program_split(total_tools: usize, has_most: bool, most: usize, out_plan: *mut usize, out_plan_len: usize) -> bool;
+        pub fn aq_bridge_engine_mcp_catalog_first_sentence_end(description: *const u8, description_len: usize, out_end: *mut usize, out_end_len: usize) -> bool;
+        pub fn aq_bridge_engine_mcp_catalog_caller_redaction_flags(agent_kind_tag: u8, has_agents_save: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_catalog_is_only_assistant_tool(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_engine_mcp_catalog_assistant_reach(name: *const u8, name_len: usize) -> u8;
+        pub fn aq_bridge_engine_mcp_catalog_why_out_of_reach(agent_kind_tag: u8, name: *const u8, name_len: usize) -> u8;
+        pub fn aq_bridge_engine_mcp_memory_dispatch_op(name: *const u8, name_len: usize) -> u8;
+        pub fn aq_bridge_engine_mcp_memory_read_access_gate(has_named_project: bool, has_kind: bool, kind_tag: u8, memory_mode_tag: u8, sees_assistant_notes: bool, project_memory_enabled: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_memory_consent_mode(memory_mode_tag: u8, touches_global: bool, is_assistant: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_memory_validate_mode(mode: *const u8, mode_len: usize, allow_move: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_memory_validate_save_args(mode_tag: u8, has_find: bool, has_content: bool, has_cue: bool, has_move_field: bool, has_restore_version: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_memory_reconcile_cas(has_rev: bool, rev_ver: u64, has_explicit_id: bool, ids_match: bool, has_explicit_ver: bool, explicit_ver: u64, out_ver: *mut u64, out_ver_len: usize) -> u8;
+        pub fn aq_bridge_engine_mcp_memory_saved_includes_version(mode_tag: u8) -> bool;
+        pub fn aq_bridge_engine_mcp_knowledge_validate_show(word: *const u8, word_len: usize, allowed_mask: u8) -> u8;
+        pub fn aq_bridge_engine_mcp_knowledge_withheld_kind(has_secret_shape: bool, has_hidden_value: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_knowledge_prompt_scope_allowed(scope_kind_tag: u8, caller_has_project: bool, project_ids_match: bool) -> bool;
+        pub fn aq_bridge_engine_mcp_knowledge_toolkit_hidden_count(total_skill_ids: usize, visible_included: usize, out_hidden: *mut usize, out_hidden_len: usize) -> bool;
+        pub fn aq_bridge_engine_mcp_knowledge_lesson_note_kind(state: *const u8, state_len: usize, counted: u64, all_found: bool, out_flags: *mut u8, out_flags_len: usize) -> u8;
+        pub fn aq_bridge_engine_mcp_commands_dispatch_op(name: *const u8, name_len: usize, is_restricted: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_commands_visible_run_allowed(project_matches: bool, has_command_id: bool, command_visible: bool, started_by_caller: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_commands_mutate_guard(can_write_commands: bool, command_visible: bool, scope_kind_tag: u8, existing_has_secret: bool, new_line_has_secret: bool, is_folder_move: bool) -> u8;
+        pub fn aq_bridge_engine_mcp_commands_validate_folder_name(name: *const u8, name_len: usize) -> bool;
+        pub fn aq_bridge_engine_vault_validate_key_id(key_id: *const u8, key_id_len: usize) -> bool;
+        pub fn aq_bridge_engine_vault_keychain_status_available(sec_status: i32, flags: u32) -> bool;
+        pub fn aq_bridge_engine_vault_keychain_item_found(sec_status: i32) -> u8;
+        pub fn aq_bridge_engine_vault_keychain_creation_error(sec_status: i32) -> u8;
+        pub fn aq_bridge_engine_vault_cipher_is_current_envelope(sealed: *const u8, sealed_len: usize) -> bool;
+        pub fn aq_bridge_engine_vault_finish_change_action(pending: bool, next_state_tag: u8, has_valid_command: bool, was_accepted: bool) -> u8;
+        pub fn aq_bridge_engine_state_awake_for_work(is_heard_at_work: bool, silent_turns: usize) -> u8;
+        pub fn aq_bridge_engine_state_is_local_window(origin_tag: u8, client_known: bool) -> bool;
+        pub fn aq_bridge_engine_state_grace_event_kind(changed: bool, prev_phase_tag: u8, next_phase_tag: u8) -> u8;
+        pub fn aq_bridge_engine_state_sse_conn_refcount_step(current_count: usize, is_connect: bool, out_next: *mut usize, out_next_len: usize) -> u8;
+        pub fn aq_bridge_engine_state_journal_drop_actions(raw_changes_before: u64, changes_before: u64, now_changes: u64) -> u8;
+        pub fn aq_bridge_engine_state_run_silence_threshold_ms(is_http_model: bool) -> u64;
+        pub fn aq_bridge_engine_state_run_silence_check(last_sign_ms: u64, now_ms: u64, may_be_silent_ms: u64, has_patience: bool, patience_ms: u64, out_ends: *mut u64, out_ends_len: usize) -> u8;
+        pub fn aq_bridge_engine_state_background_kind_to_process(bg_kind_tag: u8) -> u8;
+        pub fn aq_bridge_engine_state_background_title_span(raw_title: *const u8, raw_title_len: usize, out_span: *mut usize, out_span_len: usize) -> bool;
+        pub fn aq_bridge_engine_notice_offer_is_open(since_ms: u64, now_ms: u64) -> bool;
+        pub fn aq_bridge_engine_notice_select_channel(has_open_window: bool, has_known_listener: bool, app_rules_ok: bool, without_windows: bool, helper_available: bool) -> u8;
+        pub fn aq_bridge_engine_notice_event_project_mode(project_id_count: usize) -> u8;
+        pub fn aq_bridge_engine_notice_scope_allowed(scope_is_all: bool, is_raised_kind: bool, has_event_project: bool, event_project_allowed: bool, has_remembered: bool, remembered_nonempty: bool, remembered_all_allowed: bool, tag_is_bundled: bool, place_is_open_space: bool, has_place_project: bool, place_project_allowed: bool) -> bool;
+        pub fn aq_bridge_engine_notice_direct_rate_limit(has_last: bool, elapsed_ms: u64, out_retry_secs: *mut u64, out_retry_secs_len: usize) -> u8;
+        pub fn aq_bridge_engine_notice_direct_eligibility(rate_limited: bool, needs_you_enabled: bool, announces_now: bool, channel_tag: u8) -> u8;
+        pub fn aq_bridge_engine_fixture_advance_generation(retired: bool, generation: u64, out_next: *mut u64, out_next_len: usize) -> bool;
+        pub fn aq_bridge_engine_fixture_connect_allowed(peer_matches: bool, retired: bool, has_connection: bool, has_challenge: bool, challenge_matches: bool) -> bool;
+        pub fn aq_bridge_engine_fixture_approval_valid(connected: bool, expected_alive: bool, gen_matches: bool, occ_matches: bool, now_ms: u64, expires_ms: u64) -> bool;
+        pub fn aq_bridge_engine_fixture_admit_step(connected: bool, occurrence: u64, expected_next: u64, elapsed_since_rate_ms: u64, cur_rate: u32, request_valid: bool, has_active_grant: bool, out_next: *mut u64, out_next_len: usize) -> u8;
+        pub fn aq_bridge_engine_fixture_release_step(connected: bool, next_occ: u64, req_occ: u64, grant_ptr_eq: bool, grant_conn_eq: bool, peer_matches: bool, now_ms: u64, expires_ms: u64, has_screened_bytes: bool, frame_matches: bool, write_ok: bool) -> u8;
+        pub fn aq_bridge_engine_ops_launch_can_start(supervisor_closed: bool, scope_kind_tag: u8, project_matches: bool) -> u8;
+        pub fn aq_bridge_engine_ops_launch_shell_end_map(end_kind_tag: u8, has_exit_code: bool, exit_code: i32, out_outcome: *mut i64, out_outcome_len: usize) -> bool;
+        pub fn aq_bridge_engine_ops_restore_revalidate_gate(has_stop_intent: bool, ownership_blocked: bool, has_persisted_canon: bool, persisted_is_dir: bool, has_expected_key: bool, folder_key_matches: bool, has_task_id: bool, has_recorded_ws: bool, ws_matches: bool, within_root: bool, canon_matches: bool) -> u8;
+        pub fn aq_bridge_engine_ops_receipt_is_retryable_store_err(err_kind_tag: u8) -> bool;
+        pub fn aq_bridge_engine_ops_receipt_retry_step(retryable: bool, fast_idx: usize, is_stopping: bool, out_next: *mut u64, out_next_len: usize) -> u8;
+        pub fn aq_bridge_engine_ops_receipt_annotate_terminal(has_pending_receipt: bool, pending_status_tag: u8, is_ending: bool, run_is_active: bool) -> u8;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -18444,4 +18558,513 @@ pub fn engine_discovery_is_skip_dir(name: &[u8]) -> bool {
 
 pub fn engine_worktree_scheduler_can_admit(active_count: usize, max_concurrency: usize, has_repo: bool, repo_is_busy: bool) -> bool {
     unsafe { ffi::aq_bridge_engine_worktree_scheduler_can_admit(active_count, max_concurrency, has_repo, repo_is_busy) }
+}
+
+// ── Batch Kova-25 (ABI v28): store (56) & engine (56) ───────────────────────────────────────
+
+pub fn store_module_tx_validate_client_id(client_id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_module_tx_validate_client_id(client_id.as_ptr(), client_id.len()) }
+}
+
+pub fn store_module_tx_validate_draft_key(key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_module_tx_validate_draft_key(key.as_ptr(), key.len()) }
+}
+
+pub fn store_module_tx_validate_draft_prefix(prefix: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_module_tx_validate_draft_prefix(prefix.as_ptr(), prefix.len()) }
+}
+
+pub fn store_module_tx_validate_channel_name(channel: &[u8]) -> Option<[usize; 2]> {
+    let mut out_span = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_store_module_tx_validate_channel_name(channel.as_ptr(), channel.len(), out_span.as_mut_ptr(), out_span.len()) };
+    ok.then_some(out_span)
+}
+
+pub fn store_module_tx_validate_expiry_ms(has_expiry: bool, expires_at_ms: u64, now_ms: u64, max_ttl_ms: u64) -> u8 {
+    unsafe { ffi::aq_bridge_store_module_tx_validate_expiry_ms(has_expiry, expires_at_ms, now_ms, max_ttl_ms) }
+}
+
+pub fn store_module_tx_validate_policy_wake_input(source_tag: u8, has_task_id: bool, channel: &[u8], source_id: &[u8]) -> (u8, [usize; 4]) {
+    let mut out_spans = [0usize; 4];
+    let res = unsafe { ffi::aq_bridge_store_module_tx_validate_policy_wake_input(source_tag, has_task_id, channel.as_ptr(), channel.len(), source_id.as_ptr(), source_id.len(), out_spans.as_mut_ptr(), out_spans.len()) };
+    (res, out_spans)
+}
+
+pub fn store_module_tx_sanitize_policy_wake_label(from_tag: u8, has_steer_into: bool) -> Option<[u8; 2]> {
+    let mut out_sanitized = [0u8; 2];
+    let ok = unsafe { ffi::aq_bridge_store_module_tx_sanitize_policy_wake_label(from_tag, has_steer_into, out_sanitized.as_mut_ptr(), out_sanitized.len()) };
+    ok.then_some(out_sanitized)
+}
+
+pub fn store_module_tx_validate_relayed_actor(actor: &[u8], relayed_by: &[u8], is_mail: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_module_tx_validate_relayed_actor(actor.as_ptr(), actor.len(), relayed_by.as_ptr(), relayed_by.len(), is_mail) }
+}
+
+pub fn store_module_tx_validate_relayed_decision_state(state_tag: u8, kind_tag: u8, has_action: bool, has_expected_rev: bool, expected_rev: u64, current_rev: u64) -> u8 {
+    unsafe { ffi::aq_bridge_store_module_tx_validate_relayed_decision_state(state_tag, kind_tag, has_action, has_expected_rev, expected_rev, current_rev) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_module_tx_validate_standalone_usage(started_at_ms: u64, ended_at_ms: u64, t0: i64, t1: i64, t2: i64, t3: i64, t4: i64, has_cost: bool, cost_is_finite_nonneg: bool, pricing_tag: u8, is_partial: bool) -> (u8, [u8; 2]) {
+    let mut out_flags = [0u8; 2];
+    let res = unsafe { ffi::aq_bridge_store_module_tx_validate_standalone_usage(started_at_ms, ended_at_ms, t0, t1, t2, t3, t4, has_cost, cost_is_finite_nonneg, pricing_tag, is_partial, out_flags.as_mut_ptr(), out_flags.len()) };
+    (res, out_flags)
+}
+
+pub fn store_module_mig_validate_module_id(id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_module_mig_validate_module_id(id.as_ptr(), id.len()) }
+}
+
+pub fn store_module_mig_validate_versions(versions: &[i64]) -> u8 {
+    unsafe { ffi::aq_bridge_store_module_mig_validate_versions(versions.as_ptr(), versions.len()) }
+}
+
+pub fn store_module_mig_check_downgrade(current_version: i64, max_compiled: i64) -> u8 {
+    unsafe { ffi::aq_bridge_store_module_mig_check_downgrade(current_version, max_compiled) }
+}
+
+pub fn store_module_mig_diff_entry_allowed(module_id: &[u8], obj_type_tag: u8, name: &[u8], tbl_name: &[u8], is_removal: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_module_mig_diff_entry_allowed(module_id.as_ptr(), module_id.len(), obj_type_tag, name.as_ptr(), name.len(), tbl_name.as_ptr(), tbl_name.len(), is_removal) }
+}
+
+pub fn store_module_mig_core_fk_allowed(module_id: &[u8], core_table: &[u8], referenced_table: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_module_mig_core_fk_allowed(module_id.as_ptr(), module_id.len(), core_table.as_ptr(), core_table.len(), referenced_table.as_ptr(), referenced_table.len()) }
+}
+
+pub fn store_module_mig_count_pending(versions: &[i64], current_version: i64) -> (u8, usize) {
+    let mut out_count = [0usize; 1];
+    let res = unsafe { ffi::aq_bridge_store_module_mig_count_pending(versions.as_ptr(), versions.len(), current_version, out_count.as_mut_ptr(), out_count.len()) };
+    (res, out_count[0])
+}
+
+pub fn store_session_pref_is_uuid(id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_session_pref_is_uuid(id.as_ptr(), id.len()) }
+}
+
+pub fn store_session_pref_auto_end_minutes_valid(minutes: u32) -> bool {
+    unsafe { ffi::aq_bridge_store_session_pref_auto_end_minutes_valid(minutes) }
+}
+
+pub fn store_session_pref_worker_eligible(agent_kind_tag: u8, is_archived: bool, has_project: bool, project_is_open: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_session_pref_worker_eligible(agent_kind_tag, is_archived, has_project, project_is_open) }
+}
+
+pub fn store_session_pref_validate_draft_pair(client_id: &[u8], draft_key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_session_pref_validate_draft_pair(client_id.as_ptr(), client_id.len(), draft_key.as_ptr(), draft_key.len()) }
+}
+
+pub fn store_session_pref_should_clear_pending(old_enabled: bool, new_enabled: bool, minutes: u32) -> u8 {
+    unsafe { ffi::aq_bridge_store_session_pref_should_clear_pending(old_enabled, new_enabled, minutes) }
+}
+
+pub fn store_scoped_mem_validate_internal_id(bytes: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_mem_validate_internal_id(bytes.as_ptr(), bytes.len()) }
+}
+
+pub fn store_scoped_mem_agent_row_valid(kind: &[u8], scope_kind: &[u8], archived_is_null: bool, occurrence: i64, id_matches_selected: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_mem_agent_row_valid(kind.as_ptr(), kind.len(), scope_kind.as_ptr(), scope_kind.len(), archived_is_null, occurrence, id_matches_selected) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_scoped_mem_conv_row_valid(put_away_null: bool, parent_null: bool, lineage_null: bool, fork_session_null: bool, fork_place_null: bool, occurrence: i64, id_matches_selected: bool, project_matches: bool, agent_matches: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_mem_conv_row_valid(put_away_null, parent_null, lineage_null, fork_session_null, fork_place_null, occurrence, id_matches_selected, project_matches, agent_matches) }
+}
+
+pub fn store_scoped_vfs_classify_open_flags(flags: i32) -> u8 {
+    unsafe { ffi::aq_bridge_store_scoped_vfs_classify_open_flags(flags) }
+}
+
+pub fn store_scoped_vfs_is_extra_pager(flags: i32, main_already_seen: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_vfs_is_extra_pager(flags, main_already_seen) }
+}
+
+pub fn store_scoped_vfs_next_serial(current: u64) -> Option<u64> {
+    let mut out_next = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_store_scoped_vfs_next_serial(current, out_next.as_mut_ptr(), out_next.len()) };
+    ok.then_some(out_next[0])
+}
+
+pub fn store_scoped_vfs_io_methods_valid(is_main_db: bool, i_version: i32, has_shm_map: bool, has_required_v1: bool, has_shm_rest: bool, has_fetch: bool, has_unfetch: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_vfs_io_methods_valid(is_main_db, i_version, has_shm_map, has_required_v1, has_shm_rest, has_fetch, has_unfetch) }
+}
+
+pub fn store_scoped_vfs_file_control_allowed(is_ordinary: bool, op: i32) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_vfs_file_control_allowed(is_ordinary, op) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_scoped_vfs_measure_check(warm_matches: bool, budget_ok: bool, identity_matches: bool, is_database: bool, moved_rc_ok: bool, moved_val: i32, size_rc_ok: bool, size: i64, path_size: i64, limit: i64) -> bool {
+    unsafe { ffi::aq_bridge_store_scoped_vfs_measure_check(warm_matches, budget_ok, identity_matches, is_database, moved_rc_ok, moved_val, size_rc_ok, size, path_size, limit) }
+}
+
+pub fn store_agent_setup_effective_ask_user(is_archived: bool, base_ask_user: bool, setting_ask_user: bool, asks_nobody: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_agent_setup_effective_ask_user(is_archived, base_ask_user, setting_ask_user, asks_nobody) }
+}
+
+pub fn store_agent_setup_effective_memory_mode(is_archived: bool, base_mode_tag: u8, setting_mode_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_store_agent_setup_effective_memory_mode(is_archived, base_mode_tag, setting_mode_tag) }
+}
+
+pub fn store_agent_setup_browser_if_readable(is_ok: bool, ok_val: bool, err_is_unreadable: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_agent_setup_browser_if_readable(is_ok, ok_val, err_is_unreadable) }
+}
+
+pub fn store_agent_setup_new_work_dispatch(work_kind_tag: u8, executor_kind_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_store_agent_setup_new_work_dispatch(work_kind_tag, executor_kind_tag) }
+}
+
+pub fn store_knowledge_validate_prompt_fields(title: &[u8], content: &[u8], has_secret: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_knowledge_validate_prompt_fields(title.as_ptr(), title.len(), content.as_ptr(), content.len(), has_secret) }
+}
+
+pub fn store_knowledge_validate_skill_fields(name: &[u8], has_secret: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_knowledge_validate_skill_fields(name.as_ptr(), name.len(), has_secret) }
+}
+
+pub fn store_knowledge_check_revision_match(has_seen: bool, seen: u64, current: u64) -> u8 {
+    unsafe { ffi::aq_bridge_store_knowledge_check_revision_match(has_seen, seen, current) }
+}
+
+pub fn store_knowledge_note_title_span(raw_title: &[u8], prev_chars: usize) -> (u8, [usize; 2]) {
+    let mut out_span = [0usize; 2];
+    let res = unsafe { ffi::aq_bridge_store_knowledge_note_title_span(raw_title.as_ptr(), raw_title.len(), prev_chars, out_span.as_mut_ptr(), out_span.len()) };
+    (res, out_span)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_knowledge_note_edit_guard(is_archived: bool, is_move: bool, has_title: bool, has_text: bool, is_partial: bool, has_seen: bool, seen: u64, current_version: u64, is_wiped: bool, is_agent: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_knowledge_note_edit_guard(is_archived, is_move, has_title, has_text, is_partial, has_seen, seen, current_version, is_wiped, is_agent) }
+}
+
+pub fn store_knowledge_note_delete_guard(is_agent: bool, is_archived: bool, seen: u64, current_version: u64) -> u8 {
+    unsafe { ffi::aq_bridge_store_knowledge_note_delete_guard(is_agent, is_archived, seen, current_version) }
+}
+
+pub fn store_knowledge_note_archive_timestamp(is_archived: bool, has_existing_at: bool, existing_at_ms: u64, now_ms: u64) -> (u8, u64) {
+    let mut out_ts = [0u64; 1];
+    let res = unsafe { ffi::aq_bridge_store_knowledge_note_archive_timestamp(is_archived, has_existing_at, existing_at_ms, now_ms, out_ts.as_mut_ptr(), out_ts.len()) };
+    (res, out_ts[0])
+}
+
+pub fn store_knowledge_library_agent_secret_guard(has_secret: bool, is_restore: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_knowledge_library_agent_secret_guard(has_secret, is_restore) }
+}
+
+pub fn store_worktree_merge_result_outcome(kind_tag: u8, has_commit: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_worktree_merge_result_outcome(kind_tag, has_commit) }
+}
+
+pub fn store_worktree_can_merge_now(merge_state_tag: u8, agent_working: bool, in_setup: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_worktree_can_merge_now(merge_state_tag, agent_working, in_setup) }
+}
+
+pub fn store_worktree_reserve_removal_allowed(wt_matches: bool, seq_matches: bool, state_tag: u8, agent_working: bool, command_running: bool, in_setup: bool, team_running: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_worktree_reserve_removal_allowed(wt_matches, seq_matches, state_tag, agent_working, command_running, in_setup, team_running) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_worktree_validate_ack(project_open: bool, has_task: bool, state_tag: u8, keep: bool, merge_state_tag: u8, agent_working: bool, command_running: bool, ticket_open: bool, in_setup: bool, setup_undecided: bool, team_running: bool, wt_matches: bool, result_available: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_worktree_validate_ack(project_open, has_task, state_tag, keep, merge_state_tag, agent_working, command_running, ticket_open, in_setup, setup_undecided, team_running, wt_matches, result_available) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_worktree_ack_receipt_matches(is_owner_actor: bool, has_exec_id: bool, seq_matches: bool, provenance_is_ext_verified: bool, source_ref: &[u8], branch_name: &[u8], target_ref: &[u8], has_expected_target: bool, expected_target: &[u8], retarget: bool, repo_matches: bool, checkout_matches: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_worktree_ack_receipt_matches(is_owner_actor, has_exec_id, seq_matches, provenance_is_ext_verified, source_ref.as_ptr(), source_ref.len(), branch_name.as_ptr(), branch_name.len(), target_ref.as_ptr(), target_ref.len(), has_expected_target, expected_target.as_ptr(), expected_target.len(), retarget, repo_matches, checkout_matches) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_worktree_setup_arm_cas_ok(wt_state_tag: u8, setup_state_tag: u8, ledger_corrupt: bool, gen_matches: bool, rev_matches: bool, has_attempt: bool, attempt_matches: bool, attempt_phase_tag: u8, attempt_cancelled: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_worktree_setup_arm_cas_ok(wt_state_tag, setup_state_tag, ledger_corrupt, gen_matches, rev_matches, has_attempt, attempt_matches, attempt_phase_tag, attempt_cancelled) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_worktree_setup_settle_cas_ok(setup_state_tag: u8, has_expected_gen: bool, gen_matches: bool, has_expected_rev: bool, ledger_rev: u64, expected_rev: u64, has_expected_attempt: bool, attempt_matches: bool, has_failure: bool, is_engine_ended: bool) -> Option<u8> {
+    let mut out_next_state = [0u8; 1];
+    let ok = unsafe { ffi::aq_bridge_store_worktree_setup_settle_cas_ok(setup_state_tag, has_expected_gen, gen_matches, has_expected_rev, ledger_rev, expected_rev, has_expected_attempt, attempt_matches, has_failure, is_engine_ended, out_next_state.as_mut_ptr(), out_next_state.len()) };
+    ok.then_some(out_next_state[0])
+}
+
+pub fn store_prepared_message_body_valid(text: &[u8], file_count: usize) -> bool {
+    unsafe { ffi::aq_bridge_store_prepared_message_body_valid(text.as_ptr(), text.len(), file_count) }
+}
+
+pub fn store_prepared_can_send_due(has_last_turn_ahead: bool, is_edited: bool, has_send_at: bool, send_at_ms: u64, now_ms: u64, is_paused: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_prepared_can_send_due(has_last_turn_ahead, is_edited, has_send_at, send_at_ms, now_ms, is_paused) }
+}
+
+pub fn store_prepared_reader_allowed(has_project: bool, from_eq_to: bool, reader_is_other: bool, reader_is_fork: bool, has_conversation: bool) -> u8 {
+    unsafe { ffi::aq_bridge_store_prepared_reader_allowed(has_project, from_eq_to, reader_is_other, reader_is_fork, has_conversation) }
+}
+
+pub fn store_ownership_state_is_blocking(state_tag: u8, folder_scoped: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_ownership_state_is_blocking(state_tag, folder_scoped) }
+}
+
+pub fn store_ownership_stage_crash_bound(has_existing_bound: bool, existing_bound_ms: u64, has_last_alive: bool, last_alive_ms: u64, started_at_ms: u64) -> Option<u64> {
+    let mut out_bound = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_store_ownership_stage_crash_bound(has_existing_bound, existing_bound_ms, has_last_alive, last_alive_ms, started_at_ms, out_bound.as_mut_ptr(), out_bound.len()) };
+    ok.then_some(out_bound[0])
+}
+
+pub fn store_ownership_transition_allowed(current_state_tag: u8, target_state_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_store_ownership_transition_allowed(current_state_tag, target_state_tag) }
+}
+
+pub fn store_runs_guards_restore_eligible(cut_off: bool, has_stop_requested: bool, is_process_kind: bool, project_open_unpaused: bool, setting_restores_commands: bool) -> bool {
+    unsafe { ffi::aq_bridge_store_runs_guards_restore_eligible(cut_off, has_stop_requested, is_process_kind, project_open_unpaused, setting_restores_commands) }
+}
+
+pub fn engine_mcp_catalog_tool_place(name: &[u8], is_needed_group: bool) -> Option<[usize; 2]> {
+    let mut out_place = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_engine_mcp_catalog_tool_place(name.as_ptr(), name.len(), is_needed_group, out_place.as_mut_ptr(), out_place.len()) };
+    ok.then_some(out_place)
+}
+
+pub fn engine_mcp_catalog_is_always_load(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_mcp_catalog_is_always_load(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_mcp_catalog_program_split(total_tools: usize, has_most: bool, most: usize) -> Option<[usize; 4]> {
+    let mut out_plan = [0usize; 4];
+    let ok = unsafe { ffi::aq_bridge_engine_mcp_catalog_program_split(total_tools, has_most, most, out_plan.as_mut_ptr(), out_plan.len()) };
+    ok.then_some(out_plan)
+}
+
+pub fn engine_mcp_catalog_first_sentence_end(description: &[u8]) -> Option<usize> {
+    let mut out_end = [0usize; 1];
+    let ok = unsafe { ffi::aq_bridge_engine_mcp_catalog_first_sentence_end(description.as_ptr(), description.len(), out_end.as_mut_ptr(), out_end.len()) };
+    ok.then_some(out_end[0])
+}
+
+pub fn engine_mcp_catalog_caller_redaction_flags(agent_kind_tag: u8, has_agents_save: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_catalog_caller_redaction_flags(agent_kind_tag, has_agents_save) }
+}
+
+pub fn engine_mcp_catalog_is_only_assistant_tool(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_mcp_catalog_is_only_assistant_tool(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_mcp_catalog_assistant_reach(name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_catalog_assistant_reach(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_mcp_catalog_why_out_of_reach(agent_kind_tag: u8, name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_catalog_why_out_of_reach(agent_kind_tag, name.as_ptr(), name.len()) }
+}
+
+pub fn engine_mcp_memory_dispatch_op(name: &[u8]) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_memory_dispatch_op(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_mcp_memory_read_access_gate(has_named_project: bool, has_kind: bool, kind_tag: u8, memory_mode_tag: u8, sees_assistant_notes: bool, project_memory_enabled: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_memory_read_access_gate(has_named_project, has_kind, kind_tag, memory_mode_tag, sees_assistant_notes, project_memory_enabled) }
+}
+
+pub fn engine_mcp_memory_consent_mode(memory_mode_tag: u8, touches_global: bool, is_assistant: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_memory_consent_mode(memory_mode_tag, touches_global, is_assistant) }
+}
+
+pub fn engine_mcp_memory_validate_mode(mode: &[u8], allow_move: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_memory_validate_mode(mode.as_ptr(), mode.len(), allow_move) }
+}
+
+pub fn engine_mcp_memory_validate_save_args(mode_tag: u8, has_find: bool, has_content: bool, has_cue: bool, has_move_field: bool, has_restore_version: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_memory_validate_save_args(mode_tag, has_find, has_content, has_cue, has_move_field, has_restore_version) }
+}
+
+pub fn engine_mcp_memory_reconcile_cas(has_rev: bool, rev_ver: u64, has_explicit_id: bool, ids_match: bool, has_explicit_ver: bool, explicit_ver: u64) -> (u8, u64) {
+    let mut out_ver = [0u64; 1];
+    let res = unsafe { ffi::aq_bridge_engine_mcp_memory_reconcile_cas(has_rev, rev_ver, has_explicit_id, ids_match, has_explicit_ver, explicit_ver, out_ver.as_mut_ptr(), out_ver.len()) };
+    (res, out_ver[0])
+}
+
+pub fn engine_mcp_memory_saved_includes_version(mode_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_engine_mcp_memory_saved_includes_version(mode_tag) }
+}
+
+pub fn engine_mcp_knowledge_validate_show(word: &[u8], allowed_mask: u8) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_knowledge_validate_show(word.as_ptr(), word.len(), allowed_mask) }
+}
+
+pub fn engine_mcp_knowledge_withheld_kind(has_secret_shape: bool, has_hidden_value: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_knowledge_withheld_kind(has_secret_shape, has_hidden_value) }
+}
+
+pub fn engine_mcp_knowledge_prompt_scope_allowed(scope_kind_tag: u8, caller_has_project: bool, project_ids_match: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_mcp_knowledge_prompt_scope_allowed(scope_kind_tag, caller_has_project, project_ids_match) }
+}
+
+pub fn engine_mcp_knowledge_toolkit_hidden_count(total_skill_ids: usize, visible_included: usize) -> Option<usize> {
+    let mut out_hidden = [0usize; 1];
+    let ok = unsafe { ffi::aq_bridge_engine_mcp_knowledge_toolkit_hidden_count(total_skill_ids, visible_included, out_hidden.as_mut_ptr(), out_hidden.len()) };
+    ok.then_some(out_hidden[0])
+}
+
+pub fn engine_mcp_knowledge_lesson_note_kind(state: &[u8], counted: u64, all_found: bool) -> (u8, u8) {
+    let mut out_flags = [0u8; 1];
+    let res = unsafe { ffi::aq_bridge_engine_mcp_knowledge_lesson_note_kind(state.as_ptr(), state.len(), counted, all_found, out_flags.as_mut_ptr(), out_flags.len()) };
+    (res, out_flags[0])
+}
+
+pub fn engine_mcp_commands_dispatch_op(name: &[u8], is_restricted: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_commands_dispatch_op(name.as_ptr(), name.len(), is_restricted) }
+}
+
+pub fn engine_mcp_commands_visible_run_allowed(project_matches: bool, has_command_id: bool, command_visible: bool, started_by_caller: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_commands_visible_run_allowed(project_matches, has_command_id, command_visible, started_by_caller) }
+}
+
+pub fn engine_mcp_commands_mutate_guard(can_write_commands: bool, command_visible: bool, scope_kind_tag: u8, existing_has_secret: bool, new_line_has_secret: bool, is_folder_move: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_mcp_commands_mutate_guard(can_write_commands, command_visible, scope_kind_tag, existing_has_secret, new_line_has_secret, is_folder_move) }
+}
+
+pub fn engine_mcp_commands_validate_folder_name(name: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_mcp_commands_validate_folder_name(name.as_ptr(), name.len()) }
+}
+
+pub fn engine_vault_validate_key_id(key_id: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_validate_key_id(key_id.as_ptr(), key_id.len()) }
+}
+
+pub fn engine_vault_keychain_status_available(sec_status: i32, flags: u32) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_keychain_status_available(sec_status, flags) }
+}
+
+pub fn engine_vault_keychain_item_found(sec_status: i32) -> u8 {
+    unsafe { ffi::aq_bridge_engine_vault_keychain_item_found(sec_status) }
+}
+
+pub fn engine_vault_keychain_creation_error(sec_status: i32) -> u8 {
+    unsafe { ffi::aq_bridge_engine_vault_keychain_creation_error(sec_status) }
+}
+
+pub fn engine_vault_cipher_is_current_envelope(sealed: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_engine_vault_cipher_is_current_envelope(sealed.as_ptr(), sealed.len()) }
+}
+
+pub fn engine_vault_finish_change_action(pending: bool, next_state_tag: u8, has_valid_command: bool, was_accepted: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_vault_finish_change_action(pending, next_state_tag, has_valid_command, was_accepted) }
+}
+
+pub fn engine_state_awake_for_work(is_heard_at_work: bool, silent_turns: usize) -> u8 {
+    unsafe { ffi::aq_bridge_engine_state_awake_for_work(is_heard_at_work, silent_turns) }
+}
+
+pub fn engine_state_is_local_window(origin_tag: u8, client_known: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_state_is_local_window(origin_tag, client_known) }
+}
+
+pub fn engine_state_grace_event_kind(changed: bool, prev_phase_tag: u8, next_phase_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_engine_state_grace_event_kind(changed, prev_phase_tag, next_phase_tag) }
+}
+
+pub fn engine_state_sse_conn_refcount_step(current_count: usize, is_connect: bool) -> (u8, usize) {
+    let mut out_next = [0usize; 1];
+    let res = unsafe { ffi::aq_bridge_engine_state_sse_conn_refcount_step(current_count, is_connect, out_next.as_mut_ptr(), out_next.len()) };
+    (res, out_next[0])
+}
+
+pub fn engine_state_journal_drop_actions(raw_changes_before: u64, changes_before: u64, now_changes: u64) -> u8 {
+    unsafe { ffi::aq_bridge_engine_state_journal_drop_actions(raw_changes_before, changes_before, now_changes) }
+}
+
+pub fn engine_state_run_silence_threshold_ms(is_http_model: bool) -> u64 {
+    unsafe { ffi::aq_bridge_engine_state_run_silence_threshold_ms(is_http_model) }
+}
+
+pub fn engine_state_run_silence_check(last_sign_ms: u64, now_ms: u64, may_be_silent_ms: u64, has_patience: bool, patience_ms: u64) -> (u8, u64) {
+    let mut out_ends = [0u64; 1];
+    let res = unsafe { ffi::aq_bridge_engine_state_run_silence_check(last_sign_ms, now_ms, may_be_silent_ms, has_patience, patience_ms, out_ends.as_mut_ptr(), out_ends.len()) };
+    (res, out_ends[0])
+}
+
+pub fn engine_state_background_kind_to_process(bg_kind_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_engine_state_background_kind_to_process(bg_kind_tag) }
+}
+
+pub fn engine_state_background_title_span(raw_title: &[u8]) -> Option<[usize; 2]> {
+    let mut out_span = [0usize; 2];
+    let ok = unsafe { ffi::aq_bridge_engine_state_background_title_span(raw_title.as_ptr(), raw_title.len(), out_span.as_mut_ptr(), out_span.len()) };
+    ok.then_some(out_span)
+}
+
+pub fn engine_notice_offer_is_open(since_ms: u64, now_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_engine_notice_offer_is_open(since_ms, now_ms) }
+}
+
+pub fn engine_notice_select_channel(has_open_window: bool, has_known_listener: bool, app_rules_ok: bool, without_windows: bool, helper_available: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_notice_select_channel(has_open_window, has_known_listener, app_rules_ok, without_windows, helper_available) }
+}
+
+pub fn engine_notice_event_project_mode(project_id_count: usize) -> u8 {
+    unsafe { ffi::aq_bridge_engine_notice_event_project_mode(project_id_count) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn engine_notice_scope_allowed(scope_is_all: bool, is_raised_kind: bool, has_event_project: bool, event_project_allowed: bool, has_remembered: bool, remembered_nonempty: bool, remembered_all_allowed: bool, tag_is_bundled: bool, place_is_open_space: bool, has_place_project: bool, place_project_allowed: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_notice_scope_allowed(scope_is_all, is_raised_kind, has_event_project, event_project_allowed, has_remembered, remembered_nonempty, remembered_all_allowed, tag_is_bundled, place_is_open_space, has_place_project, place_project_allowed) }
+}
+
+pub fn engine_notice_direct_rate_limit(has_last: bool, elapsed_ms: u64) -> (u8, u64) {
+    let mut out_retry_secs = [0u64; 1];
+    let res = unsafe { ffi::aq_bridge_engine_notice_direct_rate_limit(has_last, elapsed_ms, out_retry_secs.as_mut_ptr(), out_retry_secs.len()) };
+    (res, out_retry_secs[0])
+}
+
+pub fn engine_notice_direct_eligibility(rate_limited: bool, needs_you_enabled: bool, announces_now: bool, channel_tag: u8) -> u8 {
+    unsafe { ffi::aq_bridge_engine_notice_direct_eligibility(rate_limited, needs_you_enabled, announces_now, channel_tag) }
+}
+
+pub fn engine_fixture_advance_generation(retired: bool, generation: u64) -> Option<u64> {
+    let mut out_next = [0u64; 1];
+    let ok = unsafe { ffi::aq_bridge_engine_fixture_advance_generation(retired, generation, out_next.as_mut_ptr(), out_next.len()) };
+    ok.then_some(out_next[0])
+}
+
+pub fn engine_fixture_connect_allowed(peer_matches: bool, retired: bool, has_connection: bool, has_challenge: bool, challenge_matches: bool) -> bool {
+    unsafe { ffi::aq_bridge_engine_fixture_connect_allowed(peer_matches, retired, has_connection, has_challenge, challenge_matches) }
+}
+
+pub fn engine_fixture_approval_valid(connected: bool, expected_alive: bool, gen_matches: bool, occ_matches: bool, now_ms: u64, expires_ms: u64) -> bool {
+    unsafe { ffi::aq_bridge_engine_fixture_approval_valid(connected, expected_alive, gen_matches, occ_matches, now_ms, expires_ms) }
+}
+
+pub fn engine_fixture_admit_step(connected: bool, occurrence: u64, expected_next: u64, elapsed_since_rate_ms: u64, cur_rate: u32, request_valid: bool, has_active_grant: bool) -> (u8, [u64; 3]) {
+    let mut out_next = [0u64; 3];
+    let res = unsafe { ffi::aq_bridge_engine_fixture_admit_step(connected, occurrence, expected_next, elapsed_since_rate_ms, cur_rate, request_valid, has_active_grant, out_next.as_mut_ptr(), out_next.len()) };
+    (res, out_next)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn engine_fixture_release_step(connected: bool, next_occ: u64, req_occ: u64, grant_ptr_eq: bool, grant_conn_eq: bool, peer_matches: bool, now_ms: u64, expires_ms: u64, has_screened_bytes: bool, frame_matches: bool, write_ok: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_fixture_release_step(connected, next_occ, req_occ, grant_ptr_eq, grant_conn_eq, peer_matches, now_ms, expires_ms, has_screened_bytes, frame_matches, write_ok) }
+}
+
+pub fn engine_ops_launch_can_start(supervisor_closed: bool, scope_kind_tag: u8, project_matches: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_ops_launch_can_start(supervisor_closed, scope_kind_tag, project_matches) }
+}
+
+pub fn engine_ops_launch_shell_end_map(end_kind_tag: u8, has_exit_code: bool, exit_code: i32) -> Option<[i64; 4]> {
+    let mut out_outcome = [0i64; 4];
+    let ok = unsafe { ffi::aq_bridge_engine_ops_launch_shell_end_map(end_kind_tag, has_exit_code, exit_code, out_outcome.as_mut_ptr(), out_outcome.len()) };
+    ok.then_some(out_outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn engine_ops_restore_revalidate_gate(has_stop_intent: bool, ownership_blocked: bool, has_persisted_canon: bool, persisted_is_dir: bool, has_expected_key: bool, folder_key_matches: bool, has_task_id: bool, has_recorded_ws: bool, ws_matches: bool, within_root: bool, canon_matches: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_ops_restore_revalidate_gate(has_stop_intent, ownership_blocked, has_persisted_canon, persisted_is_dir, has_expected_key, folder_key_matches, has_task_id, has_recorded_ws, ws_matches, within_root, canon_matches) }
+}
+
+pub fn engine_ops_receipt_is_retryable_store_err(err_kind_tag: u8) -> bool {
+    unsafe { ffi::aq_bridge_engine_ops_receipt_is_retryable_store_err(err_kind_tag) }
+}
+
+pub fn engine_ops_receipt_retry_step(retryable: bool, fast_idx: usize, is_stopping: bool) -> (u8, [u64; 3]) {
+    let mut out_next = [0u64; 3];
+    let res = unsafe { ffi::aq_bridge_engine_ops_receipt_retry_step(retryable, fast_idx, is_stopping, out_next.as_mut_ptr(), out_next.len()) };
+    (res, out_next)
+}
+
+pub fn engine_ops_receipt_annotate_terminal(has_pending_receipt: bool, pending_status_tag: u8, is_ending: bool, run_is_active: bool) -> u8 {
+    unsafe { ffi::aq_bridge_engine_ops_receipt_annotate_terminal(has_pending_receipt, pending_status_tag, is_ending, run_is_active) }
 }
