@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-pub const EXPECTED_ABI_VERSION: u32 = 28;
+pub const EXPECTED_ABI_VERSION: u32 = 29;
 
 mod ffi {
     use std::ffi::c_char;
@@ -4818,6 +4818,29 @@ mod ffi {
         pub fn aq_bridge_engine_ops_receipt_is_retryable_store_err(err_kind_tag: u8) -> bool;
         pub fn aq_bridge_engine_ops_receipt_retry_step(retryable: bool, fast_idx: usize, is_stopping: bool, out_next: *mut u64, out_next_len: usize) -> u8;
         pub fn aq_bridge_engine_ops_receipt_annotate_terminal(has_pending_receipt: bool, pending_status_tag: u8, is_ending: bool, run_is_active: bool) -> u8;
+
+        // Batch Kova-26 (ABI v29 — AQ bug-fix kernels #144..#148, 21 exports)
+        pub fn aq_bridge_runtime_provenance_key_valid(key: *const u8, key_len: usize) -> bool;
+        pub fn aq_bridge_runtime_provenance_token_valid(token: *const u8, token_len: usize) -> bool;
+        pub fn aq_bridge_runtime_environ_has_provenance_cookie(environ: *const u8, environ_len: usize, key: *const u8, key_len: usize, token: *const u8, token_len: usize) -> bool;
+        pub fn aq_bridge_runtime_process_cleanup_match(pid: i32, own_pid: i32, own_pgid: i32, own_sid: i32, proc_pgid: i32, proc_sid: i32, target_sid: i32, has_cookie_match: bool, has_proc_start: bool, proc_start_ms: u64, origin_start_ms: u64, max_end_ms: u64) -> u8;
+        pub fn aq_bridge_runtime_process_cleanup_can_signal_group(proc_pgid: i32, own_pid: i32, own_pgid: i32, own_sid: i32) -> bool;
+        pub fn aq_bridge_runtime_process_cleanup_settlement(remaining_same_session: usize, remaining_escaped: usize, scan_ok: bool) -> u8;
+        pub fn aq_bridge_store_team_cancel_ticket_transition(run_state_tag: u8, column_starts_work: bool, is_pending_col: bool, is_done_col: bool, has_pending_column: bool, has_todo_column: bool) -> u8;
+        pub fn aq_bridge_store_team_cancel_ticket_transition_seq(current_seq: u64, moved: bool, out_next: *mut u64, out_next_len: usize) -> bool;
+        pub fn aq_bridge_store_team_cancel_should_notify_interrupted(column_starts_work: bool, is_pending_col: bool, moved_out_of_starts_work: bool) -> bool;
+        pub fn aq_bridge_store_run_incident_last_wake_effective_state(wake_state_tag: u8, has_execution: bool, exec_state_tag: u8, cancelled_by_person: bool) -> u8;
+        pub fn aq_bridge_core_run_incident_can_deliver_v2(cond_tag: u8, deliveries: u32, seat_changed: bool, last_wake_state_tag: u8, acknowledged_by_coordinator: bool, has_last_settled: bool, last_settled_ms: u64, now_ms: u64) -> u8;
+        pub fn aq_bridge_engine_run_incident_silence_is_no_progress(now_ms: u64, last_sign_ms: u64, may_be_silent_ms: u64, has_active_tool_call: bool, active_tool_since_ms: u64, tool_patience_ms: u64) -> bool;
+        pub fn aq_bridge_store_run_incident_prompt_sanitize_label(raw: *const u8, raw_len: usize, max_bytes: usize, out_buf: *mut u8, out_buf_len: usize, out_len: *mut usize, out_len_len: usize) -> bool;
+        pub fn aq_bridge_store_run_incident_context_flags(has_agent_name: bool, has_ticket_number: bool, has_team_run_id: bool) -> u8;
+        pub fn aq_bridge_store_team_step_mail_is_superseded(letter_status_tag: u8, letter_created_ms: u64, letter_seq: u64, letter_recipient_eq_replier: bool, has_newer_reply_from_recipient: bool, newer_reply_created_ms: u64, newer_reply_seq: u64, newer_reply_heard: bool) -> bool;
+        pub fn aq_bridge_store_team_step_mail_first_blocker(letter_statuses: *const u8, letter_statuses_len: usize, letter_coming: *const u8, letter_coming_len: usize, letter_superseded: *const u8, letter_superseded_len: usize, out_index: *mut usize, out_index_len: usize) -> u8;
+        pub fn aq_bridge_store_team_step_mail_blocker_count(letter_statuses: *const u8, letter_statuses_len: usize, letter_coming: *const u8, letter_coming_len: usize, letter_superseded: *const u8, letter_superseded_len: usize, out_summary: *mut usize, out_summary_len: usize) -> u8;
+        pub fn aq_bridge_store_ephemeral_close_batch_limit(pending_candidates: usize, requested_limit: usize) -> usize;
+        pub fn aq_bridge_store_ephemeral_close_pass_budget_ms(requested_budget_ms: u64) -> u64;
+        pub fn aq_bridge_engine_trigger_tick_should_yield_store(processed_in_batch: usize, batch_limit: usize, elapsed_ms: u64, lock_budget_ms: u64) -> bool;
+        pub fn aq_bridge_engine_trigger_tick_next_pass_needed(fetched_count: usize, batch_limit: usize, total_passes: usize, max_passes_per_tick: usize) -> bool;
 
         pub fn aq_bridge_dot_u32_simd(
             a: *const u32,
@@ -19067,4 +19090,343 @@ pub fn engine_ops_receipt_retry_step(retryable: bool, fast_idx: usize, is_stoppi
 
 pub fn engine_ops_receipt_annotate_terminal(has_pending_receipt: bool, pending_status_tag: u8, is_ending: bool, run_is_active: bool) -> u8 {
     unsafe { ffi::aq_bridge_engine_ops_receipt_annotate_terminal(has_pending_receipt, pending_status_tag, is_ending, run_is_active) }
+}
+
+// ── Batch Kova-26 (ABI v29 — AQ bug-fix kernels #144..#148, 21 wrappers) ────────────────────
+
+pub fn runtime_provenance_key_valid(key: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_provenance_key_valid(key.as_ptr(), key.len()) }
+}
+
+pub fn runtime_provenance_token_valid(token: &[u8]) -> bool {
+    unsafe { ffi::aq_bridge_runtime_provenance_token_valid(token.as_ptr(), token.len()) }
+}
+
+pub fn runtime_environ_has_provenance_cookie(environ: &[u8], key: &[u8], token: &[u8]) -> bool {
+    unsafe {
+        ffi::aq_bridge_runtime_environ_has_provenance_cookie(
+            environ.as_ptr(),
+            environ.len(),
+            key.as_ptr(),
+            key.len(),
+            token.as_ptr(),
+            token.len(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn runtime_process_cleanup_match(
+    pid: i32,
+    own_pid: i32,
+    own_pgid: i32,
+    own_sid: i32,
+    proc_pgid: i32,
+    proc_sid: i32,
+    target_sid: i32,
+    has_cookie_match: bool,
+    has_proc_start: bool,
+    proc_start_ms: u64,
+    origin_start_ms: u64,
+    max_end_ms: u64,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_runtime_process_cleanup_match(
+            pid,
+            own_pid,
+            own_pgid,
+            own_sid,
+            proc_pgid,
+            proc_sid,
+            target_sid,
+            has_cookie_match,
+            has_proc_start,
+            proc_start_ms,
+            origin_start_ms,
+            max_end_ms,
+        )
+    }
+}
+
+pub fn runtime_process_cleanup_can_signal_group(
+    proc_pgid: i32,
+    own_pid: i32,
+    own_pgid: i32,
+    own_sid: i32,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_runtime_process_cleanup_can_signal_group(
+            proc_pgid, own_pid, own_pgid, own_sid,
+        )
+    }
+}
+
+pub fn runtime_process_cleanup_settlement(
+    remaining_same_session: usize,
+    remaining_escaped: usize,
+    scan_ok: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_runtime_process_cleanup_settlement(
+            remaining_same_session,
+            remaining_escaped,
+            scan_ok,
+        )
+    }
+}
+
+pub fn store_team_cancel_ticket_transition(
+    run_state_tag: u8,
+    column_starts_work: bool,
+    is_pending_col: bool,
+    is_done_col: bool,
+    has_pending_column: bool,
+    has_todo_column: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_store_team_cancel_ticket_transition(
+            run_state_tag,
+            column_starts_work,
+            is_pending_col,
+            is_done_col,
+            has_pending_column,
+            has_todo_column,
+        )
+    }
+}
+
+pub fn store_team_cancel_ticket_transition_seq(current_seq: u64, moved: bool) -> Option<u64> {
+    let mut out_next = [0u64; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_store_team_cancel_ticket_transition_seq(
+            current_seq,
+            moved,
+            out_next.as_mut_ptr(),
+            out_next.len(),
+        )
+    };
+    ok.then_some(out_next[0])
+}
+
+pub fn store_team_cancel_should_notify_interrupted(
+    column_starts_work: bool,
+    is_pending_col: bool,
+    moved_out_of_starts_work: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_store_team_cancel_should_notify_interrupted(
+            column_starts_work,
+            is_pending_col,
+            moved_out_of_starts_work,
+        )
+    }
+}
+
+pub fn store_run_incident_last_wake_effective_state(
+    wake_state_tag: u8,
+    has_execution: bool,
+    exec_state_tag: u8,
+    cancelled_by_person: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_store_run_incident_last_wake_effective_state(
+            wake_state_tag,
+            has_execution,
+            exec_state_tag,
+            cancelled_by_person,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn core_run_incident_can_deliver_v2(
+    cond_tag: u8,
+    deliveries: u32,
+    seat_changed: bool,
+    last_wake_state_tag: u8,
+    acknowledged_by_coordinator: bool,
+    has_last_settled: bool,
+    last_settled_ms: u64,
+    now_ms: u64,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_core_run_incident_can_deliver_v2(
+            cond_tag,
+            deliveries,
+            seat_changed,
+            last_wake_state_tag,
+            acknowledged_by_coordinator,
+            has_last_settled,
+            last_settled_ms,
+            now_ms,
+        )
+    }
+}
+
+pub fn engine_run_incident_silence_is_no_progress(
+    now_ms: u64,
+    last_sign_ms: u64,
+    may_be_silent_ms: u64,
+    has_active_tool_call: bool,
+    active_tool_since_ms: u64,
+    tool_patience_ms: u64,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_engine_run_incident_silence_is_no_progress(
+            now_ms,
+            last_sign_ms,
+            may_be_silent_ms,
+            has_active_tool_call,
+            active_tool_since_ms,
+            tool_patience_ms,
+        )
+    }
+}
+
+pub fn store_run_incident_prompt_sanitize_label(raw: &[u8], max_bytes: usize) -> Option<String> {
+    let cap = max_bytes.min(raw.len());
+    let mut out_buf = vec![0u8; cap];
+    let mut out_len = [0usize; 1];
+    let ok = unsafe {
+        ffi::aq_bridge_store_run_incident_prompt_sanitize_label(
+            raw.as_ptr(),
+            raw.len(),
+            max_bytes,
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            out_len.as_mut_ptr(),
+            out_len.len(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    out_buf.truncate(out_len[0]);
+    String::from_utf8(out_buf).ok()
+}
+
+pub fn store_run_incident_context_flags(
+    has_agent_name: bool,
+    has_ticket_number: bool,
+    has_team_run_id: bool,
+) -> u8 {
+    unsafe {
+        ffi::aq_bridge_store_run_incident_context_flags(
+            has_agent_name,
+            has_ticket_number,
+            has_team_run_id,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn store_team_step_mail_is_superseded(
+    letter_status_tag: u8,
+    letter_created_ms: u64,
+    letter_seq: u64,
+    letter_recipient_eq_replier: bool,
+    has_newer_reply_from_recipient: bool,
+    newer_reply_created_ms: u64,
+    newer_reply_seq: u64,
+    newer_reply_heard: bool,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_store_team_step_mail_is_superseded(
+            letter_status_tag,
+            letter_created_ms,
+            letter_seq,
+            letter_recipient_eq_replier,
+            has_newer_reply_from_recipient,
+            newer_reply_created_ms,
+            newer_reply_seq,
+            newer_reply_heard,
+        )
+    }
+}
+
+pub fn store_team_step_mail_first_blocker(
+    letter_statuses: &[u8],
+    letter_coming: &[u8],
+    letter_superseded: &[u8],
+) -> (u8, usize) {
+    let mut out_index = [0usize; 1];
+    let status = unsafe {
+        ffi::aq_bridge_store_team_step_mail_first_blocker(
+            letter_statuses.as_ptr(),
+            letter_statuses.len(),
+            letter_coming.as_ptr(),
+            letter_coming.len(),
+            letter_superseded.as_ptr(),
+            letter_superseded.len(),
+            out_index.as_mut_ptr(),
+            out_index.len(),
+        )
+    };
+    (status, out_index[0])
+}
+
+pub fn store_team_step_mail_blocker_count(
+    letter_statuses: &[u8],
+    letter_coming: &[u8],
+    letter_superseded: &[u8],
+) -> (u8, [usize; 2]) {
+    let mut out_summary = [0usize; 2];
+    let status = unsafe {
+        ffi::aq_bridge_store_team_step_mail_blocker_count(
+            letter_statuses.as_ptr(),
+            letter_statuses.len(),
+            letter_coming.as_ptr(),
+            letter_coming.len(),
+            letter_superseded.as_ptr(),
+            letter_superseded.len(),
+            out_summary.as_mut_ptr(),
+            out_summary.len(),
+        )
+    };
+    (status, out_summary)
+}
+
+pub fn store_ephemeral_close_batch_limit(
+    pending_candidates: usize,
+    requested_limit: usize,
+) -> usize {
+    unsafe {
+        ffi::aq_bridge_store_ephemeral_close_batch_limit(pending_candidates, requested_limit)
+    }
+}
+
+pub fn store_ephemeral_close_pass_budget_ms(requested_budget_ms: u64) -> u64 {
+    unsafe { ffi::aq_bridge_store_ephemeral_close_pass_budget_ms(requested_budget_ms) }
+}
+
+pub fn engine_trigger_tick_should_yield_store(
+    processed_in_batch: usize,
+    batch_limit: usize,
+    elapsed_ms: u64,
+    lock_budget_ms: u64,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_engine_trigger_tick_should_yield_store(
+            processed_in_batch,
+            batch_limit,
+            elapsed_ms,
+            lock_budget_ms,
+        )
+    }
+}
+
+pub fn engine_trigger_tick_next_pass_needed(
+    fetched_count: usize,
+    batch_limit: usize,
+    total_passes: usize,
+    max_passes_per_tick: usize,
+) -> bool {
+    unsafe {
+        ffi::aq_bridge_engine_trigger_tick_next_pass_needed(
+            fetched_count,
+            batch_limit,
+            total_passes,
+            max_passes_per_tick,
+        )
+    }
 }

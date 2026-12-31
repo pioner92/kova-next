@@ -1,0 +1,872 @@
+import std::testing
+
+// ── Ticket #144: provenance cookie + setsid orphan cleanup ──────────────────────────────────
+
+test "batch26 #144 provenance key and token validators" {
+    // Valid keys
+    testing::expect(runtime_provenance_key_valid("AQ_EXEC_TOKEN".bytes()))
+    testing::expect(runtime_provenance_key_valid("_a1".bytes()))
+    testing::expect(runtime_provenance_key_valid("A".bytes()))
+    // Invalid keys: empty, digit start, '=', NUL, space, dash, >64
+    testing::expect(!runtime_provenance_key_valid("".bytes()))
+    testing::expect(!runtime_provenance_key_valid("1ABC".bytes()))
+    testing::expect(!runtime_provenance_key_valid("AQ=TOKEN".bytes()))
+    testing::expect(!runtime_provenance_key_valid("AQ-TOKEN".bytes()))
+    testing::expect(!runtime_provenance_key_valid("AQ TOKEN".bytes()))
+    let nul_key: [4]u8 = [65, 81, 0, 88]
+    testing::expect(!runtime_provenance_key_valid(nul_key[0..]))
+    testing::expect(
+        runtime_provenance_key_valid(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".bytes(),
+        ),
+    )
+    testing::expect(
+        !runtime_provenance_key_valid(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".bytes(),
+        ),
+    )
+
+    // Valid tokens: 16..=64 of [A-Za-z0-9_-]
+    testing::expect(runtime_provenance_token_valid("0123456789abcdef".bytes()))
+    testing::expect(runtime_provenance_token_valid("AQ_exec-Token_9876543210-AZaz".bytes()))
+    testing::expect(
+        runtime_provenance_token_valid(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".bytes(),
+        ),
+    )
+    // Invalid tokens: <16, >64, '=', NUL, whitespace, newline, dot
+    testing::expect(!runtime_provenance_token_valid("0123456789abcde".bytes()))
+    testing::expect(
+        !runtime_provenance_token_valid(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0".bytes(),
+        ),
+    )
+    testing::expect(!runtime_provenance_token_valid("012345678=abcdef".bytes()))
+    testing::expect(!runtime_provenance_token_valid("012345678 abcdef".bytes()))
+    testing::expect(!runtime_provenance_token_valid("012345678\nabcdef".bytes()))
+    testing::expect(!runtime_provenance_token_valid("012345678.abcdef".bytes()))
+    let nul_tok: [16]u8 = [48, 49, 50, 51, 52, 53, 54, 55, 0, 57, 97, 98, 99, 100, 101, 102]
+    testing::expect(!runtime_provenance_token_valid(nul_tok[0..]))
+}
+
+test "batch26 #144 environ provenance cookie scanner exact match" {
+    let key: []u8 = "AQ_EXEC_TOKEN"
+    let tok: []u8 = "abcdef0123456789"
+
+    // Exact match without trailing NUL
+    testing::expect(
+        runtime_environ_has_provenance_cookie("AQ_EXEC_TOKEN=abcdef0123456789".bytes(), key, tok),
+    )
+    // Exact match between NUL delimiters and empty segments
+    let env_mid: [47]u8 = [
+        0,
+        80,
+        65,
+        84,
+        72,
+        61,
+        47,
+        98,
+        105,
+        110,
+        0,
+        0,
+        65,
+        81,
+        95,
+        69,
+        88,
+        69,
+        67,
+        95,
+        84,
+        79,
+        75,
+        69,
+        78,
+        61,
+        97,
+        98,
+        99,
+        100,
+        101,
+        102,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        0,
+        88,
+        61,
+        49,
+        0,
+    ]
+    testing::expect(runtime_environ_has_provenance_cookie(env_mid[0..], key, tok))
+
+    // Reject substring / prefix / suffix mismatches on key or token
+    testing::expect(
+        !runtime_environ_has_provenance_cookie(
+            "MY_AQ_EXEC_TOKEN=abcdef0123456789".bytes(),
+            key,
+            tok,
+        ),
+    )
+    testing::expect(
+        !runtime_environ_has_provenance_cookie(
+            "AQ_EXEC_TOKEN_2=abcdef0123456789".bytes(),
+            key,
+            tok,
+        ),
+    )
+    testing::expect(
+        !runtime_environ_has_provenance_cookie(
+            "AQ_EXEC_TOKEN=abcdef0123456789extra".bytes(),
+            key,
+            tok,
+        ),
+    )
+    testing::expect(
+        !runtime_environ_has_provenance_cookie(
+            "OTHER=AQ_EXEC_TOKEN=abcdef0123456789".bytes(),
+            key,
+            tok,
+        ),
+    )
+    // Reject invalid key or token (fail closed)
+    testing::expect(
+        !runtime_environ_has_provenance_cookie("AQ_EXEC_TOKEN=short".bytes(), key, "short".bytes()),
+    )
+    testing::expect(
+        !runtime_environ_has_provenance_cookie("A=B=abcdef0123456789".bytes(), "A=B".bytes(), tok),
+    )
+}
+
+test "batch26 #144 process cleanup zero-bystander match, signal group, settlement" {
+    // Same-session owned child within start window
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            100,
+            100,
+            500,
+            400,
+            400,
+            false,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 1,
+    )
+    // Escaped setsid grandchild in a different session with cookie within start window
+    testing::expect(
+        runtime_process_cleanup_match(
+            600,
+            100,
+            100,
+            100,
+            600,
+            600,
+            400,
+            true,
+            true,
+            105000,
+            100000,
+            110000,
+        )
+        == 2,
+    )
+    // Bystander in different session without cookie -> Skip
+    testing::expect(
+        runtime_process_cleanup_match(
+            601,
+            100,
+            100,
+            100,
+            601,
+            601,
+            400,
+            false,
+            true,
+            105000,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    // Self / init / own_pgid / own_sid -> ALWAYS Skip even with cookie
+    testing::expect(
+        runtime_process_cleanup_match(
+            1,
+            100,
+            100,
+            100,
+            400,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            100,
+            100,
+            101,
+            102,
+            400,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            101,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            500,
+            102,
+            102,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    // Missing process start time -> fail closed
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            100,
+            100,
+            500,
+            400,
+            400,
+            true,
+            false,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    // Recycled PID outside [origin - 10s, max(origin, max_end) + 60s] -> Skip
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            100,
+            100,
+            500,
+            400,
+            400,
+            true,
+            true,
+            89999,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            100,
+            100,
+            500,
+            400,
+            400,
+            true,
+            true,
+            170001,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    // Exact boundary inclusivity
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            100,
+            100,
+            500,
+            400,
+            400,
+            false,
+            true,
+            90000,
+            100000,
+            110000,
+        )
+        == 1,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            100,
+            100,
+            500,
+            400,
+            400,
+            false,
+            true,
+            170000,
+            100000,
+            110000,
+        )
+        == 1,
+    )
+    // Invalid target_sid never returns 1, but valid cookie still returns 2
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            500,
+            500,
+            1,
+            true,
+            true,
+            100000,
+            100000,
+            110000,
+        )
+        == 2,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            500,
+            500,
+            102,
+            false,
+            true,
+            100000,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+
+    // Invalid own_pid / own_pgid / own_sid (<= 0 syscall error sentinels) -> ALWAYS Skip
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            0,
+            101,
+            102,
+            500,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            -1,
+            102,
+            500,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            -1,
+            500,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    // Asymmetric self overlap: proc_pgid == own_pid / own_sid, proc_sid == own_pid / own_pgid
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            100,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            102,
+            400,
+            400,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            500,
+            100,
+            100,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+    testing::expect(
+        runtime_process_cleanup_match(
+            500,
+            100,
+            101,
+            102,
+            500,
+            101,
+            101,
+            true,
+            true,
+            100500,
+            100000,
+            110000,
+        )
+        == 0,
+    )
+
+    // Signal group guard (including own_* <= 0 fail-closed)
+    testing::expect(runtime_process_cleanup_can_signal_group(500, 100, 101, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(500, 0, 101, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(500, 100, -1, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(500, 100, 101, -1))
+    testing::expect(!runtime_process_cleanup_can_signal_group(0, 100, 101, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(1, 100, 101, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(-5, 100, 101, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(100, 100, 101, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(101, 100, 101, 102))
+    testing::expect(!runtime_process_cleanup_can_signal_group(102, 100, 101, 102))
+
+    // Fail-closed settlement
+    testing::expect(runtime_process_cleanup_settlement(0, 0, true) == 0)
+    testing::expect(runtime_process_cleanup_settlement(0, 0, false) == 1)
+    testing::expect(runtime_process_cleanup_settlement(2, 1, false) == 1)
+    testing::expect(runtime_process_cleanup_settlement(1, 0, true) == 2)
+    testing::expect(runtime_process_cleanup_settlement(0, 1, true) == 2)
+}
+
+// ── Ticket #145: team_cancel_run ticket transition & notification ─────────────────────────────
+
+test "batch26 #145 team cancel ticket transition, seq, and notification" {
+    // Parity check with canonical TeamRunState.Cancelled (5)
+    testing::expect(TeamRunState.Cancelled.is_terminal())
+    // Cancelled + starts_work -> MoveToPending (1), else MoveToTodo (2), else KeepColumn (0)
+    testing::expect(store_team_cancel_ticket_transition(5, true, false, false, true, true) == 1)
+    testing::expect(store_team_cancel_ticket_transition(5, true, false, false, false, true) == 2)
+    testing::expect(store_team_cancel_ticket_transition(5, true, false, false, false, false) == 0)
+    // Never moves non-Cancelled states
+    testing::expect(store_team_cancel_ticket_transition(0, true, false, false, true, true) == 0)
+    testing::expect(store_team_cancel_ticket_transition(3, true, false, false, true, true) == 0)
+    testing::expect(store_team_cancel_ticket_transition(4, true, false, false, true, true) == 0)
+    testing::expect(store_team_cancel_ticket_transition(6, true, false, false, true, true) == 0)
+    // Never moves Done, Pending, or non-starts_work (Todo/InReview)
+    testing::expect(store_team_cancel_ticket_transition(5, false, false, false, true, true) == 0)
+    testing::expect(store_team_cancel_ticket_transition(5, true, true, false, true, true) == 0)
+    testing::expect(store_team_cancel_ticket_transition(5, true, false, true, true, true) == 0)
+
+    // Checked transition_seq
+    var out_seq: [1]u64 = [99]
+    testing::expect(store_team_cancel_ticket_transition_seq(41, true, mut out_seq[0..]))
+    testing::expect(out_seq[0] == 42)
+    testing::expect(store_team_cancel_ticket_transition_seq(42, false, mut out_seq[0..]))
+    testing::expect(out_seq[0] == 42)
+    // Overflow at i64::MAX (SQLite INTEGER ceiling) leaves out_seq untouched
+    out_seq[0] = 77
+    testing::expect(
+        !store_team_cancel_ticket_transition_seq(9223372036854775807, true, mut out_seq[0..]),
+    )
+    testing::expect(out_seq[0] == 77)
+    testing::expect(
+        !store_team_cancel_ticket_transition_seq(9223372036854775808, false, mut out_seq[0..]),
+    )
+    testing::expect(out_seq[0] == 77)
+    testing::expect(
+        !store_team_cancel_ticket_transition_seq(18446744073709551615, true, mut out_seq[0..]),
+    )
+    testing::expect(out_seq[0] == 77)
+    // Unmoved at i64::MAX succeeds; moved at i64::MAX - 1 reaches i64::MAX
+    testing::expect(
+        store_team_cancel_ticket_transition_seq(9223372036854775807, false, mut out_seq[0..]),
+    )
+    testing::expect(out_seq[0] == 9223372036854775807)
+    testing::expect(
+        store_team_cancel_ticket_transition_seq(9223372036854775806, true, mut out_seq[0..]),
+    )
+    testing::expect(out_seq[0] == 9223372036854775807)
+    // Empty out buffer fails closed
+    var empty_seq: [0]u64 = []
+    testing::expect(!store_team_cancel_ticket_transition_seq(1, true, mut empty_seq[0..]))
+
+    // Interrupted notification preserved across transition
+    testing::expect(store_team_cancel_should_notify_interrupted(true, false, false))
+    testing::expect(store_team_cancel_should_notify_interrupted(false, true, false))
+    testing::expect(store_team_cancel_should_notify_interrupted(false, false, true))
+    testing::expect(!store_team_cancel_should_notify_interrupted(false, false, false))
+}
+
+// ── Ticket #146: run_incident anti-spam, silence, prompt sanitizer, context flags ───────────
+
+test "batch26 #146 run incident delivery v2 anti-spam and effective wake state" {
+    // Parity with batch14 canonical constants
+    testing::expect(!run_incident_is_open(INCIDENT_CONDITION_RECOVERED))
+    testing::expect(INCIDENT_CONDITION_RECOVERED == 8)
+    testing::expect(INCIDENT_DELIVERIES_PER_SEAT == 3)
+    testing::expect(INCIDENT_REDELIVERY_MS == 300000)
+
+    // Effective wake state projection
+    testing::expect(store_run_incident_last_wake_effective_state(0, false, 0, false) == 0)
+    testing::expect(store_run_incident_last_wake_effective_state(1, true, 1, false) == 1)
+    testing::expect(store_run_incident_last_wake_effective_state(1, true, 2, false) == 1)
+    testing::expect(store_run_incident_last_wake_effective_state(1, false, 0, false) == 1)
+    testing::expect(store_run_incident_last_wake_effective_state(1, true, 3, false) == 2)
+    testing::expect(store_run_incident_last_wake_effective_state(1, true, 4, false) == 3)
+    testing::expect(store_run_incident_last_wake_effective_state(1, true, 5, false) == 3)
+    testing::expect(store_run_incident_last_wake_effective_state(1, true, 6, false) == 3)
+    testing::expect(store_run_incident_last_wake_effective_state(2, false, 0, true) == 2)
+    // Person-cancelled unconditionally yields Cancelled (2), suppressing retries even on Failed/Claimed
+    testing::expect(store_run_incident_last_wake_effective_state(3, false, 0, true) == 2)
+    testing::expect(store_run_incident_last_wake_effective_state(1, true, 4, true) == 2)
+    testing::expect(store_run_incident_last_wake_effective_state(0, false, 0, true) == 2)
+    testing::expect(store_run_incident_last_wake_effective_state(3, false, 0, false) == 3)
+    testing::expect(store_run_incident_last_wake_effective_state(255, false, 0, false) == 255)
+    testing::expect(store_run_incident_last_wake_effective_state(99, false, 0, false) == 2)
+
+    // Initial delivery when open, deliveries=0, no prior wake (255)
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 0, false, 255, false, false, 0, 1000000) == 1,
+    )
+    // Recovered (8) or invalid (>8) NEVER delivers (even on seat change)
+    testing::expect(
+        core_run_incident_can_deliver_v2(8, 0, false, 255, false, false, 0, 1000000) == 0,
+    )
+    testing::expect(
+        core_run_incident_can_deliver_v2(8, 0, true, 255, false, false, 0, 1000000) == 0,
+    )
+    testing::expect(
+        core_run_incident_can_deliver_v2(9, 0, true, 255, false, false, 0, 1000000) == 0,
+    )
+    // Anti-spam: Queued (0), Claimed/Completed (1), Cancelled (2), or acknowledged -> Skip (0)
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 1, false, 0, false, true, 1000, 9999999) == 0,
+    )
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 1, false, 1, false, true, 1000, 9999999) == 0,
+    )
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 1, false, 2, false, true, 1000, 9999999) == 0,
+    )
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 1, false, 3, true, true, 1000, 9999999) == 0,
+    )
+    // Redeliver Failed wake (3) ONLY after >= 300_000 ms and deliveries in 1..3
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 1, false, 3, false, true, 1000, 300999) == 0,
+    )
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 1, false, 3, false, true, 1000, 301000) == 3,
+    )
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 2, false, 3, false, true, 1000, 301000) == 3,
+    )
+    // Budget exhausted at deliveries == 3
+    testing::expect(
+        core_run_incident_can_deliver_v2(1, 3, false, 3, false, true, 1000, 9999999) == 0,
+    )
+    // Backward clock or missing settled time fails closed
+    testing::expect(core_run_incident_can_deliver_v2(1, 1, false, 3, false, true, 5000, 4999) == 0)
+    testing::expect(core_run_incident_can_deliver_v2(1, 1, false, 3, false, false, 0, 9999999) == 0)
+    // Fresh seat handover resets budget and returns 2
+    testing::expect(core_run_incident_can_deliver_v2(1, 3, true, 1, true, true, 1000, 1001) == 2)
+}
+
+test "batch26 #146 silence with active tool patience, prompt sanitizer, context flags" {
+    // Standard silence (no active tool)
+    testing::expect(!engine_run_incident_silence_is_no_progress(1000, 2000, 60000, false, 0, 0))
+    testing::expect(!engine_run_incident_silence_is_no_progress(100000, 1000, 0, false, 0, 0))
+    testing::expect(!engine_run_incident_silence_is_no_progress(900999, 1000, 900000, false, 0, 0))
+    testing::expect(engine_run_incident_silence_is_no_progress(901000, 1000, 900000, false, 0, 0))
+    // Active tool suppresses spurious no_progress until tool_patience_ms also elapses
+    testing::expect(
+        !engine_run_incident_silence_is_no_progress(1000000, 1000, 900000, true, 1000, 1800000),
+    )
+    testing::expect(
+        engine_run_incident_silence_is_no_progress(1801000, 1000, 900000, true, 1000, 1800000),
+    )
+    // Backward clock on active tool timestamp fails closed
+    testing::expect(
+        !engine_run_incident_silence_is_no_progress(1801000, 1000, 900000, true, 1900000, 1000),
+    )
+
+    // Prompt sanitizer: single-line, strips controls & bidi, UTF-8 safe
+    var buf: [32]u8 = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    var out_len: [1]usize = [99]
+    testing::expect(
+        store_run_incident_prompt_sanitize_label(
+            "  Worker\n\t#42\r\n  ".bytes(),
+            32,
+            mut buf[0..],
+            mut out_len[0..],
+        ),
+    )
+    testing::expect(out_len[0] == 10)
+    // "Worker #42"
+    testing::expect(buf[0] == 87 && buf[6] == 32 && buf[7] == 35 && buf[9] == 50)
+
+    // Bidi U+202E (E2 80 AE) and NUL stripped cleanly
+    let bidi_in: [8]u8 = [65, 226, 128, 174, 0, 127, 66, 67]
+    testing::expect(
+        store_run_incident_prompt_sanitize_label(bidi_in[0..], 32, mut buf[0..], mut out_len[0..]),
+    )
+    testing::expect(out_len[0] == 3 && buf[0] == 65 && buf[1] == 66 && buf[2] == 67)
+
+    // Multi-byte UTF-8 boundary truncation: "aé" = [97, 195, 169]; cap=2 keeps only "a" (1 byte)
+    let utf8_in: [3]u8 = [97, 195, 169]
+    testing::expect(
+        store_run_incident_prompt_sanitize_label(utf8_in[0..], 2, mut buf[0..], mut out_len[0..]),
+    )
+    testing::expect(out_len[0] == 1 && buf[0] == 97)
+
+    // Invalid UTF-8 rejected fail-closed with out_len[0] == 0
+    let bad_utf8: [2]u8 = [255, 65]
+    out_len[0] = 5
+    testing::expect(
+        !store_run_incident_prompt_sanitize_label(
+            bad_utf8[0..],
+            32,
+            mut buf[0..],
+            mut out_len[0..],
+        ),
+    )
+    testing::expect(out_len[0] == 0)
+
+    // Context flags bitmask
+    testing::expect(store_run_incident_context_flags(false, false, false) == 0)
+    testing::expect(store_run_incident_context_flags(true, false, false) == 1)
+    testing::expect(store_run_incident_context_flags(false, true, false) == 2)
+    testing::expect(store_run_incident_context_flags(false, false, true) == 4)
+    testing::expect(store_run_incident_context_flags(true, true, true) == 7)
+}
+
+// ── Ticket #147: team_complete_step superseded mail + blocker scanner ───────────────────────
+
+test "batch26 #147 superseded mail and fail-closed blocker scanner" {
+    // Parity with batch17 canonical MailStatus tags
+    testing::expect(mail_status_parse("queued".bytes()) == 1)
+    testing::expect(mail_status_parse("read".bytes()) == 2)
+    testing::expect(mail_status_parse("undelivered".bytes()) == 5)
+
+    // Read (2) + same recipient + strictly newer (ms, seq) + heard -> superseded
+    testing::expect(store_team_step_mail_is_superseded(2, 1000, 10, true, true, 2000, 1, true))
+    testing::expect(store_team_step_mail_is_superseded(2, 1000, 10, true, true, 1000, 11, true))
+    // Same millisecond with newer_reply_seq <= letter_seq MUST NOT supersede (S-11)
+    testing::expect(!store_team_step_mail_is_superseded(2, 1000, 10, true, true, 1000, 10, true))
+    testing::expect(!store_team_step_mail_is_superseded(2, 1000, 10, true, true, 1000, 9, true))
+    // S-11: Queued (1) NEVER superseded
+    testing::expect(!store_team_step_mail_is_superseded(1, 1000, 10, true, true, 2000, 11, true))
+    // Other statuses NEVER superseded
+    testing::expect(!store_team_step_mail_is_superseded(0, 1000, 10, true, true, 2000, 11, true))
+    testing::expect(!store_team_step_mail_is_superseded(3, 1000, 10, true, true, 2000, 11, true))
+    // Different recipient, no newer reply, older reply, or unheard newer reply -> false
+    testing::expect(!store_team_step_mail_is_superseded(2, 1000, 10, false, true, 2000, 11, true))
+    testing::expect(!store_team_step_mail_is_superseded(2, 1000, 10, true, false, 2000, 11, true))
+    testing::expect(!store_team_step_mail_is_superseded(2, 1000, 10, true, true, 999, 99, true))
+    testing::expect(!store_team_step_mail_is_superseded(2, 1000, 10, true, true, 2000, 11, false))
+
+    // Blocker scanner: superseded Read cleared, genuine blockers found in order
+    let st: [4]u8 = [2, 3, 2, 1]
+    let cm: [4]u8 = [1, 0, 1, 1]
+    let sp: [4]u8 = [1, 0, 0, 1]
+    var out_idx: [1]usize = [99]
+    var out_sum: [2]usize = [99, 99]
+    testing::expect(
+        store_team_step_mail_first_blocker(st[0..], cm[0..], sp[0..], mut out_idx[0..]) == 1,
+    )
+    testing::expect(out_idx[0] == 2)
+    testing::expect(
+        store_team_step_mail_blocker_count(st[0..], cm[0..], sp[0..], mut out_sum[0..]) == 1,
+    )
+    // Index 2 (unsuperseded Read) AND index 3 (Queued ignores superseded=1!) -> count == 2
+    testing::expect(out_sum[0] == 2 && out_sum[1] == 2)
+
+    // All unblocked
+    let st_ok: [2]u8 = [2, 3]
+    let cm_ok: [2]u8 = [1, 0]
+    let sp_ok: [2]u8 = [1, 0]
+    testing::expect(
+        store_team_step_mail_first_blocker(st_ok[0..], cm_ok[0..], sp_ok[0..], mut out_idx[0..])
+        == 0,
+    )
+    testing::expect(out_idx[0] == 0)
+    testing::expect(
+        store_team_step_mail_blocker_count(st_ok[0..], cm_ok[0..], sp_ok[0..], mut out_sum[0..])
+        == 0,
+    )
+    testing::expect(out_sum[0] == 0 && out_sum[1] == 0)
+
+    // Mismatched lengths or invalid MailStatus tag (>5) -> InvalidInput (2)
+    testing::expect(
+        store_team_step_mail_first_blocker(st[0..<3], cm[0..], sp[0..], mut out_idx[0..]) == 2,
+    )
+    testing::expect(out_idx[0] == 0)
+    let bad_st: [2]u8 = [2, 6]
+    testing::expect(
+        store_team_step_mail_blocker_count(bad_st[0..], cm_ok[0..], sp_ok[0..], mut out_sum[0..])
+        == 2,
+    )
+    testing::expect(out_sum[0] == 0 && out_sum[1] == 0)
+}
+
+// ── Ticket #148: trigger_tick bounded Store lock hold ───────────────────────────────────────
+
+test "batch26 #148 bounded ephemeral close batching and Store lock yield" {
+    testing::expect(store_ephemeral_close_batch_limit(0, 16) == 0)
+    testing::expect(store_ephemeral_close_batch_limit(5, 16) == 5)
+    testing::expect(store_ephemeral_close_batch_limit(5, 0) == 5)
+    testing::expect(store_ephemeral_close_batch_limit(100, 0) == 16)
+    testing::expect(store_ephemeral_close_batch_limit(100, 50) == 16)
+    testing::expect(store_ephemeral_close_batch_limit(100, 4) == 4)
+
+    testing::expect(store_ephemeral_close_pass_budget_ms(0) == 25)
+    testing::expect(store_ephemeral_close_pass_budget_ms(1) == 5)
+    testing::expect(store_ephemeral_close_pass_budget_ms(40) == 40)
+    testing::expect(store_ephemeral_close_pass_budget_ms(500) == 100)
+
+    testing::expect(engine_trigger_tick_should_yield_store(0, 0, 0, 25))
+    testing::expect(engine_trigger_tick_should_yield_store(16, 16, 1, 25))
+    testing::expect(engine_trigger_tick_should_yield_store(3, 16, 25, 25))
+    testing::expect(!engine_trigger_tick_should_yield_store(3, 16, 24, 25))
+    // lock_budget_ms == 0 fails closed symmetrically and yields immediately
+    testing::expect(engine_trigger_tick_should_yield_store(3, 16, 0, 0))
+    testing::expect(engine_trigger_tick_should_yield_store(3, 16, 1000, 0))
+
+    testing::expect(engine_trigger_tick_next_pass_needed(16, 16, 0, 4))
+    testing::expect(engine_trigger_tick_next_pass_needed(16, 16, 3, 4))
+    testing::expect(!engine_trigger_tick_next_pass_needed(16, 16, 4, 4))
+    testing::expect(!engine_trigger_tick_next_pass_needed(15, 16, 0, 4))
+    testing::expect(!engine_trigger_tick_next_pass_needed(0, 0, 0, 4))
+}
